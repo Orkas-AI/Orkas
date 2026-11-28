@@ -83,7 +83,7 @@ export function download(url, outPath, {
       try {
         parsedUrl = new URL(currentUrl);
       } catch {
-        fail(new Error(`invalid embedding model URL: ${currentUrl}`));
+        fail(new Error('invalid embedding model URL'));
         return;
       }
 
@@ -98,14 +98,14 @@ export function download(url, outPath, {
         ) {
           res.resume();
           if (redirectsRemaining <= 0) {
-            fail(new Error(`too many redirects fetching ${url}`));
+            fail(new Error('too many redirects'));
             return;
           }
           let nextUrl;
           try {
             nextUrl = new URL(res.headers.location, parsedUrl).toString();
           } catch {
-            fail(new Error(`invalid redirect fetching ${currentUrl}`));
+            fail(new Error('invalid redirect'));
             return;
           }
           request(nextUrl, redirectsRemaining - 1);
@@ -113,7 +113,7 @@ export function download(url, outPath, {
         }
         if (res.statusCode !== 200) {
           res.resume();
-          fail(new Error(`HTTP ${res.statusCode} fetching ${currentUrl}`));
+          fail(new Error(`HTTP ${res.statusCode}`));
           return;
         }
 
@@ -282,7 +282,7 @@ export async function ensureEmbeddingModel({
   const extractionRoot = path.join(stagingRoot, 'extract');
   fs.mkdirSync(extractionRoot);
 
-  log(`[embedding-model] fetching ${filesSource || sourceUrl}`);
+  log(`[embedding-model] fetching ${model}`);
   try {
     if (filesSource) {
       const stagedModel = path.join(extractionRoot, model);
