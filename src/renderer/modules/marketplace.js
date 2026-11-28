@@ -1256,7 +1256,7 @@ async function _mpLoadOss(opts = {}) {
   }
   const myGen = (_mpState._ossLoadGen || 0) + 1;
   _mpState._ossLoadGen = myGen;
-  _mpState.ossLoading = !_mpState.ossProjects.length;
+  _mpState.ossLoading = !_mpState.ossProjects.length || _mpState.ossLoadKey !== loadKey;
   _mpState.ossError = '';
   if (opts.searchBusy) _mpState.ossSearchBusy = true;
   if (_mpState.tab === 'oss') _mpRender();
@@ -1286,7 +1286,7 @@ async function _mpLoadOss(opts = {}) {
   } finally {
     if (!_mpState || _mpState._ossLoadGen !== myGen) return;
     _mpState.ossLoading = false;
-    if (opts.searchBusy) _mpState.ossSearchBusy = false;
+    _mpState.ossSearchBusy = false;
     if (_mpState.tab === 'oss') _mpRender();
   }
 }
@@ -1306,12 +1306,13 @@ function _mpRenderOss(panel, lang) {
       </div>
     </div>`;
 
+  const loading = `
+    <div class="marketplace-detail-loading">
+      <div class="marketplace-upload-spinner"></div>
+      <div class="marketplace-detail-loading-text">${escapeHtml(t('marketplace.list_loading'))}</div>
+    </div>`;
   if (_mpState.ossLoading && !_mpState.ossLoaded) {
-    body.innerHTML = hero + `
-      <div class="marketplace-detail-loading">
-        <div class="marketplace-upload-spinner"></div>
-        <div class="marketplace-detail-loading-text">${escapeHtml(t('marketplace.list_loading'))}</div>
-      </div>`;
+    body.innerHTML = hero + loading;
     return;
   }
   if (_mpState.ossError) {
@@ -1340,7 +1341,7 @@ function _mpRenderOss(panel, lang) {
     )).join('')}</div>`
     : `<div class="empty">${escapeHtml(t('marketplace.empty'))}</div>`;
 
-  body.innerHTML = hero + `<div class="mp-oss-chips">${chips}</div>` + grid;
+  body.innerHTML = hero + `<div class="mp-oss-chips">${chips}</div>` + (_mpState.ossLoading ? loading : grid);
 
   body.querySelectorAll('[data-oss-cat]').forEach((btn) => {
     btn.addEventListener('click', () => {
