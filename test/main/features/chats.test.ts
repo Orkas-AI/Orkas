@@ -155,9 +155,10 @@ describe('chats › createConversation', () => {
 });
 
 describe('chats › message history tombstones', () => {
-  it('reopens legacy VideoStudio previews in the task workspace alongside coding links', async () => {
+  it('reopens legacy mixed-task previews in the author’s workspace', async () => {
     const chats = await loadChats();
     const paths = await import('../../../src/main/paths');
+    const agents = await import('../../../src/main/features/agents');
     const state = await import('../../../src/main/features/group_chat/state');
     const directory = await import('../../../src/main/features/local_agents/project-directory');
     const workspace = await import('../../../src/main/features/user_workspace');
@@ -174,24 +175,37 @@ describe('chats › message history tombstones', () => {
     expect(workspace.setWorkspacePath(TEST_UID, taskRoot).ok).toBe(true);
     await state.setWorkspaceDirOnce(TEST_UID, cid, 'promo');
     directory.writeCodingDirectory(TEST_UID, cid, codingDir, true);
+    const native = (await agents.createCustomAgent({ name: 'NativeAuthor', description_en: 'Creates media' }))!;
+    const coding = (await agents.createCustomAgent({
+      name: 'CodingAuthor', description_en: 'Edits a project', runtime: { kind: 'cli', cli: 'codex' },
+    }))!;
     const source = '[Original v6](main-v6.mp4) remains available.';
     const historyFile = path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`);
-    const history = [VIDEO_STUDIO_AGENT_ID, 'coding-agent'].map((from, index) =>
-      JSON.stringify({ id: `reply-${index}`, ts: '2026-11-26T15:34:26', from, to: ['user'], text: source })
-    ).join('\n') + '\n';
+    const authors = [VIDEO_STUDIO_AGENT_ID, native.agent_id, 'commander', coding.agent_id, 'removed-agent', native.agent_id];
+    const history = authors.map((from, index) => JSON.stringify({
+      id: `reply-${index}`, ts: '2026-11-26T15:34:26', from, to: ['user'], text: source,
+      ...(index === 5 ? { relative_media_resolved_at_send: true } : {}),
+    })).join('\n') + '\n';
     fs.writeFileSync(historyFile, history);
 
+    const taskVideo = path.join(taskDir, 'main-v6.mp4');
+    const codingVideo = path.join(codingDir, 'main-v6.mp4');
     const page = await chats.getMessagesPage(TEST_UID, cid, 10);
     const videoPath = (text: string) => path.normalize(chatMediaLocalPathFromUrl(/\]\(([^)]+)\)/.exec(text)?.[1] ?? ''));
-    expect(page.history.map(row => videoPath(row.text))).toEqual([
-      path.join(taskDir, 'main-v6.mp4'), path.join(codingDir, 'main-v6.mp4'),
-    ]);
-    const indexed = await chats.getMessagesPageAtMessageId(TEST_UID, cid, 'reply-0');
-    expect(videoPath(indexed!.history[0].text)).toBe(path.join(taskDir, 'main-v6.mp4'));
+    const expected = [taskVideo, taskVideo, taskVideo, codingVideo, codingVideo];
+    expect(page.history.slice(0, -1).map(row => videoPath(row.text))).toEqual(expected);
+    expect(page.history[5].text).toBe(source);
+    const indexed = await chats.getMessagesPageAtMessageId(TEST_UID, cid, 'reply-1');
+    expect(indexed!.history.slice(0, -1).map(row => videoPath(row.text))).toEqual(expected);
+    const first = await chats.getMessagesPageAtIndex(TEST_UID, cid, 0, 1);
+    const following = await chats.getMessagesPageAfter(TEST_UID, cid, first.followingCursor!, 1);
+    expect(videoPath(following.history[0].text)).toBe(taskVideo);
+    const raw = await chats.getMessagesPageAtIndex(TEST_UID, cid, 1, 1, null, { project: false });
+    expect(raw.history[0].text).toBe(source);
 
-    fs.unlinkSync(path.join(taskDir, 'main-v6.mp4'));
+    fs.unlinkSync(taskVideo);
     const unavailable = await chats.getMessagesPage(TEST_UID, cid, 10);
-    expect(unavailable.history[0].text).toBe(source);
+    expect(unavailable.history.slice(0, 3).map(row => row.text)).toEqual([source, source, source]);
     expect(fs.readFileSync(historyFile, 'utf8')).toBe(history);
   });
 

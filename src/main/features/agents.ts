@@ -24,7 +24,7 @@ import * as path from 'node:path';
 
 import {
   userAgentsDir, userSkillsDir, userAgentChatDir, userSessionFile,
-  agentDir, agentDefinitionFile, agentRuntimeStatsFile,
+  agentDir, agentDefinitionFile, agentRuntimeStatsFile, packagedBuiltinMarketplaceAgentsDir,
   userMarketplaceAgentsDir, userMarketplaceAgentDir, userMarketplaceSkillsDir,
   userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile,
 } from '../paths';
@@ -1700,6 +1700,22 @@ export async function getAgent(agentId: string | null | undefined): Promise<Agen
         );
       }
     } catch { /* ignore */ }
+  }
+  return null;
+}
+
+/** Read the author's runtime without enriching the definition or consulting
+ * enabled state. Bundled specs also cover history before account seeding. */
+export async function readAgentRuntimeKindForHistory(userId: string, agentId: string): Promise<AgentRuntime['kind'] | null> {
+  if (!safeId(agentId)) return null;
+  const files = [
+    path.join(userMarketplaceAgentDir(userId, agentId), 'agent.json'),
+    agentDefinitionFile(userId, agentId),
+    path.join(packagedBuiltinMarketplaceAgentsDir(), agentId, 'agent.json'),
+  ];
+  for (const file of files) {
+    const data = await readJson<AgentRaw>(file);
+    if (data?.agent_id === agentId) return _normalizeRuntime(data.runtime)?.kind ?? 'in_process';
   }
   return null;
 }
