@@ -75,6 +75,22 @@ describe('embedding model archive download', () => {
     expect(fs.readFileSync(output)).toEqual(payload);
   });
 
+  it('keeps signed redirect destinations out of HTTP failure messages', async () => {
+    const base = await serve((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/blob?signature=test-only-value' });
+      } else {
+        res.writeHead(403);
+      }
+      res.end();
+    });
+    const result = download(`${base}/start`, path.join(root, 'model.onnx'), {
+      get: http.get, writeProgress: vi.fn(),
+    });
+    await expect(result).rejects.toThrow('HTTP 403');
+    await expect(result).rejects.not.toThrow('test-only-value');
+  });
+
   it('rejects a redirect loop and leaves no partial archive', async () => {
     const base = await serve((_req, res) => {
       res.writeHead(302, { location: '/loop' });
@@ -117,8 +133,11 @@ describe('embedding model staged installation', () => {
       fs.copyFileSync(path.join(source, path.basename(output)), output);
     });
 
-    await ensureEmbeddingModel({ destination, downloadArchive, downloadFile, log: vi.fn(), warn: vi.fn() });
+    const log = vi.fn();
+    await ensureEmbeddingModel({ destination, downloadArchive, downloadFile, log, warn: vi.fn() });
 
+    expect(log).toHaveBeenCalledWith(`[embedding-model] fetching ${EMBEDDING_MODEL_CONTRACT.id}`);
+    expect(log.mock.calls.flat().join(' ')).not.toContain('https://');
     expect(verifyEmbeddingModelRoot(destination)).toBe('resource:embedding-model:fast-bge-small-zh-v1.5');
     expect(downloadArchive).not.toHaveBeenCalled();
     expect(downloadFile.mock.calls.map(([url]) => url)).toEqual(
