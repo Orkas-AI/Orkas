@@ -214,24 +214,27 @@ async function loadOssCatalog(forceOrOpts) {
   const key = ossCatalogCacheKey(opts);
   if (opts.force) _ossCatalogCache.delete(key);
   await _ossHydrateCatalogCache();
+  if (opts.force) return _ossFetchCatalog(key, opts, false);
+
   const cached = _ossCatalogCache.get(key);
-  if (cached && !opts.force) {
-    const missingCategories = !opts.homeOnly && !(cached.categories || []).length;
-    if (opts.revalidate && (missingCategories || _ossShouldRefreshCached(key, cached, opts))) {
-      _ossRefreshCatalogInBackground(key, opts);
-    }
-    return cached;
-  }
-  if (!opts.force) {
+  let entry = cached;
+  if (!entry) {
     try {
-      const localEntry = await _ossLoadLocalCatalog(key, opts);
-      if (_ossShouldRefreshCached(key, localEntry, opts)) _ossRefreshCatalogInBackground(key, opts);
-      return localEntry;
+      entry = await _ossLoadLocalCatalog(key, opts);
     } catch (err) {
       _ossLog.warn('oss bundled catalog load failed', { error: err && err.message });
     }
   }
-  return _ossFetchCatalog(key, opts, false);
+  // Marketplace revalidates every filter. An empty local preview stays pending
+  // until that lookup settles, including when a matching request is already in flight.
+  if (!entry || (opts.revalidate === 'always' && entry.projects.length === 0)) {
+    return _ossFetchCatalog(key, opts, false);
+  }
+  const missingCategories = cached && !opts.homeOnly && !cached.categories.length;
+  if (opts.revalidate && (missingCategories || _ossShouldRefreshCached(key, entry, opts))) {
+    _ossRefreshCatalogInBackground(key, opts);
+  }
+  return entry;
 }
 
 

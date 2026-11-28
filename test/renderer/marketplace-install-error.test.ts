@@ -457,3 +457,41 @@ describe('marketplace install error display', () => {
   });
 
 });
+
+describe('open-source catalog search', () => {
+  it.each(['bundled', 'saved'])('waits for a shared remote lookup after an empty %s preview', async (source) => {
+    const ctx = loadMarketplaceRenderer(false);
+    ctx.createLogger = () => ({ warn() {} });
+    const oss = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/oss.js'), 'utf8');
+    vm.runInContext(oss, ctx, { filename: 'oss.js' });
+    const filter = { category: 'office', q: 'reports', size: 100, revalidate: 'always' };
+    const key = ctx.ossCatalogCacheKey(filter);
+    const categories = [{ code: 'office', name_en: 'Office' }];
+    const result = { source: 'server', list: [{ id: 'reports', name: 'Reports' }], categories };
+    let complete!: (value: typeof result) => void;
+    const remote = new Promise<typeof result>(resolve => { complete = resolve; });
+    let requests = 0;
+    ctx.window.orkas.invoke = async (channel: string, payload?: { local_only?: boolean }) => {
+      if (channel === 'marketplace.getListingsCache') {
+        return { entries: source === 'saved' ? { [key]: { items: [], categories, ts: Date.now() } } : {} };
+      }
+      if (channel !== 'marketplace.listProjects') return {};
+      if (payload?.local_only) return { source: 'bundled', list: [], categories };
+      requests++;
+      return remote;
+    };
+
+    const first = ctx.window.loadOssCatalog(filter);
+    let settled = false;
+    void first.then(() => { settled = true; });
+    await vi.waitFor(() => expect(requests).toBe(1));
+    const repeat = ctx.window.loadOssCatalog(filter);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+    expect(requests).toBe(1);
+
+    complete(result);
+    await expect(first).resolves.toMatchObject({ projects: result.list });
+    await expect(repeat).resolves.toMatchObject({ projects: result.list });
+  });
+});
