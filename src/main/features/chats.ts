@@ -22,7 +22,6 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { historyRequest, turnIndexRequest, type ProducedPathRecord } from './conversation-history-client';
-import { VIDEO_STUDIO_AGENT_ID } from '../model/core-agent/tool-catalog';
 
 import {
   appConversationOwner, appConversationRoot,
@@ -73,6 +72,7 @@ import {
 import { limitNameDisplayText } from '../util/name-limit';
 import { versionChatMediaLocalUrlsInText } from '../util/chat-media-url';
 import { isPathAllowed } from '../util/path-sandbox';
+import { mapFileSnapshots } from '../util/file-snapshot';
 import {
   persistedCodexOutputCitationPaths,
   resolveCodexOutputCitationPaths,
@@ -97,6 +97,7 @@ const log = createLogger('chats');
 const PROCESS_BOOT_CUTOFF_MS = Date.now();
 import * as search from './search';
 import {
+  COMMANDER_ID,
   ensureRunningConversationRegistry,
   purgeGroupDir,
   readMembers,
@@ -361,18 +362,43 @@ function _resolveProducedPaths(
   return { backing: produced, display: citedOutputs.length ? citedOutputs : stored };
 }
 
-function _messageForDisplay(message: MessageRecord, context: MessageDisplayContext): MessageRecord {
+async function _messagesForDisplay(
+  userId: string, messages: MessageRecord[], context: MessageDisplayContext,
+): Promise<MessageRecord[]> {
+  const taskWorkspaceAuthors = new Set<string>([COMMANDER_ID]);
+  if (context.taskMediaBaseDir !== context.legacyLinkBaseDir) {
+    // Look up each author once per page, only when a legacy Markdown link
+    // can resolve differently between the task workspace and project dir.
+    const authors = new Set<string>();
+    for (const message of messages) {
+      if (message.from !== 'user' && message.from !== COMMANDER_ID
+          && message.relative_media_resolved_at_send !== true
+          && typeof message.text === 'string' && message.text.includes('](')) {
+        authors.add(message.from);
+      }
+    }
+    if (authors.size) {
+      const { readAgentRuntimeKindForHistory } = await import('./agents');
+      await mapFileSnapshots([...authors], async (author) => {
+        if (await readAgentRuntimeKindForHistory(userId, author) === 'in_process') taskWorkspaceAuthors.add(author);
+      });
+    }
+  }
+  return messages.map((message) => _messageForDisplay(message, context, taskWorkspaceAuthors));
+}
+
+function _messageForDisplay(
+  message: MessageRecord, context: MessageDisplayContext, taskWorkspaceAuthors: ReadonlySet<string>,
+): MessageRecord {
   if (message.from === 'user') return message;
   const storedProduced = storedProducedPaths(message.produced);
   const { backing: produced, display: displayProduced } = _resolveProducedPaths({
     stored: storedProduced,
     cited: persistedCodexOutputCitationPaths(message.text, context.citationWorkingDir),
   }, context.allowedCitationRoots);
-  // Old VideoStudio messages predate send-time binding. VideoStudio authored
-  // them in the task workspace even when a coding Agent had a separate cwd.
   const mediaBaseDir = message.relative_media_resolved_at_send === true
     ? ''
-    : message.from === VIDEO_STUDIO_AGENT_ID ? context.taskMediaBaseDir : context.legacyLinkBaseDir;
+    : taskWorkspaceAuthors.has(message.from) ? context.taskMediaBaseDir : context.legacyLinkBaseDir;
   const text = versionChatMediaLocalUrlsInText(
     sanitizePersistedCodexFileCitations(message.text, produced, context.citationWorkingDir),
     context.legacyLinkBaseDir,
@@ -2735,7 +2761,7 @@ export async function getMessagesPage(
     cursor = page.nextCursor;
   }
   const displayContext = await _messageDisplayContext(userId, cid, projectIdHint);
-  return { history: history.map((message) => _messageForDisplay(message, displayContext)), nextCursor };
+  return { history: await _messagesForDisplay(userId, history, displayContext), nextCursor };
 }
 
 /** Load only the page containing a search hit, with cursors in both directions. */
@@ -2808,11 +2834,11 @@ async function _indexedHistoryPage(
   const visible = page.records
     .map((message, offset) => ({ message, index: pageStart + offset }))
     .filter(({ message }) => !message.deleted_at);
-  const displayContext = project ? await _messageDisplayContext(userId, cid, projectIdHint) : null;
+  const messages = visible.map(({ message }) => message);
   return {
-    history: visible.map(({ message }) => (
-      displayContext ? _messageForDisplay(message, displayContext) : message
-    )),
+    history: project
+      ? await _messagesForDisplay(userId, messages, await _messageDisplayContext(userId, cid, projectIdHint))
+      : messages,
     // Keep the source JSONL indexes aligned with `history`. The renderer uses
     // this as the final navigation identity for old records that predate
     // stable message ids/timestamps; filtering a tombstone must not shift the
@@ -2841,7 +2867,7 @@ export async function getMessagesPageAfter(
     cursor = page.followingCursor;
   } while (cursor !== null && records.length < wanted);
   const context = await _messageDisplayContext(userId, cid, projectIdHint);
-  return { history: records.map(message => _messageForDisplay(message, context)),
+  return { history: await _messagesForDisplay(userId, records, context),
     nextCursor: previousCursor, followingCursor: cursor };
 }
 
