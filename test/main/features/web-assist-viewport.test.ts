@@ -66,6 +66,37 @@ describe('task browser temporary viewport zoom', () => {
     p.ack(2); await updated; p.destroy();
   });
 
+  // 2026-11-28, real Electron: a fresh observe after a same-URL reload waited
+  // 5 s and failed (browser_viewport_timeout). The resend reached the old
+  // document just before the fast reload committed, its receipt was then
+  // dropped as stale, and nothing re-sent to the replacement.
+  it('re-sends to a replacement that commits after the resend went to the old document', async () => {
+    vi.useFakeTimers();
+    const p = page(); p.ready();
+    let settled: string | undefined;
+    const update = p.set(0.6).then(() => { settled = 'applied'; }, (error: any) => { settled = error?.code || 'failed'; });
+    p.contents.emit('did-start-navigation', {}, 'https://example.com/current', false, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(2);
+    // The reload commits; the old document's late receipt is stale.
+    const old = p.event();
+    p.contents.mainFrame = { frameToken: 'replacement' };
+    p.contents.ipc.emit('web-assist:viewport-applied', old, 2);
+    p.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(3);
+    expect(p.contents.send.mock.calls[2]).toEqual(['web-assist:viewport', 3, 0.6]);
+    p.ack(3);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe('applied');
+    // A repeated handshake from the document already being served does not resend.
+    const again = p.set(0.7);
+    p.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(4);
+    p.ack(4); await again; await update; p.destroy();
+  });
+
   it('serves a resize on the surviving document when a navigation never commits', async () => {
     vi.useFakeTimers();
     const p = page(); p.ready();
