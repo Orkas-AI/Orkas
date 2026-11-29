@@ -34,6 +34,10 @@ export function attachWebAssistViewport(contents: WebContents, factor: number): 
     if (!main(event)) return;
     state.ready = true;
     state.wake?.();
+    // A resend can reach the old document just before a fast reload commits;
+    // its receipt is then stale. The replacement re-sends at once instead of
+    // waiting out the timeout.
+    if (state.receipt && state.receipt.frame !== event.senderFrame.frameToken) state.receipt.resolve(false);
   };
   const applied = (event: IpcMainEvent, revision: unknown) => {
     if (!state.receipt || !main(event) || revision !== state.receipt.revision
