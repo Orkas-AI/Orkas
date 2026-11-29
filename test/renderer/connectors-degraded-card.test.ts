@@ -41,7 +41,25 @@ function makeElement(tag: string): any {
     },
     get innerHTML() { return el._html; },
     set innerHTML(v: string) { el._html = v; },
-    appendChild: (c: any) => { el.children.push(c); return c; },
+    get firstElementChild() { return el.children[0] || null; },
+    get nextElementSibling() {
+      const siblings = el.parentElement?.children;
+      return siblings?.[siblings.indexOf(el) + 1] || null;
+    },
+    appendChild: (child: any) => el.insertBefore(child, null),
+    insertBefore: (child: any, before: any) => {
+      child.remove();
+      const index = before ? el.children.indexOf(before) : el.children.length;
+      el.children.splice(index, 0, child);
+      child.parentElement = el;
+      return child;
+    },
+    remove: () => {
+      const parent = el.parentElement;
+      if (!parent) return;
+      parent.children.splice(parent.children.indexOf(el), 1);
+      el.parentElement = null;
+    },
     addEventListener: () => {},
     setAttribute: () => {},
     closest: () => null,
@@ -559,6 +577,60 @@ function mountCategoryGrid(ctx: any) {
 }
 
 describe('connector category browsing', () => {
+  it('updates a connector after verification without replacing a neighboring action', () => {
+    const ctx = loadConnectorsRenderer();
+    const grid = mountCategoryGrid(ctx);
+    ctx.__setCatalog([
+      { id: 'github', display_name: 'GitHub' },
+      { id: 'notion', display_name: 'Notion' },
+    ]);
+    const healthy = (id: string) => ({ id, status: { kind: 'connected' } });
+    ctx.__setInstances([healthy('github'), healthy('notion')]);
+    ctx._renderConnectorsGrid();
+    const connected = grid.elements.get('connectors-grid-connected');
+    const notion = connected.children[1];
+
+    ctx.__setInstances([{ id: 'github', status: { kind: 'degraded', message: 'network' } }, healthy('notion')]);
+    ctx._renderConnectorsGrid();
+
+    expect(grid.cards('connected')).toEqual(['github', 'notion']);
+    expect(connected.children[0].innerHTML).toContain('data-act="retry-degraded"');
+    expect(connected.children[1]).toBe(notion);
+  });
+
+  it('keeps an open menu across refresh and closes it when its card is filtered out', () => {
+    const ctx = loadConnectorsRenderer();
+    const grid = mountCategoryGrid(ctx);
+    const entry = { id: 'notion', display_name: 'Notion' };
+    const instance = { id: 'notion', status: { kind: 'connected' } };
+    ctx.__setCatalog([entry]);
+    ctx.__setInstances([instance]);
+    ctx._renderConnectorsGrid();
+    const card = grid.elements.get('connectors-grid-connected').children[0];
+    const pop = makeElement('div');
+    pop.remove = vi.fn();
+    pop.getBoundingClientRect = () => ({ width: 160, height: 120 });
+    const menuButton = {
+      closest: () => card,
+      setAttribute: vi.fn(),
+      getBoundingClientRect: () => ({ right: 300, bottom: 100, top: 70 }),
+    };
+    const makeCard = ctx.document.createElement;
+    ctx.document.createElement = () => pop;
+    ctx.document.querySelector = () => null;
+    const removeListener = vi.spyOn(ctx.window, 'removeEventListener');
+    ctx._openCardMenu(menuButton, entry, instance);
+    ctx.document.createElement = makeCard;
+
+    ctx._renderConnectorsGrid();
+    expect(card.classList.contains('is-menu-open')).toBe(true);
+    expect(pop.remove).not.toHaveBeenCalled();
+    grid.search('missing connector');
+    expect(grid.cards('connected')).toEqual([]);
+    expect(pop.remove).toHaveBeenCalledOnce();
+    expect(removeListener).toHaveBeenCalledWith('scroll', expect.any(Function), true);
+  });
+
   it('reuses painted cards for repeated navigation in All without rebuilding the list or reloading data', async () => {
     const invoke = vi.fn(async () => ({ ok: true }));
     const ctx = loadConnectorsRenderer(invoke);
@@ -835,7 +907,6 @@ describe('connector category browsing', () => {
   it('reveals an explicit connector navigation target hidden by the active category', async () => {
     const ctx = loadConnectorsRenderer();
     const grid = mountCategoryGrid(ctx);
-    ctx.document.createElement = (tag: string) => ({ ...makeElement(tag), scrollIntoView: vi.fn(), focus: vi.fn() });
     ctx.document.querySelectorAll = () => grid.elements.get('connectors-grid-available').children;
     ctx.__setCatalog([
       { id: 'github', display_name: 'GitHub', category: 'developer' },

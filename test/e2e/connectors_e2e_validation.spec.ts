@@ -120,6 +120,56 @@ test.describe('connectors', () => {
     await card.screenshot({ path: testInfo.outputPath('openseo-card-zh-narrow.png') });
   });
 
+  test('keeps the connector action highlighted under a stationary pointer during status refresh', async ({ connectorOrkas }, testInfo) => {
+    const page = connectorOrkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    await page.locator('#connectors-search-input').fill('OpenSEO');
+    const card = page.locator('.connector-card[data-id="openseo"]');
+    const action = card.locator('[data-act="connect"]');
+
+    for (const [lang, width, height] of [['en', 1280, 800], ['zh', 760, 640]] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(async lang => {
+        const app = window as any;
+        await app.loadConnectors();
+        await app.setLang(lang);
+      }, lang);
+      await page.mouse.move(1, 1);
+      await expect(action).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      const filled = await action.evaluate(el => getComputedStyle(el).color);
+      await card.hover();
+      await expect(action).toHaveCSS('background-color', filled);
+
+      const afterRefresh = await page.evaluate(async () => {
+        const selector = '.connector-card[data-id="openseo"] [data-act="connect"]';
+        const colors: string[] = [];
+        const sample = () => colors.push(getComputedStyle(document.querySelector(selector)!).backgroundColor);
+        const app = window as any;
+        const loading = app.loadConnectors();
+        sample();
+        await loading;
+        sample();
+        await app.verifyConnectors();
+        sample();
+        await new Promise<void>(resolve => requestAnimationFrame(() => { sample(); resolve(); }));
+        return colors;
+      });
+      expect(afterRefresh).toEqual(Array(4).fill(filled));
+      await card.screenshot({ path: testInfo.outputPath(`connector-hover-${lang}.png`) });
+
+      await page.mouse.move(1, 1);
+      await expect(action).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      await action.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      await expect(action).toBeFocused();
+      await expect(action).toHaveCSS('background-color', filled);
+      await page.evaluate(() => (window as any).loadConnectors());
+      await expect(action).toBeFocused();
+      await expect(action).toHaveCSS('background-color', filled);
+    }
+  });
+
   test('browses available connectors by category with localized chips and a narrow layout', async ({ connectorOrkas }, testInfo) => {
     // A local catalog fixture keeps this browse journey independent of network recovery.
     const appPage = connectorOrkas.page!;
