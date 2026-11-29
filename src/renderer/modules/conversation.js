@@ -728,8 +728,43 @@ function _processGenericToolPresentation(name, input, resourceTarget = '') {
   };
 }
 
+const _PROCESS_BROWSER_CLICKS = new Set(['click', 'double_click', 'right_click']);
+const _PROCESS_BROWSER_FIELDS = new Set(['fill', 'select', 'check', 'uncheck']);
+const _PROCESS_BROWSER_HISTORY = new Map([
+  ['back', 'web_assist.back'],
+  ['forward', 'web_assist.forward'],
+  ['reload', 'web_assist.reload'],
+]);
+
+/** Task browser steps by user-visible action. Typed text, selected values,
+ *  file paths, page ids and element refs are never shown. */
+function _processBrowserPresentation(input) {
+  const operation = String(_processFirstText(input, ['operation']) || '').trim();
+  const action = (actionKey, target = '') => ({ actionKey: `chat.process.${actionKey}`, target });
+  const navigation = String(_processFirstText(input, ['navigation']) || '').trim();
+  if (operation === 'open' || (operation === 'navigate' && navigation === 'goto')) {
+    return action('action_open_web', _processDisplayWebTarget(_processFirstText(input, ['url'])));
+  }
+  if (operation === 'navigate') {
+    const label = _PROCESS_BROWSER_HISTORY.get(navigation);
+    return action('action_interact_web', label ? t(label) : '');
+  }
+  if (['observe', 'read_value', 'options'].includes(operation)) return action('action_view_web');
+  if (operation === 'screenshot') return action('action_capture_web');
+  if (operation === 'wait') return action('action_wait_web');
+  if (operation === 'choose_files') return action('action_upload_web');
+  if (['tabs', 'close', 'retain'].includes(operation)) return action('action_browser_tabs');
+  const pageAction = String(_processFirstText(input, ['page_action']) || '').trim();
+  if (_PROCESS_BROWSER_CLICKS.has(pageAction)) return action('action_click_web');
+  if (_PROCESS_BROWSER_FIELDS.has(pageAction)) return action('action_fill_web');
+  if (pageAction === 'upload') return action('action_upload_web');
+  if (pageAction === 'press') return action('action_interact_web', _processBoundedDetail(_processFirstText(input, ['keys']), 40));
+  return action('action_interact_web');
+}
+
 function _processToolPresentation(name, data, input) {
   const key = _processToolKey(name);
+  if (key === 'inner_browser') return _processBrowserPresentation(input);
   const resource = _processResourceFromInput(data, input);
   const target = resource?.name || '';
 
