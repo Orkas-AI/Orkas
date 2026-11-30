@@ -1140,6 +1140,31 @@ const INTERACTION_SCRIPT = `(async () => {
   };
 })()`;
 
+// A custom-painted native choice can show focus on its associated label.
+// Compare the label's outline before and after Tab to rule out static borders.
+const KEYBOARD_LABEL_OUTLINES = `
+  const labels = [...document.querySelectorAll('label')].slice(0, 64);
+  const labelOutline = (label) => {
+    const control = label.control;
+    if (!(control instanceof HTMLInputElement) || !['radio', 'checkbox'].includes(control.type)
+      || control.disabled || control.getAttribute('aria-hidden') === 'true'
+      || Number(getComputedStyle(control).opacity) !== 0 || label.getAttribute('aria-hidden') === 'true'
+      || !label.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return null;
+    const { width, height } = label.getBoundingClientRect();
+    const style = getComputedStyle(label);
+    const color = style.outlineColor;
+    if (width <= 0.5 || height <= 0.5) return null;
+    const labelText = label.innerText.replace(/\\s+/g, ' ').trim().slice(0, 80);
+    return {
+      identity: JSON.stringify([control.id.slice(0, 120), control.name.slice(0, 120), control.value.slice(0, 120), labelText]),
+      labelText,
+      paint: JSON.stringify([style.outlineStyle, style.outlineWidth, color]),
+      drawn: !['none', 'hidden'].includes(style.outlineStyle) && Number.parseFloat(style.outlineWidth) > 0
+        && !/transparent|(?:^rgba\\([^)]*,|\\/)\\s*0(?:\\.0+)?%?\\)$/i.test(color)
+    };
+  };
+`;
+
 const KEYBOARD_RESET_SCRIPT = `(() => {
   const active = document.activeElement;
   if (active && active instanceof HTMLElement) active.blur();
@@ -1147,16 +1172,26 @@ const KEYBOARD_RESET_SCRIPT = `(() => {
     document.body.setAttribute('tabindex', '-1');
     document.body.focus({ preventScroll: true });
   }
-  return true;
+  ${KEYBOARD_LABEL_OUTLINES}
+  return labels.map(labelOutline);
 })()`;
 
-const KEYBOARD_ACTIVE_SCRIPT = `(() => {
+const keyboardActiveScript = (before: unknown[]) => `(() => {
   const element = document.activeElement;
   if (!element || element === document.body || element === document.documentElement) return null;
   const style = getComputedStyle(element);
   const rect = element.getBoundingClientRect();
+  const focusVisible = element.matches(':focus-visible');
+  ${KEYBOARD_LABEL_OUTLINES}
+  const baseline = ${JSON.stringify(before)};
+  const proxy = focusVisible && labels.map((label, index) => {
+    if (label.control !== element) return null;
+    const old = baseline[index], current = labelOutline(label);
+    return old && current?.drawn && old.identity === current.identity && old.paint !== current.paint ? current : null;
+  }).find(Boolean);
   const label = String(
     element.getAttribute?.('aria-label')
+    || proxy?.labelText
     || element.getAttribute?.('download')
     || element.textContent
     || element.getAttribute?.('name')
@@ -1175,16 +1210,17 @@ const KEYBOARD_ACTIVE_SCRIPT = `(() => {
     label
   ].join('|').slice(0, 240);
   const outlineWidth = Number.parseFloat(style.outlineWidth || '0') || 0;
-  const visibleFocusIndicator = element.matches(':focus-visible') && (
+  const visibleFocusIndicator = focusVisible && (
     (style.outlineStyle !== 'none' && outlineWidth > 0)
     || Boolean(style.boxShadow && style.boxShadow !== 'none')
   );
   return {
     fingerprint,
     label,
-    visible: style.display !== 'none' && style.visibility !== 'hidden'
-      && Number(style.opacity || 1) > 0 && rect.width > 0.5 && rect.height > 0.5,
-    visibleFocusIndicator
+    visible: Boolean(proxy) || (style.display !== 'none' && style.visibility !== 'hidden'
+      && Number(style.opacity || 1) > 0 && rect.width > 0.5 && rect.height > 0.5),
+    visibleFocusIndicator: Boolean(proxy) || visibleFocusIndicator,
+    focusProxy: Boolean(proxy)
   };
 })()`;
 
@@ -1197,22 +1233,26 @@ async function auditKeyboardTraversal(
   const fingerprints = new Set<string>();
   let tabStopsVisited = 0;
   let visibleFocusIndicators = 0;
-  await webContents.executeJavaScript(KEYBOARD_RESET_SCRIPT, true);
+  let proxiesVisited = 0;
+  const baseline = await webContents.executeJavaScript(KEYBOARD_RESET_SCRIPT, true);
+  const labelOutlines = Array.isArray(baseline) ? baseline : [];
+  const activeScript = keyboardActiveScript(labelOutlines);
   webContents.focus();
 
-  const attempts = Math.min(Math.max(focusableFound + 1, 1), 25);
+  const attempts = Math.min(Math.max(focusableFound + labelOutlines.filter(Boolean).length + 1, 1), 25);
   for (let index = 0; index < attempts; index += 1) {
     webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
     webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
     await new Promise((resolve) => setTimeout(resolve, 20));
     const active = await webContents.executeJavaScript(
-      KEYBOARD_ACTIVE_SCRIPT,
+      activeScript,
       true,
     ) as null | {
       fingerprint: string;
       label: string;
       visible: boolean;
       visibleFocusIndicator: boolean;
+      focusProxy?: boolean;
     };
     if (!active) continue;
     if (!active.visible) {
@@ -1222,12 +1262,13 @@ async function auditKeyboardTraversal(
     tabStopsVisited += 1;
     if (!fingerprints.has(active.fingerprint)) {
       fingerprints.add(active.fingerprint);
+      if (active.focusProxy) proxiesVisited += 1;
       if (sequence.length < HTML_PREVIEW_MAX_DIAGNOSTICS) {
         sequence.push(boundedDiagnostic(active.label));
       }
       if (active.visibleFocusIndicator) visibleFocusIndicators += 1;
     }
-    if (focusableFound > 0 && fingerprints.size >= focusableFound) break;
+    if (focusableFound > 0 && fingerprints.size - proxiesVisited >= focusableFound) break;
   }
 
   if (focusableFound > 0 && fingerprints.size === 0) {
@@ -1239,7 +1280,7 @@ async function auditKeyboardTraversal(
 
   return {
     method: 'tab-key',
-    focusableFound,
+    focusableFound: focusableFound + proxiesVisited,
     tabStopsVisited,
     uniqueTabStopsVisited: fingerprints.size,
     visibleFocusIndicators,
@@ -1883,7 +1924,7 @@ export async function renderResponsiveHtmlPreview(
       if (view.missingAltCount) {
         warnings.push(`${view.name}: ${view.missingAltCount} image(s) are missing alt attributes`);
       }
-      if (!view.focusableCount) {
+      if (!view.focusableCount && !item.interactions?.keyboard?.uniqueTabStopsVisited) {
         warnings.push(`${view.name}: no keyboard-focusable control was detected`);
       }
       warnings.push(...designWarnings(view));
