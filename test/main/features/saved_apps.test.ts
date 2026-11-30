@@ -463,6 +463,60 @@ describe('saved_apps › saveFromArtifact', () => {
     expect(savedApps.listSavedApps(UID)).toHaveLength(1);
   });
 
+  it.each(['artifact', 'directory', 'html-entry'] as const)(
+    'keeps the current app name when the %s from an older draft updates its code',
+    async source => {
+      const { savedApps, chatArtifacts } = await mods();
+      const original = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Equipment checkout'));
+      if (!original.ok) throw new Error(original.error);
+      const edit = await savedApps.openForEditing(UID, original.id);
+      if (!edit.ok) throw new Error(edit.error);
+      const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+      const workspace = path.join(tmpDir, 'edit-workspace');
+      fs.mkdirSync(workspace);
+      const revisedHtml = '<!doctype html><title>Equipment checkout</title><h1>Revised checkout</h1>';
+      let input: { artifact_id: string } | { path: string };
+      let expectedEntry = revisedHtml;
+      if (source === 'artifact') {
+        const revised = await chatArtifacts.createArtifact(UID, cid, 'helper', {
+          title: 'Equipment checkout', files: [{ path: 'index.html', content: revisedHtml }],
+        });
+        if (!revised.ok) throw new Error(revised.error);
+        input = { artifact_id: revised.artifactId };
+        const artifact = chatArtifacts.resolveArtifactDir(UID, cid, revised.artifactId);
+        if (!artifact.ok) throw new Error(artifact.error);
+        expectedEntry = fs.readFileSync(path.join(artifact.dirPath, 'index.html'), 'utf8');
+      } else {
+        const folder = path.join(workspace, 'checkout');
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, 'index.html'), revisedHtml);
+        input = { path: source === 'directory' ? folder : path.join(folder, 'index.html') };
+      }
+
+      expect(savedApps.renameSavedApp(UID, original.id, 'Volunteer equipment'))
+        .toEqual({ ok: true, title: 'Volunteer equipment' });
+      const { saveApplication } = await import('../../../src/main/features/app_save');
+      const scope = { userId: UID, cid, workspace, roots: [workspace], isActive: () => true };
+      const inspection = await saveApplication(scope, { action: 'inspect', ...input });
+      if (!inspection.ok || inspection.status !== 'ready' || !inspection.target) throw new Error('Update target unavailable');
+      expect(inspection.target.title).toBe('Volunteer equipment');
+      const { app_id, revision } = inspection.target;
+      const result = await saveApplication(scope, {
+        ...input, mode: 'update', app_id, expected_revision: revision,
+      });
+      const existing = savedApps.listSavedApps(UID);
+      expect(result).toMatchObject({ ok: true, action: 'updated', app: { id: original.id, title: 'Volunteer equipment' } });
+      expect(existing).toMatchObject([{ id: original.id, title: 'Volunteer equipment' }]);
+      expect(expectedEntry).toContain('<h1>Revised checkout</h1>');
+      expect(fs.readFileSync(path.join(APPS_ROOT(), original.id, 'index.html'), 'utf8')).toBe(expectedEntry);
+
+      const copy = await saveApplication(scope, { ...input, mode: 'new' });
+      expect(copy).toMatchObject({ ok: true, action: 'created', app: { title: 'Equipment checkout' } });
+      if (!copy.ok || copy.status !== 'saved') throw new Error('New copy unavailable');
+      expect(copy.app.id).not.toBe(original.id);
+    },
+  );
+
   it('saves a legacy artifact without host metadata and remembers its destination', async () => {
     const {savedApps}=await mods();
     const artifactId=await makeArtifact('Legacy');
