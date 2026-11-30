@@ -437,11 +437,11 @@ test.describe('library and global search', () => {
     await expect(page.locator('#contexts-viewer-body')).toContainText('Global original');
   });
 
-  test('uploads, previews, renames, persists, and deletes a Library file', async ({ orkas }) => {
+  test('uploads, previews, changes filename capitalization, persists, and deletes a Library file', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
     const originalName = 'E2E Library 中文.md';
-    const renamedName = 'E2E Library renamed.md';
+    const renamedName = 'e2e library 中文.md';
     const source = orkas.createFixtureFile(originalName, '# Library E2E\n\nUnique library preview body.\n');
     await orkas.selectFilesOnNextDialog([source]);
 
@@ -471,11 +471,14 @@ test.describe('library and global search', () => {
     await renameInput.press('Enter');
     row = page.locator(`.ctx-tree-wrap[data-path="${renamedName}"]`);
     await expect(row).toBeVisible();
+    await expect(page.locator(`.ctx-tree-wrap[data-path="${originalName}"]`)).toHaveCount(0);
 
     const relaunchedPage = await orkas.relaunch();
     await openSidebarEntry(relaunchedPage, '#contexts-btn');
     row = relaunchedPage.locator(`.ctx-tree-wrap[data-path="${renamedName}"]`);
     await expect(row).toBeVisible();
+    await row.locator(':scope > .skill-tree-node').click();
+    await expect(relaunchedPage.locator('#contexts-viewer-body')).toContainText('Unique library preview body.');
     await row.hover();
     await row.locator('[data-menu]').click();
     await relaunchedPage.locator('#ctx-row-menu .ctx-row-menu-item[data-action="delete"]').click();

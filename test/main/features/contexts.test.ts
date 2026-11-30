@@ -517,6 +517,18 @@ describe('contexts › deleteContextTarget', () => {
 });
 
 describe('contexts › renameContextEntry', () => {
+  it('updates the spelling of an existing filename without losing its bytes', async () => {
+    writeFile('Report.md', '# body');
+    const c = await loadContexts();
+    expect(c.renameContextEntry('Report.md', 'report.md').ok).toBe(true);
+    expect(fs.readdirSync(ctxRoot()).filter(name => name.toLowerCase() === 'report.md')).toEqual(['report.md']);
+    expect(fs.readFileSync(path.join(ctxRoot(), 'report.md'), 'utf8')).toBe('# body');
+    expect(kbEnqueueCalls).toEqual(expect.arrayContaining([
+      { userId: TEST_UID, relPath: 'Report.md', op: 'delete' },
+      { userId: TEST_UID, relPath: 'report.md', op: 'upsert' },
+    ]));
+  });
+
   it('renames a file and re-enqueues under new path', async () => {
     writeFile('old.md', '# body');
     const c = await loadContexts();
@@ -549,6 +561,8 @@ describe('contexts › renameContextEntry', () => {
     const c = await loadContexts();
     const r = c.renameContextEntry('a.md', 'b.md');
     expect(r.ok).toBe(false);
+    expect(fs.readFileSync(path.join(ctxRoot(), 'a.md'), 'utf8')).toBe('a');
+    expect(fs.readFileSync(path.join(ctxRoot(), 'b.md'), 'utf8')).toBe('b');
   });
 
   it('moves a folder recursively and rejects moving it into itself', async () => {
