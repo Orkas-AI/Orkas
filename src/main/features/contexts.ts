@@ -24,6 +24,7 @@
 
 import { readTextPreview } from '../util/text-preview';
 import { isPathAllowed, resolveSandboxRoot } from '../util/path-sandbox';
+import { isSameFileWithDifferentCase } from '../util/user-file-fs';
 import { writeBytesAtomicSync, writeTextAtomicSync } from '../storage';
 import { fileFailureKind } from '../util/app-error';
 import type { BeforeLocalEntryDelete } from '../util/file-import';
@@ -853,7 +854,9 @@ export function renameContextEntry(
     dst = resolvePath(dstRel, { userId });
   }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(dst)) return { ok: false, error: 'destination already exists' };
+  if (fs.existsSync(dst) && !isSameFileWithDifferentCase(src, dst)) {
+    return { ok: false, error: 'destination already exists' };
+  }
   let srcStat: fs.Stats;
   try {
     srcStat = fs.statSync(src);
