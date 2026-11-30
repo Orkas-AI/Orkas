@@ -1285,6 +1285,52 @@ test('updates the original untyped app from preview without resolving its displa
   await orkas.closePreview(preview);
 });
 
+test('keeps a renamed app title when an older draft saves updated HTML', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const entry = orkas.createWorkspaceFile('equipment-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Original checkout</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry });
+  expect(original.ok).toBe(true);
+  const edit = await orkas.invoke<any>('savedApps.openForEditing', { appId: original.id });
+  expect(edit.ok).toBe(true);
+  await openSidebarEntry(page, '#apps-btn');
+  const card = page.locator(`.app-card[data-app-id="${original.id}"]`);
+  await card.hover();
+  await card.locator('[data-app-more]').click();
+  await page.locator('.app-row-menu [data-action="rename"]').click();
+  const prompt = page.locator('.ui-dialog-overlay:visible');
+  await prompt.locator('.ui-dialog-input').fill('Volunteer equipment');
+  await prompt.locator('[data-act="ok"]').click();
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+
+  const revisedEntry = orkas.createWorkspaceFile('revised-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Updated checkout</h1>');
+  const result = await orkas.electronApp!.evaluate(async (_, args) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const userId = load(args.root + '/users.ts').getActiveUserId();
+    const { saveApplication } = load(args.root + '/app_save.ts');
+    const scope = { userId, cid: args.cid, workspace: args.workspace, roots: [args.workspace], isActive: () => true };
+    const inspected = await saveApplication(scope, { action: 'inspect', path: args.entry });
+    if (!inspected.ok) throw new Error('App inspection failed: ' + inspected.code);
+    if (inspected.status !== 'ready' || !inspected.target) throw new Error('App edit target unavailable');
+    const saved = await saveApplication(scope, {
+      path: args.entry, mode: 'update', app_id: inspected.target.app_id, expected_revision: inspected.target.revision,
+    });
+    return { inspected: inspected.target.title, saved };
+  }, { root: path.resolve(__dirname, '../../src/main/features'), cid: edit.conversation.conversation_id,
+    entry: revisedEntry, workspace: path.dirname(path.dirname(revisedEntry)) });
+  expect(result).toMatchObject({
+    inspected: 'Volunteer equipment', saved: { ok: true, action: 'updated', app: { id: original.id, title: 'Volunteer equipment' } },
+  });
+  await page.evaluate(() => (window as any).loadSavedApps(true, { localOnly: true }));
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+  const preview = await orkas.openPreview(() => card.click());
+  await expect(preview.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Updated checkout' })).toBeVisible();
+  await orkas.closePreview(preview);
+  await page.screenshot({ path: testInfo.outputPath('edited-app-keeps-title.png') });
+  expect(orkas.modelRequests).toHaveLength(0);
+});
+
 test('renames, opens and updates the same app through a detached file preview', async ({ orkas }, testInfo) => {
   const page = orkas.page!;
   const entry = orkas.createWorkspaceFile('local-network/index.html', '<h1>Original local source</h1>');

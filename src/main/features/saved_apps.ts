@@ -576,8 +576,11 @@ async function findSaveTarget<T extends AppType | undefined>(
   }
   const edit = cid ? readEditTarget(uid, cid) : null;
   if (edit) {
-    const target = { ...edit, appType: await resolveType(edit.appId, edit.appType) };
-    if (isRealSavedAppDirectory(savedAppDir(uid, edit.appId), 'app_save_binding_unavailable')) return target;
+    const dir = savedAppDir(uid, edit.appId);
+    if (isRealSavedAppDirectory(dir, 'app_save_binding_unavailable')) {
+      const title = sanitiseTitle(readMeta(dir).title);
+      return { ...edit, title, appType: await resolveType(edit.appId, edit.appType) };
+    }
     if (requireExisting) throw new Error('app_edit_target_missing');
     return null;
   }
@@ -685,7 +688,6 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
   mode = context ? 'update' : 'new';
   const entry = source && context && !source.explicitEntry
     ? normaliseEntryRel(readMeta(savedAppDir(userId,context.appId)).entry) : source?.entry ?? 'index.html';
-  if(source&&context&&!source.explicitEntry&&!source.explicitTitle)title=context.title;
 
   let appId = '';
   let destDir = '';
@@ -742,6 +744,7 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
     }
     const previousMeta = context ? readMeta(savedAppDir(userId,context.appId))
       : editContext ? readMeta(path.join(editContextDir(userId,cid),'snapshot')) : undefined;
+    if (context && !source?.explicitTitle) title = sanitiseTitle(previousMeta?.title);
     const origin = editContext && isBuiltinAppId(editContext.appId)
       ? {id:editContext.appId,version:String(readMeta(path.join(editContextDir(userId,cid),'snapshot')).version || '')} : previousMeta?.builtinOrigin;
     const meta: SavedAppMeta = {
