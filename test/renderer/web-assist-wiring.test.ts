@@ -419,7 +419,7 @@ describe('Web Assist renderer wiring', () => {
     const focus = vi.fn();
     const attributes: Record<string, string> = {};
     const expandBtn = {
-      innerHTML: '', title: '', focus,
+      innerHTML: '', focus,
       querySelector: () => span,
       setAttribute: (name: string, value: string) => { attributes[name] = value; },
     };
@@ -444,7 +444,8 @@ describe('Web Assist renderer wiring', () => {
     expect(classes.has('is-web-assist-expanded')).toBe(true);
     expect(background.inert).toBe(true);
     expect(alreadyInert.inert).toBe(true);
-    expect([span.textContent, expandBtn.title, attributes['aria-pressed']])
+    // The accessible name also supplies the visible button hint.
+    expect([span.textContent, attributes['aria-label'], attributes['aria-pressed']])
       .toEqual(['Exit full screen', 'Exit full screen', 'true']);
     // The page is placed by rectangle, so the native view must follow.
     expect(scheduleLayout).toHaveBeenCalledOnce();
@@ -473,6 +474,7 @@ describe('Web Assist renderer wiring', () => {
     }
 
     expect(span.textContent).toBe('Full screen');
+    expect(attributes['aria-label']).toBe('Full screen');
     expect(attributes['aria-pressed']).toBe('false');
     expect(focus).not.toHaveBeenCalled();
     context.setExpanded(true);

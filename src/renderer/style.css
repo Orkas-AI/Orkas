@@ -8204,14 +8204,11 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
 .chat-file-viewer-actions > button[data-tooltip] {
   position: relative;
 }
+.web-assist-button-tooltip,
 .chat-file-viewer-actions > button[data-tooltip]::after {
-  content: attr(data-tooltip);
   position: absolute;
-  top: calc(100% + 7px);
-  right: 0;
   --orkas-ui-layer: chrome;
   z-index: 20;
-  max-width: 180px;
   padding: 5px 8px;
   border-radius: 6px;
   background: rgba(15, 23, 42, 0.94);
@@ -8219,10 +8216,21 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
   font-size: 12px;
   font-weight: 500;
   line-height: 1.25;
-  white-space: nowrap;
   box-shadow: 0 6px 16px rgba(15, 23, 42, 0.22);
-  opacity: 0;
   pointer-events: none;
+}
+.web-assist-button-tooltip {
+  width: max-content;
+  max-width: min(300px, calc(100% - 16px));
+  overflow-wrap: anywhere;
+}
+.chat-file-viewer-actions > button[data-tooltip]::after {
+  content: attr(data-tooltip);
+  top: calc(100% + 7px);
+  right: 0;
+  max-width: 180px;
+  white-space: nowrap;
+  opacity: 0;
   transform: translateY(-2px);
   transition: opacity 100ms ease, transform 100ms ease;
 }
