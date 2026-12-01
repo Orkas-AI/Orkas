@@ -497,6 +497,61 @@ test('an accepted delayed send preserves a newer identical draft and a switched 
   } finally { await app.dispose(); }
 });
 
+test('a rejected background send does not mix its text with a newer attachment-only draft', async ({}, info) => {
+  const app = new OrkasTestApp(info, { modelStub: true });
+  try {
+    await app.launch();
+    const first = await app.invoke<any>('conversations.create', { title: 'Draft attachment A' });
+    const other = await app.invoke<any>('conversations.create', { title: 'Draft attachment B' });
+    const cid = first.conversation.conversation_id;
+    const page = app.page!;
+    await page.evaluate(async target => {
+      const w = window as any;
+      await w.loadConversations();
+      w.setView('conversation', target);
+      const apiFetch = w.apiFetch;
+      w.apiFetch = async (endpoint: string, options: unknown) => {
+        if (endpoint !== `/api/conversations/${target}/send/stream`) return apiFetch(endpoint, options);
+        await new Promise<void>(resolve => { w.releaseRejectedSend = resolve; });
+        return new Response('data: {"type":"error","admission_rejected":true}\n\n');
+      };
+    }, cid);
+    const input = page.locator('#chat-input');
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment A');
+    await input.fill('Summarize the January report');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.rejectedSend = w.handleChatSubmit();
+    });
+    await page.waitForFunction(() => !!(window as any).releaseRejectedSend);
+    await expect(input).toBeEmpty();
+
+    const fileName = 'february-report.txt';
+    const attachment = page.locator('#chat-attachments .chat-attach-chip', { hasText: fileName });
+    await app.selectFilesOnNextDialog([app.createFixtureFile(fileName, 'New February draft')]);
+    await page.locator('#chat-attach-btn').click();
+    await expect(attachment).toBeVisible();
+    await expect(attachment).not.toHaveClass(/\bis-uploading\b/);
+
+    await page.evaluate(target => (window as any).setView('conversation', target), other.conversation.conversation_id);
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment B');
+    await input.fill('Independent draft in B');
+    const rejected = await page.evaluate(() => {
+      const w = window as any;
+      w.releaseRejectedSend();
+      return w.rejectedSend;
+    });
+    expect(rejected).toMatchObject({ sendStatus: 'rejected' });
+    await expect(input).toHaveText('Independent draft in B');
+
+    await page.evaluate(target => (window as any).setView('conversation', target), cid);
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment A');
+    await expect(attachment).toBeVisible();
+    await expect(input).toHaveText('');
+    expect(app.modelRequests).toHaveLength(0);
+  } finally { await app.dispose(); }
+});
+
 test('new-chat preflight failure keeps the draft; successful retry leaves later input intact', async ({}, info) => {
   test.setTimeout(120_000);
   const app = new OrkasTestApp(info, { modelStub: true });
