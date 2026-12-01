@@ -576,10 +576,11 @@ async function findSaveTarget<T extends AppType | undefined>(
   }
   const edit = cid ? readEditTarget(uid, cid) : null;
   if (edit) {
+    const appType = await resolveType(edit.appId, edit.appType);
     const dir = savedAppDir(uid, edit.appId);
     if (isRealSavedAppDirectory(dir, 'app_save_binding_unavailable')) {
       const title = sanitiseTitle(readMeta(dir).title);
-      return { ...edit, title, appType: await resolveType(edit.appId, edit.appType) };
+      return { ...edit, title, appType };
     }
     if (requireExisting) throw new Error('app_edit_target_missing');
     return null;
