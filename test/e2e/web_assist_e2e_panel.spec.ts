@@ -1405,6 +1405,74 @@ test('full-screen task browser keeps keyboard focus out of covered controls and 
   await expect(page.locator('#sidebar-search-btn')).toBeFocused();
 });
 
+test('browser button hints stay clear of the native page and follow keyboard focus', async ({ orkas }, testInfo) => {
+  const server = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<title>Browser hints fixture</title><h1>Browser hints fixture</h1>');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: 'Browser button hints' },
+    );
+    await page.evaluate(async cid => {
+      await (window as any).setLang('en');
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', cid);
+      (window as any).ConversationInfo.openAndSetTab('browser', cid);
+    }, conversation.conversation_id);
+    const shell = page.locator('.web-assist-shell');
+    const hint = shell.locator('.web-assist-button-tooltip');
+    const action = (name: string) => shell.locator(`[data-act="${name}"]`);
+    const address = shell.locator('.web-assist-address-input');
+    const nativeBounds = () => orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView }) =>
+      BrowserWindow.getAllWindows()[0].contentView.children
+        .find(view => view instanceof WebContentsView && view.getVisible())?.getBounds(),
+    );
+    await expect(shell).toBeVisible();
+    await address.fill(`http://127.0.0.1:${(server.address() as { port: number }).port}/`);
+    await address.press('Enter');
+    await expect(shell.locator('.web-assist-tab-title')).toHaveText('Browser hints fixture');
+    await expect.poll(nativeBounds).toBeTruthy();
+
+    for (const [name, copy] of [
+      ['add', 'New tab'], ['activity', 'Activity'], ['reload', 'Reload'], ['permissions', 'Reset site permissions'],
+    ]) {
+      await action(name).hover();
+      await expect(hint).toHaveText(copy, { timeout: 2000 });
+      await expect(hint).toBeVisible();
+      const bounds = await nativeBounds();
+      expect(bounds).toBeTruthy();
+      const box = (await hint.boundingBox())!;
+      expect(box.y + box.height).toBeLessThanOrEqual(bounds!.y);
+    }
+    await page.screenshot({ path: testInfo.outputPath('browser-button-hint-en.png') });
+    await address.hover();
+    await expect(hint).toBeHidden();
+
+    await page.setViewportSize({ width: 880, height: 720 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await address.focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(action('reload')).toBeFocused();
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText('刷新');
+    const box = (await hint.boundingBox())!;
+    const panel = (await shell.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(panel.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(panel.x + panel.width);
+    await page.screenshot({ path: testInfo.outputPath('browser-button-hint-zh.png') });
+    await page.keyboard.press('Escape');
+    await expect(hint).toBeHidden();
+  } finally {
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test('task-details browser supports tabs, address navigation, resizing, and view recovery', async ({ orkas }, testInfo) => {
   const server = createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html');

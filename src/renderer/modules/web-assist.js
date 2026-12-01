@@ -70,9 +70,56 @@
 
   function setButtonCopy(button, key, fallback) {
     if (!button) return;
-    const value = label(key, fallback);
-    button.title = value;
-    button.setAttribute('aria-label', value);
+    button.setAttribute('aria-label', label(key, fallback));
+  }
+
+  function bindButtonTooltip(root) {
+    const tooltip = root.querySelector('.web-assist-button-tooltip');
+    const page = root.querySelector('.web-assist-page');
+    const controls = '.web-assist-tabbar button[aria-label], .web-assist-toolbar button[aria-label]';
+    let trigger = null;
+
+    function show(button) {
+      const bounds = root.contains(button) ? button.getBoundingClientRect() : null;
+      const copy = bounds?.width && bounds.height ? button.getAttribute('aria-label') : '';
+      trigger = copy ? button : null;
+      tooltip.hidden = !trigger;
+      if (!trigger) return;
+
+      tooltip.textContent = copy;
+      const chrome = root.getBoundingClientRect();
+      const width = tooltip.offsetWidth;
+      const height = tooltip.offsetHeight;
+      const bottom = page.getBoundingClientRect().top - chrome.top;
+      if (height > bottom) {
+        tooltip.hidden = true;
+        return;
+      }
+      const centered = bounds.left - chrome.left + (bounds.width - width) / 2;
+      const offset = trigger.closest('.web-assist-tabbar')
+        ? bounds.bottom + 4 : bounds.top - height - 4;
+      tooltip.style.left = `${Math.max(8, Math.min(centered, root.clientWidth - width - 8))}px`;
+      tooltip.style.top = `${Math.max(0, Math.min(offset - chrome.top, bottom - height))}px`;
+    }
+
+    root.addEventListener('pointerover', event => {
+      if (event.pointerType === 'touch') return;
+      const button = event.target.closest(controls);
+      if (button && !button.contains(event.relatedTarget)) show(button);
+    });
+    root.addEventListener('pointerout', event => {
+      if (trigger?.contains(event.target) && !trigger.contains(event.relatedTarget)) show(null);
+    });
+    root.addEventListener('focusin', event => {
+      if (event.target.matches(controls) && event.target.matches(':focus-visible')) show(event.target);
+    });
+    root.addEventListener('focusout', event => { if (event.target === trigger) show(null); });
+    root.addEventListener('click', () => show(null), true);
+    root.addEventListener('scroll', () => show(null), true);
+    root.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) show(null);
+    });
+    return () => { if (trigger) show(trigger); };
   }
 
   function tabsForConversation() {
@@ -271,8 +318,10 @@
         <span class="web-assist-empty-hint"></span>
       </div>
       <div class="web-assist-native-host"></div>
-      </div>`;
+      </div>
+      <div class="web-assist-button-tooltip" aria-hidden="true" hidden></div>`;
     panel.appendChild(shell);
+    const refreshTooltip = bindButtonTooltip(shell);
 
     host = shell.querySelector('.web-assist-native-host');
     tabsEl = shell.querySelector('.web-assist-tabs');
@@ -379,11 +428,15 @@
     });
     window.addEventListener('resize', scheduleLayout);
     window.addEventListener('resize', scheduleActivityMeasurement);
-    window.addEventListener('i18n-change', refreshCopy);
+    window.addEventListener('i18n-change', event => {
+      refreshCopy(event);
+      refreshTooltip();
+    });
     if (typeof ResizeObserver === 'function') {
       resizeObserver = new ResizeObserver(() => {
         scheduleLayout();
         scheduleActivityMeasurement();
+        refreshTooltip();
       });
       resizeObserver.observe(panel);
       resizeObserver.observe(host);
@@ -420,9 +473,13 @@
     pageDialogEl.querySelector('strong').textContent = label('web_assist.title', 'Browser');
     pageDialogEl.querySelector('[data-act="cancel-dialog"]').textContent = label('common.cancel', 'Cancel');
     pageDialogEl.querySelector('[data-act="accept-dialog"]').textContent = label('common.confirm', 'Confirm');
-    activityBtn.querySelector('span').textContent = label('web_assist.activity', 'Activity');
-    shell.querySelector('#web-assist-activity-title').textContent = label('web_assist.activity', 'Activity');
-    setButtonCopy(shell.querySelector('[data-act="close-activity"]'), 'web_assist.activity_close', 'Close activity');
+    const activityCopy = label('web_assist.activity', 'Activity');
+    activityBtn.querySelector('span').textContent = activityCopy;
+    activityBtn.setAttribute('aria-label', activityCopy);
+    shell.querySelector('#web-assist-activity-title').textContent = activityCopy;
+    const closeActivity = shell.querySelector('[data-act="close-activity"]');
+    setButtonCopy(closeActivity, 'web_assist.activity_close', 'Close activity');
+    closeActivity.title = closeActivity.getAttribute('aria-label');
     refreshExpandCopy();
     if (!activityEl.hidden) renderActivity();
     renderState(currentState);
@@ -835,7 +892,7 @@
     // Markup comes from the trusted icon set, never from page-controlled text.
     expandBtn.innerHTML = `${icon(expanded ? 'minimize' : 'maximize')}<span></span>`;
     expandBtn.querySelector('span').textContent = text;
-    expandBtn.title = text;
+    expandBtn.setAttribute('aria-label', text);
     expandBtn.setAttribute('aria-pressed', String(expanded));
   }
 
