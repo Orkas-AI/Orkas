@@ -196,9 +196,32 @@ describe('composer restore after a user stop', () => {
     expect(context._restoreSentComposerSnapshot('conv-a')).toBe(false);
   });
 
+  it.each([
+    { active: true, pending: false },
+    { active: false, pending: false },
+    { active: true, pending: true },
+    { active: false, pending: true },
+  ])('keeps a newer file-only draft (active=$active, pending=$pending)', ({ active, pending }) => {
+    const { context, input, stored, attachmentsByCid } = loadQueueDraft();
+    const target = 'conv-a';
+    context.currentCid = active ? target : 'conv-b';
+    input.value = active ? '' : 'another task draft';
+    const newerAttachments = pending ? [] : [{ name: 'new-brief.png', status: 'ready' }];
+    attachmentsByCid.set(target, newerAttachments);
+    context._chatAttachHasPendingWork = (cid: string) => cid === target && pending;
+    context._rememberSentComposerSnapshot(target, AUTHORED);
+
+    expect(context._restoreSentComposerSnapshot(target)).toBe(false);
+    expect(input.value).toBe(active ? '' : 'another task draft');
+    expect(stored.has('draft:conv-a')).toBe(false);
+    expect(attachmentsByCid.get(target)).toEqual(newerAttachments);
+  });
+
   it('writes a draft instead of painting a conversation that is not open', () => {
     const { context, input, stored, attachmentsByCid } = loadQueueDraft();
     context.currentCid = 'conv-open';
+    attachmentsByCid.set('conv-open', [{ name: 'other-task-notes.md', status: 'ready' }]);
+    context._chatAttachHasPendingWork = (cid: string) => cid === 'conv-open';
 
     context._rememberSentComposerSnapshot('conv-background', AUTHORED);
     expect(context._restoreSentComposerSnapshot('conv-background')).toBe(true);

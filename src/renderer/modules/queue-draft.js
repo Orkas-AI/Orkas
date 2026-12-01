@@ -279,6 +279,9 @@ function _clearSentComposerSnapshot(cid) {
  *  restoring the interrupted message. */
 function _composerHoldsUnsentInput(cid) {
   if (!cid || _isQueueItemEditing(cid)) return true;
+  // Attachment state is owned by the conversation even when its editor is hidden.
+  if (typeof _chatAttachList === 'function' && _chatAttachList(cid).length) return true;
+  if (typeof _chatAttachHasPendingWork === 'function' && _chatAttachHasPendingWork(cid)) return true;
   if (cid !== currentCid) {
     const draft = _readDraftData(cid);
     return !!(String(draft.text || '').trim()
@@ -287,7 +290,6 @@ function _composerHoldsUnsentInput(cid) {
   const input = document.getElementById('chat-input');
   if (input && String(composerText(input) || '').trim()) return true;
   if (typeof _getQuotes === 'function' && _getQuotes(cid).length) return true;
-  if (typeof _chatAttachList === 'function' && _chatAttachList(cid).length) return true;
   return false;
 }
 
