@@ -2288,7 +2288,7 @@ describe('group_chat bus integration › browser task lifetime', () => {
 });
 
 describe('group_chat bus integration › failure taxonomy', () => {
-  it('records a post-tool empty-answer failure without inventing reply text and recovers on user retry', async () => {
+  it.each(['', '\n \t'])('records post-tool terminal text %j as an empty-answer failure and recovers on user retry', async terminalText => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -2305,7 +2305,7 @@ describe('group_chat bus integration › failure taxonomy', () => {
       yield { type: 'thinking', phase: 'start', chars: 0 };
       yield { type: 'thinking', phase: 'progress', chars: 16, text: 'Analysis pending' };
       yield { type: 'thinking', phase: 'end', chars: 16 };
-      yield { type: 'done', result: { text: '', meta: { error: null } } };
+      yield { type: 'done', result: { text: terminalText, meta: { error: null } } };
     }
     const mapped = [];
     for await (const event of mapCoreAgentEvents(modelEvents(), { nowMs: () => 0, failureTrackingScope: {} })) mapped.push(event);
