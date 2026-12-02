@@ -20,6 +20,7 @@ let _agentSkillNameLoadInFlight = null;
 let _agentDetailReturnTarget = null; // { view, id? } — page that opened the detail
 const _agentCliRuntimeOptionsCache = new Map();
 const _agentCliRuntimeOptionsInFlight = new Map();
+const _agentCliRuntimeSlotKeys = new WeakMap();
 const _agentCliRuntimeSnapshots = new Map();
 const _COMMANDER_AGENT_ID = 'commander';
 let _commanderAgentMemoryEntries = [];
@@ -2172,7 +2173,11 @@ async function _renderAgentDetailRuntime(agent) {
 }
 
 function _agentCliRuntimeOptionsKey(agent) {
-  return `${String(agent?.agent_id || '')}::${String(agent?.runtime?.cli || '')}`;
+  const runtime = agent?.runtime;
+  const key = `${String(agent?.agent_id || '')}::${String(runtime?.cli || '')}`;
+  return runtime?.cli === 'hermes'
+    ? `${key}::${JSON.stringify(runtime.custom_args || [])}`
+    : key;
 }
 
 function _loadAgentCliRuntimeOptions(agent, { force = false } = {}) {
@@ -2189,7 +2194,7 @@ function _loadAgentCliRuntimeOptions(agent, { force = false } = {}) {
     const hasFreshModels = Array.isArray(options.models) && options.models.length > 0;
     // A transient refresh failure must not blank a useful cached list. Ready
     // responses and partial responses carrying a real catalog still replace it.
-    if (!previous || options.status === 'ready' || hasFreshModels) {
+    if (!previous || agent.runtime?.cli === 'hermes' || options.status === 'ready' || hasFreshModels) {
       _agentCliRuntimeOptionsCache.set(cacheKey, options);
     }
     return _agentCliRuntimeOptionsCache.get(cacheKey) || options;
@@ -2210,13 +2215,13 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
   if (agent.runtime?.kind !== 'cli') {
     section.style.display = 'none';
     slot.innerHTML = '';
-    delete slot.dataset.runtimeKey;
+    _agentCliRuntimeSlotKeys.delete(slot);
     return;
   }
   section.style.display = '';
   slot.dataset.agentId = agent.agent_id;
   const cacheKey = _agentCliRuntimeOptionsKey(agent);
-  slot.dataset.runtimeKey = cacheKey;
+  _agentCliRuntimeSlotKeys.set(slot, cacheKey);
   _agentCliRuntimeSnapshots.set(cacheKey, agent);
   const cachedInfo = _agentCliRuntimeOptionsCache.get(cacheKey);
   if (!cachedInfo) {
@@ -2230,7 +2235,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
     if (refresh && !cacheOnly) {
       void _loadAgentCliRuntimeOptions(agent, { force: true }).then((nextInfo) => {
         if (nextInfo === cachedInfo) return;
-        if (_selectedAgent?.id !== agent.agent_id || slot.dataset.runtimeKey !== cacheKey) return;
+        if (_selectedAgent?.id !== agent.agent_id || _agentCliRuntimeSlotKeys.get(slot) !== cacheKey) return;
         const latestAgent = _agentCliRuntimeSnapshots.get(cacheKey);
         if (latestAgent) void _renderAgentDetailCliSettings(latestAgent, { cacheOnly: true });
       }).catch((err) => {
@@ -2243,21 +2248,29 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
     try {
       response = { options: await _loadAgentCliRuntimeOptions(agent, { force: refresh }) };
     } catch (err) {
-      if (_selectedAgent?.id !== agent.agent_id || slot.dataset.runtimeKey !== cacheKey) return;
+      if (_selectedAgent?.id !== agent.agent_id || _agentCliRuntimeSlotKeys.get(slot) !== cacheKey) return;
       slot.innerHTML = `<div class="agents-detail-cli-note is-warning">${escapeHtml(t('agents.cli_settings_unavailable'))}</div>`;
       return;
     }
   }
-  if (_selectedAgent?.id !== agent.agent_id || slot.dataset.runtimeKey !== cacheKey) return;
+  if (_selectedAgent?.id !== agent.agent_id || _agentCliRuntimeSlotKeys.get(slot) !== cacheKey) return;
   const info = response?.options || {};
   const CUSTOM_MODEL = '__orkas_custom_model__';
   const CUSTOM_THINKING = '__orkas_custom_thinking__';
   const runtime = agent.runtime || { kind: 'cli', cli: '' };
+  const hermes = runtime.cli === 'hermes';
+  const profile = hermes ? String(info.hermes_profile || '') : '';
+  const profileNames = hermes ? info.hermes_profiles?.names : null;
+  const profileListKnown = Array.isArray(profileNames);
+  const showProfileSelector = profileListKnown && profileNames.length > 1;
+  const profileMissing = profileListKnown && profile && !profileNames.includes(profile);
+  const profileUnavailable = hermes && profile && !profileListKnown;
   const currentModel = String(runtime.model_override || '');
   const currentThinking = String(runtime.thinking_level || '');
   const currentPermission = String(runtime.permission_policy || '');
   const models = Array.isArray(info.models) ? info.models : [];
   const observedModel = info.last_resolved_model && typeof info.last_resolved_model === 'object'
+    && !hermes
     ? info.last_resolved_model
     : null;
   const observedModelForCurrentSelection = observedModel
@@ -2417,7 +2430,11 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
     )}</div>`
     : '';
   slot.innerHTML = `
-    <div class="agents-detail-cli-grid">
+    <div class="agents-detail-cli-grid${showProfileSelector ? ' has-profile-selector' : ''}">
+      ${showProfileSelector ? `<div class="agents-detail-cli-field">
+        <div class="agents-detail-cli-field-label">${escapeHtml(t('agents.cli_profile'))}</div>
+        <div class="ai-select agents-detail-cli-select" data-role="profile"></div>
+      </div>` : ''}
       <div class="agents-detail-cli-field">
         <div class="agents-detail-cli-field-label">${escapeHtml(t('agents.cli_model'))}</div>
         <div class="ai-select agents-detail-cli-select" data-role="model"></div>
@@ -2431,6 +2448,11 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         <div class="ai-select agents-detail-cli-select" data-role="permission"></div>
       </div>`}
     </div>
+    ${profileMissing || profileUnavailable ? `<div class="agents-detail-cli-note is-warning" role="status">
+      ${escapeHtml(t(profileMissing ? 'agents.cli_profile_missing' : 'agents.cli_profile_unavailable', { profile }))}
+      ${canEdit && !showProfileSelector ? `<button type="button" class="btn btn-sm" data-role="profile-reset">${escapeHtml(t('agents.cli_profile_reset'))}</button>` : ''}
+      ${canEdit && profileUnavailable ? `<button type="button" class="btn btn-sm" data-role="profile-retry">${escapeHtml(t('chat.retry_btn'))}</button>` : ''}
+    </div>` : ''}
     ${observedModelNote}
     ${statusNote}`;
 
@@ -2443,7 +2465,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
       trigger.setAttribute('aria-disabled', 'true');
     }
   };
-  const saveRuntime = async (patch) => {
+  const saveRuntime = async (patch, options = {}) => {
     try {
       const nextRuntime = { ...runtime, ...patch };
       if (!nextRuntime.model_override) delete nextRuntime.model_override;
@@ -2461,13 +2483,48 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
       }
       // The write response contains the definition, while detail reads also
       // load saved memory and delivery stats. Refresh only the runtime controls.
-      if (_selectedAgent?.id === agent.agent_id && slot.dataset.runtimeKey === cacheKey) {
-        await _renderAgentDetailCliSettings({ ...agent, runtime: saved.agent.runtime });
+      if (_selectedAgent?.id === agent.agent_id && _agentCliRuntimeSlotKeys.get(slot) === cacheKey) {
+        await _renderAgentDetailCliSettings({ ...agent, runtime: saved.agent.runtime }, options);
       }
     } catch (error) {
       throw error;
     }
   };
+
+  if (hermes) {
+    const profileMount = slot.querySelector('[data-role="profile"]');
+    let profileApi;
+    const saveProfile = async (name) => {
+      slot.inert = true;
+      try {
+        await saveRuntime({ hermes_profile: name }, { refresh: true });
+      } catch (err) {
+        profileApi?.setValue(profile);
+        await uiAlert((err && err.message) || t('agents.update_failed'));
+      } finally {
+        slot.inert = false;
+      }
+    };
+    if (profileMount) {
+      const selectableNames = profileNames.filter(name => name !== info.hermes_profiles.active || name === profile);
+      selectableNames.sort((a, b) => a.localeCompare(b));
+      if (profileMissing) selectableNames.push(profile);
+      profileApi = _aiSelectMount(profileMount, {
+        ariaLabel: t('agents.cli_profile'),
+        options: [
+          { value: '', label: t('agents.cli_default') },
+          ...selectableNames.map(name => ({ value: name, label: name })),
+        ],
+        value: profile,
+        onChange: name => { if (name !== profile) void saveProfile(name); },
+      });
+      disableSelect(profileMount, !canEdit);
+    }
+    slot.querySelector('[data-role="profile-reset"]')?.addEventListener('click', () => void saveProfile(''));
+    slot.querySelector('[data-role="profile-retry"]')?.addEventListener('click', () => {
+      void _renderAgentDetailCliSettings(agent, { refresh: true });
+    });
+  }
 
   const modelMount = slot.querySelector('[data-role="model"]');
   let modelApi;

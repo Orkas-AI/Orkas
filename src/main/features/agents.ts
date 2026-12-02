@@ -54,6 +54,7 @@ import {
   type LocalCliPermissionPolicy,
   type LocalCliType,
 } from './local_agents/registry';
+import { updateHermesProfileArgs } from './local_agents/hermes-profile';
 import {
   appendEditChatCommentaryProcessItem,
   ensureEditChatRuntimeProcessItem,
@@ -1151,10 +1152,13 @@ function _normalizeRuntime(raw: unknown): AgentRuntime | null {
       && permissionPolicy !== localCliDefaultPermissionPolicy(cli)) {
     out.permission_policy = permissionPolicy;
   }
-  if (Array.isArray(r.custom_args)) {
-    const args = r.custom_args.filter((s): s is string => typeof s === 'string');
-    if (args.length) out.custom_args = args;
-  }
+  const args = Array.isArray(r.custom_args)
+    ? r.custom_args.filter((s): s is string => typeof s === 'string')
+    : [];
+  const customArgs = cli === 'hermes' && typeof r.hermes_profile === 'string'
+    ? updateHermesProfileArgs(args, r.hermes_profile)
+    : args;
+  if (customArgs.length) out.custom_args = customArgs;
   return out;
 }
 
