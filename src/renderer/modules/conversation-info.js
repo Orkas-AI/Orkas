@@ -41,6 +41,8 @@ const ConversationInfo = (() => {
     filesTruncated: false,
     filesCount: 0,
     filesScanSkipped: false,
+    filesConfirmed: false,
+    historyError: '',
     attachments: [],
   };
   const _CI_TEXT_EXTS = new Set([
@@ -262,23 +264,24 @@ const ConversationInfo = (() => {
 
   async function _load(cid) {
     const enc = encodeURIComponent(cid);
-    const [historyData, filesData] = await Promise.all([
+    const [historyResult, fileSnapshot] = await Promise.all([
       _fetchJson(typeof _historyRequestUrl === 'function'
         ? _historyRequestUrl(cid)
-        : `/api/conversations/${enc}/history?limit=10`),
-      _fetchJson(`/api/conversations/${enc}/files`).catch((err) => {
-        _infoLog.warn('file list load failed', { cid, error: err && err.message });
-        return { items: [], root: '', rootExists: false, truncated: false, count: 0, scanSkipped: false };
-      }),
+        : `/api/conversations/${enc}/history?limit=10`).then(
+        data => ({ data, error: '' }),
+        error => ({ data: null, error: (error && error.message) || String(error) }),
+      ),
+      _fetchFileSnapshot(cid),
       _refreshAttachmentInventory(cid),
     ]);
+    const historyData = historyResult.data;
     return {
-      conversation: historyData.conversation || null,
-      history: Array.isArray(historyData.history) ? historyData.history : [],
-      files: Array.isArray(filesData.items) ? filesData.items : [],
-      filesTruncated: filesData.truncated === true,
-      filesCount: Number(filesData.count) || 0,
-      filesScanSkipped: filesData.scanSkipped === true,
+      context: historyData ? {
+        conversation: historyData.conversation || null,
+        history: Array.isArray(historyData.history) ? historyData.history : [],
+      } : null,
+      historyError: historyResult.error,
+      fileSnapshot,
     };
   }
 
@@ -300,17 +303,18 @@ const ConversationInfo = (() => {
     const enc = encodeURIComponent(cid);
     const filesData = await _fetchJson(`/api/conversations/${enc}/files`).catch((err) => {
       _infoLog.warn('file list load failed', { cid, error: err && err.message });
-      return { items: [], root: '', rootExists: false, truncated: false, count: 0, scanSkipped: false };
+      return null;
     });
     // A file-only refresh used to fetch the complete history again just to
     // preserve the existing snapshot. The original panel load already owns
     // that history; generated files are authoritative in the workspace scan.
     // Leave history/conversation untouched in the caller's merge.
     return {
-      files: Array.isArray(filesData.items) ? filesData.items : [],
-      filesTruncated: filesData.truncated === true,
-      filesCount: Number(filesData.count) || 0,
-      filesScanSkipped: filesData.scanSkipped === true,
+      files: Array.isArray(filesData?.items) ? filesData.items : [],
+      filesTruncated: filesData?.truncated === true,
+      filesCount: Number(filesData?.count) || 0,
+      filesScanSkipped: filesData?.scanSkipped === true,
+      filesConfirmed: Array.isArray(filesData?.items),
     };
   }
 
@@ -641,8 +645,10 @@ const ConversationInfo = (() => {
       _refreshTabCounts();
       return;
     }
-    if (_error && !showConfirmedAttachments) {
-      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(_label('conversation_info.load_failed', 'Could not load conversation info', { reason: _error }))}</div>`;
+    const showConfirmedFiles = _activeTab === 'files' && _snapshot.filesConfirmed;
+    const error = _error || (showConfirmedFiles ? '' : _snapshot.historyError);
+    if (error && !showConfirmedAttachments) {
+      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(_label('conversation_info.load_failed', 'Could not load conversation info', { reason: error }))}</div>`;
       _refreshTabCounts();
       return;
     }
@@ -720,19 +726,15 @@ const ConversationInfo = (() => {
       _beginLoading('full', seq);
     }
     try {
-      const snapshot = await _load(target);
+      const { context, historyError, fileSnapshot } = await _load(target);
       if (seq !== _seq || target !== _cid) return;
       _snapshot = {
-        ...snapshot,
-        ...(fileSeq !== _fileSeq ? {
-          files: _snapshot.files,
-          filesTruncated: _snapshot.filesTruncated,
-          filesCount: _snapshot.filesCount,
-          filesScanSkipped: _snapshot.filesScanSkipped,
-        } : {}),
-        attachments: _snapshot.attachments,
+        ..._snapshot,
+        ...context,
+        ...(fileSeq === _fileSeq ? fileSnapshot : {}),
+        historyError,
       };
-      _error = '';
+      if (fileSeq === _fileSeq) _error = '';
     } catch (err) {
       if (seq !== _seq || target !== _cid) return;
       _error = (err && err.message) || String(err);
@@ -812,7 +814,10 @@ const ConversationInfo = (() => {
     _activeTab = saved?.tab || 'files';
     if (_open) window.VideoCanvas?.close();
     _expandedDirectoryPaths.clear();
-    _snapshot = { conversation: null, history: [], files: [], filesTruncated: false, filesCount: 0, filesScanSkipped: false, attachments: [] };
+    _snapshot = {
+      conversation: null, history: [], files: [], filesTruncated: false, filesCount: 0,
+      filesScanSkipped: false, filesConfirmed: false, historyError: '', attachments: [],
+    };
     _error = '';
     _resetLoading();
     _seq++;

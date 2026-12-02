@@ -236,7 +236,38 @@ describe('ConversationInfo files tab', () => {
 
       context.document.querySelectorAll('.conversation-info-tab')[0].onclick();
       await info.refresh('c1');
+      expect(body.innerHTML).toContain('No files yet');
+      expect(body.innerHTML).not.toContain('is-error');
+    });
+  });
+
+  it('shows a new local file while history is unavailable and reports an unconfirmed scan', async () => {
+    const root = '/tmp/report-workspace';
+    const file = (name: string) => ({ name, relPath: name, path: `${root}/${name}`, bytes: 14 });
+    const snapshot = { history: [], historyError: '', files: { ok: true, root, items: [file('original.txt')] } };
+    await renderFilesResult(snapshot, async context => {
+      const info = context.window.ConversationInfo;
+      const body = context.document.getElementById('conversation-info-body');
+      expect(body.innerHTML).toContain('original.txt');
+
+      snapshot.historyError = 'History unavailable';
+      snapshot.files.items = [file('revision.txt')];
+      await info.refresh('c1');
+      expect(body.innerHTML).toContain('revision.txt');
+      expect(body.innerHTML).not.toContain('original.txt');
+      expect(body.innerHTML).not.toContain('is-error');
+
+      snapshot.files.items = [];
+      await info.refresh('c1');
+      expect(body.innerHTML).toContain('No files yet');
+
+      snapshot.files.ok = false;
+      await info.refresh('c1');
       expect(body.innerHTML).toContain('is-error');
+      snapshot.files.ok = true;
+      snapshot.files.items = [file('recovered.txt')];
+      await info.refresh('c1', { silent: true });
+      expect(body.innerHTML).toContain('recovered.txt');
     });
   });
 
@@ -300,7 +331,8 @@ describe('ConversationInfo files tab', () => {
 
       context.document.querySelectorAll('.conversation-info-tab')[0].onclick();
       await info.refresh('c1');
-      expect(body.innerHTML).toContain('is-error');
+      expect(body.innerHTML).toContain('No files yet');
+      expect(body.innerHTML).not.toContain('is-error');
     });
   });
 
