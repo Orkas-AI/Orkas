@@ -1,5 +1,5 @@
 import { composerAccessorSource, composerDraftSource } from './composer-test-source';
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
@@ -68,6 +68,7 @@ function loadConversation(overrides: Record<string, any> = {}, surface = 'PC') {
     escapeHtml,
     t: (key: string) => key,
     currentCid: '',
+    _isProjectSelected: () => true,
     conversations: [],
     pendingConvs: new Map(),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -120,6 +121,22 @@ describe('empty addressed composer requests', () => {
     expect(requests).toBe(0);
     expect(elements[inputId].value).toBe(text);
   });
+});
+
+it('does not send a project draft through the previous project while navigation is still loading', async () => {
+  const modelCheck = vi.fn(() => false);
+  const { context, elements } = loadConversation({
+    _isProjectSelected: (pid: string) => pid === 'p_next',
+    ensureModelConfigured: modelCheck,
+  });
+  vm.runInContext(fs.readFileSync(path.join(rendererRoot, 'modules/project-detail.js'), 'utf8'), context);
+  vm.runInContext("_projectDetailPid = 'p_previous'", context);
+  elements['project-chat-input'] = stubEl({ value: 'Use the current project brief.' });
+
+  await context._submitProjectChat();
+
+  expect(modelCheck).not.toHaveBeenCalled();
+  expect(elements['project-chat-input'].value).toBe('Use the current project brief.');
 });
 
 describe('attachment order continuity across input surfaces', () => {

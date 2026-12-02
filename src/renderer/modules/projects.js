@@ -367,6 +367,9 @@ function _isProjectSelected(pid) {
 function primeProjectDetailShell(pid) {
   _projectSidebarPid = pid;
   _projectSidebarRevealPid = pid;
+  if (typeof _projectChatDraftCid === 'function' && typeof _chatAttachRenderChips === 'function') {
+    _chatAttachRenderChips(_projectChatDraftCid(pid));
+  }
   const project = Array.isArray(_projectsCache)
     ? _projectsCache.find((item) => item && item.project_id === pid)
     : null;

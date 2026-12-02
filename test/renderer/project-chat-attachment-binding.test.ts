@@ -27,6 +27,7 @@ function extractFunction(name: string): string {
 describe('project chat attachment button', () => {
   it('opens the conversation attachment picker for the active project draft', () => {
     let clickHandler: ((event: { stopPropagation: () => void }) => void) | undefined;
+    let selectedProject = 'project-43';
     const pickAndUpload = vi.fn();
     const uploadToLibrary = vi.fn();
     const attachButton = {
@@ -42,6 +43,7 @@ describe('project chat attachment button', () => {
       window: { addEventListener: vi.fn() },
       _projectDetailPid: 'project-42',
       _projectDetailMeta: null,
+      _isProjectSelected: (pid: string) => pid === selectedProject,
       _projectChatDraftCid: (projectId: string) => `projchat-${projectId}`,
       _chatAttachPickAndUpload: pickAndUpload,
       _uploadProjectFilesNative: uploadToLibrary,
@@ -53,6 +55,9 @@ describe('project chat attachment button', () => {
       ._initProjectDetailBindings();
 
     expect(clickHandler).toBeTypeOf('function');
+    clickHandler!({ stopPropagation: vi.fn() });
+    expect(pickAndUpload).not.toHaveBeenCalled();
+    selectedProject = 'project-42';
     clickHandler!({ stopPropagation: vi.fn() });
 
     expect(pickAndUpload).toHaveBeenCalledWith('projchat-project-42', 'picker');

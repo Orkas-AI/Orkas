@@ -782,6 +782,100 @@ test.describe('projects', () => {
     expect(remainingDraft.items).toHaveLength(0);
   });
 
+  test('keeps the displayed and sent attachments scoped to the selected project', async ({ modelOrkas: app }) => {
+    const page = app.page!;
+    const makeProject = async (name: string, file: string) => ({
+      name, file,
+      id: (await app.invoke<{ project: { project_id: string } }>('projects.create', { name })).project.project_id,
+    });
+    const a = await makeProject('Design Review', 'design-review-notes-835.md');
+    const b = await makeProject('Launch Checklist', 'launch-checklist-293.md');
+    const pathA = app.createFixtureFile(a.file, 'Design scope evidence 835.\n');
+    const pathB = app.createFixtureFile(b.file, 'Launch scope evidence 293.\n');
+    const attach = page.locator('#project-chat-attach-btn');
+    const chips = page.locator('#project-chat-attachments .chat-attach-label');
+    const enter = async (project: typeof a) => {
+      await page.locator(`.project-row[data-pid="${project.id}"]`).click();
+      await expect(page.locator('#project-detail-title')).toHaveText(project.name);
+    };
+    const pending = async (project: typeof a) => (await app.invoke<{ items: Array<{ name: string }> }>(
+      'conversations.attachments.list', { cid: `projchat-${project.id}` },
+    )).items.map(item => item.name);
+    await page.evaluate(() => (window as any).loadProjects(true));
+    await enter(b);
+    await app.selectFilesOnNextDialog([pathB]);
+    await attach.click();
+    await expect(chips).toHaveText([b.file]);
+
+    await enter(a);
+    await expect(chips).toHaveCount(0);
+    // Hold the renderer receipt only, after the real import finishes.
+    await app.electronApp!.evaluate(({ ipcMain }, targetCid) => {
+      const channel = 'orkas.invoke';
+      const original = (ipcMain as any)._invokeHandlers.get(channel);
+      if (typeof original !== 'function') throw new Error('Native invoke transport is unavailable');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      (globalThis as any).projectAttachmentReceipt = { release,
+        restore() { release(); ipcMain.removeHandler(channel); ipcMain.handle(channel, original); },
+      };
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, request) => {
+        const response = await original(event, request);
+        if (request?.channel === 'conversations.attachments.pickAndUpload' && request.payload?.cid === targetCid) await gate;
+        return response;
+      });
+    }, `projchat-${a.id}`);
+    try {
+      await app.selectFilesOnNextDialog([pathA]);
+      await attach.click();
+      await expect.poll(() => pending(a)).toEqual([a.file]);
+
+      const deferredProject = await page.evaluateHandle(() => {
+        const w = window as any;
+        const defer = w._deferSidebarNavWork;
+        const state = {
+          pending: null as (() => void) | null,
+          resume() {
+            w._deferSidebarNavWork = defer;
+            state.pending?.();
+          },
+        };
+        w._deferSidebarNavWork = (key: string, load: () => void, delay: number) => {
+          if (key === 'project-tab-load') state.pending = () => defer(key, load, delay);
+          else defer(key, load, delay);
+        };
+        return state;
+      });
+      try {
+        await enter(b);
+        await expect(chips).toHaveText([b.file]);
+        await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'true');
+      } finally {
+        await deferredProject.evaluate(state => state.resume());
+      }
+      await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'false');
+      await app.electronApp!.evaluate(() => (globalThis as any).projectAttachmentReceipt.release());
+      await expect.poll(() => page.evaluate(pid => (window as any)._chatAttachList(`projchat-${pid}`)
+        .filter((item: { status: string }) => item.status === 'ready')
+        .map((item: { name: string }) => item.name), a.id)).toEqual([a.file]);
+      await expect(chips).toHaveText([b.file]);
+
+      app.setModelTextReplies(['Checklist processed.']);
+      await page.locator('#project-chat-input').fill('Use the attached project brief.');
+      await page.locator('#project-chat-send-btn').click();
+      const sent = page.locator('#chat-history .chat-message.user');
+      await expect(sent.locator('.chat-msg-attach .chat-attach-label')).toHaveText([b.file]);
+      await expect(page.locator('#chat-history .chat-message.assistant')).toContainText('Checklist processed.');
+      expect(JSON.stringify(app.modelRequests[0])).toContain(b.file);
+      expect(JSON.stringify(app.modelRequests[0])).not.toContain(a.file);
+      await enter(a);
+      await expect(chips).toHaveText([a.file]);
+    } finally {
+      await app.electronApp!.evaluate(() => (globalThis as any).projectAttachmentReceipt.restore());
+    }
+  });
+
   test('adds a produced file to the owning Project Library and confirms the destination', async ({
     modelOrkas,
   }) => {

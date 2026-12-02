@@ -21,7 +21,10 @@ const markdown = ts.createSourceFile('strip-structural-blocks.js', fs.readFileSy
   ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const markdownSource = markdown.statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === '_splitMarkdownProseCode')
   .map(node => node.getText(markdown)).join('\n');
-const source = [conversationCacheSource, sendSource, markdownSource, fs.readFileSync(path.join(rendererDir, 'modules/project-detail.js'), 'utf8')].join('\n');
+const source = [conversationCacheSource, sendSource, markdownSource,
+  // These isolated project-detail journeys enter the project they exercise.
+  'function _isProjectSelected(pid) { return pid === _projectDetailPid; }',
+  fs.readFileSync(path.join(rendererDir, 'modules/project-detail.js'), 'utf8')].join('\n');
 
 // The editor uploads through the shared renderer base64 helper (utils.js).
 // eslint-disable-next-line @typescript-eslint/no-var-requires
