@@ -6,10 +6,11 @@
  */
 
 import { makeAcpBackend } from './_acp.js';
+import { hermesProfileArgs } from '../hermes-profile.js';
 
 export const hermesBackend = makeAcpBackend({
   logName: 'local-agents:hermes',
-  argv: ['acp'],
+  argv: opts => [...hermesProfileArgs(opts.customArgs), 'acp'],
   clientName: 'orkas',
   cliName: 'Hermes',
   refreshMcpAfterModelSelection: true,

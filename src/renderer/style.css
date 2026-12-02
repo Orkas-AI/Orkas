@@ -16633,6 +16633,9 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
+.agents-detail-cli-grid.has-profile-selector {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
 .agents-detail-cli-field { min-width: 0; }
 .agents-detail-cli-field-label {
   margin-bottom: 5px;
@@ -16650,8 +16653,12 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
   line-height: 1.4;
 }
 .agents-detail-cli-note.is-warning { color: #a16207; }
+@media (max-width: 960px) {
+  .agents-detail-cli-grid.has-profile-selector { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 720px) {
-  .agents-detail-cli-grid { grid-template-columns: 1fr; }
+  .agents-detail-cli-grid,
+  .agents-detail-cli-grid.has-profile-selector { grid-template-columns: 1fr; }
 }
 
 .agents-detail-project-dir { max-width: 100%; }
