@@ -1356,7 +1356,8 @@ export async function* mapCoreAgentEvents(
           // empty value. Keeping deltas accumulated from an earlier tool round
           // can otherwise turn a preamble into a successful final answer when
           // the post-tool round emitted reasoning only.
-          finalText = localizeKnownRunnerText(result.text || '');
+          const terminalText = localizeKnownRunnerText(result.text || '');
+          finalText = terminalText.trim() ? terminalText : '';
           const termination = result.meta.termination;
           if (termination?.status === 'stopped' && termination.summaryIncomplete) {
             // A structured host stop is not an empty provider response. Keep

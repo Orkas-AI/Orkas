@@ -149,7 +149,7 @@ it('keeps provider-call diagnostics internal', async () => {
   ]);
 });
 
-it('does not promote an earlier tool-round preamble when the terminal round has no answer', async () => {
+it.each(['', '\n \t'])('keeps an earlier tool-round preamble as commentary with terminal text %j', async terminalText => {
   const out = await collect([
     { type: 'text_delta', text: "I'll check the source first." },
     { type: 'tool_start', name: 'web_search', id: 'search-1', input: { query: 'docs' } },
@@ -157,7 +157,7 @@ it('does not promote an earlier tool-round preamble when the terminal round has 
     { type: 'thinking', phase: 'start', chars: 0 },
     { type: 'thinking', phase: 'progress', chars: 42, text: 'Preparing the answer' },
     { type: 'thinking', phase: 'end', chars: 42 },
-    { type: 'done', result: { text: '', meta: { error: null } } },
+    { type: 'done', result: { text: terminalText, meta: { error: null } } },
   ], { nowMs: () => 0 });
 
   expect(out).toContainEqual({
@@ -175,9 +175,9 @@ it('does not promote an earlier tool-round preamble when the terminal round has 
   });
 });
 
-it('preserves an empty user-input boundary without a fabricated answer or model failure', async () => {
+it.each(['', '\n'])('preserves a user-input boundary with terminal text %j', async terminalText => {
   const out = await collect([{
-    type: 'done', result: { text: '', meta: {
+    type: 'done', result: { text: terminalText, meta: {
       error: null,
       termination: { status: 'waiting_input', reason: 'user_action_required' },
     } },
@@ -195,11 +195,12 @@ it('does not let a user-input marker hide an explicit model failure', async () =
   expect(out).toContainEqual(expect.objectContaining({ type: 'error', failureKind: 'model' }));
 });
 
-it.each(['en', 'zh'] as const)('accepts a successful textless handoff in %s without inventing a final answer', async (language) => {
+it.each([{ language: 'en', text: '' }, { language: 'zh', text: '\n' }] as const)(
+  'accepts a successful textless handoff in $language without inventing a final answer', async ({ language, text }) => {
   setCurrentLang(language);
   try {
     const out = await collect([{
-      type: 'done', result: { text: '', meta: {
+      type: 'done', result: { text, meta: {
         error: null,
         termination: { status: 'handed_off', reason: 'tool_handoff' },
       } },
@@ -208,6 +209,12 @@ it.each(['en', 'zh'] as const)('accepts a successful textless handoff in %s with
   } finally {
     setCurrentLang('en');
   }
+});
+
+it('preserves final answer formatting around non-whitespace text', async () => {
+  const text = '\n  indented example\n';
+  const out = await collect([{ type: 'done', result: { text, meta: { error: null } } }]);
+  expect(out).toEqual([{ type: 'final', text }]);
 });
 
 it('does not let a handoff marker hide an explicit model failure', async () => {
