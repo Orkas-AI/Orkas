@@ -347,6 +347,58 @@ test('lists nothing for a conversation that has not run, whatever else is in the
   }, cid);
 });
 
+test('opens a current local deliverable when chat history could not refresh', async ({ orkas }, info) => {
+  const page = orkas.page!;
+  const { conversation: { conversation_id: cid } } = await orkas.invoke<{
+    conversation: { conversation_id: string };
+  }>('conversations.create', { title: 'Monthly report delivery' });
+  const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+  mkdirSync(root, { recursive: true });
+  writeFileSync(path.join(root, 'original-report.txt'), 'Original report content.');
+  await page.evaluate(async id => {
+    const win = window as any;
+    await win.setLang('en');
+    await win.loadConversations();
+    await win.setView('conversation', id);
+  }, cid);
+  await page.locator('#conversation-info-toggle').click();
+  const panel = page.locator('#conversation-info-panel');
+  const original = panel.locator('.conversation-info-file', { hasText: 'original-report.txt' });
+  await expect(original).toBeVisible();
+
+  const revisionName = 'revised-monthly-planning-report.txt';
+  writeFileSync(path.join(root, revisionName), 'Current report content.');
+  const inventory = await orkas.invoke<{ items: Array<{ name: string }> }>('conversations.files.list', { cid });
+  expect(inventory.items.map(row => row.name).sort()).toEqual(['original-report.txt', revisionName]);
+  const intercepted = await page.evaluate(async id => {
+    const win = window as any;
+    const originalFetch = win.apiFetch;
+    const history = `/api/conversations/${encodeURIComponent(id)}/history`;
+    let failures = 0;
+    win.apiFetch = (url: string, ...args: unknown[]) => {
+      if (!url.startsWith(history)) return originalFetch(url, ...args);
+      failures += 1;
+      return Promise.resolve({ json: async () => ({ ok: false, error: 'Controlled test history failure' }) });
+    };
+    try { await win.ConversationInfo.refresh(id); }
+    finally { win.apiFetch = originalFetch; }
+    return failures;
+  }, cid);
+  expect(intercepted).toBeGreaterThan(0);
+  const revision = panel.locator('.conversation-info-file', { hasText: revisionName });
+  await expect(original).toBeVisible();
+  await expect(revision).toBeInViewport();
+  await expect(panel.locator('.conversation-info-empty.is-error')).toHaveCount(0);
+  await panel.screenshot({ path: info.outputPath('files-after-history-failure-en.png') });
+  await page.setViewportSize({ width: 800, height: 600 });
+  await page.evaluate(() => (window as any).setLang('zh'));
+  await expect(revision).toBeInViewport();
+  await panel.screenshot({ path: info.outputPath('files-after-history-failure-zh-narrow.png') });
+  const preview = await orkas.openPreview(() => revision.click());
+  await expect(preview.locator('body')).toContainText('Current report content.');
+  await orkas.closePreview(preview);
+});
+
 test('surfaces produced files, outside files, and artifacts for one conversation', async ({ orkas }, testInfo) => {
   const page = orkas.page!;
   const diagnostics = orkas.rendererDiagnosticCheckpoint();
