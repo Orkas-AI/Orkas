@@ -24,13 +24,14 @@ function extractFunction(name: string): string {
   throw new Error(`unterminated ${name}`);
 }
 
-function loadPasteRouter(projectId = '') {
+function loadPasteRouter(projectId = '', selectedProject = projectId) {
   const uploads: Array<{ cid: string; files: unknown; source: string }> = [];
   const autoUploads: Array<{ files: unknown; source: string }> = [];
   const context: any = {
     DRAFT_CID: 'main_chat',
     currentCid: 'conversation-1',
     _projectDetailPid: projectId,
+    _isProjectSelected: (pid: string) => pid === selectedProject,
     _projectChatDraftCid: (pid: string) => `projchat-${pid}`,
     _chatAttachUpload: (cid: string, files: unknown, uploadSource: string) => {
       uploads.push({ cid, files, source: uploadSource });
@@ -111,6 +112,12 @@ describe('chat rich composer attachment paste routing', () => {
   it('does not claim a project paste when there is no active project destination', () => {
     const router = loadPasteRouter();
 
+    expect(router.route('project-chat-input', [{ name: 'clipboard.png' }])).toBe(false);
+    expect(router.uploads).toEqual([]);
+  });
+
+  it('does not paste files into the previous project while the next project loads', () => {
+    const router = loadPasteRouter('project-42', 'project-43');
     expect(router.route('project-chat-input', [{ name: 'clipboard.png' }])).toBe(false);
     expect(router.uploads).toEqual([]);
   });

@@ -4588,7 +4588,7 @@ async function _uploadProjectFilesNative(targetDir = '') {
 }
 
 async function _submitProjectChat() {
-  if (!_projectDetailPid) return;
+  if (!_projectDetailPid || !_isProjectSelected(_projectDetailPid)) return;
   const projectId = _projectDetailPid;
   const input = document.getElementById('project-chat-input');
   const btn = document.getElementById('project-chat-send-btn');
@@ -5223,7 +5223,7 @@ function _initProjectDetailBindings() {
   });
   document.getElementById('project-chat-attach-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (!_projectDetailPid || typeof _chatAttachPickAndUpload !== 'function') return;
+    if (!_projectDetailPid || !_isProjectSelected(_projectDetailPid) || typeof _chatAttachPickAndUpload !== 'function') return;
     _chatAttachPickAndUpload(_projectChatDraftCid(_projectDetailPid), 'picker');
   });
   const projectInput = document.getElementById('project-chat-input');

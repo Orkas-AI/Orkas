@@ -1838,6 +1838,7 @@ function _chatRichUploadPasteFiles(inputId, files) {
   }
   if (inputId === 'project-chat-input'
       && typeof _projectDetailPid !== 'undefined' && _projectDetailPid
+      && _isProjectSelected(_projectDetailPid)
       && typeof _projectChatDraftCid === 'function') {
     _chatAttachUpload(_projectChatDraftCid(_projectDetailPid), files, 'paste');
     return true;
@@ -4683,8 +4684,11 @@ function _chatAttachHostIdFor(cid) {
   if (cid && cid === currentCid) return 'chat-attachments';
   if (typeof cid === 'string' && cid.startsWith('agent-edit-')) return 'agents-chat-attachments';
   if (typeof cid === 'string' && cid.startsWith('skill-edit-')) return 'skills-chat-attachments';
-  // Per-project commander draft pool (KB "ask the commander about this file").
-  if (typeof cid === 'string' && cid.startsWith('projchat-')) return 'project-chat-attachments';
+  // Project drafts share one chip row. An offscreen import updates its draft
+  // without repainting the project the user is currently composing in.
+  if (typeof cid === 'string' && cid.startsWith('projchat-') && _isProjectSelected(cid.slice('projchat-'.length))) {
+    return 'project-chat-attachments';
+  }
   return null;
 }
 
