@@ -3659,6 +3659,25 @@ describe('file-tools › grep_files', () => {
     expect(r.content).not.toContain('b.md');
   });
 
+  it.each([
+    ['ASCII', 'prefix ', 8],
+    ['Chinese', '前言 ', 4],
+    ['emoji', '前言😀', 5],
+    ['a hit beyond the preview limit', '前言😀' + 'a'.repeat(4_200), 4_205],
+  ])('reports the same column for a literal match after %s in a file and its directory', async (_label, prefix, column) => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'columns.txt');
+    fs.writeFileSync(file, 'intro\r\n' + prefix + 'needle\r\n');
+    const grep = getTool(tools, 'grep_files');
+    for (const root of [file, wsDir]) {
+      const result = await run(grep, { root, pattern: 'needle' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content).toContain('1 match(es)');
+      expect(result.content).toContain('complete=true');
+      expect(result.content).toContain(`  :2:${column}  `);
+    }
+  });
+
   it('reports no match inside a single file without claiming an error', async () => {
     const { tools, wsDir } = await buildTools();
     fs.writeFileSync(path.join(wsDir, 'a.md'), 'nothing relevant');

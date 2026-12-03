@@ -75,6 +75,25 @@ describe.runIf(RG_AVAILABLE)('repository search streaming bounds', () => {
     expect(result.hits.map((hit) => hit.line)).toEqual([1, 2, 3, 4, 5]);
   });
 
+  it('converts byte offsets from both text and base64-encoded grep records', async () => {
+    const root = tempRepository();
+    const utf8 = '前言😀'.repeat(1_200) + 'needle';
+    const rawBytes = Buffer.concat([Buffer.from([0xe2, 0x82]), Buffer.from('needle\n')]);
+    fs.writeFileSync(path.join(root, 'utf8.txt'), utf8 + '\n');
+    fs.writeFileSync(path.join(root, 'raw-bytes.txt'), rawBytes);
+    const result = await grepRepository(root, {
+      pattern: 'needle', regex: false, caseSensitive: true, contextLines: 0,
+      maxResults: 5, includeGlobs: [], excludeGlobs: [],
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.scannedBackend).toBe('rg');
+    const columns = Object.fromEntries(result.hits.map(hit => [path.basename(hit.path), hit.column]));
+    expect(columns).toEqual({
+      'utf8.txt': utf8.indexOf('needle') + 1,
+      'raw-bytes.txt': rawBytes.toString('utf8').indexOf('needle') + 1,
+    });
+  });
+
   it('stops repository file listing after one bounded overflow record', async () => {
     const root = tempRepository();
     for (let index = 0; index < 50; index++) {
