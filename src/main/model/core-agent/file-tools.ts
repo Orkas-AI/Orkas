@@ -2129,9 +2129,12 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
         if (code === 'ENOENT' && workingDir && abs === workingDir) {
           return { content: '(empty directory)' };
         }
+        let resultCode = 'E_LIST_FAILED';
+        if (code === 'ENOENT') resultCode = 'E_NOT_FOUND';
+        else if (code === 'ENOTDIR') resultCode = 'E_NOT_DIRECTORY';
         log.warn('list_files failed', { user_id: maskId(opts.userId), path: logPathRef(abs), error: logErrorRef(err) });
         return {
-          content: errText('E_LIST_FAILED', `${displayPath}: ${displayErrorMessage(err, abs, displayPath)}`),
+          content: errText(resultCode, `${displayPath}: ${displayErrorMessage(err, abs, displayPath)}`),
           isError: true,
         };
       }

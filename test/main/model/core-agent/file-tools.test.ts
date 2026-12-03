@@ -379,15 +379,48 @@ describe('file-tools › list_files', () => {
     expect(fs.existsSync(lazyCwd)).toBe(false);
   });
 
-  it('keeps a missing child path as a real error', async () => {
+  it('identifies a missing directory and lets the caller list its parent', async () => {
     const { tools, wsDir } = await buildTools();
+    const tool = getTool(tools, 'list_files');
+    const ctx = { workingDir: wsDir, signal: undefined } as any;
+    fs.mkdirSync(path.join(wsDir, 'existing-child'));
+
+    const result = await tool.execute({ path: 'missing-child' }, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content).toMatch(/^E_NOT_FOUND:.*missing-child/);
+    expect(fs.existsSync(path.join(wsDir, 'missing-child'))).toBe(false);
+
+    const parent = await tool.execute({ path: '.' }, ctx);
+    expect(parent.isError).toBeFalsy();
+    expect(parent.content).toContain('d existing-child');
+  });
+
+  it('identifies a regular file passed as a directory', async () => {
+    const { tools, wsDir } = await buildTools();
+    fs.writeFileSync(path.join(wsDir, 'report.txt'), 'report contents');
+
     const result = await getTool(tools, 'list_files').execute(
-      { path: path.join(wsDir, 'missing-child') },
-      { workingDir: wsDir, signal: undefined } as any,
+      { path: 'report.txt' }, { workingDir: wsDir, signal: undefined } as any,
     );
 
     expect(result.isError).toBe(true);
-    expect(result.content).toContain('E_LIST_FAILED');
+    expect(result.content).toMatch(/^E_NOT_DIRECTORY:.*report\.txt/);
+    expect(result.content).not.toContain('report contents');
+  });
+
+  it('retains the general listing failure for an unexpected filesystem error', async () => {
+    const { tools, wsDir } = await buildTools();
+    const readdir = vi.spyOn(fs.promises, 'readdir').mockRejectedValueOnce(
+      Object.assign(new Error('I/O error'), { code: 'EIO' }),
+    );
+
+    const result = await getTool(tools, 'list_files').execute(
+      { path: '.' }, { workingDir: wsDir, signal: undefined } as any,
+    );
+
+    expect(readdir).toHaveBeenCalledWith(wsDir, { withFileTypes: true });
+    expect(result.isError).toBe(true);
+    expect(result.content).toMatch(/^E_LIST_FAILED:.*I\/O error/);
   });
 });
 
