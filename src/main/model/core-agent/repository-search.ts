@@ -125,6 +125,20 @@ export async function visitRepositoryFiles(
   };
 }
 
+function rgMatchColumn(line: { text?: string; bytes?: string } | undefined, byteOffset: unknown): number {
+  if (typeof byteOffset !== 'number' || !Number.isSafeInteger(byteOffset) || byteOffset <= 0) return 1;
+  if (typeof line?.text === 'string') {
+    // A byte offset bounds the number of UTF-16 units before the match.
+    const prefix = line.text.slice(0, byteOffset);
+    if (!/[^\x00-\x7f]/.test(prefix)) return prefix.length + 1;
+    return Buffer.from(prefix, 'utf8').subarray(0, byteOffset).toString('utf8').length + 1;
+  }
+  if (typeof line?.bytes === 'string') {
+    return Buffer.from(line.bytes, 'base64').subarray(0, byteOffset).toString('utf8').length + 1;
+  }
+  return 1;
+}
+
 export async function grepRepository(
   root: string,
   input: {
@@ -175,7 +189,8 @@ export async function grepRepository(
       try { record = JSON.parse(rawLine); } catch { return false; }
       if (record?.type !== 'match' && record?.type !== 'context') return false;
       const relativePath = record?.data?.path?.text;
-      const text = String(record?.data?.lines?.text ?? '').replace(/\r?\n$/, '').slice(0, 4_000);
+      const sourceLine = record?.data?.lines;
+      const text = String(sourceLine?.text ?? '').replace(/\r?\n$/, '').slice(0, 4_000);
       const line = Number(record?.data?.line_number);
       if (typeof relativePath !== 'string' || !Number.isFinite(line)) return false;
       const absolutePath = path.resolve(root, relativePath);
@@ -192,7 +207,7 @@ export async function grepRepository(
       matches.push({
         path: absolutePath,
         line,
-        column: Number.isFinite(first?.start) ? Number(first.start) + 1 : 1,
+        column: rgMatchColumn(sourceLine, first?.start),
         text,
       });
       return matches.length > input.maxResults;
