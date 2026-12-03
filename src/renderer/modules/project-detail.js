@@ -2486,6 +2486,7 @@ function _bindProjectDriverHint() {
   tooltip.dataset.i18n = 'project.driver.toggle_hint';
   tooltip.hidden = true;
   document.body.appendChild(tooltip);
+  const triggerSelector = `button[aria-describedby~="${tooltip.id}"]`;
   let button = null;
   let pinned = false;
   let leaveTimer;
@@ -2523,7 +2524,7 @@ function _bindProjectDriverHint() {
     }, 100);
   };
   document.addEventListener('mouseover', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor && !anchor.contains(event.relatedTarget)) show(anchor);
     if (tooltip.contains(event.target)) clearTimeout(leaveTimer);
   });
@@ -2531,14 +2532,14 @@ function _bindProjectDriverHint() {
     if (button?.contains(event.target) || tooltip.contains(event.target)) leave();
   });
   document.addEventListener('focusin', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor) show(anchor);
   });
   document.addEventListener('focusout', event => {
     if (button?.contains(event.target)) leave();
   });
   document.addEventListener('click', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor) {
       if (pinned && button === anchor) close();
       else { show(anchor); pinned = true; }
