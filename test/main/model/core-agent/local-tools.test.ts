@@ -2710,6 +2710,29 @@ describe('local-tools › apply_patch › transactional text changes', () => {
     expect(JSON.parse(result.content).files[0]).toMatchObject({ path: source, moved_to: destination });
   });
 
+  it('keeps the shebang on the first line when patching a zero-byte script', async () => {
+    await workspaceOnly();
+    const onFileWritten = vi.fn();
+    const { applyPatch, wsDir } = await buildPatchTool({ onFileWritten });
+    const source = path.join(wsDir, 'example.py');
+    fs.writeFileSync(source, '');
+    const ctx = { workingDir: wsDir, state: { readFileState: new Map() } } as any;
+    const { createFileTools } = await import('../../../../src/main/model/core-agent/file-tools');
+    const read = createFileTools({ userId: UID, cid: CID }).find(tool => tool.name === 'read_files')!;
+    expect((await read.execute({ paths: [{ path: source }], raw_text: true }, ctx)).isError).toBeFalsy();
+
+    const result = await applyPatch.execute({ patch: [
+      '*** Begin Patch', `*** Update File: ${source}`, '@@',
+      '+#!/usr/bin/env python3', '+print("ready")', '*** End of File', '*** End Patch',
+    ].join('\n') }, ctx);
+
+    const expected = '#!/usr/bin/env python3\nprint("ready")';
+    expect(result.isError).toBeFalsy();
+    expect(fs.readFileSync(source)).toEqual(Buffer.from(expected));
+    expect(JSON.parse(result.content).files).toMatchObject([{ path: source, operation: 'update', file_hash: hash(expected) }]);
+    expect(onFileWritten).toHaveBeenCalledExactlyOnceWith(source, { preExisting: true });
+  });
+
   it('preserves CRLF and supports a context-free insertion only at End of File', async () => {
     await allFilesAuto();
     const { applyPatch, wsDir } = await buildPatchTool();
