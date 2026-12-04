@@ -2102,47 +2102,39 @@ function _nextHourlyAt(now: Date, lastRun: Date | null, intervalHours: number): 
   return now.getTime() >= boundary.getTime() ? now : boundary;
 }
 
+function _calendarTimeOnDay(reference: Date, day: number, h: number, m: number): Date {
+  // Resolve the configured local time on the target date so a DST gap on an
+  // intermediate date cannot shift another occurrence.
+  return new Date(reference.getFullYear(), reference.getMonth(), day, h, m, 0, 0);
+}
+
 function _nextDailyAt(now: Date, lastRun: Date | null, h: number, m: number): Date {
-  const today = new Date(now);
-  today.setHours(h, m, 0, 0);
+  const today = _calendarTimeOnDay(now, now.getDate(), h, m);
   if (now.getTime() >= today.getTime()) {
     if (!lastRun || lastRun.getTime() < today.getTime()) return now; // already due
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow;
+    return _calendarTimeOnDay(now, now.getDate() + 1, h, m);
   }
   return today;
 }
 
 function _nextWeeklyAt(now: Date, lastRun: Date | null, weekday: number, h: number, m: number): Date {
-  const today = new Date(now);
-  today.setHours(h, m, 0, 0);
-  if (now.getDay() === weekday) {
-    if (now.getTime() >= today.getTime()) {
-      if (!lastRun || lastRun.getTime() < today.getTime()) return now;
-      const nextWeek = new Date(today);
-      nextWeek.setDate(nextWeek.getDate() + 7);
-      return nextWeek;
-    }
-    return today;
+  const daysAhead = (weekday - now.getDay() + 7) % 7;
+  if (daysAhead > 0) {
+    return _calendarTimeOnDay(now, now.getDate() + daysAhead, h, m);
   }
-  // Days to skip ahead — `(weekday - currentDow + 7) % 7` gives 0 for "today"
-  // which we just handled; substitute 7 when zero so we always project to
-  // the future.
-  let daysAhead = (weekday - now.getDay() + 7) % 7;
-  if (daysAhead === 0) daysAhead = 7;
-  const result = new Date(today);
-  result.setDate(result.getDate() + daysAhead);
-  return result;
+  const today = _calendarTimeOnDay(now, now.getDate(), h, m);
+  if (now.getTime() >= today.getTime()) {
+    if (!lastRun || lastRun.getTime() < today.getTime()) return now;
+    return _calendarTimeOnDay(now, now.getDate() + 7, h, m);
+  }
+  return today;
 }
 
 function _nextMonthlyAt(now: Date, lastRun: Date | null, day: number, h: number, m: number): Date {
   const todayDom = now.getDate();
   const lastDom = _lastDayOfMonth(now);
   const targetDom = Math.min(day, lastDom);  // day=31 → fall back to last day
-  const today = new Date(now);
-  today.setDate(targetDom);
-  today.setHours(h, m, 0, 0);
+  const today = _calendarTimeOnDay(now, targetDom, h, m);
   if (todayDom === targetDom) {
     if (now.getTime() >= today.getTime()) {
       if (!lastRun || lastRun.getTime() < today.getTime()) return now;
@@ -2155,10 +2147,8 @@ function _nextMonthlyAt(now: Date, lastRun: Date | null, day: number, h: number,
 }
 
 function _monthsForwardAt(from: Date, monthsForward: number, day: number, h: number, m: number): Date {
-  const result = new Date(from.getFullYear(), from.getMonth() + monthsForward, 1, h, m, 0, 0);
-  const lastDom = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
-  result.setDate(Math.min(day, lastDom));
-  return result;
+  const first = new Date(from.getFullYear(), from.getMonth() + monthsForward, 1);
+  return _calendarTimeOnDay(first, Math.min(day, _lastDayOfMonth(first)), h, m);
 }
 
 /** Cancel any existing timer for `taskId`. */

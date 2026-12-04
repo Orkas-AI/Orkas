@@ -2958,6 +2958,53 @@ describe('automation › daylight-saving calendar boundaries', () => {
     expect(next.getTime() - now.getTime()).toBe(Number(hours) * 60 * 60 * 1000);
   });
 
+  it('fires the missing daily 02:30 at 03:30, then re-arms at 02:30 even after restoration', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-03-08T06:30:00Z'));
+    const taskId = 'at_18181820';
+    const transitionRun = Date.parse('2026-03-08T07:30:00Z');
+    const nextDayRun = Date.parse('2026-03-09T06:30:00Z');
+    expect((await createTask(TEST_UID, {
+      id: taskId,
+      content: 'Daily briefing',
+      schedule: { type: 'daily', hour: 2, minute: 30 },
+    })).ok).toBe(true);
+    expect(armedDueAtForTest(taskId)).toBe(transitionRun);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 1);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForSchedulerOutcome(() => (armedDueAtForTest(taskId) ?? 0) > transitionRun, 'next daily timer');
+    expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+    expect((await getTask(TEST_UID, taskId))?.last_run_at).toBe('2026-03-08T07:30:00.000Z');
+    expect.soft(armedDueAtForTest(taskId)).toBe(nextDayRun);
+
+    stopScheduler();
+    await rescheduleAllForTest(TEST_UID);
+    expect(armedDueAtForTest(taskId)).toBe(nextDayRun);
+    expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { weekday: 0, expected: '2026-03-15T06:30:00.000Z' },
+    { weekday: 1, expected: '2026-03-09T06:30:00.000Z' },
+  ])('schedules the next weekly 02:30 on weekday $weekday from a spring-forward Sunday', ({ weekday, expected }) => {
+    const now = new Date('2026-03-08T07:30:00Z');
+    const task = makeTask({ type: 'weekly', weekday, hour: 2, minute: 30 }, {
+      last_run_at: weekday === 0 ? now.toISOString() : '2026-03-02T07:30:00.000Z',
+    });
+    expect.soft(nextDueAtForTest(task, now)?.toISOString()).toBe(expected);
+    expect(nextDueAfterRestoreForTest(task, now)?.toISOString()).toBe(expected);
+  });
+
+  it('schedules the monthly 02:30 on the 15th even if the first of that month skips 02:30', () => {
+    process.env.TZ = 'Australia/Sydney';
+    const now = new Date('2023-09-14T16:30:00Z');
+    const task = makeTask({ type: 'monthly', day: 15, hour: 2, minute: 30 }, { last_run_at: now.toISOString() });
+    const expected = '2023-10-14T15:30:00.000Z';
+    expect.soft(nextDueAtForTest(task, now)?.toISOString()).toBe(expected);
+    expect(nextDueAfterRestoreForTest(task, now)?.toISOString()).toBe(expected);
+  });
+
   it('does not execute the repeated 01:30 twice after a fall-back or restoration', () => {
     const task = makeTask({ type: 'daily', hour: 1, minute: 30 }, {
       last_run_at: '2026-11-01T05:30:00.000Z',
