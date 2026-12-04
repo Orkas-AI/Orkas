@@ -26,6 +26,37 @@ function context(workingDir: string): ToolContext {
 }
 
 describe("apply_patch", () => {
+  it.each([
+    { name: "a zero-byte file", original: "", expected: "entry" },
+    { name: "a real blank line", original: "\n", expected: "\nentry\n" },
+    { name: "an unterminated line", original: "previous", expected: "previous\nentry" },
+    { name: "an LF-terminated line", original: "previous\n", expected: "previous\nentry\n" },
+    { name: "a CRLF-terminated line", original: "previous\r\n", expected: "previous\r\nentry\r\n" },
+  ])("inserts at EOF in $name without changing the original line structure", async ({ original, expected }) => {
+    const dir = await tempDir();
+    const target = path.join(dir, "target.txt");
+    await fs.writeFile(target, original);
+    const result = await createApplyPatchTool().execute({ patch: [
+      "*** Begin Patch", "*** Update File: target.txt", "@@",
+      "+entry", "*** End of File", "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect(result.isError).toBeFalsy();
+    expect(await fs.readFile(target)).toEqual(Buffer.from(expected));
+  });
+
+  it("cannot remove a blank line from a zero-byte file", async () => {
+    const dir = await tempDir();
+    const target = path.join(dir, "target.txt");
+    await fs.writeFile(target, "");
+    const result = await createApplyPatchTool().execute({ patch: [
+      "*** Begin Patch", "*** Update File: target.txt", "@@",
+      "-", "+entry", "*** End of File", "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("E_PATCH_NO_MATCH");
+    expect((await fs.readFile(target)).length).toBe(0);
+  });
+
   it("changes only the requested text across mixed line endings", async () => {
     const dir = await tempDir();
     const target = path.join(dir, "target.txt");

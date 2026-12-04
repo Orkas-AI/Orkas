@@ -327,7 +327,8 @@ export function applyPatchHunks(
   const normalized = original.replace(/\r\n?/g, "\n");
   let trailingNewline = normalized.endsWith("\n");
   const lines = normalized.split("\n");
-  if (trailingNewline) lines.pop();
+  // A zero-byte file has no line to match or append after.
+  if (trailingNewline || normalized.length === 0) lines.pop();
   else lineEndings.push("");
   let cursor = 0;
   let lineDelta = 0;
