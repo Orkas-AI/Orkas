@@ -468,15 +468,13 @@ export function renderWorkspaceDiff(
     return `<workspace-diff scope="${scope}" files_changed="0">No observed workspace changes matched this request.</workspace-diff>`;
   }
 
-  const creates = changes.filter((change) => !change.beforeExists && change.afterExists).length;
-  const deletes = changes.filter((change) => change.beforeExists && !change.afterExists).length;
-  const renames = changes.filter((change) => change.originalPath !== change.currentPath).length;
-  const updates = changes.length - creates - deletes - renames;
+  const counts = { A: 0, M: 0, D: 0, R: 0 };
+  for (const change of changes) counts[changeStatus(change)]++;
   const coverage = changes.some((change) => change.coverage === "partial") ? "partial" : "exact";
   const stale = changes.filter(changeIsStale).length;
   const header =
-    `<workspace-diff scope="${scope}" files_changed="${changes.length}" creates="${creates}" `
-    + `updates="${updates}" deletes="${deletes}" renames="${renames}" coverage="${coverage}" stale="${stale}">`;
+    `<workspace-diff scope="${scope}" files_changed="${changes.length}" creates="${counts.A}" `
+    + `updates="${counts.M}" deletes="${counts.D}" renames="${counts.R}" coverage="${coverage}" stale="${stale}">`;
   const lines = [header];
   for (const change of changes) {
     lines.push(changeSummary(change, opts.workingDir));
@@ -1100,7 +1098,7 @@ function changeSummary(change: NetChange, workingDir?: string): string {
   const status = changeStatus(change);
   const current = displayPath(change.currentPath, workingDir);
   const from = displayPath(change.originalPath, workingDir);
-  const pathText = status === "R" ? `${from} -> ${current}` : current;
+  const pathText = status === "R" ? `${from} -> ${current}` : status === "D" ? from : current;
   const details = [
     change.binary ? "binary" : "",
     change.beforeBytes !== undefined ? `before=${change.beforeBytes}` : "",

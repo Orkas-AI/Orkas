@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { FileReadObservation } from "../src/tools/base.js";
+import { createApplyPatchTool } from "../src/tools/apply-patch.js";
 import { Session } from "../src/agent/session.js";
 import { getBuiltinTools } from "../src/tools/builtin.js";
 import {
@@ -22,6 +23,64 @@ describe("workspace_diff", () => {
       state: { [WORKSPACE_DIFF_PROVIDER_STATE_KEY]: provider },
     });
     expect(result).toEqual({ content: "scope=session" });
+  });
+
+  it.each([
+    {
+      name: "create then rename",
+      before: false,
+      patches: [["*** Add File: original.ts", "+const value = 1;"],
+        ["*** Update File: original.ts", "*** Move to: destination.ts", "@@", " const value = 1;"]],
+      summary: /^A destination\.ts\b/m,
+      totals: 'creates="1" updates="0" deletes="0" renames="0"',
+      diffHeaders: "--- /dev/null\n+++ b/destination.ts",
+    },
+    {
+      name: "rename then delete",
+      before: true,
+      patches: [["*** Update File: original.ts", "*** Move to: destination.ts", "@@", " const value = 1;"],
+        ["*** Delete File: destination.ts"]],
+      summary: /^D original\.ts\b/m,
+      totals: 'creates="0" updates="0" deletes="1" renames="0"',
+      diffHeaders: "--- a/original.ts\n+++ /dev/null",
+    },
+    {
+      name: "rename and edit an existing file",
+      before: true,
+      patches: [["*** Update File: original.ts", "*** Move to: destination.ts", "@@",
+        "-const value = 1;", "+const value = 2;"]],
+      summary: /^R original\.ts -> destination\.ts\b/m,
+      totals: 'creates="0" updates="0" deletes="0" renames="1"',
+      diffHeaders: "--- a/original.ts\n+++ b/destination.ts",
+    },
+  ])("agrees on net changes across formats and path filters for $name", async ({ before, patches, summary, totals, diffHeaders }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-workspace-net-change-"));
+    try {
+      if (before) fs.writeFileSync(path.join(dir, "original.ts"), "const value = 1;\n");
+      const session = new Session();
+      session.beginUserTurn([{ type: "text", text: "refactor a workspace file" }]);
+      const patchTool = createApplyPatchTool();
+      const diff = getBuiltinTools().find(tool => tool.name === "workspace_diff")!;
+      const provider: WorkspaceDiffProvider = request => ({ content: session.renderWorkspaceDiff(request, dir) });
+      const ctx = { workingDir: dir, state: { [WORKSPACE_DIFF_PROVIDER_STATE_KEY]: provider } };
+      for (const lines of patches) {
+        const result = await patchTool.execute({ patch: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n") }, ctx);
+        expect(result.isError).toBeFalsy();
+        session.recordToolObservations({ tool: "apply_patch", observations: result.observations! });
+      }
+      const compact = (await diff.execute({ format: "summary" }, ctx)).content;
+      expect(compact).toMatch(summary);
+      expect(compact).toContain(`files_changed="1" ${totals}`);
+      const full = (await diff.execute({ format: "unified" }, ctx)).content;
+      expect(full).toMatch(summary);
+      expect(full).toContain(diffHeaders);
+      for (const file of ["original.ts", "destination.ts"]) {
+        expect((await diff.execute({ format: "summary", paths: [file] }, ctx)).content).toBe(compact);
+      }
+      expect((await diff.execute({ format: "summary", paths: ["unrelated.ts"] }, ctx)).content).toContain('files_changed="0"');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("renders and persists a net text diff from structured tool observations", () => {
