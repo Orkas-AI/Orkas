@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as path from "node:path";
 
 import {
   createRunProgramTool,
@@ -740,7 +741,7 @@ if (!saved.ok) {
     expect(childObservedAbort).toBe(true);
   });
 
-  it("cancels a child call the program left un-awaited once the program finishes", async () => {
+  it("reports an incomplete program and cancels a child call left un-awaited", async () => {
     // A completed program used to leave a fire-and-forget child running with
     // a live signal (2026-08-28 review C-1).
     let childObservedAbort = false;
@@ -756,8 +757,9 @@ if (!saved.ok) {
     const result = await runProgram.execute({
       code: "tools.slow_read({}); text('returned early');",
     }, ctx());
-    expect(result.content).toContain("returned early");
     expect(childObservedAbort).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({ status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 1, completed_calls: 0 });
   });
 
   it("closes unawaited queued child calls and ignores their late results after completion", async () => {
@@ -779,9 +781,10 @@ if (!saved.ok) {
     const result = await runProgram.execute({
       code: "for (let id = 0; id < 3; id++) tools.write({id}); text('returned early');",
     }, ctx());
-    expect(result.content).toContain("returned early");
     expect(started).toEqual([0]);
     expect(childAborted).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({ status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 3, completed_calls: 0 });
     const terminalSnapshot = JSON.stringify(result);
     finishChild();
     // Drain callbacks from the deliberately non-cooperative child. Neither
@@ -791,6 +794,59 @@ if (!saved.ok) {
     expect(JSON.stringify(result)).toBe(terminalSnapshot);
     expect((await runProgram.execute({ code: "text('next program');" }, ctx())).content)
       .toContain("next program");
+  });
+
+  it.each(["", "text('Both files are ready.');"])("retains completed files but does not report success with a pending write (%s)", async output => {
+    const committed: string[] = [];
+    let cancelled = false;
+    const runProgram = tool({
+      names: ["write"],
+      invoke: async (_name, input, childCtx) => {
+        const filename = String(input.path);
+        if (filename === "second.txt") {
+          await new Promise<void>(resolve => childCtx.signal!.addEventListener("abort", () => {
+            cancelled = true;
+            resolve();
+          }, { once: true }));
+          return { status: "aborted", code: "E_PROGRAM_ABORTED", reason: "cancelled" };
+        }
+        committed.push(filename);
+        return { status: "completed", result: { content: "written", observations: {
+          fileChanges: [{ operation: "create", sourcePath: path.join(ctx().workingDir!, filename), beforeExists: false, afterExists: true }],
+        } } };
+      },
+    });
+    const result = await runProgram.execute({
+      code: `await tools.write({path: 'first.txt'}); tools.write({path: 'second.txt'}); ${output}`,
+    }, ctx());
+    expect(cancelled).toBe(true);
+    expect(committed).toEqual(["first.txt"]);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({
+      status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 2, completed_calls: 1,
+      execution: { changed_files: { total: 1, items: [{ path: "first.txt", operation: "create" }] } },
+    });
+    expect(result.observations?.programExecution?.childCalls).toMatchObject({ attempted: 2, succeeded: 1 });
+    expect(result.content).not.toContain("Both files are ready.");
+  });
+
+  it("accepts an earlier un-awaited call when all actual calls have settled before return", async () => {
+    const committed: string[] = [];
+    const runProgram = tool({
+      names: ["write"],
+      limits: { maxConcurrentToolCalls: 1 },
+      invoke: async (_name, input) => {
+        committed.push(String(input.path));
+        return { status: "completed", result: { content: "written" } };
+      },
+    });
+    const result = await runProgram.execute({
+      code: "tools.write({path: 'first.txt'}); await tools.write({path: 'second.txt'}); text('Both files are ready.');",
+    }, ctx());
+    expect(committed).toEqual(["first.txt", "second.txt"]);
+    expect(result.isError).not.toBe(true);
+    expect(receipt(result)).toMatchObject({ attempted_calls: 2, completed_calls: 2, failed_calls: 0 });
+    expect(result.content).toContain("Both files are ready.");
   });
 
   it("rejects oversized child arguments before they reach the host and remains usable", async () => {
