@@ -1111,7 +1111,7 @@ async function _runCtxMenuAction(action, kind, relPath) {
     case 'rename':     return renameCtxEntry(relPath, kind);
     case 'delete':     return deleteCtxEntry(relPath, kind);
     case 'organize':   return _openCtxTransfer(_ctxSelectionFor(relPath), 'menu');
-    case 'edit':       { await openCtxFile(relPath); _enterCtxEdit(); return; }
+    case 'edit':       return openCtxFile(relPath, { edit: true });
     case 'open_in_system': return revealCtxFile(relPath);
     case 'ask_commander': return askCommanderAboutCtxFile(relPath);
   }
@@ -1933,7 +1933,7 @@ function _ctxScrollActiveIntoView() {
   if (active) active.scrollIntoView({ block: 'nearest', behavior: 'auto' });
 }
 
-async function openCtxFile(rel) {
+async function openCtxFile(rel, { edit = false } = {}) {
   const seq = ++_ctxOpenSeq;
   _ctxExpandAncestors(rel);
   const kind = _kindOfPath(rel);
@@ -1944,6 +1944,8 @@ async function openCtxFile(rel) {
       if (seq !== _ctxOpenSeq) return;
       if (!data.ok) { await uiAlert(t('contexts.read_failed')); return; }
       _showCtxTextViewer(rel, data.content || '', data.truncated === true);
+      // Enter edit mode only after this request successfully mounts its file.
+      if (edit) _enterCtxEdit();
     } else if (kind === 'image') {
       const res = await _ctxFetch(`/api/contexts/image?path=${encodeURIComponent(rel)}`);
       const data = await res.json();
