@@ -331,6 +331,66 @@ test.describe('library and global search', () => {
     await expect(scopedResults.locator('.search-result-project')).toHaveCount(1);
   });
 
+  test('edits only the requested Library file after a failed read and successful retry', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    await page.evaluate(() => (window as any).setLang('en'));
+    await orkas.invoke('contexts.write', { path: 'first.md', content: 'Original first file' });
+    await orkas.invoke('contexts.write', { path: 'second.md', content: 'Original second file' });
+    await openSidebarEntry(page, '#contexts-btn');
+    const first = page.locator('#contexts-tree [data-path="first.md"]');
+    const second = page.locator('#contexts-tree [data-path="second.md"]');
+    await first.locator(':scope > .skill-tree-node').click();
+    const pathLabel = page.locator('#contexts-editor-path');
+    const viewer = page.locator('#contexts-viewer-body');
+    const editor = viewer.locator('textarea');
+    await expect(pathLabel).toHaveText('first.md');
+    await expect(viewer).toContainText('Original first file');
+
+    await orkas.electronApp!.evaluate(({ ipcMain }) => {
+      const channel = 'orkas.invoke';
+      const original = (ipcMain as any)._invokeHandlers.get(channel);
+      if (typeof original !== 'function') throw new Error('Native invoke transport unavailable');
+      const probe = { fail: true, restore() { ipcMain.removeHandler(channel); ipcMain.handle(channel, original); } };
+      (globalThis as any).libraryReadProbe = probe;
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, request) => {
+        if (probe.fail && request?.channel === 'contexts.read' && request.payload?.path === 'second.md') {
+          return { ok: false, error: 'read_failed' };
+        }
+        return original(event, request);
+      });
+    });
+    const editSecond = async () => {
+      await second.hover();
+      await second.locator('[data-menu]').click();
+      await page.locator('#ctx-row-menu [data-action="edit"]').click();
+    };
+    try {
+      await editSecond();
+      const dialog = page.locator('.ui-dialog-overlay:visible .ui-dialog');
+      await expect(dialog).toBeVisible();
+      await dialog.locator('[data-act="ok"]').click();
+      await expect(dialog).toBeHidden();
+      await expect(pathLabel).toHaveText('first.md');
+      await expect(editor).toHaveCount(0);
+      await expect(viewer).toContainText('Original first file');
+      await page.screenshot({ path: testInfo.outputPath('library-edit-read-failed.png') });
+
+      await orkas.electronApp!.evaluate(() => { (globalThis as any).libraryReadProbe.fail = false; });
+      await editSecond();
+      await expect(pathLabel).toHaveText('second.md');
+      await expect(editor).toHaveValue('Original second file');
+      await editor.fill('Updated second file');
+      await page.locator('[data-mve-action="save"]').click();
+      await expect(editor).toHaveCount(0);
+      await expect(viewer).toContainText('Updated second file');
+      expect((await orkas.invoke<any>('contexts.read', { path: 'first.md' })).content).toBe('Original first file');
+      expect((await orkas.invoke<any>('contexts.read', { path: 'second.md' })).content).toBe('Updated second file');
+    } finally {
+      await orkas.electronApp!.evaluate(() => (globalThis as any).libraryReadProbe.restore());
+    }
+  });
+
   test('resolves unsaved Library edits before switching projects', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
