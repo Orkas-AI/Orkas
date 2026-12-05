@@ -125,7 +125,7 @@ function verifyPackageContract(root, arch) {
   }
   const onnxDir = onnxCandidates[0];
   for (const name of ['onnxruntime_binding.node', 'libonnxruntime.so.1']) {
-    const file = path.join(onnxDir, 'bin', 'napi-v3', 'linux', arch, name);
+    const file = path.join(onnxDir, 'bin', 'napi-v6', 'linux', arch, name);
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
       throw new Error(`onnxruntime-node is missing its linux-${arch} ${name}`);
     }

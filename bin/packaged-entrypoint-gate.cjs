@@ -264,6 +264,8 @@ const PACKAGED_MCP_RUNTIME_UNPACK_GLOBS = Object.freeze([
   'node_modules/undici/**/*',
   'node_modules/fast-xml-parser/**/*',
   'node_modules/fast-xml-builder/**/*',
+  'node_modules/is-unsafe/**/*',
+  'node_modules/anynum/**/*',
   'node_modules/@nodable/entities/**/*',
   'node_modules/path-expression-matcher/**/*',
   'node_modules/strnum/**/*',
@@ -310,6 +312,8 @@ const PACKAGED_MCP_RUNTIME_FILES = Object.freeze([
   { lockPath: 'node_modules/undici', packageName: 'undici', entries: ['index.js'] },
   { lockPath: 'node_modules/fast-xml-parser', packageName: 'fast-xml-parser', entries: ['lib/fxp.cjs'] },
   { lockPath: 'node_modules/fast-xml-builder', packageName: 'fast-xml-builder', entries: ['lib/fxb.cjs'] },
+  { lockPath: 'node_modules/is-unsafe', packageName: 'is-unsafe', entries: ['src/index.js', 'src/index.cjs'] },
+  { lockPath: 'node_modules/anynum', packageName: 'anynum', entries: ['anynum.js'] },
   // fast-xml-parser's shipped lib/fxp.cjs bundles its ESM-only dependencies
   // (@nodable/entities, strnum, xml-naming), so they never load at runtime, but
   // the packaged files must still parse as the modules their package.json

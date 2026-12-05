@@ -59,8 +59,8 @@ function fakePackageRoot(arch: 'x64' | 'arm64'): string {
     'node_modules',
     'onnxruntime-node',
   );
-  writeJson(path.join(onnx, 'package.json'), { name: 'onnxruntime-node', version: '1.21.0' });
-  const onnxHost = path.join(onnx, 'bin', 'napi-v3', 'linux', arch);
+  writeJson(path.join(onnx, 'package.json'), { name: 'onnxruntime-node', version: '1.22.0' });
+  const onnxHost = path.join(onnx, 'bin', 'napi-v6', 'linux', arch);
   fs.mkdirSync(onnxHost, { recursive: true });
   fs.writeFileSync(path.join(onnxHost, 'onnxruntime_binding.node'), 'elf');
   fs.writeFileSync(path.join(onnxHost, 'libonnxruntime.so.1'), 'elf');

@@ -88,8 +88,7 @@ async function initEmbedder() {
   if (_embedder) return _embedder;
   if (!_initPromise) {
     _initPromise = (async () => {
-      // CJS entry (fastembed's ESM entry imports `tar` as a default export,
-      // which breaks with tar@7) — same require the in-process path used.
+      // Use the CJS entry to load the SDK in the synchronous Electron worker.
       const { FlagEmbedding, EmbeddingModel } = requireApp('fastembed');
       const cacheDir = process.env.ORKAS_EMBED_MODEL_DIR;
       if (!cacheDir || !path.isAbsolute(cacheDir)) throw unavailableModelError();
