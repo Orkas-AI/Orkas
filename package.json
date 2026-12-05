@@ -111,7 +111,7 @@
     "undici": "^7.30.1",
     "zod": "4.6.7",
     "zod-to-json-schema": "3.25.2",
-    "fast-xml-parser": "5.7.3",
+    "fast-xml-parser": "5.12.1",
     "ag-psd": "34.1.0"
   },
   "overrides": {
@@ -175,6 +175,8 @@
       "node_modules/undici/**/*",
       "node_modules/fast-xml-parser/**/*",
       "node_modules/fast-xml-builder/**/*",
+      "node_modules/is-unsafe/**/*",
+      "node_modules/anynum/**/*",
       "node_modules/@nodable/entities/**/*",
       "node_modules/path-expression-matcher/**/*",
       "node_modules/strnum/**/*",
@@ -245,6 +247,8 @@
       "node_modules/undici/**/*",
       "node_modules/fast-xml-parser/**/*",
       "node_modules/fast-xml-builder/**/*",
+      "node_modules/is-unsafe/**/*",
+      "node_modules/anynum/**/*",
       "node_modules/@nodable/entities/**/*",
       "node_modules/path-expression-matcher/**/*",
       "node_modules/strnum/**/*",
