@@ -191,20 +191,20 @@ describe('native-package-gate', () => {
       .toThrow(/arch mismatch: expected x64/);
   });
 
-  it('normalizes the esbuild launcher and removes unused DirectML before verification', () => {
+  it('normalizes the esbuild launcher and removes unused DirectML companions before verification', () => {
     const root = windowsFixture();
     const launcher = writePe(root, 'esbuild/bin/esbuild', 0xaa64);
     const onnxDir = path.join(root, 'fastembed/node_modules/onnxruntime-node');
-    const directMl = writePe(
+    const gpuLibraries = ['DirectML.dll', 'dxcompiler.dll', 'dxil.dll'].map(name => writePe(
       root,
-      'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/DirectML.dll',
-    );
+      `fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/${name}`,
+    ));
 
     nativePrune.pruneEsbuildPackage(root, 'win32', 'x64');
     nativePrune.pruneOnnxRuntimePackage(onnxDir, 'win32', 'x64');
 
     expect(fs.readFileSync(launcher)).toEqual(fs.readFileSync(path.join(root, '@esbuild/win32-x64/esbuild.exe')));
-    expect(fs.existsSync(directMl)).toBe(false);
+    expect(gpuLibraries.filter(file => fs.existsSync(file))).toEqual([]);
     expect(verifyNativePackagePayload(root, 'win32', 'x64')).toEqual(
       requiredNativeVerificationEntries('win32', 'x64'),
     );

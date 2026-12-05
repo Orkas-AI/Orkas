@@ -78,10 +78,12 @@ function pruneOnnxRuntimePackage(pkgDir, targetPlatform, targetArch) {
       }
     }
 
-    // FastEmbed explicitly uses the CPU execution provider. DirectML is an
-    // unused 18 MB companion and must not silently become part of the payload.
-    if (targetPlatform === 'win32' && keepArch) {
-      removeIfExists(path.join(platformDir, keepArch, 'DirectML.dll'));
+    // FastEmbed uses CPU inference. Leave DirectML and its shader libraries
+    // out of the Windows payload.
+    if (targetPlatform === 'win32') {
+      for (const name of ['DirectML.dll', 'dxcompiler.dll', 'dxil.dll']) {
+        removeIfExists(path.join(platformDir, keepArch, name));
+      }
     }
   }
 }

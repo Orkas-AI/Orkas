@@ -255,3 +255,43 @@ jobs:
           test/renderer/conversation-submit-attach-guards.test.ts
       - name: Type-check portable attachment journeys
         run: npm run test:e2e:typecheck
+
+      - name: Verify Windows CPU inference with the release ONNX payload
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { createRequire } = require('node:module');
+          const path = require('node:path');
+          const { pruneOnnxRuntimePackage } = require('./scripts/codesign-adhoc.cjs').__test;
+          const runtime = createRequire(require.resolve('fastembed')).resolve('onnxruntime-node/package.json');
+          pruneOnnxRuntimePackage(path.dirname(runtime), 'win32', process.arch);
+
+          async function main() {
+            const { EmbeddingModel, FlagEmbedding } = require('fastembed');
+            const embedder = await FlagEmbedding.init({
+              model: EmbeddingModel.CUSTOM,
+              modelAbsoluteDirPath: path.resolve('resources/embedding-model', EmbeddingModel.BGESmallZH),
+              modelName: 'model_optimized.onnx',
+              showDownloadProgress: false,
+            });
+            const vectors = [];
+            for await (const batch of embedder.embed(['library retrieval', 'ONNX runtime'], 2)) {
+              vectors.push(...batch);
+            }
+            assert.equal(vectors.length, 2);
+            for (const vector of vectors) {
+              assert.equal(vector.length, 512);
+              assert(vector.every(Number.isFinite));
+              assert(vector.some(value => value !== 0));
+            }
+            assert.notDeepEqual(vectors[0], vectors[1]);
+          }
+
+          main().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE
