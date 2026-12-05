@@ -47,7 +47,7 @@ function windowsFixture(): string {
     'package.json',
   );
   fs.mkdirSync(path.dirname(packageJson), { recursive: true });
-  fs.writeFileSync(packageJson, JSON.stringify({ name: 'onnxruntime-node', version: '1.21.0' }));
+  fs.writeFileSync(packageJson, JSON.stringify({ name: 'onnxruntime-node', version: '1.22.0' }));
 
   for (const relativePath of [
     '@esbuild/win32-x64/esbuild.exe',
@@ -56,8 +56,8 @@ function windowsFixture(): string {
     '@napi-rs/canvas/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node',
     '@anush008/tokenizers/node_modules/@anush008/tokenizers-win32-x64-msvc/tokenizers.win32-x64-msvc.node',
     'better-sqlite3/build/Release/better_sqlite3.node',
-    'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime_binding.node',
-    'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime.dll',
+    'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node',
+    'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime.dll',
     '@img/sharp-win32-x64/lib/sharp-win32-x64-0.35.3.node',
     '@img/sharp-win32-x64/lib/libvips-cpp-8.18.3.dll',
     '@img/sharp-win32-x64/lib/libvips-42.dll',
@@ -72,7 +72,7 @@ function macFixture(arch: string): string {
   tempDirs.push(root);
   const onnx = path.join(root, 'onnxruntime-node');
   fs.mkdirSync(onnx, { recursive: true });
-  fs.writeFileSync(path.join(onnx, 'package.json'), JSON.stringify({ version: '1.21.0' }));
+  fs.writeFileSync(path.join(onnx, 'package.json'), JSON.stringify({ version: '1.22.0' }));
   // Names come from the locked Sharp 0.35.5 / libvips 1.3.4 package payloads.
   for (const relativePath of [
     `@esbuild/darwin-${arch}/bin/esbuild`,
@@ -81,8 +81,8 @@ function macFixture(arch: string): string {
     `@napi-rs/canvas-darwin-${arch}/skia.darwin-${arch}.node`,
     '@anush008/tokenizers-darwin-universal/tokenizers.darwin-universal.node',
     'better-sqlite3/build/Release/better_sqlite3.node',
-    `onnxruntime-node/bin/napi-v3/darwin/${arch}/onnxruntime_binding.node`,
-    `onnxruntime-node/bin/napi-v3/darwin/${arch}/libonnxruntime.1.21.0.dylib`,
+    `onnxruntime-node/bin/napi-v6/darwin/${arch}/onnxruntime_binding.node`,
+    `onnxruntime-node/bin/napi-v6/darwin/${arch}/libonnxruntime.1.22.0.dylib`,
     `@img/sharp-darwin-${arch}/lib/sharp-darwin-${arch}-0.35.5.node`,
     `@img/sharp-libvips-darwin-${arch}/lib/libvips-cpp.8.18.7.dylib`,
     'fsevents/fsevents.node',
@@ -151,7 +151,7 @@ describe('native-package-gate', () => {
     const root = windowsFixture();
     fs.rmSync(path.join(
       root,
-      'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime.dll',
+      'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime.dll',
     ));
     expect(() => verifyNativePackagePayload(root, 'win32', 'x64'))
       .toThrow(/expected exactly one onnxruntime-core/);
@@ -165,7 +165,7 @@ describe('native-package-gate', () => {
     ],
     [
       'ONNX Runtime binding',
-      'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/onnxruntime_binding.node',
+      'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node',
       /expected exactly one onnxruntime-binding/,
     ],
   ])('fails when the Windows %s is missing', (_label, relativePath, expected) => {
@@ -178,7 +178,7 @@ describe('native-package-gate', () => {
     const root = windowsFixture();
     writePe(
       root,
-      'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/DirectML.dll',
+      'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/DirectML.dll',
     );
     expect(() => verifyNativePackagePayload(root, 'win32', 'x64'))
       .toThrow(/unregistered native package payload.*DirectML\.dll/);
@@ -197,7 +197,7 @@ describe('native-package-gate', () => {
     const onnxDir = path.join(root, 'fastembed/node_modules/onnxruntime-node');
     const directMl = writePe(
       root,
-      'fastembed/node_modules/onnxruntime-node/bin/napi-v3/win32/x64/DirectML.dll',
+      'fastembed/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/DirectML.dll',
     );
 
     nativePrune.pruneEsbuildPackage(root, 'win32', 'x64');

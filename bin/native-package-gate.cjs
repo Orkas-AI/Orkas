@@ -138,7 +138,7 @@ function nativePackageContract(nodeModules, platform, arch, onnxRuntime = null) 
   const sqlitePackage = mac ? `sqlite-vec-darwin-${arch}` : 'sqlite-vec-windows-x64';
   const canvasPackage = mac ? `canvas-darwin-${arch}` : 'canvas-win32-x64-msvc';
   const tokenizersPackage = mac ? 'tokenizers-darwin-universal' : 'tokenizers-win32-x64-msvc';
-  const onnxBase = `${onnxRuntime.base}/bin/napi-v3/${platform}/${arch}`;
+  const onnxBase = `${onnxRuntime.base}/bin/napi-v6/${platform}/${arch}`;
   const onnxVersion = onnxRuntime.version;
 
   const specs = [

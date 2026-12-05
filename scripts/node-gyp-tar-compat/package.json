@@ -1,0 +1,6 @@
+{
+  "name": "orkas-node-gyp-tar-compat",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.cjs"
+}

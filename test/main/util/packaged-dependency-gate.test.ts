@@ -315,6 +315,26 @@ describe('packaged-dependency-gate', () => {
     expect(result.platformInventory).toEqual({ 'platform-addon@1.0.0': 1 });
   });
 
+  it('verifies scoped overrides through hoisted dependencies using the referenced version', async () => {
+    const value = fixture();
+    value.sourcePackage.devDependencies = { 'archive-version': '2.0.0' };
+    value.sourcePackage.overrides = {
+      forced: '1.5.0',
+      archive: '1.5.0',
+      consumer: { forced: { '.': '2.0.0', archive: '$archive-version' } },
+    };
+    value.packedRoot = structuredClone(value.sourcePackage);
+    value.packages['node_modules/forced'].dependencies = { archive: '^1.0.0' };
+    value.packages['node_modules/archive'] = { name: 'archive', version: '2.0.0' };
+    value.lock.packages['node_modules/archive'] = { version: '2.0.0' };
+
+    expect(await verify(value)).toMatchObject({ overrideEdgeCount: 2 });
+
+    value.packages['node_modules/archive'].version = '1.5.0';
+    value.lock.packages['node_modules/archive'].version = '1.5.0';
+    await expect(verify(value)).rejects.toThrow(/scoped override archive@2\.0\.0.*archive@1\.5\.0/);
+  });
+
   it('rejects a required dependency missing from the packaged resolution chain', async () => {
     const value = fixture();
     value.packages['node_modules/consumer'].dependencies.missing = '^1.0.0';
