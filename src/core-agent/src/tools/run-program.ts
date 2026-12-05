@@ -289,6 +289,7 @@ async function runProgram(
   let fatal: ProgramFatal | null = null;
   let attemptedToolCalls = 0;
   let completedToolCalls = 0;
+  let unsettledToolCalls = 0;
   let failedToolCalls = 0;
   let succeededChildCalls = 0;
   let failedChildCalls = 0;
@@ -377,7 +378,15 @@ async function runProgram(
       limits,
       deadline,
       signal: programAbort.signal,
-      invoke: invokeFromProgram,
+      invoke: async (name, inputJson) => {
+        // Track the invocation lifetime across queued calls and returned errors.
+        unsettledToolCalls += 1;
+        try {
+          return await invokeFromProgram(name, inputJson);
+        } finally {
+          unsettledToolCalls -= 1;
+        }
+      },
     });
     const fatalAfterSettlement = fatal as ProgramFatal | null;
     if (fatalAfterSettlement) {
@@ -385,6 +394,14 @@ async function runProgram(
     }
     if (settled.status === "failed") {
       return incomplete(settled.code, settled.message, undefined, settled.error);
+    }
+    if (unsettledToolCalls > 0) {
+      const count = unsettledToolCalls;
+      return incomplete(
+        "E_PROGRAM_PENDING_CALLS",
+        `Program ended with ${count} unsettled tool call${count === 1 ? "" : "s"}. `
+          + "Cancellation was requested; completed effects are not rolled back. Verify unfinished actions before retrying and await all required tool calls.",
+      );
     }
     if (settled.output === undefined) {
       if (completedToolCalls > 0 && failedToolCalls === 0) {
@@ -412,10 +429,8 @@ async function runProgram(
   } finally {
     clearTimeout(deadlineTimer);
     disposed = true;
-    // A program that returned while a child call it never awaited is still
-    // running would otherwise report "completed" and leave that child alive
-    // with a live signal, holding the sequential tail for the next program
-    // (2026-08-28 review C-1). The program is over: cancel its children.
+    // Cancel queued or running children when the program ends, including
+    // after reporting an incomplete result.
     if (!programAbort.signal.aborted) {
       programAbort.abort(Object.assign(new Error("program finished"), { code: "E_PROGRAM_ABORTED" }));
     }
