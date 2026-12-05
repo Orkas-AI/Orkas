@@ -283,7 +283,7 @@ describe('packaged-dependency-gate', () => {
     (process as any).noAsar = true;
     try {
       for (const file of files) {
-        expect(asar.statFile(archive, file).unpacked, file).toBe(true);
+        expect(asar.statFile(archive, path.join(...file.split('/'))).unpacked, file).toBe(true);
         expect(fs.readFileSync(path.join(`${archive}.unpacked`, file)).equals(fs.readFileSync(path.join(project, file))), file).toBe(true);
       }
     } finally {
