@@ -161,6 +161,7 @@ async function _ensureAutoCurrentDevice() {
   return _autoCurrentDevice;
 }
 let _autoCurrentRecipient = { kind: 'commander' };
+let _autoRecipientValidationSeq = 0;
 // Skill / connector pinned to this draft. Mirrors the commander composer's
 // single-chip slot: setting one clears the other (matches the bus-side
 // invariant that a single message can't pin both). Either may be null/empty.
@@ -1126,12 +1127,18 @@ function _autoRefreshProjectOptions(removedProjectId = '') {
 }
 
 async function _autoClearRecipientIfOutsideProject() {
+  const validationSeq = ++_autoRecipientValidationSeq;
   const rec = _autoCurrentRecipient;
   if (!rec || rec.kind !== 'agent' || !rec.id) return;
   const pid = _autoSelectedProjectId();
   if (!pid) return;
   try {
     const res = await window.orkas.invoke('projects.bindings.list', { projectId: pid });
+    // Only an authoritative result for this draft's current selection can
+    // clear the chip. A failed lookup is not proof of an unavailable Agent.
+    if (validationSeq !== _autoRecipientValidationSeq
+        || rec !== _autoCurrentRecipient || pid !== _autoSelectedProjectId()) return;
+    if (!res?.ok || (!Array.isArray(res.availableAgents) && !Array.isArray(res.bindings?.agents))) return;
     const allowed = new Set(projectAvailableAgentIds(res));
     if (!allowed.has(rec.id)) {
       _autoCurrentRecipient = { kind: 'commander' };
@@ -1919,6 +1926,7 @@ function _autoResetForm() {
  *  opts.onSaved?   — callback (task) => void, fired after a successful save.
  *                    Project-detail uses this to refresh its list. */
 function openAutoTaskDialog(opts = {}) {
+  ++_autoRecipientValidationSeq;
   if (!_autoFormMounted) _mountAutoForm();
   const task = opts.task || null;
   _autoLockedProjectId = _autoValidProjectId((opts.projectId && typeof opts.projectId === 'string') ? opts.projectId : '');
@@ -1967,6 +1975,7 @@ function _showAutoDialog() {
 }
 
 function _hideAutoDialog() {
+  ++_autoRecipientValidationSeq;
   window.VoiceInput?.cancel();
   if (_autoDatePicker) _autoDatePicker.close();
   if (_autoEndDatePicker) _autoEndDatePicker.close();
