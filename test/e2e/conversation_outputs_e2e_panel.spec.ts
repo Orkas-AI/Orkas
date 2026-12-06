@@ -347,6 +347,39 @@ test('lists nothing for a conversation that has not run, whatever else is in the
   }, cid);
 });
 
+test('keeps a task result openable after a large dependency subtree fills the file budget', async ({ orkas }) => {
+  const page = orkas.page!;
+  const { conversation: { conversation_id: cid } } = await orkas.invoke<{
+    conversation: { conversation_id: string };
+  }>('conversations.create', { title: 'Build and test a project' });
+  const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+  const deps = path.join(root, 'node_modules', 'example', 'lib');
+  mkdirSync(deps, { recursive: true });
+  mkdirSync(path.join(root, 'src'), { recursive: true });
+  writeFileSync(path.join(root, 'src', 'main.ts'), 'export const value = 1;');
+  writeFileSync(path.join(root, 'result.txt'), 'Build result is intact.');
+  for (let i = 0; i < 5000; i++) writeFileSync(path.join(deps, `file-${i}.js`), '');
+
+  const inventory = await orkas.invoke<{ count: number; truncated: boolean; items: Array<{ relPath: string }> }>(
+    'conversations.files.list', { cid },
+  );
+  expect(inventory).toMatchObject({ count: 5000, truncated: true });
+  expect(inventory.items.map(row => row.relPath)).toEqual(expect.arrayContaining(['result.txt', 'src/main.ts']));
+  await page.evaluate(async id => {
+    const win = window as any;
+    await win.setLang('en');
+    await win.loadConversations();
+    await win.setView('conversation', id);
+  }, cid);
+  const panel = page.locator('#conversation-info-panel');
+  if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+  const row = panel.locator('.conversation-info-file', { hasText: 'result.txt' });
+  await expect(row).toBeVisible();
+  const preview = await orkas.openPreview(() => row.click());
+  await expect(preview.locator('body')).toContainText('Build result is intact.');
+  await orkas.closePreview(preview);
+});
+
 test('opens a current local deliverable when chat history could not refresh', async ({ orkas }, info) => {
   const page = orkas.page!;
   const { conversation: { conversation_id: cid } } = await orkas.invoke<{
