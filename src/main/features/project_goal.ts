@@ -22,8 +22,13 @@ import * as projects from './projects';
 import { createLogger } from '../logger';
 import { logErrorSummary, maskId } from '../util/log-redact';
 import { projectGoalAndRecapEnabled } from '../util/project-feature-flags';
+import { retryAsync } from '../util/retry';
 
 const log = createLogger('project-goal');
+const GOAL_READ_RETRY_DELAYS_MS = [200, 1000];
+const GOAL_READ_RETRY_CODES = new Set([
+  'UNKNOWN', 'EIO', 'EBUSY', 'EAGAIN', 'EINTR', 'EMFILE', 'ENFILE', 'EPERM', 'EACCES',
+]);
 
 /** A goal enters the stable prefix of every project conversation, so it stays
  *  a few sentences; matches the `project_setup` bound. */
@@ -53,6 +58,7 @@ export type GoalError =
   | 'criteria_too_many'
   | 'criterion_too_long'
   | 'status_invalid'
+  | 'goal_read_failed'
   | 'write_failed';
 
 export interface GoalPatch {
@@ -102,21 +108,32 @@ function _parse(text: string): Record<string, unknown> | null {
   }
 }
 
-async function _readRaw(uid: string, pid: string): Promise<Record<string, unknown> | null> {
+// Editing needs an authoritative read. Background guidance remains best-effort.
+async function _readRaw(uid: string, pid: string, strict = false): Promise<Record<string, unknown> | null> {
+  const file = projectGoalFile(uid, pid);
+  const read = () => fsp.readFile(file, 'utf8');
   let text: string;
   try {
-    text = await fsp.readFile(projectGoalFile(uid, pid), 'utf8');
+    text = strict ? await retryAsync('project goal read', read, {
+      retries: GOAL_READ_RETRY_DELAYS_MS.length,
+      delaysMs: GOAL_READ_RETRY_DELAYS_MS,
+      isRetriable: error => GOAL_READ_RETRY_CODES.has((error as NodeJS.ErrnoException | undefined)?.code ?? ''),
+    }) : await read();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log.warn('goal unreadable', { pid: maskId(pid), error: logErrorSummary(error) });
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    log.warn('goal unreadable', { pid: maskId(pid), error: logErrorSummary(error) });
+    if (strict) throw new Error('goal_read_failed');
     return null;
   }
   const raw = _parse(text);
   if (!raw) log.warn('goal file is not a JSON object', { pid: maskId(pid) });
+  // Preserve existing bytes and fields a newer version may be able to read.
+  if (strict && !_normalise(raw)) throw new Error('goal_read_failed');
   return raw;
 }
 
-export async function readProjectGoal(uid: string, pid: string): Promise<ProjectGoal | null> {
-  return _normalise(await _readRaw(uid, pid));
+export async function readProjectGoal(uid: string, pid: string, opts?: { strict?: boolean }): Promise<ProjectGoal | null> {
+  return _normalise(await _readRaw(uid, pid, opts?.strict));
 }
 
 /** Synchronous read for prompt assembly, which reads the instructions the same way. */
@@ -214,7 +231,9 @@ export async function saveProjectGoal(
     }
     const status = patch.status as ProjectGoalStatus | undefined;
 
-    const raw = await _readRaw(uid, pid);
+    let raw: Record<string, unknown> | null;
+    try { raw = await _readRaw(uid, pid, true); }
+    catch { return fail('goal_read_failed'); }
     const previous = _normalise(raw);
     const file = projectGoalFile(uid, pid);
     if (goalText === '') {
