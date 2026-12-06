@@ -3,6 +3,40 @@ import path from 'node:path';
 import { test, expect } from './fixtures/orkas';
 
 test.describe('inline historical task cleanup', () => {
+  test('shows pending history in the settings description size', async ({ orkas }, testInfo) => {
+    await orkas.electronApp!.evaluate(({ ipcMain }) => {
+      const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', async (event, request) => {
+        if (request.channel === 'conversations.cleanup.preview') {
+          ipcMain.removeHandler('orkas.invoke');
+          ipcMain.handle('orkas.invoke', original);
+          await new Promise<void>(resolve => ipcMain.once('cleanup-preview-resume', () => resolve()));
+        }
+        return original(event, request);
+      });
+    });
+    const page = orkas.page!;
+    await page.locator('#settings-btn').click();
+    await page.locator('[data-settings-tab="data"]').click();
+    const section = page.locator('#settings-task-cleanup');
+    try {
+      for (const [lang, width, height, label] of [
+        ['en', 1280, 800, 'Loading…'],
+        ['zh', 680, 700, '加载中…'],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate(async lang => { await (window as any).setLang(lang); }, lang);
+        await expect(section.getByRole('status')).toHaveText(label);
+        await section.screenshot({ path: testInfo.outputPath(`cleanup-loading-${lang}-${width}.png`) });
+        await expect(section.getByText(label, { exact: true })).toHaveCSS('font-size', '12px');
+      }
+    } finally {
+      await orkas.electronApp!.evaluate(({ ipcMain }) => { ipcMain.emit('cleanup-preview-resume'); });
+    }
+    await expect(section.getByRole('status')).toHaveText('暂无可清理任务');
+  });
+
   test('shows remaining history after cleanup and requires a new selection', async ({ orkas }, testInfo) => {
     const cids: string[] = [];
     for (const title of ['Selected history', 'History left for review']) {
