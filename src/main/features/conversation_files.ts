@@ -70,50 +70,50 @@ export async function listWorkspaceFiles(
     return { root: rootAbs, items, count: 0, truncated: false, rootExists: false };
   }
 
-  const walk = async (dir: string, depth: number): Promise<void> => {
-    if (items.length >= maxFiles) {
-      truncated = true;
-      return;
-    }
-    if (depth > maxDepth) {
-      truncated = true;
-      return;
-    }
+  // Select shallower files before descending into large subtrees. A dependency
+  // tree must not consume the whole file budget before the workspace's own
+  // entry files and nearby results are considered. Keep one directory frontier
+  // per level, read each directory once, and never stat more than the existing
+  // file budget (except entries that disappear or fail their regular-file check).
+  let level = [rootAbs];
+  scan: for (let depth = 0; level.length > 0; depth += 1) {
+    const nextLevel: string[] = [];
+    for (let i = 0; i < level.length; i += 1) {
+      const dir = level[i];
+      level[i] = ''; // Release the directory path once visited.
+      let entries: fs.Dirent[];
+      try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+      catch { continue; }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
 
-    let entries: fs.Dirent[];
-    try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
-    catch { return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
-      const abs = path.join(dir, e.name);
-      if (e.isSymbolicLink()) continue;
-      if (e.isDirectory()) {
-        await walk(abs, depth + 1);
-        if (items.length >= maxFiles) {
-          truncated = true;
-          return;
-        }
-      } else if (e.isFile()) {
-        let st: fs.Stats;
-        try { st = await fsp.stat(abs); }
-        catch { continue; }
-        items.push({
-          path: abs,
-          relPath: toPosixRel(path.relative(rootAbs, abs)),
-          name: e.name,
-          bytes: st.size,
-          mtime: Math.floor(st.mtimeMs),
-        });
-        if (items.length >= maxFiles) {
-          truncated = true;
-          return;
+      for (const e of entries) {
+        if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          if (depth < maxDepth) nextLevel.push(abs);
+          else truncated = true;
+        } else if (e.isFile()) {
+          let st: fs.Stats;
+          try { st = await fsp.stat(abs); }
+          catch { continue; }
+          if (!st.isFile()) continue;
+          items.push({
+            path: abs,
+            relPath: toPosixRel(path.relative(rootAbs, abs)),
+            name: e.name,
+            bytes: st.size,
+            mtime: Math.floor(st.mtimeMs),
+          });
+          if (items.length >= maxFiles) {
+            truncated = true;
+            break scan;
+          }
         }
       }
     }
-  };
-
-  await walk(rootAbs, 0);
+    level = nextLevel;
+  }
+  // Selection priority is independent of the displayed path ordering.
+  items.sort((a, b) => a.relPath.localeCompare(b.relPath));
   return { root: rootAbs, items, count: items.length, truncated, rootExists: true };
 }
