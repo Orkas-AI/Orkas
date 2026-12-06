@@ -1429,7 +1429,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const project = await projects.getProject(ctx.userId, projectId);
     if (!project) throw new Error('not_found');
     const goals = await import('../features/project_goal');
-    return { shared: false, goal: await goals.readProjectGoal(ctx.userId, projectId) };
+    try {
+      return { shared: false, goal: await goals.readProjectGoal(ctx.userId, projectId, { strict: true }) };
+    } catch (error) {
+      if (error instanceof Error && error.message === 'goal_read_failed') return { ok: false, error: 'goal_read_failed' };
+      throw error;
+    }
   },
 
   'projects.goal.set': async ({ projectId, goal, success_criteria, status } = {}, ctx) => {
@@ -1445,6 +1450,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       ...(success_criteria !== undefined ? { success_criteria } : {}),
       ...(status !== undefined ? { status } : {}),
     }, 'ui');
+    if (result.ok === false && result.error === 'goal_read_failed') return result;
     if (!result.ok) throw new Error((result as { error: string }).error);
     return { goal: (result as { goal: unknown }).goal, action: (result as { action: unknown }).action };
   },

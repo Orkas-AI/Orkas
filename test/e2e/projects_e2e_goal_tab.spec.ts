@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
@@ -103,6 +103,42 @@ test('keeps project news and the saved goal hidden by default, with Rules still 
 
 test.describe('project goal tab', () => {
   test.use({ projectRecapTabEnabled: true });
+
+  test('keeps an existing goal and the editor draft when the stored goal becomes unreadable', async ({ orkas }) => {
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Goal recovery' });
+    const pid = project.project_id;
+    await orkas.invoke('projects.goal.set', {
+      projectId: pid, goal: 'Original target', success_criteria: ['Keep this criterion'], status: 'achieved',
+    });
+    const file = path.join(orkas.workspaceRoot, UID, 'cloud', 'projects', pid, 'goal.json');
+    const original = readFileSync(file, 'utf8');
+    await openProject(orkas, pid);
+    const page = orkas.page!;
+    await page.evaluate(async () => { await (window as any).setLang('en'); });
+    await page.locator('#project-goal-edit-btn').click();
+    const editor = page.locator('#project-goal-modal');
+    await editor.locator('#project-goal-input').fill('Revised target');
+
+    const unreadable = '{"goal":"interrupted';
+    writeFileSync(file, unreadable);
+    expect.soft(await orkas.invoke('projects.goal.get', { projectId: pid }))
+      .toMatchObject({ ok: false, error: 'goal_read_failed' });
+    await editor.locator('#project-goal-save-btn').click();
+    const alert = page.locator('.ui-dialog-overlay.open').filter({ hasText: "Couldn't save the goal" });
+    await expect(alert).toBeVisible();
+    expect(readFileSync(file, 'utf8')).toBe(unreadable);
+    await expect(editor.locator('#project-goal-input')).toHaveValue('Revised target');
+    await alert.locator('.btn-primary').click();
+
+    writeFileSync(file, original);
+    await editor.locator('#project-goal-save-btn').click();
+    await expect(editor).not.toHaveClass(/open/);
+    await expect(page.locator('#project-goal-text')).toHaveText('Revised target');
+    expect(await orkas.invoke('projects.goal.get', { projectId: pid })).toMatchObject({
+      ok: true, goal: { goal: 'Revised target', success_criteria: ['Keep this criterion'],
+        status: 'achieved', achieved_at: JSON.parse(original).achieved_at },
+    });
+  });
 
   test('does not create a seen file for an unknown project through IPC', async ({ orkas }) => {
     const pid = 'p_missing';
