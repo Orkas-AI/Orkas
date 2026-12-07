@@ -98,7 +98,7 @@ class FakeHistory {
 function loadSnapshotOrdering(history: FakeHistory, row: FakeElement) {
   const parsed = ts.createSourceFile('conversation.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const names = new Set(['_restoreLiveDisplaySnapshot', '_restoreStreamingMessageActivityPosition',
-    '_insertByTimestamp', '_appendBeforeSpacer', '_nextChatMessage', '_isChatMessageEl',
+    '_insertByTimestamp', '_appendBeforeSpacer', '_placeChatMessage', '_nextChatMessage', '_isChatMessageEl',
     '_hasChatMessageClass', '_isLivePlaceholderMessage', '_anchorPlaceholderToTurnStart',
     '_isTimestampPositionCorrect']);
   const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node)

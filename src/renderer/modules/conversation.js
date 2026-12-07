@@ -12722,6 +12722,17 @@ function _setChatScrollOffset(on, containerOrId = 'chat-history') {
   else container.style.removeProperty('scroll-behavior');
 }
 
+function _placeChatMessage(container, msg, before) {
+  // Moving a mounted row without detaching it keeps its embedded apps running.
+  if (msg.parentElement === container && typeof container.moveBefore === 'function') {
+    container.moveBefore(msg, before);
+  } else if (before) {
+    container.insertBefore(msg, before);
+  } else {
+    container.appendChild(msg);
+  }
+}
+
 // Append `msg` into `container` BEFORE the scroll-pin spacer (if present).
 // `_setChatScrollOffset(true)` parks a `.chat-scroll-spacer` at the end of
 // chat-history to give short user messages enough room to pin to the top
@@ -12730,9 +12741,7 @@ function _setChatScrollOffset(on, containerOrId = 'chat-history') {
 // previous bubble and the new one until streaming ends and the spacer is
 // removed. Inserting before the spacer keeps the bubble flow contiguous.
 function _appendBeforeSpacer(container, msg) {
-  const spacer = container.querySelector(':scope > .chat-scroll-spacer');
-  if (spacer) container.insertBefore(msg, spacer);
-  else container.appendChild(msg);
+  _placeChatMessage(container, msg, container.querySelector(':scope > .chat-scroll-spacer'));
 }
 
 /** Insert a bubble into chat-history at its correct chronological position
@@ -12773,7 +12782,7 @@ function _insertByTimestamp(container, msg, afterMessage = null) {
       }
     }
   }
-  if (reference) container.insertBefore(msg, reference);
+  if (reference) _placeChatMessage(container, msg, reference);
   else _appendBeforeSpacer(container, msg);
   if (previousTop != null) {
     const prev = container.style.scrollBehavior;

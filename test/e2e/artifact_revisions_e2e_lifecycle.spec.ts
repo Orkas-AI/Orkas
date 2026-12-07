@@ -1,7 +1,82 @@
+import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { openSidebarEntry, expect, test } from './fixtures/orkas';
 declare const currentCid: string;
 
+
+test('keeps an active chat app playable when its reply is reordered', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+    'conversations.create', { title: 'Play while chat updates' },
+  );
+  const cid = conversation.conversation_id;
+  const uid = await page.evaluate<string>('currentUserId');
+  const artifact = await orkas.electronApp!.evaluate(async (_electron, input) =>
+    (process as any).mainModule.require(input.module).createArtifact(input.uid, input.cid, 'commander', {
+      title: 'Score game', files: [
+        { path: 'index.html', content: `<!doctype html>
+          <button type="button" id="score-point" disabled>Score a point</button><output id="score">0</output>
+          <script>
+            let score = 0;
+            const scorePointButton = document.querySelector('#score-point');
+            scorePointButton.onclick = () => {
+              document.querySelector('#score').textContent = String(++score);
+            };
+            scorePointButton.disabled = false;
+            window.parent.postMessage({ __orkasArtifact: true, type: 'resize', height: 100 }, '*');
+          </script>` },
+        { path: 'orkas-app.json', content: JSON.stringify({ sdkVersion: 1, capabilities: [] }) },
+      ],
+    }), { module: path.resolve('src/main/features/chat_artifacts.ts'), uid, cid });
+  expect(artifact.ok).toBe(true);
+
+  const transcript = path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', `${cid}.jsonl`);
+  const messages = [
+    { id: 'game-reply', from: 'commander', to: ['user'], ts: new Date(1000).toISOString(), text: 'Play in this reply.',
+      artifacts: [{ id: artifact.artifactId, title: 'Score game', agent_id: 'commander', revision: 1 }] },
+    { id: 'follow-up', from: 'user', to: ['commander'], ts: new Date(2000).toISOString(), text: 'Keep playing.' },
+  ];
+  appendFileSync(transcript, messages.map(message => JSON.stringify(message)).join('\n') + '\n');
+  await page.evaluate(async cid => {
+    const app = window as any;
+    await app.loadConversations();
+    await app.setView('conversation', cid);
+  }, cid);
+  const history = page.locator('#chat-history');
+  const rows = history.locator(':scope > .chat-message');
+  const frame = history.frameLocator('.chat-artifact-card iframe');
+  const score = frame.locator('#score');
+  const play = frame.getByRole('button', { name: 'Score a point' });
+  const scorePoint = async () => {
+    await expect(play).toBeEnabled();
+    await play.evaluate((button: HTMLButtonElement) => button.click());
+  };
+  await expect(rows.first()).toHaveAttribute('data-msg-id', 'game-reply');
+  await scorePoint();
+  await expect(score).toHaveText('1');
+
+  // The final receipt moves the reply after the user's follow-up.
+  await page.evaluate(() => {
+    const row = document.querySelector('#chat-history [data-msg-id="game-reply"]');
+    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts: new Date(3000).toISOString() });
+  });
+  await expect(rows.first()).toHaveAttribute('data-msg-id', 'follow-up');
+  await expect(score).toHaveText('1');
+  await scorePoint();
+  await expect(score).toHaveText('2');
+
+  // The same receipt path can move the reply before another message.
+  await page.evaluate(() => {
+    const row = document.querySelector('#chat-history [data-msg-id="game-reply"]');
+    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts: new Date(1500).toISOString() });
+  });
+  await expect(rows.first()).toHaveAttribute('data-msg-id', 'game-reply');
+  await expect(history.locator('.chat-artifact-card')).toHaveCount(1);
+  await expect(score).toHaveText('2');
+  await scorePoint();
+  await expect(score).toHaveText('3');
+  await history.locator('.chat-artifact-card').screenshot({ path: testInfo.outputPath('active-app-after-reorder.png') });
+});
 
 test('a program reads an edit source and delivers one working application that survives reopening', async ({ modelOrkas: orkas }, info) => {
   const page = orkas.page!;
