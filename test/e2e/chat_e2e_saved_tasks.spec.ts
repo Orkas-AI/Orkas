@@ -2,6 +2,50 @@ import { openSidebarEntry, expect, test } from './fixtures/orkas';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+test('counts Commander only when present in the task header roster', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+    'conversations.create', { title: 'Review release readiness with the team' },
+  );
+  const cid = conversation.conversation_id;
+  const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+    name: 'ReleaseAnalyst', description: 'Review progress', category: 'general',
+  });
+  const uid = await page.evaluate<string>('currentUserId');
+  const transcript = path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', cid + '.jsonl');
+  await orkas.electronApp!.evaluate(async (_electron, input) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    await load(input.group).ensureAgentMember(input.uid, input.cid, input.agentId, 'ReleaseAnalyst');
+  }, { group: path.resolve('src/main/features/group_chat/state.ts'), uid, cid, agentId: agent.agent_id });
+  const meta = page.locator('#chat-header-meta');
+  await page.evaluate(async (id) => {
+    const app = window as any;
+    await app.setLang('en');
+    await app.loadConversations({ fresh: true });
+    await app.setView('conversation', id);
+  }, cid);
+  await expect(meta.locator('.chat-header-meta-member')).toHaveCount(1);
+  await expect(meta.locator('.chat-header-meta-text')).toHaveText(/^1\s/);
+  const stamp = new Date().toISOString();
+  writeFileSync(transcript, JSON.stringify({
+    id: 'commander-reply', from: 'commander', to: ['user'], ts: stamp, text: 'Release review is ready.',
+  }) + '\n');
+  await orkas.electronApp!.evaluate(async (_electron, input) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    await load(input.chats).bumpConversationActivity(input.uid, input.cid, input.stamp, {
+      senderKind: 'commander', senderId: 'commander',
+    });
+  }, { chats: path.resolve('src/main/features/chats.ts'), uid, cid, stamp });
+  await page.evaluate(() => (window as any).loadConversations({ fresh: true }));
+  await expect(meta.locator('.chat-header-meta-member')).toHaveCount(2);
+  await expect(meta.locator('.chat-header-meta-text')).toHaveText('2 agents');
+  await meta.screenshot({ path: testInfo.outputPath('task-participants-en.png') });
+  await page.setViewportSize({ width: 1024, height: 650 });
+  await page.evaluate(() => (window as any).setLang('zh'));
+  await expect(meta.locator('.chat-header-meta-text')).toHaveText('2 个智能体');
+  await meta.screenshot({ path: testInfo.outputPath('task-participants-zh.png') });
+});
+
 test('opens completed todos at full column width from the conversation header', async ({ orkas: app }, testInfo) => {
   const page = app.page!;
   const { conversation } = await app.invoke<any>('conversations.create', { title: 'Review release readiness' });
