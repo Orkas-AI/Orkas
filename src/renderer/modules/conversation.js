@@ -2808,8 +2808,8 @@ function _refreshChatHeader() {
     // `seedReservedActors` so it's not a usable signal). Dispatched
     // agents (kind==='agent') stack after it. Same `renderAvatarHtml`
     // path as the sidebar conv row + chat-msg avatar — uniform icon
-    // style across surfaces. The trailing "N agents" count only counts
-    // real agents.
+    // style across surfaces. Count all participants, including Commander
+    // when present. A Commander-only task shows just its avatar.
     const members = _groupMembersCache.get(cid) || [];
     const agents = members.filter((a) => a && a.id && a.kind === 'agent');
     const slots = [];
@@ -2840,10 +2840,10 @@ function _refreshChatHeader() {
       }).join('');
       parts.push(`<span class="chat-header-meta-members">${memberHtml}</span>`);
       if (agents.length) {
-        const countTxt = t('chat.header.agent_count', { n: agents.length });
+        const countTxt = t('chat.header.agent_count', { n: slots.length });
         const countLabel = (countTxt && countTxt !== 'chat.header.agent_count')
           ? countTxt
-          : `${agents.length} agents`;
+          : `${slots.length} agents`;
         parts.push(`<span class="chat-header-meta-text">${escapeHtml(countLabel)}</span>`);
       }
     }

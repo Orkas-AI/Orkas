@@ -8571,6 +8571,32 @@ describe('conversation process metadata formatting', () => {
   });
 });
 
+describe('conversation header agent stack', () => {
+  it.each([
+    { commander: true, agentIds: ['a1', 'a2'], avatars: 3, label: '3 agents' },
+    { commander: false, agentIds: ['a1', 'a2'], avatars: 2, label: '2 agents' },
+    { commander: true, agentIds: [], avatars: 1, label: null },
+    { commander: true, agentIds: ['a1', 'a2', 'a3', 'a4', 'a5'], avatars: 4, label: '6 agents' },
+  ])('reports the full participant count (Commander: $commander, label: $label)', ({ commander, agentIds, avatars, label }) => {
+    const context = loadConversationRenderer();
+    const meta: any = { innerHTML: '' };
+    context.document.getElementById = (id: string) => id === 'chat-header-meta' ? meta : null;
+    context.renderAvatarHtml = () => '<i class="avatar"></i>';
+    context.getCachedProject = () => null;
+    vm.runInContext(`
+      currentCid = "c1";
+      conversations = [{ conversation_id: "c1", title: "Task", commander_in_chat: ${commander} }];
+      _groupMembersCache.set("c1", ${JSON.stringify(agentIds.map(id => ({ kind: 'agent', id, name: id })))});
+    `, context);
+
+    vm.runInContext('_refreshChatHeader()', context);
+
+    expect(meta.innerHTML.match(/class="avatar"/g)?.length ?? 0).toBe(avatars);
+    if (label) expect(meta.innerHTML).toContain(`>${label}<`);
+    else expect(meta.innerHTML).not.toMatch(/\bagents?\b/);
+  });
+});
+
 describe('conversation auto recipient', () => {
   it('mirrors the server conversation floor into the input recipient', async () => {
     const context = loadConversationRenderer();
