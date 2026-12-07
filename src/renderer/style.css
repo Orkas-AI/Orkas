@@ -2009,16 +2009,18 @@ html[dir="rtl"] .project-driver-toggle[aria-pressed="true"] .project-driver-swit
   color: var(--danger);
 }
 .project-todo-assign.btn {
-  flex: 0 0 116px;
+  flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
   gap: 5px;
-  width: 116px;
-  max-width: 116px;
-  padding: 1px 7px 1px 3px;
-  font-size: 11px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 1px 0;
+  font-size: 12px;
   line-height: 1.4;
+  text-align: start;
   color: var(--text-2);
   cursor: pointer;
   background: transparent;
@@ -2028,7 +2030,6 @@ html[dir="rtl"] .project-driver-toggle[aria-pressed="true"] .project-driver-swit
 .project-todo-assign:hover { border-color: var(--border-strong); background: var(--surface); }
 
 .project-todo-assign .project-todo-assign-name {
-  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2036,21 +2037,20 @@ html[dir="rtl"] .project-driver-toggle[aria-pressed="true"] .project-driver-swit
 }
 .project-todo-agent-warning { flex: 0 0 auto; width: 12px; height: 12px; color: var(--warn-text); }
 .project-todo-assign.is-empty {
-  width: 116px;
-  padding: 1px 7px 1px 4px;
-  justify-content: flex-start;
   color: var(--text-2);
   opacity: 1;
 }
 .project-todo-assign.is-empty:hover { color: var(--primary); border-color: transparent; background: transparent; }
 .project-todo-assign.btn[aria-expanded="true"] { border-color: var(--primary); background: var(--primary-soft); }
 .project-todo-assign.btn:disabled { cursor: default; opacity: 1; }
-.project-todo-assignee { order: 1; position: relative; display: inline-flex; min-width: 0; max-width: 116px; }
+.project-todo-assignee { order: 1; flex: 0 1 auto; position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
+/* Keep the label clear of the remove action even before hover or focus. */
+.project-todo-assignee:has(> .project-todo-assign-clear) .project-todo-assign.btn { padding-inline-end: 24px; }
 .project-todo-assign-clear {
   --orkas-ui-layer: chrome;
   position: absolute;
   top: 50%;
-  right: 3px;
+  inset-inline-end: 3px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2165,8 +2165,6 @@ html[dir="rtl"] .project-driver-toggle[aria-pressed="true"] .project-driver-swit
 .todo-card-conflict-footer .project-todo-sync-state { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .todo-card-conflict-footer .project-todo-status-select { flex: 0 0 auto; }
 .todo-card-meta > .project-todo-assignee { order: 0; }
-.todo-board .project-todo-assignee { flex: 0 1 auto; width: auto; max-width: 110px; margin-left: 0; }
-.todo-board .project-todo-assign { flex: 0 1 auto; width: auto; max-width: 110px; margin-left: 0; opacity: 1; }
 .todo-board .project-todo-attach-badge { order: 2; }
 .todo-board .project-todo-conversation { order: 2; }
 .todo-board .project-todo-status-select { order: 3; max-width: 100%; margin-left: auto; font-size: 10px; }
