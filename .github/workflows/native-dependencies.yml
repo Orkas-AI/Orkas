@@ -91,6 +91,12 @@ jobs:
           test/main/features/local_agents/version.test.ts
           test/main/features/local_agents/base.test.ts
           test/main/features/local_agents/watchdog.test.ts
+      - name: Verify native Antigravity discovery on Windows
+        if: runner.os == 'Windows'
+        run: >-
+          npm run test:js -- --maxWorkers=1
+          test/main/features/local_agents/registry.test.ts
+          -t "native Antigravity install|native Windows install location"
       - name: Verify running sidebar indicator placement and transitions
         run: >-
           npm run test:js -- --maxWorkers=1
