@@ -15757,6 +15757,7 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
   overflow: hidden;
 }
 .ai-select-search {
+  font-size: 13px;
   flex: none;
   display: flex;
   align-items: center;
