@@ -1152,6 +1152,8 @@ test('searches grouped todo Agents and limits quick assignment to the project', 
   await agentTrigger.click();
   const search = page.getByRole('combobox', { name: '搜索智能体...', exact: true });
   await expect(search).toBeFocused();
+  await expect(search).toHaveCSS('font-size', '13px');
+  expect(await search.evaluate(el => getComputedStyle(el, '::placeholder').fontSize)).toBe('13px');
   const list = page.getByRole('listbox', { name: '智能体', exact: true });
   const custom = list.getByRole('group', { name: '自定义', exact: true });
   await expect(list.getByRole('group').first()).toHaveAttribute('aria-label', '自定义');
@@ -1183,6 +1185,8 @@ test('searches grouped todo Agents and limits quick assignment to the project', 
   await quick.click();
   const quickSearch = page.getByRole('combobox', { name: 'Search agents...', exact: true });
   await expect(quickSearch).toBeFocused();
+  await expect(quickSearch).toHaveCSS('font-size', '13px');
+  expect(await quickSearch.evaluate(el => getComputedStyle(el, '::placeholder').fontSize)).toBe('13px');
   await quickSearch.fill('report');
   await expect(page.getByRole('listbox').getByRole('option')).toHaveText(['Report']);
   await page.screenshot({ path: testInfo.outputPath('todo-agent-picker-card-en.png') });
