@@ -644,6 +644,31 @@ describe('local_agents/registry', () => {
     expect(await detectOne('opencode')).toMatchObject({ available: false, path: null, error: 'not_found' });
   });
 
+  it.runIf(isWindows)('discovers a native Antigravity install without PATH and still validates its version and explicit pin', async () => {
+    process.env.PATH = '';
+    vi.stubEnv('ORKAS_ANTIGRAVITY_PATH', undefined);
+    const bin = path.join(process.env.LOCALAPPDATA!, 'agy', 'bin', 'agy.exe');
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult');
+    try {
+      expect(await detectOne('antigravity')).toMatchObject({ available: false, path: null, error: 'not_found' });
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      // Exercise native Windows filesystem lookup, with the vendor process
+      // substituted at the version-probe boundary (no CLI installation).
+      fs.writeFileSync(bin, 'native CLI fixture');
+      probe.mockResolvedValue({ status: 'success', version: '1.5.1' });
+      const presence = (await findAllInstalled()).find(entry => entry.type === 'antigravity');
+      expect(presence).toMatchObject({ available: true, validation: 'pending', version: null });
+      expect(presence?.path?.toLowerCase()).toBe(bin.toLowerCase());
+      expect(probe).not.toHaveBeenCalled();
+      expect(await resolveCliForDispatch('antigravity')).toMatchObject({ available: true, version: '1.5.1' });
+      expect(probe).toHaveBeenCalledWith(expect.stringMatching(/agy\.exe$/i), VERSION_PROBE_TIMEOUT_MS, ['--version']);
+      probe.mockResolvedValue({ status: 'success', version: '1.5.0' });
+      expect(await resolveCli('antigravity', { force: true })).toMatchObject({ available: false, error: 'version_too_old' });
+      vi.stubEnv('ORKAS_ANTIGRAVITY_PATH', path.join(tmpDir, 'missing-agy.exe'));
+      expect(await resolveCli('antigravity', { force: true })).toMatchObject({ available: false, path: null, error: 'not_found' });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('marks version_timeout when an installed CLI exceeds the probe deadline', async () => {
     const fake = writeCountingMockCli(
       path.join(tmpDir, 'slow-opencode'),
@@ -856,6 +881,18 @@ describe('local_agents/registry', () => {
 });
 
 describe('local_agents/registry › Windows GUI search paths', () => {
+  it.each([
+    [{ LOCALAPPDATA: 'D:\\Local Profile' }, 'D:\\Local Profile\\agy\\bin'],
+    [{}, 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin'],
+  ] as const)('includes Antigravity’s native Windows install location with and without LOCALAPPDATA (%j)', (env, installDir) => {
+    const home = 'C:\\Users\\fixture';
+    expect(localCliSearchDirs('antigravity', 'win32', env, home)).toContain(installDir);
+    for (const type of LOCAL_CLI_TYPES.filter(type => type !== 'antigravity')) {
+      expect(localCliSearchDirs(type, 'win32', env, home)).not.toContain(installDir);
+    }
+    expect(localCliSearchDirs('antigravity', 'darwin', env, '/users/fixture')).not.toContain(installDir);
+  });
+
   it.each(['darwin', 'linux', 'win32'] as const)('includes the official OpenCode installation only for OpenCode on %s', platform => {
     const pathApi = platform === 'win32' ? path.win32 : path.posix;
     const userDir = platform === 'win32' ? 'C:\\Users\\fixture' : '/users/fixture';
