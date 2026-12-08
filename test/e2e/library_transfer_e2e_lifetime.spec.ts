@@ -255,6 +255,9 @@ test('normal and narrow dialog layouts keep localized actions reachable while pe
     await open(page);
     await expect(page.locator('#library-transfer-title')).toHaveText(lang === 'zh' ? '移动或复制' : 'Move or copy');
     await expect(page.locator('[data-transfer-cancel]')).toHaveText(lang === 'zh' ? '取消' : 'Cancel');
+    const folder = page.locator('[data-folder-path="archive"]');
+    await expect(folder).toHaveCSS('font-size', '13px');
+    await expect(folder).toHaveCSS('font-family', await page.locator('.library-transfer-label').first().evaluate(el => getComputedStyle(el).fontFamily));
     await chooseProject(page); await confirm(page).click();
     const bounds = await page.locator('.library-transfer-dialog').boundingBox();
     expect(bounds!.x).toBeGreaterThanOrEqual(0); expect(bounds!.y).toBeGreaterThanOrEqual(0);

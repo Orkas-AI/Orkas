@@ -12202,7 +12202,10 @@ body.is-task-side-panel-resizing * { cursor: col-resize !important; }
   display: flex;
   align-items: center;
   gap: 7px;
-  font: 400 13px/1.25 inherit;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.25;
   text-align: left;
   cursor: pointer;
 }
