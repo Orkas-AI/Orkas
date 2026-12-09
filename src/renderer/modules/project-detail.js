@@ -104,7 +104,7 @@ function _setProjectDetailBusy(busy) {
 // ── Public: navigate-into ──────────────────────────────────────────────
 
 /** Called by boot.js setView('project', pid) on entry. */
-async function loadProjectDetail(pid, { refreshShared = false, recordVisit = refreshShared } = {}) {
+async function loadProjectDetail(pid, { refreshShared = false, recordVisit = refreshShared, projectTab } = {}) {
   _closeProjectDriverHint();
   const loadSeq = ++_projectDetailLoadSeq;
   const libraryRevision = _projectLibraryRevision;
@@ -130,6 +130,10 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     _setProjectDetailBusy(false);
     _renderProjectDetailEmpty();
     return;
+  }
+  if (projectTab) {
+    _projectDetailActiveTab = projectTab;
+    _projectDetailTabRequested = true;
   }
   if (prevPid !== _projectDetailPid || !_projectDetailMeta) {
     _projectTodos = [];

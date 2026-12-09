@@ -641,12 +641,15 @@ function setView(view, cid, opts = {}) {
     // `cid` arg is repurposed as `pid` for this view (single second-arg
     // slot kept; the function only inspects it for 'conversation' above).
     currentCid = null;
-    if (typeof primeProjectDetailShell === 'function') primeProjectDetailShell(cid || '');
+    const entry = typeof primeProjectDetailShell === 'function' ? primeProjectDetailShell(cid || '') : null;
     _deferSidebarNavWork('project-tab-load', () => {
-      if (!_isProjectSelected(cid || '')) return;
+      if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
       _loadViewFeature('project', 'project', () => {
-        if (!_isProjectSelected(cid || '')) return;
-        if (typeof loadProjectDetail === 'function') loadProjectDetail(cid || '', { refreshShared: true });
+        if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
+        entry?.controller.abort();
+        if (typeof loadProjectDetail === 'function') {
+          loadProjectDetail(cid || '', { refreshShared: true, projectTab: entry?.tab });
+        }
       });
     });
   } else {
