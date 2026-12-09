@@ -43,7 +43,8 @@ function mount({ cached = true, collapsed = false, previous = '' } = {}) {
   const loadProjectDetail = vi.fn();
   const context: any = {
     currentView: 'settings', currentCid: null, conversations: [], _projectDetailPid: previous, currentUserId: 'rename-user',
-    _composerNavigationEpoch: 0, composerBindOwner() {}, _saveLastView() {},
+    AbortController,
+    _composerNavigationEpoch: 0, composerBindOwner() {}, _saveLastView() {}, _syncTaskReturnButtons() {},
     _bootLog: { info() {}, warn() {} }, createLogger: () => ({ info() {}, warn() {} }),
     _clearLazyFeatureError() {}, _showLazyFeatureError() {},
     setTimeout: () => 0, clearTimeout() {}, performance, t: String, escapeHtml: String,

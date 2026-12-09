@@ -69,6 +69,7 @@ let _projectsLoadRequestId = 0;
 // Navigation is eager; the detail module may still be loading or showing the
 // previous project. Keep sidebar selection independent of its loaded data.
 let _projectSidebarPid = '';
+let _projectTabEntry = null;
 let _projectSidebarRevealPid = '';
 
 // Per-project expand/collapse state, persisted across sessions so the user's
@@ -380,6 +381,19 @@ function primeProjectDetailShell(pid) {
   if (content) {
     content.setAttribute('aria-busy', 'true');
   }
+
+  // A click during entry belongs to this project, even if handlers for the
+  // previous detail are still attached.
+  _projectTabEntry?.controller.abort();
+  const entry = { tab: undefined, controller: new AbortController() };
+  _projectTabEntry = entry;
+  content?.querySelector('.project-detail-tab-group')?.addEventListener('click', event => {
+    const tab = event.target.closest?.('[data-project-tab]');
+    if (!tab || !_isProjectSelected(pid)) return;
+    entry.tab = tab.dataset.projectTab;
+    event.stopPropagation();
+  }, { capture: true, signal: entry.controller.signal });
+  return entry;
 }
 
 // ── Event wiring ────────────────────────────────────────────────────────
