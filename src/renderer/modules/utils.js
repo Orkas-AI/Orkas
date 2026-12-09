@@ -1849,16 +1849,16 @@ function _replaceMissingMarkdownVideo(video) {
   (video.closest?.('.chat-md-video-shell') || video).replaceWith(chip);
 }
 
+const _handledMarkdownVideoErrors = new WeakMap();
+
 function _clearMarkdownVideoLoadFailure(video) {
   if (!video) return;
+  _handledMarkdownVideoErrors.delete(video);
   const shell = video.closest?.('.chat-md-video-shell');
   shell?.classList?.remove('is-load-failed');
   const failure = shell?.querySelector?.('[data-chat-md-video-load-failure="1"]');
   failure?.remove?.();
-  if (video.dataset) {
-    delete video.dataset.videoErrorHandled;
-    delete video.dataset.videoErrorDiagnosis;
-  }
+  if (video.dataset) delete video.dataset.videoErrorDiagnosis;
 }
 
 function _applyMaterializedMarkdownMedia(payload, root) {
@@ -1932,9 +1932,16 @@ function _showMarkdownVideoLoadFailure(video) {
 }
 
 function _diagnoseMarkdownVideoError(video) {
-  if (!video || !video.parentNode || video.dataset?.videoErrorHandled === '1') return;
-  if (video.dataset) video.dataset.videoErrorHandled = '1';
-  const rawUrl = String(video.currentSrc || video.getAttribute?.('src') || '');
+  const error = video?.error;
+  if (!error || !video.isConnected || _handledMarkdownVideoErrors.get(video) === error) return;
+  const source = video.getAttribute('src');
+  _handledMarkdownVideoErrors.set(video, error);
+  // A retry or source change can supersede this error while the host checks the file.
+  const isCurrentError = () => video.isConnected
+    && _handledMarkdownVideoErrors.get(video) === error
+    && video.error === error
+    && video.getAttribute('src') === source;
+  const rawUrl = String(video.currentSrc || source || '');
   const invoke = typeof window !== 'undefined' && window.orkas && typeof window.orkas.invoke === 'function'
     ? window.orkas.invoke.bind(window.orkas)
     : null;
@@ -1944,7 +1951,7 @@ function _diagnoseMarkdownVideoError(video) {
   }
   Promise.resolve(invoke('media.diagnose', { url: rawUrl }))
     .then((result) => {
-      if (!video.parentNode) return;
+      if (!isCurrentError()) return;
       const diagnosis = String(result?.diagnosis || '').toLowerCase();
       if (diagnosis === 'not_found' || diagnosis === 'source_not_found') {
         _replaceMissingMarkdownVideo(video);
@@ -1953,7 +1960,7 @@ function _diagnoseMarkdownVideoError(video) {
       _showMarkdownVideoLoadFailure(video);
     })
     .catch(() => {
-      if (video.parentNode) _showMarkdownVideoLoadFailure(video);
+      if (isCurrentError()) _showMarkdownVideoLoadFailure(video);
     });
 }
 
