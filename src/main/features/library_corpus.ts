@@ -213,11 +213,17 @@ const _corpora = new Map<string, { corpus: LibraryCorpus; spec: CorpusSpec }>();
 const _suspended = new Map<string, CorpusSpec>();
 let _closing = false;
 
+export class LibraryIndexClosingError extends Error {
+  constructor() {
+    super('library indexing is closing');
+  }
+}
+
 /** Open (or retrieve) the corpus for a dbDir. Corpora are cached so every
  *  caller shares one queue per index — two queues over one `vector.db` would
  *  interleave writes to the same rows. */
 export function openLibraryCorpus(spec: CorpusSpec): LibraryCorpus {
-  if (_closing) throw new Error('library indexing is closing');
+  if (_closing) throw new LibraryIndexClosingError();
   const cached = _corpora.get(spec.dbDir);
   if (cached) return cached.corpus;
   const corpus = createCorpus(spec);

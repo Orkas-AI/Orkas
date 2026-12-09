@@ -31,6 +31,7 @@ import * as projectTasks from '../features/project_tasks';
 import * as projectDriver from '../features/project_driver';
 import * as projectDriverRunner from '../features/project_driver_runner';
 import * as projectLibraryIndexer from '../features/project_library_indexer';
+import { LibraryIndexClosingError } from '../features/library_corpus';
 import * as groupChat from '../features/group_chat';
 import { readState } from '../features/group_chat/state';
 import type { GroupEvent } from '../features/group_chat/bus';
@@ -4489,6 +4490,10 @@ export function register(): void {
       }
       return { ok: true, ...(result || {}) };
     } catch (err) {
+      // The renderer can still poll after shutdown has stopped admitting index work.
+      if (channel === 'projects.files.status' && err instanceof LibraryIndexClosingError) {
+        return { ok: false, code: 'E_LIBRARY_CLOSING', error: err.message };
+      }
       const normalized = normalizeAppError(err);
       const rawCode = (err as { code?: unknown }).code;
       const code = typeof rawCode === 'number'
