@@ -1,8 +1,8 @@
 /**
- * Reading a file outside a tool's own roots follows the user's local-access setting, the
- * same way the file tools do (`gatePathAccess` in file-tools.ts):
+ * Check read scope and sensitive paths independently, as the ordinary file tools do.
  *
- * - `workspace_approval` keeps work to the workspace and attachments: refused;
+ * - `workspace_approval` keeps work to the workspace and attachments, with confirmation
+ *   for sensitive paths inside that scope;
  * - `all_files_approval` (the default) reads anywhere, asking first for a sensitive path
  *   (Desktop, Documents, Downloads, keys and credentials), with the folder grant the
  *   standard prompt offers;
@@ -24,12 +24,14 @@ export interface OutsideReadRequest {
   cid?: string;
   agentId?: string;
   agentName?: string;
-  /** The tool's own readable roots; a path inside them needs nothing more. */
+  /** The tool's own readable roots; sensitive path checks still apply within them. */
   roots: readonly string[];
   abs: string;
   /** The operation the approval prompt names, as the file tools name theirs, e.g. "video.import". */
   operation: string;
   ctx?: ToolContext;
+  /** Input preflight may only inspect files that need no interactive approval. */
+  allowPrompt?: boolean;
 }
 
 export type OutsideReadResult =
@@ -57,8 +59,8 @@ function accessSetting(): { outside: boolean; ask: boolean } {
 
 export async function gateOutsideRead(request: OutsideReadRequest): Promise<OutsideReadResult> {
   const { abs, roots, operation } = request;
-  if (roots.length && isPathAllowed(abs, roots)) return { ok: true };
-  if (isPathAllowed(abs, [WS_ROOT])) {
+  const inScope = roots.length > 0 && isPathAllowed(abs, roots);
+  if (!inScope && isPathAllowed(abs, [WS_ROOT])) {
     return {
       ok: false,
       code: 'E_PATH_OUT_OF_SCOPE',
@@ -66,7 +68,7 @@ export async function gateOutsideRead(request: OutsideReadRequest): Promise<Outs
     };
   }
   const setting = accessSetting();
-  if (!setting.outside) {
+  if (!inScope && !setting.outside) {
     return {
       ok: false,
       code: 'E_PATH_OUT_OF_SCOPE',
@@ -74,18 +76,21 @@ export async function gateOutsideRead(request: OutsideReadRequest): Promise<Outs
     };
   }
   if (!setting.ask) return { ok: true };
-  // This is already outside the real readable roots. Check both the name
-  // supplied by the user and its filesystem destination before granting access.
+  // An approved root exempts broad location rules, while intrinsic sensitive
+  // patterns apply to both the supplied name and its filesystem destination.
+  const resolved = resolveSandboxRoot(abs);
+  const policyScope = inScope ? { trustedRoots: [abs, resolved] } : undefined;
   let subject = abs;
-  let reasons = sensitivePathReasons(subject, 'read');
-  if (!reasons.length) {
-    const resolved = resolveSandboxRoot(abs);
-    if (resolved === abs) return { ok: true };
+  let reasons = sensitivePathReasons(subject, 'read', policyScope);
+  if (!reasons.length && resolved !== abs) {
     subject = resolved;
-    reasons = sensitivePathReasons(subject, 'read');
+    reasons = sensitivePathReasons(subject, 'read', policyScope);
   }
   if (!reasons.length) return { ok: true };
-  const folderRead = locationOnlyRead(subject);
+  if (request.allowPrompt === false) {
+    return { ok: false, code: 'E_SENSITIVE_PATH_DENIED', message: 'Sensitive read requires approval; not checked during input preflight.' };
+  }
+  const folderRead = locationOnlyRead(subject, policyScope);
   const decision = await requestBashDecision({
     uid: request.userId,
     cid: request.cid ?? '',
@@ -94,6 +99,7 @@ export async function gateOutsideRead(request: OutsideReadRequest): Promise<Outs
     command: '',
     operation,
     subject,
+    taskTarget: resolved,
     reasons,
     ...(folderRead ? { folderRead } : {}),
     onWaiting: waitingProgress(request.ctx, operation),

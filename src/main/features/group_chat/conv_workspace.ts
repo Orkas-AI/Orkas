@@ -9,9 +9,8 @@
  * conversation-specific subdir keeps the lineage grouped and the root tidy.
  *
  * Semantics:
- *   - Lazy: subdir is resolved + mkdir'd on the first call from `bus.ts`,
- *     which only fires when there's actual conversation activity. Old convs
- *     that never call this stay at the root workspace (= legacy behaviour).
+ *   - Lazy: the subdir name is resolved on first use. The producing tool
+ *     creates the directory when it needs it.
  *   - Frozen: once chosen and persisted to `state.json::workspace_dir`, the
  *     subdir basename is never re-derived. Renaming the conv title later
  *     does NOT move the directory.
@@ -19,23 +18,16 @@
  *     still allows the entire user workspace tree, so cross-conv reads via
  *     absolute path remain possible.
  *
- * Slug rules — see `slugifyConvTitle()` body. Goal: human-readable Finder
- * navigation (CJK preserved, English lowercased, no opaque cid hex).
- *
- * Placeholder fallback: when the title is missing / equals the i18n
- * placeholder (English "New conversation" or its localized form
- * "新对话") / slug-ifies to empty / hits
- * a Windows reserved name, we fall back to `chat-{YYYY-MM-DD}-{N}`. The
- * fallback is also frozen on first use, so a write that fired before the
- * conv got its real auto-generated title locks in the date-based name —
- * that's the accepted cost of lazy resolution.
+ * New names use a readable title (or `chat-{YYYY-MM-DD}` for a placeholder)
+ * plus a conversation-specific suffix. Existing bindings keep their names.
  */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { appConversationRoot } from '../../paths';
 
-import { getWorkspacePath } from '../user_workspace';
+import { getWorkspaceLocation, getWorkspacePath } from '../user_workspace';
 import { getConversationMetadata } from '../chats';
 import { readState, setWorkspaceDirOnce } from './state';
 import { PLACEHOLDER_TITLES } from './conv_title';
@@ -75,6 +67,17 @@ export function resolveConversationWorkspaceChild(workspaceRoot: string, rawDir:
   return resolved;
 }
 
+/** The selected workspace root when `workingDir` is this conversation's own
+ * child folder of it, else ''. Prompts name the root only then: the user's
+ * files sit there while the conversation starts in an empty child (an equal
+ * path, as for legacy conversations and app runs, has nothing to explain). */
+export function workspaceRootAboveConversationDir(workspaceRoot: string, workingDir: string): string {
+  if (!workspaceRoot || !workingDir) return '';
+  const root = path.resolve(workspaceRoot);
+  const dir = path.resolve(workingDir);
+  return dir !== root && path.dirname(dir) === root ? root : '';
+}
+
 /** Pure slug derivation. Returns empty string on placeholder / unusable input;
  *  callers fall back to the date-based name. Exported for unit testing. */
 export function slugifyConvTitle(rawTitle: string | undefined | null): string {
@@ -104,42 +107,34 @@ export function slugifyConvTitle(rawTitle: string | undefined | null): string {
   s = s.replace(/-+/g, '-');
   s = s.replace(/^[-.]+|[-.]+$/g, '');
 
-  // 6. Length cap.
-  if (s.length > MAX_SLUG_LEN) s = s.slice(0, MAX_SLUG_LEN).replace(/-+$/, '');
+  // 6. Length cap, without splitting a supplementary Unicode character.
+  if (s.length > MAX_SLUG_LEN) {
+    s = s.slice(0, MAX_SLUG_LEN).replace(/[\uD800-\uDBFF]$/, '').replace(/-+$/, '');
+  }
 
   if (!s) return '';
   if (WINDOWS_RESERVED.has(s.toLowerCase())) return '';
   return s;
 }
 
-/** Pick a date-based fallback slug, scanning sibling dirs to find the next
- *  unused suffix (`chat-YYYY-MM-DD-1` → `-2` → ...). Stable across calls
- *  within the same day (next call gets the next free N). */
-function pickFallbackSlug(workspaceRoot: string): string {
+/** Use the date as the readable part when a title is unavailable. */
+function fallbackSlug(): string {
   const today = new Date();
   const yyyy = today.getFullYear().toString().padStart(4, '0');
   const mm = (today.getMonth() + 1).toString().padStart(2, '0');
   const dd = today.getDate().toString().padStart(2, '0');
-  const base = `chat-${yyyy}-${mm}-${dd}`;
-  for (let n = 1; n < 10000; n++) {
-    const candidate = `${base}-${n}`;
-    if (!fs.existsSync(path.join(workspaceRoot, candidate))) return candidate;
-  }
-  // 10000 chats produced on a single day is well past pathological — caller
-  // sees a unique-but-suffixed name rather than an exception.
-  return `${base}-${Date.now()}`;
+  return `chat-${yyyy}-${mm}-${dd}`;
 }
 
 /** Return a slug with collisions resolved by `-2` / `-3` / ... suffixing.
- *  Treats an existing dir of the same name as a collision (likely produced
- *  by a different conv with the same title). */
+ *  A user-selected workspace can already contain the generated name. */
 function uniquifySlug(workspaceRoot: string, slug: string): string {
   if (!fs.existsSync(path.join(workspaceRoot, slug))) return slug;
   for (let n = 2; n < 10000; n++) {
     const candidate = `${slug}-${n}`;
     if (!fs.existsSync(path.join(workspaceRoot, candidate))) return candidate;
   }
-  return `${slug}-${Date.now()}`;
+  return `${slug}-${Date.now().toString(36)}`;
 }
 
 /**
@@ -148,9 +143,8 @@ function uniquifySlug(workspaceRoot: string, slug: string): string {
  * - else if the conv has no entry yet (genuinely a legacy conv without a
  *   conversation record, or `state.json` not yet written) → return the
  *   user-level workspace verbatim, do NOT persist anything (legacy behaviour)
- * - else → derive slug from current title, fall back to date-based name on
- *   placeholder, uniquify against sibling dirs, persist the slug choice to
- *   `state.json::workspace_dir`, return the absolute path
+ * - else → derive a slug from the current title and conversation ID, avoid
+ *   existing directories, and persist the choice to `state.json::workspace_dir`
  *
  * **Does NOT mkdir** — the directory is materialised lazily by the producing
  * tool (write_file mkdirs parent before write; create_pdf / image gen
@@ -161,9 +155,12 @@ function uniquifySlug(workspaceRoot: string, slug: string): string {
  * footprint on disk — which is what users expect when the conversation
  * never produced anything.
  */
-export async function getConversationWorkspacePath(uid: string, cid: string): Promise<string> {
+export async function resolveConversationWorkspace(uid: string, cid: string): Promise<{ root: string; directory: string }> {
   const appRoot = appConversationRoot(uid, cid);
-  if (appRoot) return path.join(appRoot, 'workspace');
+  if (appRoot) {
+    const root = path.join(appRoot, 'workspace');
+    return { root, directory: root };
+  }
   // Resolve the conv's project membership ONCE so workspace resolution
   // picks up the project-scoped selection (per CLAUDE.md projects feature).
   // For convs without a project this is a no-op (projectId stays undefined).
@@ -184,32 +181,40 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
       log.warn('conversation workspace fallback: conversation record missing', {
         cid: maskId(cid),
       });
-      return getWorkspacePath(uid);
+      const root = getWorkspacePath(uid, undefined, cid);
+      return { root, directory: root };
     }
   } catch (err) {
     log.warn('conversation workspace fallback: conversation lookup failed', {
       cid: maskId(cid),
       error: logErrorSummary(err),
     });
-    return getWorkspacePath(uid);
+    const root = getWorkspacePath(uid, undefined, cid);
+    return { root, directory: root };
   }
 
-  const root = getWorkspacePath(uid, projectId);
+  const { root, directoryName } = getWorkspaceLocation(uid, projectId, cid);
 
   // Fast path: state already has a workspace_dir baked in.
   const cur = await readState(uid, cid);
-  if (cur.workspace_dir) {
-    const persistedPath = resolveConversationWorkspaceChild(root, cur.workspace_dir);
-    if (persistedPath) return persistedPath;
+  const assignedDirectory = directoryName ?? cur.workspace_dir;
+  if (assignedDirectory) {
+    const persistedPath = resolveConversationWorkspaceChild(root, assignedDirectory);
+    if (persistedPath) return { root, directory: persistedPath };
     log.warn('conversation workspace fallback: invalid persisted directory', {
       cid: maskId(cid),
     });
-    return root;
+    return { root, directory: root };
   }
 
-  let slug = slugifyConvTitle(title);
-  if (!slug) slug = pickFallbackSlug(root);
-  else slug = uniquifySlug(root, slug);
+  const label = slugifyConvTitle(title) || fallbackSlug();
+  // Tilde is excluded by the legacy slug rules, including for saved names
+  // whose directories have not yet been created. Keep generated IDs verbatim
+  // and bound other IDs to a fixed, filesystem-safe length.
+  const identity = /^[0-9a-f]{12}$/.test(cid)
+    ? cid
+    : createHash('sha256').update(cid).digest('hex').slice(0, 16);
+  const slug = uniquifySlug(root, `${label}~${identity}`);
 
   // Persist the choice. setWorkspaceDirOnce is idempotent: if a concurrent
   // call beat us to it, our slug is dropped and we re-read the winner. The
@@ -224,17 +229,20 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
     lazy_mkdir: true,
   });
   const selectedPath = resolveConversationWorkspaceChild(root, finalSlug);
-  if (selectedPath) return selectedPath;
+  if (selectedPath) return { root, directory: selectedPath };
   log.warn('conversation workspace fallback: invalid selected directory', {
     cid: maskId(cid),
   });
-  return root;
+  return { root, directory: root };
+}
+
+export async function getConversationWorkspacePath(uid: string, cid: string): Promise<string> {
+  return (await resolveConversationWorkspace(uid, cid)).directory;
 }
 
 /** The directory this conversation's agents actually ran in, or '' when it
- * cannot be named yet. A coding agent's frozen `coding_project_dir` wins,
- * matching how `bus.ts` picks a CLI cwd; everything else uses the frozen
- * per-conversation workspace subdir.
+ * cannot be named yet. The last resolved coding directory wins; other
+ * conversations use their recorded workspace subdirectory.
  *
  * Read-only counterpart of `getConversationWorkspacePath`: it never derives,
  * uniquifies, or persists a slug, so a caller that merely wants to interpret a
@@ -259,8 +267,6 @@ export async function readConversationAuthoringDir(uid: string, cid: string): Pr
     });
     return '';
   }
-  return resolveConversationWorkspaceChild(
-    getWorkspacePath(uid, projectId),
-    state.workspace_dir,
-  );
+  const { root, directoryName } = getWorkspaceLocation(uid, projectId, cid);
+  return resolveConversationWorkspaceChild(root, directoryName ?? state.workspace_dir);
 }

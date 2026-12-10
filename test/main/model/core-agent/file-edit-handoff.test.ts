@@ -97,7 +97,10 @@ it('does not let a decoded read authorize an edit that would rewrite the file as
   expect(decoded.content).toContain('中文,AB');
   expect(ctx.state.readFileState.has(file)).toBe(false);
   const rejected = await call('edit_file', { path: 'orders.csv', old_string: 'AB', new_string: 'CD' });
-  expect(rejected.content).toContain('E_NOT_READ');
+  expect(rejected.isError).toBe(true);
+  expect(rejected.content).toContain('E_NOT_EDITABLE');
+  expect(rejected.content).toContain('encoding-aware editor');
+  expect(ctx.state.readFileState.has(file)).toBe(false);
   expect(fs.readFileSync(file)).toEqual(gbk);
 });
 

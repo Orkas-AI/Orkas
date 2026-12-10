@@ -20,9 +20,11 @@ export type ProgramChildResult = {
   }>;
 };
 
+export type UnavailableProgramTool = { name: string; suggestion?: string };
+
 export type ProgramVmResult =
   | { status: "completed"; output?: string }
-  | { status: "failed"; code: string; message: string; error?: ProgramErrorDiagnostic };
+  | { status: "failed"; code: string; message: string; error?: ProgramErrorDiagnostic; unavailableTool?: UnavailableProgramTool };
 
 export type ProgramVmRequest = {
   executionId: number;

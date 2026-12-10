@@ -37,6 +37,8 @@ const streamProbe = vi.hoisted(() => ({
   dispatchResults: [] as string[],
   maxToolLoops: [] as Array<number | undefined>,
   toolLists: [] as Array<string[] | undefined>,
+  images: [] as any[],
+  requiredImages: [] as boolean[],
 }));
 
 // Mock the model client so `runTurn` doesn't try to do a real LLM call.
@@ -55,7 +57,18 @@ vi.mock('../../../../src/main/model/client', () => ({
     streamProbe.historyResources.push(Array.isArray(_opts?.historyResources) ? [..._opts.historyResources] : []);
     streamProbe.maxToolLoops.push(typeof _opts?.maxToolLoops === 'number' ? _opts.maxToolLoops : undefined);
     streamProbe.toolLists.push(Array.isArray(_opts?.toolList) ? [..._opts.toolList] : undefined);
+    streamProbe.images.push(_opts.images);
+    streamProbe.requiredImages.push(_opts.requireImageInput === true);
     const message = rawMessage;
+    if (message.includes('REGION_ITEM_')) {
+      if (message.includes('REGION_ITEM_THREE') && streamProbe.slowGate) await streamProbe.slowGate;
+      if (message.includes('REGION_ITEM_TWO')
+          && streamProbe.messages.filter(text => text.includes('REGION_ITEM_TWO')).length === 1) {
+        yield { type: 'error', text: 'Synthetic region failure' };
+      } else yield { type: 'final', text: 'Answer for ' + (message.includes('REGION_ITEM_ONE') ? 'one' : 'two') };
+      yield { type: 'done' };
+      return;
+    }
     const reasoningMarker = 'REASONING_PROCESS_PERSISTENCE_TEST:';
     const reasoningIdx = message.indexOf(reasoningMarker);
     if (isCommanderTurn && reasoningIdx >= 0) {
@@ -319,7 +332,7 @@ vi.mock('../../../../src/main/model/client', () => ({
       yield {
         type: 'error',
         text: 'The model service rejected this request (HTTP 400).',
-        detail: 'Provider said: image input is not supported',
+        detail: 'Provider said: api_key=example-test-key ![image](https://example.test/image.png) <response>',
         failureKind: 'model',
         failureCode: 'provider_http_400',
       };
@@ -340,6 +353,35 @@ vi.mock('../../../../src/main/model/client', () => ({
         yield { type: 'delta', text: 'Delivered.', phase: 'pending' };
         yield { type: 'final', text: 'Delivered.' };
       }
+      yield { type: 'done' };
+      return;
+    }
+    if (isCommanderTurn && message.includes('能加上这个功能吗')) {
+      const { mapCoreAgentEvents } = await import('../../../../src/main/model/core-agent/event-mapper');
+      const commentary = '我交给 @软件工程师 核对模型选择和请求链路。';
+      const answer = '能加。入口可以放在普通对话的模型选择器旁。';
+      async function* response(): AsyncIterable<import('#core-agent').AgentRunEvent> {
+        yield { type: 'text_delta', text: commentary };
+        yield { type: 'text_phase', phase: 'commentary' };
+        yield { type: 'text_delta', text: answer };
+        yield { type: 'text_phase', phase: 'final_answer' };
+        yield {
+          type: 'done',
+          result: {
+            text: commentary + answer,
+            content: [
+              { type: 'text', text: commentary, textSignature: '{"v":1,"phase":"commentary"}' },
+              { type: 'text', text: answer, textSignature: '{"v":1,"phase":"final_answer"}' },
+            ],
+            meta: {
+              durationMs: 1, model: 'fixture', provider: 'openai-codex', stopReason: 'end_turn',
+              usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
+              toolLoops: 0, compactionCount: 0,
+            },
+          },
+        };
+      }
+      yield* mapCoreAgentEvents(response(), { failureTrackingScope: {}, streamUnphasedText: true });
       yield { type: 'done' };
       return;
     }
@@ -473,6 +515,7 @@ beforeEach(async () => {
   streamProbe.dispatchResults.length = 0;
   streamProbe.maxToolLoops.length = 0;
   streamProbe.toolLists.length = 0;
+  streamProbe.images.length = 0;
   streamGate.releaseActiveTurn = null;
   cidsToDrop.clear();
   const users = await import('../../../../src/main/features/users');
@@ -541,6 +584,10 @@ async function waitForQuiescent(uid: string, cid: string, timeoutMs = 10_000) {
   throw new Error(`bus did not quiesce for ${uid}/${cid}`);
 }
 
+async function loadOutputHooksForTest() {
+  return import('../../../../src/main/features/produced_output_hooks');
+}
+
 describe('group_chat bus › enqueue routing + persistence', () => {
   it('keeps the exhausted allowance latched until a new user message starts work', async ({ onTestFinished }) => {
     const oldLimit = process.env.ORKAS_MAX_TASK_TOKENS;
@@ -560,10 +607,10 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(streamProbe.messages).toHaveLength(before);
     expect(meter.taskTokens(cid)).toBe(500);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Start a new request' });
-    await waitForQuiescent(TEST_UID, cid);
+    await waitForQuiescent(TEST_UID, cid, process.platform === 'win32' ? 25_000 : 10_000);
     expect(meter.taskTokens(cid)).toBe(0);
     expect(streamProbe.messages.length).toBeGreaterThan(before);
-  });
+  }, process.platform === 'win32' ? 55_000 : 30_000);
 
   // 2026-10-04: an Agent reply that only named the commander in prose
   // (`… 不带代码格式的 @指挥官 …`) was routed to it, started an unsolicited
@@ -583,6 +630,23 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect((await bus.listConversationTasks(TEST_UID, cid)).some((task) => task.assignee === 'commander')).toBe(false);
   });
 
+  it('keeps the same precise timestamp in the reply and durable transcript', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const paths = await import('../../../../src/main/paths');
+    const cid = 'message-time-compatibility';
+    cidsToDrop.add(cid);
+    const before = Date.now();
+    const msg = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: AGENT_ID, text: 'Completed', turn_end: true });
+    const after = Date.now();
+    const records = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line));
+    const saved = records.find(row => row.id === msg.id);
+    expect(saved).toMatchObject({ ts: msg.ts, ts_ms: msg.ts_ms });
+    expect(saved.ts).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+    expect(saved.ts_ms).toBeGreaterThanOrEqual(before);
+    expect(saved.ts_ms).toBeLessThanOrEqual(after);
+  });
+
   it('foreground enqueue cancels reflection and drains its started write before model execution', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const { beginReflection } = await import('../../../../src/main/features/reflection-coordination');
@@ -600,11 +664,11 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     finishWrite();
     try {
       await send;
-      await waitForQuiescent(TEST_UID, 'reflection-handoff');
+      await waitForQuiescent(TEST_UID, 'reflection-handoff', process.platform === 'win32' ? 25_000 : 10_000);
       expect(saved).toBe(true);
       expect(streamProbe.messages.length).toBeGreaterThan(previousCalls);
     } finally { await write; await reflection.close(); }
-  });
+  }, process.platform === 'win32' ? 55_000 : 30_000);
 
   it.each([
     ['preserve', '@指挥官 DISPLAY_PROVENANCE_TEST', '@指挥官 DISPLAY_PROVENANCE_TEST'],
@@ -739,6 +803,25 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     ))).toBe(true);
   });
 
+  it('persists the feasibility answer without promoting an unexecuted delegation into the reply', async () => {
+    const cid = 'cid-feasibility-with-delegation-commentary';
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const paths = await import('../../../../src/main/paths');
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '能加上这个功能吗' });
+    // A cold Windows fixture can take more than 10 seconds to settle its durable writes.
+    await waitForQuiescent(TEST_UID, cid, process.platform === 'win32' ? 25_000 : 10_000);
+
+    const rows = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .trim().split('\n').map((line) => JSON.parse(line));
+    const reply = rows.find((row) => row.from === 'commander');
+    expect(reply?.text).toBe('能加。入口可以放在普通对话的模型选择器旁。');
+    expect(reply?.process).toContainEqual(expect.objectContaining({
+      text: '我交给 @软件工程师 核对模型选择和请求链路。',
+    }));
+    expect(rows.map((row) => row.from)).toEqual(['user', 'commander']);
+    expect(rows.some((row) => row.dispatch)).toBe(false);
+  }, process.platform === 'win32' ? 55_000 : 30_000);
+
   it.each(['success', 'failure', 'abort'])('preserves visible draft and commentary without duplication or silent replay: %s', async ending => {
     const cid = `cid-native-draft-${ending}`;
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -771,17 +854,32 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       .toEqual(ending === 'success' ? ['Inspect sources.', 'Verify results.', 'Delivered.'] : ['Inspect sources.', 'Verify results.']);
   });
 
-  it('shows the sanitized provider explanation beside the failure', async () => {
+  it('shows the sanitized provider explanation only in the owning desktop view', async () => {
     const cid = 'cid-native-rejected-detail';
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const paths = await import('../../../../src/main/paths');
+    const { projectProviderErrorDetail } = await import('../../../../src/main/features/group_chat/provider_error_display');
+    const { renderMarkdown } = require('../../../../src/renderer/modules/utils.js');
+    const events: any[] = [];
+    const unsubscribe = bus.subscribe(TEST_UID, cid, event => events.push(event));
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'REJECTED_WITH_DETAIL_TEST' });
     await waitForQuiescent(TEST_UID, cid);
+    unsubscribe();
     const rows = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
       .trim().split('\n').map(line => JSON.parse(line));
     const reply = rows.find(row => row.from === 'commander');
     expect(reply.failure_code).toBe('provider_http_400');
-    expect(reply.text).toMatch(/rejected this request \(HTTP 400\)\.<\/span> <span>Provider said: image input is not supported<\/span>$/);
+    expect(reply.text).toContain('rejected this request (HTTP 400)');
+    expect(reply.text).not.toContain('example-test-key');
+    const busMessage = events.find(event => event.type === 'message' && event.msg.id === reply.id).msg;
+    expect(busMessage.text).toBe(reply.text);
+    expect(projectProviderErrorDetail('another-user', cid, busMessage)).toEqual(busMessage);
+    expect(projectProviderErrorDetail(TEST_UID, 'another-conversation', busMessage)).toEqual(busMessage);
+    const html = renderMarkdown(projectProviderErrorDetail(TEST_UID, cid, busMessage).text);
+    expect(html).not.toMatch(/<(?:img|a|response)(?:\s|>)/);
+    const visible = html.replace(/<[^>]*>/g, '').replace(/&#(\d+);/g, (_: string, n: string) => String.fromCodePoint(Number(n)));
+    expect(visible).toContain('Provider said:');
+    expect(visible).not.toContain('example-test-key');
   });
 
   it.each(['codex', 'claude'])('recovers the complete active %s display without retaining another event log', async cli => {
@@ -898,6 +996,68 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(cliRunMock.calls).toHaveLength(1);
   });
 
+  it.each([
+    ['a completed reply before background work', true, ['final_answer', 'final_answer']],
+    ['background task progress', false, ['commentary', 'final_answer']],
+  ])('classifies a Claude message that precedes %s', async (_label, resultBoundary, phases) => {
+    const paths = await import('../../../../src/main/paths');
+    const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+    spec.runtime = { kind: 'cli', cli: 'claude' };
+    fs.writeFileSync(agentFile, JSON.stringify(spec));
+    cliRunMock.nextEvents.push(
+      { type: 'text-delta', text: '## Full report\nThe answer.', itemId: 'm1' },
+      { type: 'status', status: 'background-running', taskId: 'bg-1',
+        ...(resultBoundary ? { resultBoundary: true } : {}) },
+      { type: 'text-delta', text: 'Background check finished.', itemId: 'm2' },
+    );
+    cliRunMock.nextResult = {
+      runId: 'claude-background-reply', status: 'completed',
+      output: '## Full report\nThe answer.\n\nBackground check finished.',
+      finalMessageText: 'Background check finished.',
+    };
+    const cid = `cid-claude-background-reply-${resultBoundary ? 'answer' : 'progress'}`;
+    const live: any[] = [];
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    bus.subscribe(TEST_UID, cid, event => live.push(event));
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} report` });
+    await waitForQuiescent(TEST_UID, cid);
+    const rows = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).filter(row => row.from === AGENT_ID);
+    expect(rows.map(row => row.text)).toEqual(['## Full report\nThe answer.', 'Background check finished.']);
+    expect(rows.map(row => row.display_phase)).toEqual(phases);
+    expect(rows.map(row => row.turn_end === true)).toEqual([false, true]);
+    // A reply is body content: it is not copied into the process rail.
+    expect((rows[0].process || []).filter((item: any) => item.type === 'progress'
+      && item.text === '## Full report\nThe answer.')).toHaveLength(resultBoundary ? 0 : 1);
+    const finalized = live.filter(event => event.type === 'process' && event.data?.type === 'native-message-finalized');
+    expect(finalized.map(event => event.data.phase)).toEqual([resultBoundary ? 'final_answer' : 'commentary']);
+  });
+
+  it('keeps the reply as the final body when the background follow-up says nothing', async () => {
+    const paths = await import('../../../../src/main/paths');
+    const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+    spec.runtime = { kind: 'cli', cli: 'claude' };
+    fs.writeFileSync(agentFile, JSON.stringify(spec));
+    cliRunMock.nextEvents.push(
+      { type: 'text-delta', text: 'The complete answer.', itemId: 'm1' },
+      { type: 'status', status: 'background-running', taskId: 'bg-1', resultBoundary: true },
+    );
+    cliRunMock.nextResult = {
+      runId: 'claude-silent-follow-up', status: 'completed',
+      output: 'The complete answer.', finalMessageText: '',
+    };
+    const cid = 'cid-claude-silent-follow-up';
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} report` });
+    await waitForQuiescent(TEST_UID, cid);
+    const rows = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).filter(row => row.from === AGENT_ID);
+    expect(rows.map(row => [row.text, row.display_phase, row.turn_end === true]))
+      .toEqual([['The complete answer.', 'final_answer', true]]);
+  });
+
   it.each(['failed', 'timeout', 'cancelled'])('keeps completed Claude messages when a later message is %s', async status => {
     const paths = await import('../../../../src/main/paths');
     const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
@@ -964,6 +1124,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       .trim().split('\n').map(line => JSON.parse(line)).filter(row => row.from === AGENT_ID);
     expect(rows.map(row => row.text)).toEqual(['开始改。', '改完了。']);
     expect(rows[0].ts).toBe(localIsoAt(firstTokenAt));
+    expect(rows[0].ts_ms).toBe(firstTokenAt.getTime());
     expect(rows[0].ts).not.toBe(localIsoAt(secondTokenAt));
     expect(rows[0].ts < rows[1].ts).toBe(true);
     expect(cliRunMock.calls).toHaveLength(1);
@@ -2217,7 +2378,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(commanderMsg?.produced).toEqual([finalPath]);
   });
 
-  it('replaces an earlier publication with the eligible subset of a later declaration', async () => {
+  it('retains an earlier publication when a later non-empty declaration has no eligible files', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const paths = await import('../../../../src/main/paths');
     const cid = 'cid-output-publication-invalid-correction';
@@ -2241,10 +2402,10 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     const commanderMsg = rows.find((row: any) => row.from === 'commander');
     expect(commanderMsg?.text).toBe('published output ok');
     expect(commanderMsg?.failure_code).toBeUndefined();
-    expect(commanderMsg?.produced).toBeUndefined();
+    expect(commanderMsg?.produced).toEqual([finalPath]);
   });
 
-  it('persists only the terminal deliverable while retaining supporting-file ownership', async () => {
+  it('persists both report formats in delivery order and hides process files from the reply', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const paths = await import('../../../../src/main/paths');
     const cid = 'cid-produced-deliverable';
@@ -2273,14 +2434,14 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     const mainFile = path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`);
     const rows = fs.readFileSync(mainFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     const commanderMsg = rows.find((row: any) => row.from === 'commander' && row.text === 'produced filter ok');
-    expect(commanderMsg?.produced).toEqual([finalPath]);
+    expect(commanderMsg?.produced).toEqual([finalPath, sourcePath]);
     expect(bus._cidStateForTest(TEST_UID, cid)?.producedPaths.has(sourcePath)).toBe(true);
     expect(bus._cidStateForTest(TEST_UID, cid)?.producedPaths.has(previewPath)).toBe(true);
     expect(bus._cidStateForTest(TEST_UID, cid)?.producedPaths.has(finalPath)).toBe(true);
   });
 
   it('never finalizes a source-like file, including when it is explicitly published', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2327,7 +2488,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
   });
 
   it('does not finalize files produced at an open review gate', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2371,7 +2532,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
   });
 
   it('shows explicitly published review outputs at an open gate without finalizing them', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2413,7 +2574,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
   });
 
   it('shows and finalizes explicitly published draft videos at Gate D', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2454,8 +2615,8 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     }
   });
 
-  it('finalizes only the visible terminal deliverable, leaving supporting files untouched', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+  it('keeps the report source openable without finalizing it as an export', async () => {
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2528,7 +2689,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
   });
 
   it('finalizes explicitly published exported videos on terminal delivery', async () => {
-    const hooks = await import('../../../../src/main/features/produced_output_hooks');
+    const hooks = await loadOutputHooksForTest();
     const finalized: string[] = [];
     const unregister = hooks.registerProducedOutputHooks({
       finalizeFile: async (file) => { finalized.push(file); },
@@ -2627,6 +2788,15 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     fs.mkdirSync(path.dirname(processPath), { recursive: true });
     fs.writeFileSync(processPath, '{}');
 
+    const handbacks = new Map<string, { resultId?: string; files?: string[] }>();
+    const unsubscribe = bus.subscribe(TEST_UID, cid, (event) => {
+      if (event.type !== 'task_state' || event.task.status !== 'done' || event.task.assignee !== AGENT_ID) return;
+      const taskId = event.task.task_id;
+      handbacks.set(taskId, {
+        resultId: event.task.result_msg_id,
+        files: bus._cidStateForTest(TEST_UID, cid)?.dispatchResults.get(taskId)?.produced,
+      });
+    });
     await bus.enqueue({
       uid: TEST_UID,
       cid,
@@ -2637,11 +2807,14 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       })).toString('base64')}`,
     });
     await waitForQuiescent(TEST_UID, cid);
+    unsubscribe();
 
     const mainFile = path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`);
     const rows = fs.readFileSync(mainFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     const agentMsg = rows.find((row: any) => row.from === AGENT_ID && row.text === 'produced filter ok');
     expect(agentMsg?.produced).toBeUndefined();
+    expect(handbacks.get(agentMsg?.task_id)).toEqual({ resultId: agentMsg?.id, files: [processPath] });
+    expect(bus._cidStateForTest(TEST_UID, cid)?.dispatchResults.has(agentMsg?.task_id)).toBe(false);
     expect(streamProbe.dispatchResults.some((result) => result.includes(processPath))).toBe(true);
     expect(fs.existsSync(processPath)).toBe(true);
   });
@@ -3123,7 +3296,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(bus.runtimeSnapshot(TEST_UID, cid).activeTurns).toEqual([]);
   });
 
-  it('promotes an existing backend queue task into the matching native CLI turn', async () => {
+  it.each(['starting', 'ready'])('publishes a queued message and steers it into the same CLI turn when %s', async (phase) => {
     const paths = await import('../../../../src/main/paths');
     const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
     const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
@@ -3136,6 +3309,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       status: 'completed',
       output: 'Applied the queued update in the active run.',
     };
+    cliRunMock.publishIngress = phase === 'ready';
     cliRunMock.activeIngress = {
       submit: vi.fn(async (input: any) => {
         cliRunMock.submittedSteers.push(input);
@@ -3145,7 +3319,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
 
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const taskBoard = await import('../../../../src/main/features/group_chat/task_board');
-    const cid = 'cid-cli-promote-board-queue';
+    const cid = `cid-cli-promote-board-queue-${phase}`;
     cidsToDrop.add(cid);
     await bus.enqueue({
       uid: TEST_UID,
@@ -3155,8 +3329,9 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       forceTo: [AGENT_ID],
     });
     await vi.waitFor(() => {
+      expect(cliRunMock.calls).toHaveLength(1);
       expect(bus.runtimeSnapshot(TEST_UID, cid).activeTurns).toEqual([
-        expect.objectContaining({ actor: AGENT_ID, steerable: true }),
+        expect.objectContaining({ actor: AGENT_ID, steerable: phase === 'ready' }),
       ]);
     });
 
@@ -3171,20 +3346,31 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       .find((task) => task.status === 'queued');
     expect(queued).toBeTruthy();
 
-    const promoted = await bus.sendConversationTaskNow(TEST_UID, cid, queued!.task_id);
-    expect(promoted).toMatchObject({ ok: true });
-    await vi.waitFor(() => expect(cliRunMock.submittedSteers).toHaveLength(1));
-    expect(cliRunMock.submittedSteers[0].text).toContain('CLI_PROMOTE_QUEUED_UPDATE');
+    const readMessages = () => fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line));
+    try {
+      const promoted = await bus.sendConversationTaskNow(TEST_UID, cid, queued!.task_id);
+      expect(promoted).toMatchObject({ ok: true, message: { text: 'CLI_PROMOTE_QUEUED_UPDATE' } });
+      if (phase === 'starting') {
+        expect(readMessages().map(row => row.text)).toEqual(['CLI_PROMOTE_ACTIVE_TURN', 'CLI_PROMOTE_QUEUED_UPDATE']);
+        expect(cliRunMock.activeIngress.submit).not.toHaveBeenCalled();
+        expect(cliRunMock.calls[0].prompt).not.toContain('CLI_PROMOTE_QUEUED_UPDATE');
+        cliRunMock.calls[0].onActiveRunIngress(cliRunMock.activeIngress);
+      }
+      await vi.waitFor(() => expect(cliRunMock.submittedSteers).toHaveLength(1));
+      expect(cliRunMock.submittedSteers[0].text).toContain('CLI_PROMOTE_QUEUED_UPDATE');
 
-    const absorbedRunning = (await taskBoard.listTasks(TEST_UID, cid))
-      .find((task) => task.task_id === queued!.task_id);
-    expect(absorbedRunning).toMatchObject({
-      status: 'running',
-      absorbed_into_turn_id: promoted.turn_id,
-    });
-
-    cliRunMock.releaseActiveIngressRun?.();
-    cliRunMock.releaseActiveIngressRun = null;
+      const absorbedRunning = (await taskBoard.listTasks(TEST_UID, cid))
+        .find((task) => task.task_id === queued!.task_id);
+      expect(absorbedRunning).toMatchObject({
+        status: 'running',
+        absorbed_into_turn_id: promoted.turn_id,
+      });
+    } finally {
+      cliRunMock.activeIngress = null;
+      cliRunMock.releaseActiveIngressRun?.();
+      cliRunMock.releaseActiveIngressRun = null;
+    }
     await waitForQuiescent(TEST_UID, cid);
 
     const rows = await taskBoard.listTasks(TEST_UID, cid);
@@ -3193,6 +3379,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(rows.every((task) => task.status === 'done')).toBe(true);
     expect(rows[0].result_msg_id).toBeTruthy();
     expect(rows[1].result_msg_id).toBe(rows[0].result_msg_id);
+    expect(readMessages().filter(row => row.text === 'CLI_PROMOTE_QUEUED_UPDATE')).toHaveLength(1);
   });
 
   it.each([
@@ -3230,11 +3417,10 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       const queued = (await board.listTasks(TEST_UID, cid)).find(task => task.status === 'queued')!;
       expect(cliRunMock.submittedSteers).toHaveLength(0);
       const promotion = await bus.sendConversationTaskNow(TEST_UID, cid, queued.task_id);
+      expect(promotion).toMatchObject({ ok: true, turn_id: child.turn_id, message: { text: 'Discuss the plan first.' } });
       if (mode === 'unavailable') {
-        expect(promotion).toEqual({ ok: false, error: 'turn_not_steerable' });
         expect(cliRunMock.submittedSteers).toHaveLength(0);
       } else {
-        expect(promotion).toMatchObject({ ok: true, turn_id: child.turn_id });
         await vi.waitFor(() => expect(cliRunMock.submittedSteers).toHaveLength(1));
         expect(cliRunMock.submittedSteers[0].text).toContain('Discuss the plan first.');
       }
@@ -3999,6 +4185,68 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     },
   );
 
+  it.each(['workspace', 'legacy workspace', 'legacy explicit'] as const)(
+    'applies a saved Agent directory to an existing coding conversation from %s', async (startingChoice) => {
+      const paths = await import('../../../../src/main/paths');
+      const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+      const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+      spec.runtime = { kind: 'cli', cli: 'codex' };
+      fs.writeFileSync(agentFile, JSON.stringify(spec));
+
+      const agents = await import('../../../../src/main/features/agents');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const workspace = await import('../../../../src/main/features/user_workspace');
+      const original = path.join(tmpDir, 'original-workspace');
+      const selected = path.join(tmpDir, 'selected-repo');
+      fs.mkdirSync(original);
+      fs.mkdirSync(selected);
+      expect(workspace.setWorkspacePath(TEST_UID, original).ok).toBe(true);
+      const cid = 'cid-existing-coding-dir';
+      const send = async (instruction: string) => {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: instruction });
+        await waitForQuiescent(TEST_UID, cid);
+      };
+      cliRunMock.nextResult = { runId: 'old-run', status: 'completed', output: 'Done.', sessionId: 'old-thread' };
+      await send('Inspect the current project.');
+      expect(cliRunMock.calls[0].cwd).toBe(original);
+
+      const directoryFile = paths.localCliDirectoryFile(TEST_UID, cid);
+      if (startingChoice !== 'workspace') {
+        fs.writeFileSync(directoryFile, JSON.stringify({
+          version: 1, directory: original, explicit: startingChoice === 'legacy explicit',
+        }));
+      }
+      await agents.setAgentCliProjectDir(TEST_UID, AGENT_ID, selected);
+
+      if (startingChoice === 'workspace') {
+        const sessions = await import('../../../../src/main/features/local_agents/sessions');
+        const previous = await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex');
+        expect(previous).toMatchObject({ sessionId: 'old-thread', turnId: expect.any(String), sourceMessageId: expect.any(String) });
+        await bus.enqueue({
+          uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Resume the previous task.',
+          failedTurnRetryMode: 'resume', retryFailedTurnId: previous!.turnId,
+          retrySourceMessageId: previous!.sourceMessageId,
+        });
+        await waitForQuiescent(TEST_UID, cid);
+        const chat = await import('../../../../src/main/features/group_chat');
+        expect(await chat.readMessages(TEST_UID, cid)).toContainEqual(expect.objectContaining({ failure_code: 'retry_state_unavailable' }));
+        expect(cliRunMock.calls).toHaveLength(1);
+        expect(await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex')).toEqual(previous);
+      }
+
+      cliRunMock.nextResult = { runId: 'next-run', status: 'completed', output: 'Done.', sessionId: 'next-thread' };
+      await send('Inspect the configured project.');
+      const expected = startingChoice === 'legacy explicit' ? original : selected;
+      expect(cliRunMock.calls[1].cwd).toBe(expected);
+      expect(cliRunMock.calls[1].resumeSessionId).toBe(expected === original ? 'old-thread' : undefined);
+
+      await agents.setAgentCliProjectDir(TEST_UID, AGENT_ID, '');
+      await send('Use the workspace setting.');
+      expect(cliRunMock.calls[2].cwd).toBe(original);
+      expect(cliRunMock.calls[2].resumeSessionId).toBe(expected === original ? 'next-thread' : undefined);
+    },
+  );
+
   it.each([
     { label: 'Project workspace when no Agent override exists', customOverride: false },
     { label: 'Agent custom directory ahead of the Project workspace', customOverride: true },
@@ -4492,9 +4740,9 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(reply?.text).not.toContain('javascript:');
     expect(reply?.text).not.toContain('https://cdn.example/generated.png');
     expect(reply?.text).not.toContain('https://cdn.example/generated.mp4');
-    // Normal delivery selection keeps the highest-priority terminal media in
-    // produced while both local copies remain owned and previewed inline.
-    expect(reply?.produced).toEqual([generatedVideoPath]);
+    // Both materialized files remain openable, with video first in the file
+    // row. The unmaterialized and rejected URLs never become local outputs.
+    expect(reply?.produced).toEqual([generatedVideoPath, generatedPath]);
     expect(bus._cidStateForTest(TEST_UID, cid)?.producedPaths.has(generatedPath)).toBe(true);
     expect(bus._cidStateForTest(TEST_UID, cid)?.producedPaths.has(generatedVideoPath)).toBe(true);
     expect(reply?.process).toContainEqual({
@@ -4700,6 +4948,9 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     });
     expect(conflictingRetry).toMatchObject({ ok: false, error: 'form already submitted with different values' });
 
+    const agentDefault = path.join(tmpDir, 'new-agent-default');
+    fs.mkdirSync(agentDefault);
+    await agents.setAgentCliProjectDir(TEST_UID, AGENT_ID, agentDefault);
     cliRunMock.nextResult = {
       runId: 'project-dir-form-replay',
       status: 'completed',
@@ -5868,6 +6119,30 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(cliRunMock.calls[2].prompt).toContain('第三轮');
   });
 
+  it('runs an older Codex retry in a fresh thread and keeps the current binding', async () => {
+    const paths = await import('../../../../src/main/paths');
+    const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+    spec.runtime = { kind: 'cli', cli: 'codex' };
+    fs.writeFileSync(agentFile, JSON.stringify(spec));
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const sessions = await import('../../../../src/main/features/local_agents/sessions');
+    const cid = 'cid-older-codex-retry';
+    cliRunMock.nextResult = { runId: 'newer-run', status: 'completed', output: 'Newer task done.', sessionId: 'newer-thread' };
+    const source = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Process the older report.' });
+    await waitForQuiescent(TEST_UID, cid);
+    const current = await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex');
+    expect(current?.sessionId).toBe('newer-thread');
+
+    cliRunMock.nextResult = { runId: 'retry-run', status: 'completed', output: 'Older report ready.', sessionId: 'isolated-thread' };
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Continue',
+      model_text: 'Retry the selected failure of the older report.', failedTurnRetryMode: 'recover', retrySourceMessageId: source.id });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(cliRunMock.calls[1].resumeSessionId).toBeUndefined();
+    expect(cliRunMock.calls[1].prompt).toContain('Retry the selected failure of the older report.');
+    expect(await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex')).toEqual(current);
+  });
+
   it('does not mark a fresh user-message slash session as durably bootstrapped', async () => {
     const paths = await import('../../../../src/main/paths');
     const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
@@ -6779,6 +7054,8 @@ describe('deferred user-message bubble (queued-until-execution, 2026-08-27)', ()
     // Local-time ISO without an offset parses as local time — same clock the
     // writer stamped from.
     expect(Date.parse(String(queuedRow.ts))).toBeGreaterThanOrEqual(entryBoundaryMs);
+    expect(queuedRow.ts_ms).toBeGreaterThanOrEqual(entryBoundaryMs);
+    expect(Math.floor(queuedRow.ts_ms / 1000) * 1000).toBe(Date.parse(queuedRow.ts));
   });
 
   it('a cancelled queued send never enters history; its text survives on the cancelled row', async () => {
@@ -6929,6 +7206,46 @@ describe('D29 planned dispatch (2026-10-04)', () => {
       .filter(Boolean).map((line) => JSON.parse(line))
       .filter((row: any) => row.from === 'user').map((row: any) => String(row.text));
   }
+
+  it('reports fresh activity while planning a new multi-Agent request in a long-idle conversation', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const { runtimeStatus } = await import('../../../../src/main/features/group_chat');
+    const { groupChatStateFile } = await import('../../../../src/main/paths');
+    const { writeJson } = await import('../../../../src/main/storage');
+    const cid = 'cid-d29-long-idle';
+    cidsToDrop.add(cid);
+    await writeJson(groupChatStateFile(TEST_UID, cid), {
+      version: 1, status: 'idle', in_flight: [], last_active_at: '2020-01-01T10:00:00',
+    });
+
+    let enterPlanning!: () => void;
+    const planning = new Promise<void>(resolve => { enterPlanning = resolve; });
+    let releasePlanning!: () => void;
+    const gate = new Promise<void>(resolve => { releasePlanning = resolve; });
+    const reply = planFor([
+      { assignee: 'commander', part: 'Tell the start of a story' },
+      { assignee: 'a1', part: 'Continue the story', after: ['t1'] },
+    ]);
+    await installPlanner(async () => {
+      enterPlanning();
+      await gate;
+      return reply();
+    });
+    const submittedAt = Date.now();
+    const send = bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+      text: `@commander Tell the start of a story. @${AGENT_NAME} Continue it.` });
+    try {
+      await Promise.race([planning, send]);
+      const runtime = await runtimeStatus(TEST_UID, cid);
+      expect(runtime).toMatchObject({ processing: true, active_turns: [] });
+      expect(Date.parse(runtime.processing_since || '')).toBeGreaterThanOrEqual(submittedAt);
+    } finally {
+      releasePlanning();
+      await send;
+      await waitForQuiescent(TEST_UID, cid);
+    }
+    expect(await runtimeStatus(TEST_UID, cid)).toMatchObject({ processing: false, processing_since: null });
+  });
 
   it('plans prose before a mention; each task gets the whole message and its own part', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -7138,3 +7455,243 @@ it('delivers a host send to its named recipient without moving the user reply ta
       processing: false, settled_run_id: admittedRuns[0],
     });
   });
+
+// Real source/account/storage/bus integration with a controlled model stream.
+// This establishes dispatch and persistence boundaries, not live-model quality
+// or renderer/product acceptance.
+it('region batch uses one canonical user message, cropped inputs and failed-only manual retry through the real bus', async () => {
+  const { PDFDocument, StandardFonts } = await import('pdf-lib');
+  const sharp = (await import('sharp')).default;
+  const chats = await import('../../../../src/main/features/chats');
+  const uploads = await import('../../../../src/main/features/chat_attachments');
+  const source = await import('../../../../src/main/features/group_chat/region-question-source');
+  const session = await import('../../../../src/main/features/group_chat/region-question-session');
+  const regionStore = await import('../../../../src/main/features/group_chat/region-question-store');
+  const bus = await import('../../../../src/main/features/group_chat/bus');
+  const taskBoard = await import('../../../../src/main/features/group_chat/task_board');
+  const layout = await import('../../../../src/main/util/project-layout');
+  const storage = await import('../../../../src/main/storage');
+  const conv = await chats.createConversation(TEST_UID, { title: 'Region dispatch boundary' });
+  const cid = conv.conversation_id;
+  cidsToDrop.add(cid);
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([400, 300]);
+  page.drawText('INSIDE_REGION', { x: 30, y: 240, font, size: 12 });
+  page.drawText('OUTSIDE_CANARY_DO_NOT_ADD', { x: 30, y: 30, font, size: 12 });
+  const original = Buffer.from(await pdf.save());
+  const uploaded = await uploads.uploadAttachment(TEST_UID, cid, 'region-boundary.pdf', original);
+  expect(uploaded.ok).toBe(true);
+  if (!uploaded.ok) throw new Error('Fixture upload unavailable');
+  const resolved = uploads.resolveAttachmentAbsPath(TEST_UID, cid, uploaded.info.name);
+  if (!resolved.ok) throw new Error('Fixture source unavailable');
+  const bound = await source.openRegionSource(TEST_UID, cid, resolved.absPath);
+  const raster = await source.readRegionSourcePage(TEST_UID, bound, 1);
+  const rect = { x: 0, y: 0, width: .9, height: .4 };
+  await source.saveSourceRegion(TEST_UID, bound, 0, { question: 'REGION_ITEM_ONE', page: 1, pageHash: raster.pageHash, rect });
+  await source.saveSourceRegion(TEST_UID, bound, 1, { question: 'REGION_ITEM_TWO', page: 1, pageHash: raster.pageHash, rect });
+  await source.saveSourceRegion(TEST_UID, bound, 2, { question: 'REGION_ITEM_THREE', page: 1, pageHash: raster.pageHash, rect });
+  await source.saveSourceRegion(TEST_UID, bound, 3, { question: 'REGION_ITEM_CANCEL', page: 1, pageHash: raster.pageHash, rect });
+  let releaseInitial!: () => void, releaseThird!: () => void;
+  streamProbe.slowGate = new Promise<void>(resolve => { releaseInitial = resolve; });
+  try {
+  await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'DEFERRED_SLOW_TURN_TEST', forceTo: ['commander'] });
+  await vi.waitFor(() => expect(streamProbe.messages.some(message => message.includes('DEFERRED_SLOW_TURN_TEST'))).toBe(true), { timeout: 30_000 });
+  streamProbe.messages.length = 0; streamProbe.images.length = 0; streamProbe.requiredImages.length = 0;
+  const batches = await Promise.all(Array.from({ length: 4 }, () => session.submitSourceRegions(TEST_UID, bound, 4)));
+  expect(new Set(batches.map(batch => batch.id)).size).toBe(1);
+  const queuedRows = await storage.readJsonl<any>(layout.conversationMessageReadFile(TEST_UID, cid), 100);
+  expect(queuedRows.filter(row => row.region_batch_id)).toHaveLength(0);
+  expect(streamProbe.messages).toHaveLength(0);
+  streamProbe.slowGate = new Promise<void>(resolve => { releaseThird = resolve; });
+  releaseInitial();
+  await vi.waitFor(async () => expect((await regionStore.loadBatch(TEST_UID, cid, batches[0].id)).items.map(item => item.status))
+    .toEqual(['completed', 'failed', 'running', 'queued']), { timeout: 30_000 });
+  let batch = await session.inspectSourceBatch(TEST_UID, bound, batches[0].id);
+  await vi.waitFor(() => expect(streamProbe.messages).toHaveLength(3), { timeout: 30_000 });
+  const cancelledTask = (await taskBoard.listTasks(TEST_UID, cid)).find(row => row.instruction === 'REGION_ITEM_CANCEL')!;
+  expect(bus.beginConversationTaskEdit(TEST_UID, cid, cancelledTask.task_id)).toMatchObject({ ok: false, error: 'not_editable' });
+  expect(await bus.sendConversationTaskNow(TEST_UID, cid, cancelledTask.task_id)).toMatchObject({ ok: false, error: 'not_sendable' });
+  expect(await bus.reassignConversationTask(TEST_UID, cid, cancelledTask.task_id, 'commander')).toMatchObject({ ok: false, error: 'not_reassignable' });
+  expect(await bus.cancelConversationTask(TEST_UID, cid, cancelledTask.task_id)).toMatchObject({ ok: true, scope: 'queued' });
+  expect((await regionStore.loadBatch(TEST_UID, cid, batch.id)).items[3].status).toBe('cancelled');
+  expect(streamProbe.messages).toHaveLength(3);
+  expect(streamProbe.messages[0]).toContain('REGION_ITEM_ONE');
+  expect(streamProbe.messages[0]).not.toContain('REGION_ITEM_TWO');
+  expect(streamProbe.messages[1]).not.toContain('REGION_ITEM_ONE');
+  for (let i = 0; i < 2; i++) {
+    expect(streamProbe.messages[i]).toContain('INSIDE_REGION');
+    expect(streamProbe.messages[i]).not.toContain('OUTSIDE_CANARY_DO_NOT_ADD');
+    expect(streamProbe.images[i]).toHaveLength(1);
+    const metadata = await sharp(Buffer.from(streamProbe.images[i][0].data, 'base64')).metadata();
+    expect(metadata.height).toBeLessThan(raster.height);
+  }
+  const firstReply = batch.items[0].replyMessageId;
+  await session.retrySourceBatchItem(TEST_UID, bound, batch.id, batch.items[1].region.id);
+  expect((await regionStore.loadBatch(TEST_UID, cid, batch.id)).items[1].status).toBe('queued');
+  expect(streamProbe.messages).toHaveLength(3);
+  // A delivered handoff can close its parent task without a final parent bubble.
+  const executor = await import('../../../../src/main/features/group_chat/plan_executor');
+  const silent = vi.spyOn(executor, 'onTurnFinished').mockResolvedValueOnce({ kind: 'silent' });
+  releaseThird();
+  try { await waitForQuiescent(TEST_UID, cid, 30_000); } finally { silent.mockRestore(); }
+  batch = await session.inspectSourceBatch(TEST_UID, bound, batch.id);
+  expect(batch.items.map(item => item.status)).toEqual(['completed', 'completed', 'completed', 'cancelled']);
+  expect(batch.items.map(item => item.attempts)).toEqual([1, 2, 1, 0]);
+  expect(batch.items[0].replyMessageId).toBe(firstReply);
+  expect(streamProbe.messages).toHaveLength(4);
+  expect(streamProbe.requiredImages).toEqual([true, true, true, true]);
+  expect(streamProbe.messages[3]).toContain('REGION_ITEM_TWO');
+  expect(streamProbe.messages.some(message => message.includes('REGION_ITEM_CANCEL'))).toBe(false);
+  const rows = await storage.readJsonl<any>(layout.conversationMessageReadFile(TEST_UID, cid), 100);
+  expect(rows.filter(row => row.from === 'user' && row.region_batch_id)).toHaveLength(1);
+  expect(rows.filter(row => row.from === 'user')).toHaveLength(2);
+  expect(rows.filter(row => row.region_item)).toHaveLength(3);
+  const thirdTask = (await taskBoard.listTasks(TEST_UID, cid)).find(task => task.turn_id === batch.items[2].attemptId);
+  expect(thirdTask?.status).toBe('done');
+  expect(batch.items[2].completedTaskId).toBe(thirdTask!.task_id);
+  expect(batch.items[2].replyMessageId).toBeUndefined();
+  expect(await fs.promises.readFile(resolved.absPath)).toEqual(original);
+  } finally { releaseInitial?.(); releaseThird?.(); streamProbe.slowGate = null; }
+});
+
+describe('CLI custom required-input continuation', () => {
+  const task = 'Write the speech proposal using the existing source files.';
+  const taskField = { id: 'task', label: 'Task', type: 'text', required: true };
+
+  async function setup(cli: 'opencode' | 'codex' | 'claude' | 'openclaw' = 'opencode', fields = [taskField]) {
+    const paths = await import('../../../../src/main/paths');
+    const agents = await import('../../../../src/main/features/agents');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const api = await import('../../../../src/main/features/group_chat');
+    const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+    spec.runtime = { kind: 'cli', cli };
+    spec.inputs = fields;
+    fs.writeFileSync(agentFile, JSON.stringify(spec));
+    agents.invalidateAgentListCache();
+    const directory = path.join(tmpDir, 'speech-workspace');
+    fs.mkdirSync(directory);
+    if (agents.cliIsCodingAgent(cli)) await agents.setAgentCliProjectDir(TEST_UID, AGENT_ID, directory);
+    return { paths, agents, bus, api, agentFile };
+  }
+
+  async function submit(cid: string, values: Record<string, unknown>) {
+    const api = await import('../../../../src/main/features/group_chat');
+    const rows = await api.readMessages(TEST_UID, cid);
+    const question = rows.filter(row => row.from === AGENT_ID && row.form && !row.form.submitted).at(-1)!;
+    expect(question?.form).toBeDefined();
+    const result = await api.markFormSubmittedAndDispatch({
+      userId: TEST_UID, cid, msgId: question.id, formId: question.form!.form_id, values,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.submission) throw new Error('Missing form replay');
+    expect((await api.send({ userId: TEST_UID, cid, text: result.submission.text,
+      entry_point: 'form_submission' })).ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    return question;
+  }
+
+  it.each(['opencode', 'codex', 'claude', 'openclaw'] as const)(
+    'starts %s once after a valid Task answer, preserving false and zero answers', async cli => {
+      const fields = [taskField,
+        { id: 'count', label: 'Count', type: 'number', required: true },
+        { id: 'approved', label: 'Approved', type: 'boolean', required: true }];
+      const { bus, api } = await setup(cli, fields);
+      const cid = `cid-required-task-${cli}`;
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} ${task}` });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls).toHaveLength(0);
+      const values = { task: 'Use the confirmed outline.', count: 0, approved: false };
+      const question = await submit(cid, values);
+
+      expect(cliRunMock.calls).toHaveLength(1);
+      expect(cliRunMock.calls[0].prompt).toContain(task);
+      expect(cliRunMock.calls[0].prompt).toContain('- task: Use the confirmed outline.');
+      expect(cliRunMock.calls[0].prompt).toContain('- count: 0');
+      expect(cliRunMock.calls[0].prompt).toContain('- approved: false');
+      const rows = await api.readMessages(TEST_UID, cid);
+      expect(rows.filter(row => row.form)).toHaveLength(1);
+      expect(rows.find(row => row.id === question.id)?.form).toMatchObject({ submitted: true, values });
+      expect(rows.some(row => row.from === AGENT_ID && row.text === 'ok')).toBe(true);
+
+      // A separate task must collect its own launch inputs, not reuse this answer.
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} Write a different proposal.` });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls).toHaveLength(1);
+      expect((await api.readMessages(TEST_UID, cid)).filter(row => row.form && !row.form.submitted)).toHaveLength(1);
+    },
+  );
+
+  it('keeps blank Task answers retryable without starting the CLI', async () => {
+    const { bus, api } = await setup();
+    const cid = 'cid-required-task-blank';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} ${task}` });
+    await waitForQuiescent(TEST_UID, cid);
+    const question = (await api.readMessages(TEST_UID, cid)).find(row => row.form)!;
+    for (const values of [{}, { task: '   ' }]) {
+      expect(await api.markFormSubmittedAndDispatch({ userId: TEST_UID, cid, msgId: question.id,
+        formId: question.form!.form_id, values })).toMatchObject({ ok: false });
+    }
+    expect((await api.readMessages(TEST_UID, cid)).find(row => row.id === question.id)?.form?.submitted).toBe(false);
+    expect(cliRunMock.calls).toHaveLength(0);
+    await submit(cid, { task: 'Use the confirmed outline.' });
+    expect(cliRunMock.calls).toHaveLength(1);
+  });
+
+  it.each(['uncommitted', 'changed-after-commit'] as const)(
+    'does not treat an unverified submission tag as a confirmed Task answer (%s)', async mode => {
+      const { bus, api } = await setup();
+      const cid = 'cid-required-task-uncommitted';
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} ${task}` });
+      await waitForQuiescent(TEST_UID, cid);
+      const question = (await api.readMessages(TEST_UID, cid)).find(row => row.form)!;
+      if (mode === 'changed-after-commit') {
+        expect(await api.markFormSubmittedAndDispatch({ userId: TEST_UID, cid, msgId: question.id,
+          formId: question.form!.form_id, values: { task: 'The saved answer.' } })).toMatchObject({ ok: true });
+      }
+      const { encodeSubmission } = await import('../../../../src/main/features/group_chat/router');
+      await api.send({ userId: TEST_UID, cid, text: encodeSubmission(question.form!, { task: 'Uncommitted text' }),
+        entry_point: 'form_submission' });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls).toHaveLength(0);
+      const stored = (await api.readMessages(TEST_UID, cid)).find(row => row.id === question.id)?.form;
+      expect(stored?.submitted).toBe(mode === 'changed-after-commit');
+      if (mode === 'changed-after-commit') expect(stored?.values).toEqual({ task: 'The saved answer.' });
+    },
+  );
+
+  it('carries committed answers across successive forms for the same task', async () => {
+    const { bus, api, agents, agentFile } = await setup();
+    const cid = 'cid-required-task-successive';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} ${task}` });
+    await waitForQuiescent(TEST_UID, cid);
+    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+    spec.inputs.push({ id: 'scope', label: 'Scope', type: 'text', required: true });
+    fs.writeFileSync(agentFile, JSON.stringify(spec));
+    agents.invalidateAgentListCache();
+    await submit(cid, { task: 'Use the confirmed outline.' });
+    expect(cliRunMock.calls).toHaveLength(0);
+    const next = (await api.readMessages(TEST_UID, cid)).filter(row => row.form && !row.form.submitted).at(-1)!;
+    expect(next.form?.fields.map(field => field.id)).toEqual(['scope']);
+    await submit(cid, { scope: 'Only the opening paragraph.' });
+    expect(cliRunMock.calls).toHaveLength(1);
+    expect(cliRunMock.calls[0].prompt).toContain(task);
+    expect(cliRunMock.calls[0].prompt).toContain('- task: Use the confirmed outline.');
+    expect(cliRunMock.calls[0].prompt).toContain('- scope: Only the opening paragraph.');
+  });
+
+  it('resumes a Commander dispatch with the original assignment after Task is submitted', async () => {
+    const { bus } = await setup();
+    const cid = 'cid-required-task-commander';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text:
+      `CLI_STEER_DISPATCH_TEST:${Buffer.from(JSON.stringify({ task, tool: 'dispatch_to' })).toString('base64')}` });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(cliRunMock.calls).toHaveLength(0);
+    expect(streamProbe.dispatchResults.some(result => result.includes('<blocked-on-form'))).toBe(true);
+    await submit(cid, { task: 'Use the confirmed outline.' });
+    expect(cliRunMock.calls).toHaveLength(1);
+    expect(cliRunMock.calls[0].prompt).toContain(task);
+    expect(cliRunMock.calls[0].prompt).toContain('- task: Use the confirmed outline.');
+  });
+});

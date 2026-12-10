@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 // must never surface in the snapshot.
 const authMock = vi.hoisted(() => ({
   hasConfiguredModel: vi.fn(() => ({ configured: true })),
-  getConfig: vi.fn(async () => ({ provider: 'deepseek', model: 'deepseek-chat' })),
+  getModelDiagnosticInventory: vi.fn(async () => ({ default_provider: 'deepseek', default_model: 'deepseek-chat', entry_count: 1, entries_truncated: false, entries: [{ priority: 1, provider: 'deepseek', model: 'deepseek-chat', availability: 'available', credentials_configured: true }] })),
   getConfiguredModelCooldown: vi.fn(() => ({
     profileId: 'secret-profile-label',
     cooledUntil: Date.now() + 90_000,
@@ -16,6 +16,12 @@ const authMock = vi.hoisted(() => ({
   getConfiguredModelOAuthExpiredMessage: vi.fn((): string | null => null),
 }));
 vi.mock('../../../../src/main/features/auth', () => authMock);
+const activeUserMock = vi.hoisted(() => ({
+  hasActiveUser: vi.fn(() => true),
+  getActiveUserId: vi.fn(() => 'u1'),
+}));
+vi.mock('../../../../src/main/features/users', () => activeUserMock);
+
 
 const connectorsMock = vi.hoisted(() => ({
   listInstances: vi.fn(() => [
@@ -50,12 +56,32 @@ const kbMock = vi.hoisted(() => ({
 }));
 vi.mock('../../../../src/main/features/kb_vector', () => kbMock);
 
+const cliMock = vi.hoisted(() => ({
+  detectAll: vi.fn(async () => [
+    { type: 'codex', path: '/private/bin/codex', version: '1.2.3', available: true },
+    { type: 'claude', path: '/private/bin/claude', version: '0.1.0', available: false, error: 'version_too_old', errorDetail: 'private binary path' },
+    { type: 'opencode', path: null, version: null, available: false, error: 'not_found' },
+    { type: 'openclaw', path: '/private/bin/openclaw', version: null, available: false, error: 'version_timeout' },
+    { type: 'cursor', path: '/private/bin/cursor', version: null, available: false, error: 'version_unknown' },
+    { type: 'hermes', path: '/private/bin/hermes', version: null, available: true, validation: 'pending' },
+  ]),
+}));
+vi.mock('../../../../src/main/features/local_agents/registry', () => cliMock);
+const agentMock = vi.hoisted(() => ({
+  listLocalCliAgentsForUser: vi.fn(async (_uid: string) => ({
+    codex: { agent_id: 'private-agent-id', runtime: { custom_args: ['private-auth-argument'] } },
+    opencode: { agent_id: 'private-other-agent-id' },
+  })),
+}));
+vi.mock('../../../../src/main/features/agents', () => agentMock);
+
 import { APP_HEALTH_DOMAINS, collectAppHealth } from '../../../../src/main/features/group_chat/app_health';
 
 const tasksProbe = () => ({
   active_work: true,
   active_conversation_count: 3,
   other_active_conversation_count: 2,
+  other_active_conversation_phases: { running: 1, waiting_approval: 1, waiting_input: 0, unknown: 0 },
   current_conversation: { processing: true, in_flight_actor_count: 1, active_turn_count: 1 },
 });
 
@@ -69,6 +95,8 @@ describe('group_chat app_health probes', () => {
       configured: true,
       default_provider: 'deepseek',
       default_model: 'deepseek-chat',
+      entry_count: 1, entries_truncated: false,
+      entries: [{ priority: 1, provider: 'deepseek', model: 'deepseek-chat', availability: 'available', credentials_configured: true }],
       credential_cooldown: { kind: 'auth' },
       oauth_expired: null,
     });
@@ -99,9 +127,56 @@ describe('group_chat app_health probes', () => {
     expect(text).not.toContain('planted-secret-token');
   });
 
+  it('discards inventory if the active account changes before the remaining model status is read', async () => {
+    activeUserMock.getActiveUserId.mockReturnValueOnce('u2');
+    const snapshot = await collectAppHealth('u1', ['model'], tasksProbe);
+    expect(snapshot.model).toMatchObject({ diagnostic_status: 'failed', state: 'unknown' });
+    expect(snapshot.model).not.toHaveProperty('entries');
+  });
+
   it('returns only the requested domain', async () => {
     const snapshot = await collectAppHealth('u1', ['kb'], tasksProbe);
     expect(Object.keys(snapshot)).toEqual(['kb']);
+  });
+
+  it('returns only safe external Agent detection and configuration facts when explicitly requested', async () => {
+    cliMock.detectAll.mockClear();
+    agentMock.listLocalCliAgentsForUser.mockClear();
+    await collectAppHealth('u1', APP_HEALTH_DOMAINS, tasksProbe);
+    expect(cliMock.detectAll).not.toHaveBeenCalled();
+    expect(agentMock.listLocalCliAgentsForUser).not.toHaveBeenCalled();
+
+    const snapshot = await collectAppHealth('u1', ['local_agents'], tasksProbe);
+    expect(Object.keys(snapshot)).toEqual(['local_agents']);
+    expect(snapshot.local_agents).toEqual({ diagnostic_status: 'succeeded', items: [
+      { type: 'codex', status: 'compatible', version: '1.2.3', configured: true },
+      { type: 'claude', status: 'version_too_old', version: '0.1.0', configured: false },
+      { type: 'opencode', status: 'not_found', version: null, configured: true },
+      { type: 'openclaw', status: 'version_timeout', version: null, configured: false },
+      { type: 'cursor', status: 'version_unknown', version: null, configured: false },
+      { type: 'hermes', status: 'pending', version: null, configured: false },
+    ] });
+    expect(cliMock.detectAll).toHaveBeenCalledTimes(1);
+    expect(cliMock.detectAll).toHaveBeenCalledWith({ force: true });
+    expect(agentMock.listLocalCliAgentsForUser).toHaveBeenCalledWith('u1');
+    expect(JSON.stringify(snapshot)).not.toContain('private');
+  });
+
+  it('keeps failed or cross-account external Agent checks unknown and allows later recovery', async () => {
+    cliMock.detectAll.mockRejectedValueOnce(new Error('private executable path'));
+    const failed = await collectAppHealth('u1', ['local_agents'], tasksProbe);
+    expect(failed.local_agents).toMatchObject({ diagnostic_status: 'failed', state: 'unknown' });
+    expect(JSON.stringify(failed)).not.toContain('private');
+    agentMock.listLocalCliAgentsForUser.mockRejectedValueOnce(new Error('private Agent definition'));
+    const configFailed = await collectAppHealth('u1', ['local_agents'], tasksProbe);
+    expect(configFailed.local_agents).toMatchObject({ diagnostic_status: 'failed', state: 'unknown' });
+    expect(configFailed.local_agents).not.toHaveProperty('items');
+    activeUserMock.getActiveUserId.mockReturnValueOnce('u1').mockReturnValueOnce('u2');
+    const switched = await collectAppHealth('u1', ['local_agents'], tasksProbe);
+    expect(switched.local_agents).toMatchObject({ diagnostic_status: 'failed', state: 'unknown' });
+    expect(switched.local_agents).not.toHaveProperty('items');
+    const recovered = await collectAppHealth('u1', ['local_agents'], tasksProbe);
+    expect(recovered.local_agents).toMatchObject({ diagnostic_status: 'succeeded' });
   });
 
   it('caps the connector item list while keeping the true connected count', async () => {
@@ -121,7 +196,7 @@ describe('group_chat app_health probes', () => {
   });
 
   it.each([
-    ['model', () => authMock.getConfig.mockRejectedValueOnce(
+    ['model', () => authMock.getModelDiagnosticInventory.mockRejectedValueOnce(
       new Error('model probe leaked sk-private-model'),
     )],
     ['connectors', () => connectorsMock.listInstances.mockImplementationOnce(() => {
@@ -173,6 +248,7 @@ describe('group_chat app_health probes', () => {
       active_work: false,
       active_conversation_count: 0,
       other_active_conversation_count: 0,
+      other_active_conversation_phases: { running: 0, waiting_approval: 0, waiting_input: 0, unknown: 0 },
       current_conversation: { processing: false, in_flight_actor_count: 0, active_turn_count: 0 },
     }));
     expect(snapshot.model).toMatchObject({ diagnostic_status: 'succeeded', configured: false, credential_cooldown: { kind: 'auth' } });
@@ -181,7 +257,7 @@ describe('group_chat app_health probes', () => {
   });
 
   it('reports every failed domain as unknown without inventing healthy or empty facts', async () => {
-    authMock.getConfig.mockRejectedValueOnce(new Error('private model failure'));
+    authMock.getModelDiagnosticInventory.mockRejectedValueOnce(new Error('private model failure'));
     connectorsMock.listInstances.mockImplementationOnce(() => { throw new Error('private connector failure'); });
     kbMock.statusSummary.mockImplementationOnce(() => { throw new Error('private Library failure'); });
     const snapshot = await collectAppHealth('u1', APP_HEALTH_DOMAINS, () => { throw new Error('private task failure'); });

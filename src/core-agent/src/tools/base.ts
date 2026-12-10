@@ -49,6 +49,15 @@ export type FileReadObservation = {
   hash?: string;
   charRange?: [number, number];
   lineRange?: [number, number];
+  /** Host facts about the exact model-visible text representation. */
+  pagination?: {
+    sourceVersion: string;
+    displayPath: string;
+    totalChars: number;
+    requestedEnd: number;
+    pageChars: number;
+    encoding?: string;
+  };
 };
 
 /** One committed file mutation. Text snapshots are host-only and bounded by
@@ -116,6 +125,8 @@ export type ToolObservations = {
     failures: Array<{ index: number; code: string }>;
   };
   fileReads?: FileReadObservation[];
+  /** Host-only admission evidence for a read receipt blocked by round capacity. */
+  readResultCapacity?: { minimumTokens: number; availableTokens: number };
   /** Host-only outcome of one bounded read_files batch. Partial item failure
    * does not change the outer tool result: consumers use this only for
    * diagnostics and keep successful reads usable. */
@@ -178,6 +189,8 @@ export type ToolResult = {
     path: string;
     size: number;
     sourceTruncated?: boolean;
+    /** Shared by managed command receipts until the host adopts their spool. */
+    adoption?: { persisted: boolean };
   };
   /** Host-only metadata for an oversized result persisted outside model
    *  context. The runner forwards it to UI events, but only `content` enters

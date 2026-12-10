@@ -319,6 +319,8 @@ npm run benchmark:local-agents -- --agents codex --k 1 --no-save
 
 ## 注册与发现
 
+自动发现专项验收使用同一个欢迎页 Electron E2E 覆盖全部 12 种外接 CLI：清除各 CLI 的显式路径覆盖，在隔离用户环境的 PATH 或支持的默认目录放置测试可执行文件，逐项核对实际发现路径、版本和可用状态；保留低版本及选择接入、持久化结果的断言。显式路径、协议和故障注入用例不替代自动发现验收，也不代表所有厂商安装器布局已经实测。
+
 1. 从“新建智能体”进入“外接”页签：无缓存时，标题旁不显示 loading，选择器内立即显示
    “识别中”且结果返回前不可操作；有缓存时，标题旁显示“更新中”，选择器立即
    展示缓存并选中第一项。每次进入页签都在后台强制刷新；缓存仅随进程生命周期失效，不按
@@ -378,7 +380,7 @@ npm run benchmark:local-agents -- --agents codex --k 1 --no-save
    `claude_e2e` cases verify the run stays pending, `done=0` during background
    work, the independent task file exists, and exactly one terminal `done` occurs.
 6. 不留后台任务的普通运行必须保持原行为：terminal result 到达即结束回合并收割进程，不进入后台阶段。老版本 CLI 与 Codex 等不发后台任务事件的后端同理。
-7. Native Orkas Agents and all five CLI adapters share a 24-hour absolute execution deadline and a 30-minute no-progress default. Real protocol progress slides only the idle window, including Codex deltas coalesced out of the public rail; synthetic UI pulses cannot renew it. Claude foreground/background transitions and transparent retries retain the original deadline. A new user continuation starts a new execution budget; an already-expired dispatch must not start another provider/CLI operation. `watchdog`, `runner`, `client-stall`, and fake-process `claude_e2e` cases prove active work survives two hours, wall expiry still stops it, overlapping user waits pause idle only, cleanup prevents post-deadline work, and continuation remains usable. CLI terminal events carry `timeoutKind=wall|idle`, independently of `timeoutPhase`; native errors carry `execution_wall_timeout|idle_timeout`. The bus preserves the actual cause in persisted failure codes and all four locales. Component IO/tool deadlines retain their own owners. The legacy shortened Claude background probe override cannot extend the shared deadline and is not another production default.
+7. Native Orkas Agents and all five CLI adapters share a 24-hour absolute execution deadline and a 30-minute no-progress default. Real protocol progress slides only the idle window, including Codex deltas coalesced out of the public rail; synthetic UI pulses cannot renew it. Claude foreground/background transitions and transparent retries retain the original deadline. Automatic handoffs, synchronous/asynchronous dispatches, Workers and their automatic continuations share the originating user task’s first execution deadline. A separate queued user request or explicit user continuation starts its own execution budget when admitted; a steer into active work does not renew that budget. An expired queued descendant settles without another provider/CLI operation. `watchdog`, `runner`, `client-stall`, and fake-process `claude_e2e` cases prove active work survives two hours, wall expiry still stops it, overlapping user waits pause idle only, cleanup prevents post-deadline work, and continuation remains usable. CLI terminal events carry `timeoutKind=wall|idle`, independently of `timeoutPhase`; native errors carry `execution_wall_timeout|idle_timeout`. The bus preserves the actual cause in persisted failure codes and all four locales. Component IO/tool deadlines retain their own owners. The legacy shortened Claude background probe override cannot extend the shared deadline and is not another production default.
 8. 上一次会话被中断过（App 被杀、进程崩溃、后台任务被切断）之后再发消息：CLI 恢复现场时可能把这条消息消化掉、整轮不调模型就结束。此时必须**自动原样重投一次**，不能向用户报"模型未返回内容"——那条消息否则就丢了。判据是"零 usage + 零字符 + 事件流里有 background-stopped + 本次是 resume"，四者缺一不重投；模型自己选择不说话时 usage 不为零，不会被误判。至多重投一次。
 9. 有后台运行中的 CLI 时退出 App：注册表必须调用其 stop handle 并有界等待，不能留下孤儿进程组。这里不结束或转移 conversation turn；注册表只拥有退出清理能力。
 10. 后台阶段用户发送第二条普通消息时，Renderer 队列和主进程 durable worker FIFO 都必须保留它，直到当前连续回合真正 `done` 后才派发，不得因 Claude 的中间 `result` 提前启动第二个 CLI run；只有队列上的显式“立即发送”入口可以标记该消息进入 active ingress。用户点击停止则必须立即取消当前 turn：先写 Claude interrupt 并关闭 stdin，再对完整进程树执行 TERM/KILL 兜底；最终回合状态为 cancelled，后台子进程的延迟副作用必须没有发生。普通文本“停止任务”仍是 FIFO 消息，不作为越过队列的控制指令。若用户显式点击现有“立即发送”能力，继续遵守 active-ingress 的既有 steer 合同，不改变默认排队语义。
@@ -466,7 +468,7 @@ provider authorization; deterministic fixtures do not prove live model access.
 
 ## Windows 专项
 
-1. 从资源管理器启动 Orkas（不继承开发终端 PATH），确认能发现 npm、WindowsApps、pnpm、Volta、nvm 以及 Codex 桌面应用目录中的 CLI。
+1. 从资源管理器启动 Orkas（不继承开发终端 PATH），确认能发现 npm、WindowsApps、pnpm、Volta、nvm 以及 Codex 桌面应用目录中的 CLI。Antigravity 安装于 `%LOCALAPPDATA%\agy\bin\agy.exe` 且没有配置 PATH 或手动覆盖时，确认外接列表能发现并校验版本；过低版本仍显示更新建议，失效的手动覆盖不得静默回退。
 2. 使用安装在含空格路径下的 `claude.cmd` 或 `codex.cmd` 执行任务；提示词或自定义参数包含 `&`、`%`、双引号和尾随反斜杠时，参数必须原样到达 CLI，不能被 `cmd.exe` 当成命令执行。
 3. 分别执行 `.cmd`、`.bat` 和原生 `.exe` CLI，确认无可见控制台窗口，版本探测和正式运行使用一致的 PATH 与 AppUserModel 环境。
 4. 启动一个会派生工具子进程的长任务后点击停止，再触发超时；在任务管理器中确认 CLI、命令壳及其所有后代都退出，没有孤儿进程继续持有日志或工作区文件。
@@ -494,6 +496,12 @@ provider authorization; deterministic fixtures do not prove live model access.
    同一限制适用于会话过程栏和 `events.jsonl`：`process-info` 不能公开 cwd/argv，
    stderr、raw stdout、log、done error/tail 必须先清理路径和凭据；最终用户明确请求的
    文本和工具结果按各自公开输出规则处理，不能用诊断脱敏误删任务结果。
+   The six negotiated ACP adapters and ZCode retain a bounded stderr tail on
+   failure/timeout for the existing redacted local run log, never emit live
+   stderr lines, and do not reinterpret stderr as a protocol or retry signal.
+   Success and cancellation discard the tail. Prefer the structured protocol
+   error when present; an abrupt nonzero exit reports the exit code. Do not
+   append stderr to the user-facing failure reply.
 4. For Hermes, send ordinary tasks, a request to use KSTAR sections, and a request
    not to use that format. Preserve every native answer section in both the live
    stream and persisted reply, including K/S/T/A without R, a full legacy work

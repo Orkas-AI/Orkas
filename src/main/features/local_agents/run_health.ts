@@ -28,6 +28,34 @@ export function boundedRunHealth(readers: Iterable<RunHealthReader | undefined>)
   return { runs, runs_truncated: false };
 }
 
+export type ConversationRunPhase = 'running' | 'waiting_approval' | 'waiting_input' | 'unknown';
+
+/** Count a conversation once per observed phase, not once per actor. Mixed
+ * phases can coexist; unreadable or unobserved work must remain unknown. */
+export function observedConversationPhases(
+  readers: Iterable<RunHealthReader | undefined>,
+  hasUnobservedWork = false,
+): Set<ConversationRunPhase> {
+  const phases = new Set<ConversationRunPhase>();
+  if (hasUnobservedWork) phases.add('unknown');
+  let readCount = 0;
+  for (const read of readers) {
+    if (readCount++ >= RUN_HEALTH_CAP) { phases.add('unknown'); break; }
+    let phase: RunPhase | undefined;
+    try { phase = read?.()?.phase; } catch { /* unreadable diagnostic */ }
+    switch (phase) {
+      case 'running':
+      case 'reasoning':
+      case 'tool_running': phases.add('running'); break;
+      case 'waiting_approval':
+      case 'waiting_input': phases.add(phase); break;
+      default: phases.add('unknown'); break;
+    }
+  }
+  if (!readCount) phases.add('unknown');
+  return phases;
+}
+
 export class LocalRunHealth {
   private closed = false;
   private base: RunPhase = 'unknown';

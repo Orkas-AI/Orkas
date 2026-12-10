@@ -2,13 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { tokenize } from '../../../core-agent/src/sandbox/shell-words';
 import { isVerifiedPublicMaterial } from '../../util/public-material';
-import type { RiskCategory } from './bash-risk';
+import { chmodAddsSharedAccess, type RiskCategory } from './bash-risk';
 
 interface Context {
   cwd: string;
   platform: NodeJS.Platform;
   canWrite: (file: string) => boolean;
-  isProduced: (file: string) => boolean;
   ownsTree: (file: string) => boolean;
 }
 
@@ -20,6 +19,40 @@ function literalInvocation(command: string): string[] | undefined {
   const tokens = tokenize(command);
   if (!tokens.length || tokens.some(t => t.type !== 'word')) return;
   return tokens.map(t => t.value);
+}
+
+export function literalRecursiveRemovalTarget(command: string, cwd: string, platform: NodeJS.Platform): string | undefined {
+  if (platform === 'win32' && /[,@]/.test(command)) return;
+  const words = literalInvocation(command);
+  if (!words) return;
+  const [raw, ...args] = words;
+  const cmd = raw.toLowerCase().replace(/\.exe$/, '');
+  if (cmd === 'rm' && platform !== 'win32' && ['-rf', '-fr', '-r', '-R'].includes(args[0])
+    && args.length === 2 && !args[1].startsWith('-')) return path.resolve(cwd, args[1]);
+  if (cmd !== 'remove-item' || platform !== 'win32') return;
+  const lower = args.map(arg => arg.toLowerCase());
+  const index = lower.findIndex(arg => arg === '-literalpath');
+  const flags = lower.filter((_arg, i) => i !== index && i !== index + 1);
+  const operand = args[index + 1];
+  if (index >= 0 && operand && !operand.startsWith('-') && (!operand.includes(':') || path.isAbsolute(operand))
+    && flags.includes('-recurse') && flags.every(arg => ['-recurse', '-force'].includes(arg))) {
+    return path.resolve(cwd, operand);
+  }
+}
+
+export function literalPermissionExpansionTarget(command: string, cwd: string, platform: NodeJS.Platform): string | undefined {
+  if (platform === 'win32' || typeof process.geteuid !== 'function') return;
+  const words = literalInvocation(command);
+  if (!words || words.length !== 3 || !['chmod', '/bin/chmod', '/usr/bin/chmod'].includes(words[0])
+    || !chmodAddsSharedAccess(words[1]) || !words[2] || words[2].startsWith('-')) return;
+  const candidate = path.resolve(cwd, words[2]);
+  try {
+    const entry = fs.lstatSync(candidate);
+    if (!entry.isFile()) return;
+    return JSON.stringify([process.geteuid(), fs.realpathSync(candidate), entry.dev, entry.ino]);
+  } catch {
+    return;
+  }
 }
 
 function projectInstall(cmd: string, args: string[], ctx: Context): boolean {
@@ -79,7 +112,7 @@ export function ordinaryBashReasons(command: string, ctx: Context): Set<RiskCate
   if (fileArg && !fileArg.startsWith('-')
     && (!/^[a-z][a-z0-9+.-]*:/i.test(fileArg) || path.isAbsolute(fileArg))) {
     const file = path.resolve(ctx.cwd, fileArg);
-    if (ctx.canWrite(file) && ctx.isProduced(file) && previewable(file)) exempt.add('external_mutation');
+    if (ctx.canWrite(file) && previewable(file)) exempt.add('external_mutation');
   }
   if (cmd === 'rm' && ['-rf', '-fr', '-r', '-R'].includes(args[0]) && args.length === 2
     && !args[1].startsWith('-')) {

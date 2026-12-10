@@ -205,6 +205,7 @@ describe('conversations.delete recycle transaction', () => {
 
     expect(restored).toEqual(expect.objectContaining({
       ok: true,
+      changed: 4,
       restored: 4,
       skipped: 0,
       reactivated: 1,
@@ -229,5 +230,36 @@ describe('conversations.delete recycle transaction', () => {
     expect(fs.readFileSync(stateFile, 'utf8')).toBe('{"status":"idle"}\n');
     expect(fs.readFileSync(userTmpFile, 'utf8')).toBe('user-owned draft\n');
     expect(fs.existsSync(atomicTmpFile)).toBe(false);
+  });
+
+  it('counts a reactivated conversation whose files already exist', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const paths = await import('../../../src/main/paths');
+    const recycleBin = await import('../../../src/main/features/recycle_bin');
+    const title = 'Recovered conversation';
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title });
+    const transcript = `cloud/chats/${cid}.jsonl`;
+    const batch = await recycleBin.createRecycleBatch(TEST_UID, [transcript]);
+    if (!batch) throw new Error('conversation recycle batch was not created');
+
+    // The files are already present, but the local catalog still marks the conversation deleted.
+    const index = path.join(paths.userChatsDir(TEST_UID), '_index.json');
+    const rows = JSON.parse(fs.readFileSync(index, 'utf8'));
+    const row = rows.find((item: { conversation_id: string }) => item.conversation_id === cid);
+    if (!row) throw new Error('conversation index row missing');
+    row.deleted_at = new Date().toISOString();
+    fs.writeFileSync(index, JSON.stringify(rows));
+    chats.invalidateConversationCaches(TEST_UID);
+    (await import('../../../src/main/features/conversation_deletions')).invalidateTaskDeletions(TEST_UID);
+    expect(await chats.getConversationMetadata(TEST_UID, cid)).toBeNull();
+
+    expect(await invoke('recycle.restore', { id: batch.id })).toMatchObject({
+      ok: true,
+      restored: 0,
+      skipped: batch.items.length,
+      reactivated_paths: [transcript],
+      changed: 1,
+    });
+    expect(await chats.getConversationMetadata(TEST_UID, cid)).toMatchObject({ conversation_id: cid, title });
   });
 });

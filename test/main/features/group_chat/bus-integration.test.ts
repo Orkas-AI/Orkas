@@ -90,6 +90,7 @@ import { drainMainRuntimeForTest } from '../../../helpers/drain-main-runtime';
 import { currentTurnSnapshots, quotedSnapshots } from '../../../helpers/reference-context';
 import { estimateTextTokens } from '../../../../src/core-agent/src/shared/token-estimate';
 import { SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS, TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS } from '../../../../src/core-agent/src/tools/base';
+import type { ActionConfirmInfo } from '../../../../src/main/features/connectors/action_confirm';
 import type { TaskTerminalEvent } from '../../../../src/main/features/group_chat/bus';
 
 const retryInfoLog = vi.hoisted(() => vi.fn());
@@ -205,6 +206,17 @@ const _receivedSteers: string[] = [];
 // No automation run facts are manufactured by this probe.
 let _modelTurnProbe: ((opts: any) => Promise<void>) | undefined;
 
+// The client mock does not run CoreAgent. For post-start retry fixtures,
+// retain the same durable turn a real runner leaves open on provider failure.
+function persistRetryCheckpoint(sessionId: string): void {
+  _modelTurnProbe = async (opts) => {
+    if (opts.sessionId !== sessionId || opts.resumeActiveTurn) return;
+    const sessions = await import('../../../../src/main/model/core-agent/session-store');
+    const session = await sessions.getSession(sessionId);
+    session.beginUserTurn([{ type: 'text', text: opts.message }]);
+  };
+}
+
 vi.mock('../../../../src/main/model/client', () => ({
   async *streamChatWithModel(opts: any) {
     if (_modelTurnProbe) await _modelTurnProbe(opts);
@@ -249,7 +261,7 @@ vi.mock('../../../../src/main/model/client', () => ({
     // Ephemeral worker sessions have a random id (`gworker-<cid>-<rand>`); a
     // test can't pre-script them by id, so route any gworker turn to a fixed
     // `gworker-*` script slot.
-    const scriptKey = sid.startsWith('gworker-') ? 'gworker-*' : sid;
+    const scriptKey = sid.startsWith('gworker-') ? 'gworker-*' : sid.replace(/-retry\.[a-f0-9]{12}$/, '');
     const queue = _scripts.get(scriptKey) || [];
     const events = queue.shift() || [{ type: 'final', text: '' }];
     _scripts.set(scriptKey, queue);
@@ -351,6 +363,98 @@ const AGENT_NAME = 'Writer';
 const SECOND_AGENT_ID = 'a1b2c3d4e5f6';
 const SECOND_AGENT_NAME = 'Researcher';
 const cidsToDrop = new Set<string>();
+
+it('keeps an automatically advanced to-do in review through delegation and retries, then lets its user complete it in the same conversation', async () => {
+  const auth = await import('../../../../src/main/features/auth');
+  const chats = await import('../../../../src/main/features/chats');
+  const tasks = await import('../../../../src/main/features/project_tasks');
+  const driver = await import('../../../../src/main/features/project_driver');
+  const { advance } = await import('../../../../src/main/features/project_driver_runner');
+  const group = await import('../../../../src/main/features/group_chat');
+  const bus = await import('../../../../src/main/features/group_chat/bus');
+  const { buildRunner } = await import('../../../../src/main/model/core-agent/runner');
+  await auth.addCustomModelEntry({ label: 'Local review fixture', protocol: 'responses',
+    model: 'review-fixture', baseUrl: 'https://model.example.invalid/v1', apiKey: 'synthetic-no-network-key' });
+  const created = await tasks.createTask(TEST_UID, '', { content: 'Verify the delivery checklist' });
+  if (!created.ok) throw new Error('to-do fixture failed');
+  const taskId = created.task.id;
+  const receipts: Array<{ ok: boolean; error?: string; hint?: string }> = [];
+  const stages = new Map<string, number>();
+  let cid = '';
+  _modelTurnProbe = async opts => {
+    if (opts.cid !== cid) return;
+    const stage = (stages.get(opts.sessionId) || 0) + 1;
+    stages.set(opts.sessionId, stage);
+    const execute = async (input: Record<string, string>) => {
+      const built = await buildRunner({
+        sessionId: opts.sessionId, userId: TEST_UID, cid, agentId: opts.agentId,
+        projectId: opts.projectId, automaticTodoTarget: opts.automaticTodoTarget,
+      });
+      const tools = (built.runner as any).tools;
+      const ctx = { workingDir: tmpDir, state: {} };
+      if (tools.get('tool_load')) await tools.get('tool_load').execute({ groups: ['management.todos'] }, ctx);
+      receipts.push(JSON.parse((await tools.get('todo_tasks').execute(input, ctx)).content));
+    };
+    if (!opts.agentId && stage === 1) {
+      await execute({ action: 'update', task_id: taskId, status: 'review', note: 'Checklist ready' });
+      await execute({ action: 'complete', task_id: taskId, note: 'Must not replace review note' });
+      _setScript(opts.sessionId, [
+        { type: '__call_tool__', name: 'hand_off_to', input: { to: AGENT_NAME, message: 'Summarize the delivery checklist.' } },
+        { type: 'final', text: '' },
+      ]);
+    } else if (opts.agentId && stage === 1) {
+      await execute({ action: 'update', task_id: taskId, status: 'done', note: 'Must not replace review note' });
+      // Leave a native checkpoint for the post-start Failed-turn Retry entry.
+      const sessions = await import('../../../../src/main/model/core-agent/session-store');
+      (await sessions.getSession(opts.sessionId)).beginUserTurn([{ type: 'text', text: opts.message }]);
+      _setScript(opts.sessionId, [{ type: 'error', text: 'fixture interruption' }]);
+    } else if (opts.agentId && stage === 2) {
+      await execute({ action: 'complete', task_id: taskId });
+      _setScript(opts.sessionId, [{ type: 'error', text: 'fixture interruption during retry' }]);
+    } else if (opts.agentId && stage === 3) {
+      await execute({ action: 'update', task_id: taskId, status: 'done' });
+      _setScript(opts.sessionId, [{ type: 'final', text: 'Checklist verified.' }]);
+    } else {
+      const { resolveConversationAssistanceForTurn } = await import('../../../../src/main/features/conversation_assistance_context');
+      const guidance = await resolveConversationAssistanceForTurn(TEST_UID, cid, { agentId: opts.agentId });
+      expect(guidance.guidance).toContain(taskId);
+      await execute({ action: 'complete', task_id: taskId });
+      _setScript(opts.sessionId, [{ type: 'final', text: 'The to-do is complete.' }]);
+    }
+  };
+  const create = chats.createConversation;
+  const capture = vi.spyOn(chats, 'createConversation').mockImplementation(async (...args) => {
+    const conversation = await create(...args);
+    cid = conversation.conversation_id;
+    cidsToDrop.add(cid);
+    return conversation;
+  });
+  try {
+    await driver.writeConfig(TEST_UID, '', { enabled: true });
+    expect(await advance(TEST_UID, '', created.task)).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(receipts.map(receipt => receipt.ok)).toEqual([true, false, false]);
+    expect(await tasks.getTask(TEST_UID, '', taskId)).toMatchObject({ status: 'review', note: 'Checklist ready', origin_cid: cid });
+    for (const previousReceiptCount of [3, 4]) {
+      const history = await group.readMessages(TEST_UID, cid);
+      const failure = history.findLast(message => message.from === AGENT_ID && message.failure_kind);
+      expect(failure).toBeDefined();
+      await bus.dropConv(TEST_UID, cid);
+      expect(await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failure!.id, visibleText: 'Retry' }))
+        .toMatchObject({ ok: true });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(receipts).toHaveLength(previousReceiptCount + 1);
+      expect(receipts.at(-1)).toMatchObject({ ok: false, hint: expect.stringMatching(/submit.*review/i) });
+      expect(await tasks.getTask(TEST_UID, '', taskId)).toMatchObject({ status: 'review', note: 'Checklist ready' });
+    }
+    expect(await group.send({ userId: TEST_UID, cid, text: '把这条待办设为已完成' })).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(receipts.map(receipt => receipt.ok)).toEqual([true, false, false, false, false, true]);
+    expect(await tasks.getTask(TEST_UID, '', taskId)).toMatchObject({ status: 'done', note: 'Checklist ready' });
+  } finally {
+    capture.mockRestore();
+  }
+}, process.platform === 'win32' ? 50_000 : 30_000);
 
 function newCid(): string {
   const cid = 'c' + Math.random().toString(16).slice(2, 13);
@@ -503,6 +607,62 @@ async function seedDisabledSkill() {
   enabled.setSkillEnabled(TEST_UID, 'arxiv-reader', false);
 }
 
+
+it.each(['Commander', 'another Agent'])('routes an existing to-do to %s after its designated Agent changes', async (destination) => {
+  const projects = await import('../../../../src/main/features/projects');
+  const chats = await import('../../../../src/main/features/chats');
+  const tasks = await import('../../../../src/main/features/project_tasks');
+  const groupChat = await import('../../../../src/main/features/group_chat');
+  const state = await import('../../../../src/main/features/group_chat/state');
+  const runner = await import('../../../../src/main/features/project_driver_runner');
+  const project = await projects.createProject(TEST_UID, 'Publication planning');
+  if (!project.ok) throw new Error('project fixture failed');
+  const pid = project.project.project_id;
+  expect((await projects.addAgentBinding(TEST_UID, pid, AGENT_ID)).ok).toBe(true);
+  if (destination === 'another Agent') {
+    const paths = await import('../../../../src/main/paths');
+    const dir = paths.agentDir(TEST_UID, SECOND_AGENT_ID);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'agent.json'), JSON.stringify({
+      agent_id: SECOND_AGENT_ID, name: SECOND_AGENT_NAME,
+      description: 'Reviews plans', workflow: 'Review plans',
+      created_at: 't', updated_at: 't',
+    }));
+    expect((await projects.addAgentBinding(TEST_UID, pid, SECOND_AGENT_ID)).ok).toBe(true);
+  }
+  const conv = await chats.createConversation(TEST_UID, { title: 'Publication plan', projectId: pid });
+  const cid = conv.conversation_id;
+  cidsToDrop.add(cid);
+  const created = await tasks.createTask(TEST_UID, pid, { content: 'Prepare the publication plan',
+    owner_agent: AGENT_NAME, owner_agent_id: AGENT_ID, origin_cid: cid });
+  if (!created.ok) throw new Error('to-do fixture failed');
+  const id = created.task.id;
+  const writerSession = state.buildGmemberSessionId(cid, AGENT_ID);
+  const cleared = destination === 'Commander';
+  const nextActor = cleared ? 'commander' : SECOND_AGENT_ID;
+  const nextSession = cleared ? state.buildGconvSessionId(cid) : state.buildGmemberSessionId(cid, SECOND_AGENT_ID);
+  _setScript(writerSession, [{ type: 'final', text: 'Draft prepared.' }]);
+  expect(await runner.runTaskNow(TEST_UID, pid, id)).toMatchObject({ ok: true, cid, reused: true });
+  await waitForQuiescent(TEST_UID, cid, 10_000);
+  expect(_recordedCalls.map(call => call.sid)).toEqual([writerSession]);
+  expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(AGENT_ID);
+
+  expect((await tasks.updateTask(TEST_UID, pid, id, { owner_agent: cleared ? '' : SECOND_AGENT_NAME, owner_agent_id: cleared ? '' : SECOND_AGENT_ID })).ok).toBe(true);
+  const updated = await tasks.getTask(TEST_UID, pid, id);
+  expect(updated?.owner_agent_id).toBe(cleared ? undefined : SECOND_AGENT_ID);
+  expect(updated?.origin_cid).toBe(cid);
+  _setScript(nextSession, [{ type: 'final', text: 'Updated plan prepared.' }]);
+  _setScript(writerSession, [{ type: 'final', text: 'Writer handled it instead.' }]);
+  expect(await runner.runTaskNow(TEST_UID, pid, id)).toMatchObject({ ok: true, cid, reused: true });
+  await waitForQuiescent(TEST_UID, cid, 10_000);
+  const history = await groupChat.readMessages(TEST_UID, cid);
+  expect(history.filter(row => row.from === 'user').at(-1)?.to).toEqual([nextActor]);
+  expect(_recordedCalls.map(call => call.sid)).toEqual([writerSession, nextSession]);
+  expect(history.some(row => row.from === AGENT_ID && row.text === 'Draft prepared.')).toBe(true);
+  expect(history.some(row => row.from === nextActor && row.text === 'Updated plan prepared.')).toBe(true);
+  expect((await tasks.getTask(TEST_UID, pid, id))?.origin_cid).toBe(cid);
+}, 30000);
+
 describe('group_chat bus integration › automation first-turn facts', () => {
   let restoreBrowserBinding: () => void;
   beforeEach(async () => {
@@ -514,6 +674,97 @@ describe('group_chat bus integration › automation first-turn facts', () => {
     restoreBrowserBinding = () => binding.mockRestore();
   }, 60_000);
   afterEach(() => { restoreBrowserBinding?.(); });
+
+  it.each([
+    { trigger: 'manual', recipient: 'commander', label: '@Writer' },
+    { trigger: 'scheduled', recipient: 'commander', label: '@user' },
+    { trigger: 'manual', recipient: 'commander', label: '@commander' },
+    { trigger: 'manual', recipient: AGENT_ID, label: '@commander' },
+  ])('uses the saved recipient for $trigger automation with $label in its instructions', async ({ trigger, recipient, label }) => {
+    const tasks = await import('../../../../src/main/features/auto_tasks');
+    const chat = await import('../../../../src/main/features/group_chat');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const content = `${label} is a label in the inventory report. Summarize the report.`;
+    const namedAgent = recipient === AGENT_ID;
+    const expectedText = namedAgent ? `@${AGENT_NAME} ${content}` : content;
+    const created = await tasks.createTask(TEST_UID, {
+      content,
+      recipient: namedAgent ? { kind: 'agent', id: AGENT_ID, name: AGENT_NAME } : { kind: 'commander' },
+      enabled: trigger === 'scheduled',
+      schedule: { type: 'one_time', at: new Date(Date.now() - 30_000).toISOString() },
+    });
+    if (!created.ok) throw new Error(created.error);
+    const taskId = created.task.id;
+    _modelTurnProbe = async opts => {
+      _setScript(opts.sessionId, [{ type: 'final', text: 'Inventory report reviewed.' }]);
+    };
+
+    if (trigger === 'scheduled') await tasks._onTimerFireForTest(TEST_UID, taskId);
+    else expect(await tasks.runTaskNow(TEST_UID, taskId)).toMatchObject({ ok: true });
+    const firstRun = (await tasks.getTask(TEST_UID, taskId))?.last_run;
+    if (!firstRun) throw new Error('Expected the automation to record its first run');
+    const cid = firstRun.cid;
+    const expectedSession = namedAgent ? state.buildGmemberSessionId(cid, AGENT_ID) : state.buildGconvSessionId(cid);
+    const checkRun = async (callIndex: number, messageIndex: number) => {
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(_recordedCalls.slice(callIndex).map(call => call.sid)).toEqual([expectedSession]);
+      expect(_recordedCalls[callIndex]?.message).toContain(expectedText);
+      const history = await chat.readMessages(TEST_UID, cid);
+      const input = history.filter(row => row.from === 'user')[messageIndex];
+      expect(input).toMatchObject({ to: [recipient], text: expectedText });
+      expect(history.find(row => row.source_message_id === input.id && row.turn_end)).toMatchObject({
+        from: recipient, text: 'Inventory report reviewed.',
+      });
+      await vi.waitFor(async () => {
+        expect((await tasks.getTask(TEST_UID, taskId))?.last_run?.status).toBe('completed');
+      });
+    };
+    await checkRun(0, 0);
+    expect((await state.readState(TEST_UID, cid)).active_recipient || 'commander').toBe(recipient);
+
+    if (namedAgent) {
+      expect(await chat.send({ userId: TEST_UID, cid, text: 'Include the weekly total.' })).toMatchObject({ ok: true });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(_recordedCalls.at(-1)?.sid).toBe(expectedSession);
+    }
+    const userChoice = namedAgent ? 'commander' : AGENT_ID;
+    expect(await chat.setFloor(TEST_UID, cid, userChoice)).toMatchObject({ ok: true });
+    const repeatCallIndex = _recordedCalls.length;
+    expect(await tasks.runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
+    await checkRun(repeatCallIndex, namedAgent ? 2 : 1);
+    expect((await state.readState(TEST_UID, cid)).active_recipient || 'commander').toBe(userChoice);
+  });
+
+  it('retries a transient roster preparation failure and queues the automation only once', async () => {
+    const autoTasks = await import('../../../../src/main/features/auto_tasks');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const storage = await import('../../../../src/main/storage');
+    const created = await autoTasks.createTask(TEST_UID, {
+      content: 'Check the inventory.',
+      enabled: false,
+      schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    if (!created.ok) throw new Error(created.error);
+    const writeJson = storage.writeJson;
+    let refused = 0;
+    const fault = vi.spyOn(storage, 'writeJson').mockImplementation(async (...args) => {
+      if (String(args[0]).endsWith(path.sep + 'members.json') && refused === 0) {
+        refused++;
+        throw Object.assign(new Error('roster temporarily busy'), { code: 'EBUSY' });
+      }
+      return writeJson(...args);
+    });
+    try {
+      const result = await autoTasks.runTaskNow(TEST_UID, created.task.id);
+      expect(refused).toBe(1);
+      if (!result.ok) throw new Error(result.error);
+      await waitForQuiescent(TEST_UID, result.cid);
+      expect(_recordedCalls.filter(call => call.sid === 'gconv-' + result.cid)).toHaveLength(1);
+      const rows = await bus.listConversationTasks(TEST_UID, result.cid);
+      expect(rows).toHaveLength(1);
+      expect(await autoTasks.getTask(TEST_UID, created.task.id)).toMatchObject({ enabled: false, run_count: 1 });
+    } finally { fault.mockRestore(); }
+  });
 
   it.each(['commander', 'named-agent'])('prepares first and subsequent run context before %s execution, even before send returns', async recipient => {
     const autoTasks = await import('../../../../src/main/features/auto_tasks');
@@ -705,12 +956,7 @@ describe('group_chat bus integration › automation first-turn facts', () => {
   });
 });
 
-// Commander project continuity (Common/docs/plans/commander-project-continuity.md
-// §3.2(3), §3.4): the news a Commander turn told the user counts as seen only
-// once that run delivers its reply; a failed run leaves it unseen. A to-do run
-// the host starts is marked as such, without changing its attribution. The
-// probe stands in for the runner, which notes the digest it assembled.
-describe('group_chat bus integration › project news seen on delivery', () => {
+describe('group_chat bus integration › read-only project recap', () => {
   beforeEach(async () => {
     await import('../../../../src/main/features/group_chat');
   }, 60_000);
@@ -722,7 +968,7 @@ describe('group_chat bus integration › project news seen on delivery', () => {
     const projects = await import('../../../../src/main/features/projects');
     const chats = await import('../../../../src/main/features/chats');
     const tasks = await import('../../../../src/main/features/project_tasks');
-    const recap = await import('../../../../src/main/features/project_recap');
+    const { projectLocalDir } = await import('../../../../src/main/paths');
     const groupChat = await import('../../../../src/main/features/group_chat');
     const { resolveConversationAssistanceForTurn } = await import('../../../../src/main/features/conversation_assistance_context');
     const created = await projects.createProject(TEST_UID, 'Q4 店铺上新');
@@ -744,17 +990,17 @@ describe('group_chat bus integration › project news seen on delivery', () => {
       const built = await resolveConversationAssistanceForTurn(opts.userId, opts.cid, {
         outputDelivery: opts.outputDelivery, ...(opts.hostTodoRun ? { hostTodoRun: true } : {}),
       });
-      shown.push({ hostTodoRun: opts.hostTodoRun === true, news: built.guidance.includes('## Since the user was last here') });
-      if (built.recap) recap.noteRecapShown(opts.userId, opts.cid, built.recap);
+      shown.push({ hostTodoRun: opts.hostTodoRun === true, news: built.guidance.includes('## Current project updates') });
       _setScript(opts.sessionId, reply);
     };
-    const news = async () => (await resolveConversationAssistanceForTurn(TEST_UID, here)).guidance.includes('## Since the user was last here');
+    const news = async () => (await resolveConversationAssistanceForTurn(TEST_UID, here)).guidance.includes('## Current project updates');
     const setReply = (events: any[]) => { reply = events; };
-    return { tasks, recap, groupChat, pid, here, elsewhere, finishElsewhere, shown, news, setReply };
+    const stateFile = path.join(projectLocalDir(TEST_UID, pid), 'recap-state.json');
+    return { tasks, groupChat, pid, here, finishElsewhere, shown, news, setReply, stateFile };
   }
 
-  it('records the news as seen when the run that told the user completes, and not when it fails', async () => {
-    const { recap, groupChat, pid, here, finishElsewhere, shown, news, setReply } = await newsFixture();
+  it('keeps current work available after delivered and failed replies without saving view state', async () => {
+    const { groupChat, here, finishElsewhere, shown, news, setReply, stateFile } = await newsFixture();
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const terminals: string[] = [];
     const unsubscribe = bus.subscribeTaskTerminals(event => {
@@ -767,27 +1013,19 @@ describe('group_chat bus integration › project news seen on delivery', () => {
       expect((await groupChat.send({ userId: TEST_UID, cid: here, text: '在吗？我回来了' })).ok).toBe(true);
       await waitForQuiescent(TEST_UID, here, 4000);
       await vi.waitFor(() => { expect(terminals).toEqual(['completed']); });
-      await vi.waitFor(async () => { expect(await recap.readSeenAt(TEST_UID, pid, 'commander')).not.toBeNull(); });
       expect(shown).toEqual([{ hostTodoRun: false, news: true }]);
-      // Told once, it is not news on the next return.
-      expect(await news()).toBe(false);
-      // The project page keeps it until the page shows it.
-      expect(await recap.readSeenAt(TEST_UID, pid, 'page')).toBeNull();
-      expect((await recap.computeProjectRecap(TEST_UID, pid, { surface: 'page' })).total).toBe(1);
+      expect(await news()).toBe(true);
+      expect(fs.existsSync(stateFile)).toBe(false);
 
-      // A later change is news again; a failed reply leaves it unseen.
-      const seenBefore = await recap.readSeenAt(TEST_UID, pid, 'commander');
       await finishElsewhere('竞品价格对比');
       await nextSecond();
       setReply([{ type: 'error', text: 'Fixture model failure', failureKind: 'config', failureCode: 'model_preflight' }]);
       expect((await groupChat.send({ userId: TEST_UID, cid: here, text: '在吗？' })).ok).toBe(true);
       await waitForQuiescent(TEST_UID, here, 4000);
-      // Quiescence precedes the asynchronous status reconciliation that emits
-      // the run terminal. The recap's observer settles on that terminal, not
-      // when the last model execution leaves the active set.
+      // Quiescence precedes the asynchronous status reconciliation.
       await vi.waitFor(() => { expect(terminals).toEqual(['completed', 'failed']); });
       expect(shown.at(-1)).toEqual({ hostTodoRun: false, news: true });
-      expect(await recap.readSeenAt(TEST_UID, pid, 'commander')).toBe(seenBefore);
+      expect(fs.existsSync(stateFile)).toBe(false);
       expect(await news()).toBe(true);
     } finally {
       unsubscribe();
@@ -795,8 +1033,8 @@ describe('group_chat bus integration › project news seen on delivery', () => {
     }
   }, 20_000);
 
-  it('marks a to-do run the host starts, which neither reports the news nor counts as having shown it', async () => {
-    const { tasks, recap, pid, finishElsewhere, shown, news } = await newsFixture();
+  it('keeps recap guidance out of a to-do run the host starts', async () => {
+    const { tasks, pid, finishElsewhere, shown, news, stateFile } = await newsFixture();
     const driverRunner = await import('../../../../src/main/features/project_driver_runner');
     try {
       await finishElsewhere('Q4 新品清单');
@@ -809,8 +1047,7 @@ describe('group_chat bus integration › project news seen on delivery', () => {
       if (!started.ok || !started.cid) throw new Error('run fixture failed');
       await waitForQuiescent(TEST_UID, started.cid, 4000);
       expect(shown).toEqual([{ hostTodoRun: true, news: false }]);
-      expect(await recap.readSeenAt(TEST_UID, pid, 'commander')).toBeNull();
-      expect(await recap.readSeenAt(TEST_UID, pid, 'page')).toBeNull();
+      expect(fs.existsSync(stateFile)).toBe(false);
     } finally {
       _modelTurnProbe = undefined;
     }
@@ -823,6 +1060,11 @@ describe('group_chat bus integration › unexpected host-turn failure recovery',
   // enqueue was reached. Preserve that budget and isolate the import cost.
   beforeEach(async () => {
     await import('../../../../src/main/features/group_chat');
+    if (process.platform === 'win32') {
+      // Commander loads the shell descriptor only after the binding read
+      // succeeds. Keep its first test-runner transform out of retry timing.
+      await import('../../../../src/main/model/core-agent/local-tools');
+    }
   }, 60_000);
 
   it.each(['bindings'])('stops before inference on %s read failure and retries with the original project scope', async (fault) => {
@@ -875,7 +1117,8 @@ describe('group_chat bus integration › unexpected host-turn failure recovery',
     const source = rows.find((row: any) => row.from === 'user')!;
     const failed = rows.filter((row: any) => row.failure_code === 'worker_turn_exception');
     expect(failed).toHaveLength(1);
-    expect(failed[0]).toMatchObject({ from: 'commander', source_message_id: source.id, failure_kind: 'runtime' });
+    expect(failed[0]).toMatchObject({ from: 'commander', source_message_id: source.id,
+      failure_kind: 'runtime', execution_not_started: true });
     expect(failed[0].text).toContain('Please try again.');
     const failures = hostErrorLog.mock.calls.filter(call => call[0] === 'worker turn failed');
     expect(failures).toHaveLength(1);
@@ -887,7 +1130,8 @@ describe('group_chat bus integration › unexpected host-turn failure recovery',
     await waitForQuiescent(TEST_UID, cid, 4000);
     expect(_recordedCalls).toHaveLength(1);
     expect(_recordedCalls[0].systemPrompt).toContain(`id: ${AGENT_ID}`);
-    expect(_recordedCalls[0].systemPrompt).not.toContain('UnboundFixture');
+    expect(_recordedCalls[0].systemPrompt).not.toContain('@UnboundFixture (Source:');
+    expect(_recordedCalls[0].systemPrompt).toMatch(/^Not in this project yet[^\n]*@UnboundFixture/m);
     expect(_recordedCalls[0].systemPrompt).not.toContain('(no agents)');
     expect(_recordedToolResults).toHaveLength(0);
     expect(fs.readFileSync(bindingFile, 'utf8')).toBe(before);
@@ -953,7 +1197,8 @@ describe('group_chat bus integration › unexpected host-turn failure recovery',
     expect(_recordedCalls).toHaveLength(1);
     expect(_recordedCalls[0].systemPrompt).toContain(`id: ${SECOND_AGENT_ID}`);
     expect(_recordedCalls[0].systemPrompt).not.toContain(`id: ${AGENT_ID}`);
-    expect(_recordedCalls[0].systemPrompt).not.toContain('UnboundFixture');
+    expect(_recordedCalls[0].systemPrompt).not.toContain('@UnboundFixture (Source:');
+    expect(_recordedCalls[0].systemPrompt).toMatch(/^Not in this project yet[^\n]*@UnboundFixture/m);
     const rows = await groupChat.readMessages(TEST_UID, cid);
     expect(rows.filter((row: any) => row.failure_code === 'worker_turn_exception')).toHaveLength(0);
     expect(rows.some((row: any) => row.text === 'Handled with the remaining Agent')).toBe(true);
@@ -1000,6 +1245,7 @@ describe('group_chat bus integration › unexpected host-turn failure recovery',
       from: 'commander',
       failure_kind: 'runtime',
       source_message_id: source.id,
+      execution_not_started: true,
     });
     expect(failed.text).toContain('This reply stopped because of an unexpected app error. Please try again.');
     expect(events.some((event) => event.type === 'message'
@@ -1088,7 +1334,7 @@ describe('group_chat bus integration › built-in Agents in projects', () => {
     return { pid, cid, paths, projects };
   }
 
-  it('lists built-in Agents to Commander in a project that never added one, but not unadded custom Agents', async () => {
+  it('lists built-in Agents to Commander in a project that never added one, and shows unadded custom Agents only in the addable directory', async () => {
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const { pid, cid, paths, projects } = await seedProjectWithoutAgents();
@@ -1099,7 +1345,8 @@ describe('group_chat bus integration › built-in Agents in projects', () => {
     expect(_recordedCalls[0].systemPrompt).toContain(`@${BUILTIN_NAME} (Source: builtin, id: ${BUILTIN_ID})`);
     expect(_recordedCalls[0].systemPrompt).not.toContain('only enabled named Agents already added to the current project');
     expect(_recordedCalls[0].systemPrompt).not.toContain('(no agents)');
-    expect(_recordedCalls[0].systemPrompt).not.toContain('UnboundFixture');
+    expect(_recordedCalls[0].systemPrompt).not.toContain('@UnboundFixture (Source:');
+    expect(_recordedCalls[0].systemPrompt).toMatch(/^Not in this project yet[^\n]*@UnboundFixture/m);
     // Availability is not membership: nothing is written to the project.
     expect((await projects.getBindings(TEST_UID, pid)).agents).toEqual([]);
     expect(fs.existsSync(paths.projectBindingsFile(TEST_UID, pid))).toBe(false);
@@ -1139,6 +1386,63 @@ describe('group_chat bus integration › built-in Agents in projects', () => {
     expect(_recordedCalls).toHaveLength(1);
     expect(_recordedCalls[0].systemPrompt).not.toContain(`id: ${BUILTIN_ID}`);
   }, 10_000);
+
+  it.each(['idle', 'busy'] as const)('rejects an Agent disabled before a new message is received (%s)', async scene => {
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const agents = await import('../../../../src/main/features/agents');
+    const { cid } = await seedProjectWithoutAgents();
+    const session = state.buildGmemberSessionId(cid, BUILTIN_ID);
+    const gate = 'disable-before-new-message-admission';
+    const busy = scene === 'busy';
+    const text = `@${BUILTIN_NAME} Review the second outline`;
+    try {
+      if (busy) {
+        _holdStream(gate);
+        _setScript(session, [
+          { type: '__wait_for_gate__', name: gate },
+          { type: 'final', text: 'First outline reviewed.' },
+        ]);
+        expect((await groupChat.send({
+          userId: TEST_UID, cid, text: `@${BUILTIN_NAME} Review the first outline`,
+        })).ok).toBe(true);
+        expect(await waitUntil(() => _recordedCalls.some(call => call.sid === session))).toBe(true);
+      }
+
+      const submitted = { userId: TEST_UID, cid, text };
+      const rejected = await groupChat.send({ ...submitted, beforeDispatch: async () => {
+        agents.setAgentEnabledForActiveUser(BUILTIN_ID, false);
+      } });
+      expect({
+        ok: rejected.ok,
+        admissionRejected: rejected.admission_rejected,
+        sourceMessages: (await groupChat.readMessages(TEST_UID, cid)).filter(row => row.text === text).length,
+        tasks: (await groupChat.listTasks(TEST_UID, cid)).tasks.length,
+        executions: _recordedCalls.map(call => call.sid),
+      }).toEqual({
+        ok: false, admissionRejected: true, sourceMessages: 0,
+        tasks: busy ? 1 : 0, executions: busy ? [session] : [],
+      });
+
+      agents.setAgentEnabledForActiveUser(BUILTIN_ID, true);
+      _setScript(session, [{ type: 'final', text: 'Second outline reviewed.' }]);
+      const received = await groupChat.send(submitted);
+      expect(received).toMatchObject({ ok: true, msg: { persisted: !busy } });
+      if (busy) {
+        expect((await groupChat.listTasks(TEST_UID, cid)).tasks.filter(row => row.source_msg_id === received.msg?.id))
+          .toMatchObject([{ assignee: BUILTIN_ID, status: 'queued' }]);
+        _releaseStream(gate);
+      }
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      const messages = await groupChat.readMessages(TEST_UID, cid);
+      expect(messages.filter(row => row.text === text).map(row => row.id)).toEqual([received.msg?.id]);
+      expect(messages.filter(row => row.from === BUILTIN_ID).map(row => row.text))
+        .toEqual(busy ? ['First outline reviewed.', 'Second outline reviewed.'] : ['Second outline reviewed.']);
+      expect(_recordedCalls.map(call => call.sid)).toEqual(busy ? [session, session] : [session]);
+    } finally {
+      _releaseStream(gate);
+    }
+  }, 15_000);
 
   it('refuses a remembered disabled built-in recipient and routes once after re-enabling it', async () => {
     const groupChat = await import('../../../../src/main/features/group_chat');
@@ -1345,11 +1649,22 @@ describe('group_chat bus integration › failed application exit', () => {
 });
 
 describe('group_chat bus integration › failed-turn write receipt continuity', () => {
+  let chats: typeof import('../../../../src/main/features/chats');
+  let state: typeof import('../../../../src/main/features/group_chat/state');
+  let bus: typeof import('../../../../src/main/features/group_chat/bus');
+  let groupChat: typeof import('../../../../src/main/features/group_chat');
+
+  beforeEach(async () => {
+    // Load the Electron feature graph before timing shutdown and archival.
+    [chats, state, bus, groupChat] = await Promise.all([
+      import('../../../../src/main/features/chats'),
+      import('../../../../src/main/features/group_chat/state'),
+      import('../../../../src/main/features/group_chat/bus'),
+      import('../../../../src/main/features/group_chat'),
+    ]);
+  });
+
   it.each([false, true])('archives concurrent turns on application shutdown without replay (unresponsive=%s)', async (unresponsive) => {
-    const chats = await import('../../../../src/main/features/chats');
-    const state = await import('../../../../src/main/features/group_chat/state');
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const groupChat = await import('../../../../src/main/features/group_chat');
     const cids = [];
     for (let index = 0; index < 2; index++) {
       const { conversation_id: cid } = await chats.createConversation(TEST_UID, { kind: 'normal' });
@@ -1393,8 +1708,131 @@ describe('group_chat bus integration › failed-turn write receipt continuity', 
     expect(warningLog.mock.calls.map(call => call[0])).toEqual(unresponsive ? [] : ['stream error', 'stream error']);
   }, 12_000);
 
+});
+
+describe('group_chat bus integration › failed-turn write receipt continuity', () => {
   // Provider output is controlled; mapping, segment settlement, JSONL storage,
   // reload and the next turn's history tool are real. No external calendar runs.
+  it.each([
+    ['failed', 'wait', 'resume'],
+    ['completed', 'wait', 'resume'],
+    ['failed', 'send-now', 'resume'],
+    ['failed', 'edit', 'resume'],
+    ['failed', 'wait', 'restart'],
+  ] as const)('keeps a queued retry separate from a newer %s task (%s/%s)', async (ending, action, mode) => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const group = await import('../../../../src/main/features/group_chat');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const board = await import('../../../../src/main/features/group_chat/task_board');
+    const { buildGmemberSessionId } = await import('../../../../src/main/features/group_chat/state');
+    const sessions = await import('../../../../src/main/model/core-agent/session-store');
+    const sid = buildGmemberSessionId(cid, AGENT_ID);
+    const original = 'Deliver the project report.';
+    const unrelated = 'Reconcile the travel claim.';
+    const failure = { type: 'error', text: 'Injected quota failure', failureKind: 'model',
+      failureCode: 'orkas_llm_quota_exceeded' };
+    const initialFailure = mode === 'resume' ? failure : {
+      type: 'error', text: 'Injected preflight failure', failureKind: 'config', failureCode: 'model_not_configured',
+    };
+    const savedTurns: number[] = [];
+    const holds: Array<() => void> = [];
+    const gate = 'retry-after-unrelated-task';
+    const terminalMessages: string[] = [];
+    const unsubscribe = bus.subscribe(TEST_UID, cid, (event) => {
+      if (event.type === 'message' && event.turn_end) terminalMessages.push(event.msg.id);
+    });
+    _holdStream(gate);
+    let initialPreflightFailure = mode === 'restart';
+    _modelTurnProbe = async (opts) => {
+      if (opts.sessionId !== sid || opts.resumeActiveTurn) return;
+      if (initialPreflightFailure) {
+        initialPreflightFailure = false;
+        return;
+      }
+      const session = await sessions.getSession(sid);
+      savedTurns.push(session.beginUserTurn([{ type: 'text', text: opts.message }]));
+    };
+    try {
+      _setScript(sid, [initialFailure]);
+      const request = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: original });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      const failed = (await group.readMessages(TEST_UID, cid)).find(row => row.source_message_id === request.id && row.failure_code);
+      expect(failed?.failure_code).toBe(initialFailure.failureCode);
+      sessions._evictAll();
+
+      for (;;) {
+        const release = bus._reserveAgentSlotForTest(TEST_UID, cid);
+        if (!release) break;
+        holds.push(release);
+      }
+      _setScript(sid, [
+        { type: '__wait_for_gate__', name: gate },
+        ...(action === 'send-now' ? [{ type: '__accept_steer__' }] : []),
+        ending === 'failed' ? failure : { type: 'final', text: 'The travel claim is reconciled.' },
+      ]);
+      const other = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: unrelated });
+      expect((await group.readMessages(TEST_UID, cid)).some(row => row.id === other.id)).toBe(false);
+      const edited = 'Deliver just the report summary.';
+      const editedReply = 'The report summary is ready.';
+      const retriedReply = 'The original project report is ready.';
+      _setScript(sid, [{ type: 'final', text: action === 'edit' ? editedReply : retriedReply }]);
+      const retry = await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed!.id, visibleText: 'Continue' });
+      expect(retry).toMatchObject({ ok: true, mode });
+      const retryTask = (await board.listTasks(TEST_UID, cid)).find(row => row.source_msg_id === retry.msg!.id);
+      expect(retryTask?.status).toBe('queued');
+      const release = holds.pop();
+      expect(release).toBeDefined();
+      release!();
+      expect(await waitUntil(() => _recordedCalls.filter(call => call.sid === sid).length === 2)).toBe(true);
+      if (action === 'send-now') expect(await group.sendTaskNow(TEST_UID, cid, retryTask!.task_id))
+        .toEqual({ ok: false, error: 'not_sendable' });
+      if (action === 'edit') expect(await bus.editConversationTask(TEST_UID, cid, retryTask!.task_id, edited, retryTask!.instruction))
+        .toMatchObject({ ok: true });
+      if (ending === 'completed') (await sessions.getSession(sid)).completeActiveTurn('The travel claim is reconciled.');
+      _releaseStream(gate);
+
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(_receivedSteers).toEqual([]);
+      expect(warningLog.mock.calls.map(([msg]) => msg)).toEqual(Array(ending === 'failed' ? 2 : 1).fill('stream error'));
+      expect(hostErrorLog).not.toHaveBeenCalled();
+      const rows = await group.readMessages(TEST_UID, cid);
+      if (action === 'edit') {
+        expect(_recordedCalls[2]).toMatchObject({ message: expect.stringContaining(edited), resumeActiveTurn: false });
+        expect(rows.some(row => row.text === editedReply)).toBe(true);
+        expect((await board.listTasks(TEST_UID, cid)).find(row => row.task_id === retryTask!.task_id)?.status).toBe('done');
+        return;
+      }
+      expect(_recordedCalls.filter(call => call.sid === sid)).toHaveLength(2);
+      expect((await sessions.getSession(sid)).getSerializedContextState()?.activeTurn?.id)
+        .toBe(ending === 'failed' ? savedTurns.at(-1) : undefined);
+      const retried = rows.find(row => row.source_message_id === retry.msg!.id && row.from === AGENT_ID);
+      expect(retried).toMatchObject({ task_id: retryTask!.task_id, text: retriedReply });
+      expect(_recordedCalls[2]).toMatchObject({
+        sid: expect.stringContaining(`${sid}-retry.`), message: expect.stringContaining(original), resumeActiveTurn: false,
+      });
+      expect(_recordedCalls[2]?.message).not.toContain(unrelated);
+      expect(_recordedCalls[2]?.message).toContain(failed!.id);
+      expect(terminalMessages).toContain(retried!.id);
+      expect((await board.listTasks(TEST_UID, cid)).find(row => row.task_id === retryTask!.task_id))
+        .toMatchObject({ status: 'done', result_msg_id: retried?.id });
+
+      // A separate user-initiated rerun can still execute the same request.
+      _resetScripts();
+      _setScript(sid, [{ type: 'final', text: 'The project report was rerun.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: original });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(_recordedCalls.filter(call => call.sid === sid).map(call => call.resumeActiveTurn)).toEqual([false, false, false]);
+      expect((await group.readMessages(TEST_UID, cid)).some(row => row.text === 'The project report was rerun.')).toBe(true);
+      expect(hostErrorLog).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      for (const release of holds) release();
+      _releaseStream(gate);
+      _modelTurnProbe = undefined;
+    }
+  }, 30_000);
+
   it.each([
     { actor: 'commander', split: 'none', ending: 'error' },
     { actor: 'agent', split: 'none', ending: 'error' },
@@ -1538,8 +1976,9 @@ describe('group_chat bus integration › memory prose does not control execution
     expect(reply.failure_code).toBeUndefined();
     expect(_recordedCalls).toHaveLength(1);
     expect(_recordedToolResults).toHaveLength(0);
+    // "About the user" (the old profile and shared facts together) is unchanged.
     expect(memory.listEntries(TEST_UID, 'user').entries).toEqual(['Prefers concise replies.']);
-    expect(memory.listEntries(TEST_UID, 'memory').entries).toEqual([]);
+    expect(fs.readdirSync(path.join(tmpDir, TEST_UID, 'cloud', 'memory', 'about')).filter((name) => name.endsWith('.md'))).toHaveLength(1);
   });
 
   it('retains a structured runtime failure after streamed memory prose without replay', async () => {
@@ -1839,7 +2278,7 @@ describe('group_chat bus integration › generated-media URL freshness', () => {
     await createConversation(TEST_UID, { conversationId: cid, title: 'Layered proof' });
     const workspace = await getConversationWorkspacePath(TEST_UID, cid);
     expect(fs.realpathSync(path.dirname(workspace))).toBe(fs.realpathSync(workspaceRoot));
-    expect(path.basename(workspace)).toBe('layered-proof');
+    expect(path.basename(workspace)).toBe(`layered-proof~${cid}`);
     fs.mkdirSync(workspace, { recursive: true });
     const paths = [
       ['draft.psd', 'candidate'], ['preview.png', 'preview'],
@@ -2288,7 +2727,74 @@ describe('group_chat bus integration › browser task lifetime', () => {
 });
 
 describe('group_chat bus integration › failure taxonomy', () => {
-  it('records a post-tool empty-answer failure without inventing reply text and recovers on user retry', async () => {
+  it('binds a delivered action gate to the actual run on each activation of the same task', async () => {
+    const cid = newCid();
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const { captureDeliveredTaskIntervention, subscribeTaskInterventions } =
+      await import('../../../../src/main/util/task-intervention-events');
+    const prompts: Array<{ attention_id: string; run_id?: string }> = [];
+    const terminals: TaskTerminalEvent[] = [];
+    const unsubscribe = bus.subscribeTaskTerminals(event => {
+      if (event.conversation_id === cid && event.user_id === TEST_UID) terminals.push(event);
+    });
+    const stopInterventions = subscribeTaskInterventions(event => {
+      if (event.conversation_id === cid && event.user_id === TEST_UID) prompts.push(event);
+    });
+    _modelTurnProbe = async opts => {
+      await Promise.resolve();
+      captureDeliveredTaskIntervention('delete_file.confirmation_required', {
+        confirm_id: opts.message === 'First activation' ? 'first' : 'second', cid: opts.cid,
+      }, opts.userId);
+      _setScript(opts.sessionId, [{ type: 'final', text: 'Check the confirmation in this task.' }]);
+    };
+
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'First activation' });
+      expect(await waitUntil(() => terminals.length === 1)).toBe(true);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Second activation' });
+      expect(await waitUntil(() => terminals.length === 2)).toBe(true);
+      expect(terminals[0].run_id).not.toBe(terminals[1].run_id);
+      expect(prompts.map(prompt => prompt.run_id)).toEqual(terminals.map(terminal => terminal.run_id));
+    } finally {
+      stopInterventions();
+      unsubscribe();
+    }
+  });
+
+  it.each([
+    ['config', 'preflight', true],
+    ['model', 'provider_wait', false],
+  ] as const)('uses the execution phase to retry provider authentication failures (%s/%s)', async (kind, phase, canStart) => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const group = await import('../../../../src/main/features/group_chat');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const sid = state.buildGconvSessionId(cid);
+    _setScript(sid, [{ type: 'error', text: 'Injected authentication error',
+      failureKind: kind, failureCode: 'provider_auth', failurePhase: phase }]);
+    const original = 'Finish the report.';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: original });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const messages = await group.readMessages(TEST_UID, cid);
+    const failed = messages.find(row => row.failure_code === 'provider_auth');
+    expect(failed).toBeDefined();
+    expect(failed?.execution_not_started).toBe(canStart ? true : undefined);
+    _setScript(sid, [{ type: 'final', text: 'The report is complete.' }]);
+    const retry = await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed!.id, visibleText: 'Continue' });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    expect(retry).toMatchObject({ ok: true, mode: canStart ? 'restart' : 'recover' });
+    expect(_recordedCalls[1]).toMatchObject({
+      sid: canStart ? sid : expect.stringContaining(`${sid}-retry.`),
+      message: expect.stringContaining(original), resumeActiveTurn: false,
+    });
+    expect(_recordedCalls[1]?.message).toContain(failed!.id);
+    expect((await group.readMessages(TEST_UID, cid)).some(row => row.text === 'The report is complete.')).toBe(true);
+    expect(warningLog.mock.calls.map(([message]) => message)).toEqual(['stream error']);
+    expect(hostErrorLog).not.toHaveBeenCalled();
+  }, 10_000);
+
+  it.each(['', '\n'])('records post-tool terminal text %j as an empty-answer failure and recovers on user retry', async (terminalText) => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -2305,7 +2811,7 @@ describe('group_chat bus integration › failure taxonomy', () => {
       yield { type: 'thinking', phase: 'start', chars: 0 };
       yield { type: 'thinking', phase: 'progress', chars: 16, text: 'Analysis pending' };
       yield { type: 'thinking', phase: 'end', chars: 16 };
-      yield { type: 'done', result: { text: '', meta: { error: null } } };
+      yield { type: 'done', result: { text: terminalText, meta: { error: null } } };
     }
     const mapped = [];
     for await (const event of mapCoreAgentEvents(modelEvents(), { nowMs: () => 0, failureTrackingScope: {} })) mapped.push(event);
@@ -2662,7 +3168,7 @@ describe('group_chat bus integration › direct agent handback', () => {
     }));
   }, 12_000);
 
-  it('persists Skill source and forwards same-id tier selections without collapsing them', async () => {
+  it('persists Skill provenance and forwards same-id package and tier selections without collapsing them', async () => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -2670,7 +3176,8 @@ describe('group_chat bus integration › direct agent handback', () => {
     const storage = await import('../../../../src/main/storage');
     const sid = state.buildGconvSessionId(cid);
     const selections = [
-      { kind: 'skill' as const, id: 'same-id', name: 'Shared Skill', source: 'external' as const },
+      { kind: 'skill' as const, id: 'same-id', name: 'Shared Skill', source: 'external' as const, package_name: 'first-package' },
+      { kind: 'skill' as const, id: 'same-id', name: 'Shared Skill', source: 'external' as const, package_name: 'second-package' },
       { kind: 'skill' as const, id: 'same-id', name: 'Shared Skill', source: 'global' as const },
     ];
     _setScript(sid, [{ type: 'final', text: 'Used the selected source.' }]);
@@ -2870,6 +3377,206 @@ describe('group_chat bus integration › direct agent handback', () => {
     expect(_recordedCalls.filter((call) => call.sid === agentSid)).toHaveLength(2);
     expect(_recordedToolResults.some((result) => result.name === 'hand_off_to')).toBe(true);
   }, 12_000);
+
+  it.each(['capability_boundary', 'completed_handoff', 'prose'] as const)(
+    'settles a terminal handoff without resume after %s', async (reason) => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const commanderSid = state.buildGconvSessionId(cid);
+      const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+      const goal = 'Refresh data and save it to the original dashboard.';
+      const progress = 'The data is ready. Saving the original application requires Commander.';
+      const reply = reason === 'prose' ? progress : `${progress}\n<handback reason="${reason}" />`;
+      const delegate = { type: '__call_tool__', name: 'hand_off_to',
+        input: { to: AGENT_NAME, message: 'Refresh and save the dashboard.' } };
+      const reference = { source_cid: 'other-task', source_title: 'Dashboard notes', source_msg_id: 'source-msg',
+        from_actor: 'user', source_ts: '2026-11-28T00:00:00.000Z', text: 'Use the original dashboard.' };
+      _setScript(commanderSid, [delegate]);
+      _setScript(agentSid, [{ type: 'final', text: reply }]);
+      if (reason === 'capability_boundary') {
+        // Even if the resumed Commander delegates again, the original request
+        // receives exactly one implicit continuation.
+        _setScript(commanderSid, [delegate]);
+        _setScript(agentSid, [{ type: 'final', text: reply }]);
+      }
+
+      const request = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: goal, references: [reference] });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+
+      const commanderCalls = _recordedCalls.filter(call => call.sid === commanderSid);
+      const resumed = reason === 'capability_boundary';
+      expect(commanderCalls).toHaveLength(resumed ? 2 : 1);
+      expect(_recordedCalls.filter(call => call.sid === agentSid)).toHaveLength(resumed ? 2 : 1);
+      if (resumed) {
+        expect(commanderCalls[1].message).toContain(`<agent-handback>`);
+        expect(commanderCalls[1].message).toContain(`"origin_message_id": "${request.id}"`);
+        expect(commanderCalls[1].message).toContain(goal);
+        expect(commanderCalls[1].message).toContain(progress);
+        expect(commanderCalls[1].message).toContain(reference.text);
+      }
+    }, 12_000,
+  );
+
+  it.each([false, true])('keeps direct Agent delivery terminal unless the user requests a separate Commander summary (%s)', async requestedSummary => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const paths = await import('../../../../src/main/paths');
+    const commanderSid = state.buildGconvSessionId(cid);
+    const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+    const request = `Have ${AGENT_NAME} deliver the repair notice.${requestedSummary ? ' After receiving it, you summarize the time and backup water location.' : ''}`;
+    const agentResult = 'Repair notice: 09:00–12:00, backup water at the East Gate.';
+    const followUp = 'Summarize the time and backup water location to the user.';
+    const summary = 'Time: 09:00–12:00. Backup water: East Gate.';
+
+    _setScript(commanderSid, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+      to: AGENT_NAME, message: 'Deliver the repair notice.',
+      ...(requestedSummary ? { resume: followUp } : {}),
+    } }]);
+    _setScript(agentSid, [{ type: 'final', text: agentResult + '\n<handback reason="completed_handoff" />' }]);
+    if (requestedSummary) _setScript(commanderSid, [{ type: 'final', text: summary }]);
+
+    bus.subscribe(TEST_UID, cid, () => {});
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: request });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+
+    const calls = _recordedCalls.filter(call => call.sid === commanderSid);
+    expect(calls).toHaveLength(requestedSummary ? 2 : 1);
+    expect(_recordedCalls.filter(call => call.sid === agentSid)).toHaveLength(1);
+    if (requestedSummary) {
+      expect(calls[1].message).toContain('<orchestration-resume>');
+      expect(calls[1].message).toContain(followUp);
+      expect(calls[1].message).toContain(agentResult);
+      expect(calls[1].message).toContain('including an explicitly requested summary or review');
+    }
+    const rows = fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
+      .split('\n').filter(Boolean).map(line => JSON.parse(line));
+    expect(rows.filter(row => row.from === AGENT_ID && !row.dispatch && row.text === agentResult)).toHaveLength(1);
+    expect(rows.filter(row => row.from === 'commander' && !row.dispatch && row.text === summary))
+      .toHaveLength(requestedSummary ? 1 : 0);
+    expect((await state.readState(TEST_UID, cid)).orchestration_ledger).toBeUndefined();
+  }, 12_000);
+
+  it('links a direct request to the reply of the Agent that Commander assigns after a handback', async () => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const paths = await import('../../../../src/main/paths');
+    const secondDir = paths.agentDir(TEST_UID, SECOND_AGENT_ID);
+    fs.mkdirSync(secondDir, { recursive: true });
+    fs.writeFileSync(path.join(secondDir, 'agent.json'), JSON.stringify({
+      agent_id: SECOND_AGENT_ID, name: SECOND_AGENT_NAME, description: 'Researches things',
+      workflow: 'research', created_at: 't', updated_at: 't',
+    }));
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: 'final', text: 'This belongs to another Agent.\n<handback reason="capability_boundary" />' },
+    ]);
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: '__call_tool__', name: 'hand_off_to', input: { to: SECOND_AGENT_NAME, message: 'Finish the research.' } },
+    ]);
+    _setScript(state.buildGmemberSessionId(cid, SECOND_AGENT_ID), [{ type: 'final', text: 'RESEARCH-DELIVERED' }]);
+
+    bus.subscribe(TEST_UID, cid, () => {});
+    const request = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} research the market` });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+
+    const rows = await groupChat.readMessages(TEST_UID, cid);
+    const handback = rows.find((row: any) => row.from === AGENT_ID && row.to.includes('commander') && row.dispatch);
+    expect(handback).toMatchObject({ handback_origin_message_id: request.id });
+    expect(handback.source_message_id).toBeUndefined();
+    const delivered = rows.find((row: any) => row.from === SECOND_AGENT_ID && row.text === 'RESEARCH-DELIVERED');
+    // A shared task follows this causal chain to show and publish the assigned Agent's work.
+    const chain: string[] = [];
+    for (let row = delivered; row; ) {
+      chain.push(row.id);
+      const parent = row.source_message_id || row.handback_origin_message_id;
+      row = parent ? rows.find((item: any) => item.id === parent) : undefined;
+    }
+    expect(chain.at(-1)).toBe(request.id);
+    expect(chain).toContain(handback.id);
+  }, 12_000);
+
+  it.each(['direct', 'resume', 'deleted'] as const)('provides usable current-history locators on reassignment (%s)', async (mode) => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const group = await import('../../../../src/main/features/group_chat');
+    const paths = await import('../../../../src/main/paths');
+    const dir = paths.agentDir(TEST_UID, SECOND_AGENT_ID);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'agent.json'), JSON.stringify({
+      agent_id: SECOND_AGENT_ID, name: SECOND_AGENT_NAME, description: 'Researches things',
+      workflow: 'research', created_at: 't', updated_at: 't',
+    }));
+    const commander = state.buildGconvSessionId(cid);
+    const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+    const reassigned = state.buildGmemberSessionId(cid, SECOND_AGENT_ID);
+    const goal = 'Research the winter travel market.';
+    const prior = 'The winter travel market checks are complete.';
+    if (mode === 'resume') _setScript(commander, [
+      { type: '__call_tool__', name: 'hand_off_to', input: { to: AGENT_NAME, message: 'Do the initial checks.', resume: 'Assign follow-up research.' } },
+    ]);
+    _setScript(agent, [{ type: 'final', text: prior + (mode !== 'resume'
+      ? '\n<handback reason="capability_boundary" />' : '\n<handback reason="completed_handoff" />') }]);
+    _setScript(commander, [
+      { type: '__call_tool__', name: mode === 'direct' ? 'dispatch_to' : 'hand_off_to', input: { to: SECOND_AGENT_NAME, message: 'Finish the research.' } },
+      ...(mode === 'direct' ? [{ type: 'final', text: 'Research complete.' }] : []),
+    ]);
+    _setScript(reassigned, [{ type: 'final', text: 'Research delivered.' }]);
+    let recovered: string[] = [];
+    let observed = false;
+    _modelTurnProbe = async opts => {
+      if (mode === 'deleted' && opts.sessionId === commander) {
+        // Simulate a synchronized tombstone before the next assignment.
+        const layout = await import('../../../../src/main/util/project-layout');
+        const transcript = layout.conversationMessageReadFile(TEST_UID, cid);
+        const rows = fs.readFileSync(transcript, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+        fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row.from === 'user'
+          ? { ...row, deleted_at: new Date().toISOString(), text: '', model_text: '' } : row)).join('\n') + '\n');
+        await (await import('../../../../src/main/features/search')).reindexChatConversation(TEST_UID, cid);
+      }
+      if (opts.sessionId !== reassigned) return;
+      observed = true;
+      const rows = await group.readMessages(TEST_UID, cid);
+      const child = rows.find(row => row.id === opts.historyBoundaryMessageId)!;
+      const internal = rows.find(row => row.id === child.source_message_id)!;
+      expect(internal.dispatch).toBe(true);
+      const { createChatHistoryTool } = await import('../../../../src/main/model/core-agent/chat-history-tools');
+      const history = createChatHistoryTool({ userId: TEST_UID, currentCid: cid, currentMessageId: child.id, allowedScopes: ['current'] });
+      const execute = (input: any) => history.execute(input, { state: {} } as any);
+      const hidden = await execute({ action: 'read', scope: 'current', read: { record_id: internal.id } });
+      expect(hidden.isError).toBe(true);
+      const locatorText = String(opts.message).match(/<dispatch-history-lookups>\n([\s\S]*?)\n<\/dispatch-history-lookups>/)?.[1];
+      expect(locatorText, 'the reassigned Agent receives an on-demand history locator').toBeTruthy();
+      const locators = JSON.parse(locatorText!);
+      expect(locators.length).toBeGreaterThan(0);
+      for (const locator of locators) {
+        const result = await execute(locator);
+        expect(result.isError, result.content).toBeFalsy();
+        recovered.push(result.content);
+      }
+      if (mode === 'direct') {
+        expect(locators.every((locator: any) => locator.action === 'read')).toBe(true);
+        expect(recovered.join('\n')).toContain(goal);
+        expect(recovered.join('\n')).toContain(prior);
+      } else {
+        expect(locators).toContainEqual(expect.objectContaining({ action: 'search', scope: 'current' }));
+        expect(recovered.join('\n')).toContain('record_id=');
+        expect(recovered.join('\n')).toContain('winter travel market');
+      }
+    };
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: mode !== 'resume' ? `@${AGENT_NAME} ${goal}` : goal });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    expect(observed).toBe(true);
+    expect(recovered.length).toBeGreaterThan(0);
+    const rows = await group.readMessages(TEST_UID, cid);
+    expect(rows.some(row => row.from === SECOND_AGENT_ID && row.text === 'Research delivered.')).toBe(true);
+    expect(rows.some(row => row.text.includes('<dispatch-history-lookups>') || row.model_text?.includes('<dispatch-history-lookups>'))).toBe(false);
+    expect(hostErrorLog).not.toHaveBeenCalled();
+  }, 15_000);
 
   it('coalesces handbacks when one user message directly addresses multiple agents', async () => {
     const cid = newCid();
@@ -3122,22 +3829,25 @@ describe('group_chat bus integration › Commander utility tools', () => {
     expect(byName('marketplace_request_install').description).not.toContain('stop and wait');
     expect(byName('dispatch_to').description).not.toContain('canonical conversation history');
     expect(byName('dispatch_to').description).toMatch(/^NON-TERMINAL delegation:/);
-    expect(byName('dispatch_to').description).toContain('another dispatch or a tool call, run independent outcomes in parallel, or build a combined deliverable the user asked for');
-    expect(byName('dispatch_to').description).toContain('summarizing results the user can already see is not a next action');
+    expect(estimateTextTokens(byName('dispatch_to').description)).toBeLessThanOrEqual(TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS);
+    expect(byName('dispatch_to').description).toContain('another dispatch or tool call consuming the result, independent parallel outcomes, or a combined deliverable the user asked for');
+    expect(byName('dispatch_to').description).toContain('Use hand_off_to for direct Agent delivery');
+    expect(byName('dispatch_to').description).toContain('Use hand_off_to with resume for a user-requested Commander summary or review of that delivery');
     expect((byName('dispatch_to').inputSchema as any).properties.to.description)
       .toContain('Commander and user aliases are invalid');
     expect((byName('dispatch_to').inputSchema as any).properties.message.description)
       .toContain('Omit canonical conversation history');
     expect(byName('hand_off_to').description).not.toContain('Use after any preparation');
     expect(byName('hand_off_to').description).toMatch(/^TERMINAL delegation by default:/);
-    expect(byName('hand_off_to').description).toContain('single agent-owned final outcome or interactive experience');
+    expect(byName('hand_off_to').description).toContain('single agent-owned outcome or interactive experience');
     expect(byName('hand_off_to').description).toContain('ends the commander turn without synthesis');
-    expect(byName('hand_off_to').description).toContain('blocks a broader commander-owned task');
+    expect(byName('hand_off_to').description).toContain('set resume for remaining commander-owned work');
     const handoffResumeDescription = (byName('hand_off_to').inputSchema as any).properties.resume.description;
-    expect(handoffResumeDescription).toContain('Required when requested work remains after this agent finishes');
-    expect(handoffResumeDescription).toContain('a step using its result, another interactive outcome, or a combined deliverable');
+    expect(handoffResumeDescription).toContain('When set, Commander resumes after this agent finishes');
+    expect(handoffResumeDescription).toContain('Required when Commander still owes requested work');
+    expect(handoffResumeDescription).toContain('including a summary or review explicitly requested from Commander');
     expect(handoffResumeDescription).toContain("State the commander's next step");
-    expect(handoffResumeDescription).toContain('Omit it when only presenting agent replies again; they are already visible');
+    expect(handoffResumeDescription).toContain('omit for unrequested repetition of the visible reply');
     expect(estimateTextTokens(handoffResumeDescription)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
     expect(byName('run_worker').description).not.toContain('task must be self-contained');
     expect((byName('run_worker').inputSchema as any).properties.task.description)
@@ -3214,7 +3924,49 @@ describe('group_chat bus integration › Commander utility tools', () => {
     if (resolved.ok) expect(fs.readFileSync(resolved.absPath, 'utf8')).toContain('<h1>Reusable quote</h1>');
   });
 
+  it('guides open_app_view to omit an unsupported target without staging an invalid navigation card', async () => {
+    const cid = newCid();
+    const chats = await import('../../../../src/main/features/chats');
+    await chats.createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const paths = await import('../../../../src/main/paths');
+    const storage = await import('../../../../src/main/storage');
+    const sid = state.buildGconvSessionId(cid);
+    _setScript(sid, [
+      { type: '__call_tool__', name: 'open_app_view', input: {
+        surface_id: 'credits', action: 'open', target_id: 'placeholder',
+      } },
+      { type: '__call_tool__', name: 'open_app_view', input: {
+        surface_id: 'settings.data', action: 'open', target_id: 'placeholder,other',
+      } },
+      { type: '__call_tool__', name: 'open_app_view', input: {
+        surface_id: 'settings.data', action: 'open',
+      } },
+      { type: 'final', text: 'Open Data settings from the card.' },
+    ]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '@commander Open Data settings' });
+    await waitForQuiescent(TEST_UID, cid, 6000);
+    const results = _recordedToolResults.filter((result) => result.name === 'open_app_view')
+      .map((result) => JSON.parse(result.content));
+    expect(results).toHaveLength(3);
+    expect(results[0]).toEqual({ ok: false, error: 'unknown surface_id: credits' });
+    expect(results[1]).toMatchObject({ ok: false, error: expect.stringMatching(/settings\.data\/open.*retry without target_id/) });
+    expect(results[2]).toMatchObject({ ok: true, status: 'navigation_card_staged', surface_id: 'settings.data', action: 'open' });
+    expect(results[2]).not.toHaveProperty('target_id');
+    const messages = await storage.readJsonl<any>(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`));
+    expect(messages.find((message) => message.from === 'commander' && message.app_nav_requests)?.app_nav_requests)
+      .toEqual([{ surface_id: 'settings.data', action: 'open', requested_at: expect.any(String) }]);
+  }, 12_000);
+
   it('stages open_app_view navigation cards and returns a sanitized app_health snapshot', async () => {
+    const auth = await import('../../../../src/main/features/auth');
+    await auth.addCustomModelEntry({
+      label: 'private-diagnostic-label', model: 'test/custom-diagnostic-model',
+      baseUrl: 'https://private-diagnostic.example.test/v1', apiKey: 'synthetic-diagnostic-key',
+      contextWindow: 65536, maxTokens: 4096,
+    });
     const cid = newCid();
     const chats = await import('../../../../src/main/features/chats');
     await chats.createConversation(TEST_UID, { conversationId: cid });
@@ -3293,7 +4045,11 @@ describe('group_chat bus integration › Commander utility tools', () => {
     expect(estimateTextTokens(actionDescription)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
     expect(estimateTextTokens(destinationDescription)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
     const healthContract = contracts.find((tool) => tool.name === 'app_health');
-    expect((healthContract?.inputSchema as any).properties.domain.description).toContain('tasks checks running conversations');
+    const healthDomainDescription = (healthContract?.inputSchema as any).properties.domain.description;
+    expect(healthDomainDescription).toContain('tasks checks running conversations');
+    expect(healthDomainDescription).toMatch(/local_agents.*not login or execution/);
+    expect(healthDomainDescription).toContain('Omit for model, connectors, kb and tasks');
+    expect(estimateTextTokens(healthDomainDescription)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
     expect(healthContract?.description).toContain('diagnostic_status');
     expect(healthContract?.description).toMatch(/failed.*unknown/i);
     expect(healthContract?.description).toMatch(/succeeded.*healthy/i);
@@ -3302,7 +4058,7 @@ describe('group_chat bus integration › Commander utility tools', () => {
       type: 'object',
       additionalProperties: false,
       properties: {
-        domain: { enum: ['model', 'connectors', 'kb', 'tasks'] },
+        domain: { enum: ['model', 'connectors', 'kb', 'tasks', 'local_agents'] },
       },
     });
     expect(contracts.find((tool) => tool.name === 'connector_setup')?.inputSchema).toMatchObject({
@@ -3373,7 +4129,7 @@ describe('group_chat bus integration › Commander utility tools', () => {
     // validation did not run.
     expect(healthResults[0]).toEqual({
       ok: false,
-      error: 'domain must be one of: model, connectors, kb, tasks',
+      error: 'domain must be one of: model, connectors, kb, tasks, local_agents',
     });
     // Domain filter returns exactly that probe.
     expect(Object.keys(healthResults[1]).sort()).toEqual(['kb', 'ok']);
@@ -3393,7 +4149,11 @@ describe('group_chat bus integration › Commander utility tools', () => {
         active_turn_count: expect.any(Number),
       },
     });
-    expect(JSON.stringify(full)).not.toMatch(/api[_-]?key|authorization|secret|token/i);
+    expect(full.model).toMatchObject({ diagnostic_status: 'succeeded', entries: expect.arrayContaining([
+      expect.objectContaining({ provider: 'custom', model: 'test/custom-diagnostic-model', credentials_configured: true,
+        custom_config: { protocol: 'openai', endpoint_scheme: 'https', context_window: 65536, max_output_tokens: 4096 } }),
+    ]) });
+    expect(JSON.stringify(full)).not.toMatch(/"api[_-]?key"|"authorization"|"secret"|"token"|private-diagnostic|synthetic-diagnostic-key|profileMasked|profileId/i);
 
     // The deduped card rides the final commander message for the renderer.
     const messages = await storage.readJsonl<any>(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`));
@@ -3417,6 +4177,45 @@ describe('group_chat bus integration › Commander utility tools', () => {
       { surface_id: 'apps', action: 'configure', target_id: 'builtin-product-listing', requested_at: expect.any(String) },
     ]);
   }, 12_000);
+
+  it('returns external Agent status through explicit app_health without expanding the default snapshot or creating an Agent', async () => {
+    const cid = newCid();
+    const chats = await import('../../../../src/main/features/chats');
+    await chats.createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const registry = await import('../../../../src/main/features/local_agents/registry');
+    const agents = await import('../../../../src/main/features/agents');
+    const existing = await agents.createCustomAgent({ name: 'ExistingCliFixture', runtime: { kind: 'cli', cli: 'claude' } });
+    expect(existing?.runtime).toMatchObject({ kind: 'cli', cli: 'claude' });
+    const before = await agents.listLocalCliAgentsForUser(TEST_UID);
+    const probe = vi.spyOn(registry, 'detectAll').mockResolvedValue([
+      { type: 'codex', path: '/private/codex', version: '1.2.3', available: true },
+      { type: 'claude', path: null, version: null, available: false, error: 'not_found' },
+    ]);
+    const configured = vi.spyOn(agents, 'listLocalCliAgentsForUser');
+    try {
+      _setScript(state.buildGconvSessionId(cid), [
+        { type: '__call_tool__', name: 'app_health', input: {} },
+        { type: '__call_tool__', name: 'app_health', input: { domain: 'local_agents' } },
+        { type: 'final', text: 'Codex was detected; Claude is configured but its CLI was not detected.' },
+      ]);
+      bus.subscribe(TEST_UID, cid, () => {});
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '@commander Which external agents can I connect?' });
+      await waitForQuiescent(TEST_UID, cid, 6000);
+      const results = _recordedToolResults.filter(result => result.name === 'app_health');
+      expect(results).toHaveLength(2);
+      expect(JSON.parse(results[0].content)).not.toHaveProperty('local_agents');
+      expect(JSON.parse(results[1].content)).toEqual({ ok: true, local_agents: { diagnostic_status: 'succeeded', items: [
+        { type: 'codex', status: 'compatible', version: '1.2.3', configured: false },
+        { type: 'claude', status: 'not_found', version: null, configured: true },
+      ] } });
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(configured).toHaveBeenCalledWith(TEST_UID);
+      expect(_recordedToolResults.filter(result => result.name === 'open_app_view')).toHaveLength(0);
+      expect(await agents.listLocalCliAgentsForUser(TEST_UID)).toEqual(before);
+    } finally { probe.mockRestore(); configured.mockRestore(); }
+  });
 
   it('returns an app_health probe failure as unknown and preserves independent results and later recovery', async () => {
     const cid = newCid();
@@ -3460,6 +4259,47 @@ describe('group_chat bus integration › Commander utility tools', () => {
 });
 
 describe('group_chat bus integration › native Skill package import', () => {
+  it('imports a Skill from the exact GitHub URL supplied in chat and publishes its card', async () => {
+    const url = 'https://github.com/fixture/editing-skills';
+    const archive = new AdmZip();
+    archive.addFile('fixture-editing-skills-abcd123/SKILL.md', Buffer.from(
+      '---\nname: github-editing-skill\ndescription: Review a finished draft.\n---\nRead the editing reference before reviewing.\n',
+    ));
+    archive.addFile('fixture-editing-skills-abcd123/references/editing.md', Buffer.from('Original editing reference.'));
+    const proxy = await import('../../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: archive.toBuffer() });
+    try {
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const paths = await import('../../../../src/main/paths');
+      const storage = await import('../../../../src/main/storage');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const cid = newCid();
+      const send = async (text: string, model_text?: string) => {
+        _setScript(state.buildGconvSessionId(cid), [
+          { type: '__call_tool__', name: 'import_skill_package', input: { source_url: url } },
+          { type: 'final', text: 'Skill import result.' },
+        ]);
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text, model_text });
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        return JSON.parse(_recordedToolResults.filter(result => result.name === 'import_skill_package').at(-1)!.content);
+      };
+      bus.subscribe(TEST_UID, cid, () => {});
+      expect(await send('Install a Skill.', `An inferred source ${url}`)).toMatchObject({ ok: false });
+      expect(await send(`Install ${url}/tree/main/other`)).toMatchObject({ ok: false });
+      expect(download).not.toHaveBeenCalled();
+      expect(await send(`安装这个技能 ${url}。`)).toMatchObject({ ok: true, installed: [{ skill_id: 'github-editing-skill' }] });
+      expect(download).toHaveBeenCalledExactlyOnceWith('https://api.github.com/repos/fixture/editing-skills/zipball', expect.anything());
+      expect(fs.readFileSync(path.join(paths.userSkillsDir(TEST_UID), 'github-editing-skill', 'references/editing.md'), 'utf8'))
+        .toBe('Original editing reference.');
+      expect(fs.existsSync(path.join(paths.userPackagesDir(TEST_UID), 'editing-skills'))).toBe(false);
+      const agents = await import('../../../../src/main/features/agents');
+      const agent = await agents.createCustomAgent({ name: 'GitHubImportReviewer', skill_list: ['github-editing-skill'] });
+      expect(agent?.skill_list).toEqual(['github-editing-skill']);
+      const messages = await storage.readJsonl<any>(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`));
+      expect(messages.some(message => message.created_skills?.some((skill: any) => skill.skill_id === 'github-editing-skill'))).toBe(true);
+    } finally { download.mockRestore(); }
+  });
+
   it('previews a large source, imports a later user selection and rejects foreign or stale previews', async () => {
     const source = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-selected-package-'));
     try {
@@ -4323,6 +5163,48 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
       expect(_recordedToolResults[0]).toMatchObject({ isError: true, content: expect.stringMatching(error) });
     }
 
+    it.each(['dispatch_to', 'hand_off_to'] as const)(
+      '%s returns an exact-ID recovery hint and delegates once after the corrected target',
+      async (name) => {
+        const { cid, pid, projects } = await createScopedConversation();
+        const bus = await import('../../../../src/main/features/group_chat/bus');
+        const state = await import('../../../../src/main/features/group_chat/state');
+        const board = await import('../../../../src/main/features/group_chat/task_board');
+        const commander = state.buildGconvSessionId(cid);
+        const specialist = state.buildGmemberSessionId(cid, AGENT_ID);
+        const invalidTarget = `${AGENT_NAME} (lead specialist)`;
+        const brief = 'Review the draft for missing dates.';
+        const reply = 'The deadline is missing from the draft.';
+        expect((await projects.addAgentBinding(TEST_UID, pid, AGENT_ID)).ok).toBe(true);
+        _setScript(commander, [
+          { type: '__call_tool__', name, input: { to: invalidTarget, message: brief } },
+          { type: '__call_tool__', name, input: { to: AGENT_ID, message: brief } },
+          ...(name === 'dispatch_to' ? [{ type: 'final', text: reply }] : []),
+        ]);
+        _setScript(specialist, [{ type: 'final', text: reply }]);
+
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Have the writer check the dates.' });
+        await waitForQuiescent(TEST_UID, cid, 5000);
+
+        expect(_recordedCalls[0].systemPrompt).toContain(`id: ${AGENT_ID}`);
+        expect(_recordedToolResults).toHaveLength(2);
+        const [failure, accepted] = _recordedToolResults;
+        expect(failure.isError).toBe(true);
+        const receipt = JSON.parse(failure.content);
+        expect(receipt).toMatchObject({ ok: false, error: expect.stringContaining(invalidTarget) });
+        expect(receipt.error).toContain('`to`');
+        expect(receipt.error).toContain('`id:`');
+        expect(receipt.error).not.toContain('`name`');
+        expect(accepted.isError).toBe(false);
+        expect(_recordedCalls.filter(call => call.sid === specialist).map(call => call.message)).toEqual([
+          expect.stringContaining(brief),
+        ]);
+        const children = (await board.listTasks(TEST_UID, cid)).filter(task => task.created_by === 'commander');
+        expect(children).toHaveLength(1);
+        expect(children[0]).toMatchObject({ assignee: AGENT_ID, status: 'done' });
+      }, 15_000,
+    );
+
     it.each([
       { name: 'dispatch_to', to: AGENT_NAME, mode: 'sync' },
       { name: 'dispatch_to', to: AGENT_ID, mode: 'async' },
@@ -4672,6 +5554,130 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const lingering = live ? [...live.executions.values()].some((wk: any) => wk.actor.kind === 'worker') : false;
     expect(lingering, 'no ephemeral worker should appear in the worker map').toBe(false);
   }, 12_000);
+
+  it('gives a private Worker the current explicit reference and its file without importing unrelated conversation history', async () => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const layout = await import('../../../../src/main/util/project-layout');
+    const commanderSid = state.buildGconvSessionId(cid);
+    const sourceDir = layout.chatAttachmentDirForConversation(TEST_UID, 'other-conversation-47');
+    fs.mkdirSync(sourceDir, { recursive: true });
+    const sourceFile = path.join(sourceDir, 'current-brief.txt');
+    fs.writeFileSync(sourceFile, 'Exact source figure: 730.');
+    const reference = {
+      source_cid: 'other-conversation-47', source_title: 'Source conversation', source_msg_id: 'quoted-message-88',
+      from_actor: 'user', source_ts: '2026-07-30T08:00:00Z', text: 'CURRENT_EXPLICIT_REFERENCE: use the exact total 730.',
+      attachments: [{ name: 'current-brief.txt', kind: 'text' }],
+    };
+    const workerResources = new Map<string, string[]>();
+    _modelTurnProbe = async opts => {
+      if (opts.sessionId.startsWith('gworker-')) {
+        workerResources.set(opts.sessionId, (opts.historyResources || []).map((r: any) => r.path));
+      }
+    };
+    bus.subscribe(TEST_UID, cid, () => {});
+    _setScript(commanderSid, [{ type: 'final', text: 'Prior task completed.' }]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'UNRELATED_PREVIOUS_TASK_482' });
+    await waitForQuiescent(TEST_UID, cid, 4000);
+    _setScript(commanderSid, [
+      { type: '__call_tool__', name: 'run_worker', input: { task: 'Independently inspect the explicitly cited source and report its total.' } },
+      { type: 'final', text: 'Independent check completed.' },
+    ]);
+    _setScript('gworker-*', [{ type: 'final', text: 'Independent result.' }]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Check my cited source.', references: [reference] });
+    await waitForQuiescent(TEST_UID, cid, 6000);
+    const worker = _recordedCalls.find(call => call.sid.startsWith('gworker-'));
+    expect(worker).toBeTruthy();
+    expect(worker!.message).toContain(reference.text);
+    expect(worker!.message).toContain(sourceFile);
+    expect(workerResources.get(worker!.sid)).toEqual([sourceFile]);
+    expect(worker!.message).not.toContain('UNRELATED_PREVIOUS_TASK_482');
+    expect(JSON.stringify(worker!.conversationHistory ?? {})).not.toContain('UNRELATED_PREVIOUS_TASK_482');
+    expect(_recordedToolResults.find(r => r.name === 'run_worker')?.content).toContain('Independent result.');
+  }, 15_000);
+
+  it('passes only acknowledged mid-turn references to subsequent private Workers, retaining earlier task references', async () => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const layout = await import('../../../../src/main/util/project-layout');
+    const commanderSid = state.buildGconvSessionId(cid);
+    const sourceDir = layout.chatAttachmentDirForConversation(TEST_UID, 'other-conversation-47');
+    fs.mkdirSync(sourceDir, { recursive: true });
+    const beforeFile = path.join(sourceDir, 'initial.txt');
+    const afterFile = path.join(sourceDir, 'amended.txt');
+    fs.writeFileSync(beforeFile, 'Original input.');
+    fs.writeFileSync(afterFile, 'Amended input.');
+    const original = {
+      source_cid: 'other-conversation-47', source_title: 'Source conversation', source_msg_id: 'original-quote',
+      from_actor: 'user', source_ts: '2026-07-30T08:00:00Z', text: 'INITIAL_REFERENCE_392',
+      attachments: [{ name: 'initial.txt', kind: 'text' }],
+    };
+    const amended = { ...original, source_msg_id: 'amended-quote', text: 'ACKNOWLEDGED_REFERENCE_593',
+      attachments: [{ name: 'amended.txt', kind: 'text' }] };
+    const workerResources = new Map<string, string[]>();
+    _modelTurnProbe = async opts => {
+      if (opts.sessionId.startsWith('gworker-')) {
+        workerResources.set(opts.sessionId, (opts.historyResources || []).map((r: any) => r.path));
+      }
+    };
+    _holdStream('worker-reference-acknowledgement');
+    _setScript(commanderSid, [
+      { type: '__wait_for_gate__', name: 'worker-reference-acknowledgement' },
+      { type: '__call_tool__', name: 'run_worker', input: { task: 'First independent check.' } },
+      { type: '__accept_steer__' },
+      { type: '__call_tool__', name: 'run_worker', input: { task: 'Second independent check using the accepted amendment.' } },
+      { type: 'final', text: 'Checks complete.' },
+    ]);
+    _setScript('gworker-*', [{ type: 'final', text: 'First result.' }]);
+    _setScript('gworker-*', [{ type: 'final', text: 'Second result.' }]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Check the initial quoted source.', references: [original] });
+      expect(await waitUntil(() => _recordedCalls.some(call => call.sid === commanderSid))).toBe(true);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: ['commander'], steerActiveTurn: true,
+        text: 'Also check this newly cited source.', references: [amended] });
+    } finally { _releaseStream('worker-reference-acknowledgement'); }
+    await waitForQuiescent(TEST_UID, cid, 8000);
+    const children = _recordedCalls.filter(call => call.sid.startsWith('gworker-'));
+    expect(children).toHaveLength(2);
+    expect(_receivedSteers.some(message => message.includes(amended.text))).toBe(true);
+    expect(children[0].message).toContain(original.text);
+    expect(children[0].message).not.toContain(amended.text);
+    expect(workerResources.get(children[0].sid)).toEqual([beforeFile]);
+    expect(children[1].message).toContain(original.text);
+    expect(children[1].message).toContain(amended.text);
+    expect(workerResources.get(children[1].sid)?.sort()).toEqual([beforeFile, afterFile].sort());
+    expect(_recordedToolResults.filter(r => r.name === 'run_worker').map(r => r.content)).toEqual([
+      expect.stringContaining('First result.'), expect.stringContaining('Second result.'),
+    ]);
+  }, 15_000);
+
+  // Requester-confirmed 2026-11-30 (workspace scope, option 1).
+  it('tells an anonymous worker that its folder sits inside the selected workspace', async () => {
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const chats = await import('../../../../src/main/features/chats');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title: 'Scan files' });
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: '__call_tool__', name: 'run_worker', input: { task: 'list the files' } },
+      { type: 'final', text: 'Done.' },
+    ]);
+    _setScript('gworker-*', [{ type: 'final', text: 'two files' }]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'what is in my folder' });
+    await waitForQuiescent(TEST_UID, cid, 4000);
+    const workerCall = _recordedCalls.find((c) => c.sid.startsWith('gworker-'));
+    expect(workerCall, 'an in-process worker sub-run should have streamed').toBeTruthy();
+    const root = path.resolve(workspace.getWorkspacePath(TEST_UID));
+    expect(workerCall!.systemPrompt).toContain(
+      `This working directory is this conversation's own folder inside the selected workspace \`${root}\` and starts empty, so an empty working directory does not mean the user's folder is empty.`,
+    );
+    expect(workerCall!.systemPrompt).not.toContain('$workspace_scope');
+    expect(workerCall!.systemPrompt.indexOf(root)).toBeGreaterThan(workerCall!.systemPrompt.indexOf('## Runtime injection'));
+  });
 
   it('run_worker rejects a legacy named target and directs the caller to dispatch_to', async () => {
     const cid = newCid();
@@ -5197,7 +6203,9 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: '__wait_for_abort__' }]);
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Start a long task.' });
-    await vi.waitFor(() => expect(_recordedCalls.some(c => c.sid === state.buildGmemberSessionId(cid, AGENT_ID))).toBe(true));
+    // A cold Windows fixture can take several seconds to reach the mocked worker.
+    await vi.waitFor(() => expect(_recordedCalls.some(c => c.sid === state.buildGmemberSessionId(cid, AGENT_ID))).toBe(true),
+      process.platform === 'win32' ? { timeout: 15_000 } : undefined);
     await vi.waitFor(() => expect(_recordedToolResults.filter(r => r.name === 'dispatch_to')).toHaveLength(1));
     const taskId = JSON.parse(_recordedToolResults.find(r => r.name === 'dispatch_to')!.content).task_id;
     if (scope === 'child') await bus.cancelConversationTask(TEST_UID, cid, taskId);
@@ -5212,7 +6220,358 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     expect(turns).toHaveLength(scope === 'child' ? 2 : 1);
     if (scope === 'child') expect(turns[1].message).toContain('aborted="true"');
     expect(_recordedCalls.filter(c => c.sid === state.buildGmemberSessionId(cid, AGENT_ID))).toHaveLength(1);
-  }, 12000);
+  }, process.platform === 'win32' ? 45_000 : 12_000);
+
+  describe('manage_dispatched_task', () => {
+    const receiptOf = (index: number) => JSON.parse(
+      _recordedToolResults.filter(result => result.name === 'dispatch_to')[index].content,
+    );
+    const managed = () => _recordedToolResults.filter(result => result.name === 'manage_dispatched_task');
+
+    it('is a Commander-only tool and dispatch_to points Commander to it', async () => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write the draft.' } },
+        { type: 'final', text: 'Done.' },
+      ]);
+      _setScript(agent, [{ type: 'final', text: 'Draft.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write a draft.' });
+      await waitForQuiescent(TEST_UID, cid, 12_000);
+      const commanderCall = _recordedCalls.find(call => call.sid === commander)!;
+      const contract = commanderCall.extraToolContracts.find((tool: any) => tool.name === 'manage_dispatched_task')!;
+      expect(contract.description).toContain('Change or cancel a task you dispatched with `dispatch_to` in this conversation.');
+      expect(contract.description).toContain('Tasks the user created, and tasks waiting for the user\'s reply, cannot be changed.');
+      expect((contract.inputSchema as any).required).toEqual(['task_id', 'action']);
+      expect((contract.inputSchema as any).properties.action.enum).toEqual(['edit', 'cancel']);
+      expect(commanderCall.extraToolContracts.find((tool: any) => tool.name === 'dispatch_to')!.description)
+        .toContain('Each call creates a task; change it with manage_dispatched_task.');
+      expect(_recordedCalls.find(call => call.sid === agent)!.extraToolNames).not.toContain('manage_dispatched_task');
+    }, 45_000);
+
+    it('delivers an edit to the running Agent at its next step and reports it applied', async () => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const { readMessages } = await import('../../../../src/main/features/group_chat');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      const change = 'Use the Figure 1 averages 4.4x, 5.1x and 7.5x; figures are in output/03.png.';
+      _holdStream('edit-commander');
+      _holdStream('edit-agent');
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write the draft.', mode: 'async' } },
+        { type: '__wait_for_gate__', name: 'edit-commander' },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(0).task_id, action: 'edit', change }) },
+        { type: 'final', text: 'Sent the change.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Draft received.' }]);
+      _setScript(agent, [
+        { type: '__wait_for_gate__', name: 'edit-agent' },
+        { type: '__accept_steer__' },
+        { type: 'final', text: 'Draft with the averages.' },
+      ]);
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write a draft.' });
+        await vi.waitFor(() => expect(_recordedCalls.some(call => call.sid === agent)).toBe(true), { timeout: 12_000 });
+        _releaseStream('edit-commander');
+        await vi.waitFor(() => expect(managed()).toHaveLength(1), { timeout: 12_000 });
+        const taskId = receiptOf(0).task_id;
+        expect(JSON.parse(managed()[0].content)).toMatchObject({ ok: true, task_id: taskId, action: 'edit', status: 'running' });
+        expect((await board.listTasks(TEST_UID, cid)).find(task => task.task_id === taskId)?.instruction)
+          .toContain(change);
+        _releaseStream('edit-agent');
+        await waitForQuiescent(TEST_UID, cid, 12_000);
+        expect(_receivedSteers).toHaveLength(1);
+        expect(_receivedSteers[0]).toContain('Change to your current task from Commander.');
+        expect(_receivedSteers[0]).toContain(change);
+        const followup = _recordedCalls.filter(call => call.sid === commander)[1].message;
+        expect(followup).toContain('<task-changes>');
+        expect(followup).toContain(`<change applied="true">`);
+        expect(followup).not.toContain('applied="false"');
+        const messages = await readMessages(TEST_UID, cid);
+        expect(messages.filter(row => row.from === 'commander' && row.dispatch && row.task_id === taskId && row.text === change))
+          .toHaveLength(1);
+        expect(_recordedCalls.filter(call => call.sid === agent)).toHaveLength(1);
+      } finally { _releaseStream('edit-commander'); _releaseStream('edit-agent'); }
+    }, 45_000);
+
+    it('reports a change the Agent finished before receiving as not applied', async () => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      _holdStream('late-commander');
+      _holdStream('late-agent');
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write the draft.', mode: 'async' } },
+        { type: '__wait_for_gate__', name: 'late-commander' },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(0).task_id, action: 'edit', change: 'Shorten it.' }) },
+        { type: 'final', text: 'Sent the change.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Draft received.' }]);
+      _setScript(agent, [
+        { type: '__wait_for_gate__', name: 'late-agent' },
+        { type: 'final', text: 'Long draft.' },
+      ]);
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write a draft.' });
+        await vi.waitFor(() => expect(_recordedCalls.some(call => call.sid === agent)).toBe(true));
+        _releaseStream('late-commander');
+        await vi.waitFor(() => expect(managed()).toHaveLength(1));
+        _releaseStream('late-agent');
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        expect(_receivedSteers).toHaveLength(0);
+        const followup = _recordedCalls.filter(call => call.sid === commander)[1].message;
+        expect(followup).toContain('<change applied="false">Shorten it.</change>');
+        expect(followup).toContain('dispatch a revision that names the files to change');
+        expect(_recordedCalls.filter(call => call.sid === agent)).toHaveLength(1);
+      } finally { _releaseStream('late-commander'); _releaseStream('late-agent'); }
+    }, 15000);
+
+    it('marks a second dispatch to a busy Agent as separate and merges an edit into the queued task', async () => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      _holdStream('queued-first');
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part one.', mode: 'async' } },
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part two.', mode: 'async' } },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(1).task_id, action: 'edit', change: 'Part two must cite Table 13.' }) },
+        { type: 'final', text: 'Both parts assigned.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Part one received.' }]);
+      _setScript(commander, [{ type: 'final', text: 'Part two received.' }]);
+      _setScript(agent, [{ type: '__wait_for_gate__', name: 'queued-first' }, { type: 'final', text: 'Part one.' }]);
+      _setScript(agent, [{ type: 'final', text: 'Part two with Table 13.' }]);
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write both parts.' });
+        await vi.waitFor(() => expect(managed()).toHaveLength(1));
+        const first = receiptOf(0);
+        const second = receiptOf(1);
+        expect(first.queued_behind).toBeUndefined();
+        expect(second).toMatchObject({ separate_task: true, queued_behind: [first.task_id] });
+        expect(second.note).toBe(`New task for @${AGENT_NAME}, queued behind ${first.task_id}. It does not change that task, and its context excludes that task's result. To change that task, use \`manage_dispatched_task\`.`);
+        expect(JSON.parse(managed()[0].content)).toMatchObject({ ok: true, task_id: second.task_id, status: 'queued' });
+        _releaseStream('queued-first');
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        const agentCalls = _recordedCalls.filter(call => call.sid === agent);
+        expect(agentCalls).toHaveLength(2);
+        expect(agentCalls[0].message).not.toContain('Table 13');
+        expect(agentCalls[1].message).toContain('Write part two.');
+        expect(agentCalls[1].message).toContain('Change to your current task from Commander.');
+        expect(agentCalls[1].message).toContain('Part two must cite Table 13.');
+        const secondRow = (await board.listTasks(TEST_UID, cid)).find(task => task.task_id === second.task_id)!;
+        expect(secondRow).toMatchObject({ status: 'done', instruction_revision: 1 });
+        expect(secondRow.instruction).toContain('Part two must cite Table 13.');
+        const followups = _recordedCalls.filter(call => call.sid === commander).slice(1).map(call => call.message);
+        expect(followups.find(message => message.includes(second.task_id))).toContain('<change applied="true">Part two must cite Table 13.</change>');
+      } finally { _releaseStream('queued-first'); }
+    }, 15000);
+
+    it.each(['starts', 'finishes', 'finishes at the board update'] as const)('reports an edit accurately when a queued assignment %s while the edit is being saved', async (transition) => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const storage = await import('../../../../src/main/storage');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      const change = 'Use the west entrance in part two.';
+      let notifySaving!: () => void;
+      const amendmentSaving = new Promise<void>(resolve => { notifySaving = resolve; });
+      let notifySecond!: () => void;
+      const secondStarted = new Promise<void>(resolve => { notifySecond = resolve; });
+      let starts = 0;
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId === agent && ++starts === 2) notifySecond();
+      };
+      let finishSaving!: () => void;
+      const saving = new Promise<void>(resolve => { finishSaving = resolve; });
+      const append = storage.appendJsonlAtomic;
+      const stalled = vi.spyOn(storage, 'appendJsonlAtomic').mockImplementation(async (file, message, sync) => {
+        if ((message as { text?: string }).text === change) {
+          notifySaving();
+          await saving;
+        }
+        return append(file, message, sync);
+      });
+      const amend = board.amendCommanderTask;
+      let boardUpdateStarted!: () => void;
+      let resumeBoardUpdate!: () => void;
+      const atBoardUpdate = new Promise<void>(resolve => { boardUpdateStarted = resolve; });
+      const boardUpdateAllowed = new Promise<void>(resolve => { resumeBoardUpdate = resolve; });
+      const stalledBoard = transition === 'finishes at the board update'
+        ? vi.spyOn(board, 'amendCommanderTask').mockImplementationOnce(async (...args) => {
+          boardUpdateStarted();
+          await boardUpdateAllowed;
+          return amend(...args);
+        })
+        : undefined;
+      _holdStream('edit-transition-first');
+      _holdStream('edit-transition-second');
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part one.', mode: 'async' } },
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part two.', mode: 'async' } },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(1).task_id, action: 'edit', change }) },
+        { type: 'final', text: 'Sent the change.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Part one received.' }]);
+      _setScript(commander, [{ type: 'final', text: 'Part two received.' }]);
+      _setScript(agent, [{ type: '__wait_for_gate__', name: 'edit-transition-first' }, { type: 'final', text: 'Part one.' }]);
+      _setScript(agent, [
+        { type: '__wait_for_gate__', name: 'edit-transition-second' },
+        { type: '__accept_steer__' },
+        { type: 'final', text: 'Part two.' },
+      ]);
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write both parts.' });
+        await amendmentSaving;
+        const taskId = receiptOf(1).task_id;
+        _releaseStream('edit-transition-first');
+        await secondStarted;
+        const readTask = async () => (await board.listTasks(TEST_UID, cid)).find(task => task.task_id === taskId);
+        if (stalledBoard) {
+          finishSaving();
+          await atBoardUpdate;
+        }
+        if (transition !== 'starts') {
+          _releaseStream('edit-transition-second');
+          await vi.waitFor(async () => expect(await readTask()).toMatchObject({ status: 'done' }));
+        }
+        finishSaving();
+        resumeBoardUpdate();
+        await vi.waitFor(() => expect(managed()).toHaveLength(1));
+        _releaseStream('edit-transition-second');
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        expect(_recordedCalls.filter(call => call.sid === agent)).toHaveLength(2);
+        const outcome = JSON.parse(managed()[0].content);
+        if (transition !== 'starts') {
+          expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining('already ended') });
+          expect((await readTask())?.instruction).not.toContain(change);
+          expect(_receivedSteers).toHaveLength(0);
+          return;
+        }
+        expect(await readTask()).toMatchObject({ status: 'done', instruction_revision: 1 });
+        expect(_receivedSteers).toHaveLength(1);
+        expect(_receivedSteers[0]).toContain(change);
+        expect(outcome).toMatchObject({ ok: true, task_id: taskId, action: 'edit', status: 'running' });
+        const result = _recordedCalls.find(call => call.sid === commander && call.message.includes(`<dispatch-result task_id="${taskId}"`));
+        expect(result?.message).toContain(`<change applied="true">${change}</change>`);
+      } finally {
+        finishSaving();
+        _releaseStream('edit-transition-first');
+        _releaseStream('edit-transition-second');
+        resumeBoardUpdate();
+        _modelTurnProbe = undefined;
+        stalledBoard?.mockRestore();
+        stalled.mockRestore();
+      }
+    }, 15000);
+
+    it.each(['running', 'queued'] as const)('cancels a %s dispatch without waking Commander for its result', async (phase) => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      _holdStream('cancel-commander');
+      _holdStream('cancel-first');
+      const target = phase === 'running' ? 0 : 1;
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part one.', mode: 'async' } },
+        ...(phase === 'queued'
+          ? [{ type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write part two.', mode: 'async' } }]
+          : []),
+        { type: '__wait_for_gate__', name: 'cancel-commander' },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(target).task_id, action: 'cancel' }) },
+        { type: 'final', text: 'Cancelled.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Part one received.' }]);
+      _setScript(agent, phase === 'running'
+        ? [{ type: '__wait_for_abort__' }]
+        : [{ type: '__wait_for_gate__', name: 'cancel-first' }, { type: 'final', text: 'Part one.' }]);
+      _setScript(agent, [{ type: 'final', text: 'Part two.' }]);
+      const terminals: string[] = [];
+      const unsubscribe = bus.subscribeTaskTerminals((event) => {
+        if (event.conversation_id === cid) terminals.push(event.status);
+      });
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write the parts.' });
+        await vi.waitFor(() => expect(_recordedCalls.map(call => call.sid)).toContain(agent), { timeout: 12_000 });
+        _releaseStream('cancel-commander');
+        await vi.waitFor(() => expect(managed()).toHaveLength(1));
+        const taskId = receiptOf(target).task_id;
+        expect(JSON.parse(managed()[0].content)).toMatchObject({ ok: true, task_id: taskId, action: 'cancel', status: 'cancelled' });
+        _releaseStream('cancel-first');
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        expect(await bus.drainConversationWrites(TEST_UID, cid)).toBe(true);
+        expect((await board.listTasks(TEST_UID, cid)).find(task => task.task_id === taskId)?.status).toBe('cancelled');
+        const commanderCalls = _recordedCalls.filter(call => call.sid === commander);
+        expect(commanderCalls.some(call => call.message.includes(`<dispatch-result task_id="${taskId}"`))).toBe(false);
+        expect(commanderCalls).toHaveLength(phase === 'running' ? 1 : 2);
+        expect(_recordedCalls.filter(call => call.sid === agent)).toHaveLength(1);
+        // Commander's own cancel does not turn the user's request into a cancelled one.
+        expect(terminals).toEqual(['completed']);
+      } finally { unsubscribe(); _releaseStream('cancel-commander'); _releaseStream('cancel-first'); }
+    }, 45_000);
+
+    it('refuses user tasks, finished tasks and unknown ids', async () => {
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const commander = state.buildGconvSessionId(cid);
+      const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+      let userTaskId = '';
+      _holdStream('refuse-commander');
+      _holdStream('refuse-user-task');
+      _setScript(commander, [
+        { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Write the draft.', mode: 'async' } },
+        { type: '__wait_for_gate__', name: 'refuse-commander' },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(0).task_id, action: 'edit', change: 'Shorter.' }) },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: userTaskId, action: 'cancel' }) },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: { task_id: 'missing00000', action: 'cancel' } },
+        { type: '__call_tool__', name: 'manage_dispatched_task', input: () => ({ task_id: receiptOf(0).task_id, action: 'edit' }) },
+        { type: 'final', text: 'Checked.' },
+      ]);
+      _setScript(commander, [{ type: 'final', text: 'Draft received.' }]);
+      _setScript(agent, [{ type: 'final', text: 'Draft.' }]);
+      _setScript(agent, [{ type: '__wait_for_gate__', name: 'refuse-user-task' }, { type: 'final', text: 'Answer.' }]);
+      try {
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Write a draft.' });
+        await vi.waitFor(async () => expect((await board.listTasks(TEST_UID, cid))
+          .find(task => task.task_id === receiptOf(0).task_id)?.status).toBe('done'));
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Answer me directly.', forceTo: [AGENT_ID] });
+        await vi.waitFor(async () => {
+          const row = (await board.listTasks(TEST_UID, cid)).find(task => task.created_by === 'user' && task.assignee === AGENT_ID);
+          expect(row).toBeTruthy();
+          userTaskId = row!.task_id;
+        });
+        _releaseStream('refuse-commander');
+        await vi.waitFor(() => expect(managed()).toHaveLength(4));
+        const errors = managed().map(result => ({ isError: result.isError, error: JSON.parse(result.content).error }));
+        expect(errors.every(result => result.isError)).toBe(true);
+        expect(errors[0].error).toContain('already ended (done)');
+        expect(errors[0].error).toContain('dispatch a revision that names the files to change');
+        expect(errors[1].error).toBe('The user created this task; only the user can change or cancel it.');
+        expect(errors[2].error).toBe('No task missing00000 in this conversation.');
+        expect(errors[3].error).toBe('`change` is required for edit');
+        _releaseStream('refuse-user-task');
+        await waitForQuiescent(TEST_UID, cid, 6000);
+        expect((await board.listTasks(TEST_UID, cid)).find(task => task.task_id === userTaskId)?.status).toBe('done');
+      } finally { _releaseStream('refuse-commander'); _releaseStream('refuse-user-task'); }
+    }, 15000);
+  });
 
   it.each(['child', 'result'] as const)('async dispatch cancels %s admission when Stop crosses its board write', async (phase) => {
     const cid = newCid();
@@ -5307,6 +6666,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const paths = await import('../../../../src/main/paths');
     const commanderSid = state.buildGconvSessionId(cid);
     const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agentSid);
     const originalGoal = legacy
       ? 'Legacy goal '.repeat(450) + 'LEGACY_REQUIRED_TAIL'
       : 'RESTART-DISPATCH-GOAL: produce the specialist result and then finish the user task';
@@ -5399,6 +6759,70 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     expect(retrySource?.commander_retry?.source_tool).toBe('dispatch_to');
   }, 15_000);
 
+  it('retrying an edited independent task after restart never revives the old Commander goal', async () => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const group = await import('../../../../src/main/features/group_chat');
+    const board = await import('../../../../src/main/features/group_chat/task_board');
+    const commander = state.buildGconvSessionId(cid);
+    const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agent);
+    const original = 'Finish the workbook and report.';
+    const revised = 'Independently summarize the travel policy.';
+    _setScript(commander, [{ type: '__call_tool__', name: 'dispatch_to', input: {
+      to: AGENT_NAME, message: 'Prepare the workbook only.', resume: 'Finish the original report after the workbook.',
+    } }, { type: 'final', text: 'Initial delegated operation failed.' }]);
+    _setScript(agent, [{ type: 'error', text: 'Controlled initial failure', failureKind: 'model', failureCode: 'provider_unavailable' }]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: original });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const failed = (await group.readMessages(TEST_UID, cid)).find(row => row.from === AGENT_ID && row.failure_code === 'provider_unavailable')!;
+    expect(failed).toBeTruthy();
+    await bus.dropConv(TEST_UID, cid);
+
+    const holds: Array<() => void> = [];
+    for (let r = bus._reserveAgentSlotForTest(TEST_UID, cid); r; r = bus._reserveAgentSlotForTest(TEST_UID, cid)) holds.push(r);
+    let editedSourceId = '';
+    try {
+      const retry = await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed.id, visibleText: 'Retry workbook' });
+      expect(retry.ok).toBe(true);
+      editedSourceId = retry.msg!.id;
+      const task = (await board.listTasks(TEST_UID, cid)).find(row => row.source_msg_id === editedSourceId)!;
+      expect(task.status).toBe('queued');
+      expect(await group.editTask(TEST_UID, cid, task.task_id, revised, task.instruction,
+        { attachments: [], references: [], use_selections: [] })).toMatchObject({ ok: true });
+      _setScript(agent, [{ type: 'error', text: 'Controlled new task failure', failureKind: 'model', failureCode: 'provider_unavailable' }]);
+    } finally {
+      holds.forEach(release => release());
+    }
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const rows = await group.readMessages(TEST_UID, cid);
+    const editedSource = rows.find(row => row.id === editedSourceId)!;
+    const editedFailure = rows.find(row => row.from === AGENT_ID && row.source_message_id === editedSourceId && row.failure_code === 'provider_unavailable')!;
+    expect(editedSource.text).toBe(revised);
+    expect(editedFailure).toBeTruthy();
+    expect.soft(editedSource.source_message_id).toBeUndefined();
+    expect.soft(editedSource.commander_retry).toBeUndefined();
+    expect.soft(editedSource.retry_source_message_id).toBeUndefined();
+    expect(_recordedCalls.filter(call => call.sid === commander)).toHaveLength(1);
+
+    // Lose the in-memory QueueItem, forcing the next retry to rely on the
+    // persisted edited request and not just the sanitized runtime fields.
+    await bus.dropConv(TEST_UID, cid);
+    _setScript(agent, [{ type: 'final', text: 'The travel policy summary is ready.' }]);
+    _setScript(commander, [{ type: 'final', text: 'Unexpected continuation of the original report.' }]);
+    const next = await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: editedFailure.id, visibleText: 'Retry travel summary' });
+    expect(next.ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const finalRows = await group.readMessages(TEST_UID, cid);
+    expect(finalRows.find(row => row.source_message_id === next.msg!.id && row.from === AGENT_ID)?.text)
+      .toBe('The travel policy summary is ready.');
+    expect.soft(_recordedCalls.filter(call => call.sid === commander), 'An independent retry must not wake the original Commander').toHaveLength(1);
+    expect(warningLog.mock.calls.map(call => call[0])).toEqual(['stream error', 'stream error']);
+    expect(hostErrorLog).not.toHaveBeenCalled();
+  }, 20_000);
+
   it('a failed restored Agent retry wakes Commander and preserves continuation for another restart retry', async () => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
@@ -5407,6 +6831,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const paths = await import('../../../../src/main/paths');
     const commanderSid = state.buildGconvSessionId(cid);
     const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agentSid);
     const originalGoal = 'REPEATED-RETRY-GOAL: finish even if the delegated operation needs two retries';
     const resumeInstruction = 'Inspect every retried terminal result and finish the original goal without losing context.';
 
@@ -5531,6 +6956,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const paths = await import('../../../../src/main/paths');
     const commanderSid = state.buildGconvSessionId(cid);
     const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agentSid);
     const originalGoal = 'RETRY-FORM-GOAL: obtain the missing scope and complete the report';
     const resumeInstruction = 'After the retried Agent receives the form, verify the report and finish the original goal.';
     const formPayload = {
@@ -5571,7 +6997,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
 
     await bus.dropConv(TEST_UID, cid);
     _setScript(agentSid, [
-      { type: 'final', text: `请补充报告范围。\n<agent-input-form>\n${JSON.stringify(formPayload)}\n</agent-input-form>` },
+      { type: 'final', text: `当前报告范围尚未确定。\n<agent-input-form>\n${JSON.stringify(formPayload)}\n</agent-input-form>` },
     ]);
 
     const retry = await groupChat.retryFailedTurn({
@@ -5602,6 +7028,8 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const agentForm = rows.find((row: any) => row.from === AGENT_ID && row.form);
     expect(agentForm).toBeTruthy();
     expect(agentForm.form.form_id).toBe(orchestration.orchestration_ledger?.form_id);
+    expect(agentForm.text).toBe('当前报告范围尚未确定。');
+    expect(agentForm.form.fields[0].id).toBe('scope');
 
     _setScript(agentSid, [
       { type: 'final', text: 'RETRY-FORM-AGENT-COMPLETE: scoped report produced.' },
@@ -5645,6 +7073,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const paths = await import('../../../../src/main/paths');
     const commanderSid = state.buildGconvSessionId(cid);
     const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agentSid);
 
     _setScript(agentSid, [
       {
@@ -5700,6 +7129,63 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     expect(rows.some((row: any) => String(row.model_text || '').includes('<orchestration-resume>'))).toBe(false);
   }, 15_000);
 
+  it('retries only the named proofreading handoff and preserves the delivered file after reload', async () => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const group = await import('../../../../src/main/features/group_chat');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const { chatMediaLocalUrl } = await import('../../../../src/main/util/chat-media-url');
+    const commander = state.buildGconvSessionId(cid);
+    const proofreader = state.buildGmemberSessionId(cid, AGENT_ID);
+    const file = path.join(workspace.getWorkspacePath(TEST_UID, undefined, cid), 'published-departures.csv');
+    const bytes = 'departure,status\nNorth Pier,confirmed\n';
+    const remaining = 'Proofread the departure notice only. Keep the delivered schedule intact.';
+    persistRetryCheckpoint(proofreader);
+    const persist = _modelTurnProbe!;
+    let publications = 0;
+    _modelTurnProbe = async opts => {
+      await persist(opts);
+      if (opts.sessionId !== commander || _recordedCalls.some(call => call.sid === commander)) return;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+      await opts.onFileWritten(file);
+      publications++;
+    };
+    _setScript(commander, [{ type: '__call_tool__', name: 'dispatch_to', recordProcess: true,
+      input: { to: AGENT_NAME, message: remaining, resume: 'Deliver only the proofreading result after retry.' } },
+      { type: 'final', text: `The [departure schedule](${chatMediaLocalUrl(file)}) is delivered. Proofreading still needs a retry.` }]);
+    _setScript(proofreader, [{ type: 'error', text: 'Proofreading unavailable', failureKind: 'model', failureCode: 'provider_unavailable' }]);
+    expect((await group.send({ userId: TEST_UID, cid, text: 'Deliver the departure schedule and have the notice proofread.' })).ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const before = await group.readMessages(TEST_UID, cid);
+    const delivered = before.find(row => row.from === 'commander' && row.produced?.includes(file));
+    const failed = before.find(row => row.from === AGENT_ID && row.failure_code === 'provider_unavailable');
+    expect(delivered?.id).toBeTruthy();
+    expect(failed?.id).toBeTruthy();
+    expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+
+    await bus.dropConv(TEST_UID, cid);
+    _setScript(proofreader, [{ type: 'final', text: 'Proofread the notice and corrected the pier heading.' }]);
+    _setScript(commander, [{ type: 'final', text: 'The proofreading is complete. Use the previously delivered schedule.' }]);
+    const retry = await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed!.id, visibleText: 'Retry proofreading' });
+    expect(retry).toMatchObject({ ok: true, mode: 'resume' });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const after = await group.readMessages(TEST_UID, cid);
+    expect(after.filter(row => row.produced?.includes(file)).map(row => row.id)).toEqual([delivered!.id]);
+    expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+    expect(publications).toBe(1);
+    const runs = _recordedCalls.filter(call => call.sid === proofreader);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]).toMatchObject({ resumeActiveTurn: true });
+    expect(runs[1].message).toContain(remaining);
+    expect(_recordedToolResults.filter(result => result.name === 'dispatch_to')).toHaveLength(1);
+    expect(after.filter(row => row.from === AGENT_ID && row.text?.includes('corrected the pier heading'))).toHaveLength(1);
+    expect(warningLog.mock.calls.map(call => call[0])).toEqual(['stream error']);
+    expect(hostErrorLog).not.toHaveBeenCalled();
+  }, 15_000);
+
   it('refuses a failed-turn retry after removing its named Agent from the project, then accepts a retry after rebinding', async () => {
     const chats = await import('../../../../src/main/features/chats');
     const projects = await import('../../../../src/main/features/projects');
@@ -5712,6 +7198,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const {conversation_id: cid} = await chats.createConversation(TEST_UID, {projectId:pid});
     cidsToDrop.add(cid);
     const agentSession = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agentSession);
     const commanderSession = state.buildGconvSessionId(cid);
     _setScript(agentSession, [{type:'error', text:'Scoped task interrupted', failureKind:'model', failureCode:'provider_unavailable'}]);
     _setScript(commanderSession, [{type:'final', text:'WRONG-ACTOR-RETRY: did unassigned work'}]);
@@ -5772,8 +7259,8 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
         from: AGENT_ID,
         to: ['user'],
         text: 'The Agent timed out.',
-        failure_kind: 'runtime',
-        failure_code: 'cli_timeout',
+        failure_kind: 'config',
+        failure_code: 'model_not_configured',
         source_message_id: sourceId,
         turn_id: `${cid}-turn`,
       }),
@@ -5912,6 +7399,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
       expect(agentCall, 'the named agent should receive a nested turn').toBeTruthy();
       expect(agentCall!.message).toContain(delegatedTask);
       expect(agentCall!.message).not.toContain('<referenced-messages>');
+      expect(agentCall!.message).not.toContain('<dispatch-history-lookups>');
       expect(agentCall!.message).not.toContain('SOURCE-COPY-ASTER-47');
       expect(agentCall!.message).not.toContain('bubbles end when buyers stop believing.');
       expect(agentCall!.message).not.toContain(triggerText);
@@ -5994,7 +7482,7 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     20_000,
   );
 
-  it('parallel visible dispatch persists pre-dispatch commentary and tool history once while both workers run', async () => {
+  it.each(['commentary', 'published file'] as const)('parallel visible dispatch persists pre-dispatch %s and tool history once while both workers run', async segmentContent => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -6005,9 +7493,21 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
       agent_id: otherId, name: otherName, description: 'Reviews things', workflow: 'review', created_at: 't', updated_at: 't',
     }));
     const narration = 'I will prepare the copy and the independent cost review.';
+    const commander = state.buildGconvSessionId(cid);
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const published = path.join(workspace.getWorkspacePath(TEST_UID, undefined, cid), 'workshop-checklist.md');
+    if (segmentContent === 'published file') {
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId !== commander) return;
+        fs.mkdirSync(path.dirname(published), { recursive: true });
+        fs.writeFileSync(published, '# Workshop checklist\n');
+        await opts.onFileWritten(published);
+        expect(await opts.onOutputsPublished([published])).toEqual([published]);
+      };
+    }
     const gate = 'parallel-segment-workers'; _holdStream(gate);
-    _setScript(state.buildGconvSessionId(cid), [
-      {type: 'delta', phase: 'commentary', text: narration},
+    _setScript(commander, [
+      ...(segmentContent === 'commentary' ? [{type: 'delta', phase: 'commentary', text: narration}] : []),
       {type: 'event', event: {stream: 'tool', data: {phase: 'start', id: 'source-read', name: 'read_files'}}},
       {type: 'event', event: {stream: 'tool', data: {phase: 'end', id: 'source-read', name: 'read_files', isError: false}}},
       {type: '__call_tools_parallel__', calls: [
@@ -6023,21 +7523,139 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     const events: any[] = []; bus.subscribe(TEST_UID, cid, event => events.push(event));
     const readRows = () => fs.readFileSync(path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`), 'utf8')
       .split('\n').filter(Boolean).map(line => JSON.parse(line));
-    const narrated = (rows: any[]) => rows.filter(row => row.from === 'commander' && !row.dispatch
-      && row.process?.some((p: any) => p.type === 'progress' && p.text === narration));
+    const savedSegments = (rows: any[]) => rows.filter(row => row.from === 'commander' && !row.dispatch
+      && (segmentContent === 'commentary'
+        ? row.process?.some((p: any) => p.type === 'progress' && p.text === narration)
+        : row.produced?.includes(published)));
     try {
       await bus.enqueue({uid: TEST_UID, cid, fromActorId: 'user', text: 'Prepare copy and an independent cost review.'});
       await expect.poll(() => events.some(event => event.type === 'state_changed'
         && [AGENT_ID, otherId].every(id => event.active_turns?.some((turn: any) => turn.actor === id)))).toBe(true);
-      expect(narrated(readRows()), 'reload during concurrent worker execution must show one narration').toHaveLength(1);
+      expect(savedSegments(readRows()), 'history during concurrent execution must show one delivery segment').toHaveLength(1);
     } finally { _releaseStream(gate); await waitForQuiescent(TEST_UID, cid, 4000); }
-    const rows = readRows(); expect(narrated(rows)).toHaveLength(1);
+    const rows = readRows(); expect(savedSegments(rows)).toHaveLength(1);
     const ends = rows.flatMap(row => row.from === 'commander' ? row.process || [] : [])
       .filter((p: any) => p.type === 'event' && p.event?.stream === 'tool'
         && p.event.data?.id === 'source-read' && p.event.data.phase === 'end');
     expect(ends, 'each original tool terminal belongs to one persisted segment').toHaveLength(1);
     for (const id of [AGENT_ID, otherId]) expect(rows.filter(row => row.from === id && row.text === 'Delivered by ' + id)).toHaveLength(1);
     expect(rows.filter(row => row.from === 'commander' && !row.dispatch).map(row => row.text)).toContain('Combined copy and cost review.');
+  }, 12_000);
+
+  it.each([
+    { tool: 'hand_off_to', publication: 'valid' },
+    { tool: 'dispatch_to', publication: 'cleared' },
+    { tool: 'dispatch_to', publication: 'missing' },
+    { tool: 'dispatch_to', publication: 'undeclared' },
+  ])('handles a $publication publication before $tool without promoting working drafts', async ({ tool, publication }) => {
+    const chats = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { kind: 'normal' });
+    cidsToDrop.add(cid);
+    const group = await import('../../../../src/main/features/group_chat');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const commander = state.buildGconvSessionId(cid);
+    const child = state.buildGmemberSessionId(cid, AGENT_ID);
+    const dir = workspace.getWorkspacePath(TEST_UID, undefined, cid);
+    const output = path.join(dir, 'checklist.md');
+    const draft = path.join(dir, 'working-notes.md');
+    _modelTurnProbe = async opts => {
+      if (opts.sessionId !== commander) return;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(output, '# Checklist\n');
+      fs.writeFileSync(draft, '# Working notes\n');
+      await opts.onFileWritten(output);
+      await opts.onFileWritten(draft);
+      if (publication === 'undeclared') return;
+      expect(await opts.onOutputsPublished([output])).toEqual([output]);
+      if (publication === 'cleared') expect(await opts.onOutputsPublished([])).toEqual([]);
+      if (publication === 'missing') fs.unlinkSync(output);
+    };
+    const gate = 'staged-delivery-child'; _holdStream(gate);
+    _setScript(commander, [
+      { type: '__call_tool__', name: tool, input: { to: AGENT_NAME, message: 'Check the access directions.' } },
+      ...(tool === 'dispatch_to' ? [{ type: 'final', text: 'Review complete.' }] : []),
+    ]);
+    _setScript(child, [
+      { type: '__wait_for_gate__', name: gate },
+      ...(publication === 'valid'
+        ? [{ type: 'error', text: 'Fixture review failed.', failureKind: 'model', failureCode: 'provider_unavailable' }]
+        : [{ type: 'final', text: 'The access directions were checked.' }]),
+    ]);
+    const commanderRows = async () => (await group.readMessages(TEST_UID, cid))
+      .filter(row => row.from === 'commander' && !row.dispatch);
+    let stagedId: string | undefined;
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Prepare the checklist and check the access directions.' });
+      await expect.poll(() => _recordedCalls.some(call => call.sid === child)).toBe(true);
+      const staged = await commanderRows();
+      if (publication === 'valid') {
+        expect(staged).toMatchObject([{ text: '', produced: [output] }]);
+        stagedId = staged[0].id;
+      } else {
+        expect(staged).toEqual([]);
+      }
+    } finally { _releaseStream(gate); await waitForQuiescent(TEST_UID, cid, 5000); }
+    const saved = await commanderRows();
+    if (publication === 'valid') {
+      expect(saved.filter(row => row.produced?.length)).toMatchObject([{ id: stagedId, produced: [output] }]);
+      const tasks = await group.listTasks(TEST_UID, cid);
+      expect(tasks.tasks.find(task => task.assignee === AGENT_ID)?.status).toBe('failed');
+      expect(fs.readFileSync(output, 'utf8')).toBe('# Checklist\n');
+    } else if (publication !== 'undeclared') {
+      expect(saved.flatMap(row => row.produced || [])).toEqual([]);
+    }
+    expect(fs.readFileSync(draft, 'utf8')).toBe('# Working notes\n');
+  }, 12_000);
+
+  it('keeps a selected delivery available when saving its pre-dispatch message fails', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { kind: 'normal' });
+    cidsToDrop.add(cid);
+    const group = await import('../../../../src/main/features/group_chat');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const storage = await import('../../../../src/main/storage');
+    const commander = state.buildGconvSessionId(cid);
+    const child = state.buildGmemberSessionId(cid, AGENT_ID);
+    const output = path.join(workspace.getWorkspacePath(TEST_UID, undefined, cid), 'checklist.md');
+    _modelTurnProbe = async opts => {
+      if (opts.sessionId !== commander) return;
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, '# Checklist\n');
+      await opts.onFileWritten(output);
+      expect(await opts.onOutputsPublished([output])).toEqual([output]);
+    };
+    let attempts = 0;
+    const append = storage.appendJsonlAtomic;
+    const failingAppend = vi.spyOn(storage, 'appendJsonlAtomic').mockImplementation(async (file, record, withSource) => {
+      const message = record as { from?: string; produced?: string[]; turn_end?: boolean };
+      if (message.from === 'commander' && !message.turn_end && message.produced?.includes(output) && ++attempts === 1) {
+        throw new Error('Fixture pre-dispatch append rejected before writing');
+      }
+      return append(file, record, withSource);
+    });
+    _setScript(commander, [
+      { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Check the west entrance.' } },
+      { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Verify the workshop route.' } },
+      { type: 'final', text: 'Review complete.' },
+    ]);
+    _setScript(child, [{ type: 'final', text: 'The route was checked.' }]);
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Provide the checklist and verify the route.' });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+    } finally { failingAppend.mockRestore(); }
+    expect(attempts).toBe(2);
+    const reviews = _recordedCalls.filter(call => call.sid === child);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].message).toContain('Verify the workshop route.');
+    const deliveries = (await group.readMessages(TEST_UID, cid)).filter(row => row.produced?.includes(output));
+    expect(deliveries).toMatchObject([{ from: 'commander', text: '', produced: [output] }]);
+    const closed = deliveries[0].process?.filter(entry => entry.event?.stream === 'runtime'
+      && (entry.event.data as { phase?: unknown } | undefined)?.phase === 'segment_end');
+    expect(closed).toHaveLength(1);
   }, 12_000);
 
   it('dispatch_to can fan out to multiple named agents in one commander turn and keep both visible replies', async () => {
@@ -6243,6 +7861,73 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
     expect(lines.indexOf(segs[0])).toBeLessThan(lines.indexOf(agentMsg));
     expect(lines.indexOf(agentMsg)).toBeLessThan(lines.indexOf(segs[1]));
   }, 12_000);
+
+  it.each([
+    { streamedTail: '', summary: 'The draft is saved. The citations still need verification.' },
+    { streamedTail: 'I am still checking the citations.', summary: 'The draft is saved. The citations still need verification.' },
+    { streamedTail: '', summary: '' },
+  ])('retains the actual system-stop summary after a visible dispatch (streamed: $streamedTail, summary: $summary)', async ({ streamedTail, summary }) => {
+    const chats = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { kind: 'normal' });
+    cidsToDrop.add(cid);
+    const group = await import('../../../../src/main/features/group_chat');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const commander = state.buildGconvSessionId(cid);
+    const writer = state.buildGmemberSessionId(cid, AGENT_ID);
+    const draft = path.join(workspace.getWorkspacePath(TEST_UID, undefined, cid), 'draft.md');
+    const draftContents = '# Draft ready for review\n';
+    const introduction = 'The draft is available. I will ask the writer to check the citations.';
+    const writerReply = 'I found the sources for the citation review.';
+    _modelTurnProbe = async opts => {
+      if (opts.sessionId !== commander) return;
+      fs.mkdirSync(path.dirname(draft), { recursive: true });
+      fs.writeFileSync(draft, draftContents);
+      await opts.onFileWritten(draft);
+      expect(await opts.onOutputsPublished([draft])).toEqual([draft]);
+    };
+    _setScript(commander, [
+      { type: 'delta', text: introduction },
+      { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: 'Find sources for the citations.' } },
+      ...(streamedTail ? [{ type: 'delta', text: streamedTail }] : []),
+      { type: 'event', event: { stream: 'agent_run_terminal', data: {
+        run_kind: 'top_level', terminal_status: 'stopped', convergence_signals: ['tool_loop_limit'],
+      } } },
+      ...(summary ? [{ type: 'final', text: summary }] : []),
+    ]);
+    _setScript(writer, [{ type: 'final', text: writerReply }]);
+
+    const liveMessages: string[] = [];
+    const unsubscribe = bus.subscribe(TEST_UID, cid, event => {
+      if (event.type === 'message' && event.turn_end && event.msg.from === 'commander') {
+        liveMessages.push(event.msg.text);
+      }
+    });
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Prepare the document and verify its citations.' });
+      await waitForQuiescent(TEST_UID, cid, 6000);
+      const messages = await group.readMessages(TEST_UID, cid);
+      const delivery = messages.filter(row => row.produced?.includes(draft));
+      expect(delivery).toHaveLength(1);
+      expect(delivery[0].text).toBe(introduction);
+      expect(fs.readFileSync(delivery[0].produced![0], 'utf8')).toBe(draftContents);
+      expect(messages.filter(row => row.text === introduction)).toHaveLength(1);
+      expect(messages.some(row => row.from === AGENT_ID && row.text === writerReply)).toBe(true);
+      expect((await group.listTasks(TEST_UID, cid)).tasks.find(task => task.assignee === 'commander')?.status).toBe('stopped');
+      expect(_recordedCalls.map(call => call.sid)).toEqual([commander, writer]);
+      expect(warningLog).not.toHaveBeenCalled();
+      expect(hostErrorLog).not.toHaveBeenCalled();
+      const closingMessages = messages.filter(row => row.from === 'commander' && row.turn_end && row.text);
+      expect(closingMessages.map(row => row.text)).toEqual(summary ? [summary] : []);
+      expect(liveMessages.filter(Boolean)).toEqual(summary ? [summary] : []);
+      if (summary) {
+        expect(closingMessages[0]).toMatchObject({ turn_id: delivery[0].turn_id, to: ['user'] });
+      }
+    } finally {
+      unsubscribe();
+    }
+  }, 30_000);
 
   // Streaming events must carry the SAME segment identity as the message that
   // later persists that segment. The renderer attributes deltas by
@@ -6853,6 +8538,60 @@ describe('group_chat bus integration › G8d in-process dispatch (run_worker / d
       expect(followup.to).toEqual(['commander']);
     }, 15_000,
   );
+
+  it.each([true, false])('keeps one answer queued while its Agent explains the question (staged=%s)', async (prepareDelivery) => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const group = await import('../../../../src/main/features/group_chat');
+    const sid = state.buildGmemberSessionId(cid, AGENT_ID);
+    const gate = 'queued-form-explanation';
+    _setScript(sid, [{ type: 'final', text: `<agent-input-form>
+${JSON.stringify({ fields: [{ id: 'scope', label: 'Scope', type: 'text', required: true }] })}
+</agent-input-form>` }]);
+    expect((await group.send({ userId: TEST_UID, cid, text: `@${AGENT_NAME} ask for the scope` })).ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const question = (await group.readMessages(TEST_UID, cid)).find(message => message.form)!;
+    const originalTask = (await group.listTasks(TEST_UID, cid)).tasks.find(task => task.task_id === question.task_id)!;
+    expect(originalTask).toMatchObject({ status: 'waiting_input', resume: { form_id: question.form!.form_id } });
+
+    const answer = 'Only use first-quarter records';
+    const prepared = await group.markFormSubmittedAndDispatch({
+      userId: TEST_UID, cid, msgId: question.id, formId: question.form!.form_id,
+      values: { scope: answer }, prepareDelivery,
+    });
+    expect(prepared.ok).toBe(true);
+    const preparedHistory = await group.readMessages(TEST_UID, cid);
+    expect(preparedHistory.find(message => message.id === question.id)?.form?.submitted).toBe(!prepareDelivery);
+    expect((await group.projectFormDelivery(TEST_UID, cid, preparedHistory)).find(message => message.id === question.id)?.form)
+      .toMatchObject({ submitted: false, values: { scope: answer } });
+    _holdStream(gate);
+    _setScript(sid, [{ type: '__wait_for_gate__', name: gate }, { type: 'final', text: 'Scope means which records to use.' }]);
+    const callsBeforeExplanation = _recordedCalls.filter(call => call.sid === sid).length;
+    const submit = () => group.send({ userId: TEST_UID, cid, text: prepared.submission!.text, formSubmission: true });
+    try {
+      expect((await group.send({ userId: TEST_UID, cid, text: 'What do you mean by scope?' })).ok).toBe(true);
+      expect(await waitUntil(() => _recordedCalls.filter(call => call.sid === sid).length > callsBeforeExplanation)).toBe(true);
+      _setScript(sid, [{ type: 'final', text: 'The scope is confirmed.' }]);
+      const [first, repeated] = await Promise.all([submit(), submit()]);
+      expect(first).toMatchObject({ ok: true, msg: { persisted: false, task_id: originalTask.task_id } });
+      expect(repeated).toMatchObject({ ok: true, msg: { id: first.msg?.id, persisted: false } });
+      const history = await group.readMessages(TEST_UID, cid);
+      expect(history.some(message => message.id === first.msg?.id)).toBe(false);
+      const projected = await group.projectFormDelivery(TEST_UID, cid, history);
+      expect(projected.find(message => message.id === question.id)?.form)
+        .toMatchObject({ submitted: true, submission_message_id: first.msg?.id });
+      expect(_recordedCalls.filter(call => call.sid === sid)).toHaveLength(callsBeforeExplanation + 1);
+    } finally { _releaseStream(gate); }
+
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    expect((await group.listTasks(TEST_UID, cid)).tasks.find(task => task.task_id === question.task_id)?.status).toBe('done');
+    const history = await group.readMessages(TEST_UID, cid);
+    const answers = history.filter(message => message.from === 'user' && message.text.includes(answer));
+    expect(answers).toHaveLength(1);
+    expect(history.find(message => message.id === question.id)?.form)
+      .toMatchObject({ submitted: true, submission_message_id: answers[0].id });
+    expect(_recordedCalls.filter(call => call.sid === sid)).toHaveLength(callsBeforeExplanation + 2);
+  });
 
   it.each(['hand_off_to', 'dispatch_to'] as const)(
     '%s input forms respect a newer explicit return to Commander', async (tool) => {
@@ -8220,6 +9959,8 @@ it('keeps an ordinary model form unchanged without a native price request', asyn
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
+    const group = await import('../../../../src/main/features/group_chat');
+    const board = await import('../../../../src/main/features/group_chat/task_board');
     const agentId = 'caa2b3c4d5e6';
     await writeInteractiveAgent(agentId, 'FormStudio');
     _setScript(state.buildGconvSessionId(cid), [
@@ -8228,7 +9969,12 @@ it('keeps an ordinary model form unchanged without a native price request', asyn
     ]);
     _setScript(state.buildGmemberSessionId(cid, agentId), [{
       type: 'final',
-      text: `<agent-input-form>\n${JSON.stringify({ fields: [{ id: 'scope', label: 'Scope', type: 'text', required: true }] })}\n</agent-input-form>`,
+      text: `<agent-input-form>\n${JSON.stringify({ fields: [
+        { id: 'scope', label: 'Scope & "purpose"', type: 'text', required: true },
+        { id: 'date', label: '上市日期', type: 'text', required: true },
+        { id: 'notes', label: 'Optional notes', type: 'text' },
+        { id: 'preset', label: 'Preset', type: 'text', required: true, default: 'private-default-value' },
+      ] })}\n</agent-input-form>`,
     }]);
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '整理一下范围' });
@@ -8237,8 +9983,56 @@ it('keeps an ordinary model form unchanged without a native price request', asyn
     const result = _recordedToolResults.find((entry) => entry.name === 'dispatch_to');
     expect(result?.content).toContain('<blocked-on-form');
     expect(result?.content).not.toContain('<blocked-on-user');
+    const formReply = (await group.readMessages(TEST_UID, cid)).find(row => row.from === agentId && row.form)!;
+    expect(result?.content).toContain(`form_id="${formReply.form!.form_id}" agent_id="${agentId}"`);
+    expect(result?.content).toContain('next_action="submit_existing_form"');
+    expect(result?.content).toContain('missing_fields="[&quot;Scope &amp; \\&quot;purpose\\&quot;&quot;,&quot;上市日期&quot;]"');
+    for (const excluded of ['Optional notes', 'Preset', 'private-default-value']) {
+      expect(result?.content).not.toContain(excluded);
+    }
     expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(agentId);
+
+    const waitingRow = (await board.listTasks(TEST_UID, cid)).find(row => row.result_msg_id === formReply.id)!;
+    _setScript(state.buildGconvSessionId(cid), [{ type: 'final', text: 'Independent task completed.' }]);
+    const independent = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Start a different task.', forceTo: ['commander'] });
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const rows = await board.listTasks(TEST_UID, cid);
+    expect(rows.find(row => row.source_msg_id === independent.id)?.status).toBe('done');
+    expect(rows.find(row => row.task_id === waitingRow.task_id)?.status).toBe('waiting_input');
+    expect((await group.readMessages(TEST_UID, cid)).find(row => row.id === formReply.id)?.form?.submitted).toBe(false);
   }, 15_000);
+
+  it('keeps blocked-form receipts usable without optional field metadata', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const build = bus._buildWorkerResultPayloadForTest;
+    type Form = NonNullable<Parameters<typeof build>[3]>;
+    const base: Form = { form_id: 'aabbccddeeff0011', agent_id: AGENT_ID, fields: [], submitted: false };
+    const originalTag = `<blocked-on-form form_id="${base.form_id}" agent_id="${AGENT_ID}"`;
+    for (const form of [
+      base,
+      { ...base, fields: undefined } as unknown as Form,
+      { ...base, fields: [{ id: 'huge', label: 'x'.repeat(4096), type: 'text' as const, required: true }] },
+      { ...base, fields: Array.from({ length: 100 }, (_, index) => ({ id: `q${index}`, label: 'Question', type: 'text' as const, required: true })) },
+    ]) {
+      const receipt = build(AGENT_NAME, 'Needs input.', undefined, form);
+      expect(receipt).toContain(`${originalTag} next_action="submit_existing_form" />`);
+      expect(receipt).not.toContain('missing_fields');
+    }
+    const answeredValue = build(AGENT_NAME, 'Needs confirmation.', undefined, {
+      ...base, fields: [{ id: 'answer', label: 'Answer', type: 'text', required: true }],
+      values: { answer: 'private-answer-value' },
+    });
+    expect(answeredValue).toContain(`${originalTag} next_action="submit_existing_form" />`);
+    expect(answeredValue).not.toContain('private-answer-value');
+    const submitted = build(AGENT_NAME, 'Already answered.', undefined, { ...base, submitted: true });
+    expect(submitted).toContain(`${originalTag} />`);
+    expect(submitted).not.toContain('next_action');
+    expect(build(AGENT_NAME, 'Submission pending.', undefined, { ...base, submission_pending: true }))
+      .toContain(`${originalTag} />`);
+    expect(build(AGENT_NAME, 'Needs input.', undefined, undefined, AGENT_ID))
+      .toContain(`<blocked-on-user agent_id="${AGENT_ID}" />`);
+    expect(build(AGENT_NAME, 'Completed.')).not.toContain('next_action');
+  });
 
   it('persists unanswered typed forms and rejects invalid submissions without consuming the form', async () => {
     const cid = newCid();
@@ -8582,6 +10376,34 @@ it('keeps an ordinary model form unchanged without a native price request', asyn
 });
 
 describe('group_chat bus integration › task terminal boundary', () => {
+  it('preserves the auto-advanced to-do source on completion without changing manual attribution', async () => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const terminals: TaskTerminalEvent[] = [];
+    const unsubscribe = bus.subscribeTaskTerminals(event => {
+      if (event.conversation_id === cid) terminals.push(event);
+    });
+    try {
+      const sessionId = state.buildGconvSessionId(cid);
+      _setScript(sessionId, [{ type: 'final', text: 'The automatic update is complete.' }]);
+      expect(await groupChat.send({ userId: TEST_UID, cid, text: 'Prepare the daily update.',
+        host_todo_run: true, automatic_todo: true })).toMatchObject({ ok: true });
+      await expect.poll(() => terminals).toHaveLength(1);
+      expect(terminals[0]).toMatchObject({ status: 'completed', kind: 'task', automatic_todo: true });
+
+      _setScript(sessionId, [{ type: 'final', text: 'The manual follow-up is complete.' }]);
+      expect(await groupChat.send({ userId: TEST_UID, cid, text: 'Write a follow-up.',
+        host_todo_run: true })).toMatchObject({ ok: true });
+      await expect.poll(() => terminals).toHaveLength(2);
+      expect(terminals[1]).toMatchObject({ status: 'completed', kind: 'task' });
+      expect(terminals[1]).not.toHaveProperty('automatic_todo');
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('expires connector task grants on normal completion so the next request asks again', async () => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
@@ -8589,18 +10411,29 @@ describe('group_chat bus integration › task terminal boundary', () => {
     const confirm = await import('../../../../src/main/features/connectors/action_confirm');
     const permissions = await import('../../../../src/main/features/permissions');
     permissions.setLocalExecMode('all_files_approval');
-    const prompts: any[] = [];
+    const prompts: ActionConfirmInfo[] = [];
     const terminals: string[] = [];
     const unsubscribe = bus.subscribeTaskTerminals(event => {
       if (event.conversation_id === cid) terminals.push(event.status);
     });
-    confirm._setBroadcastForTest((channel, payload) => { if (channel === 'connectors:action-confirm') prompts.push(payload); });
-    const opts = { userId: TEST_UID, cid, connectorId: 'feishu', displayName: 'Feishu', toolName: 'send', risk: 'H' as const, args: {} };
+    confirm._setBroadcastForTest((channel, payload) => {
+      if (channel === 'connectors:action-confirm') prompts.push(payload as ActionConfirmInfo);
+    });
+    const opts = {
+      userId: TEST_UID, cid, connectorId: 'feishu', displayName: 'Feishu', accountKey: 'fixture-feishu-account',
+      toolName: 'execute_high_impact', risk: 'H' as const,
+      args: { action: 'im.+messages-send', parameters: { receive_id: 'fixture-recipient', text: 'Fixture message' } },
+    };
     try {
       const first = confirm.requestActionConfirm(opts);
-      confirm.respond(prompts[0].request_id, true, 'task');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].can_allow_run).toBe(true);
+      expect(confirm.respond(prompts[0].request_id, true, 'task')).toBe(true);
       await expect(first).resolves.toBe(true);
-      await expect(confirm.requestActionConfirm(opts)).resolves.toBe(true);
+
+      const repeat = confirm.requestActionConfirm(opts);
+      expect(prompts).toHaveLength(1);
+      await expect(repeat).resolves.toBe(true);
       _setScript(state.buildGconvSessionId(cid), [{ type: 'final', text: 'Done.' }]);
       await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Finish this task.' });
       await waitForQuiescent(TEST_UID, cid, 3000);
@@ -8608,9 +10441,11 @@ describe('group_chat bus integration › task terminal boundary', () => {
       await expect.poll(() => terminals).toEqual(['completed']);
       const next = confirm.requestActionConfirm(opts);
       expect(prompts).toHaveLength(2);
-      confirm.respond(prompts[1].request_id, false);
+      expect(confirm.respond(prompts[1].request_id, false)).toBe(true);
       await expect(next).resolves.toBe(false);
     } finally {
+      confirm.cancelForCid(cid);
+      confirm._setBroadcastForTest(null);
       unsubscribe();
     }
   });
@@ -9034,6 +10869,164 @@ describe('group_chat bus integration › task terminal boundary', () => {
     });
     unsubscribe();
   }, 10_000);
+
+  it('bridges the prior failed task receipt into an ordinary Commander follow-up only', async () => {
+    const cid = newCid();
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    await createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const group = await import('../../../../src/main/features/group_chat');
+    const commander = state.buildGconvSessionId(cid);
+    _setScript(commander, [
+      { type: 'event', event: { stream: 'tool', data: { phase: 'start', id: 'save-result', name: 'run_program' } } },
+      { type: 'event', event: { stream: 'tool', data: { phase: 'end', id: 'save-result', name: 'run_program', result_preview: 'Saved report.csv', isError: false } } },
+      { type: 'error', text: 'provider unavailable', failureKind: 'model', failureCode: 'provider_unavailable', failurePhase: 'provider_wait' },
+    ]);
+    const first = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Prepare a report' });
+    await waitForQuiescent(TEST_UID, cid, 15000);
+    const rows = await group.readMessages(TEST_UID, cid);
+    expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({
+      from: 'commander', source_message_id: first.id, turn_end: true,
+      failure_kind: 'model', failure_code: 'provider_unavailable',
+    })]));
+
+    _setScript(commander, [{ type: 'final', text: 'Report verified.' }]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Continue' });
+    await waitForQuiescent(TEST_UID, cid, 15000);
+    expect(_recordedCalls).toHaveLength(2);
+    expect(_recordedCalls[1].resumeActiveTurn).toBe(false);
+    expect(_recordedCalls[1].message).toContain('<prior-failed-task-evidence>');
+    expect(_recordedCalls[1].message).toContain('Saved report.csv');
+    expect(_recordedCalls[1].message).toContain('Continue');
+
+    _setScript(commander, [{ type: 'final', text: 'New task completed.' }]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Another task' });
+    await waitForQuiescent(TEST_UID, cid, 15000);
+    expect(_recordedCalls).toHaveLength(3);
+    expect(_recordedCalls[2].message).not.toContain('<prior-failed-task-evidence>');
+  });
+
+  it.each(['hand_off_to', 'dispatch_to'] as const)('keeps a %s form waiting without masking a separate rate limit', async (tool) => {
+    const cid = newCid();
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    await createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const board = await import('../../../../src/main/features/group_chat/task_board');
+    const group = await import('../../../../src/main/features/group_chat');
+    const terminals: TaskTerminalEvent[] = [];
+    const unsubscribe = bus.subscribeTaskTerminals(event => {
+      if (event.conversation_id === cid) terminals.push(event);
+    });
+    const commander = state.buildGconvSessionId(cid);
+    const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+    try {
+      _setScript(commander, [
+        { type: '__call_tool__', name: tool, input: {
+          to: AGENT_NAME, message: 'Ask which source to use.', resume: 'Complete the workbook with the supplied source.',
+        } },
+        { type: 'final', text: 'The workbook needs the information in the form.' },
+      ]);
+      _setScript(agent, [{ type: 'final', text: 'Which source should I use?\n<agent-input-form>\n' + JSON.stringify({
+        fields: [{ id: 'answer', label: 'Source name', type: 'text', required: true }],
+      }) + '\n</agent-input-form>' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Prepare the workbook using the source I choose.' });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 1)).toBe(true);
+      expect(terminals[0].status).toBe('waiting_input');
+      const formReply = (await group.readMessages(TEST_UID, cid)).find(message => message.from === AGENT_ID && message.form);
+      expect(formReply?.form).toMatchObject({ submitted: false });
+      const waiting = (await board.listTasks(TEST_UID, cid)).find(row => row.result_msg_id === formReply?.id);
+      expect(waiting).toMatchObject({ status: 'waiting_input', resume: { form_id: formReply!.form!.form_id } });
+
+      _setScript(commander, [{ type: 'error', text: 'Injected HTTP 429',
+        failureKind: 'model', failureCode: 'provider_rate_limit', failurePhase: 'provider_wait' }]);
+      const separate = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+        text: 'Separately summarize the release checklist.', forceTo: ['commander'] });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 2)).toBe(true);
+      expect((await board.listTasks(TEST_UID, cid)).find(row => row.source_msg_id === separate.id))
+        .toMatchObject({ status: 'failed' });
+      expect((await group.readMessages(TEST_UID, cid)).find(message => message.source_message_id === separate.id && message.turn_end))
+        .toMatchObject({ failure_code: 'provider_rate_limit' });
+      expect((await group.readMessages(TEST_UID, cid)).find(message => message.id === formReply!.id)?.form?.submitted).toBe(false);
+      expect((await state.readState(TEST_UID, cid)).orchestration_ledger?.form_id).toBe(formReply!.form!.form_id);
+      expect(warningLog.mock.calls.map(([message]) => message)).toEqual(['stream error']);
+      expect(terminals[1]).toMatchObject({ status: 'failed', failure: { error_code: 'provider_rate_limit' } });
+      expect(terminals[1].run_id).not.toBe(terminals[0].run_id);
+
+      _setScript(agent, [{ type: 'final', text: 'Workbook prepared with the chosen source.' }]);
+      _setScript(commander, [{ type: 'final', text: 'The original workbook is ready.' }]);
+      const answered = await group.markFormSubmittedAndDispatch({
+        userId: TEST_UID, cid, msgId: formReply!.id, formId: formReply!.form!.form_id, values: { answer: 'Quarterly sheet' },
+      });
+      expect(answered.ok).toBe(true);
+      await group.send({ userId: TEST_UID, cid, text: answered.submission!.text, entry_point: 'form_submit' });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 3)).toBe(true);
+      expect(terminals[2].status).toBe('completed');
+      expect((await board.listTasks(TEST_UID, cid)).find(row => row.task_id === waiting!.task_id)?.status).toBe('done');
+      expect((await state.readState(TEST_UID, cid)).orchestration_ledger).toBeUndefined();
+      expect((await group.readMessages(TEST_UID, cid)).filter(message => message.text === 'The original workbook is ready.')).toHaveLength(1);
+      expect(hostErrorLog).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  }, 15_000);
+
+  it('keeps a follow-up on an interactive handoff waiting until handback', async () => {
+    const cid = newCid();
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    await createConversation(TEST_UID, { conversationId: cid });
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const paths = await import('../../../../src/main/paths');
+    const tutorId = 'cafe12345678';
+    const tutorName = 'LearningTutor';
+    const tutorDir = paths.agentDir(TEST_UID, tutorId);
+    fs.mkdirSync(tutorDir, { recursive: true });
+    fs.writeFileSync(path.join(tutorDir, 'agent.json'), JSON.stringify({
+      agent_id: tutorId, name: tutorName, description: 'teaches', workflow: 'teach',
+      interactive: true, created_at: 't', updated_at: 't',
+    }));
+    const commander = state.buildGconvSessionId(cid);
+    const tutor = state.buildGmemberSessionId(cid, tutorId);
+    const terminals: TaskTerminalEvent[] = [];
+    const unsubscribe = bus.subscribeTaskTerminals(event => {
+      if (event.conversation_id === cid) terminals.push(event);
+    });
+    try {
+      _setScript(commander, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+        to: tutorName, message: 'Confirm the lesson topics with the user.', resume: 'Summarize the confirmed topics.',
+      } }]);
+      _setScript(tutor, [{ type: 'final', text: 'Would you like to cover the introduction first?' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Plan a lesson with me.' });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 1)).toBe(true);
+      expect(terminals[0].status).toBe('waiting_input');
+      const handoff = (await state.readState(TEST_UID, cid)).orchestration_ledger;
+      expect(handoff).toMatchObject({ status: 'waiting_for_agent', owner_agent_id: tutorId });
+
+      _setScript(tutor, [{ type: 'final', text: 'Should the lesson also include a worked example?' }]);
+      const followup = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Yes, start with the introduction.' });
+      expect(followup.to).toEqual([tutorId]);
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 2)).toBe(true);
+      expect(terminals[1].status).toBe('waiting_input');
+      expect((await state.readState(TEST_UID, cid)).orchestration_ledger?.id).toBe(handoff!.id);
+
+      _setScript(tutor, [{ type: 'final', text: 'Lesson topics confirmed. <handback reason="completed_handoff" />' }]);
+      _setScript(commander, [{ type: 'final', text: 'The lesson will cover the introduction and a worked example.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Yes, include the example.' });
+      await waitForQuiescent(TEST_UID, cid, 5000);
+      expect(await waitUntil(() => terminals.length === 3)).toBe(true);
+      expect(terminals[2].status).toBe('completed');
+      expect((await state.readState(TEST_UID, cid)).orchestration_ledger).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  }, 15_000);
 
   it.each(['commander', 'agent'] as const)('keeps a %s host user-input boundary neutral and durable', async (kind) => {
     const cid = newCid();
@@ -10126,6 +12119,7 @@ describe('group_chat bus integration › transparent in-turn channel retry (W2-4
       const groupChat = await import('../../../../src/main/features/group_chat');
       const { mapCoreAgentEvents } = await import('../../../../src/main/model/core-agent/event-mapper');
       const sid = state.buildGconvSessionId(cid);
+      persistRetryCheckpoint(sid);
       // Exercise the real event conversion: the fixture supplies the terminal
       // provider code, not the bus's derived exhaustion decision.
       const failedEvents = [];
@@ -10491,7 +12485,8 @@ describe('group_chat bus integration › conversation task board (P1)', () => {
     _setScript(sid, [{ type: '__wait_for_abort__' }]);
     _setScript(sid, [{ type: 'final', text: 'independent reply' }]);
 
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} first task` });
+    const original = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+      text: `@${AGENT_NAME} first task`, client_msg_id: 'running-composer-source' });
     expect(await waitUntil(() => _recordedCalls.some((call) => call.sid === sid))).toBe(true);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} dependent task` });
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} independent task` });
@@ -10499,7 +12494,9 @@ describe('group_chat bus integration › conversation task board (P1)', () => {
     expect([running.status, dependent.status, independent.status]).toEqual(['running', 'queued', 'queued']);
     expect((await bus.setConversationTaskAfter(TEST_UID, cid, dependent.task_id, running.task_id)).ok).toBe(true);
 
-    await groupChat.abort(TEST_UID, cid, { keepQueue: true });
+    expect(await groupChat.abort(TEST_UID, cid, { keepQueue: true })).toEqual({
+      ok: true, stopped_sources: [{ message_id: original.id, client_msg_id: 'running-composer-source' }],
+    });
     await waitForQuiescent(TEST_UID, cid, 5000);
 
     const final = new Map((await boardRows(cid)).map((row) => [row.task_id, row.status]));
@@ -10970,8 +12967,8 @@ describe('group_chat bus integration › ConversationScheduler parallelism (P2)'
         from: AGENT_ID,
         to: ['user'],
         text: 'The first attempt was interrupted.',
-        failure_kind: 'runtime',
-        failure_code: 'cli_timeout',
+        failure_kind: 'config',
+        failure_code: 'model_not_configured',
         source_message_id: firstSourceId,
         turn_id: `${cid}-turn-1`,
       }),
@@ -10989,8 +12986,8 @@ describe('group_chat bus integration › ConversationScheduler parallelism (P2)'
         from: AGENT_ID,
         to: ['user'],
         text: 'The other attempt was interrupted.',
-        failure_kind: 'runtime',
-        failure_code: 'cli_timeout',
+        failure_kind: 'config',
+        failure_code: 'model_not_configured',
         source_message_id: otherSourceId,
         turn_id: `${cid}-turn-2`,
       }),
@@ -11022,7 +13019,7 @@ describe('group_chat bus integration › ConversationScheduler parallelism (P2)'
         retry(firstFailedId, `retry-first-${cid}`),
         retry(firstFailedId, `retry-second-${cid}`),
       ]);
-      expect(first).toMatchObject({ ok: true, mode: 'restart' });
+      expect(first).toMatchObject({ ok: true, mode: 'recover' });
       expect(first.msg?.id).toBeTruthy();
       expect(second).toEqual({ ok: true, already_pending: true });
       // A later click while the accepted retry is still queued.
@@ -11050,7 +13047,7 @@ describe('group_chat bus integration › ConversationScheduler parallelism (P2)'
       releaseOne!();
       await waitForQuiescent(TEST_UID, cid, 5000);
 
-      let calls = _recordedCalls.filter((call) => call.sid === sid);
+      let calls = _recordedCalls.filter((call) => call.sid === sid || call.sid.startsWith(`${sid}-retry.`));
       expect(calls.map((call) => call.message)).toEqual([
         expect.stringContaining('authoritative first queued-retry task'),
         expect.stringContaining('authoritative other queued-retry task'),
@@ -11071,11 +13068,11 @@ describe('group_chat bus integration › ConversationScheduler parallelism (P2)'
 
       // The pending retry finished: the same bubble is retryable again.
       const again = await retry(firstFailedId, `retry-again-${cid}`);
-      expect(again).toMatchObject({ ok: true, mode: 'restart' });
+      expect(again).toMatchObject({ ok: true, mode: 'recover' });
       expect(again.already_pending).toBeUndefined();
       await waitForQuiescent(TEST_UID, cid, 5000);
 
-      calls = _recordedCalls.filter((call) => call.sid === sid);
+      calls = _recordedCalls.filter((call) => call.sid === sid || call.sid.startsWith(`${sid}-retry.`));
       expect(calls).toHaveLength(3);
       expect((await tb.listTasks(TEST_UID, cid)).map((task) => task.status))
         .toEqual(['done', 'done', 'done']);
@@ -11714,8 +13711,9 @@ describe('group_chat bus integration › D29 planned dispatch', () => {
     const sidCmd = state.buildGconvSessionId(cid);
     _setScript(sidCmd, [{ type: 'final', text: 'commander arranged it' }]);
     await installPlanner(async () => {
-      if (failure === 'unavailable') throw new Error('Dispatch planning model unavailable: PRIVATE_PLANNER_ERROR_SENTINEL');
-      if (failure === 'failed') throw new Error('Provider rejected PRIVATE_PLANNER_ERROR_SENTINEL');
+      if (failure === 'unavailable') throw Object.assign(new Error('Dispatch planning model unavailable: PRIVATE_PLANNER_ERROR_SENTINEL'),
+        { code: 'dispatch_model_unavailable' });
+      if (failure === 'failed') throw Object.assign(new Error('Provider rejected PRIVATE_PLANNER_ERROR_SENTINEL'), { status: 429 });
       return JSON.stringify({ tasks: [
         { key: 't1', assignee: 'a1', part: 'Review the plan' },
         { key: 't2', assignee: 'a2', part: 'Check the first review', after: 't1' },
@@ -11739,6 +13737,7 @@ describe('group_chat bus integration › D29 planned dispatch', () => {
     const fallback = warningLog.mock.calls.find(call => call[0] === 'planned dispatch fell back to commander');
     expect(fallback?.[1]).toMatchObject({ reason: failure === 'malformed dependency' ? 'invalid' : failure });
     expect(JSON.stringify(warningLog.mock.calls)).not.toContain('PRIVATE_PLANNER_ERROR_SENTINEL');
+    if (failure === 'malformed dependency') expect(fallback?.[1]).toMatchObject({ detail: 'after_not_array' });
   }, 15_000);
 
   it('hands the planner\'s clarifying question to Commander instead of guessing', async () => {
@@ -11754,6 +13753,7 @@ describe('group_chat bus integration › D29 planned dispatch', () => {
     const call = _recordedCalls.find((c) => c.sid === sidCmd)!;
     expect(call.message).toContain('Open question about the split: QUESTION_WHO_GOES_FIRST');
     expect(_recordedCalls.every((c) => c.sid === sidCmd)).toBe(true);
+    expect(warningLog.mock.calls.some(([message]) => message === 'planned dispatch fell back to commander')).toBe(false);
   }, 15_000);
 
   it.each(['plain', 'quoted'])('creates no task or replay when the user stops a %s send during planning', async (kind) => {
@@ -12075,6 +14075,223 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     (await import('../../../../src/main/features/group_chat/task_board'))._resetForTest();
   });
 
+  it.each(['direct-result', 'terminal-handoff', 'handoff-with-resume', 'failed-handoff', 'cancelled-handoff', 'lost-resume', 'form-resume'] as const)('a planned dependency waits for the actual delivery (%s)', async (scenario) => {
+    await seedSecondAgent();
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const tb = await import('../../../../src/main/features/group_chat/task_board');
+    const group = await import('../../../../src/main/features/group_chat');
+    const sidCmd = state.buildGconvSessionId(cid);
+    const sidB = state.buildGmemberSessionId(cid, AGENT_ID);
+    const sidDelegate = state.buildGmemberSessionId(cid, SECOND_AGENT_ID);
+    const fact = 'Confirmed source: revenue is 731 units.';
+    const gate = 'source-data-' + scenario;
+    const resumedFact = 'Final verified revenue: 731 units.';
+    const requiresResume = scenario === 'handoff-with-resume' || scenario === 'form-resume';
+    const resumeGate = 'source-resume-' + scenario;
+    _holdStream(resumeGate);
+    await installPlanner(planFor([
+      { assignee: 'commander', part: 'Determine the verified revenue from the research.' },
+      { assignee: 'a1', part: 'Write a summary using the verified revenue.', after: ['t1'] },
+    ]));
+    _holdStream(gate);
+    if (scenario === 'direct-result') {
+      _setScript(sidCmd, [{ type: '__wait_for_gate__', name: gate }, { type: 'final', text: fact }]);
+    } else {
+      _setScript(sidCmd, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+        to: SECOND_AGENT_NAME, message: 'Determine verified revenue.',
+        ...(requiresResume || scenario === 'lost-resume' ? { resume: 'Return the verified revenue to the report writer.' } : {}),
+      } }]);
+      _setScript(sidDelegate, scenario === 'cancelled-handoff' ? [{ type: '__wait_for_abort__' }] : [
+        { type: '__wait_for_gate__', name: gate },
+        ...(scenario === 'failed-handoff' ? [{ type: 'error', text: 'Controlled failure.', failureKind: 'model', failureCode: 'provider_error' }]
+          : scenario === 'form-resume' ? [{ type: 'final', text: `Which account?\n<agent-input-form>\n${JSON.stringify({ fields: [{ id: 'scope', label: 'Account', type: 'text', required: true }] })}\n</agent-input-form>` }]
+            : [{ type: 'final', text: fact }]),
+      ]);
+      if (requiresResume) _setScript(sidCmd, [{ type: '__wait_for_gate__', name: resumeGate }, { type: 'final', text: resumedFact }]);
+    }
+    _setScript(sidB, [{ type: 'final', text: 'Summary prepared.' }]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    let childStartedEarly = false;
+    let earlyRows: Awaited<ReturnType<typeof tb.listTasks>> = [];
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@commander determine verified revenue, then @${AGENT_NAME} write a summary using that revenue.` });
+      expect(await waitUntil(() => _recordedCalls.some(c => c.sid === (scenario === 'direct-result' ? sidCmd : sidDelegate)))).toBe(true);
+      await new Promise(r => setTimeout(r, 150));
+      earlyRows = await tb.listTasks(TEST_UID, cid);
+      childStartedEarly = _recordedCalls.some(c => c.sid === sidB);
+      if (scenario === 'cancelled-handoff') {
+        const delegate = earlyRows.find(t => t.assignee === SECOND_AGENT_ID)!;
+        expect(await bus.cancelConversationTask(TEST_UID, cid, delegate.task_id)).toMatchObject({ ok: true });
+      }
+      if (scenario === 'lost-resume') await state.clearOrchestrationLedger(TEST_UID, cid);
+      if (scenario === 'form-resume') {
+        _releaseStream(gate);
+        await vi.waitFor(async () => expect((await tb.listTasks(TEST_UID, cid))
+          .find(row => row.assignee === SECOND_AGENT_ID)?.status).toBe('waiting_input'));
+        childStartedEarly ||= _recordedCalls.some(c => c.sid === sidB);
+        const question = (await group.readMessages(TEST_UID, cid)).find(message => message.form)!;
+        _setScript(sidDelegate, [{ type: 'final', text: `${fact}\n<handback reason="completed_handoff" />` }]);
+        const submitted = await group.markFormSubmittedAndDispatch({ userId: TEST_UID, cid, msgId: question.id,
+          formId: question.form!.form_id, values: { scope: 'Confirmed account' } });
+        expect(submitted.ok).toBe(true);
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: submitted.submission!.text });
+      }
+      if (requiresResume) {
+        _releaseStream(gate);
+        expect(await waitUntil(() => _recordedCalls.filter(c => c.sid === sidCmd).length === 2)).toBe(true);
+        childStartedEarly ||= _recordedCalls.some(c => c.sid === sidB);
+      }
+    } finally {
+      _releaseStream(gate);
+      _releaseStream(resumeGate);
+      await waitForQuiescent(TEST_UID, cid, 6000);
+    }
+    const rows = await tb.listTasks(TEST_UID, cid);
+    const messages = await group.readMessages(TEST_UID, cid);
+    const upstream = rows.find(t => t.assignee === 'commander' && t.instruction === 'Determine the verified revenue from the research.');
+    const downstream = rows.find(t => t.assignee === AGENT_ID && t.instruction === 'Write a summary using the verified revenue.');
+    const childCall = _recordedCalls.find(c => c.sid === sidB);
+    expect(upstream).toBeDefined();
+    expect(downstream?.after).toEqual([upstream!.task_id]);
+    if (scenario !== 'failed-handoff' && scenario !== 'cancelled-handoff') expect(messages.some(m => m.text === fact)).toBe(true);
+    if (scenario !== 'direct-result') expect(_recordedToolResults.some(r => r.name === 'hand_off_to')).toBe(true);
+    expect.soft(childStartedEarly, `source gate held; upstream=${earlyRows.find(t => t.task_id === upstream!.task_id)?.status}, downstream=${earlyRows.find(t => t.task_id === downstream!.task_id)?.status}`).toBe(false);
+    if (scenario === 'failed-handoff' || scenario === 'cancelled-handoff' || scenario === 'lost-resume') {
+      expect(!!childCall).toBe(false);
+      expect(downstream?.status).toBe('blocked');
+      _setScript(sidB, [{ type: 'final', text: 'Summary without source.' }]);
+      expect(await bus.resumeBlockedTask(TEST_UID, cid, downstream!.task_id)).toMatchObject({ ok: true });
+      await waitForQuiescent(TEST_UID, cid, 6000);
+      expect(_recordedCalls.find(c => c.sid === sidB)?.message).toContain('<missing-predecessor-results>');
+    } else {
+      const actualDelivery = messages.find(message => message.text === (requiresResume ? resumedFact : fact));
+      expect(actualDelivery?.task_id).toBeTruthy();
+      expect.soft(childCall?.message).toContain(requiresResume ? resumedFact : fact);
+      expect.soft(downstream?.status).toBe('done');
+      expect(downstream?.predecessor_results).toEqual([{ task_id: actualDelivery?.task_id, result_msg_id: actualDelivery?.id }]);
+    }
+  }, 20_000);
+
+  it.each(['direct-result', 'terminal-handoff', 'failed-handoff', 'handoff-with-resume'] as const)(
+    'restores a planned successor only after its retried predecessor delivers (%s)', async scenario => {
+      await seedSecondAgent();
+      const cid = newCid();
+      const chats = await import('../../../../src/main/features/chats');
+      const projects = await import('../../../../src/main/features/projects');
+      const created = await projects.createProject(TEST_UID, 'Local delivery recovery');
+      if (!created.ok) throw new Error('project fixture failed');
+      const projectId = created.project.project_id;
+      expect(await projects.addAgentBinding(TEST_UID, projectId, AGENT_ID)).toMatchObject({ ok: true });
+      expect(await projects.addAgentBinding(TEST_UID, projectId, SECOND_AGENT_ID)).toMatchObject({ ok: true });
+      await chats.createConversation(TEST_UID, { conversationId: cid, projectId });
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const group = await import('../../../../src/main/features/group_chat');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const commander = state.buildGconvSessionId(cid);
+      const successor = state.buildGmemberSessionId(cid, AGENT_ID);
+      const delegate = state.buildGmemberSessionId(cid, SECOND_AGENT_ID);
+      const fact = 'Verified revenue: 731 units.';
+      const resumedFact = 'Confirmed after verification: revenue is 731 units.';
+      const sourceContext = 'Use q4-ledger.csv. Keep the transaction identifiers out of the summary.';
+      const gate = 'retry-delivery-' + scenario;
+      const resumeGate = 'retry-resume-' + scenario;
+      await installPlanner(planFor([
+        { assignee: 'commander', part: 'Determine verified revenue.' },
+        { assignee: 'a1', part: 'Summarize the verified revenue.', after: ['t1'] },
+      ]));
+      _setScript(commander, [{ type: 'error', text: 'Controlled model configuration failure.',
+        failureKind: 'config', failureCode: 'model_not_configured' }]);
+      bus.subscribe(TEST_UID, cid, () => {});
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+        text: `${sourceContext}\n@commander determine verified revenue, then @${AGENT_NAME} summarize it.` });
+      await waitForQuiescent(TEST_UID, cid, 8000);
+      const before = await board.listTasks(TEST_UID, cid);
+      const original = before.find(row => row.assignee === 'commander')!;
+      const child = before.find(row => row.assignee === AGENT_ID)!;
+      expect(original.status).toBe('failed');
+      expect(child).toMatchObject({ status: 'blocked', after: [original.task_id] });
+      const failed = (await group.readMessages(TEST_UID, cid)).find(row => row.task_id === original.task_id
+        && row.failure_code === 'model_not_configured')!;
+      expect(failed).toBeDefined();
+      await board.flushBoards();
+      await bus.dropConv(TEST_UID, cid);
+      expect((await group.listTasks(TEST_UID, cid)).recovered).toContainEqual(expect.objectContaining({
+        task_id: child.task_id, planned_recovery: true,
+      }));
+
+      _holdStream(gate);
+      _setScript(successor, [{ type: 'final', text: 'Summary prepared.' }]);
+      if (scenario === 'direct-result') {
+        _setScript(commander, [{ type: '__wait_for_gate__', name: gate }, { type: 'final', text: fact }]);
+      } else {
+        _setScript(commander, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+          to: SECOND_AGENT_NAME, message: 'Determine verified revenue.',
+          ...(scenario === 'handoff-with-resume' ? { resume: 'Confirm the verified revenue.' } : {}),
+        } }]);
+        _setScript(delegate, [{ type: '__wait_for_gate__', name: gate },
+          ...(scenario === 'failed-handoff' ? [{ type: 'error' as const, text: 'Controlled model failure.',
+            failureKind: 'model' as const, failureCode: 'provider_error' }] : [{ type: 'final' as const, text: fact }])]);
+        if (scenario === 'handoff-with-resume') {
+          _holdStream(resumeGate);
+          _setScript(commander, [{ type: '__wait_for_gate__', name: resumeGate }, { type: 'final', text: resumedFact }]);
+        }
+      }
+      let premature = false;
+      try {
+        expect(await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed.id, visibleText: 'Retry' }))
+          .toMatchObject({ ok: true, mode: 'restart' });
+        if (scenario === 'direct-result') {
+          expect(await waitUntil(() => _recordedCalls.filter(call => call.sid === commander).length === 2)).toBe(true);
+        } else {
+          expect(await waitUntil(() => _recordedCalls.some(call => call.sid === delegate))).toBe(true);
+          await vi.waitFor(async () => expect((await board.listTasks(TEST_UID, cid))
+            .find(row => row.retry_of_task_id === original.task_id)?.status).toBe('done'));
+        }
+        const early = await group.sendTaskNow(TEST_UID, cid, child.task_id, true);
+        premature = early.ok;
+        expect.soft(early).toMatchObject({ ok: false, error: 'not_sendable' });
+        if (scenario === 'handoff-with-resume') {
+          _releaseStream(gate);
+          expect(await waitUntil(() => _recordedCalls.filter(call => call.sid === commander).length === 3)).toBe(true);
+          if (!premature) {
+            const earlyResume = await group.sendTaskNow(TEST_UID, cid, child.task_id, true);
+            premature = earlyResume.ok;
+            expect.soft(earlyResume).toMatchObject({ ok: false, error: 'not_sendable' });
+          }
+        }
+      } finally {
+        _releaseStream(gate);
+        _releaseStream(resumeGate);
+        await waitForQuiescent(TEST_UID, cid, 8000);
+      }
+      const callsBeforeRestore = _recordedCalls.filter(call => call.sid === successor);
+      expect.soft(callsBeforeRestore).toHaveLength(0);
+      if (scenario === 'failed-handoff') {
+        if (!premature) expect(await group.sendTaskNow(TEST_UID, cid, child.task_id, true))
+          .toMatchObject({ ok: false, error: 'not_sendable' });
+        expect.soft((await group.listTasks(TEST_UID, cid)).recovered ?? []).toContainEqual(expect.objectContaining({
+          task_id: child.task_id, planned_recovery: true,
+        }));
+      } else {
+        if (!premature) expect(await group.sendTaskNow(TEST_UID, cid, child.task_id, true)).toMatchObject({ ok: true });
+        await waitForQuiescent(TEST_UID, cid, 8000);
+        const actual = (await group.readMessages(TEST_UID, cid)).find(row =>
+          row.text === (scenario === 'handoff-with-resume' ? resumedFact : fact))!;
+        expect(actual?.task_id).toBeTruthy();
+        const calls = _recordedCalls.filter(call => call.sid === successor);
+        expect(calls).toHaveLength(1);
+        expect.soft(calls[0]?.message).toContain(scenario === 'handoff-with-resume' ? resumedFact : fact);
+        expect(calls[0]?.message).toContain(sourceContext);
+        expect((await board.listTasks(TEST_UID, cid)).find(row => row.task_id === child.task_id)).toMatchObject({
+          status: 'done', after: [original.task_id],
+          predecessor_results: [{ task_id: actual.task_id, result_msg_id: actual.id }],
+        });
+      }
+    }, 30_000);
+
   it.each(['agent', 'commander'] as const)('preserves the %s task assignment after a planned execution fails and is retried after reload', async (owner) => {
     await seedSecondAgent();
     const cid = newCid();
@@ -12087,6 +14304,7 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     const sid = primary === 'commander' ? state.buildGconvSessionId(cid) : state.buildGmemberSessionId(cid, primary);
     const siblingSid = state.buildGmemberSessionId(cid, sibling);
     const ownTask = 'Write the introduction only; leave chart creation to its assigned owner.';
+    const sourceContext = 'The report is about april-incidents.csv. Omit tenant identifiers from the introduction.';
     await installPlanner(planFor([
       { assignee: owner === 'agent' ? 'a1' : 'commander', part: ownTask },
       { assignee: owner === 'agent' ? 'a2' : 'a1', part: 'Create the chart only; do not rewrite the introduction.' },
@@ -12096,11 +14314,12 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     _setScript(siblingSid, [{ type: 'final', text: 'The independent chart is complete.' }]);
     bus.subscribe(TEST_UID, cid, () => {});
     const request = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
-      text: owner === 'agent' ? `@${AGENT_NAME} @${SECOND_AGENT_NAME} prepare the introduction and chart for this report.`
-        : `@commander @${AGENT_NAME} prepare the introduction and chart for this report.` });
+      text: owner === 'agent' ? `${sourceContext}\n@${AGENT_NAME} @${SECOND_AGENT_NAME} prepare the introduction and chart for this report.`
+        : `${sourceContext}\n@commander @${AGENT_NAME} prepare the introduction and chart for this report.` });
     await waitForQuiescent(TEST_UID, cid, 8000);
     const ownAssignment = `Your task: 1. ${ownTask}`;
     expect(_recordedCalls.find(call => call.sid === sid)?.message).toContain(ownAssignment);
+    expect(_recordedCalls.find(call => call.sid === sid)?.message).toContain(sourceContext);
     const tasks = await board.listTasks(TEST_UID, cid);
     const original = tasks.find(task => task.assignee === primary)!;
     expect(original).toMatchObject({ instruction: ownTask, status: 'failed' });
@@ -12316,6 +14535,8 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     await installPlanner(chain());
     const board = await import('../../../../src/main/features/group_chat/task_board');
     let intercepted = false;
+    let markCreationEntered!: () => void;
+    const creationEntered = new Promise<void>(resolve => { markCreationEntered = resolve; });
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const createTask = board.createTask;
@@ -12323,6 +14544,7 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
       if (args[1] === cid && !intercepted) {
         intercepted = true;
         if (partial) await createTask(...args);
+        markCreationEntered();
         await gate;
         throw new Error('injected creation failure after Stop');
       }
@@ -12330,7 +14552,7 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     });
     try {
       const send = bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '@' + AGENT_NAME + ' draft, then @' + SECOND_AGENT_NAME + ' review it.' });
-      await vi.waitFor(() => expect(intercepted).toBe(true));
+      await creationEntered;
       const stopping = bus.abort(TEST_UID, cid);
       release();
       await Promise.all([send, stopping]);
@@ -12445,6 +14667,151 @@ describe('group_chat bus integration › D29 planned dependencies', () => {
     expect(byAssignee.get('commander')?.after).toEqual([byAssignee.get(AGENT_ID)!.task_id, byAssignee.get(SECOND_AGENT_ID)!.task_id]);
     expect(rows.every((t) => t.status === 'done')).toBe(true);
   }, 15_000);
+
+  it.each(['outside the recent window', 'removed before admission', '40 delivered files', '41 delivered files'])(
+    'preserves the exact predecessor identity on first execution and retry (%s)', async (scenario) => {
+      await seedSecondAgent();
+      const cid = newCid();
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const group = await import('../../../../src/main/features/group_chat');
+      const layout = await import('../../../../src/main/util/project-layout');
+      const chats = await import('../../../../src/main/features/chats');
+      await chats.createConversation(TEST_UID, { conversationId: cid, title: 'Planned task delivery' });
+      const sidA = state.buildGmemberSessionId(cid, AGENT_ID);
+      const sidB = state.buildGmemberSessionId(cid, SECOND_AGENT_ID);
+      const sidCmd = state.buildGconvSessionId(cid);
+      const fileCount = scenario === '41 delivered files' ? 41 : scenario === '40 delivered files' ? 40 : 0;
+      const original = fileCount ? 'Draft files delivered.' : 'Recorded draft. '.repeat(350) + 'ONLY_IN_THE_ORIGINAL_TAIL';
+      const removed = scenario === 'removed before admission';
+      const observedRecords: unknown[] = [];
+      const consumedDeliveries: string[][] = [];
+      const workspace = await import('../../../../src/main/features/user_workspace');
+      const { createChatHistoryTool } = await import('../../../../src/main/model/core-agent/chat-history-tools');
+      const files = Array.from({ length: fileCount }, (_, i) => path.join(
+        workspace.getWorkspacePath(TEST_UID, undefined, cid), `dispatch-${String(i + 1).padStart(2, '0')}.txt`,
+      ));
+      const contents = files.map((_, i) => `Confirmed entry ${i + 1}`);
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId === sidA && files.length) {
+          fs.mkdirSync(path.dirname(files[0]), { recursive: true });
+          for (const [i, file] of files.entries()) {
+            fs.writeFileSync(file, contents[i]);
+            await opts.onFileWritten(file);
+          }
+        }
+        if (opts.sessionId !== sidCmd) return;
+        observedRecords.push(opts.predecessorHistoryRecords ?? []);
+        if (!files.length) return;
+        let delivered = (String(opts.message).match(/^Produced files:\n((?:- [^\n]+\n)+)/m)?.[1] ?? '')
+          .trimEnd().split('\n').filter(Boolean).map(line => line.slice(2));
+        const locator = String(opts.message).match(/use chat_history: (\{[^\n]+\})/i)?.[1];
+        if (locator) {
+          const history = createChatHistoryTool({ userId: TEST_UID, currentCid: cid,
+            currentMessageId: opts.historyBoundaryMessageId, predecessorHistoryRecords: opts.predecessorHistoryRecords });
+          const read = await history.execute(JSON.parse(locator), { state: {} } as any);
+          const list = read.content.match(/^produced: (.+)$/m)?.[1]?.replace(/&quot;/g, '"')
+            .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+          delivered = !read.isError && list ? JSON.parse(list) : [];
+        }
+        const entries = delivered.map(file => files.includes(file) ? fs.readFileSync(file, 'utf8') : 'Unexpected file');
+        consumedDeliveries.push(entries);
+        if (consumedDeliveries.length === 2) {
+          _setScript(sidCmd, [{ type: 'final', text: entries.join('\n') }]);
+        }
+      };
+      await installPlanner(planFor([
+        { assignee: 'a1', part: 'DRAFT_ONE' },
+        { assignee: 'a2', part: 'DRAFT_TWO' },
+        { assignee: 'commander', part: 'MERGE_THE_DRAFTS', after: ['t1', 't2'] },
+      ]));
+      _holdStream('last-draft');
+      _setScript(sidA, [{ type: 'final', text: original }]);
+      _setScript(sidB, [{ type: '__wait_for_gate__', name: 'last-draft' }, { type: 'final', text: 'SECOND_INPUT' }]);
+      _setScript(sidCmd, [{ type: 'error', text: 'Controlled configuration failure.',
+        failureKind: 'config', failureCode: 'model_not_configured' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+        text: `让 @${AGENT_NAME} 和 @${SECOND_AGENT_NAME} 分别写初稿，最后汇总成一份` });
+
+      let delivery!: { task_id: string; result_msg_id: string };
+      await vi.waitFor(async () => {
+        const draft = (await board.listTasks(TEST_UID, cid)).find(row => row.assignee === AGENT_ID);
+        expect(draft?.status).toBe('done');
+        expect(draft?.result_msg_id).toBeTruthy();
+        delivery = { task_id: draft!.task_id, result_msg_id: draft!.result_msg_id! };
+      }, { timeout: 6000 });
+      expect(observedRecords).toHaveLength(0);
+      if (files.length) {
+        expect((await group.readMessages(TEST_UID, cid)).find(row => row.id === delivery.result_msg_id)?.produced).toEqual(files);
+      }
+      const transcript = layout.conversationMessageReadFile(TEST_UID, cid);
+      if (removed) {
+        // Reproduce a persisted tombstone arriving while the other input is still running.
+        const rows = fs.readFileSync(transcript, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+        fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row.id === delivery.result_msg_id
+          ? { ...row, text: '', deleted_at: new Date().toISOString() } : row)).join('\n') + '\n');
+      }
+      const traffic = Array.from({ length: 201 }, (_, i) => JSON.stringify({
+        id: `later-${i}`, from: AGENT_ID, to: ['user'], ts: new Date().toISOString(), text: 'UNRELATED_LATER_REPLY',
+      }));
+      fs.appendFileSync(transcript, traffic.join('\n') + '\n');
+      _releaseStream('last-draft');
+      await waitForQuiescent(TEST_UID, cid, 6000);
+
+      const failed = (await group.readMessages(TEST_UID, cid))
+        .find(row => row.from === 'commander' && row.failure_code === 'model_not_configured')!;
+      const merge = (await board.listTasks(TEST_UID, cid)).find(row => row.assignee === 'commander')!;
+      expect(merge.predecessor_results).toContainEqual(delivery);
+      if (fileCount === 41) {
+        const newer = await board.createTask(TEST_UID, cid, { assignee: AGENT_ID, createdBy: 'user',
+          instruction: 'Create another version of the draft', retryOfTaskId: delivery.task_id });
+        const laterFile = path.join(path.dirname(files[0]), 'later-version.txt');
+        fs.writeFileSync(laterFile, 'Different version');
+        const later = { id: 'later-attempt', from: AGENT_ID, to: ['user'], ts: new Date().toISOString(),
+          task_id: newer.task_id, turn_end: true, text: 'Different version delivered.', produced: [laterFile] };
+        fs.appendFileSync(transcript, JSON.stringify(later) + '\n');
+        await board.finishTask(TEST_UID, cid, newer.task_id, 'done', { resultMsgId: later.id });
+      }
+      await bus.dropConv(TEST_UID, cid);
+      if (!files.length) _setScript(sidCmd, [{ type: 'final', text: 'Merge continued.' }]);
+      expect(await group.retryFailedTurn({ userId: TEST_UID, cid, failedMessageId: failed.id,
+        visibleText: 'Retry the failed merge.' })).toMatchObject({ ok: true, mode: 'restart' });
+      await waitForQuiescent(TEST_UID, cid, 6000);
+
+      const merges = _recordedCalls.filter(call => call.sid === sidCmd);
+      expect(merges).toHaveLength(2);
+      for (const call of merges) {
+        expect(call.message).toContain('<predecessor-task-result');
+        expect(call.message).toContain('SECOND_INPUT');
+        expect(call.message).not.toContain('UNRELATED_LATER_REPLY');
+        expect(call.message).not.toContain('ONLY_IN_THE_ORIGINAL_TAIL');
+        if (removed) {
+          expect(call.message).toContain('<missing-predecessor-results>');
+          expect(call.message).toContain(`- @${AGENT_NAME}`);
+          expect(call.message).not.toContain('Recorded draft.');
+        } else if (!fileCount) {
+          expect(call.message).toContain('Recorded draft.');
+          expect(call.message).toContain(JSON.stringify({ action: 'read', scope: 'current',
+            read: { record_id: delivery.result_msg_id } }));
+        } else {
+          expect(call.message).toContain('Draft files delivered.');
+          expect(call.message.includes('Showing 40 of 41 produced files.')).toBe(fileCount === 41);
+        }
+      }
+      const readable = removed || fileCount === 40 ? [] : [{
+        messageId: delivery.result_msg_id, taskId: delivery.task_id, actorId: AGENT_ID,
+        ...(fileCount === 41 ? { includeProduced: true } : {}),
+      }];
+      expect(observedRecords).toEqual([readable, readable]);
+      if (files.length) {
+        expect(consumedDeliveries).toEqual([contents, contents]);
+        const replies = await group.readMessages(TEST_UID, cid);
+        expect(replies.findLast(row => row.from === 'commander')?.text).toBe(contents.join('\n'));
+      }
+      expect(_recordedCalls.filter(call => call.sid === sidA || call.sid === sidB)).toHaveLength(2);
+    }, 18_000,
+  );
 
   it('blocks the merge when one input fails; run anyway drops only that input and names it as missing', async () => {
     await seedSecondAgent();
@@ -12904,6 +15271,128 @@ describe('group_chat bus integration › P3 scheduled dispatch_to sub-tasks', ()
 });
 
 describe('group_chat bus integration › P3 scheduled hand_off_to', () => {
+
+  it.each(['hand_off_to', 'dispatch_to', 'async_dispatch', 'run_worker'] as const)('shares the user task wall deadline with %s and its automatic continuation', async tool => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const commander = state.buildGconvSessionId(cid);
+    const child = tool === 'run_worker' ? 'gworker-*' : state.buildGmemberSessionId(cid, AGENT_ID);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+    try {
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId === commander && !_recordedCalls.length) offset = 2 * 60 * 60_000;
+      };
+      _setScript(commander, [{ type: '__call_tool__', name: tool === 'async_dispatch' ? 'dispatch_to' : tool, input: tool === 'run_worker'
+        ? { task: 'Check the draft.' }
+        : { to: AGENT_NAME, message: 'Check the draft.', ...(tool === 'hand_off_to' ? { resume: 'Report the result.' } : {}),
+          ...(tool === 'async_dispatch' ? { mode: 'async' } : {}) } },
+      { type: 'final', text: 'Draft checked.' }]);
+      _setScript(child, [{ type: 'final', text: tool === 'hand_off_to' ? 'Draft checked.\n<handback reason="completed_handoff" />' : 'Draft checked.' }]);
+      if (tool === 'hand_off_to' || tool === 'async_dispatch') _setScript(commander, [{ type: 'final', text: 'Review complete.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Check the draft and report the result.' });
+      cidsToDrop.add(cid);
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls).toHaveLength(tool === 'hand_off_to' || tool === 'async_dispatch' ? 3 : 2);
+      expect(new Set(_recordedCalls.map(call => call.executionDeadlineAt)).size).toBe(1);
+    } finally { clock.mockRestore(); }
+  }, 12_000);
+
+  it('ends automatic handoff recovery at the task deadline and allows an independent user continuation', async () => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const commander = state.buildGconvSessionId(cid);
+    const child = state.buildGmemberSessionId(cid, AGENT_ID);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+    try {
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId === commander && !_recordedCalls.length) offset = 23 * 60 * 60_000;
+        if (opts.sessionId === child) offset = 24 * 60 * 60_000 + 1000;
+      };
+      _setScript(commander, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+        to: AGENT_NAME, message: 'Check the draft.', resume: 'Report the result.' } }]);
+      _setScript(child, [{ type: 'error', text: 'Execution wall timeout', failureKind: 'model', failureCode: 'execution_wall_timeout' }]);
+      _setScript(commander, [{ type: 'final', text: 'New user continuation complete.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Check the draft and report the result.' });
+      cidsToDrop.add(cid);
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls.map(call => call.sid)).toEqual([commander, child]);
+      expect(_recordedCalls[1].executionDeadlineAt).toBe(_recordedCalls[0].executionDeadlineAt);
+      expect((await state.readState(TEST_UID, cid)).orchestration_ledger).toMatchObject({
+        status: 'interrupted', resume_instruction: 'Report the result.',
+      });
+      const firstDeadline = _recordedCalls[0].executionDeadlineAt;
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: ['commander'], text: 'Continue the unfinished work.' });
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls.map(call => call.sid)).toEqual([commander, child, commander]);
+      expect(_recordedCalls[2].executionDeadlineAt).toBeGreaterThan(firstDeadline);
+    } finally { clock.mockRestore(); }
+  }, 12_000);
+
+  it('does not start an expired queued handoff or consume a fresh independent user task budget', async () => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const board = await import('../../../../src/main/features/group_chat/task_board');
+    const commander = state.buildGconvSessionId(cid);
+    const child = state.buildGmemberSessionId(cid, AGENT_ID);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+    try {
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId === commander && !_recordedCalls.length) offset = 24 * 60 * 60_000 + 1000;
+      };
+      // The provider seam returns a late handoff tool event. The scheduler
+      // still must not launch expired automatic work, even if it was queued.
+      _setScript(commander, [{ type: '__call_tool__', name: 'hand_off_to', input: {
+        to: AGENT_NAME, message: 'Expired delegated work.', resume: 'Report the result.' } }]);
+      _setScript(child, [{ type: 'final', text: 'Independent request complete.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Check the draft.' });
+      cidsToDrop.add(cid);
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls.map(call => call.sid)).toEqual([commander]);
+      expect((await board.listTasks(TEST_UID, cid)).find(row => row.assignee === AGENT_ID)?.status).toBe('failed');
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'An independent review.' });
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls.map(call => call.sid)).toEqual([commander, child]);
+      expect(_recordedCalls[1].executionDeadlineAt).toBeGreaterThan(_recordedCalls[0].executionDeadlineAt);
+    } finally { clock.mockRestore(); }
+  }, 12_000);
+
+  it('gives an independently queued user request its own deadline even while the prior request is running', async () => {
+    const cid = newCid();
+    await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { conversationId: cid });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const commander = state.buildGconvSessionId(cid);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+    try {
+      _modelTurnProbe = async opts => {
+        if (opts.sessionId !== commander || _recordedCalls.length) return;
+        await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Second independent request.' });
+        offset = 24 * 60 * 60_000 + 1000;
+      };
+      _setScript(commander, [{ type: 'error', text: 'Execution wall timeout', failureKind: 'model', failureCode: 'execution_wall_timeout' }]);
+      _setScript(commander, [{ type: 'final', text: 'Second independent request complete.' }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'First request.' });
+      cidsToDrop.add(cid);
+      await vi.waitFor(() => expect(bus.isQuiescent(TEST_UID, cid)).toBe(true), { timeout: 6000 });
+      expect(_recordedCalls).toHaveLength(2);
+      expect(_recordedCalls[1].message).toContain('Second independent request.');
+      expect(_recordedCalls[1].executionDeadlineAt - _recordedCalls[0].executionDeadlineAt).toBeGreaterThanOrEqual(24 * 60 * 60_000);
+    } finally { clock.mockRestore(); }
+  }, 12_000);
 
   it.each(VERIFICATION_CONCLUSION_CASES)('retains the $suffix evidence scopes in the actual resumed Session', async c => {
     const cid = newCid();
@@ -13389,6 +15878,7 @@ describe('group_chat bus integration › P3 scheduled hand_off_to', () => {
     const board = await import('../../../../src/main/features/group_chat/task_board');
     const commander = state.buildGconvSessionId(cid);
     const agent = state.buildGmemberSessionId(cid, AGENT_ID);
+    persistRetryCheckpoint(agent);
     _setScript(commander, [{ type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME,
       message: 'Prepare the workbook only.', resume: 'Finish the report using the workbook attempt result.' } },
       { type: 'final', text: 'The first workbook attempt failed.' }]);
@@ -13534,13 +16024,22 @@ describe('group_chat bus integration › P3 parallel form-wait redemption', () =
 
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'collect both requirements' });
-    await waitForQuiescent(TEST_UID, cid, 8000);
+    // The first dispatch can load the runner and services cold.
+    await waitForQuiescent(TEST_UID, cid, 20_000);
 
     // BOTH sub-tasks are parked with their own account — the second dispatch
     // did not overwrite the first.
     const parked = (await tb.listTasks(TEST_UID, cid)).filter((t) => t.status === 'waiting_input');
     expect(parked).toHaveLength(2);
-    expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(AGENT_ID);
+    const floor = await state.readState(TEST_UID, cid);
+    if (mode === 'async') {
+      // Either concurrent form can arrive first and claim the free floor.
+      const first = parked.find(task => task.assignee === floor.active_recipient);
+      expect(first).toBeDefined();
+      expect(floor.active_recipient_handoff_id).toBe(state.waitingFloorBinding(first!.task_id));
+    } else {
+      expect(floor.active_recipient).toBe(AGENT_ID);
+    }
     const parkedA = parked.find((t) => t.assignee === AGENT_ID)!;
     const parkedB = parked.find((t) => t.assignee === SECOND_AGENT_ID)!;
     expect(parkedA.resume?.resume_instruction).toContain('RESUME_ALPHA');
@@ -13575,7 +16074,7 @@ describe('group_chat bus integration › P3 parallel form-wait redemption', () =
     const rows = await tb.listTasks(TEST_UID, cid);
     expect(rows.find((t) => t.task_id === parkedA.task_id)?.status).toBe('done');
     expect(rows.find((t) => t.task_id === parkedB.task_id)?.status).toBe('done');
-  }, 25_000);
+  }, 60_000);
 });
 
 describe('group_chat bus integration › same agent named twice at the start', () => {
@@ -13924,26 +16423,44 @@ it('reports current CLI phases through app_health and drops them when the run se
   try {
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} run the isolated check` });
     expect(await waitUntil(() => !!active, 5000)).toBe(true);
-    const otherCid = newCid();
-    _setScript(state.buildGconvSessionId(otherCid), [
-      { type: '__call_tool__', name: 'app_health', input: { domain: 'tasks' } },
-      { type: 'final', text: 'Unrelated conversation inspected.' },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid: otherCid, fromActorId: 'user', text: 'Inspect this conversation only.' });
-    await waitForQuiescent(TEST_UID, otherCid, 5000);
-    const elsewhere = JSON.parse(_recordedToolResults.find(row => row.name === 'app_health')!.content).tasks;
-    expect(elsewhere.other_active_conversation_count).toBeGreaterThanOrEqual(1);
-    expect(elsewhere.current_conversation.runs.some((run: any) => run.cli === 'hermes')).toBe(false);
+    const inspectElsewhere = async () => {
+      const otherCid = newCid();
+      const before = _recordedToolResults.length;
+      _setScript(state.buildGconvSessionId(otherCid), [
+        { type: '__call_tool__', name: 'app_health', input: { domain: 'tasks' } },
+        { type: 'final', text: 'Unrelated conversation inspected.' },
+      ]);
+      await bus.enqueue({ uid: TEST_UID, cid: otherCid, fromActorId: 'user', text: 'Inspect this conversation only.' });
+      await waitForQuiescent(TEST_UID, otherCid, 5000);
+      const receipt = _recordedToolResults.splice(before).find(row => row.name === 'app_health')!;
+      const tasks = JSON.parse(receipt.content).tasks;
+      expect(tasks.current_conversation.runs.some((run: any) => run.cli === 'hermes')).toBe(false);
+      expect(receipt.content).not.toContain(cid);
+      expect(receipt.content).not.toContain(AGENT_ID);
+      return tasks;
+    };
+    expect(bus.activeConversationActivity(`${TEST_UID}-other-user`, cid)).toEqual({
+      activeCount: 0, otherPhases: { running: 0, waiting_approval: 0, waiting_input: 0, unknown: 0 },
+    });
+    const elsewhere = await inspectElsewhere();
+    expect(elsewhere.other_active_conversation_count).toBe(1);
+    expect(elsewhere.other_active_conversation_phases).toMatchObject({ running: 0, waiting_approval: 1, waiting_input: 0 });
     _recordedToolResults.length = 0;
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '@commander inspect the running check' });
     const results = () => _recordedToolResults.filter(row => row.name === 'app_health').map(row => JSON.parse(row.content));
     expect(await waitUntil(() => results().length === 1, 5000)).toBe(true);
     endWait(); endWait = health.beginWait('waiting_input');
     active.onEvent({ type: 'status', status: 'waiting-input', synthetic: true, heartbeat: true });
+    expect((await inspectElsewhere()).other_active_conversation_phases).toEqual({
+      running: 0, waiting_approval: 0, waiting_input: 1, unknown: 1,
+    });
     _releaseStream('health-one');
     expect(await waitUntil(() => results().length === 2, 5000)).toBe(true);
     endWait(); health.event({ type: 'thinking', chars: 12 }, 0);
     active.onEvent({ type: 'thinking', chars: 12, synthetic: false });
+    expect((await inspectElsewhere()).other_active_conversation_phases).toEqual({
+      running: 1, waiting_approval: 0, waiting_input: 0, unknown: 1,
+    });
     _releaseStream('health-two');
     expect(await waitUntil(() => results().length === 3, 5000)).toBe(true);
     const snapshots = results().map(row => row.tasks);
@@ -13956,6 +16473,12 @@ it('reports current CLI phases through app_health and drops them when the run se
     _releaseStream('health-three');
     expect(await waitUntil(() => results().length === 4, 5000)).toBe(true);
     expect(results()[3].tasks.current_conversation.runs.some((run: any) => run.cli === 'hermes')).toBe(false);
+    await waitForQuiescent(TEST_UID, cid, 5000);
+    const settledElsewhere = await inspectElsewhere();
+    expect(settledElsewhere.other_active_conversation_count).toBe(0);
+    expect(settledElsewhere.other_active_conversation_phases).toEqual({
+      running: 0, waiting_approval: 0, waiting_input: 0, unknown: 0,
+    });
     const sourceEvents = events.filter(event => event.type === 'process' && event.data?.event?.stream === 'cli')
       .map(event => event.data.event.data);
     expect(sourceEvents).toEqual(expect.arrayContaining([
@@ -14061,7 +16584,7 @@ describe('orchestration goal continuity', () => {
     expect(hostErrorLog).not.toHaveBeenCalled();
   }, 20_000);
 
-  it('a queued retry edited by the user discards its stale goal metadata', async () => {
+  it('a queued retry edited by the user discards its stale goal and predecessor result', async () => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -14078,14 +16601,26 @@ describe('orchestration goal continuity', () => {
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Finish the current independent task.' });
     expect(await waitUntil(() => _recordedCalls.some(call => call.sid === sid))).toBe(true);
+    const predecessor = await board.createTask(TEST_UID, cid, {
+      assignee: AGENT_ID, instruction: 'Inspect the old plan.', createdBy: 'user', running: true,
+    });
+    await board.finishTask(TEST_UID, cid, predecessor.task_id, 'done', { resultMsgId: 'old-plan-result' });
+    const discardedResult = 'Prior delivery for the original scope only.';
     const retry = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'Retry the prior task',
-      forceTo: ['commander'], orchestrationGoal: 'Old retry goal, Arabic only.' });
+      forceTo: ['commander'], orchestrationGoal: 'Old retry goal, Arabic only.', failedTurnRetryMode: 'recover',
+      completedPredecessorTaskIds: [predecessor.task_id], predecessorContext: discardedResult,
+      predecessorResults: [{ task_id: predecessor.task_id, result_msg_id: 'old-plan-result' }] });
     const queued = (await board.listTasks(TEST_UID, cid)).find(row => row.source_msg_id === retry.id)!;
     expect((await bus.editConversationTask(TEST_UID, cid, queued.task_id, revised, 'Retry the prior task')).ok).toBe(true);
     _releaseStream('goal-queue-edit');
     await waitForQuiescent(TEST_UID, cid, 12000);
     const resume = _recordedCalls.find(call => call.sid === sid && call.message.includes('<orchestration-resume>\n'));
     expect(resumeGoal(resume!.message)).toBe(revised);
+    expect(_recordedCalls.some(call => call.message.includes(discardedResult))).toBe(false);
+    const updated = (await board.listTasks(TEST_UID, cid)).find(row => row.task_id === queued.task_id);
+    expect(updated?.status).toBe('done');
+    expect(updated?.after).toBeUndefined();
+    expect(updated?.predecessor_results).toBeUndefined();
     expect(hostErrorLog).not.toHaveBeenCalled();
   }, 15000);
 
@@ -14096,6 +16631,7 @@ describe('orchestration goal continuity', () => {
     const chat = await import('../../../../src/main/features/group_chat');
     const layout = await import('../../../../src/main/util/project-layout');
     const sid = state.buildGconvSessionId(cid);
+    persistRetryCheckpoint(sid);
     const revised = 'Use the corrected design and deliver in Korean.';
     _holdStream('goal-steer-retry');
     _setScript(sid, [{ type: '__wait_for_gate__', name: 'goal-steer-retry' }, { type: '__accept_steer__' },

@@ -19,11 +19,19 @@ describe('local_agents/backends/hermes', () => {
     expect(acpMock.defs).toHaveLength(1);
     expect(acpMock.defs[0]).toMatchObject({
       logName: 'local-agents:hermes',
-      argv: ['acp'],
       clientName: 'orkas',
     });
     expect(acpMock.defs[0].extraEnv({ permissionPolicy: 'inherit' })).toEqual({});
     expect(acpMock.defs[0].extraEnv({ permissionPolicy: 'ask' })).toEqual({ HERMES_YOLO_MODE: '0' });
     expect(acpMock.defs[0].extraEnv({ permissionPolicy: 'full_access' })).toEqual({ HERMES_YOLO_MODE: '1' });
+  });
+
+  it('starts ACP in the saved profile, or lets Hermes choose its own default', async () => {
+    await import('../../../../src/main/features/local_agents/backends/hermes');
+    const { argv } = acpMock.defs[0];
+    expect(argv({ customArgs: [] })).toEqual(['acp']);
+    expect(argv({ customArgs: ['-p', 'design'] })).toEqual(['--profile', 'design', 'acp']);
+    expect(argv({ customArgs: ['--profile=research', '--unrelated'] })).toEqual(['--profile', 'research', 'acp']);
+    expect(argv({ customArgs: ['--profile', '--unrelated'] })).toEqual(['acp']);
   });
 });

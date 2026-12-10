@@ -140,19 +140,20 @@ it.each(['replace', 'truncate', 'unterminated', 'corrupt-index', 'old-version'] 
   expect(JSON.parse(fs.readFileSync(indexPath('user', 'chat'), 'utf8')).version).toBe(3);
 });
 
-it('retries a moving source once and never publishes a repeatedly unstable scan', async () => {
+it('retries a burst of transcript writes and never publishes a repeatedly unstable scan', async () => {
   const file = write('moving', [user('first')]);
   const create = (await vi.importActual<typeof import('node:fs')>('node:fs')).createReadStream;
   let changes = 0;
   const stream = vi.mocked(fs.createReadStream).mockImplementation((...args: any[]) => {
     const result = (create as any)(...args);
     result.once('end', () => {
-      if (++changes === 1) fs.appendFileSync(file, JSON.stringify(user('second')) + '\n');
+      changes += 1;
+      if (changes <= 2) fs.appendFileSync(file, JSON.stringify(user(`update-${changes}`)) + '\n');
     });
     return result;
   });
-  expect((await read(file)).turns.map(t => t.messageId)).toEqual(['first', 'second']);
-  expect(stream).toHaveBeenCalledTimes(2);
+  expect((await read(file)).turns.map(t => t.messageId)).toEqual(['first', 'update-1', 'update-2']);
+  expect(stream).toHaveBeenCalledTimes(3);
   const saved = fs.readFileSync(indexPath('user', 'chat'), 'utf8');
   fs.writeFileSync(file, JSON.stringify(user('replacement')) + '\n');
   stream.mockImplementation((...args: any[]) => {

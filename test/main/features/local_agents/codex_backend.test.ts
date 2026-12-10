@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   CodexActivityHeartbeat,
+  CodexMcpCallsInProgress,
   codexBackend,
 } from '../../../../src/main/features/local_agents/backends/codex';
 import * as userInput from '../../../../src/main/features/local_agents/cli_user_input';
@@ -150,6 +151,9 @@ const specialScenarios = [
   'system-error-lingers',
   'system-error-then-failed',
   'thread-closed',
+  'computer-use-interrupted',
+  'computer-use',
+  'orkas-tool-only',
   'legacy-complete',
   'legacy-abort',
   'steer',
@@ -161,6 +165,7 @@ const specialScenarios = [
   'user-input-151',
   'async-question',
   'mcp-elicitation-form',
+  'mcp-elicitation-started',
   'mcp-elicitation',
   'unknown-request',
   'hang',
@@ -391,6 +396,31 @@ process.stdin.on('data', (chunk) => {
           send({ jsonrpc: '2.0', method: 'thread/closed', params: {
             threadId: 'fresh-thread',
           } });
+        } else if (scenario === 'computer-use' || scenario === 'computer-use-interrupted') {
+          // A Computer Use call through the bundled cua_repl MCP server, shaped
+          // like Codex 0.163 app-server item notifications.
+          const item = { id: 'cua-call-1', type: 'mcpToolCall', server: 'cua_repl', tool: 'js', arguments: {} };
+          send({ jsonrpc: '2.0', method: 'item/started', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1', item: { ...item, status: 'inProgress' },
+          } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1', item: { ...item, status: 'completed' },
+          } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: {
+            threadId: 'fresh-thread',
+            turn: { id: 'turn-1', status: scenario === 'computer-use' ? 'completed' : 'interrupted' },
+          } });
+        } else if (scenario === 'orkas-tool-only') {
+          const item = { id: 'orkas-call-1', type: 'mcpToolCall', server: 'orkas', tool: 'library', arguments: {} };
+          send({ jsonrpc: '2.0', method: 'item/started', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1', item: { ...item, status: 'inProgress' },
+          } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1', item: { ...item, status: 'completed' },
+          } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: {
+            threadId: 'fresh-thread', turn: { id: 'turn-1', status: 'completed' },
+          } });
         } else if (scenario === 'approval') {
           send({
             jsonrpc: '2.0',
@@ -430,6 +460,22 @@ process.stdin.on('data', (chunk) => {
               permissions: { fileSystem: { read: ['/workspace'] } },
             },
           });
+        } else if (scenario === 'mcp-elicitation-started') {
+          const started = (id, server, tool, args) => send({ jsonrpc: '2.0', method: 'item/started', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1',
+            item: { id, type: 'mcpToolCall', server, tool, status: 'inProgress', arguments: args },
+          } });
+          // Real order (Codex 0.145 and 0.163): the call starts, then Codex
+          // asks to approve it. Neighbouring calls must not be mistaken for it.
+          started('mcp-other-server', 'github', 'search', { skill: 'pdf-tools', script: 'scripts/merge.py' });
+          started('mcp-other-args', 'orkas', 'orkas_read_skill', { id: 'pdf-tools' });
+          started('mcp-call', 'orkas', 'orkas_run_skill', { script: 'scripts/merge.py', skill: 'pdf-tools' });
+          send({ jsonrpc: '2.0', id: 95, method: 'mcpServer/elicitation/request', params: {
+            threadId: 'fresh-thread', turnId: 'turn-1', serverName: 'orkas', mode: 'form',
+            message: 'Allow the orkas MCP server to run tool "orkas_run_skill"?',
+            requestedSchema: { type: 'object', properties: {} },
+            _meta: { codex_approval_kind: 'mcp_tool_call', tool_params: { skill: 'pdf-tools', script: 'scripts/merge.py' } },
+          } });
         } else if (scenario === 'mcp-elicitation' || scenario === 'mcp-elicitation-form') {
           const toolApproval = scenario === 'mcp-elicitation';
           send({
@@ -803,6 +849,22 @@ process.stdin.on('data', (chunk) => {
       send({ jsonrpc: '2.0', method: 'turn/completed', params: {
         threadId: 'fresh-thread', turn: { id: 'turn-1', status: 'completed' },
       } });
+    } else if (scenario === 'mcp-elicitation-started' && message.id === 95) {
+      send({ jsonrpc: '2.0', method: 'item/completed', params: {
+        threadId: 'fresh-thread', turnId: 'turn-1',
+        item: { id: 'mcp-call', type: 'mcpToolCall', server: 'orkas', tool: 'orkas_run_skill', status: 'completed', arguments: {} },
+      } });
+      // Same server and arguments, but the call that had them has finished.
+      send({ jsonrpc: '2.0', id: 97, method: 'mcpServer/elicitation/request', params: {
+        threadId: 'fresh-thread', turnId: 'turn-1', serverName: 'orkas', mode: 'form',
+        message: 'Allow the orkas MCP server to run tool "orkas_run_skill"?',
+        requestedSchema: { type: 'object', properties: {} },
+        _meta: { codex_approval_kind: 'mcp_tool_call', tool_params: { skill: 'pdf-tools', script: 'scripts/merge.py' } },
+      } });
+    } else if (scenario === 'mcp-elicitation-started' && message.id === 97) {
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: {
+        threadId: 'fresh-thread', turn: { id: 'turn-1', status: 'completed' },
+      } });
     } else if (scenario === 'mcp-elicitation' && message.id === 95) {
       if (message.result?.action !== 'accept' || JSON.stringify(message.result?.content) !== '{}') {
         process.stderr.write('mcp tool call was not approved: ' + JSON.stringify(message) + '\\n');
@@ -1012,6 +1074,35 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
       ]);
     },
   );
+
+  it('reports the acknowledged session once before the Codex turn reaches its terminal event', async () => {
+    const ticks: string[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, prompt: 'Run fixture', cwd: tempDir,
+      signal: new AbortController().signal, timeoutMs: 2_000,
+      onSessionStarted: sessionId => ticks.push(sessionId),
+      onEvent: event => { if (event.type === 'done') ticks.push('done'); },
+    });
+    expect(ticks).toEqual(['fresh-thread', 'done']);
+  });
+
+  it('rejects an expired required checkpoint before starting a new thread or submitting a turn', async () => {
+    const tracePath = path.join(tempDir, 'required-resume-trace.json');
+    const events: any[] = [];
+    const onSessionStarted = vi.fn();
+    await codexBackend.run({
+      binPath: fakeCodexPath, prompt: 'Only continue the interrupted turn', cwd: tempDir,
+      customArgs: ['--trace', tracePath], signal: new AbortController().signal, timeoutMs: 2_000,
+      resumeSessionId: 'expired-thread', requireResumeSession: true, onSessionStarted,
+      onEvent: event => events.push(event),
+    });
+    const requests = JSON.parse(fs.readFileSync(tracePath, 'utf8'));
+    expect(requests.filter((entry: any) => /^(thread|turn)\//.test(entry.method)).map((entry: any) => entry.method))
+      .toEqual(['thread/resume']);
+    expect(onSessionStarted).not.toHaveBeenCalled();
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'failed', retrySafe: false });
+    expect(events.at(-1).sessionId).toBeUndefined();
+  });
 
   it('falls back from an expired resume, restores recovery context, and completes the turn', async () => {
     const tracePath = path.join(tempDir, 'resume-trace.json');
@@ -1374,12 +1465,41 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
       description: 'Allow the orkas MCP server to run tool "browser"?',
       command: '{"operation":"tabs"}',
       subject: 'orkas',
+      // No item/started named this call, so the tool stays unknown rather
+      // than being read out of Codex's English message.
+      mcpCall: { server: 'orkas', input: { operation: 'tabs' } },
     }));
     expect(events.at(-1)).toMatchObject({
       type: 'done',
       status: 'completed',
       output: 'browser allowed',
     });
+  });
+
+  it('names the tool of an MCP approval from the call Codex started for it', async () => {
+    const requestPermission = vi.fn(async () => 'allow_once' as const);
+    const events: any[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath,
+      prompt: 'merge the PDFs',
+      customArgs: ['--mcp-elicitation-started'],
+      permissionPolicy: 'ask',
+      requestPermission,
+      cwd: process.cwd(),
+      signal: new AbortController().signal,
+      timeoutMs: 2_000,
+      onEvent: event => events.push(event),
+    });
+
+    expect(requestPermission).toHaveBeenCalledTimes(2);
+    const [first, second] = requestPermission.mock.calls.map(call => (call as any[])[0]);
+    expect(first).toMatchObject({
+      tool: 'mcp_tool',
+      subject: 'orkas',
+      mcpCall: { server: 'orkas', tool: 'orkas_run_skill', input: { skill: 'pdf-tools', script: 'scripts/merge.py' } },
+    });
+    expect(second.mcpCall).toEqual({ server: 'orkas', input: { skill: 'pdf-tools', script: 'scripts/merge.py' } });
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
   });
 
   it('declines a non-approval MCP elicitation without prompting the user', async () => {
@@ -1961,6 +2081,90 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     }
   });
 
+  // Computer Use only clears a user stop when it hears that the Codex turn
+  // ended. Codex sends that from a hook that starts after turn/completed, which
+  // Orkas's process reaping kills, so Orkas must deliver it itself.
+  describe.runIf(process.platform === 'darwin')('Computer Use turn end', () => {
+    async function runWithComputerUseClient(scenario: string) {
+      const codexHome = fs.mkdtempSync(path.join(tempDir, 'codex-home-'));
+      const clientDir = path.join(codexHome, 'computer-use', 'Codex Computer Use.app', 'Contents',
+        'SharedSupport', 'SkyComputerUseClient.app', 'Contents', 'MacOS');
+      fs.mkdirSync(clientDir, { recursive: true });
+      const trace = path.join(codexHome, 'turn-ended.jsonl');
+      // Deliberately slow, like the real client connecting to its service: the
+      // record must still arrive after the run settles and the tree is reaped.
+      fs.writeFileSync(path.join(clientDir, 'SkyComputerUseClient'), `#!/usr/bin/env node
+setTimeout(() => {
+  require('node:fs').appendFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+}, 300);
+`, { mode: 0o755 });
+      const previousCodexHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = codexHome;
+      const events: any[] = [];
+      let pid = -1;
+      let traceAtSettle = true;
+      try {
+        await codexBackend.run({
+          binPath: fakeCodexPath,
+          prompt: 'use computer use',
+          customArgs: [`--${scenario}`],
+          cwd: process.cwd(),
+          signal: new AbortController().signal,
+          timeoutMs: 5_000,
+          onEvent: event => {
+            events.push(event);
+            if (event.type === 'process-info') pid = Number(event.pid);
+          },
+        });
+        traceAtSettle = fs.existsSync(trace);
+        await expectProcessToExit(pid, 2_000);
+      } finally {
+        if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = previousCodexHome;
+        if (pid > 0) {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+      }
+      const readCalls = (): string[][] => fs.existsSync(trace)
+        ? fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+        : [];
+      return { events, traceAtSettle, readCalls };
+    }
+
+    it.each([
+      { scenario: 'computer-use', status: 'completed' },
+      { scenario: 'computer-use-interrupted', status: 'cancelled' },
+    ])('tells Computer Use the turn ended after a $status turn that used it', async ({ scenario, status }) => {
+      const { events, traceAtSettle, readCalls } = await runWithComputerUseClient(scenario);
+
+      expect(events.at(-1)).toMatchObject({ type: 'done', status, sessionId: 'fresh-thread' });
+      // The run settles without waiting for the client.
+      expect(traceAtSettle).toBe(false);
+      await vi.waitFor(() => expect(readCalls()).toHaveLength(1), { timeout: 3_000, interval: 50 });
+      await new Promise(resolve => setTimeout(resolve, 400));
+      const calls = readCalls();
+      expect(calls).toHaveLength(1);
+      const [command, payload, ...rest] = calls[0];
+      expect(command).toBe('turn-ended');
+      expect(rest).toEqual([]);
+      expect(JSON.parse(payload)).toEqual({
+        type: 'agent-turn-complete',
+        'thread-id': 'fresh-thread',
+        'turn-id': 'turn-1',
+        cwd: process.cwd(),
+      });
+    });
+
+    it('does not call Computer Use for a turn that only used other MCP tools', async () => {
+      const { events, readCalls } = await runWithComputerUseClient('orkas-tool-only');
+
+      expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+      expect(events.some(event => event.type === 'tool-event' && event.tool === 'orkas.library')).toBe(true);
+      await new Promise(resolve => setTimeout(resolve, 800));
+      expect(readCalls()).toEqual([]);
+    });
+  });
+
   it.each([
     {
       scenario: 'legacy-complete',
@@ -2124,6 +2328,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   it.each(['resume-hang', 'turn-start-hang'])('marks %s recovery safety from task submission, not its acknowledgement', async scenario => {
     const trace = path.join(tempDir, `${scenario}.json`);
     const events: any[] = [];
+    const checkpoint = vi.fn();
     const previous = process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS;
     process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS = '500';
     try {
@@ -2131,7 +2336,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         binPath: fakeCodexPath, prompt: 'current task', resumeSessionId: 'old-thread',
         resumeFallbackPrompt: 'bounded context and current task', cwd: tempDir,
         customArgs: [`--${scenario}`, '--trace', trace], signal: new AbortController().signal,
-        timeoutMs: 5000, onEvent: event => events.push(event),
+        timeoutMs: 5000, onSessionStarted: checkpoint, onEvent: event => events.push(event),
       });
       const requests = JSON.parse(fs.readFileSync(trace, 'utf8'));
       expect(requests.some((request: any) => request.method === 'turn/start')).toBe(scenario === 'turn-start-hang');
@@ -2141,6 +2346,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       expect(events.filter(event => event.type === 'done')).toEqual([
         expect.objectContaining({ status: 'failed', bootstrapTimeout: true, retrySafe: scenario === 'resume-hang' }),
       ]);
+      expect(checkpoint).not.toHaveBeenCalled();
+      expect(events.at(-1).sessionId).toBeUndefined();
       await expectProcessToExit(Number(events.find(event => event.type === 'process-info').pid));
     } finally {
       if (previous === undefined) delete process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS;
@@ -2281,3 +2488,48 @@ async function expectProcessToExit(pid: number, timeoutMs = 750): Promise<void> 
   }
   throw new Error(`Codex child process ${pid} is still alive after protocol failure`);
 }
+
+describe('CodexMcpCallsInProgress', () => {
+  const call = (id: string, server: string, tool: string, args: unknown) => ({ id, type: 'mcpToolCall', server, tool, arguments: args });
+
+  it('names the tool when every in-progress match on the server is the same tool', () => {
+    const calls = new CodexMcpCallsInProgress();
+    calls.start(call('a', 'orkas', 'library', { action: 'search', query: 'q' }));
+    calls.start(call('b', 'orkas', 'library', { query: 'q', action: 'search' }));
+    expect(calls.toolFor('orkas', { query: 'q', action: 'search' })).toBe('library');
+  });
+
+  it('leaves the tool unknown for different matching tools, other arguments or another server', () => {
+    const calls = new CodexMcpCallsInProgress();
+    calls.start(call('a', 'orkas', 'orkas_list_skills', {}));
+    calls.start(call('b', 'orkas', 'orkas_list_connector_tools', {}));
+    calls.start(call('c', 'github', 'search', { q: 'x' }));
+    expect(calls.toolFor('orkas', {})).toBeUndefined();
+    expect(calls.toolFor('orkas', { q: 'x' })).toBeUndefined();
+    expect(calls.toolFor('gitlab', { q: 'x' })).toBeUndefined();
+    expect(calls.toolFor('github', { q: 'x', extra: 1 })).toBeUndefined();
+    expect(calls.toolFor('github', { q: 'x' })).toBe('search');
+  });
+
+  it('forgets a finished call and ignores items without a server, tool or id', () => {
+    const calls = new CodexMcpCallsInProgress();
+    calls.start(call('a', 'orkas', 'orkas_list_skills', {}));
+    calls.start(call('b', 'orkas', 'orkas_list_connector_tools', {}));
+    calls.complete('b');
+    expect(calls.toolFor('orkas', {})).toBe('orkas_list_skills');
+    calls.complete('a');
+    calls.start(call('', 'orkas', 'x', {}));
+    calls.start(call('c', '', 'x', {}));
+    calls.start(call('d', 'orkas', '', {}));
+    expect(calls.toolFor('orkas', {})).toBeUndefined();
+  });
+
+  it('keeps only the newest 32 unfinished calls', () => {
+    const calls = new CodexMcpCallsInProgress();
+    calls.start(call('stale', 'orkas', 'orkas_list_skills', { n: -1 }));
+    for (let n = 0; n < 32; n += 1) calls.start(call(`c${n}`, 'orkas', 'library', { n }));
+    expect(calls.toolFor('orkas', { n: -1 })).toBeUndefined();
+    expect(calls.toolFor('orkas', { n: 0 })).toBe('library');
+    expect(calls.toolFor('orkas', { n: 31 })).toBe('library');
+  });
+});

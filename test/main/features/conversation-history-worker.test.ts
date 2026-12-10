@@ -96,6 +96,24 @@ it('lists file references from a large execution record within a smaller Worker 
   expect(fs.statSync(file).size).toBe(size);
 }, 20_000);
 
+it('continues past an empty output page and distinguishes an unreadable source', async () => {
+  const { historyRequest } = await import('../../../src/main/features/conversation-history-client');
+  type ProducedPathPage = import('../../../src/main/features/conversation-history-client').ProducedPathPage;
+  const sourceFile = path.join(root, 'delivery.jsonl');
+  const records = [{ ...row('original'), produced: ['original.md'] }, row('followup-1'), row('followup-2')];
+  fs.writeFileSync(sourceFile, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+  const command = { kind: 'produced-paths-page' as const, userId: 'user', sourceFile, limit: 2 };
+  const newest = await historyRequest<ProducedPathPage>(command);
+  expect(newest.records).toEqual([]);
+  expect(newest.nextCursor).toBeGreaterThan(0);
+  await expect(historyRequest<ProducedPathPage>({ ...command, before: newest.nextCursor })).resolves.toEqual({
+    records: [{ stored: ['original.md'], cited: [] }], nextCursor: null,
+  });
+  await expect(historyRequest({ ...command, before: newest.nextCursor }, performance.now() - 1))
+    .rejects.toThrow('Conversation history deadline exceeded');
+  await expect(historyRequest({ ...command, sourceFile: root })).rejects.toThrow('Conversation history operation failed');
+});
+
 it('lets other conversations finish while one source waits, with only two active history owners', async () => {
   const client = await import('../../../src/main/features/conversation-history-client');
   const cache = await import('../../../src/main/features/conversation_history_cache');

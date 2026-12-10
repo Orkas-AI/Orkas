@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { commandSessionWait, continueCommandSession, inspectCommandRead, resetCommandSessionsForTest, runningCommandSessions, stopCommandSessionsForHostExit, withCommandWaitProgress } from "./command-sessions.js";
+import { commandSessionWait, continueCommandSession, inspectCommandRead, PROCESS_INPUT_MAX_CHARS, resetCommandSessionsForTest, runningCommandSessions, stopCommandSessionsForHostExit, withCommandWaitProgress } from "./command-sessions.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -52,7 +52,6 @@ interface ProcessSession {
 const PROCESS_OUTPUT_BUFFER_CHARS = 1_000_000;
 const PROCESS_READ_DEFAULT_CHARS = 32_000;
 const PROCESS_READ_MAX_CHARS = 64_000;
-const PROCESS_INPUT_MAX_CHARS = 64_000;
 const PROCESS_COMMAND_PREVIEW_CHARS = 800;
 const PROCESS_DEFAULT_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const PROCESS_MIN_LIFETIME_MS = 60_000;
@@ -209,9 +208,11 @@ function readPayload(session: ProcessSession, cursorValue: unknown, maxCharsValu
   const nextCursor = effectiveCursor + output.length;
   return {
     session_id: session.id,
+    status: session.status,
+    evidence_scope: "command_session",
+    ...(session.status !== "running" ? { exit_code: session.exitCode ?? null } : {}),
     command: commandPreview(session.command),
     cwd: session.cwd,
-    status: session.status,
     created_at: new Date(session.createdAt).toISOString(),
     updated_at: new Date(session.updatedAt).toISOString(),
     output,
@@ -221,7 +222,6 @@ function readPayload(session: ProcessSession, cursorValue: unknown, maxCharsValu
     output_end: session.outputEnd,
     truncated_before_cursor: cursor < session.outputStart,
     has_more: nextCursor < session.outputEnd,
-    ...(session.status !== "running" ? { exit_code: session.exitCode ?? null } : {}),
     ...(session.signal ? { signal: session.signal } : {}),
     ...(session.error ? { error: session.error } : {}),
   };
@@ -544,7 +544,7 @@ export const processWriteTool: AgentTool = defineTool({
     const chars = String(input.chars ?? "");
     if (chars.length > PROCESS_INPUT_MAX_CHARS) {
       return {
-        content: `E_BAD_INPUT: chars exceeds ${PROCESS_INPUT_MAX_CHARS} characters`,
+        content: `E_BAD_INPUT: chars exceeds ${PROCESS_INPUT_MAX_CHARS} UTF-16 code units`,
         isError: true,
       };
     }
@@ -646,7 +646,7 @@ export const processSessionTool: AgentTool = defineTool({
       yield_time_ms: { type: "integer", minimum: 0, maximum: 600000, default: 10000, description: "Read only. Maximum 30000 for output, 600000 for exit. Zero polls immediately; does not change the command's total timeout." },
       cursor: { type: "number", description: "Read only. Previous next_cursor." },
       max_chars: { type: "number", description: "Read only. Default 32000; maximum 64000." },
-      chars: { type: "string", description: "Write only. Known non-secret characters for stdin." },
+      chars: { type: "string", maxLength: PROCESS_INPUT_MAX_CHARS, description: `Write only. Non-secret stdin, up to ${PROCESS_INPUT_MAX_CHARS} UTF-16 code units.` },
       add_newline: { type: "boolean", description: "Write only. Append a newline; default false." },
     },
     required: ["action", "session_id"],

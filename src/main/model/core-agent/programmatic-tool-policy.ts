@@ -30,6 +30,9 @@ export function createProgrammaticToolPolicy(
     isEligible(name) {
       return !!getToolCatalogEntry(name)?.programmatic;
     },
+    eligibilityMode(name) {
+      return getToolCatalogEntry(name)?.programmatic?.mode;
+    },
     async authorize(name, input, ctx) {
       const access = getToolCatalogEntry(name)?.programmatic;
       if (!access) return deny(

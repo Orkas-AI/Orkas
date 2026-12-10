@@ -56,7 +56,7 @@ function createHarness(viewport = 1800, saved?: string) {
     storageKey: 'orkas.own.width',
     defaultWidth: (available: number) => available * 0.66,
   });
-  return { panel, attributes, storage, dispatch, secondPanel, second, ownPanel, resize: (width: number) => {
+  return { panel, attributes, storage, dispatch, secondPanel, second, ownPanel, info: (window as any).ConversationInfo, resize: (width: number) => {
     window.innerWidth = width;
     windowListeners.get('resize')!();
   } };
@@ -128,6 +128,39 @@ describe('conversation info resizing', () => {
     harness.second.apply();
     expect(harness.secondPanel.style.width).toBe('800px');
     expect(harness.secondPanel.style.flexBasis).toBe('800px');
+  });
+
+  // 2026-11-27: the Browser tab was unreadably narrow at the shared 30% default.
+  it('gives the Browser tab half of the chat area while other tabs keep their width', () => {
+    const harness = createHarness();
+    expect(harness.panel.style.width).toBe('540px');
+    harness.info.openAndSetTab('browser');
+    expect(harness.panel.style.width).toBe('760px');
+    harness.info.openAndSetTab('files');
+    expect(harness.panel.style.width).toBe('540px');
+    expect(harness.storage.size).toBe(0);
+    // It still leaves the conversation its room in a small window.
+    harness.info.openAndSetTab('browser');
+    harness.resize(1280);
+    expect(harness.panel.style.width).toBe('500px');
+  });
+
+  it('remembers a dragged Browser width separately from the shared panel width', () => {
+    const harness = createHarness(1800, '450');
+    harness.info.openAndSetTab('browser');
+    expect(harness.panel.style.width).toBe('760px');
+    harness.dispatch('pointerdown', { button: 0, pointerId: 1 });
+    harness.dispatch('pointermove', { clientX: 900 });
+    harness.dispatch('pointerup');
+    expect(harness.panel.style.width).toBe('900px');
+    expect(harness.storage.get('orkas.conversationInfo.browserWidth')).toBe('900');
+    expect(harness.storage.get(storageKey)).toBe('450');
+    harness.info.openAndSetTab('attachments');
+    expect(harness.panel.style.width).toBe('450px');
+    const reloaded = createHarness(1800, '450');
+    reloaded.storage.set('orkas.conversationInfo.browserWidth', '900');
+    reloaded.info.openAndSetTab('browser');
+    expect(reloaded.panel.style.width).toBe('900px');
   });
 
   it('resizes from the displayed default using the keyboard and ignores IME input', () => {

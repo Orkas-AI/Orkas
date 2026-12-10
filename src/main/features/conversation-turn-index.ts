@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as readline from 'node:readline';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { userConversationTurnIndexPath } from '../paths';
 import { readJson, writeJson } from '../storage';
 import { createLogger } from '../logger';
@@ -351,23 +352,17 @@ async function _buildConversationTurnIndex(
   projectIdHint?: string | null,
 ): Promise<ConversationTurnIndexFile> {
   const startedAt = Date.now();
-  // A sync pull or live append can move the source while the lazy legacy scan
-  // is running. Retry once so the atomically-published index describes one
-  // coherent file revision rather than a mixed snapshot.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  // Give an arriving page of messages time to finish writing before retrying
+  // the scan. Only a coherent file revision can replace the persisted index.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt) await delay(attempt * 20);
     const sourceBefore = await _conversationTurnSource(file, projectIdHint);
     const scan = await _scanConversationTurnIndex(file);
     const sourceAfter = await _conversationTurnSource(file, projectIdHint);
-    if (!_sameConversationTurnSource(sourceBefore, sourceAfter)) {
-      if (attempt === 0) continue;
-      throw new Error('conversation turn index source did not stabilize');
-    }
+    if (!_sameConversationTurnSource(sourceBefore, sourceAfter)) continue;
     const tail = await _conversationTurnTailFingerprint(file, sourceAfter.size);
     const sourceVerified = await _conversationTurnSource(file, projectIdHint);
-    if (!_sameConversationTurnSource(sourceAfter, sourceVerified)) {
-      if (attempt === 0) continue;
-      throw new Error('conversation turn index source did not stabilize');
-    }
+    if (!_sameConversationTurnSource(sourceAfter, sourceVerified)) continue;
     const index: ConversationTurnIndexFile = {
       version: CONVERSATION_TURN_INDEX_VERSION,
       source: sourceVerified,

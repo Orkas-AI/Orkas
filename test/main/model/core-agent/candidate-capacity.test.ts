@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AgentRunner, createConfig, createPiProvider, ProviderRegistry, Session, PersistentSession,
+import { AgentRunner, createConfig, createPiProvider, defineTool, estimateCompletionRequestInputTokens, ProviderRegistry, Session, PersistentSession,
   type CompletionParams, type CompletionResult, type LLMProvider, type StreamEvent } from '#core-agent';
 import { createRotatingProvider, type RotatingCandidate } from '../../../../src/main/model/core-agent/rotating-provider';
 import { mapCoreAgentEvents } from '../../../../src/main/model/core-agent/event-mapper';
@@ -36,6 +36,126 @@ async function collect<T>(stream: AsyncIterable<T>): Promise<T[]> {
 // transport only; the real SDK wire is the independent input-preservation oracle.
 describe('candidate request capacity', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('anchors usage to the images the selected candidate actually received', async () => {
+    const capture = (size: number) => {
+      const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000000000000000806000000', 'hex');
+      png.writeUInt32BE(size, 16);
+      png.writeUInt32BE(size, 20);
+      return { mediaType: 'image/png', data: png.toString('base64') };
+    };
+    const large = capture(4096);
+    const small = capture(1024);
+    const imagePolicy = 'openai-auto-original';
+    const calls: CompletionParams[] = [];
+    const outputs = [
+      { name: 'capture_large', content: 'Full capture', images: [large] },
+      { name: 'capture_small', content: 'Detail capture', images: [small] },
+      { name: 'read_caption', content: 'Caption for the detail' },
+    ];
+    const tools = outputs.map(({ name, ...output }) => defineTool({
+      name, description: name, inputSchema: { type: 'object' }, async execute() { return output; },
+    }));
+    const upstream: LLMProvider = { ...success([]), async *stream(request) {
+      const step = calls.length;
+      calls.push(request);
+      const inputTokens = estimateCompletionRequestInputTokens(request, imagePolicy);
+      const outputTokens = 9;
+      const tool = outputs[step];
+      yield { type: 'message_end', ...result, model: 'vision',
+        usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+        ...(tool ? { content: [{ type: 'tool_use', id: String(step), name: tool.name, input: {} }],
+          stopReason: 'tool_use' } : {}),
+      };
+    } };
+    const providers = new ProviderRegistry();
+    providers.registerFactory('fixture', () => createRotatingProvider({ providerId: 'fixture', candidates: [
+      { ...candidate('vision', 128_000, 8192, upstream), maxInputImages: 1, imageInputPolicy: imagePolicy },
+    ] }));
+    const runner = new AgentRunner({ providers, tools, config: createConfig({
+      agent: { defaultProvider: 'fixture', defaultModel: 'vision' }, evolution: { enabled: false },
+    }) });
+    expect((await runner.run({ message: 'Review the captures and caption.' })).text).toBe('done');
+    expect(calls).toHaveLength(4);
+    const imagesIn = (request: CompletionParams) => request.messages.flatMap(message => message.content)
+      .flatMap(block => block.type === 'tool_result' ? block.images ?? [] : []);
+    expect(imagesIn(calls[1])).toMatchObject([large]);
+    expect(imagesIn(calls[2])).toMatchObject([small]);
+    expect(imagesIn(calls[3])).toMatchObject([small]);
+    const noticesIn = (request: CompletionParams) => request.messages.filter(message => message.role === 'developer')
+      .flatMap(message => message.content).map(block => block.type === 'text' ? block.text : '').join('\n');
+    expect(noticesIn(calls[2])).toContain('omitted_images="1"');
+    expect(noticesIn(calls[3])).not.toContain('omitted_images=');
+    const finalBudget = calls[3].requestMetadata?.contextBudgetDiagnostics;
+    expect(finalBudget?.estimate_source).toBe('anchored');
+    expect(Math.abs(Number(finalBudget?.estimated_input_tokens)
+      - estimateCompletionRequestInputTokens(calls[3], imagePolicy))).toBeLessThan(100);
+  });
+
+  it('admits a candidate using an already priced image measurement once', async () => {
+    const calls: CompletionParams[] = [];
+    const entry = { ...candidate('vision', 32_000, 8_192, success(calls)), imageInputPolicy: 'openai-auto-original' as const };
+    const provider = createRotatingProvider({ providerId: 'fixture', candidates: [entry] });
+    const data = Buffer.from('89504e470d0a1a0a0000000d4948445200000800000008000806000000', 'hex').toString('base64');
+    const messages: CompletionParams['messages'] = [{ role: 'user', content: [{ type: 'image', mediaType: 'image/png', data }] }];
+    const budget = provider.contextBudget?.();
+    await collect(provider.stream({ model: entry.modelId, messages, requestTokenEstimate: {
+      model: entry.modelId, messages, source: 'estimated', tokens: 18_000, budget,
+    } }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].requestMetadata?.contextBudgetDiagnostics).toMatchObject({ estimated_input_tokens: 18_000 });
+  });
+
+  it('estimates the full fallback request afresh when the prepared candidate cannot fit it', async () => {
+    const small = { ...candidate('vision', 32_000, 8_192, success([])), imageInputPolicy: 'openai-auto-original' as const };
+    const calls: CompletionParams[] = [];
+    const fallback = candidate('other', 32_000, 8_192, success(calls));
+    const provider = createRotatingProvider({ providerId: 'fixture', candidates: [small, fallback] });
+    const data = Buffer.from('89504e470d0a1a0a0000000d4948445200001000000010000806000000', 'hex').toString('base64');
+    const messages: CompletionParams['messages'] = [{ role: 'user', content: [{ type: 'image', mediaType: 'image/png', data }] }];
+    const budget = provider.contextBudget?.();
+    await collect(provider.stream({ model: small.modelId, messages, requestTokenEstimate: {
+      model: small.modelId, messages, source: 'anchored', tokens: 30_000, budget,
+    }, requestMetadata: { contextBudgetDiagnostics: { estimate_source: 'anchored', estimated_input_tokens: 30_000 } } }));
+    expect(small.build).not.toHaveBeenCalled();
+    expect(calls.map(call => call.messages)).toEqual([messages]);
+    const diagnostics = calls[0].requestMetadata?.contextBudgetDiagnostics;
+    expect(diagnostics).toMatchObject({ estimate_source: 'estimated' });
+    expect(diagnostics?.estimated_input_tokens).toBeGreaterThanOrEqual(1_600);
+    expect(diagnostics?.estimated_input_tokens).toBeLessThan(2_000);
+  });
+
+  it('keeps the original image on an eligible route when OpenAI auto detail cannot admit it', async () => {
+    const directCalls: CompletionParams[] = [];
+    const fallbackCalls: CompletionParams[] = [];
+    const direct = { ...candidate('gpt-5.6-sol', 120_000, 8_192, success(directCalls)),
+      providerId: 'openai', imageInputPolicy: 'openai-auto-original' as const };
+    const fallback = candidate('other-vision', 64_000, 8_192, success(fallbackCalls));
+    const provider = createRotatingProvider({ providerId: 'openai', candidates: [direct, fallback] });
+    const header = Buffer.from('89504e470d0a1a0a0000000d4948445200001770000017700806000000', 'hex');
+    const image = { type: 'image' as const, mediaType: 'image/png' as const, data: header.toString('base64') };
+    const params: CompletionParams = { model: direct.modelId, messages: [{ role: 'user', content: [image] }] };
+    await collect(provider.stream(params));
+    expect(directCalls).toHaveLength(0);
+    expect(fallbackCalls.map(call => call.messages)).toEqual([params.messages]);
+  });
+
+  it('prices deferred images against the widest usable vision route without constructing a provider', () => {
+    const fixture = success([]);
+    const primary = candidate('primary', 32_000, 8_192, fixture);
+    const widerVision = candidate('vision', 80_000, 8_192, fixture);
+    const largerReservation = candidate('large-output', 120_000, 60_000, fixture);
+    const textOnly = { ...candidate('text-only', 200_000, 8_192, fixture), maxInputImages: 0 };
+    const candidates = [primary, largerReservation, textOnly, widerVision];
+    const provider = createRotatingProvider({ providerId: 'fixture', candidates });
+    expect(provider.contextBudget?.('next')?.model).toBe('primary');
+    expect(provider.contextBudget?.('image')).toMatchObject({ model: 'vision', contextWindow: 80_000, maxOutputTokens: 8_192 });
+
+    const unknown = { ...candidate('unknown', 32_000, 8_192, fixture), contextWindow: undefined };
+    const unpriced = createRotatingProvider({ providerId: 'fixture', candidates: [...candidates, unknown] });
+    expect(unpriced.contextBudget?.('image')).toBeUndefined();
+    for (const entry of [...candidates, unknown]) expect(entry.build).not.toHaveBeenCalled();
+  });
 
   it.each(['stream', 'complete'] as const)('honors the exact safe-input boundary and leaves a rejected candidate usable in %s', async mode => {
     const calls: CompletionParams[] = [];
@@ -431,6 +551,107 @@ describe('candidate request capacity', () => {
       }
     });
 
+  it.each([
+    { scenario: 'reasoning stops', firstText: false, complete: false, cancel: false, endAt: 100_000 },
+    { scenario: 'reasoning continues after text', firstText: true, complete: false, cancel: false, endAt: 85_000 },
+    { scenario: 'summary completes', firstText: false, complete: true, cancel: false, endAt: 80_000 },
+    { scenario: 'user cancels', firstText: false, complete: false, cancel: true, endAt: 30_000 },
+  ])('keeps the main task and its receipts consistent when a checkpoint $scenario', async (
+    { firstText, complete, cancel, endAt },
+  ) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'checkpoint-idle-'));
+    const sessionFile = path.join(directory, 'task.jsonl');
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      const session = new PersistentSession({ sessionFile });
+      const instruction = 'Continue reviewing the evidence.';
+      const summary = 'The first four evidence groups have been reviewed.';
+      const receipts = Array.from({ length: 5 }, (_, index) => `Evidence group ${index}: ` + 'evidence '.repeat(12_000));
+      session.beginUserTurn([{ type: 'text', text: instruction }]);
+      for (const [index, receipt] of receipts.entries()) {
+        const id = `read-${index}`;
+        session.addAssistantMessage([{ type: 'tool_use', name: 'read', id, input: {} }]);
+        session.addToolResult(id, receipt);
+      }
+      const mainCalls: CompletionParams[] = [];
+      const upstream = success(mainCalls);
+      const mainStream = upstream.stream;
+      let summarySignal: AbortSignal | undefined;
+      upstream.stream = async function* (params) {
+        if (params.requestMetadata?.outputLimitSource !== 'provider_default') {
+          yield* mainStream(params);
+          return;
+        }
+        summarySignal = params.signal!;
+        yield { type: 'message_start' };
+        yield { type: 'thinking_delta', chars: 8, text: 'Checking' };
+        if (!cancel) {
+          await new Promise<void>(resolve => setTimeout(resolve, 25_000));
+          if (firstText) yield { type: 'text_delta', text: 'Partial checkpoint.' };
+          await new Promise<void>(resolve => setTimeout(resolve, 15_000));
+          yield { type: 'thinking_delta', chars: 7 };
+          await new Promise<void>(resolve => setTimeout(resolve, 30_000));
+          yield { type: 'thinking_delta', chars: 0 };
+          yield { type: 'thinking_delta', chars: 3, text: '   ' };
+          yield { type: 'text_delta', text: '   ' };
+          if (complete) {
+            await new Promise<void>(resolve => setTimeout(resolve, 10_000));
+            yield { type: 'text_delta', text: summary };
+            yield { type: 'message_end', ...result, content: [{ type: 'text', text: summary }] };
+            return;
+          }
+        }
+        await new Promise<void>(resolve => {
+          if (params.signal!.aborted) resolve();
+          else params.signal!.addEventListener('abort', () => resolve(), { once: true });
+        });
+      };
+      const providers = new ProviderRegistry();
+      providers.registerFactory('fixture', () => createRotatingProvider({ providerId: 'fixture', networkRetryAttempts: 0,
+        candidates: [candidate('review', 200_000, 4096, upstream)] }));
+      const runner = new AgentRunner({ session, providers, tools: [], idleNow: Date.now, config: createConfig({
+        agent: { defaultProvider: 'fixture', defaultModel: 'review', maxRetries: 0 }, evolution: { enabled: false },
+        models: { catalog: { review: { provider: 'fixture', model: 'review', contextWindow: 200_000, maxOutputTokens: 4096 } } },
+      }) });
+      const running = collect(runner.runStream({ message: instruction, resumeActiveTurn: true, signal: controller.signal }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(summarySignal).toBeDefined();
+      await vi.advanceTimersByTimeAsync(endAt - 1);
+      expect(summarySignal?.aborted).toBe(false);
+      expect(mainCalls).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      if (cancel) controller.abort();
+      if (!complete) {
+        expect(summarySignal?.aborted).toBe(true);
+        if (!cancel) expect(summarySignal?.reason).toMatchObject({ code: 'CONTEXT_COMPACTION_IDLE_TIMEOUT' });
+      }
+      const events = await running;
+      const terminal = events.filter(event => event.type === 'done');
+      expect(terminal).toHaveLength(1);
+      expect(events.some(event => event.type === 'tool_start')).toBe(false);
+      expect(events.filter(event => event.type === 'compaction')).toHaveLength(complete ? 1 : 0);
+      if (cancel) {
+        expect(terminal[0].result.meta.error?.code).toBe('ABORT_ERR');
+        expect(mainCalls).toHaveLength(0);
+      } else {
+        expect(terminal[0].result).toMatchObject({ text: 'done' });
+        expect(terminal[0].result.meta.error).toBeUndefined();
+        expect(mainCalls).toHaveLength(1);
+        const input = JSON.stringify(mainCalls[0].messages);
+        expect(input.includes(receipts[4]), 'latest tool receipt reaches the main request').toBe(true);
+        if (complete) expect(input).toContain(summary);
+        else expect(receipts.every(receipt => input.includes(receipt)), 'every original receipt reaches the main request').toBe(true);
+      }
+      const rawHistory = JSON.stringify(new PersistentSession({ sessionFile }).getMessages());
+      expect(receipts.every(receipt => rawHistory.includes(receipt)), 'all receipts survive reopening').toBe(true);
+    } finally {
+      controller.abort();
+      vi.useRealTimers();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('does not underprice an unchanged request whose completed provider usage exceeds the local estimate', async () => {
     const calls: CompletionParams[] = [];
     const small = candidate('small', 32000, 1024, success([]));
@@ -462,5 +683,42 @@ describe('candidate request capacity', () => {
       model: 'small', signal: controller.signal, messages: [],
     }))).rejects.toMatchObject({ name: 'AbortError' });
     expect(entry.build).not.toHaveBeenCalled();
+  });
+});
+
+// Managed errors and errors without a provider HTTP response use localized copy.
+describe('terminal context overflow copy', () => {
+  async function visibleText(error: Record<string, unknown>, provider = 'custom') {
+    const { t } = await import('../../../../src/main/i18n');
+    async function* events(): AsyncGenerator<any> {
+      yield { type: 'done', result: { text: '', meta: { provider, error } } };
+    }
+    const mapped: any[] = [];
+    for await (const event of mapCoreAgentEvents(events(), { nowMs: () => 0, failureTrackingScope: {} })) mapped.push(event);
+    const failure = mapped.find((event) => event.type === 'error');
+    return { failure, t };
+  }
+
+  it('shows the HTTP status and upstream detail for a custom endpoint after a recovery fold', async () => {
+    const detail = 'Prompt is too long: 32916 tokens > 32768 maximum context length';
+    const { failure } = await visibleText({ kind: 'context_overflow', code: 'CONTEXT_OVERFLOW',
+      statusCode: 400, message: `custom context overflow: 400: ${JSON.stringify({ message: detail })} (a recovery pass already folded this request's droppable context)` });
+    expect(failure).toMatchObject({ text: 'Custom · HTTP 400', detail: expect.stringContaining(detail),
+      providerResponse: true, failureKind: 'model', failureCode: 'context_overflow' });
+  });
+
+  it.each(['custom', 'openai'])('names the model window when %s has no upstream HTTP status', async provider => {
+    const { failure, t } = await visibleText({ kind: 'context_overflow', code: 'CONTEXT_OVERFLOW',
+      message: "This model's maximum context length is 16384 tokens." }, provider);
+    expect(failure.text).toBe(t('errors.model_context_window_too_small'));
+    expect(failure.text).not.toContain('maximum context length');
+    expect(failure).toMatchObject({ failureKind: 'model', failureCode: 'context_overflow' });
+  });
+
+  it('keeps the host admission copy and leaves other failures alone', async () => {
+    const admission = await visibleText({ kind: 'context_overflow', code: 'CONTEXT_CAPACITY_INSUFFICIENT', message: 'admission' }, 'custom');
+    expect(admission.failure.text).toBe(admission.t('errors.model_context_capacity_insufficient'));
+    const rejected = await visibleText({ kind: 'provider_error', message: '400 bad request', statusCode: 400 });
+    expect(rejected.failure.text).not.toBe(rejected.t('errors.model_context_window_too_small'));
   });
 });

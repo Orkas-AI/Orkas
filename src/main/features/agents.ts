@@ -26,7 +26,7 @@ import {
   userAgentsDir, userSkillsDir, userAgentChatDir, userSessionFile,
   agentDir, agentDefinitionFile, agentRuntimeStatsFile,
   userMarketplaceAgentsDir, userMarketplaceAgentDir, userMarketplaceSkillsDir,
-  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile,
+  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile, packagedBuiltinMarketplaceAgentsDir,
 } from '../paths';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
 import { evictSession } from '../model/core-agent/session-store';
@@ -54,6 +54,7 @@ import {
   type LocalCliPermissionPolicy,
   type LocalCliType,
 } from './local_agents/registry';
+import { updateHermesProfileArgs } from './local_agents/hermes-profile';
 import {
   appendEditChatCommentaryProcessItem,
   ensureEditChatRuntimeProcessItem,
@@ -1151,10 +1152,13 @@ function _normalizeRuntime(raw: unknown): AgentRuntime | null {
       && permissionPolicy !== localCliDefaultPermissionPolicy(cli)) {
     out.permission_policy = permissionPolicy;
   }
-  if (Array.isArray(r.custom_args)) {
-    const args = r.custom_args.filter((s): s is string => typeof s === 'string');
-    if (args.length) out.custom_args = args;
-  }
+  const args = Array.isArray(r.custom_args)
+    ? r.custom_args.filter((s): s is string => typeof s === 'string')
+    : [];
+  const customArgs = cli === 'hermes' && typeof r.hermes_profile === 'string'
+    ? updateHermesProfileArgs(args, r.hermes_profile)
+    : args;
+  if (customArgs.length) out.custom_args = customArgs;
   return out;
 }
 
@@ -1202,7 +1206,7 @@ export interface AgentCliProjectDirInfo {
   mode: 'workspace' | 'custom';
   /** Display path. For a missing custom dir this remains the selected path. */
   path: string;
-  /** Actual cwd used by dispatch. Falls back to workspace when a custom dir vanished. */
+  /** Directory for CLI option discovery; uses the workspace if the custom path is unavailable. */
   effective_path: string;
   workspace_path: string;
   custom_path?: string;
@@ -1213,12 +1217,19 @@ function _emptyAgentRuntimeConfig(): AgentRuntimeLocalConfig {
   return { version: 2, project_dirs: {}, resolved_models: {} };
 }
 
-function _readAgentRuntimeConfig(uid: string): AgentRuntimeLocalConfig {
+// This device-local file is owned by this module. Publish in-memory changes
+// only after the atomic save so a failed setting change never affects a run.
+const agentRuntimeConfigs = new Map<string, AgentRuntimeLocalConfig>();
+
+function _readAgentRuntimeConfig(uid: string, strict = true): AgentRuntimeLocalConfig {
   const file = userAgentRuntimeConfigFile(uid);
+  const cached = agentRuntimeConfigs.get(file);
+  if (cached) return cached;
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid Agent runtime settings');
     const out = _emptyAgentRuntimeConfig();
-    const dirs = raw && typeof raw === 'object' ? (raw as any).project_dirs : null;
+    const dirs = raw.project_dirs;
     if (dirs && typeof dirs === 'object') {
       for (const [agentId, entry] of Object.entries(dirs)) {
         if (!safeId(agentId) || !entry || typeof entry !== 'object') continue;
@@ -1230,7 +1241,7 @@ function _readAgentRuntimeConfig(uid: string): AgentRuntimeLocalConfig {
         };
       }
     }
-    const resolvedModels = raw && typeof raw === 'object' ? (raw as any).resolved_models : null;
+    const resolvedModels = raw.resolved_models;
     if (resolvedModels && typeof resolvedModels === 'object') {
       for (const [agentId, entry] of Object.entries(resolvedModels)) {
         if (!safeId(agentId) || !entry || typeof entry !== 'object') continue;
@@ -1252,9 +1263,16 @@ function _readAgentRuntimeConfig(uid: string): AgentRuntimeLocalConfig {
         };
       }
     }
+    agentRuntimeConfigs.set(file, out);
     return out;
-  } catch {
-    return _emptyAgentRuntimeConfig();
+  } catch (error) {
+    const empty = _emptyAgentRuntimeConfig();
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      agentRuntimeConfigs.set(file, empty);
+    } else if (strict) {
+      throw new Error(t('errors.cli_directory_storage'));
+    }
+    return empty;
   }
 }
 
@@ -1264,13 +1282,15 @@ function _writeAgentRuntimeConfig(uid: string, cfg: AgentRuntimeLocalConfig): vo
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf8');
   fs.renameSync(tmp, file);
+  agentRuntimeConfigs.set(file, cfg);
 }
 
 function _deleteAgentRuntimeConfigEntry(uid: string, agentId: string): void {
-  const cfg = _readAgentRuntimeConfig(uid);
-  const hasProjectDir = Object.prototype.hasOwnProperty.call(cfg.project_dirs, agentId);
-  const hasResolvedModel = Object.prototype.hasOwnProperty.call(cfg.resolved_models, agentId);
+  const current = _readAgentRuntimeConfig(uid);
+  const hasProjectDir = Object.prototype.hasOwnProperty.call(current.project_dirs, agentId);
+  const hasResolvedModel = Object.prototype.hasOwnProperty.call(current.resolved_models, agentId);
   if (!hasProjectDir && !hasResolvedModel) return;
+  const cfg = { ...current, project_dirs: { ...current.project_dirs }, resolved_models: { ...current.resolved_models } };
   delete cfg.project_dirs[agentId];
   delete cfg.resolved_models[agentId];
   _writeAgentRuntimeConfig(uid, cfg);
@@ -1284,7 +1304,7 @@ export function getAgentCliResolvedModelInfo(
   agentId: string,
 ): AgentCliResolvedModelInfo | null {
   if (!safeId(agentId)) return null;
-  return _readAgentRuntimeConfig(userId).resolved_models[agentId] || null;
+  return _readAgentRuntimeConfig(userId, false).resolved_models[agentId] || null;
 }
 
 export function recordAgentCliResolvedModel(
@@ -1304,8 +1324,7 @@ export function recordAgentCliResolvedModel(
     updated_at: nowIso(),
   };
   const cfg = _readAgentRuntimeConfig(userId);
-  cfg.resolved_models[agentId] = observation;
-  _writeAgentRuntimeConfig(userId, cfg);
+  _writeAgentRuntimeConfig(userId, { ...cfg, resolved_models: { ...cfg.resolved_models, [agentId]: observation } });
   return observation;
 }
 
@@ -1314,10 +1333,13 @@ function _dirExists(dirPath: string): boolean {
   catch { return false; }
 }
 
-/** Resolve the per-agent project directory shown on the detail page and
- *  used to initialise each conversation's coding cwd. Stored overrides are
- *  local-only because absolute paths are machine-specific. Missing config =
- *  effective workspace for the conversation/project scope. */
+/** The selected path, without the display API's workspace fallback or stat. */
+export function getConfiguredAgentCliProjectDir(userId: string, agentId: string): string | undefined {
+  const dirs = _readAgentRuntimeConfig(userId).project_dirs;
+  return Object.hasOwn(dirs, agentId) ? dirs[agentId].path : undefined;
+}
+
+/** Resolve the project directory and availability shown on the Agent detail page. */
 export function getCliProjectDirInfoForAgent(
   userId: string,
   agent: Pick<Agent, 'agent_id' | 'runtime'>,
@@ -1326,8 +1348,7 @@ export function getCliProjectDirInfoForAgent(
   const workspacePath = getWorkspacePath(userId, projectId);
   const cli = agent.runtime?.kind === 'cli' ? agent.runtime.cli : '';
   const isCoding = cliIsCodingAgent(cli);
-  const entry = isCoding ? _readAgentRuntimeConfig(userId).project_dirs[agent.agent_id] : undefined;
-  const customPath = entry?.path ? path.resolve(entry.path) : '';
+  const customPath = isCoding ? getConfiguredAgentCliProjectDir(userId, agent.agent_id) : undefined;
   const customExists = !!customPath && _dirExists(customPath);
   return {
     agent_id: agent.agent_id,
@@ -1369,7 +1390,8 @@ export async function setAgentCliProjectDir(
     throw err;
   }
 
-  const cfg = _readAgentRuntimeConfig(userId);
+  const current = _readAgentRuntimeConfig(userId);
+  const cfg = { ...current, project_dirs: { ...current.project_dirs } };
   const trimmed = String(dirPath || '').trim();
   if (!trimmed) {
     delete cfg.project_dirs[agentId];
@@ -1661,6 +1683,33 @@ export async function listAgentSearchListings(): Promise<AgentSearchListing[]> {
   }));
 }
 
+/** Read only definitions, with explicit account ownership and no enrichment or enabled-state writes. */
+export async function listLocalCliAgentsForUser(userId: string): Promise<Partial<Record<LocalCliType, Agent>>> {
+  const found: Partial<Record<LocalCliType, Agent>> = {};
+  for (const [source, dir] of [['marketplace', userMarketplaceAgentsDir(userId)], ['custom', userAgentsDir(userId)]] as const) {
+    const entries = await fsp.readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw _catalogReadFailure(source, 'enumerate', error);
+    });
+    for (const entry of entries.filter(e => e.isDirectory() && !e.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name))) {
+      let raw: AgentRaw;
+      try { raw = await readJson<AgentRaw>(path.join(dir, entry.name, 'agent.json'), { strict: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        // Same boundary as the catalog: an unreadable definition is skipped, not a blocker.
+        _warnCatalogReadFailure(source, 'definition', error);
+        continue;
+      }
+      const agent = normalizeAgent(raw, source);
+      if (agent && agent.runtime?.kind === 'cli'
+          && LOCAL_CLI_TYPES.includes(agent.runtime.cli as LocalCliType) && !found[agent.runtime.cli]) {
+        found[agent.runtime.cli] = agent;
+      }
+    }
+  }
+  return found;
+}
+
 export async function listAgents(): Promise<Agent[]> {
   const specs = await _listAgentSpecs();
   // Overlay per-user enabled overrides outside the cache so toggles take
@@ -1700,6 +1749,22 @@ export async function getAgent(agentId: string | null | undefined): Promise<Agen
         );
       }
     } catch { /* ignore */ }
+  }
+  return null;
+}
+
+/** Read the author's runtime without enriching the definition or consulting
+ * enabled state. Bundled specs also cover history before account seeding. */
+export async function readAgentRuntimeKindForHistory(userId: string, agentId: string): Promise<AgentRuntime['kind'] | null> {
+  if (!safeId(agentId)) return null;
+  const files = [
+    path.join(userMarketplaceAgentDir(userId, agentId), 'agent.json'),
+    agentDefinitionFile(userId, agentId),
+    path.join(packagedBuiltinMarketplaceAgentsDir(), agentId, 'agent.json'),
+  ];
+  for (const file of files) {
+    const data = await readJson<AgentRaw>(file);
+    if (data?.agent_id === agentId) return _normalizeRuntime(data.runtime)?.kind ?? 'in_process';
   }
   return null;
 }

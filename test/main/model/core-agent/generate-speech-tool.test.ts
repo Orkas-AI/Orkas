@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { TtsParams } from '../../../../src/main/features/tts';
 
 const speechMock = vi.hoisted(() => ({
   generateSpeech: vi.fn(),
@@ -27,7 +28,16 @@ vi.mock('../../../../src/main/features/tts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../src/main/features/tts')>();
   return {
     hasConfiguredTtsProvider: () => true,
-    generateSpeech: speechMock.generateSpeech,
+    generateSpeech: async (input: TtsParams) => {
+      const selected = await speechMock.resolveTtsSelection({
+        routeRef: input.routeRef, voiceRef: input.voiceRef, legacyVoice: input.voice, language: input.language,
+      });
+      if (!selected.ok) return selected;
+      const reason = input.checkNarrationTiming?.(selected.selection);
+      if (reason) return { ok: false, errorCode: 'E_TTS_TEXT_TOO_LONG', message: reason,
+        requestDisposition: 'rejected_preflight', chargeStatus: 'not_charged', retryPolicy: 'safe_after_plan_fix' };
+      return speechMock.generateSpeech(input);
+    },
     estimateNarrationDuration: speechMock.estimateNarrationDuration,
     assessNarrationFit: speechMock.assessNarrationFit,
     measureNarrationUnits: (text: string) => ({ unit: 'characters', units: text.length }),
@@ -52,7 +62,9 @@ beforeEach(async () => {
   process.env.ORKAS_WORKSPACE_ROOT = path.join(tmpDir, 'data');
   vi.resetModules();
   speechMock.generateSpeech.mockReset();
-  speechMock.resolveTtsSelection.mockReset().mockResolvedValue({ ok: true });
+  speechMock.resolveTtsSelection.mockReset().mockImplementation(async ({
+    routeRef = 'env:tts', voiceRef = 'voice-a', language = 'zh-CN',
+  }) => ({ ok: true, selection: { routeRef, voiceRef, language, provider: 'fixture', model: 'fixture-model' } }));
   speechMock.estimateNarrationDuration.mockReset();
   speechMock.assessNarrationFit.mockReset();
   speechMock.estimateNarrationDuration.mockReturnValue({
@@ -303,20 +315,69 @@ describe('generate_speech output paths', () => {
     expect(written).toHaveBeenCalledTimes(2);
   });
 
-  it('does not bill twice by overwriting the same output path in one turn', async () => {
+  it.each(['available', 'removed'] as const)('blocks duplicate synthesis when the numbered audio is %s', async (state) => {
+    const { chatAttachmentDir } = await import('../../../../src/main/paths');
+    const dir = chatAttachmentDir(UID, CID);
+    fs.mkdirSync(dir, { recursive: true });
+    const requested = path.join(dir, 'narration.mp3');
+    fs.writeFileSync(requested, 'original audio');
+    speechMock.generateSpeech.mockImplementationOnce(async ({ outputAbsPath }: { outputAbsPath: string }) => {
+      fs.writeFileSync(outputAbsPath, 'new audio');
+      return { ok: true, path: outputAbsPath, bytes: 9, backend: 'mock', durationSec: 1 };
+    });
     const tool = await createTool({ cid: CID });
     // The mock voice reads it in 1s, so it fits; only a short line's file takes a second line.
     const input = { text: 'hello', output_path: 'narration.mp3', target_duration: 1 };
 
     const first = await tool.execute(input, { workingDir: tmpDir } as any);
-    const second = await tool.execute({ ...input, text: 'revised hello' }, { workingDir: tmpDir } as any);
-
     expect(first.isError).toBeFalsy();
     expect(first.content).toContain('measured_duration_sec: 1.00');
+    const saved = lastOutputPath();
+    expect(saved).not.toBe(requested);
+    expect(fs.readFileSync(saved, 'utf8')).toBe('new audio');
+    if (state === 'removed') fs.unlinkSync(saved);
+
+    const second = await tool.execute({ ...input, text: 'revised hello' }, { workingDir: tmpDir } as any);
+
     expect(second.isError).toBe(true);
     expect(second.content).toContain('E_TTS_ALREADY_GENERATED_THIS_TURN');
-    // On 2026-11-17 a changed line sent to the same path was refused with no way to voice it.
-    expect(second.content).toContain('To voice a changed line, give it a new output_path, such as voice/hook-2.mp3.');
+    if (state === 'available') {
+      expect(second.content).toContain(saved);
+      expect(second.content).toMatch(/reuse/i);
+      expect(second.content).toMatch(/changed line.*new output_path/i);
+    } else {
+      expect(second.content).toMatch(/previously saved audio.*unavailable/i);
+      expect(second.content).not.toContain(saved);
+      expect(second.content).not.toMatch(/reuse|new output_path/i);
+    }
+    expect(fs.readFileSync(requested, 'utf8')).toBe('original audio');
+    expect(speechMock.generateSpeech).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells concurrent duplicate calls to wait for their original speech request', async () => {
+    let signalStarted!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    speechMock.generateSpeech.mockImplementationOnce(async ({ outputAbsPath }: { outputAbsPath: string }) => {
+      signalStarted();
+      await waiting;
+      return { ok: true, path: outputAbsPath, bytes: 12, backend: 'mock' };
+    });
+    const tool = await createTool({ cid: CID });
+    const input = { text: 'hello', output_path: 'in-progress.mp3' };
+    const original = tool.execute(input, { workingDir: tmpDir } as any);
+    await started;
+    try {
+      const duplicate = await tool.execute(input, { workingDir: tmpDir } as any);
+      expect(duplicate.isError).toBe(true);
+      expect(duplicate.content).toContain('E_TTS_ALREADY_GENERATED_THIS_TURN');
+      expect(duplicate.content).toMatch(/in progress.*wait for the original/i);
+      expect(duplicate.content).not.toMatch(/reuse|new output_path|charge_status/i);
+    } finally {
+      finish();
+      expect((await original).isError).toBeFalsy();
+    }
     expect(speechMock.generateSpeech).toHaveBeenCalledTimes(1);
   });
 
@@ -379,13 +440,13 @@ describe('generate_speech output paths', () => {
     expect(speechMock.generateSpeech).toHaveBeenCalledTimes(4);
   });
 
-  it('does not retry an already-dispatched request whose charge status is unknown', async () => {
+  it.each(['unknown', 'charged'] as const)('blocks duplicates after save failure with charge status %s', async (chargeStatus) => {
     speechMock.generateSpeech.mockResolvedValue({
       ok: false,
       errorCode: 'E_TTS_WRITE',
       message: 'Speech was generated but could not be saved.',
       requestDisposition: 'sent',
-      chargeStatus: 'unknown',
+      chargeStatus,
       retryPolicy: 'requires_user_action',
     });
     const tool = await createTool({ cid: CID });
@@ -396,10 +457,16 @@ describe('generate_speech output paths', () => {
 
     expect(first.isError).toBe(true);
     expect(first.content).toContain('request_disposition=sent');
-    expect(first.content).toContain('charge_status=unknown');
+    expect(first.content).toContain(`charge_status=${chargeStatus}`);
     expect(first.content).toContain('retry_policy=requires_user_action');
     expect(second.isError).toBe(true);
     expect(second.content).toContain('E_TTS_ALREADY_GENERATED_THIS_TURN');
+    expect(second.content).toMatch(/request was sent/i);
+    expect(second.content).toMatch(/no saved audio was confirmed/i);
+    expect(second.content).toContain(`charge_status=${chargeStatus}`);
+    expect(second.content).toMatch(/wait for explicit user action/i);
+    expect(second.content).not.toMatch(/reuse|new output_path/i);
+    expect(fs.existsSync(lastOutputPath())).toBe(false);
     expect(speechMock.generateSpeech).toHaveBeenCalledTimes(1);
   });
 

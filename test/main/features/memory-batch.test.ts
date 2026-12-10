@@ -21,7 +21,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function fixture(scope: any = { project: 'batch-project' }) {
+async function fixture(scope: any = { agent: 'batch-agent' }) {
   const mem = await import('../../../src/main/features/memory');
   const paths = await import('../../../src/main/paths');
   const uid = 'batch-owner';
@@ -37,8 +37,23 @@ async function fixture(scope: any = { project: 'batch-project' }) {
   return { mem, uid, file, read, apply, scope };
 }
 
+/** Every file under a one-file store and its history, for byte-level comparison. */
+function snapshotTree(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    if (!fs.existsSync(d)) return;
+    for (const name of fs.readdirSync(d)) {
+      const p = path.join(d, name);
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else out[path.relative(root, p)] = fs.readFileSync(p, 'utf8');
+    }
+  };
+  walk(dir);
+  return out;
+}
+
 describe('atomic memory batches', () => {
-  it.each(['user', 'memory', { agent: 'batch-agent' }, { project: 'batch-project' }])(
+  it.each([{ agent: 'batch-agent' }])(
     'merges and adds at a full entry/character boundary in %j with one activation', async scope => {
       const f = await fixture(scope);
       const limit = f.read().usage.limit;
@@ -142,7 +157,7 @@ describe('atomic memory batches', () => {
     expect(f.apply([{ action: 'replace', old_text: 'first', content: 'replacement' }])).toMatchObject({ ok: false, error: expect.stringContaining('conflict'), entries: ['concurrent fact'] });
     expect(rename).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(f.file, 'utf8')).toBe('concurrent fact');
-    expect(fs.readdirSync(path.dirname(f.file))).toEqual([path.basename(f.file)]);
+    expect(fs.readdirSync(path.dirname(f.file)).filter(n => n !== 'project.json')).toEqual([path.basename(f.file)]);
   });
 
   it.each(['cancel', 'concurrent', 'write-error', 'rename-error', 'read-error'])(
@@ -175,7 +190,78 @@ describe('atomic memory batches', () => {
       expect(result.error).not.toContain('private path');
       vi.restoreAllMocks(); syncBuiltinESMExports();
       expect(fs.readFileSync(f.file, 'utf8')).toBe(failure === 'concurrent' ? 'concurrent fact' : 'first');
-      expect(fs.readdirSync(path.dirname(f.file))).toEqual([path.basename(f.file)]);
+      expect(fs.readdirSync(path.dirname(f.file)).filter(n => n !== 'project.json')).toEqual([path.basename(f.file)]);
     },
   );
+});
+
+describe('one-file memory batches', () => {
+  it.each(['user', { project: 'private-project' }])('merges, adds and removes together in %j, keeping the merged entry id', async scope => {
+    const f = await fixture(scope);
+    const first = f.mem.addEntry(f.uid, scope, 'Release day: Thursday.').entry!;
+    f.mem.addEntry(f.uid, scope, 'Release owner: Mei.');
+    const result = f.apply([
+      { action: 'replace', id: first.id, content: 'Thursday releases: Mei.' },
+      { action: 'add', content: 'TZ: UTC.' },
+      { action: 'remove', old_text: 'Release owner: Mei.' },
+    ]);
+    expect(result).toMatchObject({ ok: true, changed: true });
+    expect([...result.entries].sort()).toEqual(['TZ: UTC.', 'Thursday releases: Mei.']);
+    expect(f.mem.readEntry(f.uid, scope, first.id)).toMatchObject({ ok: true, entry: { text: 'Thursday releases: Mei.' } });
+    expect(result.revision).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it.each([
+    [], [{ action: 'remove', old_text: 'first' }, { action: 'replace', old_text: 'missing', content: 'new' }],
+    [{ action: 'remove', old_text: 'first' }, { action: 'add', content: 'private § text' }],
+    [{ action: 'replace', old_text: 'fir', content: 'new' }],
+    [{ action: 'remove', old_text: 'first' }, { action: 'replace', old_text: 'first', content: 'new' }],
+    [{ action: 'add', content: 'new', target: 'user' }],
+    [{ action: 'remove', old_text: 'first' }, { action: 'add', content: 'x'.repeat(4001) }],
+    [{ action: 'list' }], null,
+  ].map(operations => ({ operations })))('rejects an invalid one-file batch without touching any file: %#', async ({ operations }) => {
+    const f = await fixture('user');
+    f.mem.addEntry(f.uid, 'user', 'first');
+    const before = snapshotTree(path.join(root, f.uid));
+    expect(f.apply(operations)).toMatchObject({ ok: false });
+    expect(snapshotTree(path.join(root, f.uid))).toEqual(before);
+  });
+
+  it('undoes the steps already written when a later step cannot be saved', async () => {
+    const f = await fixture({ project: 'private-project' });
+    const kept = f.mem.addEntry(f.uid, f.scope, 'first').entry!;
+    f.mem.addEntry(f.uid, f.scope, 'second');
+    const before = snapshotTree(path.join(root, f.uid));
+    const originalWrite = nativeFs.writeFileSync;
+    let entryWrites = 0;
+    vi.spyOn(nativeFs, 'writeFileSync').mockImplementation((...args: any[]) => {
+      if (/\.md\.|\.removed\./.test(path.basename(String(args[0])))) entryWrites += 1;
+      if (entryWrites === 2) throw Object.assign(new Error('private path error'), { code: 'ENOSPC' });
+      return (originalWrite as any)(...args);
+    });
+    syncBuiltinESMExports();
+    const result = f.apply([
+      { action: 'replace', id: kept.id, content: 'first, revised' },
+      { action: 'remove', old_text: 'second' },
+      { action: 'add', content: 'third' },
+    ]);
+    vi.restoreAllMocks(); syncBuiltinESMExports();
+    expect(result.ok).toBe(false);
+    expect(result.error).not.toContain('private path');
+    expect(snapshotTree(path.join(root, f.uid))).toEqual(before);
+    vi.resetModules();
+    const fresh = await import('../../../src/main/features/memory');
+    expect([...fresh.listEntries(f.uid, f.scope).entries].sort()).toEqual(['first', 'second']);
+  });
+
+  it('refuses a stale revision and a cancelled batch without writing', async () => {
+    const f = await fixture('user');
+    f.mem.addEntry(f.uid, 'user', 'first');
+    const revision = (f.read() as any).revision;
+    f.mem.addEntry(f.uid, 'user', 'concurrent');
+    expect(f.apply([{ action: 'add', content: 'late' }], revision)).toMatchObject({ ok: false, error: expect.stringContaining('conflict') });
+    const before = snapshotTree(path.join(root, f.uid));
+    expect(f.apply([{ action: 'add', content: 'late' }], undefined, () => false)).toMatchObject({ ok: false, error: 'memory write cancelled' });
+    expect(snapshotTree(path.join(root, f.uid))).toEqual(before);
+  });
 });

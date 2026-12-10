@@ -5,12 +5,160 @@ import os from "node:os";
 import path from "node:path";
 
 import type { FileReadObservation } from "../src/tools/base.js";
+import { createApplyPatchTool } from "../src/tools/apply-patch.js";
+import { fileSourceVersion } from "../src/tools/file-source-version.js";
 import { Session } from "../src/agent/session.js";
+import {
+  appendWorkspaceObservations,
+  emptyWorkspaceObservationState,
+  normalizeWorkspaceObservationState,
+  projectDocumentReadProgress,
+} from "../src/agent/workspace-state.js";
 import { getBuiltinTools } from "../src/tools/builtin.js";
 import {
   WORKSPACE_DIFF_PROVIDER_STATE_KEY,
   type WorkspaceDiffProvider,
 } from "../src/tools/workspace-diff.js";
+
+describe("archived document reading progress", () => {
+  it("preserves an unread gap across a later read and excludes visible or other-turn results", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-read-progress-"));
+    try {
+      const source = path.join(dir, "document.txt");
+      fs.writeFileSync(source, "a".repeat(1_000));
+      const state = emptyWorkspaceObservationState();
+      const record = (id: string, start: number, end: number, requestedEnd: number) => {
+        appendWorkspaceObservations(state, {
+          turnId: 1,
+          toolCallId: id,
+          tool: "read_files",
+          observations: { fileReads: [{
+            path: source,
+            charRange: [start, end],
+            pagination: {
+              displayPath: "document.txt",
+              sourceVersion: fileSourceVersion(fs.statSync(source)),
+              totalChars: 1_000,
+              requestedEnd,
+              pageChars: 24_000,
+            },
+          }] },
+        });
+      };
+      record("first", 0, 300, 300);
+      record("later", 600, 1_000, 1_000);
+      expect(projectDocumentReadProgress(state, 1, new Set(["first", "later"]))).toBe("");
+      expect(projectDocumentReadProgress(state, 2, new Set())).toBe("");
+      const restored = normalizeWorkspaceObservationState(JSON.parse(JSON.stringify(state)));
+      const progress = projectDocumentReadProgress(restored, 1, new Set(["later"]));
+      expect(progress).toContain('"covered":[[0,300],[600,1000]]');
+      expect(progress).toContain('"next_range":"char:300-600"');
+      expect(projectDocumentReadProgress(restored, 1, new Set(), path.join(dir, "other"))).toBe("");
+      record("gap", 300, 600, 600);
+      expect(projectDocumentReadProgress(state, 1, new Set())).toBe("");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds a clipped request and invalidates the old offset after replacement", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-read-version-"));
+    try {
+      const source = path.join(dir, "document.txt");
+      fs.writeFileSync(source, "a".repeat(1_000));
+      const state = emptyWorkspaceObservationState();
+      appendWorkspaceObservations(state, {
+        turnId: 1, toolCallId: "partial", tool: "read_files",
+        observations: { fileReads: [{
+          path: source,
+          charRange: [100, 200],
+          pagination: {
+            displayPath: "document.txt",
+            sourceVersion: fileSourceVersion(fs.statSync(source)),
+            totalChars: 1_000,
+            requestedEnd: 400,
+            pageChars: 24_000,
+          },
+        }] },
+      });
+      expect(projectDocumentReadProgress(state, 1, new Set())).toContain('"next_range":"char:200-400"');
+      const replacement = path.join(dir, "replacement.txt");
+      fs.writeFileSync(replacement, "b".repeat(1_000));
+      fs.renameSync(replacement, source);
+      const progress = projectDocumentReadProgress(state, 1, new Set());
+      expect(progress).toContain('"status":"previous_ranges_invalid"');
+      expect(progress).not.toContain('"next_range"');
+      expect(progress).not.toContain('"covered"');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("checkpoint workspace change evidence", () => {
+  it.each(["unchanged", "overwrite", "replace", "delete"] as const)(
+    "reuses unchanged file hashes across preview and commit while detecting %s files", async (operation) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-checkpoint-hashes-"));
+      try {
+        const tracked = path.join(dir, "tracked.txt");
+        const stable = path.join(dir, "stable.txt");
+        // A 4 MiB artifact fits the stale check, but exceeds the reconcile snapshot limit.
+        const body = Buffer.alloc(4 * 1024 * 1024, 65);
+        const fixedTime = new Date("2026-01-01T00:00:00Z");
+        const originalHash = `sha256:${createHash("sha256").update(body).digest("hex")}`;
+        const session = new Session();
+        session.beginUserTurn([{ type: "text", text: "Prepare both deliverables." }]);
+        for (const file of [tracked, stable]) {
+          fs.writeFileSync(file, body);
+          fs.utimesSync(file, fixedTime, fixedTime);
+          session.recordToolObservations({ tool: "write_file", observations: { fileChanges: [{
+            operation: "create", sourcePath: file, beforeExists: false, afterExists: true,
+            afterBytes: body.length, afterHash: originalHash, coverage: "exact",
+          }] } });
+        }
+
+        const read = vi.spyOn(fs, "readFileSync");
+        const fileReads = () => read.mock.calls.map(([file]) => file).filter(file => file === tracked || file === stable);
+        try {
+          const preview = () => JSON.stringify(session.previewActiveCheckpointMessages("Progress saved.", 0, 2_000));
+          const original = preview();
+          expect(original).toContain(originalHash);
+          expect(original).not.toContain("stale=true");
+          expect(fileReads()).toHaveLength(2);
+
+          if (operation === "delete") fs.unlinkSync(tracked);
+          if (operation === "overwrite" || operation === "replace") {
+            // Preserve size and mtime while changing the content or inode.
+            await new Promise(resolve => setTimeout(resolve, 20));
+            body[0] = 66;
+            const target = operation === "replace" ? path.join(dir, "replacement.txt") : tracked;
+            fs.writeFileSync(target, body);
+            fs.utimesSync(target, fixedTime, fixedTime);
+            if (operation === "replace") fs.renameSync(target, tracked);
+            expect(fs.statSync(tracked).mtimeMs).toBe(fixedTime.getTime());
+          }
+          read.mockClear();
+          const next = preview();
+          const workspaceLine = (text: string, file: string) => text.split("\\n").find(line => line.includes(path.basename(file)));
+          expect(workspaceLine(next, stable)).toContain(originalHash);
+          expect(workspaceLine(next, stable)).not.toContain("stale=true");
+          if (operation === "unchanged") expect(next).toEqual(original);
+          else expect(workspaceLine(next, tracked)).toContain("stale=true");
+          expect(fileReads()).toEqual(operation === "overwrite" || operation === "replace" ? [tracked] : []);
+
+          read.mockClear();
+          session.applyActiveCheckpointSummary("Progress saved.", 0, 2_000);
+          expect(JSON.stringify(session.getMessagesForModel())).toEqual(next);
+          expect(fileReads()).toEqual([]);
+        } finally {
+          read.mockRestore();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 describe("workspace_diff", () => {
   it("delegates its read-only request to the runner-provided ledger", async () => {
@@ -22,6 +170,64 @@ describe("workspace_diff", () => {
       state: { [WORKSPACE_DIFF_PROVIDER_STATE_KEY]: provider },
     });
     expect(result).toEqual({ content: "scope=session" });
+  });
+
+  it.each([
+    {
+      name: "create then rename",
+      before: false,
+      patches: [["*** Add File: original.ts", "+const value = 1;"],
+        ["*** Update File: original.ts", "*** Move to: destination.ts", "@@", " const value = 1;"]],
+      summary: /^A destination\.ts\b/m,
+      totals: 'creates="1" updates="0" deletes="0" renames="0"',
+      diffHeaders: "--- /dev/null\n+++ b/destination.ts",
+    },
+    {
+      name: "rename then delete",
+      before: true,
+      patches: [["*** Update File: original.ts", "*** Move to: destination.ts", "@@", " const value = 1;"],
+        ["*** Delete File: destination.ts"]],
+      summary: /^D original\.ts\b/m,
+      totals: 'creates="0" updates="0" deletes="1" renames="0"',
+      diffHeaders: "--- a/original.ts\n+++ /dev/null",
+    },
+    {
+      name: "rename and edit an existing file",
+      before: true,
+      patches: [["*** Update File: original.ts", "*** Move to: destination.ts", "@@",
+        "-const value = 1;", "+const value = 2;"]],
+      summary: /^R original\.ts -> destination\.ts\b/m,
+      totals: 'creates="0" updates="0" deletes="0" renames="1"',
+      diffHeaders: "--- a/original.ts\n+++ b/destination.ts",
+    },
+  ])("agrees on net changes across formats and path filters for $name", async ({ before, patches, summary, totals, diffHeaders }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-workspace-net-change-"));
+    try {
+      if (before) fs.writeFileSync(path.join(dir, "original.ts"), "const value = 1;\n");
+      const session = new Session();
+      session.beginUserTurn([{ type: "text", text: "refactor a workspace file" }]);
+      const patchTool = createApplyPatchTool();
+      const diff = getBuiltinTools().find(tool => tool.name === "workspace_diff")!;
+      const provider: WorkspaceDiffProvider = request => ({ content: session.renderWorkspaceDiff(request, dir) });
+      const ctx = { workingDir: dir, state: { [WORKSPACE_DIFF_PROVIDER_STATE_KEY]: provider } };
+      for (const lines of patches) {
+        const result = await patchTool.execute({ patch: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n") }, ctx);
+        expect(result.isError).toBeFalsy();
+        session.recordToolObservations({ tool: "apply_patch", observations: result.observations! });
+      }
+      const compact = (await diff.execute({ format: "summary" }, ctx)).content;
+      expect(compact).toMatch(summary);
+      expect(compact).toContain(`files_changed="1" ${totals}`);
+      const full = (await diff.execute({ format: "unified" }, ctx)).content;
+      expect(full).toMatch(summary);
+      expect(full).toContain(diffHeaders);
+      for (const file of ["original.ts", "destination.ts"]) {
+        expect((await diff.execute({ format: "summary", paths: [file] }, ctx)).content).toBe(compact);
+      }
+      expect((await diff.execute({ format: "summary", paths: ["unrelated.ts"] }, ctx)).content).toContain('files_changed="0"');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("renders and persists a net text diff from structured tool observations", () => {

@@ -29,22 +29,87 @@ const log = createLogger("persistent-session");
 const CONTEXT_CACHE_ITEM_BYTES = 4 * 1024 * 1024;
 const CONTEXT_CACHE_TOTAL_BYTES = 32 * 1024 * 1024;
 const CONTEXT_CACHE_ENTRIES = 64;
-const contextSnapshots = new Map<object, { token: object; bytes: Buffer }>();
+// The existing total byte budget includes both the complete UTF-8 snapshots
+// and the optional fragments. The fragment bytes also bound their string keys.
+const CONTEXT_TEXT_CACHE_MIN_CHARS = 4 * 1024;
+const CONTEXT_TEXT_CACHE_ITEM_BYTES = 2 * 1024 * 1024;
+const CONTEXT_FILE_TEXT_MARKER = "\0orkas-context-file-text\0";
+const QUOTED_CONTEXT_FILE_TEXT_MARKER = JSON.stringify(CONTEXT_FILE_TEXT_MARKER);
+
+interface EncodedContextSnapshot {
+  bytes: Buffer;
+  textFragments?: ReadonlyMap<string, Buffer>;
+  textBytes: number;
+}
+
+const contextSnapshots = new Map<object, EncodedContextSnapshot & { token: object }>();
 let contextSnapshotBytes = 0;
 function forgetContextSnapshot(key: object): void {
   const prior = contextSnapshots.get(key);
-  if (prior) contextSnapshotBytes -= prior.bytes.length;
+  if (prior) contextSnapshotBytes -= prior.bytes.length + prior.textBytes;
   contextSnapshots.delete(key);
 }
-function rememberContextSnapshot(key: object, token: object, bytes: Buffer | undefined): void {
+function rememberContextSnapshot(key: object, token: object, encoded: EncodedContextSnapshot | undefined): void {
   forgetContextSnapshot(key);
-  if (!bytes || bytes.length > CONTEXT_CACHE_ITEM_BYTES) return;
-  const size = bytes.length;
+  if (!encoded || encoded.bytes.length > CONTEXT_CACHE_ITEM_BYTES) return;
+  const size = encoded.bytes.length + encoded.textBytes;
   while (contextSnapshots.size >= CONTEXT_CACHE_ENTRIES || contextSnapshotBytes + size > CONTEXT_CACHE_TOTAL_BYTES) {
     forgetContextSnapshot(contextSnapshots.keys().next().value!);
   }
-  contextSnapshots.set(key, { token, bytes });
-  contextSnapshotBytes += bytes.length;
+  contextSnapshots.set(key, { token, ...encoded });
+  contextSnapshotBytes += size;
+}
+
+function encodeContextFileText(
+  state: SerializedSessionContextState,
+  priorFragments?: ReadonlyMap<string, Buffer>,
+): EncodedContextSnapshot | undefined {
+  const workspace = state.workspaceObservations;
+  if (!workspace) return undefined;
+  const changes = [
+    ...workspace.entries.flatMap(entry => entry.fileChanges ?? []),
+    ...(workspace.compacted?.sessionFileChanges ?? []),
+    ...(workspace.compacted?.turns.flatMap(turn => turn.fileChanges) ?? []),
+  ].filter(change => (change.beforeContent?.length ?? 0) >= CONTEXT_TEXT_CACHE_MIN_CHARS
+    || (change.afterContent?.length ?? 0) >= CONTEXT_TEXT_CACHE_MIN_CHARS);
+  if (!changes.length) return undefined;
+
+  const eligible = new Set<object>(changes);
+  const textFragments = new Map<string, Buffer>();
+  const slots: Buffer[] = [];
+  let textBytes = 0;
+  let slotBytes = 0;
+  const json = JSON.stringify(state, function (key, value) {
+    if ((key !== "beforeContent" && key !== "afterContent") || typeof value !== "string"
+      || value.length < CONTEXT_TEXT_CACHE_MIN_CHARS || !eligible.has(this)) return value;
+    let fragment = textFragments.get(value);
+    if (!fragment) {
+      if (textBytes + value.length > CONTEXT_TEXT_CACHE_ITEM_BYTES) return value;
+      const encoded = priorFragments?.get(value) ?? Buffer.from(JSON.stringify(value), "utf-8");
+      if (textBytes + encoded.length > CONTEXT_TEXT_CACHE_ITEM_BYTES) return value;
+      fragment = encoded;
+      textFragments.set(value, fragment);
+      textBytes += fragment.length;
+    }
+    slots.push(fragment);
+    slotBytes += fragment.length;
+    return CONTEXT_FILE_TEXT_MARKER;
+  });
+  if (!slots.length) return undefined;
+
+  // JSON.stringify determines escaping, field order and omission. A literal
+  // marker anywhere in the remaining JSON adds a match and selects a full save.
+  const sections = json.split(QUOTED_CONTEXT_FILE_TEXT_MARKER);
+  if (sections.length !== slots.length + 1) return undefined;
+  const totalBytes = Buffer.byteLength(json) - slots.length * QUOTED_CONTEXT_FILE_TEXT_MARKER.length + slotBytes + 1;
+  if (totalBytes > CONTEXT_CACHE_ITEM_BYTES) return undefined;
+  const parts: Buffer[] = [];
+  for (const [index, section] of sections.entries()) {
+    parts.push(Buffer.from(section, "utf-8"));
+    if (index < slots.length) parts.push(slots[index]);
+  }
+  parts.push(Buffer.from("\n"));
+  return { bytes: Buffer.concat(parts), textFragments, textBytes };
 }
 
 /** Exact bounded verification before omitting the old overwrite. Metadata alone
@@ -851,22 +916,34 @@ export class PersistentSession extends Session {
     }
     this.ensureDir();
     const tmp = `${this.contextFile}.tmp`;
-    const body = JSON.stringify(state) + "\n";
-    let bytes: Buffer | undefined;
+    let encoded: EncodedContextSnapshot | undefined;
     try {
-      // A UTF-8 encoding cannot be shorter than the UTF-16 code unit count.
-      if (body.length <= CONTEXT_CACHE_ITEM_BYTES && Buffer.byteLength(body) <= CONTEXT_CACHE_ITEM_BYTES) {
-        bytes = Buffer.from(body, "utf-8");
-      }
+      encoded = encodeContextFileText(state, cached?.textFragments);
     } catch {
-      // Optional pre-encoding failure retains the original string save path.
+      // Optional fragment encoding failure retains the ordinary save path.
     }
-    fs.writeFileSync(tmp, bytes ?? body, "utf-8");
+    let payload: string | Buffer;
+    if (encoded) {
+      payload = encoded.bytes;
+    } else {
+      payload = JSON.stringify(state) + "\n";
+      try {
+        // UTF-8 cannot be shorter than the UTF-16 code unit count.
+        if (payload.length <= CONTEXT_CACHE_ITEM_BYTES && Buffer.byteLength(payload) <= CONTEXT_CACHE_ITEM_BYTES) {
+          const bytes = Buffer.from(payload, "utf-8");
+          encoded = { bytes, textBytes: 0 };
+          payload = bytes;
+        }
+      } catch {
+        // Optional pre-encoding failure retains the original string save path.
+      }
+    }
+    fs.writeFileSync(tmp, payload, "utf-8");
     fs.renameSync(tmp, this.contextFile);
     // Publish cache state only after the original commit succeeds. Failures
     // retain dirty state and the existing storage-only retry/flush barriers.
     try {
-      rememberContextSnapshot(this.contextSnapshotKey, this.contextPersistenceToken, bytes);
+      rememberContextSnapshot(this.contextSnapshotKey, this.contextPersistenceToken, encoded);
     } catch {
       // A disposable optimization must not turn an already committed save
       // into a persistence failure. Its next use falls back to a full save.

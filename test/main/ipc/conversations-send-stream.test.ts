@@ -83,6 +83,7 @@ vi.mock('../../../src/main/features/group_chat', () => ({
   }),
   busIsQuiescent: vi.fn(() => groupChatMock.quiescent),
   runtimeStatus: vi.fn(async () => ({ processing: false })),
+  projectFormDelivery: vi.fn(async (_uid: string, _cid: string, history: unknown[]) => history),
   streamEvents: vi.fn(async function* () {}),
 }));
 
@@ -252,6 +253,55 @@ describe('ipc › groupChat.send active-turn control', () => {
 });
 
 describe('ipc › conversations.sendStream', () => {
+  it('confirms direct queue admission and reuses the same submission while it is pending or accepted', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const conversation = await chats.createConversation(TEST_UID, {});
+    const cid = conversation.conversation_id;
+    const sender = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
+    const id = 'direct-submission';
+    const send = (client_msg_id: string) => invokeHandler!({ sender }, {
+      channel: 'groupChat.send', payload: { cid, content: 'Prepare notes', client_msg_id },
+    });
+    const receipt = () => invokeHandler!({ sender }, {
+      channel: 'conversations.history', payload: { cid, receipt_client_msg_id: id },
+    });
+
+    const first = send(id);
+    await groupChatMock.sendStarted;
+    const releaseFirst = groupChatMock.releaseSend;
+    const retry = send(id);
+    expect(await receipt()).not.toHaveProperty('send_receipt');
+    releaseFirst?.();
+    groupChatMock.releaseSend?.();
+    await expect(first).resolves.toMatchObject({ ok: true });
+    await expect(retry).resolves.toMatchObject({ ok: true });
+    expect(await receipt()).toMatchObject({ ok: true, history: [], send_receipt: 'accepted' });
+    await expect(send(id)).resolves.toMatchObject({ ok: true });
+    expect(groupChatMock.sendCalls).toHaveLength(1);
+    expect(groupChatMock.sendCalls[0]).toMatchObject({ client_msg_id: id });
+
+    groupChatMock.sendStarted = new Promise<void>((resolve) => { groupChatMock.resolveSendStarted = resolve; });
+    const separate = send('new-submission');
+    await groupChatMock.sendStarted;
+    groupChatMock.releaseSend?.();
+    await expect(separate).resolves.toMatchObject({ ok: true });
+    expect(groupChatMock.sendCalls).toHaveLength(2);
+  });
+
+  it('refuses to replay an untracked submission outside the receipt window', async () => {
+    const cid = 'c123abc';
+    const send = (retry_submission_started_at: number) => callGroupChatSend({
+      cid, content: 'Prepare notes', client_msg_id: 'lost-before-admission', retry_submission_started_at,
+    });
+    await expect(send(Date.now() - 60_001)).resolves.toMatchObject({ ok: false, send_receipt: 'unconfirmed' });
+    expect(groupChatMock.sendCalls).toHaveLength(0);
+    const retry = send(Date.now());
+    await groupChatMock.sendStarted;
+    groupChatMock.releaseSend?.();
+    await expect(retry).resolves.toMatchObject({ ok: true });
+    expect(groupChatMock.sendCalls).toHaveLength(1);
+  });
+
   it('recovers a queued send by exact identity after the original stream closes without a receipt', async () => {
     const chats = await import('../../../src/main/features/chats');
     const first = await chats.createConversation(TEST_UID, {});
@@ -361,6 +411,7 @@ describe('ipc › conversations.sendStream', () => {
       text: '@VideoStudio Draft the launch video',
       title_text: 'Draft the launch video',
       beforeDispatch: expect.any(Function),
+      dispatchSignal: expect.any(AbortSignal),
     }]);
 
     groupChatMock.quiescent = true;
@@ -393,6 +444,7 @@ describe('ipc › conversations.sendStream', () => {
       title_text: '',
       references: [{ source_cid: 'source123abc', source_msg_id: 'msg123abc' }],
       beforeDispatch: expect.any(Function),
+      dispatchSignal: expect.any(AbortSignal),
     }]);
 
     groupChatMock.quiescent = true;
@@ -431,6 +483,23 @@ describe('ipc › conversations.sendStream', () => {
     groupChatMock.releaseSend?.();
     await run;
     expect(send).toHaveBeenCalledWith('stream:retry-request', { type: 'send_accepted', run_id: 'task-run-retry' });
+  });
+
+  it('reports an unconfirmed retry without claiming that the task was accepted', async () => {
+    const groupChat = await import('../../../src/main/features/group_chat');
+    vi.mocked(groupChat.retryFailedTurn).mockResolvedValueOnce({
+      ok: false, retry_unconfirmed: true, error: 'synthetic interrupted admission',
+    });
+    const send = vi.fn();
+    await streamStartHandler!({ sender: trustedIpcSender({ isDestroyed: () => false, send }) }, {
+      requestId: 'retry-unconfirmed', channel: 'conversations.sendStream',
+      payload: { cid: 'c123abc', content: 'Continue', retry_message_id: 'failed-message-1' },
+    });
+    expect(send).toHaveBeenCalledWith('stream:retry-unconfirmed', expect.objectContaining({
+      type: 'error', retry_unconfirmed: true,
+    }));
+    expect(send).not.toHaveBeenCalledWith('stream:retry-unconfirmed', expect.objectContaining({ type: 'send_accepted' }));
+    expect(groupChatMock.sendCalls).toEqual([]);
   });
 
   it('ignores stream starts from an untrusted sender', async () => {
@@ -591,10 +660,12 @@ describe('ipc › conversations.sendStream', () => {
     expect(sent.at(-1)).toEqual({ channel: 'stream:req1', payload: { type: 'done' } });
   });
 
-  it('delivers the final reply buffered while the send acceptance is being delivered', async () => {
+  it('delivers a buffered model failure with the provider detail attached for desktop display', async () => {
     if (!streamStartHandler) throw new Error('stream handlers not registered');
     const sent: any[] = [];
-    const reply = { type: 'message', cid: 'c123abc', msg: { id: 'reply-1', from: 'commander', text: 'Final reply' } };
+    const reply = { type: 'message', cid: 'c123abc', msg: { id: 'reply-1', from: 'commander', text: 'HTTP 403' } };
+    const { rememberProviderErrorDetail } = await import('../../../src/main/features/group_chat/provider_error_display');
+    rememberProviderErrorDetail(TEST_UID, reply.cid, reply.msg.id, 'Access denied');
     const sender = trustedIpcSender({
       isDestroyed: () => false,
       send: (_channel: string, payload: any) => {
@@ -614,7 +685,10 @@ describe('ipc › conversations.sendStream', () => {
     await handling;
 
     expect(sent.map(frame => frame.type)).toEqual(['send_accepted', 'event', 'done']);
-    expect(sent[1].event.data).toEqual(reply);
+    expect(sent[1].event.data).toEqual({
+      ...reply, msg: { ...reply.msg, text: 'HTTP 403 <span>Access denied</span>' },
+    });
+    expect(reply.msg.text).toBe('HTTP 403');
   });
 
   it('keeps relaying after groupChat.send resolves while the bus is still active', async () => {

@@ -11,6 +11,7 @@
 import * as crypto from 'node:crypto';
 
 import { createLogger } from '../../logger.js';
+import { notifyCliQuestionsChanged, type LiveCliQuestion } from '../../util/cli-question-updates.js';
 import { logErrorSummary, maskId } from '../../util/log-redact.js';
 import { registerUserSwitchHook } from '../user-switch-hooks.js';
 import type {
@@ -30,7 +31,9 @@ const MAX_ANSWER = 4_000;
 
 interface Pending {
   uid: string;
+  cid: string;
   runId: string;
+  shownAt?: number;
   questionIds: string[];
   questions: LocalCliUserInputQuestion[];
   saveAnswer?: (text: string, inputId: string) => Promise<void>;
@@ -45,6 +48,17 @@ interface Pending {
 }
 
 const pending = new Map<string, Pending>();
+
+export function listLiveCliInputRequests(uid: string): LiveCliQuestion[] {
+  const rows: LiveCliQuestion[] = [];
+  for (const entry of pending.values()) {
+    if (entry.uid !== uid || !entry.cid || entry.shownAt === undefined) continue;
+    rows.push({ cid: entry.cid, at: entry.shownAt,
+      question: entry.questions.find(question => question.isSecret !== true)?.question });
+  }
+  return rows;
+}
+
 type InputResponseResult = { handled: boolean; cancelled?: boolean; save_failed?: boolean };
 // Lost IPC replies may be retried after the native request has resumed. Keep
 // only bounded, account-scoped receipts, never another copy of the answers.
@@ -118,6 +132,7 @@ function settle(requestId: string, response: LocalCliUserInputResponse): boolean
   if (entry.heartbeat) clearInterval(entry.heartbeat);
   if (entry.autoResolve) clearTimeout(entry.autoResolve);
   entry.detachAbort?.();
+  if (entry.cid && entry.shownAt !== undefined) notifyCliQuestionsChanged(entry.uid);
   entry.resolve(response);
   return true;
 }
@@ -170,7 +185,7 @@ export async function requestUserInput(opts: {
       }
     };
     const entry: Pending = {
-      uid: opts.uid, runId: opts.runId, questionIds, questions, resolve,
+      uid: opts.uid, cid: opts.cid, runId: opts.runId, questionIds, questions, resolve,
       cancel: opts.request.cancel, saveAnswer: opts.saveAnswer,
     };
     pending.set(requestId, entry);
@@ -189,6 +204,8 @@ export async function requestUserInput(opts: {
       return;
     }
     if (!pending.has(requestId)) return;
+    entry.shownAt = startedAt;
+    if (entry.cid) notifyCliQuestionsChanged(entry.uid);
     notifyWaiting();
     if (!pending.has(requestId)) return;
     if (opts.onWaiting) {

@@ -293,7 +293,7 @@ describe("Providers (pi-ai backed)", () => {
     const failures: any[] = [];
     try {
       for (const code of ['invalid_request_error', 'PRIVATE_CODE']) {
-        const detail = { code, message: 'PRIVATE: context_length_exceeded' };
+        const detail = { code, status: 400, message: 'PRIVATE: This model’s maximum context length is 32768 tokens. However, you requested 40000 tokens.' };
         const envelope = api === 'openai-responses' ? { type: 'error', ...detail } : { error: detail };
         const fetchStub = vi.fn(async () => new Response('data: ' + JSON.stringify(envelope) + '\n\n', {
           status: 200, headers: { 'content-type': 'text/event-stream' },
@@ -705,6 +705,60 @@ describe("Providers (pi-ai backed)", () => {
       expect(payload.prompt_cache_key).toBe("host-role-test");
     }
     expect(messages[0].role).toBe("user");
+  });
+
+  it("delivers actionable visual-review instructions beside Codex candidate images without changing ordinary images", async () => {
+    const payloads: any[] = [];
+    const token = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+    const provider = createPiProvider({
+      provider: "openai-codex", model: "gpt-6.1-sol", apiKey: `fixture.${token}.fixture`,
+      onPayload(payload) { payloads.push(payload); throw new Error("visual review payload captured before network"); },
+    });
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "image", data: "dXNlcg==", mediaType: "image/png" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_review", name: "image_studio", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", toolUseId: "call_review", content: "Current reference and candidate",
+        images: [
+          { type: "image", data: "cmVmZXJlbmNl", mediaType: "image/png", analysisMode: "understand" },
+          { type: "image", data: "Y2FuZGlkYXRl", mediaType: "image/png", analysisMode: "quality_review" },
+        ],
+      }] },
+      { role: "user", content: [{ type: "image", data: "cGFnZQ==", mediaType: "image/png", analysisMode: "quality_review" }] },
+    ];
+    const before = JSON.stringify(messages);
+    const params = { messages, systemPrompt: "Stable system" };
+    await expect(provider.complete(params)).rejects.toThrow("visual review payload captured before network");
+    const events: StreamEvent[] = [];
+    for await (const event of provider.stream(params)) events.push(event);
+    expect(events.some(event => event.type === "error")).toBe(true);
+    expect(payloads).toHaveLength(2);
+    for (const payload of payloads) {
+      const input = payload.input;
+      const receipt = input.find((item: any) => item.type === "function_call_output");
+      const candidate = receipt.output;
+      // The Responses SDK combines all receipt text before its image blocks.
+      // Scope to the image ordinal rather than relying on block adjacency.
+      expect(candidate[0]).toMatchObject({ type: "input_text" });
+      expect(candidate[0].text).toContain("Current reference and candidate");
+      expect(candidate[0].text).toContain('<orkas_visual_analysis mode="understand"/>');
+      expect(candidate[0].text).toContain("image 2 in this tool result");
+      expect(candidate[1]).toMatchObject({ type: "input_image", image_url: "data:image/png;base64,cmVmZXJlbmNl" });
+      expect(candidate[2]).toMatchObject({ type: "input_image", image_url: "data:image/png;base64,Y2FuZGlkYXRl" });
+      expect(candidate).toHaveLength(3);
+      const userImages = input.filter((item: any) => item.role === "user" && Array.isArray(item.content));
+      expect(userImages[0].content).toEqual([expect.objectContaining({ type: "input_image", image_url: "data:image/png;base64,dXNlcg==" })]);
+      const page = userImages.at(-1).content;
+      expect(page[1]).toMatchObject({ type: "input_image", image_url: "data:image/png;base64,cGFnZQ==" });
+      for (const instruction of [candidate[0], page[0]]) {
+        expect(instruction.type).toBe("input_text");
+        expect(instruction.text).toMatch(/pass, fail, or uncertain/);
+        expect(instruction.text).toMatch(/contrast, clipping, overlap, duplicate text, alignment, and placeholder residue/);
+        expect(instruction.text).toMatch(/each prominent text region with its local background/);
+        expect(instruction.text).toMatch(/only defects supported by visible pixels/);
+      }
+      expect(input).toContainEqual(expect.objectContaining({ role: "developer", content: "Stable system" }));
+    }
+    expect(JSON.stringify(messages)).toBe(before);
   });
 
   it("reads Responses text phase only from structured signature metadata", () => {
@@ -2266,18 +2320,24 @@ describe("Providers (pi-ai backed)", () => {
         ],
       }];
 
-      const context = buildPiContextForTest(messages);
-      const user = context.messages[0] as {
-        role: "user";
-        content: Array<{ type: string; text?: string; data?: string }>;
-      };
+      for (const model of [
+        undefined,
+        { api: "openai-responses", provider: "openai", id: "responses-fixture" },
+        { api: "openai-responses", provider: "openai", id: "direct" },
+      ]) {
+        const context = buildPiContextForTest(messages, undefined, undefined, model);
+        const user = context.messages[0] as {
+          role: "user";
+          content: Array<{ type: string; text?: string; data?: string }>;
+        };
 
-      expect(user.content).toEqual([
-        { type: "text", text: '<orkas_visual_analysis mode="quality_review"/>' },
-        { type: "image", data: "page-one", mimeType: "image/png" },
-        { type: "text", text: '<orkas_visual_analysis mode="understand"/>' },
-        { type: "image", data: "page-two", mimeType: "image/png" },
-      ]);
+        expect(user.content).toEqual([
+          { type: "text", text: '<orkas_visual_analysis mode="quality_review"/>' },
+          { type: "image", data: "page-one", mimeType: "image/png" },
+          { type: "text", text: '<orkas_visual_analysis mode="understand"/>' },
+          { type: "image", data: "page-two", mimeType: "image/png" },
+        ]);
+      }
     });
 
     it("omits malformed empty-name tool calls and their tool results", () => {
@@ -2469,6 +2529,75 @@ describe("pi-provider wrapError", () => {
       expect(onRequestFailure).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllGlobals(); }
   });
+  describe('custom endpoint overflow stated only in an HTTP rejection message', () => {
+    // Real bodies: DeepSeek (claude-code-router#895), vLLM ErrorResponse with an
+    // integer code, Anthropic Messages, Kimi. None carries a recognized code.
+    const DEEPSEEK = { error: { message: "This model's maximum context length is 131072 tokens. However, you requested 131329 tokens (123137 in the messages, 8192 in the completion). Please reduce the length of the messages or completion.", type: 'invalid_request_error', param: null, code: 'invalid_request_error' } };
+    const VLLM = { error: { message: "This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (23616 in the messages, 16384 in the completion).", type: 'BadRequestError', param: null, code: 400 } };
+    const ANTHROPIC = { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 213462 tokens > 200000 maximum' } };
+    const KIMI = { error: { message: 'Invalid request: Your request exceeded model token limit: 262144 (requested: 300000)', type: 'invalid_request_error' } };
+    type Api = 'openai-completions' | 'openai-responses' | 'anthropic-messages';
+
+    async function deliver(api: Api, status: number, body: unknown, provider: 'custom' | 'openai' = 'custom', method: 'complete' | 'stream' = 'complete'): Promise<unknown> {
+      const fetchStub = vi.fn(async () => new Response(body === undefined ? null : JSON.stringify(body), {
+        status, headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      }));
+      vi.stubGlobal('fetch', fetchStub);
+      try {
+        const created = provider === 'custom'
+          ? createPiProvider({ provider: 'custom', apiKey: 'fixture', customModel: {
+            id: 'fixture', name: 'fixture', provider: 'custom', api,
+            baseUrl: 'https://fixture.invalid/v1', reasoning: false, input: ['text'],
+            contextWindow: 131072, maxTokens: 16384,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          } })
+          : createPiProvider({ provider: 'openai', model: 'gpt-5.6-sol', apiKey: 'fixture' });
+        const params: CompletionParams = { messages: [{ role: 'user', content: [{ type: 'text', text: 'probe' }] }] };
+        let delivered: unknown;
+        if (method === 'complete') {
+          delivered = await created.complete(params).then(() => undefined, error => error);
+        } else {
+          const events: StreamEvent[] = [];
+          for await (const event of created.stream(params)) events.push(event);
+          expect(events.filter(event => event.type === 'error')).toHaveLength(1);
+          expect(events.some(event => event.type === 'message_end')).toBe(false);
+          delivered = events.find(event => event.type === 'error')?.error;
+        }
+        expect(fetchStub).toHaveBeenCalledTimes(1);
+        return delivered;
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    it.each([
+      ['DeepSeek', 'openai-completions', 400, DEEPSEEK],
+      ['vLLM', 'openai-completions', 400, VLLM],
+      ['Anthropic-format relay', 'anthropic-messages', 400, ANTHROPIC],
+      ['Kimi on Responses', 'openai-responses', 400, KIMI],
+      ['HTTP 413 with an explicit token overrun', 'openai-completions', 413, DEEPSEEK, 'stream'],
+    ] as const)('recognizes a %s rejection as context overflow', async (_label, api, status, body, method) => {
+      const delivered = await deliver(api, status, body, 'custom', method);
+      expect(delivered).toBeInstanceOf(ContextOverflowError);
+      expect(classifyRetryableError(delivered)).toBeNull();
+    });
+
+    it.each([
+      ['a built-in provider', 'openai-completions', 400, DEEPSEEK, 'openai'],
+      ['an unrelated 400', 'openai-completions', 400, { error: { message: 'The reasoning_content in the thinking mode must be passed back to the API.', type: 'invalid_request_error', code: 'invalid_request_error' } }, 'custom'],
+      ['a 429 that mentions message length', 'openai-completions', 429, { error: { message: 'Request too large: tokens per min (TPM) limit 30000, requested 50000. Please reduce the length of the messages.', type: 'tokens', code: 'rate_limit_exceeded' } }, 'custom'],
+      ['a 400 with a balance code', 'openai-completions', 400, { error: { message: 'Monthly token limit exceeded for this key.', type: 'invalid_request_error', code: 'insufficient_quota' } }, 'custom'],
+      ['a bodyless 413', 'openai-completions', 413, undefined, 'custom'],
+      ['a gateway byte-size rejection', 'openai-completions', 413, { error: { message: 'Decoded body exceeds 1048576 bytes', type: 'invalid_request_error' } }, 'custom'],
+      ['a conflicting authentication and rate limit response', 'openai-completions', 400, { error: { ...DEEPSEEK.error, type: 'authentication_error', code: 'rate_limit_exceeded' } }, 'custom'],
+      ['a content policy refusal', 'openai-completions', 400, { error: { ...DEEPSEEK.error, code: 'content_filter' } }, 'custom'],
+      ['a per-minute token limit without a specific code', 'openai-completions', 400, { error: { ...DEEPSEEK.error, message: `Request exceeds tokens per min (TPM). ${DEEPSEEK.error.message}` } }, 'custom'],
+      ['a model description in error metadata', 'openai-completions', 400, { error: { message: 'A required parameter is missing.', type: 'invalid_request_error', documentation: DEEPSEEK.error.message } }, 'custom'],
+    ] as const)('keeps %s unclassified', async (_label, api, status, body, provider) => {
+      const delivered = await deliver(api, status, body, provider);
+      expect(delivered).toBeInstanceOf(ProviderError);
+      expect(delivered).not.toBeInstanceOf(ContextOverflowError);
+    });
+  });
+
   it.each(['complete', 'stream'] as const)('retains host budget errors before SDK flattening in %s', async method => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const fetchStub = vi.fn(async () => { throw new Error('must not access network'); });

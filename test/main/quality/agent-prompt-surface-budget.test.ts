@@ -69,6 +69,18 @@ const HISTORICAL_CHARACTER_CEILINGS: Readonly<Record<string, number>> = {
   ECommerceAnalyzer: 1_445,
 };
 
+/** Common/docs/agent-authoring.md: an official workflow targets at most 1,800
+ *  characters, and exceeding it needs a prompt audit. Under test-case policy
+ *  section 5.1 this is one review trigger for every Agent, reported as a
+ *  warning: not a capacity limit and not a per-Agent allowance. */
+const OFFICIAL_WORKFLOW_TARGET_CHARS = 1_800;
+
+function workflowsOverTarget(rows: readonly Pick<AgentSurface, 'name' | 'workflow'>[]): string[] {
+  return rows.filter((row) => row.workflow > OFFICIAL_WORKFLOW_TARGET_CHARS)
+    .map((row) => `${row.name}=${row.workflow}`)
+    .sort();
+}
+
 /** Retain the former aggregate reference without treating separate requests
  *  as one provider request or restoring an Agent-specific acceptance rule. */
 // 2026-09-15: routing descriptions lost 2,224 characters of duplicated prose;
@@ -215,6 +227,31 @@ describe('built-in agent resident prompt surface', () => {
         : [];
     });
     expect(over).toEqual([]);
+  });
+
+  it('flags every built-in workflow over the official authoring target for review', async () => {
+    // The same trigger for every discovered Agent: at the target passes, one
+    // character over is flagged, whatever the Agent.
+    expect(workflowsOverTarget([
+      { name: 'At', workflow: OFFICIAL_WORKFLOW_TARGET_CHARS },
+      { name: 'Over', workflow: OFFICIAL_WORKFLOW_TARGET_CHARS + 1 },
+    ])).toEqual([`Over=${OFFICIAL_WORKFLOW_TARGET_CHARS + 1}`]);
+    // A real shipped workflow that grows past the target is caught through the
+    // production normalizer, not a hand-copied length.
+    const dir = path.join(AGENTS_ROOT, 'e064dca9e1bd');
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'agent.json'), 'utf8')) as { workflow?: string };
+    const workflow = String(raw.workflow || '').trim();
+    const grown = await measure(
+      { ...raw, workflow: workflow + 'x'.repeat(Math.max(0, OFFICIAL_WORKFLOW_TARGET_CHARS + 1 - workflow.length)) },
+      'SeoGeoAgent', path.join(dir, 'no-such-skills'),
+    );
+    expect(workflowsOverTarget([grown!])).toEqual([`SeoGeoAgent=${grown!.workflow}`]);
+
+    const over = workflowsOverTarget(rows);
+    for (const entry of over) {
+      console.warn('[agent-workflow-target] advisory', { agent: entry.split('=')[0], workflow_chars: Number(entry.split('=')[1]), target_chars: OFFICIAL_WORKFLOW_TARGET_CHARS });
+    }
+    expect(rows.length).toBe(BUILTIN_AGENT_TOOL_SURFACE_CASES.length);
   });
 
   it('reports the per-turn cost of each agent', () => {

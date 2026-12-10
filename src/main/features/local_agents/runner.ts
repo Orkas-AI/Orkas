@@ -1,4 +1,5 @@
 import { appConversationOwner } from '../../paths';
+import type { PredecessorHistoryRecord } from '../chat-history-records';
 /**
  * Run a local CLI agent for one dispatch.
  *
@@ -524,6 +525,15 @@ function sanitizePublicToolInput(
       if (webTarget) safe[key] = webTarget;
       continue;
     }
+    if (key === 'steps' && Array.isArray(raw)) {
+      // A browser act batch: what each step does, never what it enters.
+      const steps = raw.slice(0, 20).flatMap(step => {
+        const action = (step as { page_action?: unknown } | null)?.page_action;
+        return typeof action === 'string' && /^[a-z_]{1,20}$/.test(action) ? [{ page_action: action }] : [];
+      });
+      if (steps.length) safe.steps = steps;
+      continue;
+    }
     if (key === 'files') {
       const files = sanitizePublicToolFiles(raw, workingDir);
       if (files) safe.files = files;
@@ -683,8 +693,11 @@ export function buildBridgeSystemPrompt(capabilities: readonly BridgeCapability[
   if (granted.has('memory.agent')) {
     sentences.push(
       'It provides cross_session_memory; writable scopes are bound by the host, while user/shared global memory is read-only. '
-      + "Orkas memory takes precedence over this CLI's native memory: save durable facts with cross_session_memory, "
-      + 'and when native memory conflicts with Orkas memory or project context, follow Orkas.',
+      // The only writable Orkas store is project memory (2026-11-26), so the
+      // CLI's own working lessons stay native (requester-confirmed 2026-12-07).
+      + 'Project memory is shared by everyone in the project: save there only decisions, judgments and stable facts about the project; '
+      + "keep your own working lessons (debugging and troubleshooting steps, environment quirks, task progress, commit status) in this CLI's native memory. "
+      + 'When native memory conflicts with Orkas memory or project context, follow Orkas.',
     );
   }
   if (granted.has('connectors')) {
@@ -1181,6 +1194,8 @@ export interface RunCliAgentOpts {
   conversationTitle?: string;
   /** Inbound conversation message that triggered this run. */
   currentMessageId: string;
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
+  automaticTodoTarget?: import('../project_task_record').AutomaticTodoTarget;
   /** Conversation project scope, when the CLI turn belongs to a project. */
   projectId?: string;
   cli: LocalCliType;
@@ -1195,6 +1210,9 @@ export interface RunCliAgentOpts {
    *  context out of its own memory. The caller only sets this for a
    *  backend whose registry capability supports continuation. */
   resumeSessionId?: string;
+  requireResumeSession?: boolean;
+  /** Checkpoint provenance stays private to the host, outside the event stream. */
+  onSessionStarted?: (sessionId: string, runId: string) => void;
   prompt: string;
   systemPrompt?: string;
   resumeFallbackPrompt?: string;
@@ -1237,6 +1255,8 @@ export interface RunCliAgentResult {
   failureCategory?: CliFailureCategory;
   /** Redacted, bounded last lines the CLI wrote to stderr before failing. */
   stderrExcerpt?: string;
+  /** The host or native protocol proved no attempt submitted the task. */
+  executionNotStarted?: true;
   cliError?: LocalCliEntry['error'] | 'model_unsupported' | 'parameter_unsupported' | 'tool_restore_failed' | 'tool_setup_failed';
   cliPath?: string;
   cliVersion?: string;
@@ -1378,7 +1398,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     if (parameter) {
       const error = t('cli_agent.parameter_unsupported', { cli: _cliBrandLabel(opts.cli), parameter });
       opts.onEvent({ type: 'done', status: 'failed', error, cliError: 'parameter_unsupported' });
-      return { runId: '', status: 'failed', error, cliError: 'parameter_unsupported' };
+      return { runId: '', status: 'failed', error, cliError: 'parameter_unsupported', executionNotStarted: true };
     }
   }
   const executionStartedAt = Date.now();
@@ -1407,7 +1427,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     log.warn('local agent backend missing', runLogContext);
     const err = `local CLI backend not implemented: ${opts.cli}`;
     opts.onEvent({ type: 'done', status: 'failed', error: err });
-    return { runId: '', status: 'failed', error: err };
+    return { runId: '', status: 'failed', error: err, executionNotStarted: true };
   }
 
   // Pre-flight probe. A user might have uninstalled the CLI between
@@ -1470,6 +1490,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
   let streamedOutput = '';
   // Completed calls leave the active-call map; execution evidence must survive them.
   let toolUseObserved = false;
+  let executionMayHaveStarted = false;
   let terminal: {
     status: RunCliAgentResult['status'];
     output?: string;
@@ -1481,6 +1502,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     usage?: unknown;
     failureKind?: string;
     retrySafe?: boolean;
+    executionNotStarted?: boolean;
     bootstrapTimeout?: boolean;
     cliError?: RunCliAgentResult['cliError'];
     stderrTail?: string;
@@ -1532,6 +1554,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
       usage: e.usage,
       failureKind: typeof e.failureKind === 'string' ? e.failureKind : undefined,
       retrySafe: e.retrySafe === true,
+      executionNotStarted: e.executionNotStarted === true,
       bootstrapTimeout: e.bootstrapTimeout === true,
       cliError: e.cliError === 'model_unsupported' || e.cliError === 'parameter_unsupported' || e.cliError === 'tool_restore_failed' || e.cliError === 'tool_setup_failed' ? e.cliError : undefined,
       stderrTail: typeof e.stderrTail === 'string' ? e.stderrTail : undefined,
@@ -2082,6 +2105,8 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
         cli: opts.cli,
         permissionPolicy,
         currentMessageId: opts.currentMessageId,
+        predecessorHistoryRecords: opts.predecessorHistoryRecords,
+        automaticTodoTarget: opts.automaticTodoTarget,
         ...(opts.projectId ? { projectId: opts.projectId } : {}),
         workingDir: opts.cwd,
         signal: opts.signal,
@@ -2144,6 +2169,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     resumeSessionId?: string;
     reuseSessionInstructions?: boolean;
   }) => {
+    let backendInvoked = false;
     try {
       const helpArgs = CLI_TASK_HELP_ARGS[opts.cli];
       const cliFlags = helpArgs && !opts.signal.aborted && Date.now() < deadlineAt
@@ -2174,6 +2200,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
           error: t('cli_agent.parameter_unsupported', { cli: opts.cli, parameter: unsupported }) });
         return;
       }
+      backendInvoked = true;
       await backend.run({
         binPath: entry.path,
         cliVersion: entry.fullVersion || entry.version || undefined,
@@ -2226,6 +2253,12 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
           }),
         }))),
         resumeSessionId: attempt.resumeSessionId,
+        requireResumeSession: opts.requireResumeSession,
+        onSessionStarted: sessionId => {
+          taskExecutionObserved = true;
+          if (inspectResumeAttempt) resumeAttemptExecuted = true;
+          opts.onSessionStarted?.(sessionId, handle.runId);
+        },
         signal: opts.signal,
         onEvent,
         onActiveRunIngress: opts.onActiveRunIngress,
@@ -2266,6 +2299,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
         onEvent({ type: 'done', status: 'failed', error: msg });
       }
     } finally {
+      if (backendInvoked && !terminal?.executionNotStarted && !terminal?.retrySafe) executionMayHaveStarted = true;
       // Fail closed on every path. Backends also clear at their authoritative
       // terminal event so the UI updates promptly; this covers throws, process
       // crashes, and future adapters that forget the lifecycle callback.
@@ -2284,7 +2318,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     if (!terminal) {
       onEvent({ type: 'done', status: 'failed', error: 'backend exited without terminal event' });
     }
-    const mayRecoverFresh = inspectResumeAttempt
+    const mayRecoverFresh = !opts.requireResumeSession && inspectResumeAttempt
       && resumeRejected
       && terminal?.status === 'failed'
       && !resumeAttemptExecuted
@@ -2308,7 +2342,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     // digesting an interrupted session and ate the user's message on the way
     // through. Send it once more rather than telling the user the model
     // returned nothing — the message is otherwise simply lost.
-    const mayResend = !mayRecoverFresh
+    const mayResend = !opts.requireResumeSession && !mayRecoverFresh
       && !resendAttempted
       && !opts.signal.aborted
       && resumeConsumedTheTurn({
@@ -2338,7 +2372,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     // recovery payload for a fresh thread. Never replay an uncertain submission
     // or replace a native session with a delta-only user message.
     if (
-      opts.cli === 'codex'
+      !opts.requireResumeSession && opts.cli === 'codex'
       && terminal?.status === 'failed'
       && terminal.failureKind === 'cli_protocol'
       && terminal.bootstrapTimeout === true
@@ -2372,7 +2406,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     // a task that may already have changed files or called tools is never
     // replayed silently under another binary.
     while (
-      !bootstrapRecoveryAttempted
+      !opts.requireResumeSession && !bootstrapRecoveryAttempted
       && terminal?.status === 'failed'
       && !(opts.cli === 'codex' && terminal.bootstrapTimeout)
       && terminal.retrySafe === true
@@ -2480,6 +2514,8 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
             : 'cli_failed_after_output',
     } satisfies Pick<RunCliAgentResult, 'failureCategory'> : {}),
     ...(stderrExcerpt ? { stderrExcerpt } : {}),
+    ...((terminal.status === 'failed' || terminal.status === 'timeout')
+      && !executionMayHaveStarted && !taskExecutionObserved ? { executionNotStarted: true as const } : {}),
     ...(terminal.cliError ? { cliError: terminal.cliError } : {}),
     ...(entry.path ? { cliPath: entry.path } : {}),
     ...(entry.version ? { cliVersion: entry.fullVersion || entry.version } : {}),

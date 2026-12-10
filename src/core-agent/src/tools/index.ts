@@ -58,7 +58,7 @@ export {
   workspaceDiffTool,
 } from "./workspace-diff.js";
 export type { WorkspaceDiffProvider } from "./workspace-diff.js";
-export { configureWebFetchRenderer, webFetchTool } from "./web-fetch.js";
+export { configureWebFetchRenderer, createWebFetchTool, webFetchTool } from "./web-fetch.js";
 export type { WebFetchRenderedPage, WebFetchRenderer } from "./web-fetch.js";
 export { createExecutionPlanTool, type ExecutionPlanController } from "./execution-plan.js";
 export {

@@ -220,6 +220,17 @@ describe("Errors", () => {
       expect(isTerminalRecoveryError(lookalike)).toBe(false);
     });
 
+    it("keeps conflicting tool and stop signals terminal through provider wrappers", () => {
+      const policy = { permanent_statuses: [], permanent_message_patterns: [], permanent_code_patterns: [] };
+      const cause = Object.assign(new Error("Conflicting provider response"), { code: "PROVIDER_TOOL_STOP_CONFLICT" });
+      const wrapped = new ProviderError("Provider failed", "test", undefined, cause);
+      expect(classifyRetryableErrorWithPolicy(wrapped, policy)).toBeNull();
+      expect(isTerminalRecoveryError(wrapped)).toBe(true);
+      const prose = new ProviderError("The message mentions PROVIDER_TOOL_STOP_CONFLICT", "test");
+      expect(classifyRetryableErrorWithPolicy(prose, policy)).toBe("network");
+      expect(isTerminalRecoveryError(prose)).toBe(false);
+    });
+
     it("never retries structured provider safety errors even when runtime policy removes every blacklist", () => {
       const policy = {
         permanent_statuses: [],

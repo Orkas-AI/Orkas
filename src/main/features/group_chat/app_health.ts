@@ -10,7 +10,8 @@
  */
 
 import * as auth from '../auth';
-import type { RunHealth } from '../local_agents/run_health';
+import { getActiveUserId, hasActiveUser } from '../users';
+import type { ConversationRunPhase, RunHealth } from '../local_agents/run_health';
 import * as connectorManager from '../connectors/manager';
 import { isConnectorRuntimeEnabled } from '../connectors/availability';
 import { isConnectorUsable } from '../connectors/types';
@@ -19,19 +20,19 @@ import {
   readEnabledMap,
 } from '../component_enabled';
 import * as kbVector from '../kb_vector';
-import { appHealthProbeFailed, appHealthProbeSucceeded } from './app_health_contract';
-
-export type AppHealthDomain = 'model' | 'connectors' | 'kb' | 'tasks';
-export const APP_HEALTH_DOMAINS: readonly AppHealthDomain[] = ['model', 'connectors', 'kb', 'tasks'];
+import { APP_HEALTH_QUERY_DOMAINS, type AppHealthDomain, appHealthProbeFailed, appHealthProbeSucceeded } from './app_health_contract';
+export { APP_HEALTH_DOMAINS, APP_HEALTH_QUERY_DOMAINS, type AppHealthDomain } from './app_health_contract';
 
 export function isAppHealthDomain(value: string): value is AppHealthDomain {
-  return (APP_HEALTH_DOMAINS as readonly string[]).includes(value);
+  return (APP_HEALTH_QUERY_DOMAINS as readonly string[]).includes(value);
 }
 
 export interface AppHealthTasksProbe {
   active_work: boolean;
   active_conversation_count: number;
   other_active_conversation_count: number;
+  /** Counts can overlap when a conversation has multiple active phases. */
+  other_active_conversation_phases: Record<ConversationRunPhase, number>;
   current_conversation: {
     processing: boolean;
     in_flight_actor_count: number;
@@ -44,14 +45,14 @@ export interface AppHealthTasksProbe {
 
 const CONNECTOR_ITEM_CAP = 20;
 
-async function modelProbe(): Promise<Record<string, unknown>> {
+async function modelProbe(uid: string): Promise<Record<string, unknown>> {
+  const inventory = await auth.getModelDiagnosticInventory(uid);
+  if (!hasActiveUser() || getActiveUserId() !== uid) throw new Error('Model diagnostic account changed');
   const configured = auth.hasConfiguredModel().configured;
-  const cfg = await auth.getConfig();
   const cooldown = auth.getConfiguredModelCooldown();
   return {
     configured,
-    default_provider: cfg.provider || null,
-    default_model: cfg.model || null,
+    ...inventory,
     // `kind` is the bounded failure classification; the free-form reason and
     // profile label are deliberately dropped.
     credential_cooldown: cooldown
@@ -87,6 +88,27 @@ async function connectorsProbe(uid: string): Promise<Record<string, unknown>> {
   };
 }
 
+/** Explicit query only: reuse the normal version probes and read account-owned
+ * definitions. A configured Agent is not proof of a CLI login or a working run. */
+async function localAgentsProbe(uid: string): Promise<Record<string, unknown>> {
+  if (!hasActiveUser() || getActiveUserId() !== uid) throw new Error('Local Agent diagnostic account changed');
+  const [{ detectAll }, { listLocalCliAgentsForUser }] = await Promise.all([
+    import('../local_agents/registry'), import('../agents'),
+  ]);
+  const [entries, configured] = await Promise.all([
+    detectAll({ force: true }), listLocalCliAgentsForUser(uid),
+  ]);
+  if (!hasActiveUser() || getActiveUserId() !== uid) throw new Error('Local Agent diagnostic account changed');
+  return {
+    items: entries.map(entry => ({
+      type: entry.type,
+      status: entry.error ?? (entry.validation === 'pending' ? 'pending' : entry.available ? 'compatible' : 'version_unknown'),
+      version: entry.version,
+      configured: !!configured[entry.type],
+    })),
+  };
+}
+
 export async function collectAppHealth(
   uid: string,
   domains: readonly AppHealthDomain[],
@@ -95,10 +117,11 @@ export async function collectAppHealth(
   const out: Record<string, unknown> = {};
   for (const domain of domains) {
     try {
-      if (domain === 'model') out.model = appHealthProbeSucceeded(await modelProbe());
+      if (domain === 'model') out.model = appHealthProbeSucceeded(await modelProbe(uid));
       else if (domain === 'connectors') out.connectors = appHealthProbeSucceeded(await connectorsProbe(uid));
       else if (domain === 'kb') out.kb = appHealthProbeSucceeded(kbVector.statusSummary(uid));
       else if (domain === 'tasks') out.tasks = appHealthProbeSucceeded(tasksProbe());
+      else if (domain === 'local_agents') out.local_agents = appHealthProbeSucceeded(await localAgentsProbe(uid));
     } catch {
       out[domain] = appHealthProbeFailed();
     }

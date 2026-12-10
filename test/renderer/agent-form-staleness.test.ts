@@ -146,7 +146,8 @@ describe('form answer and replay ordering', () => {
     let release!: () => void;
     const pending = new Promise<void>(resolve => { release = resolve; });
     let next: ReturnType<typeof mount> | undefined;
-    runtime.sendInConversation = async () => {
+    runtime.sendInConversation = async (_cid: string, _text: string, _extra: unknown, options: { onAccepted: () => void }) => {
+      options.onAccepted();
       next = mount('f2', '2026-11-14T00:00:02Z');
       await pending;
       return { started: true };
@@ -156,10 +157,30 @@ describe('form answer and replay ordering', () => {
     try {
       await vi.waitFor(() => expect(next).toBeDefined());
       expect(first.message.form.submitted).toBe(true);
-      expect(first.host.view.stale).toBe(false);
-      expect(first.classes.has('is-submitted')).toBe(true);
+      expect(first.host.view.readonly).toBe(true);
       expect(next!.host.view.stale).toBe(false);
     } finally { release(); await submitted; }
+  });
+
+  it('keeps the form unsubmitted until the conversation send acknowledges receipt', async () => {
+    const { runtime, mount } = fixture();
+    let accept!: () => void;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    runtime.sendInConversation = async (_cid: string, _text: string, _extra: unknown, options: { onAccepted: () => void }) => {
+      accept = options.onAccepted;
+      await pending;
+      return { started: false, errored: true };
+    };
+    const first = mount('f1', '2026-11-14T00:00:01Z');
+    const submission = first.host.view.onSubmit('', { answer: 'Yes' }, []);
+    try {
+      await vi.waitFor(() => expect(accept).toBeTypeOf('function'));
+      expect(first.message.form.submitted).toBe(false);
+      expect(first.host.view.readonly).toBe(false);
+      accept();
+      expect(first.host.view.readonly).toBe(true);
+    } finally { finish(); await submission; }
   });
 
   it.each(['declined', 'thrown'])('keeps the answer retryable when replay is %s', async mode => {

@@ -7,7 +7,7 @@ import {
 } from "quickjs-emscripten";
 import type { RunProgramLimits } from "./run-program.js";
 import type {
-  ProgramChildResult, ProgramErrorDiagnostic, ProgramVmRequest, ProgramVmResult,
+  ProgramChildResult, ProgramErrorDiagnostic, ProgramVmRequest, ProgramVmResult, UnavailableProgramTool,
 } from "./run-program-protocol.js";
 
 /** Only called by the trusted worker entry. All model code stays in QuickJS. */
@@ -32,8 +32,8 @@ export async function executeProgramVm(
     code: Atomics.load(cancelled, 0) ? "E_PROGRAM_ABORTED"
       : wallDeadlineTripped ? "E_PROGRAM_TIMEOUT"
       : syncSliceTripped ? "E_PROGRAM_CPU_SLICE" : fallbackCode ?? classifyProgramError(message),
-    message: syncSliceTripped ? syncSliceMessage(limits)
-      : clarifyProgramApiError(message, code, toolNames),
+    ...(syncSliceTripped ? { message: syncSliceMessage(limits) }
+      : describeProgramApiError(message, code, error, toolNames)),
     ...(error ? { error } : {}),
   });
   try {
@@ -174,27 +174,33 @@ Object.freeze(globalThis.tools);
 }
 
 
-function clarifyProgramApiError(message: string, source: string, toolNames: readonly string[]): string {
-  if (!/(?:not a function|not callable|undefined|cannot read propert)/i.test(message)) return message;
+function describeProgramApiError(
+  message: string,
+  source: string,
+  error: ProgramErrorDiagnostic | undefined,
+  toolNames: readonly string[],
+): { message: string; unavailableTool?: UnavailableProgramTool } {
+  if (message !== "TypeError: not a function" || !error?.line || !error.column) return { message };
 
-  const outputHelper = /\b(text|json)\s*\.\s*([A-Za-z_$][\w$]*)/.exec(source);
-  if (outputHelper) {
-    const helper = outputHelper[1];
-    return `${message} ${helper}(value) is an output function; it has no .${outputHelper[2]} method.`.slice(0, 800);
+  // QuickJS points to the call's opening parenthesis and counts code points.
+  // Inspect only the callee at that location, so unrelated source does not supply a hint.
+  const line = Array.from(source.split(/\r?\n/)[error.line - 1] ?? "");
+  const column = error.column - 1;
+  if (line[column] !== "(") return { message };
+  const prefix = line.slice(0, column).join("");
+  const call = /\b(tools|text|json)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(?:"([\w$-]+)"|'([\w$-]+)')\s*\])\s*$/u.exec(prefix);
+  if (!call || /(?:\.\s*|[$\p{ID_Continue}])$/u.test(prefix.slice(0, call.index))) return { message };
+
+  const [, receiver, property, doubleQuoted, singleQuoted] = call;
+  const name = property ?? doubleQuoted ?? singleQuoted;
+  if (receiver === "tools") {
+    if (toolNames.includes(name)) return { message };
+    const suggestion = name.length <= 128 ? nearestProgramToolName(name, toolNames) : undefined;
+    return { message, unavailableTool: { name, suggestion } };
   }
-
-  const references = [
-    ...source.matchAll(/\btools\s*\.\s*([A-Za-z_$][\w$]*)/g),
-    ...source.matchAll(/\btools\s*\[\s*["']([^"']+)["']\s*\]/g),
-  ];
-  const unknown = references.map((match) => match[1]).find((name) => !toolNames.includes(name));
-  if (!unknown) return message;
-  const suggestion = nearestProgramToolName(unknown, toolNames);
-  const guidance = suggestion
-    ? `Unknown tools.${unknown}; use exact provider tool names. Did you mean tools.${suggestion}?`
-    : `Unknown tools.${unknown}; use an exact provider snake_case tool name.`;
-  return `${message} ${guidance}`.slice(0, 800);
+  return { message: `${message} ${receiver}(value) is an output function; it has no .${name} method.`.slice(0, 800) };
 }
+
 
 function nearestProgramToolName(input: string, candidates: readonly string[]): string | undefined {
   const normalized = input.replace(/[_-]/g, "").toLowerCase();
@@ -227,7 +233,6 @@ function editDistance(left: string, right: string): number {
   }
   return previous[right.length];
 }
-
 
 function parseOutputs(serialized: string): string[] {
   try {

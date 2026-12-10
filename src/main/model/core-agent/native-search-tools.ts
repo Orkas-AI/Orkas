@@ -71,18 +71,29 @@ export function nativeSearchToolForApi(api: string | undefined): Record<string, 
 
 // Capability facts, not model routing or a list of selectable models. Unknown
 // IDs keep the executable Orkas search route; API compatibility is insufficient.
-// Sources (checked 2026-09-12): OpenAI model pages and tools-web-search guide;
-// https://ai.google.dev/gemini-api/docs/generate-content/google-search
-const OPENAI_SEARCH_MODELS = new Set([
+// Existing OpenAI Responses eligibility shared across direct, Codex and Azure.
+// Keep additional evidence scoped to its actual API below.
+const SHARED_OPENAI_SEARCH_MODELS = new Set([
   'gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o3', 'o4-mini',
   'gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5.1', 'gpt-5.2', 'gpt-5.3-codex',
   'gpt-5.4', 'gpt-5.5', 'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-astra',
 ]);
+// Direct Responses documentation and Codex OAuth completed web_search_call
+// probes cover these same models as of 2026-12-09.
+// https://developers.openai.com/api/docs/models
+const OPENAI_AND_CODEX_SEARCH_MODELS = new Set([
+  'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra',
+]);
+const OPENAI_SEARCH_MODELS_BY_API = new Map([
+  ['openai-responses', OPENAI_AND_CODEX_SEARCH_MODELS],
+  ['openai-codex-responses', OPENAI_AND_CODEX_SEARCH_MODELS],
+]);
 // Tool combinations are supported by documented Gemini 3 and 4 models.
-// Gemini 4 Argon checked 2026-10-19.
+// Gemini 4 Argon checked 2026-10-19. Neon, Hydrogen and Carbon checked 2026-12-09.
+// https://ai.google.dev/gemini-api/docs/generate-content/google-search#supported-models
 // https://ai.google.dev/gemini-api/docs/generate-content/tool-combination
 const GOOGLE_SEARCH_MODELS = new Set([
-  'gemini-4-argon',
+  'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen',
   'gemini-3-flash-preview', 'gemini-3.1-pro-preview',
   'gemini-3.1-flash-lite-preview', 'gemini-3.1-flash-lite',
   'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-3.8-flash',
@@ -93,14 +104,15 @@ export function nativeSearchToolForModel(
   model: { api?: string; id?: string; provider?: string },
   payload: { reasoning?: { effort?: unknown } },
 ): Record<string, unknown> | undefined {
-  if (!model.id || !model.provider || providerApi(model.provider) !== model.api) return undefined;
+  if (!model.id || !model.provider || !model.api || providerApi(model.provider) !== model.api) return undefined;
   const tool = nativeSearchToolForApi(model.api);
   if (!tool) return undefined;
   // Official dated snapshots retain the named model's capability. Deployment
   // aliases and unreviewed variants must not inherit it from a similar name.
   const id = model.id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
   if (tool.type === 'web_search') {
-    if (!OPENAI_SEARCH_MODELS.has(id)) return undefined;
+    const additionalModels = OPENAI_SEARCH_MODELS_BY_API.get(model.api);
+    if (!SHARED_OPENAI_SEARCH_MODELS.has(id) && !additionalModels?.has(id)) return undefined;
     if (['gpt-5', 'gpt-5-mini', 'gpt-5-nano'].includes(id) && payload.reasoning?.effort === 'minimal') return undefined;
   } else if (!GOOGLE_SEARCH_MODELS.has(id)) return undefined;
   return tool;

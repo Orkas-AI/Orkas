@@ -501,7 +501,7 @@ describe('conversation polling history reconcile', () => {
     const body = conversationSource.slice(start, end);
     const responseGuard = body.indexOf('if (cid !== currentCid) return;');
     const lateSnapshot = body.indexOf(
-      'if (preserveScroll) scrollSnapshot = _captureHistoryReloadScroll(container);',
+      'if (preserveScroll) scrollSnapshot = _captureHistoryReloadScroll(container',
     );
     const domReplacement = body.indexOf("container.innerHTML = '';");
 

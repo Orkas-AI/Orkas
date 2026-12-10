@@ -137,6 +137,61 @@ describe('group_chat state › durable executing turn identity', () => {
   });
 });
 
+describe('group_chat state › device-local queued message recovery', () => {
+  it('keeps planned children separate from unsent messages and removes them with their conversation', async () => {
+    const recovery = await import('../../../../src/main/features/group_chat/queued-message-recovery');
+    const taskId = '000000000002';
+    const plan = { sourceMsgId: '000000000001', assignmentContext: 'Draft the second section.',
+      sourceRecipients: ['writer', 'designer'], originalAfterTaskIds: ['000000000003'] };
+    await expect(recovery.writePlannedRecovery(TEST_UID, TEST_CID, 'not-a-task-id', plan))
+      .rejects.toThrow('Invalid planned task ID');
+    recovery.claimPlannedRecovery(TEST_UID, TEST_CID, taskId);
+    expect(recovery.plannedRecoveryRetentionIds(TEST_UID, TEST_CID)).toEqual(new Set([taskId]));
+    await recovery.writePlannedRecovery(TEST_UID, TEST_CID, taskId, plan);
+    expect((await recovery.listTaskRecoveries(TEST_UID, TEST_CID)).plannedIds.size).toBe(0);
+    expect(recovery.plannedRecoveryRetentionIds(TEST_UID, TEST_CID)).toEqual(new Set([taskId]));
+    expect(recovery.plannedRecoveryRetentionIds('other-user', TEST_CID).size).toBe(0);
+    expect(recovery.plannedRecoveryRetentionIds(TEST_UID, 'other-task').size).toBe(0);
+    recovery.releasePlannedRecovery(TEST_UID, TEST_CID, taskId);
+    expect(recovery.plannedRecoveryRetentionIds(TEST_UID, TEST_CID)).toEqual(new Set([taskId]));
+    expect(await recovery.listTaskRecoveries(TEST_UID, TEST_CID)).toEqual({ messages: [], plannedIds: new Set([taskId]) });
+    expect(await recovery.readPlannedRecovery(TEST_UID, TEST_CID, taskId)).toEqual(plan);
+    expect(await recovery.readPlannedRecovery('other-user', TEST_CID, taskId)).toBeNull();
+    expect(await recovery.readPlannedRecovery(TEST_UID, 'other-task', taskId)).toBeNull();
+    await recovery.purgeQueuedMessageRecoveries(TEST_UID, TEST_CID);
+    expect((await recovery.listTaskRecoveries(TEST_UID, TEST_CID)).plannedIds.size).toBe(0);
+    expect(await recovery.readPlannedRecovery(TEST_UID, TEST_CID, taskId)).toBeNull();
+    expect(recovery.plannedRecoveryRetentionIds(TEST_UID, TEST_CID).size).toBe(0);
+  });
+
+  it('isolates an unstarted message by account and conversation and suppresses an already published recovery', async () => {
+    const recovery = await import('../../../../src/main/features/group_chat/queued-message-recovery');
+    const paths = await import('../../../../src/main/paths');
+    const layout = await import('../../../../src/main/util/project-layout');
+    const storage = await import('../../../../src/main/storage');
+    const record = {
+      message: { id: '000000000001', ts: '2026-12-01T00:00:00Z', from: 'user', to: ['writer'], text: 'Pending instruction.' },
+      recipient: { kind: 'agent' as const, id: 'writer', name: 'Writer' },
+    };
+    await recovery.keepQueuedMessage(TEST_UID, TEST_CID, record);
+    expect(paths.queuedMessageRecoveryDir(TEST_UID, TEST_CID)).toBe(path.join(paths.userLocalRoot(TEST_UID), 'queued-message-recovery', TEST_CID));
+    expect(await recovery.listQueuedMessageRecoveries(TEST_UID, TEST_CID)).toEqual([]);
+    recovery.releaseQueuedMessage(TEST_UID, TEST_CID, record.message.id);
+    expect(await recovery.listQueuedMessageRecoveries('other-user', TEST_CID)).toEqual([]);
+    expect(await recovery.listQueuedMessageRecoveries(TEST_UID, 'other-task')).toEqual([]);
+    expect(await recovery.listQueuedMessageRecoveries(TEST_UID, TEST_CID)).toEqual([record]);
+
+    await recovery.keepQueuedMessage(TEST_UID, TEST_CID, record);
+    await recovery.markQueuedMessagePublishing(TEST_UID, TEST_CID, record.message);
+    recovery.releaseQueuedMessage(TEST_UID, TEST_CID, record.message.id);
+    expect(await recovery.listQueuedMessageRecoveries(TEST_UID, TEST_CID)).toEqual([{ ...record, publishing: true }]);
+
+    await storage.appendJsonl(layout.conversationMessageReadFile(TEST_UID, TEST_CID), record.message);
+    expect(await recovery.listQueuedMessageRecoveries(TEST_UID, TEST_CID)).toEqual([]);
+    expect(fs.readdirSync(paths.queuedMessageRecoveryDir(TEST_UID, TEST_CID))).toEqual([]);
+  });
+});
+
 describe('group_chat state › addMember + ensureAgentMember', () => {
   it('addMember idempotent — second call with same id returns false', async () => {
     const s = await import('../../../../src/main/features/group_chat/state');
@@ -756,42 +811,44 @@ describe('group_chat facade › runtimeStatus orphan recovery', () => {
   });
 });
 
-// Two coding agents' FIRST turns in one conversation race the lazy
-// coding-project-dir initialisation. The conversation contract is one frozen
-// dir for its whole lifetime, so exactly one initialiser may win and both
-// racers must converge on the winner — a check-then-set outside the state
-// lock let the loser overwrite the winner while each turn ran in its own cwd.
-describe('group_chat state › setCodingProjectDirOnce', () => {
-  it('concurrent first-turn initialisers converge on exactly one winner', async () => {
+describe('group_chat state › coding directory inheritance', () => {
+  it('concurrent first turns share one directory and later follow the same Agent', async () => {
     const s = await import('../../../../src/main/features/group_chat/state');
+    const dirForAgent: Record<string, string> = {
+      'agent-a': '/proj/from-agent-a', 'agent-b': '/proj/from-agent-b',
+    };
+    const lookup = (id: string) => ({ directory: dirForAgent[id], explicit: id === 'agent-a' });
     const [a, b] = await Promise.all([
-      s.setCodingProjectDirOnce(TEST_UID, TEST_CID, '/proj/from-agent-a', { explicit: true }),
-      s.setCodingProjectDirOnce(TEST_UID, TEST_CID, '/proj/from-agent-b', { explicit: false }),
+      s.resolveCodingProjectDir(TEST_UID, TEST_CID, 'agent-a', lookup),
+      s.resolveCodingProjectDir(TEST_UID, TEST_CID, 'agent-b', lookup),
     ]);
-    const winners = [a, b].filter((r) => r.applied);
-    expect(winners).toHaveLength(1);
-    const winnerDir = winners[0].state.coding_project_dir;
-    expect(['/proj/from-agent-a', '/proj/from-agent-b']).toContain(winnerDir);
-    // Both racers observe the SAME recorded dir, and disk agrees.
-    expect(a.state.coding_project_dir).toBe(winnerDir);
-    expect(b.state.coding_project_dir).toBe(winnerDir);
+    const owner = a.coding_project_dir_agent_id!;
+    expect(['agent-a', 'agent-b']).toContain(owner);
+    expect(a.coding_project_dir).toBe(dirForAgent[owner]);
+    expect(b.coding_project_dir).toBe(a.coding_project_dir);
     const persisted = await s.readState(TEST_UID, TEST_CID);
-    expect(persisted.coding_project_dir).toBe(winnerDir);
-    // The explicit flag belongs to the winner, not the loser.
-    expect(persisted.coding_project_dir_explicit === true)
-      .toBe(winnerDir === '/proj/from-agent-a');
+    expect(persisted.coding_project_dir).toBe(a.coding_project_dir);
+    expect(persisted.coding_project_dir_explicit === true).toBe(owner === 'agent-a');
+
+    const otherAgent = owner === 'agent-a' ? 'agent-b' : 'agent-a';
+    dirForAgent[otherAgent] = '/proj/unrelated';
+    expect((await s.resolveCodingProjectDir(TEST_UID, TEST_CID, otherAgent, lookup)).coding_project_dir)
+      .toBe(a.coding_project_dir);
+    dirForAgent[owner] = '/proj/updated';
+    expect((await s.resolveCodingProjectDir(TEST_UID, TEST_CID, otherAgent, lookup)).coding_project_dir)
+      .toBe('/proj/updated');
   });
 
-  it('never overwrites an existing dir and ignores a blank one', async () => {
+  it('honors a conversation folder choice and leaves a missing default unset', async () => {
     const s = await import('../../../../src/main/features/group_chat/state');
     await s.setCodingProjectDir(TEST_UID, TEST_CID, '/proj/user-chosen', { explicit: true });
-    const later = await s.setCodingProjectDirOnce(TEST_UID, TEST_CID, '/proj/other', { explicit: false });
-    expect(later.applied).toBe(false);
-    expect(later.state.coding_project_dir).toBe('/proj/user-chosen');
-    expect(later.state.coding_project_dir_explicit).toBe(true);
+    const later = await s.resolveCodingProjectDir(TEST_UID, TEST_CID, 'agent-a', () => (
+      { directory: '/proj/other', explicit: false }
+    ));
+    expect(later.coding_project_dir).toBe('/proj/user-chosen');
+    expect(later.coding_project_dir_explicit).toBe(true);
 
-    const blank = await s.setCodingProjectDirOnce(TEST_UID, 'cid-fresh', '   ', { explicit: false });
-    expect(blank.applied).toBe(false);
+    await s.resolveCodingProjectDir(TEST_UID, 'cid-fresh', 'agent-a', () => ({ directory: '', explicit: false }));
     expect((await s.readState(TEST_UID, 'cid-fresh')).coding_project_dir).toBeUndefined();
   });
 });

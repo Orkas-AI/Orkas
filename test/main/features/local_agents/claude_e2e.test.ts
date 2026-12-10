@@ -883,6 +883,52 @@ input.on('line', (line) => {
     expect(done.status).toBe('completed');
   });
 
+  it('names the MCP server and tool of a Claude MCP permission request for the host prompt', async () => {
+    // Real Claude Code 2.1.332 request shape for an MCP tool (2026-11-28).
+    const fake = writeNodeExecutable(tmpDir, 'claude-mcp', `
+const readline = require('node:readline');
+const input = readline.createInterface({ input: process.stdin });
+let lineCount = 0;
+input.on('line', () => {
+  lineCount += 1;
+  if (lineCount === 1) {
+    process.stdout.write('{"type":"system","subtype":"init","session_id":"sess-mcp","cwd":"/x"}\\n');
+    process.stdout.write(JSON.stringify({ type: 'control_request', request_id: 'req-mcp', request: {
+      subtype: 'can_use_tool', tool_name: 'mcp__orkas__orkas_run_skill',
+      mcp_server: { name: 'orkas', source: 'dynamic' }, display_name: 'Orkas Run Skill',
+      input: { skill: 'pdf-tools', script: 'scripts/merge.py' },
+      permission_suggestions: [], tool_use_id: 'toolu_1',
+    } }) + '\\n');
+  } else if (lineCount === 2) {
+    process.stdout.write('{"type":"result","subtype":"success","result":"ok"}\\n');
+    input.close();
+  }
+});
+`);
+    const requestPermission = vi.fn(async () => 'allow_once' as const);
+    const events: any[] = [];
+    await claudeBackend.run({
+      binPath: fake,
+      prompt: 'merge the PDFs',
+      permissionPolicy: 'ask',
+      requestPermission,
+      cwd: tmpDir,
+      signal: new AbortController().signal,
+      onEvent: e => events.push(e),
+      timeoutMs: 3000,
+    });
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(requestPermission).toHaveBeenCalledWith({
+      id: 'req-mcp',
+      tool: 'mcp__orkas__orkas_run_skill',
+      description: undefined,
+      command: undefined,
+      subject: undefined,
+      mcpCall: { server: 'orkas', tool: 'orkas_run_skill', input: { skill: 'pdf-tools', script: 'scripts/merge.py' } },
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+  });
+
   it.each([
     {
       label: 'the user denies it',
@@ -1096,6 +1142,12 @@ process.stdin.on('data', (buf) => {
         taskType: 'local_bash',
         message: 'long build',
       }));
+      // Only the status that follows the completed result marks the reply.
+      const boundaries = events.filter(event => event.type === 'status' && event.resultBoundary === true);
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0].status).toBe('background-running');
+      expect(events.indexOf(boundaries[0])).toBeGreaterThan(
+        events.findIndex(event => event.type === 'status' && event.status === 'result'));
       expect(() => process.kill(pid, 0)).not.toThrow();
       expect(backgroundHandles).toHaveLength(1);
 

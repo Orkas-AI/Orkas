@@ -10,6 +10,8 @@ import {
   TOOL_GROUPS,
 } from '../../../../src/main/model/core-agent/tool-catalog';
 import { TOOL_CATALOG_REVISION } from '../../../../src/main/model/core-agent/tool-catalog-revision';
+import { toToolDefinition } from '../../../../src/core-agent/src/tools/base';
+const namedAgentGroups = ['workspace.read', 'library'] as const;
 
 describe('tool-surface', () => {
   it.each(['scoped', 'legacy'] as const)('exposes only apply_patch for text editing in %s mode', (mode) => {
@@ -144,6 +146,26 @@ describe('tool-surface', () => {
     expect(surface.dynamicLoading).toBe(true);
     expect(surface.activeToolNames()).toEqual(expect.arrayContaining(['read_files', 'tool_load']));
     expect(surface.activeToolNames()).toHaveLength(2);
+  });
+
+  it('makes an explicitly configured named Agent Library available on the first request and every new turn', () => {
+    process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
+    const make = (configuredGroups: readonly string[]) => createToolSurfaceController({
+      availableToolNames: TOOL_CATALOG.map(entry => entry.name),
+      configuredGroups,
+      scopedEligible: true,
+      dynamicLoadPolicy: 'agent-dependency',
+      allowLegacyAll: false,
+    });
+    for (const surface of [make(namedAgentGroups), make(namedAgentGroups)]) {
+      // A durable Library request must not depend on a speculative workspace
+      // search or successful fallback activation before the first source read.
+      expect(surface.isActive('library')).toBe(true);
+      expect(surface.isActive('read_files')).toBe(true);
+      expect(surface.isActive('project_setup')).toBe(false);
+    }
+    const negativeControl = make(namedAgentGroups.filter(group => group !== 'library'));
+    expect(negativeControl.isActive('library')).toBe(false);
   });
 
   it('keeps the full available surface when legacy rollback is explicit', () => {
@@ -412,7 +434,7 @@ describe('tool-surface', () => {
     expect(states.at(-1)?.loadedGroups).toEqual([]);
   });
 
-  it('batch-loads groups once for the current turn without persisting them', async () => {
+  it('batch-loads groups for the current turn without persisting them', async () => {
     process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
     const states: unknown[] = [];
     const surface = createToolSurfaceController({
@@ -424,7 +446,6 @@ describe('tool-surface', () => {
     });
     const load = createToolLoadTool(surface);
     expect(load.description).toContain('current user turn');
-    expect(load.description).toContain('one call');
 
     const first = JSON.parse((await load.execute(
       { groups: ['workspace', 'library'] },
@@ -757,7 +778,6 @@ describe('tool-surface', () => {
     // The directory owns hierarchy/discovery; the active tool definition
     // already owns invocation timing, batching and permission semantics.
     const loadTool = createToolLoadTool(surface);
-    expect(loadTool.description).toContain('Activate in one call');
     expect(loadTool.description).toContain('not currently exposed');
     expect(loadTool.description).toContain('next model round');
     expect(loadTool.description).toContain('current user turn only');
@@ -776,6 +796,55 @@ describe('tool-surface', () => {
     expect(block).not.toContain('`media`');
     expect(block).not.toContain('(loaded)');
   });
+
+  it.each(['loadable', 'agent-dependency'] as const)(
+    'advertises the per-call limit and permits loading additional groups under the %s policy',
+    async (policy) => {
+      process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
+      const availableToolNames = TOOL_CATALOG.map(({ name }) => name);
+      const surface = createToolSurfaceController({
+        availableToolNames,
+        scopedEligible: true,
+        allowLegacyAll: false,
+        dynamicLoadPolicy: policy,
+      });
+      const loadTool = createToolLoadTool(surface);
+      const definition = toToolDefinition(loadTool);
+      const directory = getLoadableToolGroupsSystemPromptBlock({
+        availableToolNames,
+        allowedGroupIds: surface.loadableGroups(),
+        purpose: policy === 'agent-dependency' ? 'agent-runtime' : 'runtime',
+      });
+
+      expect(definition.inputSchema).toMatchObject({ properties: { groups: { maxItems: 8 } } });
+      expect(definition.description).toMatch(/8 groups per call/i);
+      expect(definition.description).not.toMatch(/in one call/i);
+      expect(directory).not.toMatch(/in one call/i);
+
+      const groups = surface.loadableGroups()
+        .filter((id) => !TOOL_GROUPS.some(({ parent }) => parent === id))
+        .slice(0, 9);
+      expect(groups).toHaveLength(9);
+      const initialTools = surface.activeToolNames();
+      const oversized = await loadTool.execute({ groups }, {} as any);
+      expect(oversized.isError).toBe(true);
+      expect(JSON.parse(oversized.content as string)).toEqual({
+        ok: false,
+        error: 'E_TOOL_GROUP_LIMIT',
+        max_groups: 8,
+      });
+      expect(surface.activeToolNames()).toEqual(initialTools);
+
+      const firstBatch = await loadTool.execute({ groups: groups.slice(0, 8) }, {} as any);
+      expect(JSON.parse(firstBatch.content as string)).toMatchObject({ ok: true });
+      expect(surface.activeToolNames().length).toBeGreaterThan(initialTools.length);
+      const followUp = await loadTool.execute({ groups: groups.slice(8) }, {} as any);
+      expect(JSON.parse(followUp.content as string)).toMatchObject({
+        ok: true,
+        newly_loaded: [groups[8]],
+      });
+    },
+  );
 
   it('rejects a mixed-validity batch atomically, then permits a corrected retry', () => {
     const surface = createToolSurfaceController({

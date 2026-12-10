@@ -5,11 +5,23 @@ import * as path from 'node:path';
 
 const runtime = vi.hoisted(() => ({ uid: 'memory-owner' }));
 vi.mock('../../../src/main/features/users', () => ({ getActiveUserId: () => runtime.uid }));
-// These isolated stores are private; shared membership/publication uses the
-// real project resolver in shared-project-memory.test.ts.
 vi.mock('../../../src/main/features/projects', () => ({ getProject: async () => null }));
 let root: string;
 let previousRoot: string | undefined;
+/** Every file of an account, for byte-level comparison of one-file stores. */
+function snapshotTree(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    if (!fs.existsSync(d)) return;
+    for (const name of fs.readdirSync(d)) {
+      const p = path.join(d, name);
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else out[path.relative(root, p)] = fs.readFileSync(p, 'utf8');
+    }
+  };
+  walk(dir);
+  return out;
+}
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-memory-writes-'));
   previousRoot = process.env.ORKAS_WORKSPACE_ROOT;
@@ -28,48 +40,20 @@ async function modules() {
 async function toolFor(scope: import('../../../src/main/features/memory').MemoryScope) {
   const { memory, writes } = await modules();
   const { createCrossSessionMemoryTool } = await import('../../../src/core-agent/src/tools/memory-tool');
+  // The same receipts the runner returns to the model.
+  const receipt = (pending: Promise<import('../../../src/main/features/memory').MemoryOpResult>) => pending.then(memory.toolWriteReceipt);
   return createCrossSessionMemoryTool({
-    add: (_tier, text, signal) => writes.addMemoryEntry(runtime.uid, scope, text, { signal }),
-    replace: (_tier, oldText, text, signal) => writes.replaceMemoryEntry(runtime.uid, scope, oldText, text, { signal }),
-    remove: (_tier, oldText) => writes.removeMemoryEntry(runtime.uid, scope, oldText),
-    batch: (_tier, revision, operations, signal) => writes.batchMemoryEntries(runtime.uid, scope, revision, operations, { signal }),
-    list: () => memory.listEntries(runtime.uid, scope),
+    add: (_tier, text, signal) => receipt(writes.addMemoryEntry(runtime.uid, scope, text, { signal })),
+    replace: (_tier, oldText, text, signal) => receipt(writes.replaceMemoryEntry(runtime.uid, scope, oldText, text, { signal })),
+    remove: (_tier, oldText) => receipt(writes.removeMemoryEntry(runtime.uid, scope, oldText)),
+    batch: (_tier, revision, operations, signal) => receipt(writes.batchMemoryEntries(runtime.uid, scope, revision, operations, { signal })),
+    list: () => memory.toolListReceipt(runtime.uid, scope),
+    read: (_tier, id) => memory.toolReadReceipt(runtime.uid, scope, id),
+    search: (_tier, query) => memory.toolSearchReceipt(runtime.uid, scope, query),
   }, { includeProjectTier: true });
 }
 const targetOf = (scope: import('../../../src/main/features/memory').MemoryScope) =>
-  scope === 'user' ? 'user' : scope === 'memory' ? 'shared' : 'agent' in scope ? 'agent' : 'project';
-
-describe('memory writes: a full store asks the current model to consolidate', () => {
-  it.each(['user', 'memory', { agent: 'writer' }, { project: 'project-a' }] as const)(
-    'refuses growth in a full %j store, then accepts the model\'s merge and the retried add', async scope => {
-      const { memory } = await modules();
-      const limit = memory.listEntries(runtime.uid, scope).usage.entries_limit!;
-      for (let i = 0; i < limit; i++) memory.addEntry(runtime.uid, scope, `fact ${i}`);
-      const tool = await toolFor(scope);
-      const target = targetOf(scope);
-      const refused = await tool.execute({ action: 'add', target, content: 'new fact' }, {} as any);
-      expect(refused.isError).toBe(true);
-      const receipt = JSON.parse(String(refused.content));
-      // The refusal carries everything needed to consolidate in the same turn.
-      expect(receipt).toMatchObject({ ok: false, entries: expect.arrayContaining(['fact 0', `fact ${limit - 1}`]) });
-      expect(receipt.error).toMatch(/^memory full:/);
-      expect(receipt.error).toContain('Remove obsolete or non-durable entries');
-      expect(receipt.error).toContain('preserve valid durable facts');
-      expect(receipt.error).toContain('skip the new fact and report it unsaved');
-      expect(receipt.usage).toMatchObject({ entries_current: limit, entries_limit: limit, full: true });
-      expect(receipt).not.toHaveProperty('evicted');
-      expect(memory.listEntries(runtime.uid, scope).entries).toHaveLength(limit);
-
-      expect((await tool.execute({ action: 'replace', target, old_text: 'fact 0', content: 'fact 0; fact 1' }, {} as any)).isError).toBe(false);
-      expect((await tool.execute({ action: 'remove', target, old_text: 'fact 1' }, {} as any)).isError).toBe(false);
-      const retried = await tool.execute({ action: 'add', target, content: 'new fact' }, {} as any);
-      expect(retried.isError).toBe(false);
-      expect(memory.listEntries(runtime.uid, scope).entries).toEqual([
-        'fact 0; fact 1', ...Array.from({ length: limit - 2 }, (_, i) => `fact ${i + 2}`), 'new fact',
-      ]);
-    },
-  );
-});
+  typeof scope === 'string' ? 'user' : 'project';
 
 describe('memory writes: validation, account and cancellation boundaries', () => {
   it('cancels batches before activation without leaking old-account entries', async () => {
@@ -103,11 +87,11 @@ describe('memory writes: validation, account and cancellation boundaries', () =>
       expect(memory.listEntries('new-account', scope).entries).toEqual([]);
     } finally { writer.mockRestore(); }
   });
-  it.each(['user', 'memory', { agent: 'writer' }, { project: 'project-a' }] as const)(
+  it.each(['user', 'memory', { project: 'project-a' }] as const)(
     'rejects reserved separators in %j without changing the store', async scope => {
       const { memory } = await modules();
       memory.addEntry(runtime.uid, scope, 'first fact');
-      const before = fs.readFileSync(await memoryFile(scope), 'utf8');
+      const before = snapshotTree(path.join(root, runtime.uid));
       const tool = await toolFor(scope);
       for (const action of ['add', 'replace']) {
         const result = await tool.execute({ action, target: targetOf(scope), content: 'private § note',
@@ -116,7 +100,7 @@ describe('memory writes: validation, account and cancellation boundaries', () =>
         expect(JSON.parse(String(result.content)).error).toContain('§');
         expect(JSON.parse(String(result.content)).error).not.toContain('private');
       }
-      expect(fs.readFileSync(await memoryFile(scope), 'utf8')).toBe(before);
+      expect(snapshotTree(path.join(root, runtime.uid))).toEqual(before);
     },
   );
 
@@ -231,6 +215,21 @@ describe('memory writes: validation, account and cancellation boundaries', () =>
 
 });
 
+describe('memory entry provenance', () => {
+  it('distinguishes Commander and reflection writes in the local store', async () => {
+    const { memory, writes } = await modules();
+    const owner = runtime.uid;
+    const target = 'user';
+    await writes.addMemoryEntry(owner, target, 'Tried weekly digests; readers ignored them.',
+      { modelWriter: 'reflection' });
+    await writes.addMemoryEntry(owner, target, 'Ship on Thursdays.', { modelWriter: 'commander' });
+    expect(memory.listEntries(owner, target).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ author: 'commander', text: 'Ship on Thursdays.' }),
+      expect.objectContaining({ author: 'reflection', text: 'Tried weekly digests; readers ignored them.' }),
+    ]));
+  });
+});
+
 describe('memory writes: retired automatic maintenance', () => {
   it('removes the retired local maintenance state and recovery copies without touching memory', async () => {
     const { memory, writes } = await modules();
@@ -254,7 +253,8 @@ describe('memory writes: retired automatic maintenance', () => {
     expect(runner).not.toHaveProperty('completeMemoryConsolidation');
     const writes = await import('../../../src/main/features/memory-writes');
     expect(Object.keys(writes).sort()).toEqual([
-      'addMemoryEntry', 'batchMemoryEntries', 'removeMemoryEntry', 'removeRetiredMemoryMaintenanceState', 'replaceMemoryEntry',
+      'addMemoryEntry', 'batchMemoryEntries', 'removeMemoryEntry', 'removeRetiredMemoryMaintenanceState',
+      'replaceMemoryEntry',
     ]);
   });
 });

@@ -1,6 +1,7 @@
 import { fileFailure, type FileFailureDiagnostic } from "./file-diagnostics.js";
 import { parameterErrorContent } from '../../../../bin/tool-parameter-errors.cjs';
 import { matchRecoveryContext } from "./match-context.js";
+import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -94,6 +95,7 @@ type PatchWrite = {
   backupPath?: string;
   backupMoved?: boolean;
   targetReplaced?: boolean;
+  publishedNewTarget?: fs.BigIntStats;
 };
 type StagedPatchFile = PatchWrite & {
   parsed: ParsedPatchFile;
@@ -173,9 +175,17 @@ export function parseApplyPatch(patch: unknown): ParsedPatchFile[] | ToolResult 
   while (lines.length && lines[lines.length - 1] === "") lines.pop();
   const beginMarker = lines[0] === "*** Begin Patch";
   const endMarker = lines[lines.length - 1] === "*** End Patch";
-  if (lines.shift() !== "*** Begin Patch" || lines.pop() !== "*** End Patch") {
-    return invalid("E_PATCH_FORMAT", "patch must start with `*** Begin Patch` and end with `*** End Patch`", "patch_envelope", { begin_marker: beginMarker, end_marker: endMarker });
+  if (!beginMarker || !endMarker) {
+    const corrections: string[] = [];
+    if (!beginMarker) corrections.push("The first line must be `*** Begin Patch`.");
+    if (!endMarker) corrections.push("The last non-empty line must be `*** End Patch`.");
+    return invalid("E_PATCH_FORMAT", `${corrections.join(" ")} No files were modified.`, "patch_envelope", {
+      begin_marker: beginMarker,
+      end_marker: endMarker,
+    });
   }
+  lines.shift();
+  lines.pop();
 
   const files: ParsedPatchFile[] = [];
   let index = 0;
@@ -321,13 +331,14 @@ export function applyPatchHunks(
   original: string,
   filePath: string,
   hunks: readonly ParsedPatchHunk[],
-): { content: string } | (ToolResult & { candidateLines?: number[] }) {
+): { content: string } | (ToolResult & { candidateLines?: number[]; recoveryAnchor?: { line: number; column: number } }) {
   const eol = original.includes("\r\n") ? "\r\n" : "\n";
   const lineEndings: string[] = original.match(/\r\n|\r|\n/g) ?? [];
   const normalized = original.replace(/\r\n?/g, "\n");
   let trailingNewline = normalized.endsWith("\n");
   const lines = normalized.split("\n");
-  if (trailingNewline) lines.pop();
+  // A zero-byte file has no line to match or append after.
+  if (trailingNewline || normalized.length === 0) lines.pop();
   else lineEndings.push("");
   let cursor = 0;
   let lineDelta = 0;
@@ -365,6 +376,12 @@ export function applyPatchHunks(
       const positions = matchPositions(lines, before, searchFrom)
         .filter((at) => !hunk.endOfFile || at + before.length === lines.length);
       if (positions.length === 0) {
+        const anchorAt = hunk.header && anchorPositions.length === 1 ? anchorPositions[0] : undefined;
+        // Earlier staged hunks have not been committed. Point into the original file.
+        const recoveryAnchor = anchorAt === undefined ? undefined : {
+          line: anchorAt - lineDelta + 1,
+          column: lines[anchorAt].indexOf(hunk.header!.trim()) + 1,
+        };
         return {
           content: patchError(
             "E_PATCH_NO_MATCH",
@@ -372,6 +389,7 @@ export function applyPatchHunks(
           ),
           isError: true,
           observations: fileFailure("E_PATCH_NO_MATCH", "no_match", { stage: "match", hunk_index: hunkIndex + 1, match_count: 0 }),
+          ...(recoveryAnchor ? { recoveryAnchor } : {}),
         };
       }
       if (positions.length > 1) {
@@ -423,14 +441,14 @@ function fileHash(content: string): string {
   return `sha256:${crypto.createHash("sha256").update(content, "utf8").digest("hex")}`;
 }
 
-function recoveryContext(body: string, hash: string): string {
+function recoveryContext(body: string, hash: string, guidance: string): string {
   const maxChars = 1_600;
   const excerpt = body.slice(0, maxChars);
   return [
     `<patch-recovery file_hash="${hash}" total_chars="${body.length}">`,
     excerpt + (body.length > maxChars ? `\n...[${body.length - maxChars} chars omitted]` : ""),
     "</patch-recovery>",
-    "Read the current file and rebuild the patch against these bytes; do not retry the unchanged patch.",
+    guidance,
   ].join("\n");
 }
 
@@ -488,29 +506,30 @@ function callbackError(value: void | ToolResult): ToolResult | null {
 }
 
 type PatchWriteFailure = {
-  code: "E_PATCH_STAGE_FAILED" | "E_PATCH_COMMIT_FAILED";
+  code: "E_PATCH_STAGE_FAILED" | "E_PATCH_COMMIT_FAILED" | "E_PATCH_CONFLICT";
   error: unknown;
 };
 
-function checkReplacementTarget(file: PatchWrite): void {
-  const entry = fs.lstatSync(file.sourceAbs);
-  const source = file.sourceStat!;
-  if (!entry.isFile() || entry.nlink > 1) {
-    throw new Error("Safe replacement requires a regular file without multiple links.");
-  }
+function checkPatchSource(file: PatchWrite): void {
   const current = fs.statSync(file.sourceAbs);
+  const source = file.sourceStat!;
   if (current.dev !== source.dev || current.ino !== source.ino || current.size !== source.size
-      || current.dev !== entry.dev || current.ino !== entry.ino
       || current.mtimeMs !== source.mtimeMs || current.ctimeMs !== source.ctimeMs) {
     throw new Error("The source changed before publication. Read the current file and rebuild the edit.");
   }
-  fs.accessSync(file.sourceAbs, fs.constants.W_OK);
+  if (file.operation === "update" && file.sourceAbs === file.destinationAbs) {
+    const entry = fs.lstatSync(file.sourceAbs);
+    if (!entry.isFile() || entry.nlink > 1 || entry.dev !== current.dev || entry.ino !== current.ino) {
+      throw new Error("Safe replacement requires a regular file without multiple links.");
+    }
+    fs.accessSync(file.sourceAbs, fs.constants.W_OK);
+  }
 }
 
 function commitPatchFiles(files: readonly PatchWrite[], transactionId: string): PatchWriteFailure | null {
-  const replacements = files.filter(file => file.operation === "update" && file.sourceAbs === file.destinationAbs);
+  const sources = files.filter(file => file.operation !== "add");
   try {
-    for (const file of replacements) checkReplacementTarget(file);
+    for (const file of sources) checkPatchSource(file);
     for (const file of files) {
       if (file.operation === "delete") continue;
       fs.mkdirSync(path.dirname(file.destinationAbs), { recursive: true });
@@ -537,31 +556,55 @@ function commitPatchFiles(files: readonly PatchWrite[], transactionId: string): 
     return { code: "E_PATCH_STAGE_FAILED", error };
   }
 
-  let commitError: unknown;
+  let commitFailure: PatchWriteFailure | undefined;
+  let newDestination: string | undefined;
   try {
-    for (const file of replacements) checkReplacementTarget(file);
-    if (files.length === 1 && replacements.length === 1) {
-      const file = replacements[0];
+    if (files.length === 1 && files[0].operation === "update" && files[0].sourceAbs === files[0].destinationAbs) {
+      const file = files[0];
+      checkPatchSource(file);
       fs.renameSync(file.tempPath!, file.destinationAbs);
       return null;
     }
+    // Claim new destinations without replacing a concurrent save. Resolve
+    // destination conflicts before the transaction mutates any existing path.
+    for (const file of files) {
+      if (file.operation !== "add" && file.destinationAbs === file.sourceAbs) continue;
+      const staged = fs.lstatSync(file.tempPath!, { bigint: true });
+      newDestination = file.destinationAbs;
+      fs.linkSync(file.tempPath!, newDestination);
+      file.publishedNewTarget = staged;
+      newDestination = undefined;
+    }
+    for (const file of sources) checkPatchSource(file);
     for (const file of files) {
       if (file.operation !== "add") {
         file.backupPath = siblingPath(file.sourceAbs, transactionId, "bak");
         fs.renameSync(file.sourceAbs, file.backupPath);
         file.backupMoved = true;
       }
-      if (file.operation !== "delete") {
+      if (file.operation === "update" && file.destinationAbs === file.sourceAbs) {
         fs.renameSync(file.tempPath!, file.destinationAbs);
         file.targetReplaced = true;
       }
     }
   } catch (error) {
-    commitError = error;
+    commitFailure = newDestination && (error as NodeJS.ErrnoException).code === "EEXIST"
+      ? { code: "E_PATCH_CONFLICT", error: new Error(`${newDestination}: target already exists`) }
+      : { code: "E_PATCH_COMMIT_FAILED", error };
   }
 
-  if (commitError) {
+  if (commitFailure) {
     for (const file of [...files].reverse()) {
+      const published = file.publishedNewTarget;
+      if (published) {
+        try {
+          const current = fs.lstatSync(file.destinationAbs, { bigint: true });
+          if (current.dev === published.dev && current.ino === published.ino
+              && current.size === published.size && current.mtimeNs === published.mtimeNs) {
+            fs.unlinkSync(file.destinationAbs);
+          }
+        } catch { /* Keep any competing save. */ }
+      }
       if (file.targetReplaced && fs.existsSync(file.destinationAbs)) {
         try { fs.unlinkSync(file.destinationAbs); } catch { /* best effort */ }
       }
@@ -572,10 +615,13 @@ function commitPatchFiles(files: readonly PatchWrite[], transactionId: string): 
         try { fs.unlinkSync(file.tempPath); } catch { /* best effort */ }
       }
     }
-    return { code: "E_PATCH_COMMIT_FAILED", error: commitError };
+    return commitFailure;
   }
 
   for (const file of files) {
+    if (file.publishedNewTarget && file.tempPath) {
+      try { fs.unlinkSync(file.tempPath); } catch { /* best effort */ }
+    }
     if (file.backupPath) {
       try { fs.unlinkSync(file.backupPath); } catch { /* best effort */ }
     }
@@ -624,7 +670,7 @@ NL: /\r\n|\r|\n/`,
         patch: {
           type: "string",
           description:
-            "Patch within *** Begin Patch / *** End Patch. Supports *** Add File, *** Update File with @@ hunks / *** Move to, and *** Delete File. Line prefixes: space context, - remove, + add. Paths: absolute or cwd-relative.",
+            "*** Begin Patch / *** End Patch; *** Add File, *** Delete File, *** Update File (*** Move to). One operation per resolved path incl move destinations; multiple @@ hunks per update. Complete lines: space context, - remove, + add. Absolute or cwd-relative.",
         },
       },
       required: ["patch"],
@@ -666,7 +712,7 @@ NL: /\r\n|\r|\n/`,
             return {
               content: patchError(
                 "E_PATCH_CONFLICT",
-                `multiple operations touch the same path: ${check.path}`,
+                `multiple operations touch the same path: ${check.path}. Use one operation per resolved path, including move destinations. Combine same-file edits as multiple @@ hunks in one Update File block. No files changed.`,
               ),
               isError: true,
             };
@@ -735,7 +781,14 @@ NL: /\r\n|\r|\n/`,
           }
           let current: string;
           try {
-            current = fs.readFileSync(file.sourceAbs, "utf8");
+            const bytes = fs.readFileSync(file.sourceAbs);
+            if (operation.type === "update" && !isUtf8(bytes)) {
+              return {
+                content: patchError("E_NOT_EDITABLE", `${file.sourceAbs}: patching requires valid UTF-8. Use an encoding-aware editor to preserve the original bytes.`),
+                isError: true,
+              };
+            }
+            current = bytes.toString("utf8");
           } catch (error) {
             return {
               content: patchError(
@@ -786,11 +839,20 @@ NL: /\r\n|\r|\n/`,
           if (operation.type === "delete") continue;
           const applied = applyPatchHunks(current, file.sourceAbs, operation.hunks);
           if ("isError" in applied && applied.isError) {
-            const { candidateLines, ...failure } = applied;
-            const recovery = candidateLines?.length
-              ? `<patch-recovery>\n${matchRecoveryContext(current, currentHash,
-                candidateLines.map((line) => ({ line })), applied.observations!.fileFailure!.match_count!, 1600)}\n</patch-recovery>`
-              : recoveryContext(current, currentHash);
+            const { candidateLines, recoveryAnchor, ...failure } = applied;
+            let excerpt: string | undefined;
+            if (candidateLines?.length) {
+              excerpt = matchRecoveryContext(current, currentHash, candidateLines.map((line) => ({ line })),
+                applied.observations!.fileFailure!.match_count!, 1600);
+            } else if (recoveryAnchor) {
+              excerpt = matchRecoveryContext(current, currentHash, [recoveryAnchor], 0, 1600, "anchor");
+            }
+            const lineGuidance = failure.observations?.fileFailure?.code === "E_PATCH_NO_MATCH"
+              ? "No files changed. Rebuild the hunk using complete current lines, not substrings; read the file if the excerpt is incomplete. Do not retry the unchanged patch."
+              : "";
+            const recovery = excerpt
+              ? `<patch-recovery>\n${excerpt}\n</patch-recovery>${lineGuidance ? `\n${lineGuidance}` : ""}`
+              : recoveryContext(current, currentHash, lineGuidance || "Read the current file and rebuild the patch against these bytes; do not retry the unchanged patch.");
             return {
               ...failure,
               content: `${failure.content}\n${recovery}`,

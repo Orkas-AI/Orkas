@@ -491,6 +491,54 @@ describe('user_workspace › selectDirectory (mocked)', () => {
 //    `{default:{...}, projects:{<pid>:{...}}, updatedAt}`. Legacy flat is
 //    promoted into `default` on first read; project scope falls back to
 //    default when not set; deleting a project must remove its bucket.
+describe('user_workspace › tasks filed across scopes', () => {
+  it('activates the original folder only after membership changes and keeps it on a round trip', async () => {
+    const ws = await import('../../../src/main/features/user_workspace');
+    const user = 'filed-owner';
+    const cid = 'c_filed_task';
+    const project = 'p_destination';
+    const personal = path.join(tmpDir, 'personal');
+    const projectRoot = path.join(tmpDir, 'project');
+    const newDefault = path.join(tmpDir, 'new-default');
+    for (const directory of [personal, projectRoot, newDefault]) fs.mkdirSync(directory);
+    expect(ws.setWorkspacePath(user, personal)).toMatchObject({ ok: true });
+    expect(ws.setWorkspacePath(user, projectRoot, project)).toMatchObject({ ok: true });
+
+    ws.prepareConversationWorkspaceMove(user, cid, undefined, 'weekly-report');
+    // If the move fails or its journal restores the source, that scope still
+    // follows workspace settings and the prepared directory is dormant.
+    expect(ws.setWorkspacePath(user, newDefault)).toMatchObject({ ok: true });
+    expect(ws.getWorkspaceLocation(user, undefined, cid)).toEqual({ root: newDefault });
+    ws.prepareConversationWorkspaceMove(user, cid, undefined, 'weekly-report');
+
+    const binding = { root: newDefault, directoryName: 'weekly-report' };
+    expect(ws.getWorkspaceLocation(user, project, cid)).toEqual(binding);
+    expect(ws.getWorkspaceLocation(user, project, 'c_neighbor')).toEqual({ root: projectRoot });
+    expect(ws.getWorkspaceLocation('other-account', project, cid).directoryName).toBeUndefined();
+    ws.prepareConversationWorkspaceMove(user, cid, project, 'weekly-report');
+    expect(ws.getWorkspaceLocation(user, undefined, cid)).toEqual(binding);
+
+    ws.purgeConversationWorkspaceBinding(user, cid);
+    expect(ws.getWorkspaceLocation(user, undefined, cid)).toEqual({ root: newDefault });
+  });
+
+  it('retains a disconnected bound folder and reports unavailable at access', async () => {
+    const ws = await import('../../../src/main/features/user_workspace');
+    const user = 'filed-offline';
+    const cid = 'c_offline';
+    const pid = 'p_destination';
+    const external = path.join(tmpDir, 'external');
+    fs.mkdirSync(external);
+    expect(ws.setWorkspacePath(user, external)).toMatchObject({ ok: true });
+    ws.prepareConversationWorkspaceMove(user, cid, undefined, 'report');
+    fs.renameSync(external, path.join(tmpDir, 'disconnected'));
+    expect(ws.getWorkspaceInfo(user, pid, cid)).toMatchObject({ currentPath: external, scope: 'conversation' });
+    expect(ws.getWorkspacePath(user, pid, cid, true)).toBe(external);
+    expect(ws.workspaceAccessError(user, pid, cid, path.join(external, 'report', 'out.txt')))
+      .toContain('E_WORKSPACE_UNAVAILABLE');
+  });
+});
+
 describe('user_workspace › scoped (projects)', () => {
   it('legacy flat config is promoted into `default` on first read', async () => {
     const ws = await import('../../../src/main/features/user_workspace');

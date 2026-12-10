@@ -7,7 +7,7 @@ import { pendingCreatedProjectId } from './conversation_filing';
 import { createProjectTasksHandler } from './project_tasks_tool_handler';
 import { getProject, listProjectNameRows } from './projects';
 import { getActiveUserId } from './users';
-import { projectGoalAndRecapEnabled } from '../util/project-feature-flags';
+import type { AutomaticTodoTarget } from './project_task_record';
 
 const READ_ACTIONS = new Set(['list', 'get']);
 const READ_ONLY = {
@@ -26,8 +26,8 @@ export function createConversationTasksTool(
   userId: string, cid: string, names: ReadonlyMap<string, string>,
   onSaved?: (taskId: string, projectId: string, content: string) => void,
   onDeleted?: (taskId: string, projectId: string) => void,
+  automaticTodoTarget?: AutomaticTodoTarget,
 ) {
-  const goalsEnabled = projectGoalAndRecapEnabled();
   /** Another project of this account, by id or exact name, for list and get only. */
   const readOtherProject = async (reference: string, action: string | undefined,
                                   signal: AbortSignal | undefined, active: () => void) => {
@@ -42,21 +42,21 @@ export function createConversationTasksTool(
     active();
     if (!project) return { ok: false as const, error: 'project_not_found' };
     const { readProjectGoal } = await import('./project_goal');
-    const goal = goalsEnabled ? await readProjectGoal(userId, pid) : null;
+    const goal = await readProjectGoal(userId, pid);
     active();
     return { ok: true as const,
       project: { project_id: pid, name: project.name,
-        ...(goalsEnabled ? { goal: goal ? { goal: goal.goal, success_criteria: goal.success_criteria, status: goal.status } : null } : {}) },
+        goal: goal ? { goal: goal.goal, success_criteria: goal.success_criteria, status: goal.status } : null },
       handler: readOnlyHandler(createProjectTasksHandler(userId, pid, cid, names, { actorId: 'commander' },
         { sourceProjectId: '' }, undefined, undefined, signal, active)) };
   };
   let selectedCreatedProject: string | undefined;
   const handler = (pid: string, signal?: AbortSignal, guard?: () => void) =>
-    createProjectTasksHandler(userId, pid, cid, names, { actorId: 'commander' },
+    createProjectTasksHandler(userId, pid, cid, names, { actorId: 'commander', automaticTodoTarget },
       { sourceProjectId: '' }, onSaved, onDeleted, signal, guard);
   return createProjectTasksTool(handler(''), {
     globalScope: true,
-    includeProjectGoal: goalsEnabled,
+    includeProjectGoal: true,
     listProjects: async () => {
       if (getActiveUserId() !== userId) throw new Error('account_changed');
       const rows = await listProjectNameRows(userId);

@@ -32,16 +32,31 @@
  * shape (`curl .../$(cat secret)`) is still caught because the visible
  * leading command is `curl` and the sensitive path token is matched too.
  *
+ * Control flow does not hide a command (2026-12-05): `then rm -rf x`,
+ * `do …`, `! …`, a POSIX group `{ …; }` and the body of a PowerShell
+ * statement block, `ForEach-Object { … }` or `& { … }` are classified like the
+ * same command on its own. Known gaps: a block passed to another command
+ * (`Invoke-Command -ScriptBlock { … }`, `Start-Job { … }`) stays data, a brace
+ * written against the command (`{Remove-Item x}`) is not split, and `case`
+ * arms are not decomposed.
+ *
  * Pure / synchronous / no fs — this is path math + string matching only, so
  * it stays unit-testable without Electron and cheap to call per command.
  */
 
-import { tokenize, tokenizePowerShellStructure, type Tok } from '../../../core-agent/src/sandbox/shell-words';
+import {
+  stageCommands,
+  tokenizeCommandGroups,
+  tokenizePowerShellStructure,
+  type CommandWord,
+  type Tok,
+} from '../../../core-agent/src/sandbox/shell-words';
 
 import {
   classifyExternalMutationCommand,
   classifyExternalMutationScript,
   gitCommandAction,
+  startProcessCommandLine,
   type ExternalMutationFinding,
 } from './external-mutation-risk';
 
@@ -73,6 +88,7 @@ export interface BashRiskEvidence {
   reason: RiskCategory;
   operation: string;
   detail: string;
+  requiredInTrusted?: true;
 }
 
 export interface RiskResult {
@@ -88,38 +104,50 @@ const PIPE_OPS = new Set(['|', '|&']);
 const REDIR_OUT_OPS = new Set(['>', '>>']);
 
 interface Stage {
-  /** Word tokens of this pipeline stage (quote-stripped). */
+  /** Word tokens of one simple command (quote-stripped), led by its program. */
   words: string[];
 }
 interface Segment {
+  /** Simple commands in order: pipeline stages and the commands that control
+   *  flow and executable blocks put inside them. */
   stages: Stage[];
+  /** Number of `|`-separated stages; 1 means nothing is piped. */
+  pipelineLength: number;
   /** Targets of `>` / `>>` redirections anywhere in the segment. */
   redirectTargets: string[];
-  /** Raw substring flags: did the original segment contain `$(` or a backtick. */
+  /** Conservative substitution flag for the whole command. */
   hasSubstitution: boolean;
 }
 
 /** Split the token stream into segments (on `;` `&&` `||` `&`), each segment
- *  into pipeline stages (on `|`), and collect redirection targets. */
+ *  into pipeline stages (on `|`), and collect redirection targets. Each stage
+ *  yields the simple commands it runs: `then rm x` is `rm x`, and the body of
+ *  `if (…) { … }`, `{ …; }` or `ForEach-Object { … }` is a command of its own. */
 function parse(input: string): Segment[] {
-  const toks = tokenize(input);
+  const toks = tokenizeCommandGroups(input);
   const segments: Segment[] = [];
   let curStages: Stage[] = [];
-  let curWords: string[] = [];
+  let pipelineLength = 0;
+  let curWords: CommandWord[] = [];
   let redirects: string[] = [];
   let expectRedirectTarget = false;
 
-  const endStage = () => { if (curWords.length) { curStages.push({ words: curWords }); curWords = []; } };
+  const endStage = () => {
+    if (curWords.length) pipelineLength++;
+    for (const words of stageCommands(curWords)) curStages.push({ words });
+    curWords = [];
+  };
   const endSegment = () => {
     endStage();
     if (curStages.length || redirects.length) {
-      segments.push({ stages: curStages, redirectTargets: redirects, hasSubstitution: false });
+      segments.push({ stages: curStages, pipelineLength, redirectTargets: redirects, hasSubstitution: false });
     }
-    curStages = []; redirects = [];
+    curStages = []; redirects = []; pipelineLength = 0;
   };
 
   for (const t of toks) {
     if (t.type === 'op') {
+      if (t.value === '{' || t.value === '}') { curWords.push({ group: t.value }); expectRedirectTarget = false; continue; }
       if (SEGMENT_SEPS.has(t.value)) { endSegment(); expectRedirectTarget = false; continue; }
       if (PIPE_OPS.has(t.value)) { endStage(); expectRedirectTarget = false; continue; }
       if (REDIR_OUT_OPS.has(t.value)) { expectRedirectTarget = true; continue; }
@@ -248,7 +276,7 @@ function inlineProgramSource(cmd: string, args: string[]): string | undefined {
   return undefined;
 }
 
-function effectivePrivilegeCommand(args: string[]): { cmd: string; args: string[] } | null {
+function privilegeOperandIndex(args: string[]): number {
   const optionsWithValues = new Set([
     '-C', '-D', '-g', '-h', '-p', '-R', '-T', '-u', '--chdir', '--close-from',
     '--group', '--host', '--prompt', '--role', '--type', '--user',
@@ -260,7 +288,11 @@ function effectivePrivilegeCommand(args: string[]): { cmd: string; args: string[
     if (!arg.startsWith('-')) break;
     index += optionsWithValues.has(arg) ? 2 : 1;
   }
-  return effectiveCommand(args.slice(index));
+  return index;
+}
+
+function effectivePrivilegeCommand(args: string[]): { cmd: string; args: string[] } | null {
+  return effectiveCommand(args.slice(privilegeOperandIndex(args)));
 }
 
 function isFlag(w: string): boolean { return w.startsWith('-'); }
@@ -622,7 +654,7 @@ function matchDestructive(cmd: string, args: string[], seg: Segment): boolean {
   if (cmd === 'find') {
     if (args.some((arg) => arg.toLowerCase() === '-delete')) return true;
     for (const nested of findExecutedCommands(args)) {
-      if (matchDestructive(nested.cmd, nested.args, { stages: [], redirectTargets: [], hasSubstitution: false })) {
+      if (matchDestructive(nested.cmd, nested.args, { stages: [], pipelineLength: 0, redirectTargets: [], hasSubstitution: false })) {
         return true;
       }
     }
@@ -717,7 +749,9 @@ const CRED_PATH_RES: RegExp[] = [
   /(^|\/)\.gnupg(\/|$)/i,
   /(^|\/)\.docker\/config\.json/i,
   /(^|\/)\.(netrc|npmrc|pypirc|git-credentials)$/i,
-  /(^|\/)\.env(\.|$)/i,
+  // A dotenv template is public by name (2026-12-05). The Host still checks
+  // that the read path is one regular file, not a link to `.env`.
+  /(^|\/)\.env(?:$|\.(?!(?:example|sample|template)$))/i,
   /(^|\/)\.kube\/config/i,
   /\bid_(rsa|dsa|ecdsa|ed25519)\b/i,
   /\.pem$/i,
@@ -883,6 +917,7 @@ function matchSecurityWeakening(cmd: string, args: string[], originalWords: read
 
 function matchPrivilegeEscalation(cmd: string, args: string[], originalWords: readonly string[]): boolean {
   if (matchSecurityWeakening(cmd, args, originalWords)) return true;
+  if (cmd === 'sudo' && args.length === 1 && ['-l', '--list'].includes(args[0])) return false;
   if (PRIV_ESC_CMDS.has(cmd) || WINDOWS_PRIV_ESC_CMDS.has(cmd)) return true;
   const lower = args.map((arg) => arg.toLowerCase());
   if (cmd === 'start-process') {
@@ -907,6 +942,43 @@ function matchPrivilegeEscalation(cmd: string, args: string[], originalWords: re
     if (lower[0] === 'localgroup' && lower[1] === 'administrators') {
       return lower.some((arg) => arg === '/add' || arg === '/delete');
     }
+  }
+  return false;
+}
+
+export function chmodAddsSharedAccess(mode: string): boolean {
+  return /^[ugoa]*\+[rwxst]+(?:,[ugoa]*\+[rwxst]+)*$/.test(mode)
+    && mode.split(',').some(clause => /^[ugoa]*[ago][ugoa]*\+.*w|\+.*s/.test(clause));
+}
+
+/** The Trusted mode exception is narrower than priv_esc. Temporary network
+ * options and privilege status queries keep their existing mode behavior. */
+function matchTrustedPrivilegeChange(cmd: string, args: string[]): boolean {
+  const lower = args.map(arg => arg.toLowerCase());
+  if (cmd === 'sudo' || cmd === 'doas' || cmd === 'pkexec') {
+    const operand = privilegeOperandIndex(args);
+    const flags = args.slice(0, operand);
+    if (hasHelpOrVersion(flags) || flags.includes('--list') || flags.includes('--validate')
+      || flags.some(flag => /^-[^-]*[lVvK]/.test(flag))
+      || (cmd === 'doas' && flags.includes('-C'))) return false;
+    return !!effectiveCommand(args.slice(operand)) || (cmd === 'sudo'
+      && flags.some(flag => ['-s', '-i', '--shell', '--login'].includes(flag)));
+  }
+  if (hasHelpOrVersion(args) || lower.includes('--dry-run')) return false;
+  if (cmd === 'chmod') {
+    const [mode, target] = commandOperands(args);
+    return !!mode && !!target && chmodAddsSharedAccess(mode);
+  }
+  if (cmd === 'start-process') {
+    return !lower.some(arg => arg === '-whatif' || arg === '-whatif:$true')
+      && lower.some((arg, index) => (arg === '-verb' && lower[index + 1] === 'runas') || arg === '-verb:runas');
+  }
+  if (cmd === 'ufw' || cmd === 'csrutil') return lower[0] === 'disable';
+  if (cmd === 'pfctl') return lower.includes('-d');
+  if (cmd === 'spctl') return lower.some(arg => ['--master-disable', '--global-disable'].includes(arg));
+  if (cmd === 'set-executionpolicy') {
+    return lower.some(arg => arg === 'bypass' || arg === 'unrestricted')
+      && !lower.some(arg => ['process', '-scope:process', '-whatif', '-whatif:$true'].includes(arg));
   }
   return false;
 }
@@ -1127,6 +1199,12 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
   if (despaced.includes(':(){') || despaced.includes(':|:&')) reasons.add('destructive');
 
   const segments = parse(cmd);
+  // A separate location lookup does not make a literal URL dynamic. Preserve
+  // the launch confirmation for other substitutions: they can contain effects
+  // that the quote-stripping tokenizer does not classify as separate commands.
+  const hasSubstitution = segments[0]?.hasSubstitution === true;
+  const opaquePosixSubstitution = hasSubstitution && /`|\$\((?![ \t]*pwd(?:[ \t]+-[LP])?[ \t]*\))/.test(cmd);
+  const opaquePowerShellSubstitution = hasSubstitution && /`|\$\((?![ \t]*(?:get-location|pwd)[ \t]*\))/i.test(cmd);
   for (const process of structuredProcessRisks(cmd)) {
     reasons.add('destructive');
     if (process.broad) irreversible.add('untargeted_process_kill');
@@ -1141,6 +1219,7 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
       let { cmd: c, args } = eff;
       const stageReasons = new Set<RiskCategory>();
       const addRisk = (reason: RiskCategory) => { reasons.add(reason); stageReasons.add(reason); };
+      const trustedPrivilegeChange = matchTrustedPrivilegeChange(c, args);
 
       if (matchPrivilegeEscalation(c, args, stage.words)) {
         addRisk('priv_esc');
@@ -1161,10 +1240,18 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
       if (irreversibleAction) irreversible.add(irreversibleAction);
       if (matchSensitive(c, args, seg)) addRisk('sensitive_path');
       if (matchSystemPackageChange(c, args)) addRisk('system_package_change');
-      const externalMutation = classifyExternalMutationCommand(c, args);
+      const invocation = stage.words[0].toLowerCase();
+      const externalMutation = classifyExternalMutationCommand(c, args, {
+        allowPlainWebLaunch: (invocation === c || invocation === `/usr/bin/${c}`)
+          && stage.words.length === args.length + 1 && seg.pipelineLength === 1
+          && !(c === 'start-process' ? opaquePowerShellSubstitution : opaquePosixSubstitution)
+          && !stageReasons.has('priv_esc'),
+      });
       if (externalMutation) {
         addRisk('external_mutation');
-        externalMutations.push(externalMutation);
+        externalMutations.push(c === 'git' && !stageReasons.has('priv_esc')
+          && externalMutation.kind === 'remote_publish' && externalMutation.action === 'push'
+          ? { ...externalMutation, localGitPush: true } : externalMutation);
       }
       const inlineSource = inlineProgramSource(c, args);
       if (inlineSource) {
@@ -1179,10 +1266,17 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
       for (const reason of stageReasons) {
         // Display evidence only; it never participates in admission. The
         // quoted argument view preserves literal data as data.
-        evidence.push({ reason, operation: eff.cmd, detail: stage.words.map(word => JSON.stringify(word)).join(' ') });
+        evidence.push({
+          reason, operation: eff.cmd, detail: stage.words.map(word => JSON.stringify(word)).join(' '),
+          ...(reason === 'priv_esc' && trustedPrivilegeChange ? { requiredInTrusted: true } : {}),
+        });
       }
 
-      const wrapped = unwrapCommandShell(c, args);
+      // A program started with arguments runs that command line; its launch
+      // finding alone says nothing about what the arguments do (1203-S1-14).
+      const wrapped = c === 'start-process'
+        ? (command => command ? { command, opaque: false } : null)(startProcessCommandLine(args))
+        : unwrapCommandShell(c, args);
       if (wrapped?.opaque) reasons.add('destructive');
       if (wrapped?.command && depth < 4) {
         const nested = classifyBashCommandInternal(wrapped.command, depth + 1);

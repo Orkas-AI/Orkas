@@ -2,16 +2,17 @@
 export function matchRecoveryContext(
   body: string,
   hash: string,
-  positions: readonly ({ line: number } | { offset: number })[],
+  positions: readonly ({ line: number; column?: number } | { offset: number })[],
   matchCount: number,
   maxChars: 1200 | 1600,
+  evidence: "matches" | "anchor" = "matches",
 ): string {
   const starts = [0];
   const breaks = /\r\n?|\n/g;
   let next: RegExpExecArray | null;
   while ((next = breaks.exec(body))) starts.push(next.index + next[0].length);
   const locations = positions.slice(0, 3).map((position) => {
-    const offset = 'offset' in position ? position.offset : starts[position.line - 1];
+    const offset = 'offset' in position ? position.offset : starts[position.line - 1] + (position.column ?? 1) - 1;
     let low = 0;
     let high = starts.length;
     while (low + 1 < high) {
@@ -32,9 +33,11 @@ export function matchRecoveryContext(
       return { line, column, char_start: start, char_end: end,
         text: body.slice(start, end), truncated: start > from || end < to };
     });
-    const serialized = JSON.stringify({ file_hash: hash, match_count: matchCount,
-      omitted_matches: matchCount - candidates.length,
-      coordinates: 'line/column: 1-based; char offsets: 0-based UTF-16', candidates });
+    const coordinates = 'line/column: 1-based; char offsets: 0-based UTF-16';
+    const serialized = JSON.stringify(evidence === "anchor"
+      ? { file_hash: hash, match_count: 0, coordinates, anchor: candidates[0] }
+      : { file_hash: hash, match_count: matchCount,
+          omitted_matches: matchCount - candidates.length, coordinates, candidates });
     if (serialized.length <= maxChars) return serialized;
     excerptChars = Math.floor(excerptChars / 2);
   }

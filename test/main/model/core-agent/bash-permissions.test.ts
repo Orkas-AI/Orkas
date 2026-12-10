@@ -20,7 +20,7 @@ afterEach(() => {
 function ask(over: Partial<Parameters<typeof bp.requestBashDecision>[0]> = {}) {
   return bp.requestBashDecision({
     uid: 'u1', cid: 'c1', agentId: 'a1', agentName: 'Agent',
-    command: 'rm -rf /', reasons: ['destructive'],
+    command: 'rm -r /fixture/output', reasons: ['destructive'], taskTarget: '/fixture/output',
     ...over,
   });
 }
@@ -138,12 +138,12 @@ describe('bash-permissions', () => {
   it.each(['priv_esc', 'external_mutation'] as const)(
     'keeps %s exact-command only and narrows a stale allow_run response',
     async (reason) => {
-      const first = ask({ reasons: [reason] });
+      const first = ask({ reasons: [reason], taskTarget: undefined });
       expect(permissionPushes()[0].payload.can_allow_run).toBe(false);
       bp.respond(permissionPushes()[0].payload.request_id, 'allow_run');
       expect(await first).toBe('allow_once');
 
-      const second = ask({ reasons: [reason] });
+      const second = ask({ reasons: [reason], taskTarget: undefined });
       expect(permissionPushes()).toHaveLength(2);
       bp.respond(permissionPushes()[1].payload.request_id, 'deny');
       expect(await second).toBe('deny');
@@ -155,7 +155,7 @@ describe('bash-permissions', () => {
     bp.respond(permissionPushes()[0].payload.request_id, 'allow_run');
     expect(await first).toBe('allow_run');
 
-    const stricter = ask({ reasons: ['network_egress', 'external_mutation'] });
+    const stricter = ask({ reasons: ['network_egress', 'external_mutation'], taskTarget: undefined });
     expect(permissionPushes()).toHaveLength(2);
     expect(permissionPushes()[1].payload.can_allow_run).toBe(false);
     bp.respond(permissionPushes()[1].payload.request_id, 'deny');
@@ -165,6 +165,7 @@ describe('bash-permissions', () => {
   it('keeps structured external mutation details while enforcing one-time approval', async () => {
     const first = ask({
       command: 'ssh deploy@app "systemctl restart api"',
+      taskTarget: undefined,
       reasons: ['network_egress', 'external_mutation'],
       externalMutations: [{ kind: 'service_change', action: 'restart', target: 'api' }],
     });
@@ -176,15 +177,33 @@ describe('bash-permissions', () => {
 
   });
 
+  it('sends only display fields of external mutations to the renderer', async () => {
+    const pending = ask({
+      command: 'python sync.py',
+      reasons: ['external_mutation'],
+      externalMutations: [
+        { kind: 'database_write', action: 'delete', target: 'fixtures', local: 'sqlite_script', resource: { kind: 'sqlite', database: '/data/a.db' } },
+        { kind: 'external_launch', action: 'open', local: 'launch' } as any,
+      ],
+    });
+    expect(permissionPushes()[0].payload.external_mutations).toEqual([
+      { kind: 'database_write', action: 'delete', target: 'fixtures' },
+      { kind: 'external_launch', action: 'open' },
+    ]);
+    bp.respond(permissionPushes()[0].payload.request_id, 'deny');
+    expect(await pending).toBe('deny');
+  });
+
   it('settles queued requests covered by the same actor and task grant', async () => {
     const first = ask({
       command: 'rm first.txt',
       reasons: ['destructive'],
     });
     const second = ask({
-      command: 'rm second.txt',
+      command: 'rm first.txt',
       reasons: ['destructive'],
     });
+    const unrelated = ask({ command: 'rm second.txt', taskTarget: '/fixture/second.txt' });
     const requests = permissionPushes();
     let secondSettled = false;
     second.then(() => { secondSettled = true; });
@@ -198,11 +217,14 @@ describe('bash-permissions', () => {
       request_ids: [requests[1].payload.request_id], cid: 'c1', approved: true,
     } });
     expect(bp.respond(requests[1].payload.request_id, 'deny')).toBe(false);
+    expect(bp.respond(requests[2].payload.request_id, 'deny')).toBe(true);
+    expect(await unrelated).toBe('deny');
   });
 
   it.each([
     { uid: 'other' }, { cid: 'other' }, { agentId: 'other' },
     { reasons: ['sensitive_path'] }, { reasons: ['external_mutation'] }, { unresolvedPaths: true },
+    { taskTarget: '/fixture/other' }, { taskTarget: undefined }, { command: 'rm another-fixture' },
   ] as Array<Parameters<typeof ask>[0]>)('does not settle a queued request outside the exact grant: %j', async other => {
     const first = ask({ reasons: ['network_egress'] });
     const second = ask({ reasons: ['network_egress'], ...other });

@@ -14,6 +14,7 @@ import {
   userSystemSkillsDir,
 } from '../../../src/main/paths';
 import { setCurrentLang, t } from '../../../src/main/i18n';
+import { providerModelLabel } from '../../../src/main/model/core-agent/user-visible-errors';
 import {
   ALL_CONFIGURED_RATE_LIMITED_MESSAGE,
 } from '../../../src/main/model/core-agent/rotating-provider';
@@ -86,6 +87,7 @@ type AgentRunEvent =
       type: 'done';
       result: {
         text: string;
+        content?: import('#core-agent').AgentRunResult['content'];
         meta: {
           provider?: string;
           error: null | {
@@ -175,9 +177,9 @@ it('does not promote an earlier tool-round preamble when the terminal round has 
   });
 });
 
-it('preserves an empty user-input boundary without a fabricated answer or model failure', async () => {
+it.each(['', '\n'])('preserves a user-input boundary with terminal text %j', async (text) => {
   const out = await collect([{
-    type: 'done', result: { text: '', meta: {
+    type: 'done', result: { text, meta: {
       error: null,
       termination: { status: 'waiting_input', reason: 'user_action_required' },
     } },
@@ -195,11 +197,12 @@ it('does not let a user-input marker hide an explicit model failure', async () =
   expect(out).toContainEqual(expect.objectContaining({ type: 'error', failureKind: 'model' }));
 });
 
-it.each(['en', 'zh'] as const)('accepts a successful textless handoff in %s without inventing a final answer', async (language) => {
+it.each([{ language: 'en', text: '' }, { language: 'zh', text: '\n' }] as const)(
+  'accepts a successful textless handoff in $language without inventing a final answer', async ({ language, text }) => {
   setCurrentLang(language);
   try {
     const out = await collect([{
-      type: 'done', result: { text: '', meta: {
+      type: 'done', result: { text, meta: {
         error: null,
         termination: { status: 'handed_off', reason: 'tool_handoff' },
       } },
@@ -208,6 +211,12 @@ it.each(['en', 'zh'] as const)('accepts a successful textless handoff in %s with
   } finally {
     setCurrentLang('en');
   }
+});
+
+it('preserves final answer formatting around non-whitespace text', async () => {
+  const text = '\n  indented example\n';
+  const out = await collect([{ type: 'done', result: { text, meta: { error: null } } }]);
+  expect(out).toEqual([{ type: 'final', text }]);
 });
 
 it('does not let a handoff marker hide an explicit model failure', async () => {
@@ -261,23 +270,52 @@ it('classifies phase-less text from structured model-round boundaries without in
   });
 });
 
-it('passes provider-native assistant phases through unchanged', async () => {
+it.each([true, false])('keeps a native Commander dispatch announcement in the process (tagged final answer: %s)', async (taggedAnswer) => {
+  const commentary = '我交给 @ProductDeveloper 核对 Orkas 的模型选择和请求链路。';
+  const answer = '能加。入口可以放在普通对话的模型选择器旁。';
   const out = await collect([
-    { type: 'text_delta', text: 'Checking the source.' },
+    { type: 'text_delta', text: commentary },
     { type: 'text_phase', phase: 'commentary' },
-    { type: 'text_delta', text: 'The answer is ready.' },
-    { type: 'text_phase', phase: 'final_answer' },
+    { type: 'text_delta', text: answer },
+    ...(taggedAnswer ? [{ type: 'text_phase', phase: 'final_answer' } as const] : []),
     {
       type: 'done',
-      result: { text: 'The answer is ready.', meta: { error: null } },
+      result: {
+        text: commentary + answer,
+        content: [
+          { type: 'text', text: commentary, textSignature: '{"v":1,"phase":"commentary"}' },
+          { type: 'text', text: answer, ...(taggedAnswer ? { textSignature: '{"v":1,"phase":"final_answer"}' } : {}) },
+        ],
+        meta: { error: null },
+      },
     },
   ]);
 
   expect(out).toEqual([
-    { type: 'delta', text: 'Checking the source.', phase: 'commentary' },
-    { type: 'delta', text: 'The answer is ready.', phase: 'final_answer' },
-    { type: 'final', text: 'The answer is ready.' },
+    { type: 'delta', text: commentary, phase: 'commentary' },
+    { type: 'delta', text: answer, phase: 'final_answer' },
+    { type: 'final', text: answer },
   ]);
+});
+
+it('does not deliver a commentary-only terminal response as an answer or a handoff', async () => {
+  const commentary = 'I will ask @ProductDeveloper to look into this.';
+  const out = await collect([
+    { type: 'text_delta', text: commentary },
+    { type: 'text_phase', phase: 'commentary' },
+    {
+      type: 'done',
+      result: {
+        text: commentary,
+        content: [{ type: 'text', text: commentary, textSignature: '{"v":1,"phase":"commentary"}' }],
+        meta: { error: null },
+      },
+    },
+  ]);
+
+  expect(out).toContainEqual({ type: 'delta', text: commentary, phase: 'commentary' });
+  expect(out.some((event) => event.type === 'final')).toBe(false);
+  expect(out.at(-1)).toMatchObject({ type: 'error', failureCode: 'empty_response' });
 });
 
 it('delivers task draft text before a stalled provider reaches a phase boundary', async () => {
@@ -1640,7 +1678,8 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
         message: 'Not authorized to operate on this resource' },
     } } }]);
     expect(out).toEqual([expect.objectContaining({ type: 'error', failureCode: 'provider_permission' })]);
-    expect(out[0].text).toBe('This account cannot use the selected model. Check account access or switch models in Settings.');
+    expect(out[0]).toMatchObject({ text: expect.stringContaining('HTTP 403'),
+      detail: expect.stringContaining('Not authorized to operate on this resource') });
   });
 
   it('preserves an unclassified provider diagnostic through terminal display', async () => {
@@ -1914,12 +1953,11 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
         // The existing terminal taxonomy reserves provider_http_* for 4xx.
         failureCode: status < 500 ? `provider_http_${status}` : 'provider_error',
       })]);
-      expect(String(out[0].text || '')).toContain(status === 400
-        ? 'The model service rejected this request (HTTP 400).'
-        : 'temporarily unavailable');
+      expect(String(out[0].text || '')).toContain(`HTTP ${status}`);
       expect(String(out[0].text || '')).not.toContain('internal-route-fixture');
       expect(String(out[0].text || '')).not.toContain('No active credentials');
       expect(String(out[0].text || '')).not.toContain('req_fixture_private');
+      expect(out[0].detail).not.toContain('req_fixture_private');
     } finally {
       setCurrentLang('en');
     }
@@ -2021,6 +2059,57 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
     ], { failureTrackingScope });
     const afterUnrelatedFailure = await failedRun();
     expect(String(afterUnrelatedFailure[0].text || '')).not.toContain('endpoint');
+    mapper.resetCustomEndpointFailureTracking();
+  });
+
+  it('suggests a stronger model from the second consecutive unanswered custom-model run', async () => {
+    // 2026-11-18..20 sample: one account's self-hosted custom models ended 19
+    // runs with only reasoning ("empty response") and the user left after two
+    // days of retries without being told the model was the problem.
+    const mapper = await import('../../../src/main/model/core-agent/event-mapper');
+    mapper.resetCustomEndpointFailureTracking();
+    const failureTrackingScope = {};
+    const textlessRun = (provider = 'custom', termination?: import('#core-agent').AgentRunTermination) => collect([{
+      type: 'done',
+      result: { text: '', meta: { provider, error: null, ...(termination ? { termination } : {}) } },
+    }], { failureTrackingScope });
+    const failedRun = (code: string, provider = 'custom') => collect([{
+      type: 'done',
+      result: { text: '', meta: { provider, error: { kind: 'provider_error' as const, message: 'empty response', code } } },
+    }], { failureTrackingScope });
+    const answeredRun = () => collect([
+      { type: 'text_delta', text: 'Here is the answer.' },
+      { type: 'done', result: { text: 'Here is the answer.', meta: { provider: 'custom', error: null } } },
+    ], { failureTrackingScope });
+    const errorOf = (events: any[]) => events.find(e => e.type === 'error');
+    const advised = (events: any[]) => String(errorOf(events)?.text || '').includes('stronger model');
+
+    const first = await textlessRun();
+    expect(errorOf(first)).toMatchObject({ failureCode: 'empty_response' });
+    expect(advised(first)).toBe(false);
+    const second = await failedRun('PROVIDER_EMPTY_NORMAL');
+    expect(errorOf(second)).toMatchObject({ failureCode: 'empty_response_normal' });
+    expect(advised(second)).toBe(true);
+    expect(String(errorOf(second).text)).toContain('Settings → Models');
+
+    // An answer, an accepted handoff, a safety-filtered empty reply or another
+    // failure each break the streak; the next single empty run stays quiet.
+    for (const breakStreak of [
+      () => answeredRun(),
+      () => textlessRun('custom', { status: 'handed_off', reason: 'tool_handoff' } as import('#core-agent').AgentRunTermination),
+      () => failedRun('PROVIDER_EMPTY_SAFETY'),
+      () => failedRun('RATE_LIMIT'),
+    ]) {
+      await textlessRun();
+      await breakStreak();
+      expect(advised(await textlessRun())).toBe(false);
+      mapper.resetCustomEndpointFailureTracking();
+    }
+
+    // A configured non-custom model is never blamed this way.
+    mapper.resetCustomEndpointFailureTracking();
+    await textlessRun('openai');
+    expect(advised(await textlessRun('openai'))).toBe(false);
     mapper.resetCustomEndpointFailureTracking();
   });
 
@@ -2501,13 +2590,15 @@ describe('rejected requests', () => {
 
   it.each([
     ['400 The model does not support image input.', 'The model does not support image input.'],
+    ['400 [gateway] Invalid model', '[gateway] Invalid model'],
+    ['400 {"detail":[{"msg":"Field required"}]}', '{"detail":[{"msg":"Field required"}]}'],
     ['400 {"error":{"message":"unknown variant `image_url`, expected `text`","type":"invalid_request_error"}}',
       'unknown variant `image_url`, expected `text`'],
   ])('shows the provider explanation for %s', async (message, detail) => {
     setCurrentLang('en');
     const [out] = await rejected(message);
     expect(out).toMatchObject({ type: 'error', failureCode: 'provider_http_400',
-      text: 'The model service rejected this request (HTTP 400).', detail: `Provider said: ${detail}` });
+      providerResponse: true, text: expect.stringContaining('HTTP 400'), detail: `Provider said: ${detail}` });
   });
 
   it('adds nothing when the configured provider gave no explanation', async () => {
@@ -2515,12 +2606,42 @@ describe('rejected requests', () => {
     expect((await rejected('400 status code (no body)'))[0]).not.toHaveProperty('detail');
   });
 
-  it('redacts paths and secrets from the explanation and bounds it', async () => {
+  it('shows the two actual upstream rejections without turning a 402 into Orkas billing guidance', async () => {
+    const [fallback, failure] = await collect([
+      { type: 'provider_fallback', providerId: 'custom', toProviderId: 'custom', fromModel: 'EdgeOne', reason: 'balance', httpStatus: 402 },
+      { type: 'done', result: { text: '', meta: { provider: 'custom', error: {
+        kind: 'provider_error', message: '403 {"error":{"message":"Model access was denied"}}', statusCode: 403,
+      } } } },
+    ], { outcomeModelLabel: () => 'TokenHarbor' });
+    expect(fallback.text).toContain('EdgeOne · HTTP 402');
+    expect(failure).toMatchObject({ text: expect.stringContaining('EdgeOne · HTTP 402 / TokenHarbor · HTTP 403'),
+      failureCode: 'provider_permission', detail: expect.stringContaining('Model access was denied') });
+  });
+
+  it('bounds a long upstream explanation', async () => {
     setCurrentLang('en');
     const [out] = await rejected(`400 cannot read /Users/test/private/plan.md with api_key=sk-proj-local-agent-secret-123456789 ${'x'.repeat(600)}`);
     expect(out.detail).not.toContain('/Users/test');
     expect(out.detail).not.toContain('sk-proj-local-agent-secret-123456789');
     expect(out.detail.length).toBeLessThanOrEqual('Provider said: '.length + 241);
+  });
+
+  it('shows the upstream explanation and error code while masking local paths and credentials', async () => {
+    setCurrentLang('en');
+    const model = 'accounts/example/models/custom-v3';
+    const localFile = `/srv/private/${model}`;
+    const localRoute = '/srv/private/v1/chat/completions';
+    const secret = 'sk-synthetic-provider-credential-12345';
+    const [out] = await collect([{
+      type: 'done', result: { text: '', meta: { provider: 'custom', model, error: {
+        kind: 'provider_error', statusCode: 404, code: 'PROVIDER_ERROR', providerCode: 'model_not_found',
+        message: `Model ${model} not found on POST /v1/chat/completions. Files ${localFile}; ${localRoute}; api_key=${secret}`,
+      } } },
+    }], { outcomeModelLabel: () => providerModelLabel('custom', model, 'custom:Gateway') });
+    expect(out.text).toContain(`Gateway (${model}) · HTTP 404`);
+    expect(out.detail).toContain('model_not_found');
+    expect(out.detail).not.toContain(localFile);
+    expect(out.detail).not.toContain(secret);
   });
 
   it('suggests adjusting the request or switching models from the second rejection in a row', async () => {
@@ -2576,14 +2697,13 @@ it.each(['permission', 'rate_limit', 'unavailable'] as const)(
   },
 );
 
-it.each([
-  [451, 'errors.model_request_rejected_no_retry'],
-  [413, 'errors.request_too_large'],
-] as const)('uses the common display formatter for structured HTTP %s failures', async (statusCode, key) => {
+it.each([451, 413] as const)('includes the configured provider and structured HTTP %s status', async statusCode => {
   setCurrentLang('en');
   const out = await collect([{type: 'done', result: {text: '', meta: {provider: 'custom',
     error: {kind: 'provider_error', message: statusCode === 413 ? '413 Payload Too Large' : 'unavailable', statusCode}}}}]);
-  expect(out.find(event => event.type === 'error')?.text).toBe(t(key));
+  expect(out.find(event => event.type === 'error')).toMatchObject({
+    text: `Custom · HTTP ${statusCode}`, providerResponse: true,
+  });
 });
 
 
