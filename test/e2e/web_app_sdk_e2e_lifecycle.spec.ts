@@ -111,11 +111,15 @@ test('a closed saved app retains its records after a compatible update and proce
     refresh();</script></body></html>`;
   const entry = orkas.createWorkspaceFile('loans/index.html', html(1));
   const validManifest = JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data: definition });
-  const invalidManifest = validManifest.replace('"type":"string"', '"type":"text"');
-  const manifestFile = orkas.createWorkspaceFile('loans/orkas-app.json', invalidManifest);
-  expect(await orkas.invoke('savedApps.saveFromPath', { path: entry, title: 'Loan register', mode: 'auto' }))
-    .toMatchObject({ ok: false, code: 'app_invalid_manifest' });
-  expect((await orkas.invoke<any>('savedApps.list')).apps).toEqual([]);
+  const invalidManifests = [validManifest.replace('"type":"string"', '"type":"text"'),
+    JSON.stringify({ sdkVersion: 1, capabilities: ['data'] })];
+  const manifestFile = orkas.createWorkspaceFile('loans/orkas-app.json', invalidManifests[0]);
+  for (const content of invalidManifests) {
+    writeFileSync(manifestFile, content);
+    expect(await orkas.invoke('savedApps.saveFromPath', { path: entry, title: 'Loan register', mode: 'auto' }))
+      .toMatchObject({ ok: false, code: 'app_invalid_manifest' });
+    expect((await orkas.invoke<any>('savedApps.list')).apps).toEqual([]);
+  }
   writeFileSync(manifestFile, validManifest);
   const app: any = await orkas.invoke('savedApps.saveFromPath', { path: entry, title: 'Loan register', mode: 'auto' });
   expect(app.ok).toBe(true);
@@ -129,10 +133,12 @@ test('a closed saved app retains its records after a compatible update and proce
   await expect(frame.locator('output')).toHaveText(JSON.stringify([row]));
   await orkas.closePreview(preview);
   writeFileSync(entry, html(2));
-  writeFileSync(manifestFile, invalidManifest);
-  expect(await orkas.invoke('savedApps.saveFromPath', { path: entry, mode: 'auto' }))
-    .toMatchObject({ ok: false, code: 'app_invalid_manifest' });
-  expect((await orkas.invoke<any>('savedApps.list')).apps.map((value: any) => value.id)).toEqual([app.id]);
+  for (const content of invalidManifests) {
+    writeFileSync(manifestFile, content);
+    expect(await orkas.invoke('savedApps.saveFromPath', { path: entry, mode: 'auto' }))
+      .toMatchObject({ ok: false, code: 'app_invalid_manifest' });
+    expect((await orkas.invoke<any>('savedApps.list')).apps.map((value: any) => value.id)).toEqual([app.id]);
+  }
   preview = await orkas.openPreview(() => orkas.page.locator(`.app-card[data-app-id="${app.id}"]`).click());
   frame = preview.locator('.saved-app-viewer-frame').contentFrame();
   await expect(frame.getByRole('heading')).toHaveText('Loan register 1');
