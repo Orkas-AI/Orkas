@@ -1098,7 +1098,9 @@ describe('public voice recording controls', () => {
       await h.start(); state('connecting', false, true);
       const socket = h.sockets[n]; socket.open(); state('recording', true, false);
       h.button.click(); state('finalizing', false, true);
-      expect(h.button.title).toBe(h.context.t('chat.mic_finalizing'));
+      expect(h.button.title).toBe('');
+      expect(h.button.dataset.i18nAriaLabel).toBe('chat.mic_finalizing');
+      expect(h.button.setAttribute).toHaveBeenCalledWith('aria-label', h.context.t('chat.mic_finalizing'));
       socket.result('review these words', true); await h.settle(); state('idle', false, false);
     }
     expect(h.context.uiConfirm).not.toHaveBeenCalled();

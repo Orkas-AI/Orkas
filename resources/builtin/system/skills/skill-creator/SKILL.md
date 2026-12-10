@@ -1,6 +1,6 @@
 ---
 name: skill-creator
-description: "Create, edit or faithfully import explicitly requested custom Skills; not ordinary task execution or plain external-package installation."
+description: "Create, edit, or install standalone custom Skills, including Skill-only GitHub repositories and multi-Skill imports."
 ---
 
 # skill-creator
@@ -20,11 +20,11 @@ Do not read unrelated references. A category-only edit needs only `metadata.md`;
 
 ## Routing gate
 
-**Explicit creation intent required.** Use this Skill only when the user explicitly asks to create, edit, convert into, or import a Skill, or when already inside a bound Skill editor. Do **not** consult this skill for a plain "install this URL / install this GitHub repo / add this project" request. A runnable external package belongs to `package-installer` unless the user explicitly wants a portable custom Skill. If that outcome is genuinely ambiguous, ask one concise clarification.
+Use this Skill for a requested Skill creation, edit, conversion or installation, or inside a bound Skill editor. For a GitHub installation with an unresolved source, read [importing.md](references/importing.md). Standalone Skills, including a repository with multiple independent Skills, default to custom import.
 
 ## Non-negotiable protocol
 
-- **Use host-owned mutation paths only.** Use `import_skill_package` for an explicitly supplied local Skill directory/ZIP when available, metadata tags for metadata-only changes, and `<<<skill-file>>>` for changed file content. Do not modify the Skill directory directly with file tools, shell commands, or scripts.
+- **Use host-owned mutation paths only.** Use native import when available and matching the supplied source, metadata tags for metadata-only changes, and `<<<skill-file>>>` for changed file content. Do not modify the Skill directory directly with file tools, shell commands, or scripts.
 - **Whole-file replacement.** Every `<<<skill-file>>>` block replaces one complete relative file. Read an existing file before changing it; a partial body erases omitted content.
 - **Protocol completeness beats prose depth.** Close every file block with `>>>` on its own line and close the outer `</skill>` before user-visible prose. If response space is tight, shorten the Skill body; never truncate or omit a protocol delimiter.
 - **No protocol files.** Do not dump `<skill>`, `<skill-meta>`, or file blocks into the workspace. The host parses them inline.

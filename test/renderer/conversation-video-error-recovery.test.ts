@@ -37,6 +37,7 @@ class FakeElement {
   textContent = '';
   innerHTML = '';
   currentSrc = '';
+  error: { code: number } | null = null;
   hidden = false;
   loadCalls = 0;
 
@@ -44,6 +45,10 @@ class FakeElement {
     this.tagName = tagName.toUpperCase();
     this.className = classes;
     this.classList = new FakeClassList(classes);
+  }
+
+  get isConnected(): boolean {
+    return this.parentNode?.isConnected ?? this.tagName === 'MAIN';
   }
 
   appendChild(child: FakeElement) {
@@ -150,7 +155,7 @@ function loadHarness(invoke: (channel: string, payload: Record<string, unknown>)
   };
   vm.runInNewContext(utilsSource, sandbox, { filename: 'utils.js' });
 
-  const reply = new FakeElement('div', 'markdown-body');
+  const reply = new FakeElement('main').appendChild(new FakeElement('div', 'markdown-body'));
   const shell = new FakeElement('span', 'chat-md-video-shell');
   const video = new FakeElement('video', 'chat-md-video');
   video.currentSrc = 'chat-media://local/Users/test/final.mp4?v=1-1-100';
@@ -176,6 +181,11 @@ function emit(listeners: Map<string, Listener[]>, type: string, event: Record<st
   listener(event);
 }
 
+function emitVideoError(listeners: Map<string, Listener[]>, video: FakeElement) {
+  video.error = { code: 4 };
+  emit(listeners, 'error', { target: video });
+}
+
 describe('markdown video error recovery', () => {
   it('keeps a failed local preview inert until the downloaded local file is ready', async () => {
     const invoke = vi.fn(async () => ({ diagnosis: 'missing', media_kind: 'video' }));
@@ -190,7 +200,7 @@ describe('markdown video error recovery', () => {
     video.setAttribute('data-orkas-local-src', localUrl);
     video.setAttribute('src', localUrl);
 
-    emit(listeners, 'error', { target: video });
+    emitVideoError(listeners, video);
 
     expect(video.getAttribute('src')).toBe(localUrl);
     expect(video.dataset.orkasRemoteFallbackAttempted).toBeUndefined();
@@ -215,7 +225,7 @@ describe('markdown video error recovery', () => {
     const invoke = vi.fn(async () => ({ diagnosis: 'available', media_kind: 'video' }));
     const { listeners, shell, video } = loadHarness(invoke);
 
-    emit(listeners, 'error', { target: video });
+    emitVideoError(listeners, video);
     await vi.waitFor(() => expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).not.toBeNull());
 
     expect(invoke).toHaveBeenCalledWith('media.diagnose', { url: video.currentSrc });
@@ -234,13 +244,54 @@ describe('markdown video error recovery', () => {
     expect(video.loadCalls).toBe(1);
     expect(shell.classList.contains('is-load-failed')).toBe(false);
     expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).toBeNull();
-    expect(video.dataset.videoErrorHandled).toBeUndefined();
+    expect(video.getAttribute('src')).toBe(video.currentSrc);
+
+    emitVideoError(listeners, video);
+    await vi.waitFor(() => expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).not.toBeNull());
+  });
+
+  it.each(['available', 'not_found', 'rejected'])('keeps recovered video visible after a late %s diagnosis', async (outcome) => {
+    const pending = Promise.withResolvers<{ diagnosis: string }>();
+    const invoke = vi.fn(() => pending.promise);
+    const { listeners, reply, shell, video } = loadHarness(invoke);
+
+    emitVideoError(listeners, video);
+    expect(invoke).toHaveBeenCalledOnce();
+
+    video.error = null;
+    emit(listeners, 'loadedmetadata', { target: video });
+    if (outcome === 'rejected') pending.reject(new Error('ipc unavailable'));
+    else pending.resolve({ diagnosis: outcome });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(reply.children).toEqual([shell]);
+    expect(video.parentNode).toBe(shell);
+    expect(shell.classList.contains('is-load-failed')).toBe(false);
+    expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).toBeNull();
+  });
+
+  it('keeps an old missing result from replacing a new source while it loads', async () => {
+    const pending = Promise.withResolvers<{ diagnosis: string }>();
+    const invoke = vi.fn(() => pending.promise);
+    const { listeners, reply, shell, video } = loadHarness(invoke);
+
+    emitVideoError(listeners, video);
+    expect(invoke).toHaveBeenCalledOnce();
+    // The new src is set before Chromium updates currentSrc or clears the old error.
+    const replacement = 'chat-media://local/Users/test/replacement.mp4';
+    video.setAttribute('src', replacement);
+    pending.resolve({ diagnosis: 'not_found' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(reply.children).toEqual([shell]);
+    expect(video.getAttribute('src')).toBe(replacement);
+    expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).toBeNull();
   });
 
   it('shows the missing-video chip only after the host confirms not_found', async () => {
     const { listeners, reply, shell, video } = loadHarness(async () => ({ diagnosis: 'not_found' }));
 
-    emit(listeners, 'error', { target: video });
+    emitVideoError(listeners, video);
     await vi.waitFor(() => expect(shell.parentNode).toBeNull());
 
     // The chip takes the player's place, black frame included, so nothing looks playable.
@@ -256,7 +307,7 @@ describe('markdown video error recovery', () => {
     video.currentSrc = broken;
     video.setAttribute('src', broken);
 
-    emit(listeners, 'error', { target: video });
+    emitVideoError(listeners, video);
 
     expect(invoke).not.toHaveBeenCalled();
     expect(reply.children.map((child) => child.className)).toEqual(['chat-md-video-missing']);
@@ -267,7 +318,7 @@ describe('markdown video error recovery', () => {
       throw new Error('ipc unavailable');
     });
 
-    emit(listeners, 'error', { target: video });
+    emitVideoError(listeners, video);
     await vi.waitFor(() => expect(shell.querySelector('[data-chat-md-video-load-failure="1"]')).not.toBeNull());
 
     expect(video.parentNode).toBe(shell);

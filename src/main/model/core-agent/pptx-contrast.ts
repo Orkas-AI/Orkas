@@ -21,6 +21,13 @@ interface Background {
   color: string | null;
   declared: boolean;
   needsVisualReview?: boolean;
+  /** Under ambiguous layers, part of the frame still sits on `color`. */
+  exposed?: boolean;
+}
+
+/** Ambiguous layers; `exposed` when no layer covers the whole text frame. */
+interface AmbiguousBackdrop {
+  exposed: boolean;
 }
 
 interface LayerBounds {
@@ -42,17 +49,17 @@ function record(value: unknown): JsonRecord | null {
     : null;
 }
 
-function formatOf(node: JsonRecord): JsonRecord {
+export function formatOf(node: JsonRecord): JsonRecord {
   return record(node.format) ?? {};
 }
 
-function childrenOf(node: JsonRecord): JsonRecord[] {
+export function childrenOf(node: JsonRecord): JsonRecord[] {
   return Array.isArray(node.children)
     ? node.children.map(record).filter((child): child is JsonRecord => child !== null)
     : [];
 }
 
-function unwrapTree(value: unknown): JsonRecord | null {
+export function unwrapTree(value: unknown): JsonRecord | null {
   const root = record(value);
   if (!root) return null;
   const data = record(root.data);
@@ -93,7 +100,7 @@ function isTransparentFill(value: unknown): boolean {
   return value == null || /^(?:none|clear|transparent)$/i.test(String(value).trim());
 }
 
-function geometryLength(value: unknown): number {
+export function geometryLength(value: unknown): number {
   const match = /^([+-]?\d+(?:\.\d+)?)\s*(cm|mm|in|pt|emu)?$/i.exec(String(value ?? '').trim());
   if (!match) return NaN;
   const amount = Number(match[1]);
@@ -131,8 +138,10 @@ function panelColor(node: JsonRecord, format: JsonRecord): string | null {
   return hex ? `#${hex.toUpperCase()}` : null;
 }
 
-// Undefined means no layer changes the ordinary background. Null means the
-// tree cannot establish a single background for the text.
+// Undefined means no layer changes the ordinary background. An ambiguous
+// result means the tree cannot establish a single background for the text; it
+// is exposed when the frame has known bounds and no layer covers all of it, so
+// part of the text certainly sits on the ordinary background.
 function slideBackdrops(children: JsonRecord[], budget: { remaining: number }) {
   const usedOrders = new Set<number>();
   const duplicateOrders = new Set<number>();
@@ -150,19 +159,31 @@ function slideBackdrops(children: JsonRecord[], budget: { remaining: number }) {
   // Unknown order may put a shape between the text and any candidate panel.
   layers.sort((a, b) => a.order === b.order ? 0 : (b.order ?? Infinity) - (a.order ?? Infinity));
   const hasLayout = layers.some(layer => layer.order !== null || layer.bounds !== null);
-  return (node: JsonRecord): string | null | undefined => {
+  const disjoint = (front: LayerBounds, back: LayerBounds) => back.right <= front.left || back.bottom <= front.top
+    || back.left >= front.right || back.top >= front.bottom;
+  const covers = (front: LayerBounds, back: LayerBounds) => back.left <= front.left && back.top <= front.top
+    && back.right >= front.right && back.bottom >= front.bottom;
+  const ambiguous = (target: typeof layers[number]): AmbiguousBackdrop => {
+    const front = target.bounds;
+    if (!front) return { exposed: false };
+    for (const neighbor of layers) {
+      if (neighbor === target) continue;
+      if (budget.remaining-- <= 0 || !neighbor.bounds) return { exposed: false };
+      if (!disjoint(front, neighbor.bounds) && covers(front, neighbor.bounds)) return { exposed: false };
+    }
+    return { exposed: true };
+  };
+  return (node: JsonRecord): string | AmbiguousBackdrop | undefined => {
     const target = byNode.get(node);
     if (!target || !hasLayout || layers.length === 1) return undefined;
     for (const neighbor of layers) {
       if (neighbor === target) continue;
-      if (budget.remaining-- <= 0) return null;
+      if (budget.remaining-- <= 0) return { exposed: false };
       const front = target.bounds;
       const back = neighbor.bounds;
-      if (front && back && (back.right <= front.left || back.bottom <= front.top
-        || back.left >= front.right || back.top >= front.bottom)) continue;
+      if (front && back && disjoint(front, back)) continue;
       if (!front || !back || target.order === null || neighbor.order === null || neighbor.order >= target.order
-        || duplicateOrders.has(neighbor.order) || !neighbor.color
-        || back.left > front.left || back.top > front.top || back.right < front.right || back.bottom < front.bottom) return null;
+        || duplicateOrders.has(neighbor.order) || !neighbor.color || !covers(front, back)) return ambiguous(target);
       // The first intersecting lower layer is opaque and covers the frame.
       return neighbor.color;
     }
@@ -245,6 +266,8 @@ export function auditPptxContrast(rawIssues: unknown, rawTree: unknown): PptxCon
   const defaultBackground = normalizeHex(rootFormat['theme.color.lt1'], theme) ?? '#FFFFFF';
   const findings = new Map<string, ContrastFinding>();
   const visualReviewPaths = new Set<string>();
+  // Low contrast where an ambiguous frame still sits on its ordinary background.
+  const exposedFindings = new Map<string, ContrastFinding>();
   const auditedPaths = new Set<string>();
   const layerBudget = { remaining: MAX_LAYER_COMPARISONS };
   let scannedTextCount = 0;
@@ -276,6 +299,17 @@ export function auditPptxContrast(rawIssues: unknown, rawTree: unknown): PptxCon
     if (isTextLeaf && activeOwner && inheritedBackground.needsVisualReview) {
       visualReviewPaths.add(activeOwner);
       auditedPaths.add(activeOwner);
+      if (inheritedBackground.exposed && background) {
+        const ratio = contrastRatio(foreground, background);
+        const requiredRatio = (size !== null && (size >= 18 || (bold && size >= 14))) ? 3 : 4.5;
+        const previous = exposedFindings.get(activeOwner);
+        if (ratio < requiredRatio && (!previous || ratio < previous.ratio)) {
+          exposedFindings.set(activeOwner, {
+            ownerPath: activeOwner, text: text.replace(/\s+/g, ' ').slice(0, 80), foreground, background,
+            ratio, requiredRatio, backgroundDeclared: nodeBackground.declared,
+          });
+        }
+      }
     } else if (isTextLeaf && background && activeOwner) {
       scannedTextCount += 1;
       auditedPaths.add(activeOwner);
@@ -302,9 +336,10 @@ export function auditPptxContrast(rawIssues: unknown, rawTree: unknown): PptxCon
         const childFormat = formatOf(child);
         const fill = childFormat.fill ?? childFormat.background;
         const backing = isTransparentFill(fill) ? backdropFor(child)
-          : hasUncertainOpacity(childFormat, fill) ? null : undefined;
-        if (backing === null) childBackground = { ...nodeBackground, needsVisualReview: true };
-        else if (backing !== undefined) childBackground = { color: backing, declared: true };
+          : hasUncertainOpacity(childFormat, fill) ? { exposed: false } : undefined;
+        if (typeof backing === 'object') {
+          childBackground = { ...nodeBackground, needsVisualReview: true, exposed: backing.exposed };
+        } else if (backing !== undefined) childBackground = { color: backing, declared: true };
       }
       auditNode(child, childBackground, foreground, size, bold, activeOwner);
     }
@@ -323,9 +358,7 @@ export function auditPptxContrast(rawIssues: unknown, rawTree: unknown): PptxCon
   }
 
   const preserved = issueList(rawIssues).filter((issue) => !isOfficeLowContrastIssue(issue, auditedPaths));
-  const generated = [...findings.values()].map((finding, index) => ({
-    id: `ORKAS_CONTRAST_${index + 1}`,
-    type: 'format',
+  const measured = [...findings.values()].map((finding) => ({
     subtype: 'low_contrast',
     // A blocker stops publication. Only a background the deck actually
     // declares can justify that; against the theme default the text may sit
@@ -344,21 +377,60 @@ export function auditPptxContrast(rawIssues: unknown, rawTree: unknown): PptxCon
     contrast_ratio: Number(finding.ratio.toFixed(2)),
     required_ratio: finding.requiredRatio,
   }));
-  const visualReview = [...visualReviewPaths].map((path, index) => {
+  // Requester decisions 2026-12-05 and 2026-12-06: low contrast measured where
+  // part of an ambiguous frame sits on the slide background is a low_contrast
+  // warning, never a blocker, because other layers may still cover the text.
+  const exposed = [...visualReviewPaths].flatMap((path) => {
+    const finding = exposedFindings.get(path);
+    if (!finding) return [];
     const slide = /^\/slide\[(\d+)\]/.exec(path)?.[1];
-    return {
-      id: `ORKAS_CONTRAST_REVIEW_${index + 1}`,
-      type: 'format',
-      subtype: 'contrast_needs_visual_review',
+    return [{
+      subtype: 'low_contrast',
       severity: 'warning',
       path,
-      message: `Render slide ${slide ?? 'containing this element'} to check the text contrast. Its background could not be determined from the slide layers.`,
-    };
+      message:
+        `Part of this text frame sits directly on the slide background, where "${finding.text}" has ` +
+        `${finding.ratio.toFixed(2)}:1 contrast (${finding.foreground} on ${finding.background}); requires ` +
+        `${finding.requiredRatio.toFixed(1)}:1. Other shapes overlap the rest, so render slide ` +
+        `${slide ?? 'containing this element'} and check that the text is readable.`,
+      foreground: finding.foreground,
+      background: finding.background,
+      contrast_ratio: Number(finding.ratio.toFixed(2)),
+      required_ratio: finding.requiredRatio,
+    }];
   });
+  const generated = [...measured, ...exposed].map((issue, index) => ({
+    id: `ORKAS_CONTRAST_${index + 1}`, type: 'format', ...issue,
+  }));
+  // Requester decision 2026-12-06: one reminder for every frame whose
+  // background cannot be determined, after the measured findings, instead of
+  // one per frame burying them.
+  const unmeasured = [...visualReviewPaths].filter((path) => !exposedFindings.has(path));
+  const slides = [...new Set(unmeasured.map((path) => Number(/^\/slide\[(\d+)\]/.exec(path)?.[1])))]
+    .filter((slide) => Number.isSafeInteger(slide))
+    .sort((a, b) => a - b);
+  const slideList = slides.length === 0 ? 'the slides containing these text frames'
+    : slides.length === 1 ? `slide ${slides[0]}`
+      : `slides ${slides.slice(0, -1).join(', ')} and ${slides[slides.length - 1]}`;
+  const visualReview = unmeasured.length ? [{
+    id: 'ORKAS_CONTRAST_REVIEW',
+    type: 'format',
+    subtype: 'contrast_needs_visual_review',
+    severity: 'warning',
+    slides,
+    paths: unmeasured,
+    message: `Render ${slideList} to check the text contrast of ${unmeasured.length} text ` +
+      `${unmeasured.length === 1 ? 'frame' : 'frames'} whose background could not be determined from the slide layers.`,
+  }] : [];
   const issues = [...preserved, ...generated, ...visualReview];
   return {
     issues: withIssueList(rawIssues, issues),
     findingCount: generated.length + visualReview.length,
     scannedTextCount,
   };
+}
+
+/** Append host findings to an OfficeCLI issue list, keeping its envelope and count. */
+export function appendOfficeIssues(rawIssues: unknown, extra: readonly unknown[]): unknown {
+  return extra.length ? withIssueList(rawIssues, [...issueList(rawIssues), ...extra]) : rawIssues;
 }

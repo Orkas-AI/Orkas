@@ -16,6 +16,23 @@ async function checkNativeStderr(stderr: string, platform: NodeJS.Platform = pro
     console.warn('[native-host-warning]', line);
   }
 }
+it('refuses a worksheet overlay before capturing an incomplete grid-only region', async () => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'orkas-grid-overlay-'));
+  const env={...process.env,ORKAS_WORKSPACE_ROOT:root};delete env.ELECTRON_RUN_AS_NODE;
+  try{
+    const resultPath=path.join(root,'results.json');
+    const logs=await promisify(execFile)(require('electron'),[
+      path.resolve('test/fixtures/office/page-selection-render.cjs'),process.cwd(),resultPath,'regions',
+    ],{env,timeout:30_000,maxBuffer:256*1024});
+    expect(process.platform==='win32'?['','\r\n']:['']).toContain(logs.stdout);
+    await checkNativeStderr(logs.stderr);
+    const rows=JSON.parse(fs.readFileSync(resultPath,'utf8'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({overlay:false,rendered:true,security:{logs:[],captures:1}});
+    expect(rows[1]).toMatchObject({overlay:true,rendered:false,security:{logs:[],captures:0}});
+    expect(rows[1].error).toContain('E_OFFICE_RENDER_PAGE_UNAVAILABLE');
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+},40_000);
 
 it('renders actual blank Office pages but rejects absent selections in native Chromium', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-page-selection-'));

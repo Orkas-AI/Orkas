@@ -1,13 +1,15 @@
 ---
 name: package-installer
-description: "Install, update or remove supplied GitHub repositories or local Git directories as Orkas external packages with Skills or CLIs; not custom Skill creation or import."
+description: "Install and manage repository CLIs, tooling suites, and explicitly requested whole external packages."
 category: "general"
 ---
 
 # Package Installer
 
-Install third-party open-source projects (a GitHub URL or a local git
-directory the user provides) as external packages. The project is cloned
+Install a repository as an external package when the user requests its CLI,
+its full tool suite, or whole-repository package management. For an unresolved
+repository install, follow the routing rule in `skill-creator`.
+The project is cloned
 verbatim into the per-user packages directory — never edit, normalize, or
 reorganize its files.
 
@@ -18,19 +20,22 @@ handles this runner form directly on Windows:
 "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/orkas-pkg.cjs" <command> [args]
 ```
 
-Commands: `install <git-url> [--name <name>] [--consent-deps]`,
+Commands: `install <git-url> [--name <name>] [--consent-deps] [--require-cli]`,
 `consent-deps <name>`, `update <name>`, `remove <name>`, `list`,
 `info <name>`.
 Every command prints a JSON result; non-zero exit prints `{ok:false,error}`.
 
 ## Install flow
 
-1. Run `install <git-url>`. Use `--name <name>` when the user, marketplace
+1. Run `install <git-url> --require-cli` for a CLI or a CLI-based suite. Omit
+   `--require-cli` only for an explicitly requested whole external package.
+   Use `--name <name>` when the user, marketplace
    prompt, or install request explicitly gives a package name, or when the repo
    basename is not a valid package name (the error message will say so).
    Never pass `--consent-deps` on the first attempt — dependency installs need
    the user's explicit approval first.
 2. Read the JSON result:
+   - `package_cli_required` → the repository was left uninstalled. Use the custom Skill path for the user's Skill request.
    - `deps_pending_consent` non-empty → the package is installed but its
      dependencies are not. Show the user the exact commands listed there
      and ask for approval; after they agree, run `consent-deps <name>`.
@@ -52,7 +57,7 @@ instructions instead of a bare command list. Do this automatically right after
 a successful CLI install — the user already approved installing it. Skip for
 `kind: "skill"` and `kind: "both"` (they already ship their own SKILL.md).
 
-1. Probe usage: run the package's main binary with `--help` (and one level of
+1. Once the result lists the CLI in `shims`, run its main binary with `--help` (and one level of
    subcommand help if cheap). Cap output; if `--help` blocks or is empty, keep
    the skill minimal and point the reader at `<bin> --help`.
 2. Write the skill via stdin (the file lands outside the package tree):
@@ -78,8 +83,9 @@ a successful CLI install — the user already approved installing it. Skip for
 
 ## Updates and removal
 
-- `update <name>` pulls the latest version. Dependency installs re-run
-  automatically only if the user already consented during install.
+- `update <name>` pulls the latest version. Previously authorized dependency
+  installs may rerun. If the receipt lists commands under `deps_pending_consent`,
+  present those commands for approval before continuing.
 - `remove <name>` deletes the package and its shims.
 - `list` shows installed packages with kind, enabled state, and commit.
 

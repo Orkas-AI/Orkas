@@ -110,25 +110,6 @@
 
 
 
-.form-input {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  font-size: 13px;
-  font-family: inherit;
-  color: var(--text);
-  background: var(--surface);
-  transition: border-color .15s, box-shadow .15s;
-  box-sizing: border-box;
-}
-.form-input:focus {
-  outline: none;
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(91, 87, 214, 0.18);
-}
-
-
 .modal-actions {
   display: flex;
   /* `min-width` below replaces the flex default `min-width: auto`, so without
@@ -237,6 +218,24 @@
   flex: 0 0 auto;
 }
 .context-menu-icon .ui-icon { width: 16px; height: 16px; }
+
+.form-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface);
+  transition: border-color .15s, box-shadow .15s;
+  box-sizing: border-box;
+}
+.form-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(91, 87, 214, 0.18);
+}
 
 .context-menu-item:hover,
 .context-menu-item.is-active,

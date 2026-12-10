@@ -17,18 +17,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
-import type { AgentTool, ToolContext, ToolResult, ToolResultImage } from '#core-agent';
+import type { AgentTool, ToolContext, ToolResult, ToolResultImage, FileChangeObservation } from '#core-agent';
 import { isPathAllowed } from '../../util/path-sandbox';
 import { gateOutsideRead } from './outside-read-gate';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
-import { uniquifyPath, renderRenameSignal } from '../../util/uniquify-path';
+import { reserveUniquePath, renderRenameSignal } from '../../util/uniquify-path';
 import { fileEditLock } from '../../util/locks';
 import { officeCliAvailable, runOfficeCli, closeOfficeFile, OfficeCliError } from '../../features/office/office_engine';
 import { renderOfficePageToPng } from '../../features/office/office_page_renderer';
 import { unassessedTextCollision, type TextCollisionAudit } from '../../features/office/pptx_text_collision';
 import {
-  buildDocxBatch, buildXlsxWorkbookBatch, buildPptxBatch, buildEditBatch, serializeOfficeBatch,
+  buildDocxBatch, buildXlsxWorkbookBatch, buildPptxBatch, buildEditBatch, serializeOfficeBatch, normalizePptxLabelledSeries,
   type DocxParagraphSpec, type DocxTableSpec, type DocxImageSpec,
   buildXlsxCellProps, type XlsxCell, type XlsxCellProperties, type XlsxSheetSpec,
   type PptxSlideSpec, type PptxImageSpec, type PptxCreationOptions, PPTX_THEME_KEYS,
@@ -36,9 +36,13 @@ import {
 } from './office-batch';
 import { createLogger } from '../../logger';
 import { logErrorRef, logPathRef, maskId, sanitizeLogText } from '../../util/log-redact';
-import { auditPptxContrast } from './pptx-contrast';
+import { appendOfficeIssues, auditPptxContrast } from './pptx-contrast';
+import { auditPptxPictureAspect, readPptxPackage } from './pptx-picture-aspect';
+import { auditXlsxChartRanges, xlsxColumnIndex } from './xlsx-chart-ranges';
+import { parseXlsxAppendProbe, verifyXlsxAppend, xlsxAppendProbeSchema } from './xlsx-append-verification';
 import { readDocxText } from './docx-read';
 import { OfficeCreationJournal, OfficeCreationStateError, officeCreationReceipt, type OfficeCreation } from '../../features/office/office_creation';
+import { observeFileBefore, observeCommittedFile, recordCommittedHash, withCommittedFile } from './committed-file-observation';
 
 const log = createLogger('office-tools');
 
@@ -57,10 +61,12 @@ function shortRevision(sha256: string): string {
 /** Stable model-visible identity for the artifact that now exists on disk.
  * Keep the surrounding prose for older clients while giving every model one
  * unambiguous path/revision pair to reuse for review, edit, and publication. */
-function renderOfficeArtifactReceipt(file: string): string {
+function renderOfficeArtifactReceipt(file: string, change: FileChangeObservation | undefined): string {
+  const hash = sha256File(file);
+  recordCommittedHash(change, hash);
   return `\n<office-artifact>${JSON.stringify({
     artifact_path: path.resolve(file),
-    artifact_revision: shortRevision(sha256File(file)),
+    artifact_revision: shortRevision(hash),
   })}</office-artifact>`;
 }
 
@@ -215,9 +221,19 @@ function isResidentDeliveryFailure(result: { stdout: string; stderr: string }): 
     .test(message);
 }
 
+/** Native row codes that reject the authored input itself: a bad value or
+ * type, a missing sheet/slide/parent or source file, or a missing or unknown
+ * property/argument. Engine, I/O, permission and document-state codes stay out. */
+const AUTHORING_REJECTION_CODES: ReadonlySet<string> = new Set([
+  'invalid_value', 'unsupported_type',
+  'not_found', 'path_not_found', 'invalid_path', 'file_not_found',
+  'missing_property', 'missing_argument', 'invalid_argument',
+  'unsupported_property', 'unsupported_properties',
+]);
+
 /** Only the native batch protocol can certify an authoring rejection. Error
  * prose and a nonzero exit alone are not correction authority. */
-function isAtomicInputRejection(stdout: string, operationCount: number): boolean {
+function atomicInputRejections(stdout: string, operationCount: number): Array<{ index: number; code: string; error?: unknown }> | null {
   try {
     const result = JSON.parse(stdout);
     const summary = result?.data?.summary;
@@ -227,12 +243,44 @@ function isAtomicInputRejection(stdout: string, operationCount: number): boolean
       || !Number.isInteger(summary.failed) || summary.failed < 1
       || !Number.isInteger(summary.succeeded) || summary.succeeded < 0
       || summary.failed + summary.succeeded !== operationCount
-      || !Array.isArray(rows) || rows.length !== operationCount) return false;
+      || !Array.isArray(rows) || rows.length !== operationCount) return null;
     const failed = rows.filter(row => row?.success === false);
     return failed.length === summary.failed
       && rows.every((row, index) => row?.index === index && typeof row.success === 'boolean')
-      && failed.every(row => row.code === 'invalid_value' || row.code === 'unsupported_type');
-  } catch { return false; }
+      && failed.every(row => typeof row.code === 'string' && AUTHORING_REJECTION_CODES.has(row.code))
+      ? failed : null;
+  } catch { return null; }
+}
+
+/** The pinned native parser returns invalid_value with this message for an
+ * empty flowchart. Use the submitted operation for attribution, never echoed
+ * properties, and only suggest a change when the header confirms the escape. */
+function pptxMermaidLineBreakHint(
+  failures: NonNullable<ReturnType<typeof atomicInputRejections>>,
+  ops: readonly OfficeBatchOp[],
+  slides: readonly PptxSlideSpec[],
+): string {
+  const candidates = new Set(failures.filter(row => row.code === 'invalid_value'
+    && typeof row.error === 'string' && row.error.startsWith('diagram has no nodes')).map(row => row.index));
+  if (!candidates.size) return '';
+  // The builder skips non-object slide entries and emits diagrams in array order.
+  const slideIndices = slides.flatMap((slide, index) => slide && typeof slide === 'object' ? [index] : []);
+  const diagramCounts = new Map<string, number>();
+  const paths: string[] = [];
+  for (const [index, op] of ops.entries()) {
+    if (op.command !== 'add' || op.type !== 'diagram') continue;
+    const diagramIndex = diagramCounts.get(op.parent) ?? 0;
+    diagramCounts.set(op.parent, diagramIndex + 1);
+    if (!candidates.has(index) || !/^[ \t]*(?:flowchart|graph)[ \t]+(?:TD|TB|BT|RL|LR)[ \t]*\\n/i.test(op.props.mermaid)) continue;
+    const slide = /^\/slide\[(\d+)\]$/.exec(op.parent);
+    const slideIndex = slide ? slideIndices[Number(slide[1]) - 1] : undefined;
+    if (slideIndex === undefined) continue;
+    paths.push(`slides[${slideIndex}].diagrams[${diagramIndex}].mermaid`);
+    if (paths.length === 8) break;
+  }
+  return paths.length
+    ? `${paths.join(', ')}: Found literal \\n after the flowchart header. Use actual line breaks between Mermaid statements. Preserve text inside node labels.\n`
+    : '';
 }
 
 /** Workspace + attachment + extra roots for the current (uid, cid). Mirrors
@@ -302,7 +350,10 @@ async function resolveImagePath(opts: OfficeToolsOpts, ctx: ToolContext, rawSrc:
   return { abs };
 }
 
-async function pptxImageFormatMismatch(file: string): Promise<string | undefined> {
+/** The extension OfficeCLI needs for a PNG or JPEG whose name says otherwise
+ *  (a JPEG saved as `.png`, or the reverse); undefined when they agree or the
+ *  format is not confirmed from its signature. */
+async function pptxImageMislabeledExtension(file: string): Promise<'.png' | '.jpg' | undefined> {
   const extension = path.extname(file).toLowerCase();
   const expected = extension === '.png' ? 'PNG' : ['.jpeg', '.jpg'].includes(extension) ? 'JPEG' : undefined;
   if (!expected) return;
@@ -314,7 +365,7 @@ async function pptxImageFormatMismatch(file: string): Promise<string | undefined
       const { bytesRead } = await handle.read(head, 0, head.length, 0);
       const actual = bytesRead === 8 && head.equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
         ? 'PNG' : bytesRead >= 3 && head[0] === 255 && head[1] === 216 && head[2] === 255 ? 'JPEG' : undefined;
-      if (actual && actual !== expected) return `Image ${file} contains ${actual} bytes but uses the ${extension} extension. Use a file with the matching extension.`;
+      if (actual && actual !== expected) return actual === 'PNG' ? '.png' : '.jpg';
     } finally { await handle.close(); }
   } catch { /* Let OfficeCLI report files whose format cannot be confirmed. */ }
 }
@@ -440,20 +491,14 @@ const XLSX_A1_TAIL = /^([A-Za-z]{1,3})([1-9][0-9]*)(?::([A-Za-z]{1,3})([1-9][0-9
 const XLSX_MAX_ROW = 1_048_576;
 const XLSX_MAX_COLUMN = 16_384; // XFD
 
-function xlsxColumnNumber(column: string): number {
-  let value = 0;
-  for (const char of column.toUpperCase()) value = value * 26 + char.charCodeAt(0) - 64;
-  return value;
-}
-
 function xlsxA1TailError(tail: string): string | null {
   if (!XLSX_A1_LIKE_TAIL.test(tail)) return null;
   const match = tail.match(XLSX_A1_TAIL);
   if (!match) return `invalid XLSX cell path segment \`${tail}\``;
   const [, startColumn, startRow, endColumn, endRow] = match;
-  const invalid = xlsxColumnNumber(startColumn) > XLSX_MAX_COLUMN
+  const invalid = xlsxColumnIndex(startColumn) > XLSX_MAX_COLUMN
     || Number(startRow) > XLSX_MAX_ROW
-    || (!!endColumn && xlsxColumnNumber(endColumn) > XLSX_MAX_COLUMN)
+    || (!!endColumn && xlsxColumnIndex(endColumn) > XLSX_MAX_COLUMN)
     || (!!endRow && Number(endRow) > XLSX_MAX_ROW);
   return invalid ? `XLSX cell path segment \`${tail}\` is outside A1:XFD1048576` : null;
 }
@@ -486,6 +531,24 @@ function xlsxEditContractError(operations: readonly EditOp[]): string | null {
     }
   }
   return null;
+}
+
+// Match the position and native-ID selectors returned for slide shapes.
+// Other PPTX objects and selector forms still use the native engine's validation.
+const PPTX_SHAPE_EDIT_TARGET = /^\/slide\[[1-9][0-9]*\]\/shape\[(?:@id=)?[1-9][0-9]*\]$/;
+
+function pptxShapeValueError(operations: readonly EditOp[]): ToolResult | undefined {
+  for (const [index, operation] of operations.entries()) {
+    if (operation.action !== 'set' || typeof operation.path !== 'string'
+      || !PPTX_SHAPE_EDIT_TARGET.test(operation.path) || !operation.props
+      || !Object.prototype.hasOwnProperty.call(operation.props, 'value')) continue;
+    const field = `operations[${index}].props.value`;
+    return parameterError(
+      `Remove ${field}. Use props.text to set PPTX shape text. No files were modified.`,
+      [field],
+      'invalid_value',
+    );
+  }
 }
 
 function normalizeXlsxCellSetOperations(operations: readonly EditOp[]): EditOp[] {
@@ -553,19 +616,29 @@ function officeRenderFailure(error: unknown, message: unknown): { message: strin
  * External writers do not participate in our mutex; EEXIST must select another
  * name rather than replacing their bytes. Cap continuous collision storms. */
 async function publishNewOfficeFile(
-  workPath: string, requestedPath: string, signal?: AbortSignal,
+  workPath: string, requestedPath: string, reservedPath: string, signal?: AbortSignal,
   beforePublish?: (selected: string) => Promise<void>,
+  onPromotion?: () => void,
+  exactDestination = false,
 ): Promise<string> {
-  const occupied = new Set<string>();
   for (let attempt = 0; attempt < 32; attempt++) {
     signal?.throwIfAborted();
-    const { finalPath } = await uniquifyPath(requestedPath, () => false, occupied);
-    await beforePublish?.(finalPath);
-    signal?.throwIfAborted();
-    try { fs.linkSync(workPath, finalPath); return finalPath; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      occupied.add(finalPath);
+    const retry = attempt === 0 ? undefined : await reserveUniquePath(requestedPath, () => false, signal);
+    const finalPath = retry?.finalPath ?? reservedPath;
+    try {
+      await beforePublish?.(finalPath);
+      signal?.throwIfAborted();
+      try {
+        onPromotion?.();
+        fs.linkSync(workPath, finalPath);
+        return finalPath;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (exactDestination) throw new OfficeCliError('E_OFFICE_OUTPUT_CONFLICT',
+          'The selected output name became occupied while creating. The existing file was preserved.');
+      }
+    } finally {
+      retry?.release();
     }
   }
   throw new Error('Office output could not be saved because destination names kept changing.');
@@ -584,6 +657,31 @@ function officeFileIdentity(file: string): string | undefined {
 /** Shared create pipeline: uniquify → create → batch-fill → preview → emit.
  *  The OfficeCLI resident is reaped in a `finally`. Caller has already checked
  *  the permission gate, engine availability, extension, and output sandbox. */
+/**
+ * Requester decision 2026-12-05: input refused before anything is dispatched
+ * (an image that cannot be used, a production-input, locale or legacy-field
+ * error) leaves no artifact, but without a receipt the creation Skills must not
+ * call again, so a mistyped image path ended the deck. Attach the receipt of a
+ * correctable record that spends no attempt: the corrected call, named by
+ * `retry_of` or sent again, is still the first dispatch. An existing operation
+ * at the path keeps its own receipt. Structural DOCX content errors keep their
+ * non-reserving preflight (c1349a7ed6).
+ */
+async function rejectBeforeCreation(
+  opts: OfficeToolsOpts, inputAbs: string, input: Record<string, unknown>, rejection: ToolResult,
+): Promise<ToolResult> {
+  const submitted: Record<string, unknown> = { ...input };
+  delete submitted.retry_of;
+  const fingerprint = createHash('sha256').update(JSON.stringify(['before-dispatch', submitted])).digest('hex');
+  try {
+    const operation = await creationJournals.get(opts)!
+      .refuse(inputAbs, fingerprint, input.retry_of, path.extname(inputAbs).toLowerCase() === '.docx');
+    return withCreation(rejection, operation);
+  } catch {
+    return rejection;
+  }
+}
+
 async function runCreate(
   opts: OfficeToolsOpts,
   ctx: ToolContext,
@@ -591,6 +689,9 @@ async function runCreate(
     inputAbs: string;
     createFlags: string[];
     ops: OfficeBatchOp[];
+    /** Batch actually sent when it differs from `ops` only in private input copies. */
+    dispatchOps?: OfficeBatchOp[];
+    pptxSlides?: readonly PptxSlideSpec[];
     wantPreview: boolean;
     noun: string;
     unit: string;
@@ -607,9 +708,12 @@ async function runCreate(
   let tempDir = '';
   let workPath = '';
   let releaseLocks: (() => void) | null = null;
+  let releaseReservation: (() => void) | undefined;
   let operation: OfficeCreation | undefined;
   let published = false;
   let replacementIdentity: string | undefined;
+  let promotionStarted = false;
+  let committedChange: FileChangeObservation | undefined;
   const journal = creationJournals.get(opts)!;
   try {
     const fingerprint = createHash('sha256').update(JSON.stringify([args.createFlags, args.ops])).digest('hex');
@@ -618,7 +722,10 @@ async function runCreate(
     operation = admission.operation!;
     // A corrected attempt has never published a file. Even conversation-owned
     // bytes that appeared meanwhile belong to other work and must survive.
-    ({ finalPath, renamed } = await uniquifyPath(args.inputAbs, args.retryOf === undefined ? isMineFor(opts) : () => false));
+    // Creation and copy-edit publication share the host's output reservation
+    // registry, including other long-running producers and ordinary writes.
+    const claim = await reserveUniquePath(args.inputAbs, args.retryOf === undefined && operation.attempt === 1 ? isMineFor(opts) : () => false, ctx.signal);
+    ({ finalPath, renamed, release: releaseReservation } = claim);
     cwd = path.dirname(finalPath);
     fs.mkdirSync(cwd, { recursive: true });
     // Capture ownership before waiting: an outside replacement during lock
@@ -638,7 +745,7 @@ async function runCreate(
 
     if (args.ops.length) {
       let batched = await runOfficeCli(['batch', workPath, '--json'], {
-        cwd: tempDir, stdin: serializeOfficeBatch(args.ops), ...(ctx.signal ? { signal: ctx.signal } : {}),
+        cwd: tempDir, stdin: serializeOfficeBatch(args.dispatchOps ?? args.ops), ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
       // A lost resident reply does not prove the batch was unapplied. Restart
       // this private creation once at a new path; never replay non-idempotent
@@ -657,13 +764,14 @@ async function runCreate(
           return withCreation(errResult('E_OFFICE_CREATE_FAILED', recreated.stderr || recreated.stdout || `exit ${recreated.code}`), operation);
         }
         batched = await runOfficeCli(['batch', workPath, '--json'], {
-          cwd: tempDir, stdin: serializeOfficeBatch(args.ops), ...(ctx.signal ? { signal: ctx.signal } : {}),
+          cwd: tempDir, stdin: serializeOfficeBatch(args.dispatchOps ?? args.ops), ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
       }
       if (batched.code !== 0) {
-        const rejectedInput = isAtomicInputRejection(batched.stdout, args.ops.length);
+        const rejectedInput = atomicInputRejections(batched.stdout, args.ops.length);
         await journal.finish(operation, rejectedInput ? operation.attempt === 1 ? 'retryable' : 'failed' : 'unknown');
-        return withCreation(errResult('E_OFFICE_BATCH_FAILED', batched.stderr || batched.stdout || `exit ${batched.code}`), operation);
+        const hint = rejectedInput && args.pptxSlides ? pptxMermaidLineBreakHint(rejectedInput, args.ops, args.pptxSlides) : '';
+        return withCreation(errResult('E_OFFICE_BATCH_FAILED', hint + (batched.stderr || batched.stdout || `exit ${batched.code}`)), operation);
       }
     }
 
@@ -685,18 +793,26 @@ async function runCreate(
     }
     if (replaceOwned) {
       backupPath = path.join(tempDir, `.previous-${path.basename(finalPath)}`);
+      const before = observeFileBefore(finalPath);
+      promotionStarted = true;
       fs.renameSync(finalPath, backupPath);
-      try { fs.renameSync(workPath, finalPath); published = true; }
+      try {
+        fs.renameSync(workPath, finalPath);
+        published = true;
+        committedChange = observeCommittedFile(finalPath, before, { binary: true });
+      }
       catch (error) {
         if (fs.existsSync(backupPath) && !fs.existsSync(finalPath)) fs.renameSync(backupPath, finalPath);
         throw error;
       }
     } else {
-      finalPath = await publishNewOfficeFile(workPath, args.inputAbs, ctx.signal,
-        selected => journal.bindFinal(operation!, selected));
+      finalPath = await publishNewOfficeFile(workPath, args.inputAbs, finalPath, ctx.signal,
+        selected => journal.bindFinal(operation!, selected), () => { promotionStarted = true; },
+        operation.attempt === 2 || args.retryOf !== undefined);
       renamed = finalPath !== args.inputAbs;
       cwd = path.dirname(finalPath);
       published = true;
+      committedChange = observeCommittedFile(finalPath, { exists: false }, { binary: true });
     }
     // Publication is already durable. Register the saved artifact before
     // fallible bookkeeping/backup cleanup so a later error cannot hide it
@@ -712,23 +828,33 @@ async function runCreate(
     const n = args.unitCount;
     const base = `${args.noun} created: ${finalPath} (${n} ${args.unit}${n === 1 ? '' : 's'})`;
     const renameSignal = renamed ? renderRenameSignal(args.inputAbs, finalPath) : '';
-    const content = `${base}${renameSignal}${renderOfficeArtifactReceipt(finalPath)}`;
-    return withCreation({ content, ...(preview ? { images: [preview] } : {}) }, operation);
+    const content = `${base}${renameSignal}${renderOfficeArtifactReceipt(finalPath, committedChange)}`;
+    return withCreation(withCommittedFile({ content, ...(preview ? { images: [preview] } : {}) }, committedChange), operation);
   } catch (err) {
     if (operation?.status === 'started') {
-      try { await journal.finish(operation, published ? 'published' : 'unknown'); }
+      // Only the host knows promotion has not started. A native timeout or
+      // cancellation can leave uncertain private bytes, but no delivered file.
+      const interrupted = !promotionStarted && ((err instanceof OfficeCliError
+        && ['E_OFFICE_TIMEOUT', 'E_OFFICE_ABORTED'].includes(err.code))
+        || (ctx.signal?.aborted && err === ctx.signal.reason));
+      const status = published ? 'published' : interrupted ? operation.attempt === 1 ? 'retryable' : 'failed' : 'unknown';
+      try { await journal.finish(operation, status, interrupted); }
       catch { operation.status = published ? 'published' : 'unknown'; }
     }
     if (!operation) return errResult('E_OFFICE_CREATION_STATE_UNAVAILABLE', 'Creation state could not be verified; no Office creation was dispatched.');
     const code = err instanceof OfficeCreationStateError ? 'E_OFFICE_CREATION_STATE_UNAVAILABLE'
       : err instanceof OfficeCliError ? err.code : 'E_OFFICE_CREATE_FAILED';
-    return withCreation(errResult(code, (err as Error).message), operation);
+    return withCreation(withCommittedFile(errResult(code, (err as Error).message), committedChange), operation);
   } finally {
-    if (workPath && tempDir) await closeOfficeFile(workPath, tempDir);
-    if (releaseLocks && fs.existsSync(finalPath)) await closeOfficeFile(finalPath, cwd);
-    if (releaseLocks) releaseLocks();
-    if (tempDir) {
-      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try {
+      if (workPath && tempDir) await closeOfficeFile(workPath, tempDir);
+      if (releaseLocks && fs.existsSync(finalPath)) await closeOfficeFile(finalPath, cwd);
+    } finally {
+      if (releaseLocks) releaseLocks();
+      releaseReservation?.();
+      if (tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
 }
@@ -797,17 +923,17 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
   return {
     name: 'create_docx',
     description:
-      'Create an editable DOCX from paragraphs, tables and local images. Returns the collision-safe path and optional preview; correct it with edit_office.',
+      'Create editable DOCX from paragraphs, tables and local images. Returns safe path and optional preview; edit with edit_office.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         path: { type: 'string', description: 'Output .docx path; absolute or workspace-relative.' },
-        retry_of: { type: 'string', description: 'Retryable failure\'s operation_id; retain its path.' },
-        title: { type: 'string', description: 'Optional Heading 1 before the body.' },
+        retry_of: { type: 'string', description: 'Retryable operation_id; same path.' },
+        title: { type: 'string', description: 'Optional Heading 1 inserted before paragraphs; do not repeat it as a paragraph.' },
         paragraphs: {
           type: 'array',
-          description: 'Body paragraphs, in order.',
+          description: 'Body order.',
           items: {
             type: 'object',
             properties: {
@@ -820,7 +946,7 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
               font: { type: 'string' },
               size: { type: 'string', description: 'Font size, e.g. "14pt".' },
               color: { type: 'string', description: 'Text color, e.g. "#1F4E79".' },
-              underline: { type: 'string', description: 'Underline style.' },
+              underline: { type: 'string' },
               highlight: { type: 'string', description: 'Highlight color name.' },
             },
             required: ['text'],
@@ -828,7 +954,7 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
         },
         tables: {
           type: 'array',
-          description: 'Data tables, appended after the paragraphs.',
+          description: 'After paragraphs.',
           items: {
             type: 'object',
             properties: {
@@ -837,14 +963,14 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
                 description: 'Rectangular cell grid.',
                 items: { type: 'array', items: { type: ['string', 'number'] } },
               },
-              colWidths: { type: 'string', description: 'Comma-separated widths with units, e.g. "2in,3in".' },
+              colWidths: { type: 'string', description: 'Widths with units, e.g. 2in,3in.' },
             },
             required: ['rows'],
           },
         },
         images: {
           type: 'array',
-          description: 'Images appended after tables; a src outside the workspace follows the user\'s access setting and may ask the user first.',
+          description: 'After tables. Outside-workspace src follows user access settings and may prompt.',
           items: {
             type: 'object',
             properties: {
@@ -869,7 +995,7 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
       const locale = typeof input.locale === 'string' && input.locale ? input.locale : undefined;
       if (locale) {
         const localeErr = officeArgError(locale, 'locale');
-        if (localeErr) return errResult('E_BAD_INPUT', localeErr);
+        if (localeErr) return rejectBeforeCreation(opts, prep.abs, input, errResult('E_BAD_INPUT', localeErr));
       }
       const paragraphs: DocxParagraphSpec[] = [];
       if (typeof input.title === 'string' && input.title) paragraphs.push({ text: input.title, style: 'Heading1' });
@@ -879,7 +1005,7 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
       if (Array.isArray(input.images)) {
         for (const img of input.images as DocxImageSpec[]) {
           const r = await resolveImagePath(opts, ctx, img.src, 'create_docx');
-          if ('error' in r) return errResult('E_OFFICE_IMAGE', r.error);
+          if ('error' in r) return rejectBeforeCreation(opts, prep.abs, input, errResult('E_OFFICE_IMAGE', r.error));
           images.push({ ...img, src: r.abs });
         }
       }
@@ -902,32 +1028,32 @@ function createDocxTool(opts: OfficeToolsOpts): AgentTool {
 function xlsxCellPropertySchema(): Record<string, unknown> {
   return {
     value: { type: ['string', 'number', 'boolean'], description: 'Literal XLSX cell value.' },
-    formula: { type: 'string', description: 'XLSX formula without a leading "="; when present it wins over value.' },
-    format: { type: 'string', description: 'Excel number format, e.g. "#,##0.00", "yyyy-mm-dd", or "@".' },
+    formula: { type: 'string', description: 'No leading "=". Overrides value.' },
+    format: { type: 'string', description: 'Excel number format: "#,##0.00", "yyyy-mm-dd", "@".' },
     type: {
       type: 'string',
       enum: ['string', 'number', 'boolean', 'date', 'error', 'richtext'],
-      description: 'Optional explicit XLSX cell type; normally inferred from value or formula.',
+      description: 'Defaults to type inferred from value or formula.',
     },
     bold: { type: 'boolean' },
     italic: { type: 'boolean' },
-    fill: { type: 'string', description: 'XLSX cell background fill color.' },
-    'font.name': { type: 'string', description: 'XLSX cell font family.' },
-    'font.color': { type: 'string', description: 'XLSX cell text color; do not use the ambiguous bare color key.' },
+    fill: { type: 'string', description: 'Background color.' },
+    'font.name': { type: 'string' },
+    'font.color': { type: 'string', description: 'Text color. Omit bare color.' },
     'font.size': { type: 'string' },
     underline: { type: 'string' },
-    halign: { type: 'string' },
-    valign: { type: 'string' },
+    halign: { type: 'string', enum: ['left', 'center', 'right', 'justify'] },
+    valign: { type: 'string', enum: ['top', 'center', 'bottom'] },
     wrap: { type: 'boolean' },
     border: { type: 'string', description: 'Border style on all sides.' },
-    merge: { type: 'string', description: 'Merge range anchored at this cell, e.g. "A1:C1".' },
+    merge: { type: 'string', description: 'Merge range anchored here, e.g. A1:C1.' },
   };
 }
 
 function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
   const chartSchema = {
     type: 'object',
-    description: 'Native editable chart; prefer cell ranges over inline data.',
+    description: 'Prefer cell ranges over inline data.',
     properties: {
       type: {
         type: 'string',
@@ -939,11 +1065,11 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
       },
       dataRange: {
         type: 'string',
-        description: 'Source range, e.g. "Trend!B1:C32"; headers name series.',
+        description: 'Value columns with their header row, e.g. "Trend!B1:C32"; headers name series. Keep the category column out; pass it as categories.',
       },
       categories: {
         type: 'string',
-        description: 'Category-label range, e.g. "Trend!A2:A32".',
+        description: 'Category-label cells excluding the header, one per data row in dataRange (e.g. "Trend!A2:A32" for "Trend!B1:C32").',
       },
       data: {
         type: 'string',
@@ -954,45 +1080,44 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
       legend: {
         type: 'string',
         enum: ['true', 'false', 'none', 'top', 'bottom', 'left', 'right', 'topRight'],
-        description: 'Legend visibility or position.',
       },
       dataLabels: {
         type: 'string',
-        description: 'Labels, e.g. "value", "percent", "outsideEnd", or "none".',
+        description: 'value, percent, outsideEnd, or none.',
       },
       catTitle: { type: 'string' },
       axistitle: { type: 'string', description: 'Value-axis title.' },
       axismin: { type: 'number' },
       axismax: { type: 'number' },
-      axisnumfmt: { type: 'string', description: 'Value-axis number format, e.g. "#,##0" or "0.0%".' },
+      axisnumfmt: { type: 'string', description: 'Value-axis format: "#,##0", "0.0%".' },
       gridlines: { type: ['boolean', 'string'], description: 'Major gridlines or line style.' },
-      colors: { type: 'string', description: 'Comma-separated series colors, e.g. "4472C4,ED7D31".' },
+      colors: { type: 'string', description: 'Series colors, e.g. 4472C4,ED7D31.' },
       preset: {
         type: 'string',
         enum: ['minimal', 'dark', 'corporate', 'magazine', 'dashboard', 'colorful', 'monochrome'],
       },
-      style: { type: 'number', description: 'Built-in Excel chart style id (1-48).' },
-      labelrotation: { type: 'number', description: 'Axis label rotation in degrees (-90 to 90).' },
+      style: { type: 'number', description: 'Excel style ID 1–48.' },
+      labelrotation: { type: 'number', description: 'Degrees −90 to 90.' },
       width: { type: 'string', description: 'Width with unit; anchor takes precedence.' },
       height: { type: 'string', description: 'Height with unit; anchor takes precedence.' },
       smooth: { type: 'boolean', description: 'Smooth line/scatter series.' },
-      marker: { type: 'string', description: 'Line/scatter marker, e.g. "circle:6" or "none".' },
-      linewidth: { type: 'number', description: 'Series line width in points.' },
+      marker: { type: 'string', description: 'Line/scatter: circle:6 or none.' },
+      linewidth: { type: 'number', description: 'Points.' },
       gapwidth: { type: 'number', description: 'Bar/column gap width from 0 to 500.' },
       overlap: { type: 'number', description: 'Bar/column overlap from -100 to 100.' },
       varyColors: { type: 'boolean', description: 'Vary colors by point for a single-series chart.' },
       secondaryaxis: {
         type: 'string',
-        description: '1-based series indices on the secondary axis, e.g. "2".',
+        description: '1-based series indices, e.g. 2.',
       },
       combotypes: {
         type: 'string',
-        description: 'Per-series types for a combo chart, e.g. "column,line".',
+        description: 'Combo series types, e.g. column,line.',
       },
-      combosplit: { type: 'number', description: 'Combo split: first N series use the primary chart type.' },
+      combosplit: { type: 'number', description: 'First N series use primary type.' },
       referenceline: {
         type: 'string',
-        description: 'Target line as "value:color:label:dash".',
+        description: 'value:color:label:dash',
       },
     },
     required: ['type'],
@@ -1020,7 +1145,7 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
       additionalProperties: false,
       properties: {
         path: { type: 'string', description: 'Output .xlsx path; absolute or workspace-relative.' },
-        retry_of: { type: 'string', description: 'Retryable failure\'s operation_id; retain its path.' },
+        retry_of: { type: 'string', description: 'Retryable operation_id; same path.' },
         sheets: {
           type: 'array',
           minItems: 1,
@@ -1028,7 +1153,7 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
           items: {
             type: 'object',
             properties: {
-              name: { type: 'string', description: 'Sheet tab name.' },
+              name: { type: 'string' },
               rows: {
                 type: 'array',
                 description: 'Rows of cells in top-to-bottom order.',
@@ -1036,7 +1161,6 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
               },
               columns: {
                 type: 'array',
-                description: 'Column width and visibility settings.',
                 items: columnSchema,
               },
               charts: {
@@ -1058,7 +1182,8 @@ function createXlsxTool(opts: OfficeToolsOpts): AgentTool {
       const hasRetiredFields = ['sheet', 'rows', 'columns', 'charts']
         .some((key) => Object.prototype.hasOwnProperty.call(input, key));
       if (hasRetiredFields || !Array.isArray(input.sheets) || input.sheets.length === 0) {
-        return errResult('E_BAD_INPUT', 'provide sheets; flat sheet/rows/columns/charts fields are unsupported');
+        return rejectBeforeCreation(opts, prep.abs, input,
+          errResult('E_BAD_INPUT', 'provide sheets; flat sheet/rows/columns/charts fields are unsupported'));
       }
       const sheets = input.sheets as XlsxSheetSpec[];
       return runCreate(opts, ctx, {
@@ -1086,7 +1211,27 @@ const PPTX_GEOMETRY_PROPERTIES = Object.fromEntries(PPTX_GEOMETRY_FIELDS.map(key
   type: 'string',
 }]));
 
-function pptxProductionInputError(input: Record<string, unknown>): string | undefined {
+// Keep each independent error class visible even for a large malformed deck.
+// Report only a bounded sample, while preserving the total number of issues.
+class PptxPreflightIssues {
+  count = 0;
+  private readonly messages: string[] = [];
+
+  add(message: string): void {
+    this.count++;
+    if (this.messages.length < 8) this.messages.push(message.slice(0, 320));
+  }
+
+  describe(): string {
+    const remaining = this.count - this.messages.length;
+    return [...this.messages, ...(remaining ? [`${remaining} additional input issues; correct every affected field.`] : [])].join('\n');
+  }
+}
+
+function* pptxProductionInputErrors(
+  input: Record<string, unknown>,
+  { rejectMisplacedChartText = false } = {},
+): Generator<string, void> {
   const record = (value: unknown): value is Record<string, unknown> =>
     !!value && typeof value === 'object' && !Array.isArray(value);
   const length = (value: unknown, positive: boolean): boolean => {
@@ -1097,18 +1242,19 @@ function pptxProductionInputError(input: Record<string, unknown>): string | unde
   if (input.canvas !== undefined) {
     const canvas = input.canvas;
     if (!record(canvas) || Object.keys(canvas).some(key => !['size', 'width', 'height'].includes(key))) {
-      return 'canvas accepts size or explicit width and height only.';
-    }
-    const preset = typeof canvas.size === 'string' && ['widescreen', 'standard', '16:10'].includes(canvas.size);
-    if (!(preset && canvas.width === undefined && canvas.height === undefined)
-      && !(canvas.size === undefined && length(canvas.width, true) && length(canvas.height, true))) {
-      return 'canvas needs either a supported size or both positive width and height in in, cm, or pt.';
+      yield 'canvas accepts size or explicit width and height only.';
+    } else {
+      const preset = typeof canvas.size === 'string' && ['widescreen', 'standard', '16:10'].includes(canvas.size);
+      if (!(preset && canvas.width === undefined && canvas.height === undefined)
+        && !(canvas.size === undefined && length(canvas.width, true) && length(canvas.height, true))) {
+        yield 'canvas needs either a supported size or both positive width and height in in, cm, or pt.';
+      }
     }
   }
   if (input.theme !== undefined) {
     if (!record(input.theme) || Object.entries(input.theme).some(([key, value]) =>
       !(PPTX_THEME_KEYS as readonly string[]).includes(key) || typeof value !== 'string' || !value.trim())) {
-      return 'theme accepts the declared font and color properties with non-empty string values only.';
+      yield 'theme accepts the declared font and color properties with non-empty string values only.';
     }
   }
   if (Array.isArray(input.slides)) {
@@ -1125,7 +1271,18 @@ function pptxProductionInputError(input: Record<string, unknown>): string | unde
             const value = object[field];
             if ((typeof value === 'string' || typeof value === 'number')
               && /^[+-]?(?:\d+\.\d*|\.\d+)$/.test(String(value).trim())) {
-              return `slides[${index}].${group}[${objectIndex}].${field} is a unitless decimal. Give geometry an explicit unit, e.g. "0.8in" or "24pt"; bare integers/scientific notation mean EMU. No changes were applied; correct the slide array and submit it again.`;
+              yield `slides[${index}].${group}[${objectIndex}].${field} is a unitless decimal. Give geometry an explicit unit, e.g. "0.8in" or "24pt"; bare integers/scientific notation mean EMU. No changes were applied; correct the slide array and submit it again.`;
+            }
+          }
+          if (group === 'charts') {
+            if (rejectMisplacedChartText && typeof object.text === 'string' && object.text.trim()
+              && !(typeof object.type === 'string' && object.type)
+              && !(typeof object.chartType === 'string' && object.chartType)) {
+              yield `slides[${index}].charts[${objectIndex}] contains slide text without a chart type. Move the text box to slides[${index}].shapes.`;
+            }
+            const labelled = normalizePptxLabelledSeries(object.data, object.categories);
+            if (labelled && 'error' in labelled) {
+              yield `slides[${index}].charts[${objectIndex}].data: ${labelled.error} No changes were applied.`;
             }
           }
         }
@@ -1134,34 +1291,104 @@ function pptxProductionInputError(input: Record<string, unknown>): string | unde
         const style = slide[key];
         if (style === undefined) continue;
         if (!record(style) || Object.values(style).some(value => value !== null && typeof value === 'object')) {
-          return `slides[${index}].${key} accepts scalar geometry and style properties, like shapes.`;
+          yield `slides[${index}].${key} accepts scalar geometry and style properties, like shapes.`;
+          continue;
         }
         for (const field of PPTX_GEOMETRY_FIELDS) {
           const value = style[field];
           if ((typeof value === 'string' || typeof value === 'number')
             && /^[+-]?(?:\d+\.\d*|\.\d+)$/.test(String(value).trim())) {
-            return `slides[${index}].${key}.${field} is a unitless decimal. Use an explicit unit such as "0.8in" or "24pt".`;
+            yield `slides[${index}].${key}.${field} is a unitless decimal. Use an explicit unit such as "0.8in" or "24pt".`;
           }
         }
       }
       if (slide.diagrams === undefined) continue;
-      if (!Array.isArray(slide.diagrams) || slide.diagrams.length > 16) return `Slide ${index + 1}: diagrams must be an array of at most 16 native graphs.`;
-      for (const diagram of slide.diagrams) {
-        if (!record(diagram) || Object.keys(diagram).some(key => !['mermaid', 'x', 'y', 'width', 'height'].includes(key))
-          || typeof diagram.mermaid !== 'string' || !diagram.mermaid.trim() || diagram.mermaid.length > 16_000
-          || !length(diagram.x, false) || !length(diagram.y, false) || !length(diagram.width, true) || !length(diagram.height, true)) {
-          return `Slide ${index + 1}: each diagram needs non-empty mermaid (at most 16000 characters) and x/y/positive width/height in in, cm, or pt; other properties are unsupported.`;
+      const diagramPath = `slides[${index}].diagrams`;
+      if (!Array.isArray(slide.diagrams) || slide.diagrams.length > 16) {
+        yield `${diagramPath} must be an array of at most 16 native graphs.`;
+        continue;
+      }
+      for (const [diagramIndex, diagram] of slide.diagrams.entries()) {
+        const itemPath = `${diagramPath}[${diagramIndex}]`;
+        if (!record(diagram)) {
+          yield `${itemPath} must be an object with mermaid, x, y, width and height.`;
+          continue;
         }
+        const missing: string[] = [];
+        const invalid: string[] = [];
+        if (diagram.mermaid === undefined) missing.push('mermaid');
+        else if (typeof diagram.mermaid !== 'string' || !diagram.mermaid.trim() || diagram.mermaid.length > 16_000) {
+          invalid.push('mermaid (non-empty string, max 16000 characters)');
+        }
+        for (const field of PPTX_GEOMETRY_FIELDS) {
+          const positive = field === 'width' || field === 'height';
+          if (diagram[field] === undefined) missing.push(field);
+          else if (!length(diagram[field], positive)) invalid.push(`${field} (${positive ? 'positive ' : ''}in/cm/pt length)`);
+        }
+        const unsupported = Object.keys(diagram).filter(key => !['mermaid', ...PPTX_GEOMETRY_FIELDS].includes(key));
+        const details = [];
+        if (missing.length) details.push(`missing required fields: ${missing.join(', ')}`);
+        if (invalid.length) details.push(`invalid fields: ${invalid.join(', ')}`);
+        if (unsupported.length) {
+          // Report bounded field identifiers only, never the supplied values.
+          const names = unsupported.slice(0, 6).map(key => /^[A-Za-z_][A-Za-z0-9_.-]{0,23}$/.test(key) ? key : '<other>');
+          details.push(`unsupported properties: ${names.join(', ')}${unsupported.length > names.length ? ` (+${unsupported.length - names.length} more)` : ''}`);
+        }
+        if (details.length) yield `${itemPath}: ${details.join('; ')}.`;
       }
     }
   }
+}
+
+/** Check only named, already scoped, non-sensitive local inputs before
+ * dispatch. External or permission-dependent reads stay on the existing
+ * interactive path once the other input errors are fixed. */
+async function pptxLocalImagePreflight(opts: OfficeToolsOpts, ctx: ToolContext, slides: PptxSlideSpec[]) {
+  const issues = new PptxPreflightIssues();
+  const roots = allowedRootsFor(opts);
+  const checked = new Map<string, 'missing' | 'present' | 'deferred'>();
+  let deferred = 0;
+  const deferredFields: string[] = [];
+  let limited = false;
+  for (const [index, slide] of slides.entries()) {
+    if (!slide || !Array.isArray(slide.images)) continue;
+    for (const [imageIndex, image] of slide.images.entries()) {
+      if (!image || typeof image !== 'object') continue;
+      const field = `slides[${index}].images[${imageIndex}].src`;
+      const raw = typeof image.src === 'string' ? image.src.trim() : '';
+      if (!raw) { issues.add(`${field}: an image requires a src path`); continue; }
+      const abs = path.resolve(ctx.workingDir ?? '.', raw);
+      let outcome = checked.get(abs);
+      if (!outcome) {
+        if (ctx.signal?.aborted || checked.size >= 128) { limited = true; continue; }
+        // Lexical gate first: do not inspect an external target's existence
+        // merely because another input is malformed. Resolve symlinks through
+        // the normal sandbox and require the same read policy without prompting.
+        const local = roots.some(root => {
+          const rel = path.relative(root, abs);
+          return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+        }) && isPathAllowed(abs, roots);
+        const allowed = local && await gateOutsideRead({
+          userId: opts.userId ?? '', roots, abs, operation: 'create_pptx', ctx, allowPrompt: false,
+        });
+        outcome = allowed && allowed.ok ? (fs.existsSync(abs) ? 'present' : 'missing') : 'deferred';
+        checked.set(abs, outcome);
+      }
+      if (outcome === 'missing') issues.add(`${field}: image not found: ${raw}`);
+      if (outcome === 'deferred') {
+        deferred++;
+        if (deferredFields.length < 8) deferredFields.push(field);
+      }
+    }
+  }
+  return { issues, deferred, deferredFields, limited };
 }
 
 function createPptxTool(opts: OfficeToolsOpts): AgentTool {
   return {
     name: 'create_pptx',
     description:
-      'Create editable PPTX; charts/diagrams are native. title/body auto-place; body newlines split lines.',
+      'Create editable PPTX; charts/diagrams are native.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1184,16 +1411,16 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
         },
         slides: {
           type: 'array',
-          description: 'Lengths: units (0.8in/24pt) or integer/scientific EMU; bare decimals invalid. size/lineWidth: pt. Colors: hex/theme; gradients C1-C2[-angle]. Opacity/lineOpacity: 0-100; rotation: clockwise degrees; names: edit targets.',
+          description: 'Lengths: units (0.8in/24pt) or integer/scientific EMU; bare decimals invalid. size/lineWidth: pt. Colors: hex/theme. Gradient C1-C2[-angle]. Opacity/lineOpacity: 0-100; rotation: clockwise degrees. Names are edit targets.',
           items: {
             type: 'object',
             properties: {
-              title: { type: 'string' },
-              body: { type: 'string' },
-              titleStyle: { type: 'object', description: 'Title placeholder: scalar shape properties.' },
-              bodyStyle: { type: 'object', description: 'Body placeholder: scalar shape properties.' },
+              title: { type: 'string', description: 'Visible auto title before shapes. Omit for custom title shapes.' },
+              body: { type: 'string', description: 'Visible auto body before shapes. Use newlines. Omit for manual placement.' },
+              titleStyle: { type: 'object', description: 'x, y, width, height, size (pt), color, font, font.ea. Use readable contrast.' },
+              bodyStyle: { type: 'object', description: 'x, y, width, height, size (pt), color, font, font.ea. Allow wrapped lines.' },
               layout: { type: 'string', description: 'Office layout, e.g. Title and Content.' },
-              background: { type: 'string' },
+              background: { type: 'string', description: 'Behind all objects. Prefer to a covering shape.' },
               transition: { type: 'string' },
               diagrams: {
                 type: 'array', maxItems: 16,
@@ -1221,8 +1448,8 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
                     color: { type: 'string' },
                     size: { type: 'string' },
                     bold: { type: 'boolean' },
-                    align: { type: 'string' },
-                    valign: { type: 'string' },
+                    align: { type: 'string', enum: ['left', 'center', 'right', 'justify'] },
+                    valign: { type: 'string', enum: ['top', 'center', 'bottom'] },
                     font: { type: 'string' },
                     'font.ea': { type: 'string' },
                     geometry: { type: 'string', description: 'Preset; default rect.' },
@@ -1248,7 +1475,7 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
               },
               images: {
                 type: 'array',
-                description: 'src: image path; one outside the workspace follows the user\'s access setting and may ask the user first. Crop edges: percent; crop: all, vertical,horizontal, or left,top,right,bottom.',
+                description: 'src outside workspace may prompt per user access setting. cropLeft/cropTop/cropRight/cropBottom: percent of the image, 0-100 (12 = 12%). crop: "N", "V,H" or "L,T,R,B".',
                 items: {
                   type: 'object',
                   properties: {
@@ -1269,7 +1496,7 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
               },
               charts: {
                 type: 'array',
-                description: 'data: Name:1,2;Other:3,4. categories/colors: comma-separated. anchor: x,y,width,height lengths. gridlines: hex color. Source external data visibly.',
+                description: 'data: Name:1,2;Other:3,4. categories/colors: comma-separated. anchor: x,y,width,height lengths. gridlines: hex color. Put annotations in shapes[].text and cite external data there.',
                 items: {
                   type: 'object',
                   properties: {
@@ -1285,9 +1512,11 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
                     legend: { type: 'string' },
                     colors: { type: 'string' },
                     dataLabels: { type: 'string' },
+                    labelfont: { type: 'string', description: 'Data-label font as a point size or size:hex:font. Show values with dataLabels=value.' },
                     preset: { type: 'string' },
                     axismin: { type: 'number' },
                     axismax: { type: 'number' },
+                    axisfont: { type: 'string', description: 'Axis tick-label font as a point size or size:hex:font.' },
                     catTitle: { type: 'string' },
                     axistitle: { type: 'string' },
                     gridlines: { type: 'string' },
@@ -1312,7 +1541,7 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
                     colWidths: { type: 'string', description: 'Comma-separated widths.' },
                     headerFill: { type: 'string' },
                     bodyFill: { type: 'string' },
-                    style: { type: 'string' },
+                    style: { type: 'string', description: 'Table style: medium1..4, light1..3, dark1..2, none, compound names (e.g. medium3-accent4), or a style GUID in braces.' },
                     'border.all': { type: 'string' },
                     'border.horizontal': { type: 'string' },
                     'border.vertical': { type: 'string' },
@@ -1331,12 +1560,26 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
       required: ['path'],
     },
     async execute(input, ctx) {
-      const productionError = pptxProductionInputError(input);
-      if (productionError) return errResult('E_BAD_INPUT', productionError);
+      const productionErrors = new PptxPreflightIssues();
+      for (const error of pptxProductionInputErrors(input, { rejectMisplacedChartText: true })) {
+        productionErrors.add(error.replace(/ No changes were applied(?:; correct the slide array and submit it again)?\.$/, ''));
+      }
       const prep = prepareOutput(opts, ctx, input, '.pptx');
-      if ('error' in prep) return prep.error;
+      if ('error' in prep) return productionErrors.count
+        ? errResult('E_BAD_INPUT', productionErrors.describe()) : prep.error;
       const rawSlides = Array.isArray(input.slides) ? (input.slides as PptxSlideSpec[]) : [];
+      const imagePreflight = await pptxLocalImagePreflight(opts, ctx, rawSlides);
+      if (productionErrors.count || imagePreflight.issues.count) {
+        const message = [
+          productionErrors.describe(), imagePreflight.issues.describe(),
+          ...(imagePreflight.deferred ? [`Image paths not checked (${imagePreflight.deferred}): ${imagePreflight.deferredFields.join(', ')}. Outside scoped files or approval-dependent; use verified relative paths for workspace images.`] : []),
+          ...(imagePreflight.limited ? ['Additional image paths were not checked during this bounded preflight.'] : []),
+          'No changes were applied; correct all reported inputs and submit again.',
+        ].filter(Boolean).join('\n');
+        return rejectBeforeCreation(opts, prep.abs, input, errResult(productionErrors.count ? 'E_BAD_INPUT' : 'E_OFFICE_IMAGE', message));
+      }
       const slides: PptxSlideSpec[] = [];
+      const relabel = new Map<string, '.png' | '.jpg'>();
       const checkedImages = new Set<string>();
       for (const s of rawSlides) {
         if (!s || typeof s !== 'object') { slides.push(s); continue; }
@@ -1345,25 +1588,49 @@ function createPptxTool(opts: OfficeToolsOpts): AgentTool {
         for (const img of s.images as PptxImageSpec[]) {
           if (!img || typeof img !== 'object') continue;
           const r = await resolveImagePath(opts, ctx, img.src, 'create_pptx');
-          if ('error' in r) return errResult('E_OFFICE_IMAGE', r.error);
+          if ('error' in r) return rejectBeforeCreation(opts, prep.abs, input, errResult('E_OFFICE_IMAGE', r.error));
           if (!checkedImages.has(r.abs)) {
             checkedImages.add(r.abs);
-            const mismatch = await pptxImageFormatMismatch(r.abs);
-            if (mismatch) return errResult('E_OFFICE_IMAGE', mismatch);
+            const extension = await pptxImageMislabeledExtension(r.abs);
+            if (extension) relabel.set(r.abs, extension);
           }
           images.push({ ...img, src: r.abs });
         }
         slides.push({ ...s, images });
       }
-      return runCreate(opts, ctx, {
-        inputAbs: prep.abs,
-        createFlags: ['--force'],
-        ops: buildPptxBatch(slides, { canvas: input.canvas, theme: input.theme } as PptxCreationOptions),
-        wantPreview: input.preview !== false,
-        noun: 'PowerPoint deck', unit: 'slide',
-        unitCount: slides.length,
-        retryOf: input.retry_of,
-      });
+      const options = { canvas: input.canvas, theme: input.theme } as PptxCreationOptions;
+      // A PNG or JPEG named with the other extension is embedded from a private
+      // correctly named copy; the user's file is never renamed or changed. The
+      // creation fingerprint keeps the original paths, so retry rules are unchanged.
+      let staging = '';
+      try {
+        let dispatchSlides = slides;
+        if (relabel.size) {
+          staging = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'orkas-office-image-'));
+          const staged = new Map<string, string>();
+          for (const [source, extension] of relabel) {
+            const copy = path.join(staging, `image-${staged.size + 1}${extension}`);
+            await fs.promises.copyFile(source, copy);
+            staged.set(source, copy);
+          }
+          dispatchSlides = slides.map((slide) => (slide && typeof slide === 'object' && Array.isArray(slide.images)
+            ? { ...slide, images: slide.images.map((img) => ({ ...img, src: staged.get(img.src) ?? img.src })) }
+            : slide));
+        }
+        return await runCreate(opts, ctx, {
+          inputAbs: prep.abs,
+          createFlags: ['--force'],
+          ops: buildPptxBatch(slides, options),
+          pptxSlides: slides,
+          ...(relabel.size ? { dispatchOps: buildPptxBatch(dispatchSlides, options) } : {}),
+          wantPreview: input.preview !== false,
+          noun: 'PowerPoint deck', unit: 'slide',
+          unitCount: slides.length,
+          retryOf: input.retry_of,
+        });
+      } finally {
+        if (staging) await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      }
     },
   };
 }
@@ -1419,10 +1686,10 @@ function createOfficeRenderTool(opts: OfficeToolsOpts): AgentTool {
       const cwd = path.dirname(abs);
       const analysisMode = input.analysis_mode === 'quality_review' ? 'quality_review' : 'understand';
       try {
-        return await renderOfficePage(abs, cwd, page, analysisMode, ctx.signal, {
+        return (await renderOfficePage(abs, cwd, page, analysisMode, ctx.signal, {
           artifactSha256: sha256File(abs),
           echoArtifactSha256: true,
-        });
+        })).result;
       } finally {
         await closeOfficeFile(abs, cwd);
       }
@@ -1430,9 +1697,13 @@ function createOfficeRenderTool(opts: OfficeToolsOpts): AgentTool {
   };
 }
 
+/** The renderer's structured code for a page, slide or worksheet position the file lacks. */
+const OFFICE_PAGE_UNAVAILABLE_CODE = 'E_OFFICE_RENDER_PAGE_UNAVAILABLE';
+
 /** Render one page on whatever resident currently holds `abs`. The caller owns
  *  the resident lifetime and the artifact hash, so a multi-page review can keep
- *  one resident and hash the file once instead of once per page. */
+ *  one resident and hash the file once instead of once per page. `pageUnavailable`
+ *  comes from the renderer's structured code only, never from message text. */
 async function renderOfficePage(
   abs: string,
   cwd: string,
@@ -1440,29 +1711,34 @@ async function renderOfficePage(
   analysisMode: 'understand' | 'quality_review',
   signal: AbortSignal | undefined,
   artifact: { artifactSha256: string; echoArtifactSha256: boolean },
-): Promise<ToolResult> {
+): Promise<{ result: ToolResult; pageUnavailable: boolean }> {
   let collisionAudit = analysisMode === 'quality_review' && path.extname(abs).toLowerCase() === '.pptx'
     ? unassessedTextCollision('collection_unavailable') : undefined;
   const rendered = await renderToImage(abs, cwd, page, signal, collisionAudit
     ? audit => { collisionAudit = audit; } : undefined);
   if (!rendered.image) {
     const diagnostic = { page, artifact_revision: shortRevision(artifact.artifactSha256), ...rendered.error };
-    return errResult('E_OFFICE_RENDER_FAILED', `could not render ${abs} page ${page}\n`
-      + `<office-render-error>${JSON.stringify(diagnostic).replace(/</g, '\\u003c')}</office-render-error>`);
+    return {
+      result: errResult('E_OFFICE_RENDER_FAILED', `could not render ${abs} page ${page}\n`
+        + `<office-render-error>${JSON.stringify(diagnostic).replace(/</g, '\\u003c')}</office-render-error>`),
+      pageUnavailable: rendered.error.source_code === OFFICE_PAGE_UNAVAILABLE_CODE,
+    };
   }
+  const { table_visibility: tableVisibility, ...textCollision } = collisionAudit ?? {};
   const img = rendered.image;
   const imageSha256 = sha256Bytes(Buffer.from(img.data, 'base64'));
-  return {
+  return { pageUnavailable: false, result: {
     content:
       `Rendered page=${page} mode=${analysisMode} ` +
       `artifact_revision=${shortRevision(artifact.artifactSha256)} ` +
       `image_revision=${shortRevision(imageSha256)} path=${abs}` +
       (artifact.echoArtifactSha256 ? ` artifact_sha256=${artifact.artifactSha256}` : '') +
       ` image_sha256=${imageSha256}` +
-      (collisionAudit ? `\n<office-text-collision>${JSON.stringify(collisionAudit).replace(/</g, '\\u003c')}</office-text-collision>` : ''),
+      (collisionAudit ? `\n<office-text-collision>${JSON.stringify(textCollision).replace(/</g, '\\u003c')}</office-text-collision>` : '')
+      + (tableVisibility ? `\n<office-table-visibility>${JSON.stringify(tableVisibility).replace(/</g, '\\u003c')}</office-table-visibility>` : ''),
     images: [{ ...img, analysisMode }],
     observations: { fileReads: [{ path: abs, hash: artifact.artifactSha256 }] },
-  };
+  } };
 }
 
 function officeFileSnapshot(abs: string): string | null {
@@ -1517,6 +1793,16 @@ function createOfficeCheckTool(opts: OfficeToolsOpts): AgentTool {
   };
 }
 
+async function validateOfficeFile(file: string, cwd: string, signal?: AbortSignal) {
+  const args = ['validate', file, '--json'];
+  const options = { cwd, ...(signal ? { signal } : {}) };
+  const result = await runOfficeCli(args, options);
+  if (result.code !== 3 || !isResidentDeliveryFailure(result)) return result;
+  // A busy pipe can leave delivery uncertain. Validation is read-only, so
+  // retry it once on the same file without repeating an edit or publication.
+  return runOfficeCli(args, options);
+}
+
 /** Structural check on whatever resident currently holds `abs`. The caller
  *  owns the resident lifetime; the artifact hash is returned so a review that
  *  continues on the same resident does not hash the file again. */
@@ -1525,9 +1811,7 @@ async function checkOfficeFile(
   cwd: string,
   signal: AbortSignal | undefined,
 ): Promise<{ result: ToolResult; artifactSha256: string }> {
-  const validate = await runOfficeCli(['validate', abs, '--json'], {
-    cwd, ...(signal ? { signal } : {}),
-  });
+  const validate = await validateOfficeFile(abs, cwd, signal);
   const issues = await runOfficeCli(['view', abs, 'issues', '--json'], {
     cwd, ...(signal ? { signal } : {}),
   });
@@ -1535,19 +1819,24 @@ async function checkOfficeFile(
   let contrastScanOk: boolean | undefined;
   let contrastFindings: number | undefined;
   let contrastTextRuns: number | undefined;
+  let pictureScanOk: boolean | undefined;
   if (path.extname(abs).toLowerCase() === '.pptx') {
     const tree = await runOfficeCli(['get', abs, '/', '--depth', '6', '--json'], {
       cwd, ...(signal ? { signal } : {}),
     });
     contrastScanOk = tree.code === 0;
+    pictureScanOk = false;
     if (contrastScanOk) {
-      const audit = auditPptxContrast(
-        normalizedIssues,
-        parseOfficeCliOutput(tree.stdout, tree.stderr),
-      );
+      const parsedTree = parseOfficeCliOutput(tree.stdout, tree.stderr);
+      const audit = auditPptxContrast(normalizedIssues, parsedTree);
       normalizedIssues = audit.issues;
       contrastFindings = audit.findingCount;
       contrastTextRuns = audit.scannedTextCount;
+      // Stretched pictures (requester decision 2026-12-06): advisory, so an
+      // incomplete scan is reported but leaves the review status alone.
+      const pictures = auditPptxPictureAspect(parsedTree, await readPptxPackage(abs));
+      pictureScanOk = pictures.complete;
+      normalizedIssues = appendOfficeIssues(normalizedIssues, pictures.issues);
     }
   }
   const isXlsx = path.extname(abs).toLowerCase() === '.xlsx';
@@ -1560,7 +1849,14 @@ async function checkOfficeFile(
     xlsxStats = compactXlsxStats(parseOfficeCliOutput(stats.stdout, stats.stderr));
     xlsxStatsScanOk = stats.code === 0 && xlsxStats !== null;
   }
-  const artifactSha256 = sha256File(abs);
+  // Hash and inspect the same persisted XLSX revision. No additional engine
+  // invocation, worksheet scan or file write is needed for this advisory.
+  const xlsxBytes = isXlsx ? await fs.promises.readFile(abs) : undefined;
+  const chartRanges = xlsxBytes ? auditXlsxChartRanges(xlsxBytes) : undefined;
+  const mergeChartIssues = chartRanges && issues.code === 0
+    && officeIssueCount(normalizedIssues) === officeIssueEntries(normalizedIssues).length;
+  if (mergeChartIssues) normalizedIssues = appendOfficeIssues(normalizedIssues, chartRanges.issues);
+  const artifactSha256 = xlsxBytes ? sha256Bytes(xlsxBytes) : sha256File(abs);
   const issueCount = officeIssueCount(normalizedIssues);
   const issueSeverities = summarizeOfficeIssueSeverities(normalizedIssues, issueCount);
   const reviewStatus = validate.code !== 0
@@ -1583,11 +1879,19 @@ async function checkOfficeFile(
       contrast_scan_ok: contrastScanOk,
       contrast_findings: contrastFindings ?? 0,
       contrast_text_runs: contrastTextRuns ?? 0,
+      picture_scan_ok: pictureScanOk ?? false,
     }),
     ...(xlsxStatsScanOk === undefined ? {} : {
       xlsx_stats_scan_ok: xlsxStatsScanOk,
       ...(xlsxStats ? { xlsx_stats: xlsxStats } : {}),
     }),
+    ...(chartRanges ? {
+      xlsx_chart_range_scan_ok: chartRanges.complete,
+      xlsx_chart_range_findings: chartRanges.issues.length,
+      // Preserve a failed or truncated native issue scan rather than replacing
+      // its diagnostics/count with an apparently complete host issue list.
+      ...(!mergeChartIssues && chartRanges.issues.length ? { xlsx_chart_range_warnings: chartRanges.issues } : {}),
+    } : {}),
     path: abs,
     artifact_sha256: artifactSha256,
     validation: parseOfficeCliOutput(validate.stdout, validate.stderr),
@@ -1608,15 +1912,15 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
   return {
     name: 'office_review',
     description:
-      'Validate or render DOCX, XLSX, or PPTX for structural and visual review.',
+      'Validate/render Office files or verify XLSX append recalculation.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: {
           type: 'string',
-          enum: ['check', 'render', 'check_and_render'],
-          description: 'check scans OpenXML with path only and reports ignored pages/analysis_mode; render/check_and_render use pages/analysis_mode. Omit unrelated fields. check_and_render stops on validation failure.',
+          enum: ['check', 'render', 'check_and_render', 'verify_append'],
+          description: 'check scans OpenXML (path only) and reports ignored pages/analysis_mode. check_and_render stops on validation failure. verify_append checks an XLSX copy with append_probe. Omit unrelated fields.',
         },
         path: { type: 'string', description: 'Existing .docx/.xlsx/.pptx path, absolute or workspace-relative.' },
         pages: {
@@ -1631,6 +1935,7 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
           enum: ['understand', 'quality_review'],
           description: 'Render only; default understand.',
         },
+        append_probe: xlsxAppendProbeSchema,
       },
       required: ['action', 'path'],
     },
@@ -1643,7 +1948,7 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
         ? new Set(['action', 'path'])
         : action === 'render' || action === 'check_and_render'
           ? new Set(['action', 'path', 'pages', 'analysis_mode'])
-          : undefined;
+          : action === 'verify_append' ? new Set(['action', 'path', 'append_probe']) : undefined;
       if (allowedFields) {
         const unrelated = Object.keys(input).filter((key) => !allowedFields.has(key)).sort();
         const unexpected = unrelated.filter((key) => action !== 'check' || !['pages', 'analysis_mode'].includes(key));
@@ -1663,19 +1968,28 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
         } catch { /* Preserve non-JSON errors with a text receipt. */ }
         return { ...result, content: `ignored_fields: ${JSON.stringify(ignoredFields)}\n${result.content}` };
       }
-      if (action !== 'render' && action !== 'check_and_render') {
-        return errResult('E_BAD_INPUT', '`action` must be check, render, or check_and_render');
+      if (action !== 'render' && action !== 'check_and_render' && action !== 'verify_append') {
+        return errResult('E_BAD_INPUT', '`action` must be check, render, check_and_render, or verify_append');
       }
 
       const rawPath = String(input.path ?? '');
       if (!rawPath) return errResult('E_BAD_INPUT', '`path` is required');
       const abs = path.resolve(ctx.workingDir ?? '.', rawPath);
-      if (!['.docx', '.xlsx', '.pptx'].includes(path.extname(abs).toLowerCase())) {
+      const ext = path.extname(abs).toLowerCase();
+      if (action === 'verify_append' && ext !== '.xlsx') {
+        return parameterError('verify_append requires an .xlsx workbook.', ['path']);
+      }
+      if (!['.docx', '.xlsx', '.pptx'].includes(ext)) {
         return errResult('E_BAD_INPUT', 'office_review supports .docx/.xlsx/.pptx only');
       }
       const scopeErr = await guardRead(opts, abs, 'office_review', ctx);
       if (scopeErr) return { content: scopeErr, isError: true };
       if (!fs.existsSync(abs)) return errResult('E_NOT_FOUND', `${abs}: file not found`);
+      if (action === 'verify_append') {
+        const parsed = parseXlsxAppendProbe(input.append_probe);
+        if ('error' in parsed) return parameterError(parsed.error, ['append_probe']);
+        return { content: JSON.stringify(await verifyXlsxAppend(abs, parsed.probe, ctx.signal)) };
+      }
       const rawPages = Array.isArray(input.pages) && input.pages.length ? input.pages : ['1'];
       const pages = rawPages.map((page) => String(page));
       const analysisMode = input.analysis_mode === 'quality_review' ? 'quality_review' : 'understand';
@@ -1688,7 +2002,7 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
       // it and rehash before the next page rather than render the old bytes.
       let checkResult: ToolResult | undefined;
       let artifactSha256: string;
-      const rendered: ToolResult[] = [];
+      const rendered: Array<{ page: string; result: ToolResult; pageUnavailable: boolean }> = [];
       const changedBeforePage: string[] = [];
       try {
         if (action === 'check_and_render') {
@@ -1709,12 +2023,13 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
         for (const page of pages) {
           const pageErr = officeArgError(page, 'page');
           if (pageErr) {
-            rendered.push(errResult('E_BAD_INPUT', pageErr));
+            rendered.push({ page, result: errResult('E_BAD_INPUT', pageErr), pageUnavailable: false });
             continue;
           }
           const current = officeFileSnapshot(abs);
           if (!current) {
-            rendered.push(errResult('E_OFFICE_RENDER_FAILED', `could not read ${abs} before rendering page ${page}`));
+            rendered.push({ page, pageUnavailable: false,
+              result: errResult('E_OFFICE_RENDER_FAILED', `could not read ${abs} before rendering page ${page}`) });
             continue;
           }
           if (current !== snapshot) {
@@ -1723,31 +2038,42 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
             snapshot = current;
             changedBeforePage.push(page);
           }
-          rendered.push(await renderOfficePage(abs, cwd, page, analysisMode, ctx.signal, {
+          rendered.push({ page, ...await renderOfficePage(abs, cwd, page, analysisMode, ctx.signal, {
             artifactSha256,
             echoArtifactSha256: false,
-          }));
+          }) });
         }
       } finally {
         await closeOfficeFile(abs, cwd);
       }
+      // A requested page the file lacks is a warning once another requested
+      // page rendered; when none rendered, every failure stays as before.
+      const absent = rendered.some((entry) => !entry.result.isError)
+        ? rendered.filter((entry) => entry.pageUnavailable)
+        : [];
+      const reviewed = rendered.filter((entry) => !absent.includes(entry));
+      const absentPages = [...new Set(absent.map((entry) => entry.page))];
       const blocks = [
         ...(checkResult
           ? [`<office-check>\n${checkResult.content}\n</office-check>`]
           // Distinct from the create/edit `<office-artifact>{json}` receipt:
           // this only names the file the page images below were rendered from.
           : [`<office-render-source path="${abs}" artifact_revision="${shortRevision(artifactSha256)}" artifact_sha256="${artifactSha256}" />`]),
-        ...rendered.map((result, index) => {
-          const changed = changedBeforePage.includes(pages[index]) ? ' artifact_changed_during_review="true"' : '';
-          return `<office-render page="${pages[index]}"${changed}>\n${result.content}\n</office-render>`;
+        ...reviewed.map(({ page, result }) => {
+          const changed = changedBeforePage.includes(page) ? ' artifact_changed_during_review="true"' : '';
+          return `<office-render page="${page}"${changed}>\n${result.content}\n</office-render>`;
         }),
+        ...(absentPages.length
+          ? [`<office-review-note>Not rendered: page(s) ${absentPages.join(', ')} (${OFFICE_PAGE_UNAVAILABLE_CODE}: `
+            + 'this file has no visible page, slide or worksheet at that position).</office-review-note>']
+          : []),
         ...(changedBeforePage.length
           ? [`<office-review-note>The file changed on disk before page(s) ${changedBeforePage.join(', ')} rendered; `
             + 'earlier blocks describe the previous revision. Rerun check_and_render to review the current file.'
             + '</office-review-note>']
           : []),
       ];
-      const reads = [checkResult, ...rendered]
+      const reads = [checkResult, ...reviewed.map((entry) => entry.result)]
         .flatMap((result) => result?.observations?.fileReads ?? []);
       const seenReads = new Set<string>();
       const fileReads = reads.filter((read) => {
@@ -1758,8 +2084,8 @@ function createOfficeReviewTool(opts: OfficeToolsOpts): AgentTool {
       });
       return {
         content: blocks.join('\n'),
-        images: rendered.flatMap((result) => result.images ?? []),
-        ...(rendered.some((result) => result.isError) ? { isError: true } : {}),
+        images: reviewed.flatMap(({ result }) => result.images ?? []),
+        ...(reviewed.some(({ result }) => result.isError) ? { isError: true } : {}),
         ...(fileReads.length ? { observations: { fileReads } } : {}),
       };
     },
@@ -1802,19 +2128,19 @@ function createOfficeReadTool(opts: OfficeToolsOpts): AgentTool {
   return {
     name: 'office_read',
     description:
-      'Inspect DOCX, XLSX, or PPTX and return content plus stable element paths for edit_office. Use read_files when edit paths are unnecessary.',
+      'Inspect DOCX/XLSX/PPTX with stable paths for edit_office. For content alone use read_files.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        path: { type: 'string', description: 'Existing .docx/.xlsx/.pptx; absolute or workspace-relative.' },
-        mode: { type: 'string', enum: ['text', 'outline', 'get', 'query'], description: 'text (default) returns content (DOCX body/notes with coverage); outline returns structure; get reads paths with formula/value metadata; query applies selectors.' },
+        path: { type: 'string', description: 'Absolute or workspace-relative DOCX/XLSX/PPTX.' },
+        mode: { type: 'string', enum: ['text', 'outline', 'get', 'query'], description: 'text (default): content, DOCX body/notes coverage. outline: structure. get: paths and formula/value metadata. query applies selectors.' },
         targets: {
           type: 'array',
           minItems: 1,
           maxItems: 32,
           items: { type: 'string' },
-          description: 'Paths for get or selectors for query, batched in one call; get defaults to ["/"].',
+          description: 'Selectors required for query. For get, supply paths or omit to use ["/"].',
         },
       },
       required: ['path'],
@@ -1901,7 +2227,7 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
   return {
     name: 'edit_office',
     description:
-      'Edit DOCX/XLSX/PPTX in one ordered atomic batch using office_read targets. Existing files get a validated copy; current-turn outputs may update in place. office_review handles QA.',
+      'Atomic DOCX/XLSX/PPTX edit using office_read targets. Existing files get a validated copy. Current-turn outputs may update in place. QA: office_review.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1909,11 +2235,11 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         path: { type: 'string', description: 'Source .docx/.xlsx/.pptx; absolute or workspace-relative.' },
         output_path: {
           type: 'string',
-          description: 'Optional same-extension working-copy path.',
+          description: 'Same-extension copy path.',
         },
         operations: {
           type: 'array',
-          description: 'Atomic operations applied in order: set(path, props), add(parent, type, props), or remove(path).',
+          description: 'Atomic ordered set(path, props), add(parent, type, props), remove(path).',
           items: {
             type: 'object',
             additionalProperties: false,
@@ -1925,21 +2251,21 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
               },
               path: {
                 type: 'string',
-                description: 'set/remove target. XLSX: exact A1 from office_read ("/Sheet1/A2"); never use "/Sheet1/cell[A2]".',
+                description: 'set/remove. XLSX: office_read A1 (/Sheet1/A2), never use /Sheet1/cell[A2].',
               },
               parent: {
                 type: 'string',
-                description: 'Add parent. XLSX structural cell insertion: A1 ("/Sheet1/A2"); ordinary writes use set(path, props).',
+                description: 'XLSX add cell: A1 (/Sheet1/A2). Ordinary writes use set(path, props).',
               },
               type: {
                 type: 'string',
-                description: 'DOCX p/table/picture/header/footer; header/footer use parent "/" and props text/align. XLSX cell/table/chart/picture; PPTX shape/textbox/picture/chart/table/slide.',
+                description: 'DOCX p/table/picture/header/footer/footnote; header/footer use parent "/" and props text/align; footnote uses the cited paragraph as parent (in a table, the cell\'s paragraph, e.g. /body/tbl[1]/tr[2]/tc[3]/p[1]) and props text. XLSX cell/table/chart/picture; PPTX shape/textbox/picture/chart/table/slide.',
               },
               props: {
                 type: 'object',
                 additionalProperties: true,
                 properties: xlsxCellPropertySchema(),
-                description: 'Scalar props; local file paths. PPTX add slide at /: create_pptx slide fields, including object arrays. XLSX cell set: create_xlsx cell fields. Table rows: primitive grid; XLSX tables require ref or range ("A1:G6").',
+                description: 'PPTX shape text: props.text. XLSX cell values: props.value; see create_xlsx. PPTX add slide at / takes create_pptx slide fields. Scalar props; local file paths. Table rows: primitive grid. XLSX tables require ref or range (A1:G6).',
               },
             },
             required: ['action'],
@@ -1968,9 +2294,11 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
       if ('error' in normalized) return errResult('E_BAD_INPUT', normalized.error);
       let normalizedOperations = normalized.operations;
       if (sourceExt === '.pptx') {
+        const shapeError = pptxShapeValueError(normalizedOperations);
+        if (shapeError) return shapeError;
         const slides = normalizedOperations.flatMap(operation => operation.action === 'add'
           && operation.type === 'slide' && operation.parent === '/' ? [operation.props] : []);
-        const productionError = pptxProductionInputError({ slides });
+        const productionError = pptxProductionInputErrors({ slides }).next().value;
         if (productionError) return errResult('E_BAD_INPUT', productionError);
       }
       if (sourceExt === '.xlsx') {
@@ -2016,9 +2344,13 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
       let workCwd = '';
       let finalCwd = path.dirname(finalPath);
       let releaseLocks: (() => void) | null = null;
+      let releaseReservation: (() => void) | undefined;
+      let outputPublished = false;
+      let committedChange: FileChangeObservation | undefined;
       try {
         if (path.resolve(requestedOutput) !== path.resolve(sourceAbs)) {
-          ({ finalPath, renamed } = await uniquifyPath(requestedOutput, () => false));
+          const claim = await reserveUniquePath(requestedOutput, () => false, ctx.signal);
+          ({ finalPath, renamed, release: releaseReservation } = claim);
         }
         finalCwd = path.dirname(finalPath);
         fs.mkdirSync(finalCwd, { recursive: true });
@@ -2033,9 +2365,7 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         if (r.code !== 0) {
           return errResult('E_OFFICE_EDIT_FAILED', r.stderr || r.stdout || `exit ${r.code}`);
         }
-        const validation = await runOfficeCli(['validate', workPath, '--json'], {
-          cwd: workCwd, ...(ctx.signal ? { signal: ctx.signal } : {}),
-        });
+        const validation = await validateOfficeFile(workPath, workCwd, ctx.signal);
         if (validation.code !== 0) {
           return errResult(
             'E_OFFICE_VALIDATION_FAILED',
@@ -2049,12 +2379,25 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         if (finalPath === sourceAbs) {
           if (fs.existsSync(finalPath)) await closeOfficeFile(finalPath, finalCwd);
           ctx.signal?.throwIfAborted();
+          const before = observeFileBefore(finalPath);
           fs.renameSync(workPath, finalPath);
+          committedChange = observeCommittedFile(finalPath, before, { binary: true });
         } else {
-          finalPath = await publishNewOfficeFile(workPath, requestedOutput, ctx.signal);
-          renamed = finalPath !== requestedOutput;
-          finalCwd = path.dirname(finalPath);
+          if (rawOutputPath) {
+            // Explicit copy destinations keep the established public rename signal.
+            finalPath = await publishNewOfficeFile(workPath, requestedOutput, finalPath, ctx.signal);
+            renamed = finalPath !== requestedOutput;
+          } else {
+            try {
+              fs.linkSync(workPath, finalPath);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+              return errResult('E_OFFICE_OUTPUT_CONFLICT', 'The selected output name became occupied while editing. The existing output and source were preserved.');
+            }
+          }
+          committedChange = observeCommittedFile(finalPath, { exists: false }, { binary: true });
         }
+        outputPublished = true;
 
         const preview = input.preview === true ? (await renderToImage(finalPath, finalCwd, '1', ctx.signal)).image : undefined;
         if (opts.onFileWritten) {
@@ -2065,23 +2408,24 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
           ? ''
           : `; source preserved: ${sourceAbs}`;
         const renameSignal = renamed ? renderRenameSignal(requestedOutput, finalPath) : '';
-        return {
-          content: `Edited ${finalPath} (${ops.length} operation${ops.length === 1 ? '' : 's'})${sourceNote}${renameSignal}${renderOfficeArtifactReceipt(finalPath)}`,
+        return withCommittedFile({
+          content: `Edited ${finalPath} (${ops.length} operation${ops.length === 1 ? '' : 's'})${sourceNote}${renameSignal}${renderOfficeArtifactReceipt(finalPath, committedChange)}`,
           ...(preview ? { images: [preview] } : {}),
-        };
+        }, committedChange);
       } catch (err) {
         const code = err instanceof OfficeCliError ? err.code : 'E_OFFICE_EDIT_FAILED';
-        return errResult(code, (err as Error).message || String(err));
+        return withCommittedFile(errResult(code, (err as Error).message || String(err)), committedChange);
       } finally {
         if (workPath && workCwd) {
           try { await closeOfficeFile(workPath, workCwd); }
           catch (err) { log.warn('close edited working copy failed', { error: logErrorRef(err) }); }
         }
-        if (finalPath && finalCwd && finalPath !== workPath) {
+        if (finalPath && finalCwd && finalPath !== workPath && (!releaseReservation || outputPublished)) {
           try { await closeOfficeFile(finalPath, finalCwd); }
           catch (err) { log.warn('close edited output failed', { error: logErrorRef(err) }); }
         }
         if (releaseLocks) releaseLocks();
+        releaseReservation?.();
         if (tempDir) {
           try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
         }
