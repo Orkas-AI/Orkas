@@ -264,13 +264,13 @@ Orkas 是开源（MIT）、本地优先的多智能体桌面应用。指挥官�
 可以。Orkas 能将五个外部 CLI 智能体作为本地子进程运行：Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent；也可接入 HyperFrames 等开源工具，在同一个对话中协调工作。
 
 **两个人能在同一个 AI 任务里一起干活吗？能一起用 Claude Code 吗？**
-可以，在安装版里。把同事加进共享项目里的某个任务，你们就在同一个对话里发消息、传文件、@智能体。每个人的智能体（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人电脑上运行，用本人的登录、Key 或积分；开始干活前会先读这个任务最近的对话，所以能接上同事和同事的智能体已经做过的事。任务默认私有，加人之后才共享。[怎么和团队共享 Claude Code 会话 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh&source=gh-orkas)
+Claude Code 和 Codex 本身不支持两个人操作同一个会话：它们的分享链接只能看，每个人只能跑自己的会话。在 Orkas 安装版里，把同事加进共享项目里的某个任务，你们就在同一个对话里发消息、传文件、@智能体。每个人的智能体（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人电脑上运行，用本人的登录、Key 或积分；开始干活前会先读这个任务最近的对话，所以能接上同事和同事的智能体已经做过的事。任务默认私有，加人之后才共享。[怎么和团队共享 Claude Code 会话 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh&source=gh-orkas)
 
 **怎么把 AI 对话分享给同事，又不共用账号？**
 别共用登录。每个人用自己的免费 Orkas 账号登录安装版；你把对方邀请进共享项目，再把对方加进任务。对方能看到完整对话和共享的文件，并用自己的智能体接着做。免费账号最多可以共享 5 个项目，每个项目最多 5 人。
 
 **OpenClaw、Hermes-Agent 能几个人一起用吗？**
-在 Orkas 里，每个人在自己电脑上运行自己的 OpenClaw 或 Hermes-Agent，共享任务是人和各自智能体碰头的地方。谁都不能调用别人的智能体、用别人的 Key；共享的只有发到任务里的消息和文件。[OpenClaw 和 Hermes 多人使用指南 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh&source=gh-orkas)
+两者都能放进 Telegram、Discord 或 Slack 群里，接受多个被允许的人的请求；但所有被允许的人共用这个智能体的工具、Key 和记忆，两个项目的官方建议都是：需要互相隔开时，一人一个智能体。在 Orkas 里，每个人在自己电脑上运行自己的 OpenClaw 或 Hermes-Agent，共享任务是人和各自智能体碰头的地方。谁都不能调用别人的智能体、用别人的 Key；共享的只有发到任务里的消息和文件。[OpenClaw 和 Hermes 多人使用指南 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh&source=gh-orkas)
 
 **和 Claude Code、Codex、CrewAI、LangChain 有什么不同？**
 Claude Code 和 Codex 是编程智能体，Orkas 可以把它们都作为团队成员来运行，不必二选一；CrewAI 和 LangChain 是代码优先的框架。Orkas 是开源桌面应用，由指挥官协调专业智能体与 CLI 智能体，可选择不同模型服务商，数据与 Key 默认保存在本地。[查看完整对比](https://orkas.ai/compare/?source=gh-orkas)。
