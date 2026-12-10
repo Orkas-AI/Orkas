@@ -1,11 +1,11 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
-import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { renderRegionPdfPage, renderRegionOfficePage, cropRegionPage, verifyRegionCrop, RegionDocumentError } from '../../../../src/main/features/group_chat/region-question-document';
 import { makeMinimalXlsx, makeMinimalPptx } from '../../../fixtures/make-minimal-office';
+import fixtureSharp from '../../../helpers/fixture-sharp';
 
 const office = vi.hoisted(() => ({ render: vi.fn(), close: vi.fn() }));
 vi.mock('../../../../src/main/features/office/office_page_renderer', () => ({ renderOfficePageToPng: office.render }));
@@ -36,7 +36,7 @@ describe('real document region evidence (not conversation delivery)', () => {
 
   it('recovers a busy Office snapshot resident through the same owned copy', async () => {
     const bytes = makeMinimalPptx();
-    const png = await sharp({ create: { width: 32, height: 20, channels: 3, background: 'white' } }).png().toBuffer();
+    const png = await fixtureSharp({ create: { width: 32, height: 20, channels: 3, background: 'white' } }).png().toBuffer();
     office.render.mockRejectedValueOnce(residentBusy).mockImplementationOnce(async (file, cwd, page, _signal, options) => {
       expect(path.dirname(file)).toBe(cwd);
       expect(readFileSync(file)).toEqual(bytes);
@@ -93,9 +93,9 @@ describe('real document region evidence (not conversation delivery)', () => {
     expect(crop.text).toContain('IN_REGION');
     expect(crop.text).not.toContain('OUTSIDE_CANARY');
     expect(crop.textAvailability).toBe('available');
-    const pixel = await sharp(crop.png).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer();
-    expect([...pixel.subarray(0, 3)]).toEqual([255, 0, 0]);
-    const metadata = await sharp(crop.png).metadata();
+    const pixels = await fixtureSharp(crop.png).raw().toBuffer();
+    expect([...pixels.subarray(0, 3)]).toEqual([255, 0, 0]);
+    const metadata = await fixtureSharp(crop.png).metadata();
     expect(metadata.width).toBe(page.width / 2);
     expect(metadata.height).toBe(page.height);
     expect(await verifyRegionCrop(page, rect, crop.imageHash)).toBe(true);
@@ -169,7 +169,7 @@ describe('real document region evidence (not conversation delivery)', () => {
   it('rounds crop bounds inward rather than adding pixels from outside a fractional selection', async () => {
     const page = await renderRegionPdfPage(await document(), 1);
     const crop = await cropRegionPage(page, { x: .1001, y: .1001, width: .0998, height: .0998 });
-    const pixels = await sharp(crop.png).metadata();
+    const pixels = await fixtureSharp(crop.png).metadata();
     expect(pixels.width).toBe(58);
     expect(pixels.height).toBe(43);
   });
