@@ -59,6 +59,7 @@ import { clampStr, isCommanderTaskOwner, isDueDate, orderTaskAttachments, normal
   checkTaskEditorBase, TaskEditorConflict, todoActivityNotificationStatus, type TaskEditorBase,
   COMPLETED_TODO_VISIBLE_MS, TASK_NOTE_KINDS, TASK_STATUSES as STATUSES } from './project_task_record';
 import { ALLOWED_EXTENSIONS } from './chat_attachments';
+import { isAgentEnabled } from './component_enabled';
 import * as projects from './projects';
 import * as agents from './agents';
 import { getActiveUserId } from './users';
@@ -123,6 +124,7 @@ export type TaskError =
   | 'bad_status'
   | 'status_conflict'
   | 'owner_not_bound'
+  | 'agent_disabled'
   | 'dependency_not_found'
   | 'dependency_self'
   | 'dependency_cycle'
@@ -277,6 +279,11 @@ async function _resolveOwner(
   if (name) out.owner_agent = name;
   if (id) out.owner_agent_id = id;
   return out;
+}
+
+function _isTaskOwnerEnabled(uid: string, owner: TaskOwnerReference): boolean {
+  const id = owner.owner_agent_id;
+  return !id || isCommanderTaskOwner(owner) || isAgentEnabled(uid, id);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────
@@ -673,6 +680,8 @@ export async function createTask(
           ? { ok: true, task: existing, alreadyExists: true }
           : { ok: false, error: 'id_taken' };
       }
+      // An identical retry can return the committed task after its owner is disabled.
+      if (pid && !_isTaskOwnerEnabled(uid, owner)) return { ok: false, error: 'agent_disabled' };
       await _writeTask(uid, pid, task);
       const status = todoActivityNotificationStatus(task, null);
       if (status) emitActivityNotification({ user_id: uid, status });
@@ -770,6 +779,9 @@ export async function updateTask(
     if (patch.owner_agent !== undefined || patch.owner_agent_id !== undefined) {
       const owner = await _resolveOwner(uid, pid, patch);
       if (owner === 'owner_not_bound') return { ok: false, error: 'owner_not_bound' };
+      if (pid && !matchesTaskOwner(cur, owner) && !_isTaskOwnerEnabled(uid, owner)) {
+        return { ok: false, error: 'agent_disabled' };
+      }
       delete next.owner_agent; delete next.owner_agent_id;
       if (owner.owner_agent) next.owner_agent = owner.owner_agent;
       if (owner.owner_agent_id) next.owner_agent_id = owner.owner_agent_id;

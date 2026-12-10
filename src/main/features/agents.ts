@@ -24,7 +24,7 @@ import * as path from 'node:path';
 
 import {
   userAgentsDir, userSkillsDir, userAgentChatDir, userSessionFile,
-  agentDir, agentDefinitionFile, agentRuntimeStatsFile, packagedBuiltinMarketplaceAgentsDir,
+  agentDir, agentDefinitionFile, agentRuntimeStatsFile, packagedBuiltinDir, packagedBuiltinMarketplaceAgentsDir,
   userMarketplaceAgentsDir, userMarketplaceAgentDir, userMarketplaceSkillsDir,
   userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile,
 } from '../paths';
@@ -73,7 +73,7 @@ import { buildRuntimeDatetimeBlock } from '../prompts/runtime_context';
 import { findOuterTagRanges } from '../util/markdown-prose-code';
 import {
   nowIso, genAgentId, safeId,
-  readJson, writeJson, writeJsonSync,
+  readJson, readJsonSync, writeJson, writeJsonSync,
   appendJsonlAtomic, invalidateLineCount, readJsonl,
 } from '../storage';
 import {
@@ -318,9 +318,9 @@ export interface Agent {
   is_open_source?: boolean;
   /** Marketplace review lifecycle status mirrored from marketplace metadata. */
   status?: string;
-  /** Install provenance for marketplace-root agents. `builtin` means the
-   *  packaged fallback copy, which wins conflict arbitration over platform
-   *  marketplace installs and custom agents. */
+  /** True when the installed Agent ID is in the bundled inventory. */
+  builtin?: true;
+  /** Install provenance. A `builtin` copy was seeded locally. */
   seed_source?: string;
 }
 
@@ -406,7 +406,27 @@ export type AgentRuntime =
 // backend never duplicate it.
 import * as avatars from './avatars';
 
+type BundledAgentCatalog = { root: string; ids: ReadonlySet<string>; stamp: string };
+let bundledAgentCatalog: BundledAgentCatalog | undefined;
+
+function getBundledAgentCatalog(): BundledAgentCatalog {
+  const root = packagedBuiltinDir();
+  if (bundledAgentCatalog?.root === root) return bundledAgentCatalog;
+  const manifest = readJsonSync<{ inventory?: { marketplace_agents?: Array<{ id?: unknown }> } }>(
+    path.join(root, '_manifest.json'),
+  );
+  const rows = manifest?.inventory?.marketplace_agents;
+  const ids = new Set(Array.isArray(rows) ? rows.map(row => row?.id)
+    .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{12}$/.test(id)) : []);
+  bundledAgentCatalog = { root, ids, stamp: [...ids].sort().join(',') };
+  return bundledAgentCatalog;
+}
+
 function _applyMarketplaceInstallMeta(agent: Agent, dir: string): void {
+  // Marketplace updates can replace the install sidecar independently of the bundled inventory.
+  if (path.basename(dir) === agent.agent_id && getBundledAgentCatalog().ids.has(agent.agent_id)) {
+    agent.builtin = true;
+  }
   try {
     const metaFile = path.join(dir, '_install.json');
     if (!fs.existsSync(metaFile)) return;
@@ -425,12 +445,14 @@ function _applyMarketplaceInstallMeta(agent: Agent, dir: string): void {
   }
 }
 
-export function agentPrioritySource(agent: Pick<Agent, 'source' | 'seed_source'>): AgentPrioritySource {
+type AgentSourceIdentity = Pick<Agent, 'source' | 'builtin' | 'seed_source'>;
+
+export function agentPrioritySource(agent: AgentSourceIdentity): AgentPrioritySource {
   if (agent.source === 'custom') return 'custom';
-  return agent.seed_source === 'builtin' ? 'builtin' : 'platform';
+  return agent.builtin || agent.seed_source === 'builtin' ? 'builtin' : 'platform';
 }
 
-export function agentPriorityRank(agent: Pick<Agent, 'source' | 'seed_source'>): number {
+export function agentPriorityRank(agent: AgentSourceIdentity): number {
   switch (agentPrioritySource(agent)) {
     case 'builtin': return 0;
     case 'platform': return 1;
@@ -1408,9 +1430,8 @@ export async function setAgentCliProjectDir(
   return getCliProjectDirInfoForAgent(userId, agent);
 }
 
-// Bump when normalized rows or scan completeness changes. Version 4 rebuilds
-// snapshots that older tolerant reads could persist after a source failure.
-const AGENT_CATALOG_CACHE_VERSION = 4;
+// Bump when normalized rows or scan completeness changes.
+const AGENT_CATALOG_CACHE_VERSION = 5;
 const AGENT_ENRICHED_CACHE_TTL_MS = 2_000;
 // A scan that skipped an unreadable definition is reused only briefly, then
 // retried, so a repaired file reappears without a catalog-root change.
@@ -1501,7 +1522,7 @@ function _warnCatalogReadFailure(source: 'custom' | 'marketplace', stage: 'stamp
 }
 
 function _agentDirStamp(): string {
-  let stamp = '';
+  let stamp = `bundled:${getBundledAgentCatalog().stamp};`;
   for (const [source, d] of [['custom', CUSTOM_AGENTS_DIR()], ['marketplace', userMarketplaceAgentsDir(getActiveUserId())]] as const) {
     try { stamp += `${d}:${fs.statSync(d).mtimeMs};`; }
     catch (error) {
@@ -1642,14 +1663,14 @@ async function _listAgentSpecs(): Promise<Agent[]> {
  * Agents-tab contract. */
 export type AgentSummary = Pick<
   Agent,
-  'agent_id' | 'name' | 'source' | 'seed_source' | 'icon' | 'color' | 'category' | 'runtime'
+  'agent_id' | 'name' | 'source' | 'builtin' | 'seed_source' | 'icon' | 'color' | 'category' | 'runtime'
 > & { enabled: boolean };
 
 /** Minimal data needed for global agent search. This deliberately avoids the
  * full-list enrichments (workflow display skills, memory and runtime stats). */
 export type AgentSearchListing = Pick<
   Agent,
-  'agent_id' | 'name' | 'source' | 'seed_source' | 'runtime' | 'description_zh' | 'description_en'
+  'agent_id' | 'name' | 'source' | 'builtin' | 'seed_source' | 'runtime' | 'description_zh' | 'description_en'
 > & { enabled: boolean };
 
 export async function listAgentSummaries(): Promise<AgentSummary[]> {
@@ -1659,6 +1680,7 @@ export async function listAgentSummaries(): Promise<AgentSummary[]> {
     agent_id: agent.agent_id,
     name: agent.name,
     source: agent.source,
+    ...(agent.builtin ? { builtin: agent.builtin } : {}),
     seed_source: agent.seed_source,
     icon: agent.icon,
     color: agent.color,
@@ -1675,6 +1697,7 @@ export async function listAgentSearchListings(): Promise<AgentSearchListing[]> {
     agent_id: agent.agent_id,
     name: agent.name,
     source: agent.source,
+    ...(agent.builtin ? { builtin: agent.builtin } : {}),
     seed_source: agent.seed_source,
     runtime: agent.runtime,
     description_zh: agent.description_zh,

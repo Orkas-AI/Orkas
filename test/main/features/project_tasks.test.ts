@@ -60,6 +60,17 @@ async function setup() {
   return { projects, pt, pid };
 }
 
+async function installBundledOwner() {
+  const { userMarketplaceAgentDir } = await import('../../../src/main/paths');
+  const owner_agent_id = '79df9cc89f5f';
+  const owner_agent = 'VideoStudio';
+  const dir = userMarketplaceAgentDir(TEST_UID, owner_agent_id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'agent.json'), JSON.stringify({ agent_id: owner_agent_id, name: owner_agent }));
+  fs.writeFileSync(path.join(dir, '_install.json'), JSON.stringify({ seed_source: 'builtin' }));
+  return { owner_agent_id, owner_agent };
+}
+
 function taskFile(pid: string, tid: string): string {
   return path.join(tmpDir, TEST_UID, 'cloud', 'projects', pid, 'tasks', `${tid}.json`);
 }
@@ -73,6 +84,41 @@ function globalAttachDir(tid: string): string {
 }
 
 describe('project_tasks › createTask', () => {
+  it('rejects a disabled built-in owner on new project to-dos and accepts creation once re-enabled', async () => {
+    const { pt, pid } = await setup();
+    const owner = await installBundledOwner();
+    const agents = await import('../../../src/main/features/agents');
+    const input = { id: 't_abcdef123456', content: 'Cut the pauses', ...owner };
+    const editor = { editorCreate: true };
+    agents.setAgentEnabledForActiveUser(owner.owner_agent_id, false);
+    expect(await pt.createTask(TEST_UID, pid, input, editor)).toEqual({ ok: false, error: 'agent_disabled' });
+    expect(await pt.getTask(TEST_UID, pid, input.id)).toBeNull();
+
+    agents.setAgentEnabledForActiveUser(owner.owner_agent_id, true);
+    const created = await pt.createTask(TEST_UID, pid, input, editor);
+    expect(created).toMatchObject({ ok: true, alreadyExists: false, task: owner });
+    agents.setAgentEnabledForActiveUser(owner.owner_agent_id, false);
+    expect(await pt.createTask(TEST_UID, pid, input, editor))
+      .toMatchObject({ ok: true, alreadyExists: true, task: owner });
+  });
+  it('rejects reassignment to a disabled built-in Agent while allowing edits to its existing project to-do', async () => {
+    const { pt, pid } = await setup();
+    const owner = await installBundledOwner();
+    const agents = await import('../../../src/main/features/agents');
+    const existing = await pt.createTask(TEST_UID, pid, { content: 'Existing assignment', ...owner });
+    const unassigned = await pt.createTask(TEST_UID, pid, { content: 'Unassigned work' });
+    if (!existing.ok || !unassigned.ok) throw new Error('To-do fixtures failed');
+
+    agents.setAgentEnabledForActiveUser(owner.owner_agent_id, false);
+    expect(await pt.updateTask(TEST_UID, pid, unassigned.task.id, { content: 'Reassigned', ...owner }))
+      .toEqual({ ok: false, error: 'agent_disabled' });
+    expect(await pt.getTask(TEST_UID, pid, unassigned.task.id)).toEqual(unassigned.task);
+    expect(await pt.updateTask(TEST_UID, pid, existing.task.id, { content: 'Revised brief', ...owner }))
+      .toMatchObject({ ok: true, task: { content: 'Revised brief', ...owner } });
+    expect(await pt.updateTask(TEST_UID, pid, existing.task.id, { owner_agent: '', owner_agent_id: '' }))
+      .toMatchObject({ ok: true });
+    expect((await pt.getTask(TEST_UID, pid, existing.task.id))?.owner_agent_id).toBeUndefined();
+  });
   it('persists a per-task file with a t_ id, default status todo', async () => {
     const { pt, pid } = await setup();
     const r = await pt.createTask(TEST_UID, pid, { content: '  do the thing  ' });

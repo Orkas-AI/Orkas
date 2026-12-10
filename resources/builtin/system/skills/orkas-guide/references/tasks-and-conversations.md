@@ -76,7 +76,7 @@ If a selected member has left the Project by the time you send, the task, messag
 
 For an existing task, the owner opens **Add members** or **Task members**, selects Project members, and chooses **Add**. Only task members can see the shared task. Use `@` for a discussion with members or to give an Agent work to run on your desktop. You can do both in one message. Say what each person or Agent should do. If **Arranging** appears, wait for the assignments to appear before sending again.
 
-Open shared attachments and results in the conversation or under **Task details > Files** or **Attachments**. If **Full text not synced** appears, members can still see the preview. If shared storage is full, ask the Project owner to free space, then choose **Retry** beside the message or affected file.
+Open shared attachments and results in the conversation or under **Task details > Files** or **Attachments**. If **Full text not synced** appears, members can still see the preview. The Project owner's cloud storage covers shared tasks. When there is insufficient space, the owner can choose **Manage storage** or, when available, **Upgrade membership** next to the affected message or sync status. Other members can ask the owner to free up space. Once there is room, choose **Retry** beside the message or affected file.
 
 In **Task members**, the owner can remove a member or choose **End sharing**. A member can choose **Leave task**. Watch the task header for progress, automatic retry, or local copy saving. Once sharing ends, members stop receiving new messages and files and keep what they downloaded. End or leave sharing before deleting a shared task.
 

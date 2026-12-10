@@ -379,11 +379,14 @@ test.describe('inline historical task cleanup', () => {
       root.apiFetch = observedFetch;
       root.__cleanupLifetimeEvidence = { rows, get overflow() { return overflow; }, restore() {
         if (root.apiFetch === observedFetch) root.apiFetch = apiFetch;
-        for (const method of ['probe', 'notifyTurnEnd']) if (video?.[method] === wrappers[method]) video[method] = originals[method as keyof typeof originals];
+        for (const method of ['probe', 'notifyTurnEnd'] as const) {
+          if (video && wrappers[method] && video[method] === wrappers[method]) video[method] = originals[method];
+        }
       } };
     }, cid);
     const markStage = (stage: 'cleanup' | 'absence-check' | 'restore' | 'recovered') =>
       app.electronApp!.evaluate((_electron, stage) => { (globalThis as any).__cleanupLifetimeEvidence.state.stage = stage; }, stage);
+    const historyDiagnosticCheckpoint = app.rendererDiagnosticCheckpoint();
     let evidence: any;
     try {
       await section.locator('[data-cleanup-action="confirm"]').click();
@@ -446,6 +449,7 @@ test.describe('inline historical task cleanup', () => {
     expect(absenceCalls.length).toBeGreaterThan(0);
     expect(absenceCalls.every((row: any) => row.settled && !row.ok && row.knownMissing)).toBe(true);
     expect(historyCalls.some((row: any) => row.startStage === 'recovered' && row.settled && row.ok)).toBe(true);
+    await app.acknowledgeInvokeFailures('conversations.history', failures.length, historyDiagnosticCheckpoint);
   });
   for (const inProject of [false, true]) test(`previews, cancels, excludes, cleans and restores ${inProject ? 'project' : 'personal'} history using real IPC and storage`, async ({ orkas }, testInfo) => {
     if (inProject) test.setTimeout(120_000);

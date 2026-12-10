@@ -3438,7 +3438,7 @@ describe('agents › list cache invalidation', () => {
     expect(repaired?.inputs?.find((input) => input.id === 'project_dir')).toMatchObject({
       type: 'directory', required: true, default: '',
     });
-    expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version).toBe(4);
+    expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version).toBeGreaterThan(version);
   });
 
   it.each(['EACCES', 'EIO', 'malformed'])('serves the healthy Agents without publishing a partial catalog after %s and recovers without manual invalidation', async (fault) => {
