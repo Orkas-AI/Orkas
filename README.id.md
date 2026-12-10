@@ -272,7 +272,7 @@ Claude Code dan Codex adalah agen pemrograman — Orkas menjalankan keduanya seb
 macOS 12+ (Apple Silicon dan Intel) dan Windows 10+ memiliki penginstal siap pakai. Linux x64/arm64 dengan glibc 2.34+ saat ini dijalankan dari kode sumber dan belum memiliki penginstal. Transkripsi suara lokal didukung di Linux melalui runtime whisper.cpp dengan versi yang dipatok, yang disiapkan saat peluncuran pertama. Alpine dan distribusi lain berbasis musl tidak didukung. Bootstrap dari kode sumber memerlukan Node 22.12+; Python 3 dan toolchain build C/C++ hanya diperlukan jika paket npm native tidak memiliki biner prebuilt yang kompatibel dan harus di-build ulang secara lokal.
 
 **Apakah Orkas gratis dan sumber terbuka?**
-Ya — aplikasi ini berlisensi MIT dan gratis digunakan. Aplikasi siap instal sudah termasuk 500 kredit untuk model Orkas bawaan; paket berbayar mulai $11.99/bulan menambahkan kredit bulanan, sinkronisasi cloud, lebih banyak proyek bersama, dan penerbitan aplikasi. Dengan kunci Anda sendiri, penggunaan model ditagih oleh penyedia Anda; Orkas tidak mengenakan biaya tambahan di atas tarif penyedia. [Harga →](https://orkas.ai/pricing/?source=gh-orkas)
+Ya — aplikasi ini berlisensi MIT dan gratis digunakan. Aplikasi siap instal sudah termasuk 500 kredit untuk model Orkas bawaan; paket berbayar mulai $5.99/bulan menambahkan kredit bulanan, sinkronisasi cloud, lebih banyak proyek bersama, dan penerbitan aplikasi. Dengan kunci Anda sendiri, penggunaan model ditagih oleh penyedia Anda; Orkas tidak mengenakan biaya tambahan di atas tarif penyedia. [Harga →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

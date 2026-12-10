@@ -272,7 +272,7 @@ Claude Code và Codex là các tác tử lập trình — Orkas chạy cả hai 
 macOS 12+ (Apple Silicon và Intel) và Windows 10+ có trình cài đặt đóng gói sẵn. Linux x64/arm64 với glibc 2.34+ hiện chạy từ mã nguồn, chưa có trình cài đặt. Tính năng chép lời giọng nói cục bộ được hỗ trợ trên Linux thông qua runtime whisper.cpp đã ghim phiên bản, được chuẩn bị trong lần khởi chạy đầu tiên. Alpine và các bản phân phối dựa trên musl khác không được hỗ trợ. Quá trình khởi tạo từ mã nguồn cần Node 22.12+; Python 3 và bộ công cụ build C/C++ chỉ cần khi một gói npm native không có bản dựng sẵn tương thích và phải build lại cục bộ.
 
 **Orkas có miễn phí và mã nguồn mở không?**
-Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn 500 tín dụng cho mô hình Orkas tích hợp sẵn; các gói trả phí từ $11.99/tháng bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
+Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn 500 tín dụng cho mô hình Orkas tích hợp sẵn; các gói trả phí từ $5.99/tháng bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

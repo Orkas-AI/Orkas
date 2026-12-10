@@ -270,7 +270,7 @@ Claude Code 和 Codex 是程式設計智能體，Orkas 可以把它們都作為�
 macOS 12+（Apple Silicon 與 Intel）和 Windows 10+ 提供安裝包。glibc 2.34+ Linux x64/arm64 目前透過原始碼執行，尚無安裝包；首次啟動會準備固定版本的 whisper.cpp 執行時，支援本地語音轉寫。不支援 Alpine 等基於 musl 的發行版。原始碼啟動需要 Node 22.12+；只有原生 npm 套件缺少相容的預編譯檔案、需要本地重建時，才需要 Python 3 和 C/C++ 建置工具鏈。
 
 **Orkas 免費且開源嗎？**
-是的，應用採用 MIT 許可證，可免費使用。安裝版贈送 500 積分；付費會員每月 $11.99 起，增加月度積分、雲同步、更多共享專案和網頁應用釋出能力。使用自己的 Key 時，模型用量由服務商計費，Orkas 不加價。[價格 →](https://orkas.ai/pricing/?source=gh-orkas)
+是的，應用採用 MIT 許可證，可免費使用。安裝版贈送 500 積分；付費會員每月 $5.99 起，增加月度積分、雲同步、更多共享專案和網頁應用釋出能力。使用自己的 Key 時，模型用量由服務商計費，Orkas 不加價。[價格 →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

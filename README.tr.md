@@ -272,7 +272,7 @@ Claude Code ve Codex kodlama ajanlarıdır; Orkas ikisini de ekibinin üyeleri o
 macOS 12+ (Apple Silicon ve Intel) ve Windows 10+ için paketlenmiş yükleyiciler vardır. glibc 2.34+ Linux x64/arm64 bugün kaynak koddan çalışır; henüz yükleyicisi yoktur. Linux'ta yerel konuşma transkripsiyonu, ilk başlatmada hazırlanan sabitlenmiş whisper.cpp çalışma zamanıyla desteklenir. Alpine ve musl tabanlı diğer dağıtımlar desteklenmez. Kaynaktan başlatma için Node 22.12+ gerekir; Python 3 ve bir C/C++ derleme araç zinciri yalnızca platforma özgü bir npm paketinin uyumlu, önceden derlenmiş bir ikili dosyası olmadığında ve paketin yerelde yeniden derlenmesi gerektiğinde gerekir.
 
 **Orkas ücretsiz ve açık kaynaklı mı?**
-Evet. Uygulama MIT lisanslıdır ve ücretsiz kullanılabilir. Paketlenmiş uygulama, yerleşik Orkas modeli için 500 kredi içerir; aylık $11.99'dan başlayan ücretli planlar aylık kredi, bulut senkronizasyonu, daha fazla paylaşılan proje ve uygulama yayınlama ekler. Kendi anahtarlarınızı kullandığınızda model kullanımı sağlayıcınız tarafından faturalandırılır; Orkas üzerine ek ücret koymaz. [Fiyatlandırma →](https://orkas.ai/pricing/?source=gh-orkas)
+Evet. Uygulama MIT lisanslıdır ve ücretsiz kullanılabilir. Paketlenmiş uygulama, yerleşik Orkas modeli için 500 kredi içerir; aylık $5.99'dan başlayan ücretli planlar aylık kredi, bulut senkronizasyonu, daha fazla paylaşılan proje ve uygulama yayınlama ekler. Kendi anahtarlarınızı kullandığınızda model kullanımı sağlayıcınız tarafından faturalandırılır; Orkas üzerine ek ücret koymaz. [Fiyatlandırma →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

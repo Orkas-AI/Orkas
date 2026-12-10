@@ -272,7 +272,7 @@ Claude Code et Codex sont des agents de codage — Orkas les exécute tous deux 
 macOS 12+ (Apple Silicon et Intel) et Windows 10+ disposent de programmes d'installation. Linux x64/arm64 avec glibc 2.34+ fonctionne aujourd'hui depuis les sources, sans programme d'installation pour l'instant. La transcription vocale locale est prise en charge sous Linux grâce au runtime whisper.cpp à version figée, préparé au premier lancement. Alpine et les autres distributions basées sur musl ne sont pas prises en charge. Le démarrage depuis les sources nécessite Node 22.12+ ; Python 3 et une chaîne de compilation C/C++ ne sont nécessaires que lorsqu'un paquet npm natif n'a pas de binaire précompilé compatible et doit être recompilé localement.
 
 **Orkas est-il gratuit et open source ?**
-Oui — l'application est sous licence MIT et son utilisation est gratuite. L'application installable inclut 500 crédits pour le modèle Orkas intégré ; les offres payantes, à partir de $11.99/mois, ajoutent des crédits mensuels, la synchronisation cloud, davantage de projets partagés et la publication d'applications. Avec vos propres clés, l'utilisation des modèles est facturée par votre fournisseur ; Orkas n'ajoute aucune marge. [Tarifs →](https://orkas.ai/pricing/?source=gh-orkas)
+Oui — l'application est sous licence MIT et son utilisation est gratuite. L'application installable inclut 500 crédits pour le modèle Orkas intégré ; les offres payantes, à partir de $5.99/mois, ajoutent des crédits mensuels, la synchronisation cloud, davantage de projets partagés et la publication d'applications. Avec vos propres clés, l'utilisation des modèles est facturée par votre fournisseur ; Orkas n'ajoute aucune marge. [Tarifs →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 
