@@ -4,7 +4,7 @@
 
 Orkas 是一个开源（MIT）、本地优先的多智能体桌面应用，也是一支协同工作的 AI 助手团队。把要做的事告诉**指挥官**（Commander）：很多任务它自己就能直接完成；遇到更大的工作，它会拆分步骤，调动专业智能体，以及你已在使用的编程与个人智能体——**Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent**——一起协作完成。
 
-Orkas 为持续推进的项目而设计，而不只是回答一次提问。**项目**汇集目标、规则、记忆和文件，每次新对话都能接着上次继续；**待办**把工作分给人和智能体；**Auto-advance**（自动推进）让团队自己接手下一项待办；**定时自动化**按小时、每天、每周或每月重复例行工作。除非你选择同步或共享，数据都保存在你的电脑上，完成的成果交回给你审核——生意上需要持续推进的事，可以放心交给 Orkas。
+Orkas 为持续推进的项目而设计，而不只是回答一次提问。**项目**汇集目标、规则、记忆和文件，每次新对话都能接着上次继续；**待办**把工作分给人和智能体；**Auto-advance**（自动推进）让团队自己接手下一项待办；**定时自动化**按小时、每天、每周或每月重复例行工作。安装版里，同事还可以进到同一个任务，各自带着自己的智能体，在同一个对话里一起推进。除非你选择同步或共享，数据都保存在你的电脑上，完成的成果交回给你审核——生意上需要持续推进的事，可以放心交给 Orkas。
 
 **[⬇ 下载 Orkas：macOS 与 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** —— 免费使用，内置 Orkas 模型赠送 500 积分，开始使用无需 API Key。也可以用自己的 Key：Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao，或接入本地 OpenAI 兼容模型端点。
 
@@ -267,7 +267,7 @@ Orkas 是开源（MIT）、本地优先的多智能体桌面应用。指挥官�
 Claude Code 和 Codex 本身不支持两个人操作同一个会话：它们的分享链接只能看，每个人只能跑自己的会话。在 Orkas 安装版里，把同事加进共享项目里的某个任务，你们就在同一个对话里发消息、传文件、@智能体。每个人的智能体（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人电脑上运行，用本人的登录、Key 或积分；开始干活前会先读这个任务最近的对话，所以能接上同事和同事的智能体已经做过的事。任务默认私有，加人之后才共享。[怎么和团队共享 Claude Code 会话 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh&source=gh-orkas)
 
 **怎么把 AI 对话分享给同事，又不共用账号？**
-别共用登录。每个人用自己的免费 Orkas 账号登录安装版；你把对方邀请进共享项目，再把对方加进任务。对方能看到完整对话和共享的文件，并用自己的智能体接着做。免费账号最多可以共享 5 个项目，每个项目最多 5 人。
+别共用登录。每个人用自己的免费 Orkas 账号登录安装版；你把对方邀请进共享项目，再把对方加进任务。对方能看到完整对话和共享的文件，并用自己的智能体接着做。免费账号最多可以共享 5 个项目，每个项目最多 5 人。[ChatGPT、Claude 怎么两个人一起用，又不共享账号 →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?lang=zh&source=gh-orkas)
 
 **OpenClaw、Hermes-Agent 能几个人一起用吗？**
 两者都能放进 Telegram、Discord 或 Slack 群里，接受多个被允许的人的请求；但所有被允许的人共用这个智能体的工具、Key 和记忆，两个项目的官方建议都是：需要互相隔开时，一人一个智能体。在 Orkas 里，每个人在自己电脑上运行自己的 OpenClaw 或 Hermes-Agent，共享任务是人和各自智能体碰头的地方。谁都不能调用别人的智能体、用别人的 Key；共享的只有发到任务里的消息和文件。[OpenClaw 和 Hermes 多人使用指南 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh&source=gh-orkas)
