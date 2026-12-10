@@ -97,6 +97,9 @@ async function validateLocalManifest(dir: string): Promise<void> {
       message: issue.code === 'unrecognized_keys' ? 'Remove unrecognized properties; use the SDK manifest schema.' : issue.message.slice(0, 240),
     })));
   }
+  if (parsed.data.capabilities.includes('data') && parsed.data.data === undefined) {
+    throw new InvalidAppManifest([{ path: ['data'], message: 'Add a data definition when capabilities includes "data".' }]);
+  }
 }
 type ResolveCode = 'bad_input' | 'forbidden' | 'not_found';
 

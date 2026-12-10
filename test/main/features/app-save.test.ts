@@ -104,7 +104,7 @@ describe('Commander application save contract', () => {
   });
 
   it('rejects invalid declared SDK manifests before saving either source, then accepts the corrected bundle', async () => {
-    const { artifacts, call, saved } = await setup();
+    const { artifacts, call, saved, tool } = await setup();
     const folder = path.join(workspace, 'equipment'); fs.mkdirSync(folder);
     const html = '<h1>Equipment</h1>';
     const manifest = (type: string) => JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data: {
@@ -122,15 +122,23 @@ describe('Commander application save contract', () => {
     // historical artifact that was persisted before that validation existed.
     const historical = artifacts.resolveArtifactDir(uid, cid, source.artifactId);
     if (!historical.ok) throw new Error('Historical artifact unavailable');
-    fs.writeFileSync(path.join(historical.dirPath, 'orkas-app.json'), manifest('text'));
-    for (const input of [{ path: 'equipment' }, { artifact_id: source.artifactId }]) {
-      const failed = await call(input);
-      expect(failed).toMatchObject({ ok: false, status: 'blocked', code: 'app_invalid_manifest',
-        manifestIssues: [{ path: ['data', 'tables', 0, 'fields', 0, 'type'], message: expect.stringContaining('string') }] });
-      expect(failed.message).toContain('orkas-app.json');
-      expect(failed).not.toHaveProperty('app');
-      expect(saved.listSavedApps(uid)).toEqual([]);
-      expect(await call({ ...input, action: 'inspect' })).toMatchObject({ target: null });
+    const invalidDeclarations = [
+      { content: manifest('text'), issue: { path: ['data', 'tables', 0, 'fields', 0, 'type'], message: expect.stringContaining('string') } },
+      { content: JSON.stringify({ sdkVersion: 1, capabilities: ['data'] }), issue: { path: ['data'], message: expect.stringContaining('capabilities') } },
+    ];
+    for (const { content, issue } of invalidDeclarations) {
+      fs.writeFileSync(file, content);
+      fs.writeFileSync(path.join(historical.dirPath, 'orkas-app.json'), content);
+      for (const input of [{ path: 'equipment' }, { artifact_id: source.artifactId }]) {
+        const result = await tool.execute(input, { signal: new AbortController().signal } as any);
+        expect(result.isError).toBe(true);
+        const failed = JSON.parse(result.content);
+        expect(failed).toMatchObject({ ok: false, status: 'blocked', code: 'app_invalid_manifest', manifestIssues: [issue] });
+        expect(failed.message).toContain('orkas-app.json');
+        expect(failed).not.toHaveProperty('app');
+        expect(saved.listSavedApps(uid)).toEqual([]);
+        expect(await call({ ...input, action: 'inspect' })).toMatchObject({ target: null });
+      }
     }
     for (const invalid of ['{', JSON.stringify({ sdkVersion: 1, capabilities: [] }).padEnd(65537, ' ')]) {
       fs.writeFileSync(file, invalid);
