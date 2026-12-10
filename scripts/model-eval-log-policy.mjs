@@ -45,7 +45,13 @@ const TOOL_ERROR_PAYLOAD_RE = /\bTool\s+\S+\s+returned error:/i;
 // Node-only toolFailureForLog records contain bounded correlation and parser
 // facts. Admit their known shapes; arbitrary indented stderr still fails.
 const NODE_TOOL_DIAGNOSTIC_SCALAR_RE = /^  (?:tool: '[A-Za-z0-9_-]+'|runner_ref: '[a-f0-9]{24}'|batch_sequence: \d+|execution_mode: '(?:single|parallel|programmatic)'|(?:session_hash|call_hash|command_hash|output_ref_hash): '[a-f0-9]{12}'|input_digest: 'sha256:[a-f0-9]{64}'|result: \{ text_hash: '[a-f0-9]{12}', text_chars: \d+ \}|output_storage: '(?:inline|persisted)'),?$/;
-const NODE_TOOL_INPUT_DIAGNOSTIC_RE = /^    (?:stream_json: '(?:strict|non_strict|unobserved|limit)'|tolerant_parse: '(?:used|not_used|unknown)'|parsed_input_matches: (?:true|false)),?$/;
+const NODE_TOOL_INPUT_DIAGNOSTIC_FIELDS = [
+  /^    stream_json: '(?:strict|non_strict|unobserved|limit)',?$/,
+  /^    tolerant_parse: '(?:used|not_used|unknown)',?$/,
+  /^    json_root: '(?:object|array|string|number|boolean|null|invalid_json|unobserved|limit)',?$/,
+  /^    stream_(?:chars|chunks): (?:0|[1-9]\d{0,8}|1000000000),?$/,
+  /^    parsed_input_matches: (?:true|false),?$/,
+];
 // Exact ordered metadata emitted by tools/base.ts's native console logger.
 const NODE_TOOL_BUDGET_LINES = [
   /^  tool: '[A-Za-z0-9_-]+',$/,
@@ -133,6 +139,8 @@ function findingDetail(code) {
       return "the Electron model-evaluation runner failed before normal completion";
     case "electron-runner-signaled":
       return "the Electron model-evaluation runner was terminated by an operating-system signal";
+    case "electron-runner-idle-timeout":
+      return "the isolated Electron evaluation runner exceeded its no-progress deadline";
     case "electron-macos-task-policy-warning":
       return "Chromium could not apply a non-critical macOS task policy to a child process";
     case "chromium-macos-headless-warning":
@@ -433,7 +441,7 @@ export function createModelEvalLogCollector(phase, { maxLineChars = MAX_PARTIAL_
     }
 
     if (stream === "stderr") {
-      if (line === '[pi-provider] provider stream failed {') {
+      if (line === '[pi-provider] provider stream failed {' || line === '[pi-provider] provider complete failed {') {
         state.classificationCounts.processError += 1;
         state.levelCounts.error += 1;
         state.sourceCounts['pi-provider'] = (state.sourceCounts['pi-provider'] || 0) + 1;
@@ -518,7 +526,10 @@ export function createModelEvalLogCollector(phase, { maxLineChars = MAX_PARTIAL_
           state.classificationCounts.other += 1;
           return;
         }
-        if ((context.nodeToolDiagnostic === 'root' ? NODE_TOOL_DIAGNOSTIC_SCALAR_RE : NODE_TOOL_INPUT_DIAGNOSTIC_RE).test(line)) {
+        const knownField = context.nodeToolDiagnostic === 'root'
+          ? NODE_TOOL_DIAGNOSTIC_SCALAR_RE.test(line)
+          : NODE_TOOL_INPUT_DIAGNOSTIC_FIELDS.some(pattern => pattern.test(line));
+        if (knownField) {
           state.classificationCounts.other += 1;
           return;
         }
@@ -767,7 +778,7 @@ export function attachProcessTermination(reportPath, termination) {
   const observedAt = new Date().toISOString();
   const signal = String(termination?.signal || "unknown").slice(0, 32);
   report.processTermination = {
-    kind: "signal",
+    kind: termination?.idleTimeout ? "idle-timeout" : "signal",
     signal,
     observedAt,
   };
@@ -775,10 +786,11 @@ export function attachProcessTermination(reportPath, termination) {
     report.runStatus = "failed";
     report.completedAt = observedAt;
     report.failure = {
-      code: "runner-signaled",
+      code: termination?.idleTimeout ? "runner-idle-timeout" : "runner-signaled",
       phase: "process-lifecycle",
       ...(report.progress?.activeCase ? { caseKey: report.progress.activeCase } : {}),
-      detail: `the Electron model-evaluation runner was terminated by ${signal}`,
+      detail: termination?.idleTimeout ? "the isolated Electron evaluation runner exceeded its no-progress deadline"
+        : `the Electron model-evaluation runner was terminated by ${signal}`,
     };
   }
   const temporary = `${reportPath}.termination-${process.pid}.tmp`;

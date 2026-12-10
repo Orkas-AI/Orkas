@@ -13,6 +13,8 @@ const { installWindowsVcRuntime } = require('./fetch-win-vc-runtime.cjs');
 const { replaceDirectoryTransactional } = require('./fetch-whisper.cjs');
 const pcRoot = path.resolve(__dirname, '..');
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const DOWNLOAD_TIMEOUT_MS = 20_000;
+const FETCH_ATTEMPTS = 2;
 const NOTICE = `Bundled LibRaw ${contract.version}\n\nOrkas invokes the unmodified dcraw_emu program as a separate process.\nSource: https://www.libraw.org/download\nCorresponding source is included in LibRaw-${contract.version}.tar.gz.\nLibRaw is available under LGPL 2.1 or CDDL 1.0; see both licenses and COPYRIGHT.\nWindows application-local Microsoft VC runtime files use the existing Orkas\nVC runtime distribution, https://visualstudio.microsoft.com/license-terms/.\n`;
 
 function expectedFiles(target, spec = contract) {
@@ -24,26 +26,71 @@ function matches(file, spec) {
   try { const bytes = fs.readFileSync(file); return bytes.length === spec.bytes && hash(bytes) === spec.sha256; }
   catch { return false; }
 }
+async function fetchBytes(spec) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+  const chunks = []; let size = 0;
+  try {
+    const response = await fetch(spec.url, { redirect: 'follow', signal: controller.signal });
+    if (!response.ok) throw new Error(`LibRaw download failed: HTTP ${response.status}`);
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > spec.bytes) throw new Error('LibRaw download exceeds pinned size');
+      chunks.push(chunk);
+    }
+    const bytes = Buffer.concat(chunks);
+    if (size !== spec.bytes || hash(bytes) !== spec.sha256) throw new Error('LibRaw archive integrity mismatch');
+    return bytes;
+  } finally { clearTimeout(timer); }
+}
+
+function downloadWithCurl(spec, output) {
+  let detail = 'download did not start';
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const result = spawnSync('curl', ['--fail', '--location', '--silent', '--show-error',
+      '--connect-timeout', '10', '--max-time', '120', '--continue-at', '-', '--output', output, spec.url],
+    { encoding: 'utf8', windowsHide: true, timeout: 130_000 });
+    if (!result.error && result.status === 0 && matches(output, spec)) return;
+    detail = result.error?.message || result.stderr?.trim() || `exit ${result.status}`;
+    const received = fs.existsSync(output) ? fs.statSync(output).size : 0;
+    console.warn(`[fetch-libraw] curl attempt ${attempt}/4 incomplete (${received}/${spec.bytes} bytes): ${detail}`);
+    if (attempt < 4 && (received >= spec.bytes || result.status === 33)) {
+      fs.rmSync(output, { force: true });
+    }
+  }
+  if (fs.existsSync(output) && fs.statSync(output).size === spec.bytes) {
+    throw new Error('LibRaw curl download integrity mismatch');
+  }
+  throw new Error(`LibRaw curl download incomplete: ${detail}`);
+}
+
 async function cachedDownload(spec, cacheDir) {
   const file = path.join(cacheDir, spec.name);
   if (matches(file, spec)) return file;
   fs.mkdirSync(cacheDir, { recursive: true });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 600_000);
-  const chunks = []; let size = 0;
+  const part = `${file}.${process.pid}.part`;
   try {
-    const response = await fetch(spec.url, { signal: controller.signal });
-    if (!response.ok) throw new Error(`LibRaw download failed: HTTP ${response.status}`);
-    for await (const chunk of response.body) {
-      size += chunk.length; if (size > spec.bytes) throw new Error('LibRaw download exceeds pinned size'); chunks.push(chunk);
+    let bytes;
+    let lastError;
+    if (process.platform !== 'win32') {
+      for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+        try { bytes = await fetchBytes(spec); break; }
+        catch (error) {
+          lastError = error;
+          console.warn(`[fetch-libraw] direct download failed (${error.message}); attempt ${attempt}/${FETCH_ATTEMPTS}`);
+        }
+      }
     }
-    const bytes = Buffer.concat(chunks);
-    if (size !== spec.bytes || hash(bytes) !== spec.sha256) throw new Error('LibRaw archive integrity mismatch');
-    const part = `${file}.${process.pid}.part`;
-    try { fs.writeFileSync(part, bytes); fs.rmSync(file, { force: true }); fs.renameSync(part, file); }
-    finally { fs.rmSync(part, { force: true }); }
+    if (bytes) fs.writeFileSync(part, bytes);
+    else {
+      const reason = process.platform === 'win32' ? 'Windows Node fetch is unreliable for this host' : lastError?.message;
+      console.warn(`[fetch-libraw] using curl download: ${reason}`);
+      downloadWithCurl(spec, part);
+    }
+    fs.rmSync(file, { force: true });
+    fs.renameSync(part, file);
     return file;
-  } finally { clearTimeout(timer); }
+  } finally { fs.rmSync(part, { force: true }); }
 }
 
 async function installLibRaw(options = {}) {
@@ -92,4 +139,4 @@ if (require.main === module) {
   installLibRaw({ platform: value('--platform'), arch: value('--arch'), force: process.argv.includes('--force') })
     .catch(error => { console.error(`[fetch-libraw] failed: ${error.message}`); process.exitCode = 1; });
 }
-module.exports = { installLibRaw, expectedFiles, matches, NOTICE, cachedDownload };
+module.exports = { installLibRaw, expectedFiles, matches, NOTICE, cachedDownload, fetchBytes, downloadWithCurl };

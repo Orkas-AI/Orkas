@@ -1,5 +1,6 @@
 import type {
   Model,
+  ModelThinkingLevel,
   Api,
   Context as PiContext,
   AssistantMessage as PiAssistantMessage,
@@ -31,6 +32,15 @@ export type ProviderContextBudget = Readonly<{
   model: string;
   contextWindow: number;
   maxOutputTokens: number;
+  imagePolicy?: import("../agent/image-input-budget.js").ImageInputPolicy;
+  /** Individual prices matter when fallback models tokenize images differently. */
+  imageRoutes?: readonly ProviderContextBudget[];
+}>;
+
+/** Host-only projection of the candidate's image-count limit. */
+export type ProviderContextImageProjection = Readonly<{
+  limit: number;
+  project(messages: Message[]): Message[];
 }>;
 
 /** In-process recovery for one native main request. The provider owns candidate
@@ -41,7 +51,14 @@ export type CandidateContextDraft = {
   commit(): Promise<Extract<AgentRunEvent, { type: "compaction" }>>;
 };
 export type CandidateContextRecovery = (
-  limits: { main: number; summary: number; maxSummary: number },
+  limits: {
+    main: number;
+    summary: number;
+    maxSummary: number;
+    imagePolicy?: ProviderContextBudget["imagePolicy"];
+    imageProjection?: ProviderContextImageProjection;
+    estimatedInputTokens?: number;
+  },
   provider: Pick<LLMProvider, "stream">,
 ) => AsyncGenerator<Extract<AgentRunEvent, { type: "context_status" }>, CandidateContextDraft | undefined>;
 
@@ -58,6 +75,8 @@ export type CompletionParams = {
     messages: Message[];
     systemPrompt?: string;
     tools?: ToolDefinition[];
+    /** Effective image cap used to project `messages` for this measurement. */
+    imageLimit?: number;
     tokens: number;
     source: "anchored" | "estimated";
     budget?: ProviderContextBudget;
@@ -84,9 +103,8 @@ export type CompletionParams = {
    *    official default thinking rather than sending an invalid control.
    *  - `undefined` falls back to the provider's `defaultReasoning`, when one
    *    is configured; otherwise the request omits an explicit effort.
-   *  - `"minimal"`/`"low"`/`"medium"`/`"high"` map directly to pi-ai's
-   *    `ThinkingLevel` for the provider's reasoner channel. */
-  reasoning?: "off" | "minimal" | "low" | "medium" | "high";
+   *  - Other values use pi-ai's provider/model-specific thinking mapping. */
+  reasoning?: ModelThinkingLevel;
   /** Prompt-cache TTL policy forwarded to pi-ai. `"short"` (default in pi-ai)
    * = Anthropic 5m / OpenAI default window; `"long"` = Anthropic 1h / OpenAI
    * extended retention (24h on legacy models or 30m on explicit-cache models);
@@ -151,9 +169,12 @@ export interface LLMProvider {
    * the last model the provider reported serving. */
   contextBudgetModel?(): string | undefined;
 
-  /** Actual limits for the next candidate or the candidate that last served
-   * a call. Providers without this hook retain catalog-based accounting. */
-  contextBudget?(phase?: "next" | "served"): ProviderContextBudget | undefined;
+  /** Actual limits for the next, last served, or widest eligible image
+   * candidate. An unknown image window leaves admission to the provider. */
+  contextBudget?(phase?: "next" | "served" | "image"): ProviderContextBudget | undefined;
+
+  /** Pure view used for preparation or for calibrating the last committed request. */
+  contextImageProjection?(phase: "next" | "served"): ProviderContextImageProjection | undefined;
 }
 
 /** Provider factory function. */

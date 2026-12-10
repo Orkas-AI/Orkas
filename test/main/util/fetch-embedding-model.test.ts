@@ -75,6 +75,22 @@ describe('embedding model archive download', () => {
     expect(fs.readFileSync(output)).toEqual(payload);
   });
 
+  it('keeps signed redirect destinations out of HTTP failure messages', async () => {
+    const base = await serve((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/blob?signature=test-only-value' });
+      } else {
+        res.writeHead(403);
+      }
+      res.end();
+    });
+    const result = download(`${base}/start`, path.join(root, 'model.onnx'), {
+      get: http.get, writeProgress: vi.fn(),
+    });
+    await expect(result).rejects.toThrow('HTTP 403');
+    await expect(result).rejects.not.toThrow('test-only-value');
+  });
+
   it('rejects a redirect loop and leaves no partial archive', async () => {
     const base = await serve((_req, res) => {
       res.writeHead(302, { location: '/loop' });

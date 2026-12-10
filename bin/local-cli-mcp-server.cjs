@@ -52,8 +52,8 @@ const MANIFESTS = Object.freeze({
     status: () => ['auth', 'status', '--format', 'json'],
   }),
   xero: Object.freeze({
-    package: '@xeroapi/xero-command-line@0.0.7',
-    integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==',
+    package: '@xeroapi/xero-command-line@0.0.8',
+    integrity: 'sha512-M4hxz6uSUWg2RZ1wdZMjq0Ox51oYzNMsEvt+VrXy4NiY/ZKhdaASnVF6W8rCJBdOFzYjULvb/MgzNSSMejBIZw==',
     executable: 'xero',
     domains: Object.freeze([
       'accounts', 'bank-transactions', 'contact-groups', 'contacts', 'credit-notes',
@@ -146,7 +146,7 @@ const MAX_INPUT_CHARS = 256 * 1024;
 const MAX_XERO_INPUT_FILE_BYTES = 8 * 1024 * 1024;
 const XERO_READ_ACTIONS = new Set([
   'accounts.list', 'bank-transactions.list', 'contact-groups.list', 'contacts.list',
-  'credit-notes.list', 'currencies.list', 'invoices.list', 'items.list',
+  'credit-notes.list', 'currencies.list', 'invoices.list', 'invoices.pdf', 'invoices.online-url', 'items.list',
   'manual-journals.list', 'org.details', 'payments.list', 'quotes.list',
   'reports.aged-payables', 'reports.aged-receivables', 'reports.balance-sheet',
   'reports.profit-and-loss', 'reports.trial-balance', 'tax-rates.list',
@@ -155,10 +155,28 @@ const XERO_READ_ACTIONS = new Set([
 const XERO_HIGH_IMPACT_ROOTS = new Set([
   'bank-transactions', 'credit-notes', 'invoices', 'manual-journals', 'payments', 'quotes',
 ]);
+const XERO_PREVIOUS = {
+  ...MANIFESTS.xero,
+  package: '@xeroapi/xero-command-line@0.0.7',
+  integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==',
+};
+const XERO_INVOICE_READS = new Set(['invoices.pdf', 'invoices.online-url']);
+
+function requireReviewedXeroPath(manifest, tokens) {
+  if (manifest.provider !== 'xero') return;
+  const name = tokens.join('.').toLowerCase();
+  if (tokens.some((token) => token.toLowerCase() === 'attachments') || ['accounts.create', 'contacts.create'].includes(name)) {
+    throw new Error('This Xero action is not allowed.');
+  }
+  if (XERO_INVOICE_READS.has(name) && manifest.package === XERO_PREVIOUS.package) {
+    throw new Error('Update the official Xero CLI in Connectors to use this invoice action.');
+  }
+}
 
 function configuredManifest(env = process.env) {
   const provider = String(env.ORKAS_LOCAL_CLI_PROVIDER || '');
-  const manifest = MANIFESTS[provider];
+  const manifest = provider === 'xero' && env.ORKAS_LOCAL_CLI_PACKAGE === XERO_PREVIOUS.package
+    ? XERO_PREVIOUS : MANIFESTS[provider];
   if (!manifest) throw new Error('unsupported local CLI provider');
   if (env.ORKAS_LOCAL_CLI_PACKAGE !== manifest.package) throw new Error('local CLI package pin mismatch');
   if (env.ORKAS_LOCAL_CLI_PACKAGE_INTEGRITY !== manifest.integrity) throw new Error('local CLI package integrity mismatch');
@@ -216,6 +234,7 @@ function validateCapabilityPath(value, env = process.env) {
   if (BLOCKED_ROOTS.has(root) || !manifest.domains.includes(root)) {
     throw new Error(`capability domain is not allowed: ${root}`);
   }
+  requireReviewedXeroPath(manifest, tokens);
   return { manifest, tokens, canonical: tokens.join('.'), cliPath: tokens.join(' ') };
 }
 
@@ -227,6 +246,7 @@ function validateAction(action, env = process.env) {
     throw new Error(`action domain is not allowed: ${root}`);
   }
   if (tokens.some((token) => token.startsWith('-'))) throw new Error('raw CLI flags are not allowed in action');
+  requireReviewedXeroPath(manifest, tokens);
   return { manifest, tokens, canonical: tokens.join('.'), cliPath: tokens.join(' ') };
 }
 
@@ -675,7 +695,8 @@ async function runOfficial(args, options = {}, env = process.env) {
   const stdout = redact(result.stdout);
   const permissionError = permissions.structuredPermissionFailure(result, manifest.provider);
   if (manifest.provider === 'lark' && !result.error) {
-    const structured = larkContract.structuredFailure(result);
+    const messageSearch = args[0] === 'im' && args[1] === '+messages-search';
+    const structured = larkContract.structuredFailure(result, messageSearch);
     if (structured && (structured.code === 'connector_permission_denied' || !permissionError)) {
       permissions.rememberPermissionRequest(structured, env);
       throw structured;
@@ -731,6 +752,13 @@ async function inspectAction(action, options = {}, env = process.env) {
     schema = await runOfficial(['schema', '--cli-path', validated.cliPath, '--compact', '-f', 'json'], {
       ...options, timeoutMs: 30_000,
     }, env);
+  } else if (validated.manifest.provider === 'xero' && XERO_INVOICE_READS.has(validated.canonical)) {
+    schema = {
+      description: validated.canonical === 'invoices.pdf'
+        ? 'Download the invoice PDF to the current conversation.'
+        : 'Get the customer-facing online link for an eligible sales invoice.',
+      inputSchema: { type: 'object', properties: { invoice_id: { type: 'string', format: 'uuid' } }, required: ['invoice_id'] },
+    };
   } else {
     schema = await runOfficial([...validated.tokens, '--help'], { ...options, timeoutMs: 30_000 }, env);
   }
@@ -813,9 +841,16 @@ async function executeAction(expectedRisk, args, options = {}, env = process.env
       (file) => validatedParameters({ file }, env));
   }
   parameters = validatedParameters(parameters, env, inspection);
+  const xeroInvoice = inspection.provider === 'xero' && XERO_INVOICE_READS.has(inspection.action);
+  const xeroPdf = xeroInvoice && inspection.action === 'invoices.pdf';
+  const invoiceId = xeroInvoice ? parameters.invoice_id ?? parameters['invoice-id'] : undefined;
+  if (xeroInvoice && (Object.keys(parameters).length !== 1 || typeof invoiceId !== 'string'
+      || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(invoiceId))) {
+    throw new Error('Provide exactly one valid Xero invoice ID.');
+  }
   const inputs = localInputs(parameters, env, inspection);
   const properties = parameterSchema(inspection).properties || {};
-  const transfer = inputs.some(input => !input.prefix)
+  const transfer = xeroPdf || inputs.some(input => !input.prefix)
     || Object.entries(parameters).some(([key, value]) => {
       const property = properties[key] || properties[key.replace(/-/g, '_')];
       return fileContract(property, inspection.provider).url && typeof value === 'string' && /^https:\/\//i.test(value);
@@ -833,7 +868,7 @@ async function executeAction(expectedRisk, args, options = {}, env = process.env
   let prepared;
   try {
     prepared = await prepareLocalInputs(parameters, inspection, env, signal);
-    if (inspection.provider === 'lark' && inspection.action === 'im.+messages-resources-download') {
+    if (xeroPdf || (inspection.provider === 'lark' && inspection.action === 'im.+messages-resources-download')) {
       const directory = options.localFileOutputDirectory;
       if (typeof directory !== 'string' || !path.isAbsolute(directory)) {
         throw new Error('A current conversation is required to receive this download.');
@@ -849,10 +884,27 @@ async function executeAction(expectedRisk, args, options = {}, env = process.env
     }
     throwIfCancelled(signal);
     const invocation = providerInvocation(validateAction(inspection.action, env), prepared.parameters, effectiveRisk, env, inspection);
+    const output = xeroPdf ? path.join(prepared.cwd, 'invoice.pdf') : undefined;
+    if (output) invocation.push('--output', output);
+    let result = await runOfficial(invocation, { ...options, signal, timeoutMs, ...(prepared.cwd ? { cwd: prepared.cwd } : {}) }, env);
+    if (xeroInvoice && (typeof result?.invoiceID !== 'string' || result.invoiceID.toLowerCase() !== invoiceId.toLowerCase())) {
+      throw new Error('Xero did not confirm the requested invoice.');
+    }
+    if (output) {
+      if (result.savedTo !== output || typeof result.contentType !== 'string'
+          || result.contentType.split(';', 1)[0].trim().toLowerCase() !== 'application/pdf'
+          || !Number.isSafeInteger(result.bytes) || result.bytes < 5) {
+        throw new Error('Xero did not return a valid invoice PDF receipt.');
+      }
+      result = { ok: true, data: { saved_path: 'invoice.pdf', size_bytes: result.bytes, content_type: 'application/pdf' } };
+    } else if (xeroInvoice && result.available !== false
+        && (result.available !== true || typeof result.onlineInvoiceUrl !== 'string' || !/^https:\/\//i.test(result.onlineInvoiceUrl))) {
+      throw new Error('Xero did not return a valid online invoice result.');
+    }
     return {
       action: inspection.action,
       risk: effectiveRisk,
-      result: await runOfficial(invocation, { ...options, signal, timeoutMs, ...(prepared.cwd ? { cwd: prepared.cwd } : {}) }, env),
+      result,
     };
   } finally {
     clearTimeout(timer);

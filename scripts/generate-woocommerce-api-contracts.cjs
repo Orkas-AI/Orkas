@@ -5,6 +5,10 @@
 const fs=require('node:fs'),path=require('node:path');
 const evidence=JSON.parse(fs.readFileSync(path.join(__dirname,'../test/fixtures/connectors/official-contracts/woocommerce-20261001.json'),'utf8'));
 const limits={R:100,W:25,H:10,D:10},methods={};
+const refundResource='orders/{order_id}/refunds';
+const productResource='products',variationResource='products/{product_id}/variations';
+const positiveId={type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER};
+const refundLineId={anyOf:[positiveId,{type:'string',pattern:'^[1-9][0-9]{0,15}$'}]};
 const object=()=>({type:'object',properties:{},required:[],additionalProperties:false});
 const dynamic=value=>value&&typeof value==='object'&&(Object.hasOwn(value,'$php')||Object.values(value).some(dynamic));
 function convert(raw,limit,top=false){
@@ -40,6 +44,40 @@ function bodyFor(row,limit,create){
   if(row.resource==='shipping/zones/{zone_id}/methods'){
     body.properties.settings={type:'object',additionalProperties:{anyOf:[{type:['string','number','boolean','null']},{type:'array',items:{type:['string','number']},maxItems:limit},{type:'object',properties:{width:{type:'integer'},height:{type:'integer'},crop:{type:'boolean'}},additionalProperties:false}]}};
     if(create){body.properties.method_id={type:'string',minLength:1,maxLength:200};body.required.push('method_id');}
+  }
+  // These input contracts are distinct from the published read-only refund
+  // response fields. WooCommerce's refund controller consumes them on create.
+  if(row.resource===refundResource&&row.method==='POST'){
+    body.properties.line_items={
+      type:'array',minItems:1,maxItems:limit,items:{
+        type:'object',required:['id'],additionalProperties:false,
+        properties:{
+          id:refundLineId,quantity:positiveId,refund_total:{type:'number',minimum:0},
+          refund_tax:{type:'array',maxItems:limit,items:{
+            type:'object',required:['id','refund_total'],additionalProperties:false,
+            properties:{id:refundLineId,refund_total:{type:'number',minimum:0}},
+          }},
+        },
+      },
+    };
+  }
+  if([productResource,variationResource].includes(row.resource)&&!row.path.endsWith('/duplicate')){
+    Object.assign(body.properties,{
+      mpn:{type:'string',maxLength:256},
+      customs_commodity_code:{type:['string','null'],maxLength:64},
+      customs_country_of_origin:{type:['string','null'],pattern:'^(?:[A-Z]{2})?$'},
+      customs_description:{type:['string','null'],maxLength:35},
+      cost_of_goods_sold:{
+        type:'object',additionalProperties:false,minProperties:1,
+        properties:{
+          values:{type:'array',maxItems:limit,items:{
+            type:'object',required:['defined_value'],additionalProperties:false,
+            properties:{defined_value:{type:'number'}},
+          }},
+          ...(row.resource===variationResource?{defined_value_is_additive:{type:'boolean'}}:{}),
+        },
+      },
+    });
   }
   body.required=[...new Set(body.required)];return body;
 }
