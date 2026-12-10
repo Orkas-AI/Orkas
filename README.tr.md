@@ -4,7 +4,7 @@
 
 Orkas, açık kaynaklı (MIT), yerel öncelikli, çok ajanlı bir masaüstü uygulamasıdır; ekip olarak çalışan bir yapay zekâ asistanıdır. **Commander**'a ne istediğinizi söyleyin: pek çok görevi kendi başına tamamlar; daha büyük işlerde ise adımları planlar ve uzman ajanları, zaten kullandığınız kodlama ve kişisel ajanlarla — **Claude Code, Codex, OpenCode, OpenClaw ve Hermes-Agent** — birlikte bu iş üzerinde çalışmak üzere devreye sokar.
 
-Orkas, yalnızca tek bir isteme yanıt vermek için değil, bir projeyi ilerletmek için tasarlandı. Bir **proje** hedefi, kuralları, belleği ve dosyaları barındırır; böylece her yeni sohbet, bir öncekinin kaldığı yerden devam eder. **Yapılacaklar** işi insanlar ve ajanlar arasında paylaştırır, **Otomatik ilerleme** ekibin sıradaki yapılacak işi kendiliğinden üstlenmesini sağlar, **zamanlanmış otomasyonlar** ise rutin işleri saatlik, günlük, haftalık veya aylık olarak tekrarlar. Tüm verileriniz bilgisayarınızda kalır ve tamamlanan işler incelemeniz için size geri gelir; böylece işletmenizin süregelen işlerini gönül rahatlığıyla Orkas'a emanet edebilirsiniz.
+Orkas, yalnızca tek bir isteme yanıt vermek için değil, bir projeyi ilerletmek için tasarlandı. Bir **proje** hedefi, kuralları, belleği ve dosyaları barındırır; böylece her yeni sohbet, bir öncekinin kaldığı yerden devam eder. **Yapılacaklar** işi insanlar ve ajanlar arasında paylaştırır, **Otomatik ilerleme** ekibin sıradaki yapılacak işi kendiliğinden üstlenmesini sağlar, **zamanlanmış otomasyonlar** ise rutin işleri saatlik, günlük, haftalık veya aylık olarak tekrarlar. Verileriniz, senkronize etmeyi veya paylaşmayı siz seçmedikçe bilgisayarınızda kalır ve tamamlanan işler incelemeniz için size geri gelir; böylece işletmenizin süregelen işlerini gönül rahatlığıyla Orkas'a emanet edebilirsiniz.
 
 **[⬇ Orkas'ı macOS ve Windows için indirin](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — ücretsizdir ve yerleşik Orkas modeli için 500 kredi içerir; yani başlamak için API anahtarına ihtiyacınız yok. Kendi anahtarlarınızı mı tercih edersiniz? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao veya yerel, OpenAI uyumlu bir uç nokta.
 
@@ -85,7 +85,7 @@ Tek bir görev iyi bir başlangıçtır. Orkas ise süregelen işler için tasar
 - **Zamanlanmış otomasyonlar** — herhangi bir görevi saatlik, günlük, haftalık veya aylık çalıştırın. Orkas bilgisayarınızda çalışır. v1.9'dan itibaren her otomasyon, bilgisayar uyandığında veya Orkas başladığında, son 12 saat içinde kaçırdığı en son çalıştırmayı telafi eder.
 - **Bağlayıcılar** — Gmail, Google Calendar, Sheets ve Drive, Notion, Slack, Shopify, Stripe ve çok daha fazlası. Orkas varsayılan olarak herhangi bir şeyi göndermeden, yayınlamadan veya silmeden önce size sorar.
 - **Uygulamalar** — bir araç tarif edin; Orkas onu masaüstü uygulamasının içinde yerel bir uygulama olarak oluşturur. Paketlenmiş uygulamada, ücretli planlarla bu uygulamayı herkese açık bağlantısı olan bir web uygulaması olarak da yayınlayabilirsiniz.
-- **Paylaşılan projeler** *(paketlenmiş uygulama)* — bir ekip arkadaşınızı veya sanal asistanınızı davet edin ve her yapılacak işi bir kişiye ya da bir ajana atayın.
+- **Paylaşılan projeler ve görevler** *(paketlenmiş uygulama)* — bir ekip arkadaşınızı veya sanal asistanınızı davet edin, her yapılacak işi bir kişiye ya da bir ajana atayın ve ekip arkadaşlarınızı bir göreve ekleyin; böylece herkes aynı ileti dizisinde kendi ajanlarıyla çalışır.
 
 > [!NOTE]
 > Paylaşılan projeler, bulut senkronizasyonu ve web uygulaması yayınlama yalnızca paketlenmiş uygulamada vardır; açık kaynaklı sürüm bunları henüz desteklemiyor. Bunları kullanmak için **[Orkas'ı macOS ve Windows için indirin](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (ücretsiz, başlangıç için 500 kredi ile).
@@ -257,13 +257,22 @@ Kaynak koddan derlenen sürüm, yerel bir model uç noktasıyla tamamen çevrimd
 Hayır. Orkas bilgisayarınızda çalışır; bu yüzden Otomatik ilerleme ve otomasyonlar için bilgisayarın uyanık ve Orkas'ın çalışıyor olması gerekir. v1.9'dan itibaren her otomasyon, bilgisayar uyandığında veya Orkas başladığında, son 12 saat içinde kaçırdığı en son çalıştırmayı telafi eder.
 
 **Uygulama oluşturup yayınlayabilir miyim?**
-Evet. Orkas içinde çalışan yerel uygulamalar ücretsizdir. Bir web uygulamasını herkese açık bir bağlantıda yayınlamak için ücretli plan gerekir (Lite 5, Pro 8, Max 15 uygulama) ve yayınlanan web uygulamaları Orkas içinde kullanılabilen tüm yetenekleri içermez.
+Evet. Orkas içinde çalışan yerel uygulamalar ücretsizdir. Bir web uygulamasını herkese açık bir bağlantıda yayınlamak için ücretli plan gerekir (her planda en fazla 50 uygulama) ve yayınlanan web uygulamaları Orkas içinde kullanılabilen tüm yetenekleri içermez.
 
 **Orkas hesabına ihtiyacım var mı?**
 Paketlenmiş masaüstü uygulaması, ilk kez başlattığınızda oturum açmanızı ister. Bu depodaki kaynak kod sürümünde hiçbir hesap katmanı yoktur; doğrudan uygulamayı açar.
 
 **Orkas, Claude Code'u ve diğer CLI ajanlarını yönetebilir mi?**
 Evet. Orkas beş harici CLI ajanını yerel alt süreçler olarak yönetebilir: kodlama ajanları Claude Code, Codex ve OpenCode ile kişisel ajanlar OpenClaw ve Hermes-Agent. Ayrıca HyperFrames gibi açık kaynaklı projeleri de sisteme dahil edebilir; hepsi aynı sohbetten yönetilir.
+
+**İki kişi aynı yapay zekâ görevi üzerinde birlikte çalışabilir mi ya da Claude Code'u birlikte kullanabilir mi?**
+Claude Code ve Codex, iki kişinin tek bir oturumu yönetmesine izin vermez: paylaşım bağlantıları salt okunurdur, bu yüzden herkes kendi oturumunu çalıştırır. Orkas'ın paketlenmiş uygulamasında ekip arkadaşınızı paylaşılan bir projedeki bir göreve ekleyin; ikiniz de aynı ileti dizisine yazar, dosya ekler ve ajanları @ ile anarsınız. Her kişinin ajanları, kendi Claude Code, Codex, OpenClaw veya Hermes-Agent'ı da dahil olmak üzere, o kişinin bilgisayarında, o kişinin hesabı, anahtarları veya kredileriyle çalışır ve önce görevdeki son konuşmaları okur; böylece ekip arkadaşınızın ve onun ajanlarının zaten yaptıklarını devralır. Görevler, siz birini ekleyene kadar size özel kalır. [Claude Code oturumunu ekibinizle paylaşma →](https://orkas.ai/blog/share-claude-code-session/?lang=tr&source=gh-orkas)
+
+**Hesabımı paylaşmadan bir yapay zekâ sohbetini ekip arkadaşımla nasıl paylaşırım?**
+Giriş bilgilerinizi paylaşmayın. Herkes paketlenmiş uygulamada kendi ücretsiz Orkas hesabıyla oturum açar. Ekip arkadaşınızı paylaşılan bir projeye davet edin, ardından göreve ekleyin: tüm konuşmayı ve paylaşılan dosyalarını görür, konuşmayı kendi ajanlarıyla sürdürür. Ücretsiz bir hesap, her birinde en fazla 5 kişi olacak şekilde en fazla 5 proje paylaşabilir.
+
+**Birkaç kişi OpenClaw veya Hermes-Agent'ı birlikte kullanabilir mi?**
+İkisi de bir Telegram, Discord veya Slack grubunda izin verilen birden fazla kişiden istek alabilir; ancak izin verilen herkes ajanın araçlarını, anahtarlarını ve belleğini paylaşır ve iki proje de kişilerin birbirinden ayrı tutulması gerektiğinde kişi başına bir ajan önerir. Orkas'ta herkes kendi OpenClaw veya Hermes-Agent'ını kendi bilgisayarında çalıştırır; paylaşılan görev, kişilerin ve ajanlarının buluştuğu yerdir. Kimse başka bir üyenin ajanını çalıştıramaz veya anahtarlarını kullanamaz; yalnızca göreve gönderilen mesajlar ve dosyalar paylaşılır. [OpenClaw ve Hermes için çok kullanıcılı kurulum →](https://orkas.ai/blog/openclaw-multi-user/?lang=tr&source=gh-orkas)
 
 **Orkas'ın Claude Code / Codex / CrewAI / LangChain'den farkı nedir?**
 Claude Code ve Codex kodlama ajanlarıdır; Orkas ikisini de ekibinin üyeleri olarak çalıştırır, böylece aralarında seçim yapmak zorunda kalmazsınız. CrewAI ve LangChain ise kod odaklı framework'lerdir. Orkas; bir Commander'ın uzman ajanlardan oluşan bir ekibi ve sizin CLI ajanlarınızı herhangi bir model sağlayıcısıyla koordine ettiği, verileri ve anahtarları yerelde tutan açık kaynaklı bir masaüstü uygulamasıdır. [Tüm karşılaştırmalara](https://orkas.ai/compare/?source=gh-orkas) bakın.

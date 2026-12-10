@@ -4,7 +4,7 @@
 
 O Orkas é uma aplicação multiagente para computador, de código aberto (MIT), que dá prioridade ao funcionamento local: um assistente de IA que trabalha como uma equipa. Diga ao **Commander** aquilo de que precisa: conclui muitas tarefas sozinho e, para trabalhos maiores, planeia os passos e chama agentes especialistas, juntamente com os agentes de programação e pessoais que já utiliza (**Claude Code, Codex, OpenCode, OpenClaw e Hermes-Agent**), para trabalharem em conjunto.
 
-O Orkas foi concebido para manter um projeto a avançar, e não apenas para responder a um pedido. Um **projeto** reúne o objetivo, as regras, a memória e os ficheiros, para que cada nova conversa retome o trabalho onde a anterior o deixou. A lista **A fazer** divide o trabalho entre pessoas e agentes, o **Avanço automático** permite que a equipa assuma por si só a tarefa seguinte e as **automações agendadas** repetem o trabalho de rotina de hora a hora, diariamente, semanalmente ou mensalmente. Todos os seus dados ficam no seu computador e o trabalho concluído regressa às suas mãos para revisão; assim, pode confiar ao Orkas o trabalho contínuo do seu negócio.
+O Orkas foi concebido para manter um projeto a avançar, e não apenas para responder a um pedido. Um **projeto** reúne o objetivo, as regras, a memória e os ficheiros, para que cada nova conversa retome o trabalho onde a anterior o deixou. A lista **A fazer** divide o trabalho entre pessoas e agentes, o **Avanço automático** permite que a equipa assuma por si só a tarefa seguinte e as **automações agendadas** repetem o trabalho de rotina de hora a hora, diariamente, semanalmente ou mensalmente. Os seus dados ficam no seu computador, a menos que opte por sincronizá-los ou partilhá-los, e o trabalho concluído regressa às suas mãos para revisão; assim, pode confiar ao Orkas o trabalho contínuo do seu negócio.
 
 **[⬇ Transferir o Orkas para macOS e Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — gratuito, com 500 créditos para o modelo integrado do Orkas, pelo que não precisa de uma chave de API para começar. Prefere utilizar as suas próprias chaves? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, ou um endpoint local compatível com OpenAI.
 
@@ -85,7 +85,7 @@ Uma tarefa é um bom começo. O Orkas foi concebido para o trabalho que continua
 - **Automações agendadas** — execute qualquer tarefa de hora a hora, diariamente, semanalmente ou mensalmente. O Orkas é executado no seu computador. A partir da v1.9, quando o computador sai do modo de suspensão ou o Orkas é iniciado, cada automação recupera a execução em falta mais recente das últimas 12 horas.
 - **Conectores** — Gmail, Google Calendar, Sheets e Drive, Notion, Slack, Shopify, Stripe e muitos outros. Por predefinição, o Orkas pede confirmação antes de enviar, publicar ou eliminar o que quer que seja.
 - **Aplicações** — descreva uma ferramenta e o Orkas cria-a como aplicação local dentro da aplicação para computador. Na aplicação instalável, os planos pagos também permitem publicá-la como aplicação web com uma ligação pública.
-- **Projetos partilhados** *(aplicação instalável)* — convide um colega de equipa ou um assistente virtual e atribua cada tarefa a uma pessoa ou a um agente.
+- **Projetos e tarefas partilhados** *(aplicação instalável)* — convide um colega de equipa ou um assistente virtual, atribua cada tarefa a uma pessoa ou a um agente e adicione colegas a uma tarefa para que cada um trabalhe com os seus próprios agentes na mesma conversa.
 
 > [!NOTE]
 > Os projetos partilhados, a sincronização na nuvem e a publicação de aplicações web só estão disponíveis na aplicação instalável; a versão de código aberto ainda não os suporta. Para os utilizar, **[transfira o Orkas para macOS e Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (gratuito, com 500 créditos para começar).
@@ -257,13 +257,22 @@ A versão do código-fonte pode funcionar totalmente sem ligação à Internet c
 Não — o Orkas é executado no seu computador, pelo que o Avanço automático e as automações precisam do computador ligado e ativo e do Orkas em execução. A partir da v1.9, quando o computador sai do modo de suspensão ou o Orkas é iniciado, cada automação recupera a execução em falta mais recente das últimas 12 horas.
 
 **Posso criar e publicar aplicações?**
-Sim. As aplicações locais executadas dentro do Orkas são gratuitas. Publicar uma aplicação web numa ligação pública requer um plano pago (Lite 5, Pro 8, Max 15 aplicações) e as aplicações web publicadas não incluem todas as capacidades disponíveis dentro do Orkas.
+Sim. As aplicações locais executadas dentro do Orkas são gratuitas. Publicar uma aplicação web numa ligação pública requer um plano pago (até 50 aplicações em todos os planos) e as aplicações web publicadas não incluem todas as capacidades disponíveis dentro do Orkas.
 
 **Preciso de uma conta Orkas?**
 A aplicação para computador instalável pede-lhe que inicie sessão quando a abre pela primeira vez. A versão do código-fonte deste repositório não tem qualquer camada de contas — arranca diretamente na aplicação.
 
 **O Orkas consegue controlar o Claude Code e outros agentes de CLI?**
 Sim. O Orkas pode controlar cinco agentes de CLI externos como subprocessos locais — os agentes de programação Claude Code, Codex e OpenCode, além dos agentes pessoais OpenClaw e Hermes-Agent — e integrar projetos de código aberto como o HyperFrames, tudo dirigido a partir da mesma conversa.
+
+**Duas pessoas podem trabalhar na mesma tarefa de IA ou usar o Claude Code em conjunto?**
+O Claude Code e o Codex não permitem que duas pessoas conduzam a mesma sessão: as ligações de partilha são só de leitura, pelo que cada pessoa executa a sua própria sessão. Na aplicação instalável do Orkas, adicione um colega a uma tarefa de um projeto partilhado: ambos escrevem na mesma conversa, anexam ficheiros e mencionam agentes com @. Os agentes de cada pessoa, incluindo o próprio Claude Code, Codex, OpenClaw ou Hermes-Agent, são executados no computador dessa pessoa, com o início de sessão, as chaves ou os créditos dela, e leem primeiro a conversa recente da tarefa, pelo que retomam o que o seu colega e os agentes dele já fizeram. As tarefas são privadas até adicionar alguém. [Como partilhar uma sessão do Claude Code com a sua equipa →](https://orkas.ai/blog/share-claude-code-session/?lang=pt-pt&source=gh-orkas)
+
+**Como partilho uma conversa de IA com um colega sem partilhar a minha conta?**
+Não partilhe os dados de acesso. Cada pessoa inicia sessão na aplicação instalável com a sua própria conta Orkas gratuita. Convide o seu colega para um projeto partilhado e depois adicione-o à tarefa: ele vê a conversa completa e os ficheiros partilhados nela, e pode continuá-la com os próprios agentes. Uma conta gratuita pode partilhar até 5 projetos, com até 5 pessoas em cada um.
+
+**Várias pessoas podem usar o OpenClaw ou o Hermes-Agent em conjunto?**
+Ambos podem aceitar pedidos de várias pessoas autorizadas num grupo do Telegram, Discord ou Slack, mas todas as pessoas autorizadas partilham as ferramentas, as chaves e a memória do agente, e ambos os projetos recomendam um agente por pessoa quando é preciso manter os utilizadores separados. No Orkas, cada pessoa executa o seu próprio OpenClaw ou Hermes-Agent no seu próprio computador, e uma tarefa partilhada é o ponto de encontro entre as pessoas e os respetivos agentes. Ninguém pode executar o agente de outro membro nem usar as chaves dele; só se partilham as mensagens e os ficheiros publicados na tarefa. [OpenClaw e Hermes multiutilizador →](https://orkas.ai/blog/openclaw-multi-user/?lang=pt-pt&source=gh-orkas)
 
 **Em que é que o Orkas é diferente do Claude Code / Codex / CrewAI / LangChain?**
 O Claude Code e o Codex são agentes de programação — o Orkas executa ambos como membros da própria equipa, pelo que não tem de escolher entre eles; o CrewAI e o LangChain são frameworks centradas no código. O Orkas é uma aplicação de código aberto para computador em que um Commander coordena uma equipa de agentes especialistas e os seus agentes de CLI, com qualquer fornecedor de modelos, e mantém os dados e as chaves localmente. Consulte as [comparações completas](https://orkas.ai/compare/?source=gh-orkas).

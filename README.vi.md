@@ -4,7 +4,7 @@
 
 Orkas là ứng dụng desktop đa tác tử mã nguồn mở (MIT), ưu tiên cục bộ — một trợ lý AI làm việc như một đội. Hãy cho **Commander** biết bạn cần gì: Commander tự hoàn thành nhiều tác vụ, còn với công việc lớn hơn, Commander lên kế hoạch các bước và huy động các tác tử chuyên môn cùng với các tác tử lập trình và tác tử cá nhân mà bạn đang dùng — **Claude Code, Codex, OpenCode, OpenClaw và Hermes-Agent** — để cùng nhau thực hiện.
 
-Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ không chỉ trả lời một câu lệnh. Một **dự án** lưu giữ mục tiêu, quy tắc, bộ nhớ và tệp, nên mỗi cuộc trò chuyện mới đều tiếp tục từ chỗ cuộc trò chuyện trước dừng lại. Danh sách **Cần làm** chia việc giữa con người và tác tử, **Tự động tiến hành** cho phép đội tự nhận việc cần làm tiếp theo, và **tự động hóa theo lịch** lặp lại công việc thường kỳ theo giờ, ngày, tuần hoặc tháng. Mọi dữ liệu của bạn đều nằm trên máy tính của bạn, và công việc hoàn tất sẽ được gửi lại để bạn xem xét — nhờ đó bạn có thể yên tâm giao cho Orkas những công việc thường xuyên của doanh nghiệp mình.
+Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ không chỉ trả lời một câu lệnh. Một **dự án** lưu giữ mục tiêu, quy tắc, bộ nhớ và tệp, nên mỗi cuộc trò chuyện mới đều tiếp tục từ chỗ cuộc trò chuyện trước dừng lại. Danh sách **Cần làm** chia việc giữa con người và tác tử, **Tự động tiến hành** cho phép đội tự nhận việc cần làm tiếp theo, và **tự động hóa theo lịch** lặp lại công việc thường kỳ theo giờ, ngày, tuần hoặc tháng. Dữ liệu của bạn vẫn nằm trên máy tính của bạn trừ khi bạn chọn đồng bộ hoặc chia sẻ, và công việc hoàn tất sẽ được gửi lại để bạn xem xét — nhờ đó bạn có thể yên tâm giao cho Orkas những công việc thường xuyên của doanh nghiệp mình.
 
 **[⬇ Tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — miễn phí, kèm 500 tín dụng cho mô hình Orkas tích hợp sẵn, nên bạn không cần khóa API để bắt đầu. Muốn dùng khóa của riêng bạn? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, hoặc một endpoint cục bộ tương thích OpenAI.
 
@@ -85,7 +85,7 @@ Một tác vụ là khởi đầu tốt. Orkas được xây dựng cho những 
 - **Tự động hóa theo lịch** — chạy bất kỳ tác vụ nào theo giờ, ngày, tuần hoặc tháng. Orkas chạy trên máy tính của bạn. Từ v1.9, khi máy tính thoát chế độ ngủ hoặc Orkas khởi động, mỗi tự động hóa sẽ chạy bù lần chạy bị lỡ gần nhất trong vòng 12 giờ qua.
 - **Trình kết nối** — Gmail, Google Calendar, Sheets và Drive, Notion, Slack, Shopify, Stripe và nhiều dịch vụ khác. Theo mặc định, Orkas sẽ hỏi bạn trước khi gửi, đăng hoặc xóa bất cứ thứ gì.
 - **Ứng dụng** — mô tả một công cụ và Orkas sẽ xây dựng nó thành một ứng dụng cục bộ ngay trong ứng dụng desktop. Trong bản cài đặt, các gói trả phí còn có thể xuất bản nó thành ứng dụng web với liên kết công khai.
-- **Dự án dùng chung** *(bản cài đặt)* — mời đồng đội hoặc trợ lý ảo (VA), và giao từng việc cần làm cho một người hoặc một tác tử.
+- **Dự án và tác vụ dùng chung** *(bản cài đặt)* — mời đồng đội hoặc trợ lý ảo (VA), giao từng việc cần làm cho một người hoặc một tác tử, và thêm đồng đội vào một tác vụ để mỗi người làm việc cùng các tác tử của riêng mình trong cùng một luồng trò chuyện.
 
 > [!NOTE]
 > Dự án dùng chung, đồng bộ đám mây và xuất bản ứng dụng web chỉ có trong bản cài đặt — bản mã nguồn mở chưa hỗ trợ các tính năng này. Để sử dụng, hãy **[tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (miễn phí, kèm 500 tín dụng để bắt đầu).
@@ -257,13 +257,22 @@ Bản chạy từ mã nguồn có thể chạy hoàn toàn ngoại tuyến với
 Không — Orkas chạy trên máy tính của bạn, nên Tự động tiến hành và tự động hóa cần máy tính đang bật, không ở chế độ ngủ và Orkas đang chạy. Từ v1.9, khi máy tính thoát chế độ ngủ hoặc Orkas khởi động, mỗi tự động hóa sẽ chạy bù lần chạy bị lỡ gần nhất trong vòng 12 giờ qua.
 
 **Tôi có thể xây dựng và xuất bản ứng dụng không?**
-Có. Ứng dụng cục bộ chạy bên trong Orkas là miễn phí. Xuất bản ứng dụng web ra một liên kết công khai cần gói trả phí (Lite 5, Pro 8, Max 15 ứng dụng), và ứng dụng web đã xuất bản không có đủ mọi khả năng sẵn có bên trong Orkas.
+Có. Ứng dụng cục bộ chạy bên trong Orkas là miễn phí. Xuất bản ứng dụng web ra một liên kết công khai cần gói trả phí (tối đa 50 ứng dụng ở mọi gói), và ứng dụng web đã xuất bản không có đủ mọi khả năng sẵn có bên trong Orkas.
 
 **Tôi có cần tài khoản Orkas không?**
 Ứng dụng desktop dạng bản cài đặt sẽ yêu cầu bạn đăng nhập khi khởi chạy lần đầu. Bản chạy từ mã nguồn trong kho này hoàn toàn không có lớp tài khoản — ứng dụng khởi động thẳng vào giao diện chính.
 
 **Orkas có thể điều khiển Claude Code và các tác tử CLI khác không?**
 Có. Orkas có thể điều khiển năm tác tử CLI bên ngoài dưới dạng tiến trình con cục bộ — các tác tử lập trình Claude Code, Codex và OpenCode, cùng các tác tử cá nhân OpenClaw và Hermes-Agent — và tích hợp các dự án mã nguồn mở như HyperFrames, tất cả đều được điều khiển từ cùng một cuộc trò chuyện.
+
+**Hai người có thể cùng làm một tác vụ AI hoặc cùng dùng Claude Code không?**
+Claude Code và Codex không cho hai người cùng điều khiển một phiên: liên kết chia sẻ của chúng ở chế độ chỉ đọc, nên mỗi người phải chạy phiên của riêng mình. Trong bản cài đặt Orkas, hãy thêm đồng đội vào một tác vụ trong dự án dùng chung, rồi cả hai sẽ viết trong cùng một luồng trò chuyện, đính kèm tệp và gọi tác tử bằng @. Tác tử của mỗi người, kể cả Claude Code, Codex, OpenClaw hay Hermes-Agent của riêng họ, chạy trên máy tính của chính người đó, bằng thông tin đăng nhập, khóa hoặc tín dụng của người đó, và trước tiên sẽ đọc phần trò chuyện gần đây của tác vụ, nên có thể tiếp nối những gì đồng đội của bạn và tác tử của họ đã làm. Tác vụ vẫn ở chế độ riêng tư cho đến khi bạn thêm ai đó. [Cách chia sẻ phiên Claude Code với nhóm →](https://orkas.ai/blog/share-claude-code-session/?lang=vi&source=gh-orkas)
+
+**Làm sao chia sẻ cuộc trò chuyện AI với đồng nghiệp mà không phải dùng chung tài khoản?**
+Đừng dùng chung thông tin đăng nhập. Mỗi người đăng nhập bản cài đặt bằng tài khoản Orkas miễn phí của riêng mình. Mời đồng đội vào dự án dùng chung, rồi thêm họ vào tác vụ: họ sẽ thấy toàn bộ cuộc trò chuyện cùng các tệp được chia sẻ trong đó, và tiếp tục bằng tác tử của riêng họ. Tài khoản miễn phí có thể chia sẻ tối đa 5 dự án, mỗi dự án tối đa 5 người.
+
+**Nhiều người có thể dùng chung OpenClaw hoặc Hermes-Agent không?**
+Cả hai đều có thể nhận yêu cầu từ nhiều người được cho phép trong một nhóm Telegram, Discord hoặc Slack, nhưng mọi người được cho phép đều dùng chung công cụ, khóa và bộ nhớ của tác tử, và cả hai dự án đều khuyên mỗi người một tác tử khi cần tách biệt người dùng với nhau. Trong Orkas, mỗi người chạy OpenClaw hoặc Hermes-Agent của riêng mình trên máy tính của mình, và tác vụ dùng chung là nơi mọi người cùng tác tử của họ gặp nhau. Không ai có thể chạy tác tử của thành viên khác hay dùng khóa của họ; chỉ tin nhắn và tệp được đăng trong tác vụ mới được chia sẻ. [Thiết lập OpenClaw và Hermes cho nhiều người dùng →](https://orkas.ai/blog/openclaw-multi-user/?lang=vi&source=gh-orkas)
 
 **Orkas khác gì so với Claude Code / Codex / CrewAI / LangChain?**
 Claude Code và Codex là các tác tử lập trình — Orkas chạy cả hai như thành viên trong đội của mình, nên bạn không phải chọn một trong hai; CrewAI và LangChain là các framework lấy mã làm trọng tâm. Orkas là ứng dụng desktop mã nguồn mở, nơi Commander điều phối một đội tác tử chuyên môn cùng các tác tử CLI của bạn, với bất kỳ nhà cung cấp mô hình nào, và giữ dữ liệu cùng khóa ở máy cục bộ. Xem [các so sánh đầy đủ](https://orkas.ai/compare/?source=gh-orkas).

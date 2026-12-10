@@ -4,7 +4,7 @@
 
 Orkas adalah aplikasi desktop multi-agen sumber terbuka (MIT) yang mengutamakan lokal — asisten AI yang bekerja sebagai tim. Sampaikan kebutuhan Anda kepada **Komandan** (Commander): ia menyelesaikan banyak tugas sendiri, dan untuk pekerjaan yang lebih besar ia menyusun langkah-langkahnya lalu melibatkan agen spesialis bersama agen pemrograman dan agen pribadi yang sudah Anda gunakan — **Claude Code, Codex, OpenCode, OpenClaw, dan Hermes-Agent** — untuk mengerjakannya bersama-sama.
 
-Orkas dibuat untuk menjaga proyek terus berjalan, bukan sekadar menjawab satu prompt. Sebuah **proyek** menyimpan tujuan, aturan, memori, dan file, sehingga setiap percakapan baru melanjutkan dari titik terakhir percakapan sebelumnya. Daftar **Yang harus dilakukan** membagi pekerjaan antara manusia dan agen, **Kemajuan otomatis** membuat tim mengambil tugas berikutnya dengan sendirinya, dan **otomatisasi terjadwal** mengulang pekerjaan rutin setiap jam, hari, minggu, atau bulan. Semua data Anda tetap berada di komputer Anda, dan pekerjaan yang sudah selesai dikembalikan untuk Anda tinjau — sehingga Anda dapat memercayakan pekerjaan berkelanjutan bisnis Anda kepada Orkas.
+Orkas dibuat untuk menjaga proyek terus berjalan, bukan sekadar menjawab satu prompt. Sebuah **proyek** menyimpan tujuan, aturan, memori, dan file, sehingga setiap percakapan baru melanjutkan dari titik terakhir percakapan sebelumnya. Daftar **Yang harus dilakukan** membagi pekerjaan antara manusia dan agen, **Kemajuan otomatis** membuat tim mengambil tugas berikutnya dengan sendirinya, dan **otomatisasi terjadwal** mengulang pekerjaan rutin setiap jam, hari, minggu, atau bulan. Data Anda tetap berada di komputer Anda kecuali Anda memilih untuk menyinkronkan atau membagikannya, dan pekerjaan yang sudah selesai dikembalikan untuk Anda tinjau — sehingga Anda dapat memercayakan pekerjaan berkelanjutan bisnis Anda kepada Orkas.
 
 **[⬇ Unduh Orkas untuk macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — gratis, dengan 500 kredit untuk model Orkas bawaan, jadi Anda tidak memerlukan kunci API untuk memulai. Lebih suka memakai kunci sendiri? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, atau endpoint lokal yang kompatibel dengan OpenAI.
 
@@ -85,7 +85,7 @@ Satu tugas adalah awal yang baik. Orkas dibuat untuk pekerjaan yang terus berlan
 - **Otomatisasi terjadwal** — jalankan tugas apa pun setiap jam, hari, minggu, atau bulan. Orkas berjalan di komputer Anda. Mulai v1.9, saat komputer aktif kembali atau Orkas dijalankan, setiap otomatisasi akan menjalankan satu jadwal terlewat yang paling baru, asalkan terlewat dalam 12 jam terakhir.
 - **Konektor** — Gmail, Google Calendar, Sheets dan Drive, Notion, Slack, Shopify, Stripe, dan banyak lagi. Secara default, Orkas meminta persetujuan Anda sebelum mengirim, memposting, atau menghapus apa pun.
 - **Aplikasi** — jelaskan alat yang Anda butuhkan, dan Orkas akan membuatnya sebagai aplikasi lokal di dalam aplikasi desktop. Di aplikasi siap instal, paket berbayar juga dapat menerbitkannya sebagai aplikasi web dengan tautan publik.
-- **Proyek bersama** *(aplikasi siap instal)* — undang rekan tim atau asisten virtual (VA), lalu serahkan setiap tugas kepada seseorang atau agen.
+- **Proyek dan tugas bersama** *(aplikasi siap instal)* — undang rekan tim atau asisten virtual (VA), serahkan setiap tugas kepada seseorang atau agen, dan tambahkan rekan tim ke sebuah tugas agar setiap orang bekerja dengan agennya sendiri di utas yang sama.
 
 > [!NOTE]
 > Proyek bersama, sinkronisasi cloud, dan penerbitan aplikasi web hanya tersedia di aplikasi siap instal — versi sumber terbuka belum mendukungnya. Untuk menggunakannya, **[unduh Orkas untuk macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (gratis, dengan 500 kredit untuk memulai).
@@ -257,13 +257,22 @@ Versi kode sumber dapat berjalan sepenuhnya offline dengan endpoint model lokal.
 Tidak — Orkas berjalan di komputer Anda, jadi Kemajuan otomatis dan otomatisasi memerlukan komputer yang menyala dan tidak dalam mode tidur, serta Orkas yang sedang berjalan. Mulai v1.9, saat komputer aktif kembali atau Orkas dijalankan, setiap otomatisasi akan menjalankan satu jadwal terlewat yang paling baru, asalkan terlewat dalam 12 jam terakhir.
 
 **Bisakah saya membuat dan menerbitkan aplikasi?**
-Bisa. Aplikasi lokal yang berjalan di dalam Orkas gratis. Menerbitkan aplikasi web ke tautan publik memerlukan paket berbayar (Lite 5, Pro 8, Max 15 aplikasi), dan aplikasi web yang diterbitkan tidak mencakup semua kemampuan yang tersedia di dalam Orkas.
+Bisa. Aplikasi lokal yang berjalan di dalam Orkas gratis. Menerbitkan aplikasi web ke tautan publik memerlukan paket berbayar (hingga 50 aplikasi di setiap paket), dan aplikasi web yang diterbitkan tidak mencakup semua kemampuan yang tersedia di dalam Orkas.
 
 **Apakah saya memerlukan akun Orkas?**
 Aplikasi desktop siap instal meminta Anda masuk saat pertama kali dijalankan. Versi kode sumber di repositori ini sama sekali tidak memiliki lapisan akun — aplikasi langsung terbuka saat dijalankan.
 
 **Bisakah Orkas mengendalikan Claude Code dan agen CLI lainnya?**
 Bisa. Orkas dapat mengendalikan lima agen CLI eksternal sebagai subproses lokal — agen pemrograman Claude Code, Codex, dan OpenCode, ditambah agen pribadi OpenClaw dan Hermes-Agent — serta mengintegrasikan proyek sumber terbuka seperti HyperFrames, semuanya diarahkan dari obrolan yang sama.
+
+**Bisakah dua orang mengerjakan tugas AI yang sama, atau memakai Claude Code bersama?**
+Claude Code dan Codex tidak memungkinkan dua orang mengendalikan satu sesi: tautan berbaginya hanya-baca, jadi setiap orang menjalankan sesinya sendiri. Di aplikasi siap instal Orkas, tambahkan rekan tim ke sebuah tugas di proyek bersama, lalu Anda berdua bisa menulis di utas yang sama, melampirkan file, dan menyebut agen dengan @. Agen milik setiap orang, termasuk Claude Code, Codex, OpenClaw, atau Hermes-Agent miliknya sendiri, berjalan di komputer orang itu dengan login, kunci, atau kredit milik orang itu, dan lebih dulu membaca percakapan terbaru di tugas tersebut, sehingga bisa melanjutkan apa yang sudah dikerjakan rekan tim Anda dan agennya. Tugas tetap privat sampai Anda menambahkan seseorang. [Cara berbagi sesi Claude Code dengan tim →](https://orkas.ai/blog/share-claude-code-session/?lang=id&source=gh-orkas)
+
+**Bagaimana cara membagikan obrolan AI ke rekan kerja tanpa berbagi akun?**
+Jangan berbagi login. Setiap orang masuk ke aplikasi siap instal dengan akun Orkas gratis miliknya sendiri. Undang rekan Anda ke proyek bersama, lalu tambahkan ia ke tugas tersebut: ia bisa melihat seluruh percakapan beserta file yang dibagikan di dalamnya, lalu melanjutkannya dengan agennya sendiri. Akun gratis dapat membagikan hingga 5 proyek, masing-masing dengan hingga 5 orang.
+
+**Bisakah beberapa orang memakai OpenClaw atau Hermes-Agent bersama-sama?**
+Keduanya bisa menerima permintaan dari beberapa orang yang diizinkan di grup Telegram, Discord, atau Slack, tetapi semua orang yang diizinkan berbagi alat, kunci, dan memori agen yang sama, dan kedua proyek menyarankan satu agen untuk satu orang jika orang-orang perlu dipisahkan satu sama lain. Di Orkas, setiap orang menjalankan OpenClaw atau Hermes-Agent miliknya sendiri di komputernya sendiri, dan tugas bersama menjadi tempat orang-orang dan agen mereka bertemu. Tidak ada yang bisa menjalankan agen milik anggota lain atau memakai kuncinya; yang dibagikan hanya pesan dan file yang diposting di tugas tersebut. [Menyiapkan OpenClaw dan Hermes untuk banyak pengguna →](https://orkas.ai/blog/openclaw-multi-user/?lang=id&source=gh-orkas)
 
 **Apa bedanya Orkas dengan Claude Code / Codex / CrewAI / LangChain?**
 Claude Code dan Codex adalah agen pemrograman — Orkas menjalankan keduanya sebagai anggota timnya, jadi Anda tidak perlu memilih salah satunya; CrewAI dan LangChain adalah framework yang mengutamakan kode. Orkas adalah aplikasi desktop sumber terbuka tempat Komandan mengoordinasikan tim agen spesialis dan agen CLI Anda, dengan penyedia model apa pun, serta menyimpan data dan kunci secara lokal. Lihat [perbandingan lengkap](https://orkas.ai/compare/?source=gh-orkas).

@@ -259,7 +259,7 @@ The source build can run fully offline against a local model endpoint. The packa
 No — Orkas runs on your computer, so Auto-advance and automations need the computer awake and Orkas running. From v1.9, each automation catches up its most recent missed run within 12 hours when the computer wakes or Orkas starts.
 
 **Can I build and publish apps?**
-Yes. Local apps that run inside Orkas are free. Publishing a web app to a public link needs a paid plan (Lite 5, Pro 8, Max 15 apps), and published web apps don't include every capability available inside Orkas.
+Yes. Local apps that run inside Orkas are free. Publishing a web app to a public link needs a paid plan (up to 50 apps on every plan), and published web apps don't include every capability available inside Orkas.
 
 **Do I need an Orkas account?**
 The packaged desktop app asks you to sign in when you first launch it. The source build in this repository has no account layer at all — it boots straight into the app.

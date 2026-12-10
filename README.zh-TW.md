@@ -4,7 +4,7 @@
 
 Orkas 是一個開源（MIT）、本地優先的多智能體桌面應用，也是一支協同工作的 AI 助手團隊。把要做的事告訴**指揮官**（Commander）：許多任務它自己就能完成；遇到更大的工作，它會拆分步驟，調動專業智能體，以及你已在使用的程式設計與個人智能體——**Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent**——一起協作完成。
 
-Orkas 為持續推進的專案而設計，而不只是回答一次提問。**專案**彙集目標、規則、記憶和檔案，每次新對話都能接著上次繼續；**待辦事項**把工作分給人和智能體；**Auto-advance**（自動推進）讓團隊自己接手下一項待辦事項；**定時自動化**按小時、每天、每週或每月重複例行工作。所有資料都儲存在你的電腦上，完成的成果交回給你稽核——生意上需要持續推進的事，可以放心交給 Orkas。
+Orkas 為持續推進的專案而設計，而不只是回答一次提問。**專案**彙集目標、規則、記憶和檔案，每次新對話都能接著上次繼續；**待辦事項**把工作分給人和智能體；**Auto-advance**（自動推進）讓團隊自己接手下一項待辦事項；**定時自動化**按小時、每天、每週或每月重複例行工作。除非你選擇同步或共享，資料都儲存在你的電腦上，完成的成果交回給你稽核——生意上需要持續推進的事，可以放心交給 Orkas。
 
 **[⬇ 下載 Orkas：macOS 與 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** —— 免費使用，內建 Orkas 模型贈送 500 積分，開始使用無需 API Key。也可以用自己的 Key：Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao，或接入本地 OpenAI 相容模型端點。
 
@@ -85,7 +85,7 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **定時自動化** —— 按小時、每天、每週或每月執行任務。Orkas 在你的電腦上執行；從 1.9 起，電腦喚醒或應用啟動後，每個自動化會補跑 12 小時內最近一次錯過的任務。
 - **聯結器** —— 接入 Gmail、Google Calendar、Sheets、Drive、Notion、Slack、Shopify、Stripe 等服務。預設情況下，Orkas 會在傳送、發帖或刪除前詢問你。
 - **應用** —— 描述你需要的工具，Orkas 就能將它做成桌面應用內的本地應用；在安裝版中，付費會員還可以將其釋出為帶公開連結的網頁應用。
-- **共享專案**（安裝版）—— 邀請同事或虛擬助理加入，將每條待辦事項分配給人或智能體。
+- **共享專案和任務**（安裝版）—— 邀請同事或虛擬助理加入，將每條待辦事項分配給人或智能體；也可以把同事加進同一個任務，每個人帶著自己的智能體在同一個對話裡推進。
 
 > [!NOTE]
 > 共享專案、雲同步和網頁應用釋出目前只在安裝版中提供，開源版暫不支援。需要這些功能，可以 **[下載 Orkas：macOS 與 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)**（免費，贈送 500 積分）。
@@ -255,13 +255,22 @@ Orkas 是開源（MIT）、本地優先的多智能體桌面應用。指揮官�
 不會。Auto-advance 和定時自動化需要電腦保持喚醒，且 Orkas 正在執行。從 1.9 起，電腦喚醒或應用啟動後，每個自動化會補跑 12 小時內最近一次錯過的任務。
 
 **能做應用和釋出應用嗎？**
-可以。在 Orkas 內執行的本地應用免費。將網頁應用釋出為公開連結需要付費會員，Lite、Pro、Max 分別可釋出 5、8、15 個；公開網頁應用不包含 Orkas 桌面應用內的全部能力。
+可以。在 Orkas 內執行的本地應用免費。將網頁應用釋出為公開連結需要付費會員（每個方案最多都能釋出 50 個）；公開網頁應用不包含 Orkas 桌面應用內的全部能力。
 
 **需要 Orkas 帳號嗎？**
 安裝版首次啟動時需要登入。本倉庫的原始碼版沒有帳號模組，啟動後直接進入應用。
 
 **能驅動 Claude Code 等 CLI 智能體嗎？**
 可以。Orkas 能將五個外部 CLI 智能體作為本地子程序執行：Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent；也可接入 HyperFrames 等開源工具，在同一個對話中協調工作。
+
+**兩個人可以在同一個 AI 任務裡一起協作嗎？可以一起用 Claude Code 嗎？**
+Claude Code 和 Codex 本身不支援兩個人操作同一個工作階段：它們的分享連結是唯讀的，每個人只能執行自己的工作階段。在 Orkas 安裝版裡，把同事加進共享專案中的某個任務，你們就能在同一個對話裡發訊息、附上檔案、@智能體。每個人的智能體（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人電腦上執行，使用本人的登入、Key 或積分；開始工作前會先讀這個任務最近的對話，所以能接上同事和同事的智能體已經做過的事。任務預設為私人，加人之後才會共享。[如何與團隊共享 Claude Code 工作階段 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh-tw&source=gh-orkas)
+
+**如何把 AI 對話分享給同事，又不用共用帳號？**
+不要共用帳號密碼。每個人用自己的免費 Orkas 帳號登入安裝版；你把對方邀請進共享專案，再把對方加進任務。對方能看到完整對話和共享的檔案，並用自己的智能體接著做。免費帳號最多可以共享 5 個專案，每個專案最多 5 人。
+
+**OpenClaw、Hermes-Agent 可以多人一起用嗎？**
+兩者都能加進 Telegram、Discord 或 Slack 群組，接受多位被允許的人的請求；但所有被允許的人都共用這個智能體的工具、Key 和記憶，兩個專案的官方建議都是：需要彼此隔開時，一人一個智能體。在 Orkas 裡，每個人在自己電腦上執行自己的 OpenClaw 或 Hermes-Agent，共享任務就是大家和各自智能體會合的地方。誰都不能執行其他成員的智能體、使用他們的 Key；共享的只有發到任務裡的訊息和檔案。[OpenClaw 和 Hermes 多人使用設定 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh-tw&source=gh-orkas)
 
 **和 Claude Code、Codex、CrewAI、LangChain 有什麼不同？**
 Claude Code 和 Codex 是程式設計智能體，Orkas 可以把它們都作為團隊成員來執行，不必二選一；CrewAI 和 LangChain 是程式碼優先的框架。Orkas 是開源桌面應用，由指揮官協調專業智能體與 CLI 智能體，可選擇不同模型服務商，資料與 Key 預設儲存在本地。[檢視完整對比](https://orkas.ai/compare/?source=gh-orkas)。
