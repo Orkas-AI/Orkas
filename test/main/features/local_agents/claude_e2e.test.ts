@@ -1172,6 +1172,140 @@ process.stdin.on('data', (buf) => {
     }
   });
 
+  /** Replays stream-json phases from a fake CLI, one phase every 120ms, and
+   *  returns every event the backend emitted. Each phase is a list of records. */
+  async function runClaudePhases(phases: unknown[][]): Promise<any[]> {
+    const lines = phases.map(phase => phase.map(record => JSON.stringify(record)));
+    const fake = writeNodeExecutable(tmpDir, 'claude', `
+const phases = ${JSON.stringify(lines)};
+let started = false;
+const w = (line) => process.stdout.write(line + '\\n');
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('data', (buf) => {
+  if (String(buf).includes('"interrupt"')) process.exit(0);
+  if (started) return;
+  started = true;
+  phases.forEach((phase, index) => setTimeout(() => phase.forEach(w), index * 120));
+});
+`);
+    const events: any[] = [];
+    let pid = 0;
+    try {
+      await claudeBackend.run({
+        binPath: fake,
+        prompt: 'review the change',
+        cwd: tmpDir,
+        signal: new AbortController().signal,
+        onEvent: event => {
+          events.push(event);
+          if (event.type === 'process-info') pid = Number(event.pid);
+        },
+        onBackgroundRun: () => {},
+        timeoutMs: 10_000,
+      });
+    } finally {
+      if (pid > 0) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
+      }
+    }
+    return events;
+  }
+
+  const init = { type: 'system', subtype: 'init', session_id: 'sess-await', cwd: '/x' };
+  const say = (text: string, parent?: string) => ({
+    type: 'assistant',
+    ...(parent ? { parent_tool_use_id: parent } : {}),
+    message: { content: [{ type: 'text', text }] },
+  });
+  const call = (id: string, name: string, parent?: string) => ({
+    type: 'assistant',
+    ...(parent ? { parent_tool_use_id: parent } : {}),
+    message: { content: [{ type: 'tool_use', id, name, input: { run_in_background: true } }] },
+  });
+  const started = (taskId: string, toolUseId?: string) => ({
+    type: 'system', subtype: 'task_started', task_id: taskId, task_type: 'local_agent',
+    description: taskId, ...(toolUseId ? { tool_use_id: toolUseId } : {}),
+  });
+  const finished = (taskId: string) => ({
+    type: 'system', subtype: 'task_notification', task_id: taskId, status: 'completed', summary: `${taskId} done`,
+  });
+  const result = (text: string) => ({
+    type: 'result', subtype: 'success', result: text, total_cost_usd: 0, duration_ms: 1,
+  });
+  const boundariesOf = (events: any[]) => events.filter(event => (
+    event.type === 'status' && event.resultBoundary === true));
+  const resultIndexes = (events: any[]) => events
+    .map((event, index) => (event.type === 'status' && event.status === 'result' ? index : -1))
+    .filter(index => index >= 0);
+
+  /** 2026-12-10: every "still waiting for the reviewers" line Claude wrote at
+   *  a result was marked as a completed reply and joined into the body. Text
+   *  written while a task the main thread launched is live is a waiting note. */
+  itPosix('does not mark waiting notes while main-thread tasks are live', async () => {
+    const events = await runClaudePhases([
+      [init, call('call-a', 'Agent'), call('call-b', 'Agent'),
+        started('agent-a', 'call-a'), started('agent-b', 'call-b'),
+        say('Waiting for both reviewers.'), result('Waiting for both reviewers.')],
+      [finished('agent-a'), say('Reviewer A is back; waiting for B.'),
+        result('Reviewer A is back; waiting for B.')],
+      [finished('agent-b'), say('Final review: two bugs.'), result('Final review: two bugs.')],
+    ]);
+
+    expect(resultIndexes(events)).toHaveLength(3);
+    expect(boundariesOf(events)).toHaveLength(0);
+    // The run still waits in the background after each waiting note.
+    expect(events.filter(event => event.type === 'status' && event.status === 'background-running'))
+      .toHaveLength(2);
+    expect(events.at(-1)).toMatchObject({
+      type: 'done',
+      status: 'completed',
+      finalMessageText: 'Final review: two bugs.',
+    });
+  });
+
+  /** 2026-12-02: a subagent reported early while waiting on its own work, the
+   *  main thread wrote its full answer, then the subagent resumed by itself.
+   *  Nothing the main thread launched is live, so that answer stays a reply. */
+  itPosix('marks the answer once only self-resumed tasks remain', async () => {
+    const events = await runClaudePhases([
+      [init, call('call-a', 'Agent'), started('agent-a', 'call-a'),
+        say('Waiting for the researcher.'), result('Waiting for the researcher.')],
+      [finished('agent-a'), say('Full answer with every finding.'), started('agent-a'),
+        result('Full answer with every finding.')],
+      [finished('agent-a'), say('One more source confirmed.'), result('One more source confirmed.')],
+    ]);
+
+    const boundaries = boundariesOf(events);
+    const results = resultIndexes(events);
+    expect(results).toHaveLength(3);
+    expect(boundaries).toHaveLength(1);
+    expect(events.indexOf(boundaries[0])).toBeGreaterThan(results[1]);
+    expect(events.indexOf(boundaries[0])).toBeLessThan(results[2]);
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+  });
+
+  /** A subagent's own background command is not something the main thread
+   *  waits for; old CLIs that omit tool_use_id keep the earlier behaviour. */
+  itPosix('marks the answer when live tasks were not launched by the main thread', async () => {
+    const subagentTask = await runClaudePhases([
+      [init, call('call-a', 'Agent'), started('agent-a', 'call-a'),
+        call('sub-bash', 'Bash', 'call-a'), started('bash-1', 'sub-bash'),
+        say('Build started in the background.', 'call-a'), finished('agent-a'),
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'call-a', content: 'ok' }] } },
+        say('Review done.'), result('Review done.')],
+      [finished('bash-1'), say('The build also passed.'), result('The build also passed.')],
+    ]);
+    expect(boundariesOf(subagentTask)).toHaveLength(1);
+    expect(boundariesOf(subagentTask)[0].taskId).toBe('bash-1');
+
+    const oldCli = await runClaudePhases([
+      [init, call('call-a', 'Agent'), started('agent-a'),
+        say('Main answer.'), result('Main answer.')],
+      [finished('agent-a'), say('Tail.'), result('Tail.')],
+    ]);
+    expect(boundariesOf(oldCli)).toHaveLength(1);
+  });
+
   /** A resumed foreground turn that fails must terminate the still-pending
    *  host turn with one honest failure, not append an out-of-band message. */
   itPosix('keeps a resumed foreground failure on the original turn', async () => {
