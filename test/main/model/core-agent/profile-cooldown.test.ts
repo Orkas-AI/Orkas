@@ -59,6 +59,15 @@ describe('profile-cooldown', () => {
     expect(entry?.cooledUntil).toBeGreaterThan(Date.now());
   });
 
+  it('preserves an active provider wait when another in-flight request returns a later error', () => {
+    markCooldown('p1', 'rate_limit', 'HTTP 503', 3000, true);
+    vi.advanceTimersByTime(500);
+    markCooldown('p1', 'balance', 'HTTP 402');
+    expect(getCooldown('p1')).toMatchObject({ providerWait: true, reason: 'HTTP 503' });
+    vi.advanceTimersByTime(2500);
+    expect(getCooldown('p1')).toBeUndefined();
+  });
+
   it('listCooldowns 按 cooledUntil 升序，跳过已过期', () => {
     markCooldown('p1', 'auth', 'a', 5000);
     markCooldown('p2', 'rate_limit', 'b', 1000);

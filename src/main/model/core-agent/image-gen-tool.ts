@@ -102,6 +102,8 @@ function possibleImageOutputPaths(p: string): string[] {
   return [`${p}.png`, `${p}.jpg`, `${p}.webp`];
 }
 
+const MAX_REFERENCE_IMAGES = 4;
+
 /** Keep every possible provider-selected extension clear of existing output. */
 function unusedImagePath(requestedAbs: string): string {
   const { dir, name, ext } = path.parse(requestedAbs);
@@ -132,7 +134,7 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
         reference_images: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local reference image paths for editing/variations in the same scope as output_path. Up to 4 references total, including reference_image_urls.',
+          description: `Local reference image paths for editing/variations in workspace or attachments. Max ${MAX_REFERENCE_IMAGES} references across paths and URLs combined.`,
         },
         reference_image_urls: {
           type: 'array',
@@ -141,11 +143,11 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
         },
         reference_bindings: {
           type: 'array',
-          description: 'Optional role contract for references. Indices use reference_images first, then reference_image_urls. Use this to distinguish identity, style, composition, structure, content, mask, and edit-source references.',
+          description: 'Reference role contract. Zero-based index, with local images before URLs.',
           items: {
             type: 'object',
             properties: {
-              index: { type: 'number' },
+              index: { type: 'integer', minimum: 0 },
               role: { type: 'string', enum: IMAGE_REFERENCE_ROLES },
               strength: { type: 'number', description: 'Reference influence from 0 to 1.' },
               preserve: { type: 'array', items: { type: 'string' } },
@@ -225,8 +227,9 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
       const referenceImageUrls: string[] = Array.isArray(input.reference_image_urls)
         ? (input.reference_image_urls as unknown[]).map(String).map((s) => s.trim()).filter(Boolean)
         : [];
-      if (referenceImages.length + referenceImageUrls.length > 4) {
-        return parameterError('reference_images: at most 4 entries allowed', ['reference_images'], 'too_big');
+      if (referenceImages.length + referenceImageUrls.length > MAX_REFERENCE_IMAGES) {
+        return parameterError(`At most ${MAX_REFERENCE_IMAGES} reference images across paths and URLs combined.`,
+          ['reference_images', 'reference_image_urls'], 'too_big');
       }
       const refAbs: string[] = [];
       for (const r of referenceImages) {

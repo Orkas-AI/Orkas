@@ -26,6 +26,7 @@ import { isConnectorEnabled, setConnectorEnabled } from '../features/component_e
 import { catalogWithAvailability, isConnectorRuntimeEnabled } from '../features/connectors/availability';
 import { requireConnectorApiKey } from '../features/connectors/api-key';
 import { checkLocalCliPermissions, localCliPermissionRecovery } from '../features/connectors/local-cli';
+import { setWooCommerceManagement, wooCommerceManagementEnabled } from '../features/connectors/local-api';
 
 /**
  * Renderer-safe view of a connector instance. The hydrated `ConnectorInstance`
@@ -47,6 +48,7 @@ interface ClientConnectorInstance {
     | { kind: 'stdio'; summary: string; command?: string; argument_count?: number }
     | { kind: 'streamable-http'; summary: string };
   enabled_subtools: string[] | null;
+  woocommerce_management_enabled?: boolean;
   /** How many tools the last successful list returned. The renderer only needs
    * to know whether a connector ever listed tools; schemas stay in main. */
   tools_count: number;
@@ -99,6 +101,12 @@ function toClientInstance(inst: ConnectorInstance, enabled?: boolean, uid?: stri
     updated_at: inst.updated_at,
   };
   const environment = inst.connection_parameters?.environment;
+  if (uid && inst.id === 'woocommerce' && inst.origin !== 'custom') {
+    const entry = connectors.findCatalogEntry(inst.id);
+    if (entry?.local_api?.provider === 'woocommerce') {
+      out.woocommerce_management_enabled = wooCommerceManagementEnabled(uid, entry, inst.connection_parameters?.store_url);
+    }
+  }
   if (environment === 'sandbox' || environment === 'live') out.connection_environment = environment;
   if (inst.oauth_grant?.account_label) {
     out.oauth_grant = { account_label: inst.oauth_grant.account_label };
@@ -165,7 +173,28 @@ export const invokeHandlers = {
     return { ok: true, enabled: payload.enabled };
   },
 
-  'connectors.start_oauth': async (payload: { catalog_id?: unknown; connection_parameters?: unknown }, ctx: { userId: string }) => {
+  'connectors.set_woocommerce_management': async (
+    payload: { enabled?: unknown; created_at?: unknown },
+    ctx: { userId: string },
+  ) => {
+    if (typeof payload?.enabled !== 'boolean' || typeof payload.created_at !== 'string') {
+      throw new Error('Invalid WooCommerce management preference');
+    }
+    const entry = connectors.findCatalogEntry('woocommerce');
+    const instance = connectors.getInstance(ctx.userId, 'woocommerce');
+    const storeUrl = instance?.connection_parameters?.store_url;
+    if (!entry || !instance || instance.origin === 'custom' || instance.created_at !== payload.created_at
+      || !storeUrl || !isConnectorRuntimeEnabled(instance.id)) {
+      throw new Error('The WooCommerce connection changed; reopen its connector card');
+    }
+    setWooCommerceManagement(ctx.userId, entry, storeUrl, payload.enabled);
+    return { instance: toClientInstance(instance, isConnectorEnabled(ctx.userId, instance.id), ctx.userId) };
+  },
+
+  'connectors.start_oauth': async (
+    payload: { catalog_id?: unknown; connection_parameters?: unknown },
+    ctx: { userId: string },
+  ) => {
     if (typeof payload?.catalog_id !== 'string') throw new Error('invalid catalog_id');
     const entry = connectors.findCatalogEntry(payload.catalog_id);
     if (entry?.auth_mode === 'composio' || entry?.requires_credits) {

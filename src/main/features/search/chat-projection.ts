@@ -1,6 +1,6 @@
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { historyRecordTextParts, historyProcessEntries } from '../chat-history-records';
-import { makeSnippet, type ChatSnippet } from './snippet';
+import { historyProcessEntries } from '../chat-history-records';
+import { chatSearchTextParts, makeSnippet, type ChatSnippet } from './snippet';
 
 const MAX_TEXT_BYTES = 64 * 1024 * 1024;
 const MAX_STORED_BYTES = 16 * 1024 * 1024;
@@ -47,7 +47,7 @@ interface Projection {
  * one entire execution trail would repeat the original foreground bottleneck. */
 export function buildChatProjection(message: any): { text: string; payload?: Buffer } {
   if (!message) return { text: '' };
-  const parts = [...historyRecordTextParts(message, true)].filter(Boolean);
+  const parts = [...chatSearchTextParts(message)].filter(Boolean);
   const text = parts.join('\n');
   // Oversized outputs remain fully indexed and use the source reader.
   if (Buffer.byteLength(text) > MAX_TEXT_BYTES) return { text };

@@ -61,13 +61,16 @@ describe('ContentWriter builtin contract', () => {
     expect(fs.existsSync(path.join(skillDir, 'SKILL.md'))).toBe(true);
   });
 
-  it('uses one writing pipeline with platform craft and calendar/reply extensions', () => {
+  it('uses one writing pipeline with shared guidance for series drafts, calendars and replies', () => {
     const skill = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
     const modes = [...skill.matchAll(/^\| `([^`]+)` \|/gm)].map(match => match[1]);
     expect(modes).toEqual(['plan', 'research', 'draft', 'revise', 'humanize', 'audit', 'adapt', 'calendar', 'respond']);
     const formats = fs.readFileSync(path.join(skillDir, 'references/content-formats.md'), 'utf8');
     const programs = fs.readFileSync(path.join(skillDir, 'references/content-programs.md'), 'utf8');
-    expect(skill).toMatch(/calendar.*respond[\s\S]*references\/content-programs\.md/);
+    expect(skill).toMatch(/content series[^\n]*`calendar`[^\n]*`respond`[^\n]*references\/content-programs\.md/);
+    const series = programs.split(/^## /m).find(section => section.startsWith('Content series\n'));
+    expect(series).toContain('`draft`');
+    expect(series).toMatch(/distinct.*reader/);
     expect(skill).not.toMatch(/Do not use it for social calendars/);
     expect(skill).toMatch(/same brief, evidence policy/);
     for (const platform of ['Xiaohongshu', 'WeChat', 'Zhihu', 'Douyin', 'Kuaishou', 'Bilibili', 'Weibo', 'LinkedIn', 'Instagram', 'TikTok']) {
@@ -75,11 +78,39 @@ describe('ContentWriter builtin contract', () => {
     }
     expect(formats).toContain('complete revised draft');
     expect(formats).toContain('plain text');
+    // Xiaohongshu shows Markdown literally: titles, cover text and copy-ready body stay plain text.
+    expect(formats).toContain('Xiaohongshu does not render Markdown');
+    expect(formats).toMatch(/stay plain text even inside a Markdown file: no `#` heading lines, `\*\*bold\*\*`/);
+    expect(formats).toContain('topic tags such as `#论文解读` stay');
     expect(programs).toContain('a table of topics is not a substitute');
     expect(programs).toContain('low, medium, high, critical');
     expect(programs).toContain('coordinated attack');
     expect(programs).toContain('do not promise refunds');
     expect(programs).toContain('does not authorize scheduling');
+  });
+
+  it('illustrates its own copy while leaving standalone image production out of scope', () => {
+    const spec = JSON.parse(fs.readFileSync(path.join(agentDir, 'agent.json'), 'utf8'));
+    const skill = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
+    const illustrations = fs.readFileSync(path.join(skillDir, 'references/illustrations.md'), 'utf8');
+    expect(spec.tool_list).toContain('media.image');
+    expect(spec.tool_list).not.toContain('media');
+    expect(spec.workflow).toContain('the images placed in them');
+    expect(spec.workflow).toContain("the Skill's illustration reference");
+    expect(spec.description_zh).toMatch(/配图/);
+    expect(spec.description_zh).toMatch(/不单独承接海报/);
+    expect(spec.description_en).toMatch(/Illustrates its own copy/);
+    expect(spec.description_en).toMatch(/does not take standalone posters/);
+    expect(skill).toContain('references/illustrations.md');
+    expect(illustrations).toMatch(/Source figures[\s\S]*Data charts[\s\S]*Generated images/);
+    expect(illustrations).toContain('Never ask an image model to draw data');
+    expect(illustrations).toContain('Make one generation call per planned image');
+    expect(illustrations).toContain('Regenerate only when the user asks');
+    expect(illustrations).toContain('Open every produced image before delivery');
+    // Lead with the image that carries the main claim; phone-legible labels; Xiaohongshu cover first.
+    expect(illustrations).toContain("Start with the image that carries the piece's main claim");
+    expect(illustrations).toContain('about 18 px or larger on a 1080-px-wide card');
+    expect(illustrations).toContain('For Xiaohongshu, image 1 is the cover');
   });
 
   it('keeps the packaged agent and skill identities aligned', () => {
@@ -225,6 +256,10 @@ describe('ContentWriter builtin contract', () => {
     expect(bundle).toContain('skip `manage_execution_plan`');
     expect(bundle).toContain('artifact-first `draft`, `revise`, `humanize`, or `adapt`');
     expect(bundle).toContain('not a plan/status update or completion summary');
+    const delivery = skill.split('## Apply format and delivery rules')[1].split('## Non-negotiable limits')[0];
+    expect(delivery).toMatch(/reader-facing copy.*internal review notes.*outside.*unless explicitly requested/s);
+    expect(delivery).toMatch(/Check the final copy against confirmed facts and explicit exclusions/);
+    expect(skill).toContain('Preserve required disclosures, citations, compliance language, and safety warnings');
     expect(bundle).toContain('before/after durations');
     expect(bundle).toContain('quantified performance or outcome claims');
     expect(bundle).toContain('Replaceable options');
@@ -269,6 +304,16 @@ describe('ContentWriter builtin contract', () => {
     expect(skill).toContain('unfamiliar channel');
     expect(skill).toContain('bounded `current-research`, do not load it');
     expect(formats).toContain('roughly 450–700 Chinese characters');
+    // Articles that introduce or explain are not trimmed to post length; explainers lead with the
+    // source's headline evidence and give numbers reference points; social attribution stays in plain words.
+    expect(formats).toContain('(文章、介绍、解读、分析) is not a short post');
+    expect(formats).toContain('two or three title options of at most 20 characters each');
+    expect(formats).toContain("find the source's own headline evidence");
+    expect(formats).toContain('say where the subject trails as well as where it leads');
+    expect(formats).toContain('attribute in plain words beside the claim');
+    expect(formats).toContain('never\ndrop a limitation the source attaches');
+    expect(bundle).toContain('treat it as a new draft of the whole artifact');
+    expect(skill).toContain('In social copy, a plain-words attribution is the citation');
     expect(formats).toContain('Never ask which publishing platform to use');
     expect(formats).toContain('only when they materially change the artifact');
     expect(formats).toContain('skip `manage_execution_plan`');

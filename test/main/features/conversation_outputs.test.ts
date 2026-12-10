@@ -175,6 +175,19 @@ describe('conversation output merge', () => {
 
     expect(result.truncated).toBe(true);
   });
+
+  it('counts existing unique deliveries when checking the history limit', () => {
+    const files = Array.from({ length: MAX_HISTORY_OUTPUTS }, (_, index) => path.join(ROOT, `deliverable-${index}.md`));
+    const gone = path.join(ROOT, 'removed.md');
+    const result = mergeConversationOutputs({
+      workspace: workspace([]),
+      artifacts: [],
+      producedPaths: [...files, gone, files[0]],
+      statProducedFile: file => file === gone ? null : allPresent(),
+    });
+    expect(result.items.map(item => item.path)).toEqual(files);
+    expect(result.truncated).toBe(false);
+  });
 });
 
 describe('artifact pool listing', () => {

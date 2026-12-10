@@ -61,6 +61,7 @@ const opencodeRunBackend: LocalBackend = {
     let resultError: string | undefined;
     let protocolRecordCount = 0;
     let observedSessionId: string | undefined;
+    let executionObserved = false;
     // Most-recent per-step usage snapshot; step_finish events fire
     // throughout the turn, each carrying the cumulative-so-far. We
     // forward the latest as `done.usage` at termination.
@@ -100,7 +101,11 @@ const opencodeRunBackend: LocalBackend = {
       }
       protocolRecordCount = Math.min(1_000_000, protocolRecordCount + 1);
       const ev = mapOpencodeEvent(obj);
-      if (ev?.captureSessionId) observedSessionId = ev.captureSessionId;
+      executionObserved ||= obj.type === 'step_start' || obj.type === 'text' || obj.type === 'tool_use' || obj.type === 'step_finish';
+      if (executionObserved && !observedSessionId && ev?.captureSessionId) {
+        observedSessionId = ev.captureSessionId;
+        opts.onSessionStarted?.(observedSessionId);
+      }
       const events = ev?.events || (ev?.event ? [ev.event] : []);
       for (const event of events) {
         opts.onEvent(event);

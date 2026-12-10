@@ -1270,6 +1270,14 @@ clientConfig.registerDefault<ServerConnectorCatalogConfig[]>('connectors.catalog
   merge: mergeServerConnectorCatalogConfig,
 });
 
+clientConfig.registerDefault<boolean>('connectors.sharepoint_available', false, {
+  effect: 'immediate',
+});
+
+clientConfig.registerDefault<boolean>('connectors.zoho_available', false, {
+  effect: 'immediate',
+});
+
 clientConfig.registerDefault<boolean>('model.deepseek.enabled', true, {
   effect: 'immediate',
 });
@@ -1343,6 +1351,14 @@ export function getGoogleConnectorsConfig(): GoogleConnectorsConfig {
 
 export function getServerDcrConnectorCatalogConfig(): ServerDcrConnectorConfig[] {
   return mergeServerDcrConnectorsConfig([], clientConfig.get('connectors.dcr_catalog', []));
+}
+
+export function isSharePointConnectorAvailable(): boolean {
+  return clientConfig.get<unknown>('connectors.sharepoint_available', false) === true;
+}
+
+export function isZohoConnectorAvailable(): boolean {
+  return clientConfig.get<unknown>('connectors.zoho_available', false) === true;
 }
 
 export function getServerConnectorCatalogConfig(): ServerConnectorCatalogConfig[] {

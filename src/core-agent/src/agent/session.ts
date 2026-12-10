@@ -6,11 +6,14 @@ import * as path from "node:path";
 import type { ImageContent, Message, MessageContent, Usage } from "../shared/types.js";
 import { STABLE_CACHE_HISTORY_END } from "../shared/types.js";
 import type { ToolObservations, ToolResultImage } from "../tools/base.js";
+import { IMAGE_BLOCK_ESTIMATE_TOKENS, estimateImageContextTokens, imageInputTokenAdjustment, type ImageInputPolicy } from "./image-input-budget.js";
+export { IMAGE_BLOCK_ESTIMATE_TOKENS } from "./image-input-budget.js";
 import {
   appendWorkspaceObservations,
   cloneWorkspaceObservationState,
   emptyWorkspaceObservationState,
   normalizeWorkspaceObservationState,
+  projectDocumentReadProgress,
   projectWorkspaceContext,
   renderToolFileChanges,
   reconcileWorkspaceObservations,
@@ -43,13 +46,6 @@ export {
   type ContextBudget,
 } from "./context-budget.js";
 
-/** Flat per-image estimate. Real cost is dimension-dependent — Anthropic caps
- *  around 1,600 tokens per image and OpenAI high-detail lands nearby — but the
- *  estimator only needs to stop pricing a thousand-token block at zero: the
- *  request-token anchor corrects to provider truth at the next completed call,
- *  overestimating merely compacts a little early, and underestimating is an
- *  overflow. Dimension-aware costing is deliberately not attempted. */
-export const IMAGE_BLOCK_ESTIMATE_TOKENS = 1_600;
 /** Tool images stay in the active-turn projection for this many assistant
  * rounds after their receipt (the newest round always keeps its images), then
  * their bytes are replaced once by a fixed marker so the receipt is stable
@@ -288,6 +284,13 @@ type ToolStepGroup = {
    *  group, and capping the group would let a parallel batch make every one
    *  of its results unretainable while each was small enough to admit. */
   largestResultTokens: number;
+};
+
+type ActiveProcessFootprint = {
+  startIndex: number;
+  messages: Message[];
+  retainedImages: RetainedImageSets;
+  tokens: number;
 };
 
 export type ActiveCheckpointCandidate = {
@@ -1409,7 +1412,12 @@ export class Session {
    * Legacy sessions with no turn tracking keep the old provider view: raw
    * messages verbatim except stale image bytes are stripped.
    */
-  getMessagesForModel(opts?: { turnContext?: string; includeExecutionPlan?: boolean; markStableCacheHistory?: boolean }): Message[] {
+  getMessagesForModel(opts?: {
+    turnContext?: string;
+    includeExecutionPlan?: boolean;
+    markStableCacheHistory?: boolean;
+    workingDir?: string;
+  }): Message[] {
     // `turnContext` is host-provided per-turn ephemeral text (orchestration
     // ledger, datetime, …). It is injected into THIS turn's user message only
     // and is NEVER persisted — see the injection at the active turn below and
@@ -1461,6 +1469,13 @@ export class Session {
         result.push(cloned);
       }
       if (active.checkpointSummary) {
+        const archivedThrough = active.checkpointThroughMessageIndex ?? active.userMessageIndex;
+        const documentProgress = opts?.includeExecutionPlan !== false
+          ? projectDocumentReadProgress(
+              state.workspaceObservations, active.id, visibleToolResultIds(this.messages.slice(archivedThrough + 1)),
+              opts?.workingDir,
+            )
+          : "";
         checkpoint = {
           role: "user",
           content: [{
@@ -1474,7 +1489,8 @@ export class Session {
               "When re-reading is necessary, prefer narrow ranges, grep/search/stat, or the existing artifact path over full-file reads.\n\n" +
               active.checkpointSummary
               + (opts?.includeExecutionPlan !== false && active.continuationContext
-                ? `\n\n[Runtime state captured at checkpoint creation; includes retained recent results below]\n${active.continuationContext}` : ""),
+                ? `\n\n[Runtime state captured at checkpoint creation; includes retained recent results below]\n${active.continuationContext}` : "")
+              + (documentProgress ? `\n\n${documentProgress}` : ""),
             ),
           }, ...archivedAuthoringImages(retained, active.checkpointThroughMessageIndex ?? active.userMessageIndex)],
         };
@@ -1520,8 +1536,8 @@ export class Session {
   }
 
   /** Estimate the token count for the same provider-facing view sent to providers. */
-  estimateModelTokens(): number {
-    return sumMessageTokens(this.getMessagesForModel());
+  estimateModelTokens(includeThinking = false, imagePolicy?: ImageInputPolicy): number {
+    return sumMessageTokens(this.getMessagesForModel(), includeThinking, imagePolicy);
   }
 
   /** Set once per user turn, or tighten when the resolved model gets smaller.
@@ -1635,11 +1651,25 @@ export class Session {
     return this.estimateHistoryTokens() * this.estimatorCalibrationRatio;
   }
 
-  estimateResidentStateTokens(): number {
+  estimateResidentStateTokens(imagePolicy?: ImageInputPolicy): number {
     return Math.max(
       0,
-      this.estimateModelTokens() - this.estimateActiveProcessTokens() - this.estimateHistoryTokens(),
+      this.estimateModelTokens(false, imagePolicy) - this.estimateActiveProcessTokens(false, imagePolicy) - this.estimateHistoryTokens(),
     );
+  }
+
+  estimateRetainedToolImageTokens(imagePolicy?: ImageInputPolicy): number {
+    const active = this.turnState?.activeTurn;
+    if (!active) return 0;
+    const retained = activeAuthoringImages(this.messages, active.userMessageIndex + 1);
+    return retainedToolImageTokens(retained, imagePolicy);
+  }
+
+  estimateActiveUserInputTokens(imagePolicy?: ImageInputPolicy): number {
+    const active = this.turnState?.activeTurn;
+    const user = active ? this.messages[active.userMessageIndex] : undefined;
+    if (!user) return 0;
+    return sumMessageTokens([user], true) + (imagePolicy ? imageInputTokenAdjustment([user], imagePolicy) : 0);
   }
 
   /** Whether this session uses the turn-aware history-window/checkpoint
@@ -1810,9 +1840,14 @@ export class Session {
     return this.estimatorCalibrationRatio;
   }
 
-  estimateActiveProcessTokens(): number {
+  estimateActiveProcessTokens(includeThinking = false, imagePolicy?: ImageInputPolicy): number {
     const active = this.turnState?.activeTurn;
-    if (!active) return 0;
+    return active ? this.activeProcessFootprint(active, includeThinking, imagePolicy).tokens : 0;
+  }
+
+  private activeProcessFootprint(
+    active: ActiveTurnRecord, includeThinking: boolean, imagePolicy?: ImageInputPolicy,
+  ): ActiveProcessFootprint {
     // Mirror the model-facing view (getMessagesForModel): messages already folded
     // into the current-turn checkpoint (index <= checkpointThroughMessageIndex)
     // are represented by the summary, NOT by their raw bytes, so they must not be
@@ -1824,16 +1859,18 @@ export class Session {
     // message so the trigger tracks the live tail that a checkpoint can actually
     // shrink.
     const checkpointThrough = active.checkpointThroughMessageIndex ?? active.userMessageIndex;
-    let total = estimateTextTokens(active.checkpointSummary || "");
+    const startIndex = checkpointThrough + 1;
     const retained = activeAuthoringImages(this.messages, active.userMessageIndex + 1);
     const archived = archivedAuthoringImages(retained, checkpointThrough);
-    if (archived.length) total += sumMessageTokens([{ role: "user", content: archived }]);
-    const roundsAfter = assistantRoundsAfter(this.messages, checkpointThrough + 1);
-    for (let i = checkpointThrough + 1; i < this.messages.length; i++) {
+    const roundsAfter = assistantRoundsAfter(this.messages, startIndex);
+    const messages: Message[] = [];
+    for (let i = startIndex; i < this.messages.length; i++) {
       const raw = this.messages[i];
-      total += sumMessageTokens([elideStaleActiveImages(raw, roundsAfter[i], isPositiveInteger(raw.turnId), retained)]);
+      messages.push(elideStaleActiveImages(raw, roundsAfter[i], isPositiveInteger(raw.turnId), retained));
     }
-    return total;
+    let tokens = estimateTextTokens(active.checkpointSummary || "") + sumMessageTokens(messages, includeThinking, imagePolicy);
+    if (archived.length) tokens += sumMessageTokens([{ role: "user", content: archived }], includeThinking, imagePolicy);
+    return { startIndex, messages, retainedImages: retained, tokens };
   }
 
   /**
@@ -1919,22 +1956,22 @@ export class Session {
     inputTokenBudget?: number,
     maxGroups?: number,
     allowClippedGroup = true,
+    imagePolicy?: ImageInputPolicy,
   ): ActiveCheckpointSelection {
     const limits = budget ?? DEFAULT_CONTEXT_BUDGET;
     const state = this.turnState;
     const active = state?.activeTurn;
     if (!state || !active) return { candidate: null };
 
-    const tokensBefore = this.estimateActiveProcessTokens();
+    const footprint = this.activeProcessFootprint(active, true, imagePolicy);
+    const tokensBefore = Math.max(0, footprint.tokens - retainedToolImageTokens(footprint.retainedImages, imagePolicy));
     // Trigger comparison is calibrated against observed provider truth;
     // everything below (retention, capacity) stays in raw estimator space.
     if (tokensBefore * this.estimatorCalibrationRatio < limits.activeProcessTrigger) {
       return { candidate: null };
     }
 
-    const checkpointThrough = active.checkpointThroughMessageIndex ?? active.userMessageIndex;
-    const groups = this.computeActiveToolStepGroups()
-      .filter((g) => g.endIndex > checkpointThrough);
+    const groups = this.computeActiveToolStepGroups(true, footprint, imagePolicy);
     if (!groups.length) return { candidate: null };
 
     // Always keep the latest call/result group, including all parallel siblings.
@@ -2078,9 +2115,10 @@ export class Session {
     summary: string,
     checkpointThroughMessageIndex: number,
     maxSummaryTokens?: number,
+    imagePolicy?: ImageInputPolicy,
   ): number {
     return this.withActiveCheckpointPreview(summary, checkpointThroughMessageIndex,
-      maxSummaryTokens, () => this.estimateModelTokens());
+      maxSummaryTokens, () => this.estimateModelTokens(true, imagePolicy));
   }
 
   previewActiveCheckpointMessages(
@@ -2779,7 +2817,9 @@ export class Session {
     return result;
   }
 
-  private computeActiveToolStepGroups(): ToolStepGroup[] {
+  private computeActiveToolStepGroups(
+    includeThinking = false, footprint?: ActiveProcessFootprint, imagePolicy?: ImageInputPolicy,
+  ): ToolStepGroup[] {
     const active = this.turnState?.activeTurn;
     if (!active) return [];
     const groups: ToolStepGroup[] = [];
@@ -2816,16 +2856,27 @@ export class Session {
         break;
       }
 
-      const messages = this.messages.slice(i, endIndex + 1);
+      if (footprint && endIndex < footprint.startIndex) {
+        i = endIndex + 1;
+        continue;
+      }
+      // Keep the stored tool protocol and indices for grouping. Charge only
+      // the same projected content used by the active checkpoint trigger.
+      const messages = footprint
+        ? footprint.messages.slice(Math.max(0, i - footprint.startIndex), endIndex + 1 - footprint.startIndex)
+        : this.messages.slice(i, endIndex + 1);
       let largestResultTokens = 0;
+      let retainedTokens = 0;
       for (const message of messages) {
         if (message.role !== "user") continue;
         for (const block of message.content) {
           if (block.type !== "tool_result") continue;
-          largestResultTokens = Math.max(largestResultTokens, sumMessageTokens([{ role: "user", content: [block] }]));
+          const retained = estimateImageSetTokens(footprint?.retainedImages.get(block.toolUseId)?.images ?? [], imagePolicy);
+          retainedTokens += retained;
+          largestResultTokens = Math.max(largestResultTokens, pricedContentTokens(block, imagePolicy) - retained);
         }
       }
-      groups.push({ startIndex: i, endIndex, tokens: sumMessageTokens(messages), largestResultTokens });
+      groups.push({ startIndex: i, endIndex, tokens: sumMessageTokens(messages, includeThinking, imagePolicy) - retainedTokens, largestResultTokens });
       i = endIndex + 1;
     }
     return groups;
@@ -3468,6 +3519,17 @@ function assistantRoundsAfter(messages: readonly Message[], start: number): numb
 
 type RetainedImageSets = ReadonlyMap<string, { index: number; images: ImageContent[] }>;
 
+function estimateImageSetTokens(images: readonly ImageContent[], imagePolicy?: ImageInputPolicy): number {
+  return imagePolicy ? images.reduce((sum, image) => sum + estimateImageContextTokens(image, imagePolicy), 0)
+    : images.length * IMAGE_BLOCK_ESTIMATE_TOKENS;
+}
+
+function retainedToolImageTokens(retained: RetainedImageSets, imagePolicy?: ImageInputPolicy): number {
+  let tokens = 0;
+  for (const set of retained.values()) tokens += estimateImageSetTokens(set.images, imagePolicy);
+  return tokens;
+}
+
 /** The newest whole authoring sets, by tool use id, while their images total at
  * most ACTIVE_TURN_IMAGE_LIMIT; an empty set clears every set before it. Parallel
  * siblings and earlier sources stay beside later captures. Selection is host
@@ -3663,12 +3725,35 @@ function historyWindowTokens(messages: Message[]): number {
 }
 
 /** Shared estimate for whole-session and retained process messages. */
-export function sumMessageTokens(messages: Message[]): number {
+export function sumMessageTokens(messages: Message[], includeThinking = false, imagePolicy?: ImageInputPolicy): number {
   let total = 0;
   for (const msg of messages) {
-    for (const c of msg.content) total += cachedContentTokens(c);
+    for (const c of msg.content) {
+      total += pricedContentTokens(c, imagePolicy);
+      if (includeThinking && c.type === "thinking") total += cachedThinkingTokens(c);
+    }
   }
   return total;
+}
+
+function pricedContentTokens(block: MessageContent, imagePolicy?: ImageInputPolicy): number {
+  const base = cachedContentTokens(block);
+  if (!imagePolicy) return base;
+  if (block.type === "image") return base - IMAGE_BLOCK_ESTIMATE_TOKENS + estimateImageContextTokens(block, imagePolicy);
+  if (block.type === "tool_result" && block.images?.length) {
+    return base - block.images.length * IMAGE_BLOCK_ESTIMATE_TOKENS + estimateImageSetTokens(block.images, imagePolicy);
+  }
+  return base;
+}
+
+const thinkingTokenCache = new WeakMap<MessageContent, { text: string; tokens: number }>();
+
+function cachedThinkingTokens(block: Extract<MessageContent, { type: "thinking" }>): number {
+  const cached = thinkingTokenCache.get(block);
+  if (cached?.text === block.thinking) return cached.tokens;
+  const tokens = estimateTextTokens(block.thinking);
+  thinkingTokenCache.set(block, { text: block.thinking, tokens });
+  return tokens;
 }
 
 function contentTokens(c: MessageContent): number {

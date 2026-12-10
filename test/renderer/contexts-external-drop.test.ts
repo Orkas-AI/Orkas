@@ -777,6 +777,61 @@ describe('Library project switching', () => {
 });
 
 
+describe('Library edit action follows the requested file', () => {
+  function setup() {
+    const context = loadContextsScript();
+    context.uiAlert = vi.fn(async () => {});
+    context.renderCtxTree = vi.fn();
+    context._ctxScrollActiveIntoView = vi.fn();
+    const elements = new Map<string, any>();
+    context.document.getElementById = (id: string) => {
+      if (!elements.has(id)) elements.set(id, { style: {}, textContent: '', scrollTop: 0 });
+      return elements.get(id);
+    };
+    // Keep the real file-open, viewer mount and menu-action path. Stub only
+    // the shared editor controller and the file read response.
+    const edits: string[] = [];
+    context.mountMdViewEdit = ({ source }: any) => ({
+      destroy() {},
+      getSource: () => source,
+      setMode: (mode: string) => { if (mode === 'edit') edits.push(source.rel || source.name); },
+    });
+    context.apiFetch = vi.fn(async () => ({ json: async () => ({ ok: true, content: 'Original' }) }));
+    return { context, edits, active: () => elements.get('contexts-editor-path')?.textContent };
+  }
+
+  it.each(['rejected response', 'read exception'])('does not edit the previous file after a %s and permits retry', async (failure) => {
+    const { context, edits, active } = setup();
+    await context.openCtxFile('A.md');
+    if (failure === 'read exception') context.apiFetch.mockRejectedValueOnce(new Error('read failed'));
+    else context.apiFetch.mockResolvedValueOnce({ json: async () => ({ ok: false }) });
+    await context._runCtxMenuAction('edit', 'file', 'B.md');
+    expect(active()).toBe('A.md');
+    expect(edits).toEqual([]);
+    expect(context.uiAlert).toHaveBeenCalledWith('contexts.read_failed:{}');
+
+    await context._runCtxMenuAction('edit', 'file', 'B.md');
+    expect(active()).toBe('B.md');
+    expect(edits).toEqual(['B.md']);
+    expect(context.apiFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['C.md', 'B.md'])('does not enter editing when a newer open of %s supersedes the edit request', async (latest) => {
+    const { context, edits, active } = setup();
+    await context.openCtxFile('A.md');
+    let finish!: (value: any) => void;
+    const read = new Promise(resolve => { finish = resolve; });
+    context.apiFetch.mockResolvedValueOnce({ json: () => read });
+    const pending = context._runCtxMenuAction('edit', 'file', 'B.md');
+    await context.openCtxFile(latest);
+    finish({ ok: true, content: 'Delayed B' });
+    await pending;
+    expect(active()).toBe(latest);
+    expect(edits).toEqual([]);
+    expect(context.uiAlert).not.toHaveBeenCalled();
+  });
+});
+
 describe('Library unsaved changes before switching projects', () => {
   function setup(save: boolean, saveResult = true) {
     const context = loadContextsScript();

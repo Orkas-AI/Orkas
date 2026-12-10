@@ -118,8 +118,16 @@ async function _loadSdk(): Promise<SdkBundle> {
 /** Preserve HTTP meaning from SDK-owned error classes without parsing provider text.
  * The SDK numeric code remains untouched for its transport fallback decisions. */
 function tagTransportFailure(error: unknown): void {
+  if (error instanceof Error && Object.isExtensible(error)) {
+    try { Object.defineProperty(error, 'orkasMcpFailure', { value: true, configurable: true }); }
+    catch { /* Diagnostic annotation must not replace the original failure. */ }
+  }
   if (!_sdk || !(error instanceof _sdk.StreamableHTTPError || error instanceof _sdk.SseError)) return;
   const status = error.code;
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 && Object.isExtensible(error)) {
+    try { Object.defineProperty(error, 'orkasHttpStatus', { value: status, configurable: true }); }
+    catch { /* Preserve the original transport failure. */ }
+  }
   const diagnosticCode = status === 401 || status === 403 ? 'E_TOOL_CALL_AUTH'
     : status === 429 ? 'E_TOOL_CALL_RATE_LIMIT'
     : status === 408 || status === 504 ? 'E_TOOL_CALL_TIMEOUT'

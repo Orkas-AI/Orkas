@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { Session, toToolDefinition, type AgentTool, type ToolContext } from '#core-agent';
+import { AgentRunner, createConfig, createToolImageAdmission, ProviderRegistry, Session, toToolDefinition, type AgentTool, type ToolContext } from '#core-agent';
 import {
   estimateToolResultTokens,
   capToolResult,
+  capToolResultWithRetry,
   persistToolResult,
   toolResultRefForPath,
   wrapToolWithCap,
@@ -67,6 +68,114 @@ describe('persisted tool-result retrieval', () => {
   });
 
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('defers an oversized image result on its original call and retrieves one exact image without rerunning the producer', async () => {
+    const images = ['0000177000001770', '0000040000000400'].map(dimensions => ({
+      data: Buffer.from(`89504e470d0a1a0a0000000d49484452${dimensions}0806000000`, 'hex').toString('base64'),
+      mediaType: 'image/png',
+    }));
+    let executions = 0;
+    let requests = 0;
+    let deferredRef = '';
+    const producer: AgentTool = {
+      name: 'make_preview', description: 'Produce two fixture images.', inputSchema: { type: 'object', properties: {} },
+      async execute() { executions++; return { content: 'The preview was produced.', images, imageRetention: 'active_turn' }; },
+    };
+    const budget = { model: 'fixture', key: 'fixture', contextWindow: 32_000, maxOutputTokens: 24_000 };
+    const provider = {
+      id: 'fixture', name: 'fixture', contextBudget: () => ({ ...budget, imagePolicy: 'openai-auto-original' as const }),
+      validateAuth: async () => true,
+      complete: async () => { throw new Error('unexpected complete'); },
+      async *stream(params: import('#core-agent').CompletionParams) {
+        const usage = { inputTokens: 1_200, outputTokens: 10, totalTokens: 1_210 };
+        const step = requests++;
+        if (step === 0) {
+          yield { type: 'message_end', stopReason: 'tool_use', model: 'fixture', usage,
+            content: [{ type: 'tool_use', id: 'produce', name: producer.name, input: {} }] } as const;
+          return;
+        }
+        const blocks = params.messages.flatMap(msg => msg.content);
+        const receipt = blocks.find(b => b.type === 'tool_result' && b.toolUseId === 'produce');
+        if (receipt?.type !== 'tool_result') throw new Error('missing original tool result');
+        expect(receipt.content).toContain('The preview was produced.');
+        expect(receipt.images ?? []).toEqual([]);
+        deferredRef = /ref="(image_result\.[a-f0-9]+)"/.exec(receipt.content)?.[1] ?? '';
+        expect(deferredRef).toMatch(/^image_result\.[a-f0-9]{64}$/);
+        if (step === 1) {
+          yield { type: 'message_end', stopReason: 'tool_use', model: 'fixture', usage,
+            content: [{ type: 'tool_use', id: 'retrieve', name: 'tool_result', input: {
+              action: 'read_image', requests: [{ ref: deferredRef, image_index: 2 }],
+            } }] } as const;
+          return;
+        }
+        const reread = blocks.find(b => b.type === 'tool_result' && b.toolUseId === 'retrieve');
+        expect(reread?.type === 'tool_result' && reread.content).toBe(`Image 2 of 2 from ${deferredRef}.`);
+        const imageBlocks = blocks.flatMap(b => b.type === 'tool_result' ? b.images ?? [] : b.type === 'image' ? [b] : []);
+        expect(imageBlocks).toEqual([{ type: 'image', ...images[1] }]);
+        yield { type: 'message_end', stopReason: 'end_turn', model: 'fixture', usage,
+          content: [{ type: 'text', text: 'Reviewed the requested frame.' }] } as const;
+      },
+    };
+    const providers = new ProviderRegistry();
+    providers.registerFactory('fixture', () => provider as import('#core-agent').LLMProvider);
+    const runner = new AgentRunner({ providers, tools: [producer, ...tools], config: createConfig({
+      agent: { defaultProvider: 'fixture', defaultModel: 'fixture', systemPrompt: 'Inspect the preview.', maxToolLoops: 4, maxRetries: 0 },
+      evolution: { enabled: false },
+      models: { catalog: { fixture: { provider: 'fixture', ...budget } } },
+    }), transformToolResult: (name, result, toolCtx) => capToolResultWithRetry(name, result, toolCtx, {
+      toolResultsDir: dir, maxInlineTokens: 10_000,
+    }) });
+
+    const final = await runner.run({ message: 'Review the second frame.' });
+    expect(final.meta.error?.message).toBeUndefined();
+    expect(final.text).toBe('Reviewed the requested frame.');
+    expect(requests).toBe(3);
+    expect(executions).toBe(1);
+    const foreign = createToolResultTools({ toolResultsDir: path.join(dir, 'foreign'), materializeDir,
+      isProgrammaticToolCallContext: () => false })[0];
+    const foreignRead = await foreign.execute({ action: 'read_image', requests: [{ ref: deferredRef, image_index: 1 }] }, ctx);
+    expect(foreignRead.content).toContain('E_RESULT_REF_MISSING');
+    expect(foreignRead.images).toBeUndefined();
+
+    const ledger = { initialTokens: 1228, remainingTokens: 1228,
+      toolImageAdmission: createToolImageAdmission([{ remainingTokens: 1228, policy: 'openai-auto-original' }]) };
+    const constrained = { state: { toolResultInlineLedger: ledger } };
+    const retrieval = { action: 'read_image', requests: [{ ref: deferredRef, image_index: 2 }] };
+    const oversizedSingle = { action: 'read_image', requests: [{ ref: deferredRef, image_index: 1 }] };
+    const knownOriginal = { state: { toolResultInlineLedger: {
+      toolImageAdmission: createToolImageAdmission([{ remainingTokens: 60_000, policy: 'openai-auto-original' }]),
+    } } };
+    const hardLimit = await getTool(tools, 'tool_result').execute(oversizedSingle, knownOriginal);
+    expect(hardLimit.content).toContain('E_RESULT_IMAGE_CAPACITY');
+    expect(hardLimit.images).toBeUndefined();
+    const refused = await getTool(tools, 'tool_result').execute(retrieval, constrained);
+    expect(refused.content).toContain('E_RESULT_IMAGE_CAPACITY');
+    expect(refused.images).toBeUndefined();
+    const storedFiles = await fs.promises.readdir(dir);
+    const completedRead = await getTool(tools, 'tool_result').execute(retrieval, ctx);
+    const refusedAtCommit = await capToolResultWithRetry('tool_result', completedRead, constrained, {
+      toolResultsDir: dir, maxInlineTokens: 10_000,
+    });
+    expect(refusedAtCommit.content).toContain('E_RESULT_IMAGE_CAPACITY');
+    expect(refusedAtCommit.images).toBeUndefined();
+    expect(await fs.promises.readdir(dir)).toEqual(storedFiles);
+  });
+
+  it('restores the exact deferred image before issuing its receipt again', async () => {
+    const result = { content: '', images: [{ data: 'YQ==', mediaType: 'image/png' }] };
+    const limited = { state: { toolResultInlineLedger: { remainingTokens: 0, toolImageAdmission: () => undefined } } };
+    const options = { toolResultsDir: dir, maxInlineTokens: 1000 };
+    const first = await capToolResultWithRetry('make_preview', result, limited, options);
+    const imageRef = first.content.match(/ref="(image_result\.[a-f0-9]{64})"/)?.[1];
+    expect(imageRef).toBeTruthy();
+    await fs.promises.truncate(path.join(dir, imageRef + '.images.json'), 0);
+    const repeated = await capToolResultWithRetry('make_preview', result, limited, options);
+    expect(repeated.content).toEqual(first.content);
+    const read = await getTool(tools, 'tool_result').execute({
+      action: 'read_image', requests: [{ ref: imageRef, image_index: 1 }],
+    }, ctx);
+    expect(read.images).toEqual(result.images);
+  });
 
   it('reports known unused request fields without echoing their values', async () => {
     const result = await getTool(tools, 'tool_result').execute({
@@ -591,13 +700,13 @@ describe('persisted tool-result retrieval', () => {
 
     expect(schema.oneOf).toBeUndefined();
     expect(schema.required).toEqual(['action', 'requests']);
-    expect(schema.properties.action.enum).toEqual(['search', 'query', 'read', 'materialize']);
+    expect(schema.properties.action.enum).toEqual(['search', 'query', 'read', 'materialize', 'read_image']);
     const request = schema.properties.requests.items;
     expect(request).not.toHaveProperty('anyOf');
     expect(request).toMatchObject({ type: 'object', additionalProperties: false, required: ['ref'] });
     expect(Object.keys(request.properties).sort()).toEqual([
       'ref', 'query', 'operation', 'dataset', 'explode', 'field', 'filters',
-      'group_by', 'order', 'limit', 'match', 'count_unit', 'cursor', 'max_tokens',
+      'group_by', 'order', 'limit', 'match', 'count_unit', 'cursor', 'max_tokens', 'image_index',
     ].sort());
     expect(request.properties.operation.enum).toEqual(['count', 'sum', 'average', 'minimum', 'maximum']);
     expect(request.properties.operation.description).toContain('Required for query');
@@ -672,14 +781,60 @@ describe('persisted tool-result retrieval', () => {
     expect(other.files[0].path).not.toBe(first.files[0].path);
     expect(fs.readdirSync(materializeDir)).toHaveLength(2);
 
-    // A copy that no longer matches its source size (an interrupted copy) is
-    // replaced rather than handed back.
+    // A changed copy may contain analysis, so return a separate exact copy.
     const original = fs.readFileSync(first.files[0].path, 'utf8');
-    fs.writeFileSync(first.files[0].path, original.slice(0, 10));
-    const repaired = JSON.parse((await tool.execute({ action: 'materialize', requests: [{ ref }] }, ctx)).content);
-    expect(repaired.files[0].path).toBe(first.files[0].path);
-    expect(fs.readFileSync(repaired.files[0].path, 'utf8')).toBe(original);
+    const analysis = original.slice(0, 10);
+    fs.writeFileSync(first.files[0].path, analysis);
+    const fresh = JSON.parse((await tool.execute({ action: 'materialize', requests: [{ ref }] }, ctx)).content);
+    expect(fresh.files[0].path).not.toBe(first.files[0].path);
+    expect(fs.readFileSync(fresh.files[0].path, 'utf8')).toBe(original);
+    expect(fs.readFileSync(first.files[0].path, 'utf8')).toBe(analysis);
+    expect(fs.readdirSync(materializeDir)).toHaveLength(3);
+
+    // Reuse depends on the saved bytes, even after the first path is removed
+    // and a new tool instance opens the same session directory.
+    fs.unlinkSync(first.files[0].path);
+    const reopened = getTool(createToolResultTools({
+      toolResultsDir: dir, materializeDir, isProgrammaticToolCallContext: () => false,
+    }), 'tool_result');
+    const reused = await reopened.execute({ action: 'materialize', requests: [{ ref }] }, { state: {} });
+    expect(JSON.parse(reused.content).files[0].path).toBe(fresh.files[0].path);
     expect(fs.readdirSync(materializeDir)).toHaveLength(2);
+  });
+
+  it('leaves existing copies intact when a later copy in the same batch fails', async () => {
+    const tool = getTool(tools, 'tool_result');
+    const secondSource = persistToolResult(dir, 'web_search', 'second retained result');
+    const secondRef = toolResultRefForPath(secondSource);
+    const materialize = (...refs: string[]) => tool.execute({
+      action: 'materialize', requests: refs.map(ref => ({ ref })),
+    }, ctx);
+    const initial = JSON.parse((await materialize(ref)).content);
+    const prior = initial.files[0].path;
+    const analysis = 'local analysis notes';
+    fs.writeFileSync(prior, analysis);
+    const before = fs.readdirSync(materializeDir);
+    const nativeCopy = fs.promises.copyFile.bind(fs.promises);
+    const copy = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (source, destination, flags) => {
+      if (path.basename(String(source)) === path.basename(secondSource)) {
+        throw Object.assign(new Error('synthetic copy failure'), { code: 'EIO' });
+      }
+      await nativeCopy(source, destination, flags);
+    });
+    try {
+      const failed = await materialize(ref, secondRef);
+      expect(failed.isError).toBe(true);
+      expect(failed.content).toContain('E_RESULT_MATERIALIZE_WRITE');
+      expect(copy).toHaveBeenCalledTimes(2);
+      expect(fs.readdirSync(materializeDir)).toEqual(before);
+      expect(fs.readFileSync(prior, 'utf8')).toBe(analysis);
+    } finally {
+      copy.mockRestore();
+    }
+    const retry = await materialize(ref, secondRef);
+    expect(retry.isError).toBeFalsy();
+    expect(JSON.parse(retry.content).files).toHaveLength(2);
+    expect(fs.readFileSync(prior, 'utf8')).toBe(analysis);
   });
 
   it('validates every materialize ref before writing any file', async () => {
@@ -704,7 +859,7 @@ describe('persisted tool-result retrieval', () => {
     expect(fs.existsSync(materializeDir)).toBe(false);
   });
 
-  it.each(['edited', 'symlink', 'hardlink'] as const)('refreshes a materialized %s without changing its source or link target', async (kind) => {
+  it.each(['edited', 'symlink', 'hardlink'] as const)('preserves a materialized %s and returns an independent exact copy', async (kind) => {
     const tool = getTool(tools, 'tool_result');
     const originalPath = resolveToolResultRef(dir, ref);
     if (!originalPath.ok) throw new Error(originalPath.message);
@@ -723,16 +878,26 @@ describe('persisted tool-result retrieval', () => {
     const result = await tool.execute({ action: 'materialize', requests: [{ ref }] }, ctx);
     expect(result.isError).toBeFalsy();
     const payload = JSON.parse(result.content);
-    expect(payload.files[0].path).toBe(destination);
-    expect(fs.lstatSync(destination).isSymbolicLink()).toBe(false);
-    expect(fs.lstatSync(destination).nlink).toBe(1);
-    expect(fs.readFileSync(destination)).toEqual(original);
+    const exact = payload.files[0].path;
+    expect(exact).not.toBe(destination);
+    expect(fs.lstatSync(exact).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(exact).nlink).toBe(1);
+    expect(fs.lstatSync(destination).isSymbolicLink()).toBe(kind === 'symlink');
+    if (kind === 'hardlink') expect(fs.lstatSync(destination).nlink).toBe(2);
+    expect(fs.readFileSync(destination)).toEqual(changed);
+    expect(fs.readFileSync(exact)).toEqual(original);
     expect(fs.readFileSync(foreign)).toEqual(changed);
     expect(fs.readFileSync(originalPath.path)).toEqual(original);
   });
 
-  it('publishes one intact working copy for concurrent requests for the same ref', async () => {
+  it.each([false, true])('publishes one intact copy for concurrent requests, with prior edits %s', async (edited) => {
     const tool = getTool(tools, 'tool_result');
+    let prior: string | undefined;
+    if (edited) {
+      const initial = await tool.execute({ action: 'materialize', requests: [{ ref }] }, ctx);
+      prior = JSON.parse(initial.content).files[0].path;
+      fs.writeFileSync(prior!, 'analysis notes');
+    }
     const results = await Promise.all(Array.from({ length: 4 }, () => (
       tool.execute({ action: 'materialize', requests: [{ ref }] }, ctx)
     )));
@@ -742,7 +907,11 @@ describe('persisted tool-result retrieval', () => {
     const original = resolveToolResultRef(dir, ref);
     if (!original.ok) throw new Error(original.message);
     expect(fs.readFileSync(paths[0])).toEqual(fs.readFileSync(original.path));
-    expect(fs.readdirSync(materializeDir)).toHaveLength(1);
+    expect(fs.readdirSync(materializeDir)).toHaveLength(edited ? 2 : 1);
+    if (prior) {
+      expect(paths[0]).not.toBe(prior);
+      expect(fs.readFileSync(prior, 'utf8')).toBe('analysis notes');
+    }
   });
 
   it('returns a sanitized error when the materialize root cannot be created', async () => {
@@ -835,6 +1004,85 @@ describe('persisted tool-result retrieval', () => {
     expect(result.content.length).toBeLessThan(12_000);
   });
 
+  it('keeps the complete source hit and counts only returned matches with 230 tokens left', async () => {
+    const marker = 'needle target';
+    const source = '界'.repeat(800) + marker + '界'.repeat(2_200) + 'needle later' + '界'.repeat(1_000);
+    const sourceRef = toolResultRefForPath(persistToolResult(dir, 'bash', source));
+    const ledger = ctx.state.toolResultReadLedger as { remainingTokens: number; readKeys: Set<string> };
+    ledger.remainingTokens = 230;
+    const result = await getTool(tools, 'tool_result').execute({
+      action: 'search', requests: [{ ref: sourceRef, query: 'needle' }],
+    }, ctx);
+
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('matches="1"');
+    const matches = [...result.content.matchAll(/<match covered="(\d+)-(\d+)">\n([\s\S]*?)\n<\/match>/g)];
+    expect(matches).toHaveLength(1);
+    const [, start, end, excerpt] = matches[0];
+    expect(excerpt).toContain(marker);
+    expect(excerpt).toBe(source.slice(Number(start), Number(end)));
+    expect(estimateToolResultTokens(result.content)).toBeLessThanOrEqual(230);
+    expect(ledger.readKeys.size).toBe(1);
+  });
+
+  it('allows the identical search in the same epoch after a complete hit did not fit', async () => {
+    const marker = '界'.repeat(75);
+    const sourceRef = toolResultRefForPath(persistToolResult(dir, 'bash', 'a'.repeat(800) + marker + 'x'.repeat(800)));
+    const tool = getTool(tools, 'tool_result');
+    const ledger = ctx.state.toolResultReadLedger as { remainingTokens: number; readKeys: Set<string> };
+    ledger.remainingTokens = 230;
+    const request = { action: 'search', requests: [{ ref: sourceRef, query: marker }] };
+    const blocked = await tool.execute(request, ctx);
+
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content).toContain('E_RESULT_READ_BUDGET');
+    expect(blocked.content).toContain('Retry the same query');
+    expect(blocked.content).not.toContain('<match covered=');
+    expect(blocked.observations?.resultRetrievalBatch).toMatchObject({
+      succeeded: 0, failures: [{ index: 0, code: 'E_RESULT_READ_BUDGET' }],
+    });
+    expect(ledger.readKeys.size).toBe(0);
+
+    ledger.remainingTokens = TOOL_RESULT_ROUND_MAX_TOKENS;
+    const retried = await tool.execute(request, ctx);
+    expect(retried.isError).toBeFalsy();
+    expect(retried.content).toContain('matches="1"');
+    expect(/<match covered="[^"]+">\n([\s\S]*?)\n<\/match>/.exec(retried.content)?.[1]).toContain(marker);
+    expect(ledger.readKeys.size).toBe(1);
+    const duplicate = await tool.execute(request, ctx);
+    expect(duplicate.content).toContain('E_RESULT_CHUNK_ALREADY_READ');
+  });
+
+  it('returns a smaller complete hit if the higher ranked hit cannot fit', async () => {
+    const longer = '界'.repeat(75);
+    const source = longer + 'x'.repeat(2_000) + 'needle';
+    const sourceRef = toolResultRefForPath(persistToolResult(dir, 'bash', source));
+    const ledger = ctx.state.toolResultReadLedger as { remainingTokens: number };
+    ledger.remainingTokens = 230;
+    const result = await getTool(tools, 'tool_result').execute({
+      action: 'search', requests: [{ ref: sourceRef, query: longer + ' needle' }],
+    }, ctx);
+
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('matches="1"');
+    const excerpt = /<match covered="[^"]+">\n([\s\S]*?)\n<\/match>/.exec(result.content)?.[1];
+    expect(excerpt).toContain('needle');
+    expect(excerpt).not.toContain(longer);
+    expect(estimateToolResultTokens(result.content)).toBeLessThanOrEqual(230);
+  });
+
+  it('reports a genuine no-match search separately from a budget failure', async () => {
+    const ledger = ctx.state.toolResultReadLedger as { remainingTokens: number; readKeys: Set<string> };
+    ledger.remainingTokens = 230;
+    const result = await getTool(tools, 'tool_result').execute({
+      action: 'search', requests: [{ ref, query: 'absentword' }],
+    }, ctx);
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('matches="0"');
+    expect(result.content).toContain('No matching text found');
+    expect(ledger.readKeys.size).toBe(1);
+  });
+
   it('searches multiple narrow queries in one tool round under the shared budget', async () => {
     const result = await getTool(tools, 'tool_result').execute({
       action: 'search',
@@ -856,8 +1104,8 @@ describe('persisted tool-result retrieval', () => {
     const result = await getTool(tools, 'tool_result').execute({
       action: 'search',
       requests: [
-        { ref, query: 'needle important' },
-        { ref, query: ' IMPORTANT   needle ' },
+        { ref, query: 'needle alpha' },
+        { ref, query: ' ALPHA   needle ' },
       ],
     }, ctx);
 
@@ -1196,6 +1444,56 @@ describe('persisted tool-result retrieval', () => {
     expect(chunk.isError).toBeFalsy();
     expect(chunk.content).toContain('a界needle-after-boundary');
     expect(chunk.content).toContain(`total_chars="${content.length}"`);
+  });
+
+  it.each([
+    ['unchanged casing length', () => '😀' + 'A'.repeat(800)],
+    ['expanded casing length', () => '😀' + 'İ'.repeat(800)],
+    ['context-sensitive casing', () => 'I\u0301 I\u0307 '.repeat(800)],
+    ['a match split across chunks', () => 'İ'.repeat(800) + 'x'.repeat(65_536 - 1_600 - 3)],
+  ])('returns an exact source excerpt and readable cursor with %s', async (_label, makePrefix) => {
+    const marker = 'needle target';
+    const content = makePrefix() + marker + 'x'.repeat(2_000);
+    const sourceRef = toolResultRefForPath(persistToolResult(dir, 'bash', content));
+    const tool = getTool(tools, 'tool_result');
+    const search = await tool.execute({
+      action: 'search', requests: [{ ref: sourceRef, query: 'NEEDLE' }],
+    }, ctx);
+    expect(search.isError).toBeFalsy();
+    expect(search.content).toContain('matches="1"');
+    const match = /<match covered="(\d+)-(\d+)">\n([\s\S]+?)\n<\/match>/.exec(search.content);
+    expect(match).toBeTruthy();
+    const start = Number(match![1]);
+    const end = Number(match![2]);
+    expect(start).toBe(content.indexOf(marker) - 500);
+    expect(match![3]).toContain(marker);
+    expect(match![3]).toBe(content.slice(start, end));
+
+    const read = await tool.execute({
+      action: 'read', requests: [{ ref: sourceRef, cursor: start, max_tokens: 2_000 }],
+    }, ctx);
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain(match![3]);
+  });
+
+  it('keeps the full source overlap when casing contracts at the chunk boundary', async () => {
+    const marker = 'I\u0307needle';
+    const prefix = 'x'.repeat(65_536 - Buffer.byteLength(marker) + 1);
+    const content = prefix + marker + ' target';
+    const sourceRef = toolResultRefForPath(persistToolResult(dir, 'bash', content));
+    const tool = getTool(tools, 'tool_result');
+    const search = await tool.execute({
+      action: 'search', requests: [{ ref: sourceRef, query: marker }],
+    }, ctx);
+    const firstMatch = marker.toLocaleLowerCase().includes('\u0307') ? prefix.length + 2 : prefix.length;
+    const start = firstMatch - 500;
+    expect(search.isError).toBeFalsy();
+    expect(search.content).toContain('matches="1"');
+    expect(search.content).toContain(`<match covered="${start}-${content.length}">\n${content.slice(start)}\n</match>`);
+
+    const read = await tool.execute({ action: 'read', requests: [{ ref: sourceRef, cursor: start }] }, ctx);
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain(content.slice(start));
   });
 
   it('suppresses duplicate reads in the same compaction epoch', async () => {

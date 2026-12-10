@@ -124,6 +124,8 @@ const EMPTY_FRAME_PROBE_WIDTH = 36;
 /** The most Chromium accepts for an offscreen window. */
 const RENDER_OFFSCREEN_FRAME_RATE = 240;
 const LAST_RENDER_FILE = '.last-render.json';
+const RENDER_LOOKUP_MAX_ENTRIES = 128;
+const RENDER_LOOKUP_MAX_RECORD_BYTES = 256 * 1024;
 /** Which scenes a viewer could see right now, however the page hides the others. */
 const SHOWN_SCENES_SCRIPT = `Array.from(document.querySelectorAll('[data-scene-id]')).filter((section) => {
   const style = getComputedStyle(section);
@@ -453,12 +455,24 @@ function quotedFacts(manifestRaw: string, productRaw: string): string {
 }
 
 /** What a change to a video touches: its scenes, its page and the facts it quotes. */
-async function timelineSourceHash(paths: { productionDirAbs: string; videoDirAbs: string }, form: TimelineHashForm = 'facts'): Promise<string> {
+async function readTimelineSource(paths: { productionDirAbs: string; videoDirAbs: string }) {
   const read = async (file: string) => isPathAllowed(file, [paths.productionDirAbs]) ? await readOptionalText(file) ?? '' : '';
   const manifest = await read(path.join(paths.videoDirAbs, 'manifest.json'));
   const page = await read(path.join(paths.videoDirAbs, 'index.html'));
   const product = await read(path.join(paths.productionDirAbs, 'product.json'));
-  return videoTimelineSourceHash({ manifest, page, product }, form);
+  return { manifest, page, product };
+}
+
+const NO_LINKED_PAGE_RESOURCES = crypto.createHash('sha256').update('[]').digest('hex');
+
+async function linkedPageResourceHash(paths: { productionDirAbs: string; videoDirAbs: string }, page: string): Promise<string | null> {
+  const file = path.join(paths.videoDirAbs, 'index.html');
+  if (!isPathAllowed(file, [paths.productionDirAbs])) return null;
+  try {
+    return await videoStudioReferencedVisualAssetSignature(paths.videoDirAbs, page, [paths.videoDirAbs]);
+  } catch {
+    return null;
+  }
 }
 
 /** The existing source fingerprint, also used by bounded read-only delivery notices. */
@@ -472,19 +486,27 @@ export function videoTimelineSourceHash(source: { manifest: string; page: string
 
 /** Whether a recorded hash still describes the timeline, in the form it was recorded in. One in
  *  no form a release wrote counts as changed. */
-async function timelineUnchanged(recorded: unknown, paths: { productionDirAbs: string; videoDirAbs: string }): Promise<boolean> {
+async function timelineUnchanged(recorded: unknown, paths: { productionDirAbs: string; videoDirAbs: string }, linked: unknown): Promise<boolean> {
   if (typeof recorded !== 'string') return false;
   const form = recorded.startsWith(PARSED_SCENES_HASH) ? 'parsed' : recorded.startsWith(QUOTED_FACTS_HASH) ? 'facts' : null;
-  return !!form && recorded === await timelineSourceHash(paths, form);
+  if (!form) return false;
+  const source = await readTimelineSource(paths);
+  if (recorded !== videoTimelineSourceHash(source, form)) return false;
+  const current = await linkedPageResourceHash(paths, source.page);
+  // Old records can still establish freshness when the page has no linked resources.
+  return current !== null && current === (linked === undefined ? NO_LINKED_PAGE_RESOURCES : linked);
 }
 
-/** Whether this file is the video's last render and the timeline has changed since. Bytes
+/** The recorded source if this file is the video's last render and the timeline changed. Bytes
  *  cannot say: the output policy can rewrite the file in place at the end of a turn. A file
  *  from anywhere else, such as one made from the render with ffmpeg, cannot be judged. */
-export async function renderedBeforeLastChange(input: { productionDirAbs: string; videoDirAbs: string; fileAbs: string }): Promise<boolean> {
+export async function outdatedRenderSnapshot(input: {
+  productionDirAbs: string; videoDirAbs: string; fileAbs: string;
+}): Promise<DeliveryTimelineSnapshot | undefined> {
   const record = await readLastRender(input.videoDirAbs);
-  if (typeof record?.output !== 'string' || path.resolve(input.productionDirAbs, record.output) !== path.resolve(input.fileAbs)) return false;
-  return !await timelineUnchanged(record.source_sha256, input);
+  if (typeof record?.output !== 'string' || path.resolve(input.productionDirAbs, record.output) !== path.resolve(input.fileAbs)) return;
+  if (await timelineUnchanged(record.source_sha256, input, record.linked_page_sha256)) return;
+  return { delivered_source_sha256: record.source_sha256, delivered_linked_page_sha256: record.linked_page_sha256 };
 }
 
 /** Verify only the file this timeline's renderer recorded. Standalone edits
@@ -503,9 +525,11 @@ type LastRender = {
   /** The file the last render wrote, and the timeline it showed. */
   output?: string;
   source_sha256?: string;
+  linked_page_sha256?: string | null;
   audio_sources_sha256?: string;
   /** The timeline the latest delivered version shows. */
   delivered_source_sha256?: string;
+  delivered_linked_page_sha256?: string | null;
   /** Null marks a delivery without a timeline render to verify. */
   delivered_audio_sources_sha256?: string | null;
   /** Associates optional turn-end notices with this exact delivered version. Older records omit it. */
@@ -516,6 +540,8 @@ type LastRender = {
   visual_check?: { input_sha256: string | null; review: VideoVisualReview };
   visual_render?: { output_sha256: string; review: VideoVisualReview };
 };
+
+export type DeliveryTimelineSnapshot = Pick<LastRender, 'delivered_source_sha256' | 'delivered_linked_page_sha256' | 'delivered_facts'>;
 
 /** Advisory measurements of sampled page frames, never an approval of the film. */
 export type VideoVisualReview = {
@@ -579,6 +605,42 @@ async function readLastRender(videoDirAbs: string): Promise<LastRender | null> {
   }
 }
 
+/** Recover the timeline only when exactly one render record describes these bytes at this path. */
+export async function findRecordedRender(input: {
+  productionDirAbs: string; fileAbs: string; signal?: AbortSignal;
+}): Promise<{ videoDirAbs: string; sha256: string } | undefined> {
+  const videos = path.join(input.productionDirAbs, 'videos');
+  if (!isPathAllowed(videos, [input.productionDirAbs])) return;
+  const entries = await fs.opendir(videos).catch(() => null);
+  if (!entries) return;
+  const fileAbs = path.resolve(input.fileAbs);
+  let scanned = 0;
+  let sha256: string | undefined;
+  let match: { videoDirAbs: string; sha256: string } | undefined;
+  for await (const entry of entries) {
+    input.signal?.throwIfAborted();
+    // A partial scan cannot establish a unique match.
+    if (++scanned > RENDER_LOOKUP_MAX_ENTRIES) return;
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const videoDirAbs = path.join(videos, entry.name);
+    const recordPath = path.join(videoDirAbs, LAST_RENDER_FILE);
+    if (!isPathAllowed(recordPath, [input.productionDirAbs])) continue;
+    const stat = await fs.lstat(recordPath).catch(() => null);
+    if (!stat?.isFile() || stat.size > RENDER_LOOKUP_MAX_RECORD_BYTES) continue;
+    const record = await readLastRender(videoDirAbs);
+    const recordedSha = record?.visual_render?.output_sha256;
+    if (typeof recordedSha !== 'string' || !/^[a-f0-9]{64}$/.test(recordedSha)
+        || typeof record?.output !== 'string' || path.resolve(input.productionDirAbs, record.output) !== fileAbs) continue;
+    sha256 ??= await sha256OfFileStream(fileAbs, input.signal).catch(() => undefined);
+    input.signal?.throwIfAborted();
+    if (!sha256) return;
+    if (sha256 !== recordedSha) continue;
+    if (match) return;
+    match = { videoDirAbs, sha256 };
+  }
+  return match;
+}
+
 async function updateLastRender(paths: { productionDirAbs: string; videoDirAbs: string }, patch: Partial<LastRender>): Promise<void> {
   const file = path.join(paths.videoDirAbs, LAST_RENDER_FILE);
   if (!isPathAllowed(file, [paths.productionDirAbs])) throw new Error('Video record is outside the production.');
@@ -633,7 +695,7 @@ export async function timelineAheadOfDelivery(
 ): Promise<boolean> {
   const record = await readLastRender(paths.videoDirAbs);
   if (!record?.output && !record?.delivered_source_sha256) return false;
-  if (!await timelineUnchanged(record.delivered_source_sha256, paths)) return true;
+  if (!await timelineUnchanged(record.delivered_source_sha256, paths, record.delivered_linked_page_sha256)) return true;
   const deliveredAudio = record.delivered_audio_sources_sha256;
   if (deliveredAudio === null || deliveredAudio === NO_AUDIO_SOURCES_SHA256 || (deliveredAudio === undefined && !record.output)) return false;
   return await matchingAudioDigest({ ...paths, allowedRoots }, deliveredAudio) === false;
@@ -643,7 +705,10 @@ export async function timelineAheadOfDelivery(
 async function productFactsNow(productionDirAbs: string): Promise<ProductFact[]> {
   const file = path.join(productionDirAbs, 'product.json');
   if (!isPathAllowed(file, [productionDirAbs])) return [];
-  const raw = await readOptionalText(file).catch(() => null);
+  return productFactsFromText(await readOptionalText(file).catch(() => null));
+}
+
+function productFactsFromText(raw: string | null): ProductFact[] {
   if (!raw) return [];
   try {
     const { facts } = JSON.parse(raw) as { facts?: unknown };
@@ -651,6 +716,15 @@ async function productFactsNow(productionDirAbs: string): Promise<ProductFact[]>
   } catch {
     return [];
   }
+}
+
+export async function snapshotTimelineForDelivery(paths: { productionDirAbs: string; videoDirAbs: string }): Promise<DeliveryTimelineSnapshot> {
+  const source = await readTimelineSource(paths);
+  return {
+    delivered_source_sha256: videoTimelineSourceHash(source, 'parsed'),
+    delivered_linked_page_sha256: await linkedPageResourceHash(paths, source.page),
+    delivered_facts: productFactsFromText(source.product),
+  };
 }
 
 function factsOf(value: unknown): ProductFact[] {
@@ -668,20 +742,24 @@ export async function noteTimelineBeforeChange(paths: { productionDirAbs: string
   const factsNoted = Array.isArray(record?.delivered_facts);
   if (delivered && factsNoted) return;
   await updateLastRender(paths, {
-    ...(delivered ? {} : { delivered_source_sha256: await timelineSourceHash(paths, 'parsed') }),
-    ...(factsNoted ? {} : { delivered_facts: await productFactsNow(paths.productionDirAbs) }),
+    ...(delivered ? { delivered_facts: await productFactsNow(paths.productionDirAbs) } : await snapshotTimelineForDelivery(paths)),
+    ...(factsNoted ? { delivered_facts: record?.delivered_facts } : {}),
   });
 }
 
-/** The timeline and the product as they are now have reached the user. */
+/** Bind the version to the source checked for this delivery. */
 export async function markTimelineDelivered(
   paths: { productionDirAbs: string; videoDirAbs: string }, versionId?: string, audioSourcesSha256?: string,
+  snapshot?: DeliveryTimelineSnapshot,
 ): Promise<void> {
+  const delivered = snapshot ?? await snapshotTimelineForDelivery(paths);
+  // A retained old render has no recoverable facts unless this exact version already has them.
+  const previous = delivered.delivered_facts === undefined ? await readLastRender(paths.videoDirAbs) : null;
   await updateLastRender(paths, {
-    delivered_source_sha256: await timelineSourceHash(paths, 'parsed'),
+    ...delivered,
     delivered_audio_sources_sha256: audioSourcesSha256 ?? null,
     delivered_version_id: versionId,
-    delivered_facts: await productFactsNow(paths.productionDirAbs),
+    delivered_facts: delivered.delivered_facts ?? (previous && previous.delivered_version_id === versionId ? previous.delivered_facts : undefined) ?? [],
   });
 }
 
@@ -1464,7 +1542,7 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
   if (!ffmpeg) return { ok: false, op, errorCode: 'E_FFMPEG_MISSING', message: 'Bundled ffmpeg not found.' };
   if (!ffprobe) return { ok: false, op, errorCode: 'E_FFPROBE_MISSING', message: 'Bundled ffprobe not found; final media cannot be verified.' };
   // Read before the render does, so a change made while it runs counts as made after it.
-  const sourceSha256 = await timelineSourceHash(p);
+  const sourceSha256 = videoTimelineSourceHash(await readTimelineSource(p));
   const { prepared, issues } = await prepareTimeline({
     paths: p,
     ffprobe,
@@ -1475,6 +1553,8 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
   // A narrated video that would go silent is fixed before the Agent renders it, as check reports it.
   const blocking = prepared && p.requireSound ? [...issues, ...silentSceneIssues(prepared.project.manifest)] : issues;
   if (!prepared || hasErrors(blocking)) return blockedResult(op, blocking);
+  // Preparation can provision bundled scripts before the page is used.
+  const linkedPageSha256 = await linkedPageResourceHash(p, prepared.project.html ?? '');
   const { manifest } = prepared.project;
   const { compiled } = prepared;
   let review = await reviewForRender(p, prepared);
@@ -1792,7 +1872,7 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
       const outputSha256 = await sha256OfFileStream(p.outputAbsPath).catch(() => null);
       if (!outputSha256) review = { ...review, status: 'unavailable' };
       await updateLastRender(p, {
-        output: path.relative(p.productionDirAbs, p.outputAbsPath), source_sha256: sourceSha256,
+        output: path.relative(p.productionDirAbs, p.outputAbsPath), source_sha256: sourceSha256, linked_page_sha256: linkedPageSha256,
         audio_sources_sha256: audioSourcesDigest(audioSources),
         visual_render: { output_sha256: outputSha256 ?? '', review },
       }).catch((err) => {

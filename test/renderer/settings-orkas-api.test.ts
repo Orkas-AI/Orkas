@@ -21,7 +21,7 @@ class FakeElement {
   getAttribute(name: string) { return this.attributes.get(name) || null; }
   removeAttribute(name: string) { this.attributes.delete(name); }
   appendChild(child: FakeElement) { this.children.push(child); return child; }
-  querySelector() { return null; }
+  querySelector(_selector?: string): FakeElement | null { return null; }
   focus() { this.setAttribute('data-focused', 'true'); }
 
   addEventListener(type: string, handler: (event?: any) => unknown) {
@@ -291,6 +291,18 @@ describe('Orkas public API quick setup', () => {
     const zh = JSON.parse(readFileSync(resolve(__dirname, '../../src/renderer/locales/zh.json'), 'utf8'));
     context.t = (key: string, values?: { models?: string }) => String(zh[key] || key)
       .replace('{models}', values?.models || '');
+    const mounted: Array<{ value: string; options: Array<{ value: string; label: string }> }> = [];
+    context.document.createElement = () => {
+      const element = new FakeElement();
+      element.querySelector = (selector?: string) => selector === '.entry-model-select'
+        && element.innerHTML.includes('entry-model-select') ? new FakeElement() : null;
+      return element;
+    };
+    context._createModelThinkingBar = () => ({ element: new FakeElement(), refresh: vi.fn(), updateEdges: vi.fn() });
+    context._aiSelectMount = (_element: FakeElement, state: typeof mounted[number]) => {
+      mounted.push(state);
+      return { setValue: vi.fn() };
+    };
     vm.runInContext(`
       _settingsAttachReorderDnd = () => {};
       _settingsState.entries = [
@@ -314,9 +326,10 @@ describe('Orkas public API quick setup', () => {
 
     const rows = elements.get('settings-entries')!.children;
     expect(rows).toHaveLength(2);
-    expect(rows[0]!.children[1]!.children[0]!.innerHTML).toContain('Orkas-1.5');
+    expect(mounted).toHaveLength(2);
+    expect(mounted[0]!.options).toContainEqual(expect.objectContaining({ value: 'orkas-llm-1.5', label: 'Orkas-1.5' }));
     expect(rows[0]!.children[1]!.children[0]!.innerHTML).toContain('推荐 · 较厂商 API 最高省 50%');
-    expect(rows[1]!.children[1]!.children[0]!.innerHTML).toContain('Orkas-1.5 Pro');
+    expect(mounted[1]!.options).toContainEqual(expect.objectContaining({ value: 'orkas-llm-1.5-pro', label: 'Orkas-1.5 Pro' }));
     expect(rows[1]!.children[1]!.children[0]!.innerHTML).not.toContain('50%');
     expect(rows[0]!.children[1]!.children[1]!.children[1]!.textContent)
       .toContain('DeepSeek V4.1 Flash · GPT-6 Luna · Claude-Sonnet-5 · Gemini-3.8 Flash');

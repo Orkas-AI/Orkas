@@ -196,7 +196,7 @@
             <div class="modal-title library-transfer-title" id="library-transfer-title">${escapeHtml(t('contexts.transfer.title'))}</div>
             <div class="library-transfer-summary">${escapeHtml(t('contexts.transfer.selected_count', { count: paths.length }))}</div>
           </div>
-          <button type="button" class="modal-close-btn project-library-modal-close" data-transfer-close title="${escapeHtml(t('common.close'))}" aria-label="${escapeHtml(t('common.close'))}">
+          <button data-action-tooltip type="button" class="modal-close-btn project-library-modal-close" data-transfer-close aria-label="${escapeHtml(t('common.close'))}">
             ${_icon('x', 'modal-close-icon')}
           </button>
         </div>
@@ -387,10 +387,24 @@
         ? 'contexts.transfer.partial_result'
         : (request.mode === 'copy' ? 'contexts.transfer.copy_success' : 'contexts.transfer.move_success');
       if (typeof uiToast === 'function') {
-        uiToast(t(key, {
+        const message = t(key, {
           count: succeededCount,
           failed: failedCount,
-        }), { variant: result.failed ? 'warning' : 'success', timeoutMs: result.failed ? 6000 : 3200 });
+        });
+        const renamed = [];
+        if (request.mode === 'move') {
+          for (const row of result.results || []) {
+            if (!row.ok) continue;
+            const name = row.destination.split('/').pop();
+            if (name !== row.source.split('/').pop()) renamed.push(name);
+          }
+        }
+        const names = renamed.slice(0, 2);
+        if (renamed.length > names.length) names.push(`+${renamed.length - names.length}`);
+        uiToast([message, ...names].join(' · '), {
+          variant: result.failed ? 'warning' : 'success',
+          timeoutMs: result.failed || renamed.length ? 6000 : 3200,
+        });
       }
     });
 

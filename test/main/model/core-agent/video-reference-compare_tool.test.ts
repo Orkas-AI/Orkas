@@ -114,7 +114,7 @@ describe('video.ship beside its reference', () => {
     expect(last).toContain(MOTION);
     expect(last).toContain(SHEET_REPORT);
     expect(last).not.toContain('did not improve');
-  });
+  }, process.platform === 'win32' ? 90_000 : 30_000);
 
   it('shows the comparison without a repair when the video moves like the reference', async () => {
     await followReference();

@@ -20,11 +20,11 @@ describe('ContentWriter commerce integration', () => {
     expect(agent.workflow).toContain('`content-writer` as the governing Skill');
     expect(agent.workflow).toMatch(/product-commerce[\s\S]*`ecommerce-listing`/i);
     expect(agent.workflow).not.toContain('`ecommerce-creative`');
-    expect(agent.workflow).toMatch(/copy artifacts only/i);
+    expect(agent.workflow).toMatch(/copy artifacts and the images placed in them/i);
     const framing = agent.workflow.split('### 2.')[0];
     expect(framing).toMatch(/video scripts.*storyboards.*production work even when delivered as text/i);
     expect(framing).toMatch(/independent copy.*capability handback/i);
-    expect(agent.tool_list).toEqual(['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'connectors']);
+    expect(agent.tool_list).toEqual(['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'media.image', 'connectors']);
     const accept = agent.inputs.find((input: any) => input.id === 'files').accept.split(',');
     expect(accept).toEqual(expect.arrayContaining(['.tsv', '.xlsx', '.xls', 'image/*', 'video/*']));
     expect(agent.workflow).toMatch(/no store writes/i);

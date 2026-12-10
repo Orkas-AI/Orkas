@@ -8,6 +8,9 @@ import { toToolDefinition } from '../../../../src/core-agent/src/tools/base';
 import * as engine from '../../../../src/main/features/office/office_engine';
 import { createCustomOpenAICompatibleProvider } from '../../../../src/main/model/core-agent/external-providers';
 import { createOfficeTools } from '../../../../src/main/model/core-agent/office-tools';
+import { createLocalTools } from '../../../../src/main/model/core-agent/local-tools';
+import { runProgramWithTools } from '../../../helpers/programmatic-tools';
+import { createHash } from 'node:crypto';
 
 type Protocol = 'chat' | 'responses';
 
@@ -106,6 +109,47 @@ describe.skipIf(!['darwin', 'win32'].includes(process.platform))('Word creation 
       expect(fs.readFileSync(target)).toEqual(saved);
       expect(fetch).toHaveBeenCalledTimes(5);
       expect(written).toEqual([target]);
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+    }
+  });
+});
+
+describe.skipIf(!['darwin', 'win32'].includes(process.platform))('Office program artifact delivery', () => {
+  it('returns the real workbook identity without implicitly selecting it for publication', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-office-program-'));
+    const written: string[] = [];
+    const published: string[][] = [];
+    try {
+      const opts = { userId: 'office-program-fixture', extraRoots: [workspace],
+        creationStateDir: path.join(workspace, 'creation-state'),
+        onFileWritten: (file: string) => { written.push(file); },
+      };
+      const create = createOfficeTools(opts).find(tool => tool.name === 'create_xlsx')!;
+      const publish = createLocalTools({ ...opts, onOutputsPublished: paths => {
+        published.push([...paths]); return paths;
+      } }).find(tool => tool.name === 'publish_outputs')!;
+      const result = await runProgramWithTools([create, publish], `
+        const workbook = await tools.create_xlsx({ path: 'reports/weekly.xlsx', preview: false,
+          sheets: [{ name: 'Report', rows: [['Revenue', 42]] }] });
+        if (!workbook.ok || workbook.artifacts.length !== 1) throw Error(workbook.content);
+        json(workbook.artifacts[0]);
+      `, workspace, opts.userId);
+      expect(result.isError, result.content).not.toBe(true);
+      const final = path.join(workspace, 'reports/weekly.xlsx');
+      const bytes = fs.readFileSync(final);
+      expect(new AdmZip(bytes).readAsText('xl/worksheets/sheet1.xml')).toContain('42');
+      expect(result.content).toContain(JSON.stringify({ path: 'reports/weekly.xlsx', operation: 'create', exists: true,
+        bytes: bytes.length, hash: 'sha256:' + createHash('sha256').update(bytes).digest('hex') }));
+      expect(written).toEqual([final]);
+      expect(published).toEqual([]);
+      const selected = await runProgramWithTools([publish], `
+        const selected = await tools.publish_outputs({ paths: ['reports/weekly.xlsx'] });
+        if (!selected.ok) throw Error(selected.content);
+      `, workspace, opts.userId);
+      expect(selected.isError, selected.content).not.toBe(true);
+      expect(published).toEqual([[final]]);
+      expect(fs.readFileSync(final)).toEqual(bytes);
     } finally {
       fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
     }

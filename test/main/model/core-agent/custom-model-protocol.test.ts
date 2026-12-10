@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCustomOutputLimitCompatibility } from '../../../../src/main/model/core-agent/custom-output-limit';
 import { normalizeAnthropicBaseUrl } from '../../../../src/main/model/custom-model-url';
-import { createCustomOpenAICompatibleProvider } from '../../../../src/main/model/core-agent/external-providers';
+import { createCustomOpenAICompatibleProvider, createDeepSeekProvider, createMoonshotProvider } from '../../../../src/main/model/core-agent/external-providers';
 const config = { apiKey: 'synthetic-custom-protocol', baseUrl: 'https://gateway.example.test', modelId: 'claude-gateway-alias', contextWindow: 131072, maxTokens: 32768 };
 const params = { model: config.modelId, maxTokens: 512, messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'hello' }] }] };
 function anthropicSuccess() {
@@ -15,8 +15,212 @@ function anthropicSuccess() {
  ];
  return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
 }
+function chatSuccess(model: string) {
+ const chunk = { id: 'chatcmpl-fixture', object: 'chat.completion.chunk', created: 1, model,
+  choices: [{ index: 0, delta: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }] };
+ return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+function responsesSuccess(model: string) {
+ const message = { type: 'message', id: 'msg_fixture', role: 'assistant', status: 'completed',
+  content: [{ type: 'output_text', text: 'hello', annotations: [] }] };
+ const response = { id: 'resp_fixture', object: 'response', status: 'completed', model, output: [message],
+  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
+ const events = [{ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
+  { type: 'response.output_item.done', output_index: 0, item: message }, { type: 'response.completed', response }];
+ return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
+  { headers: { 'content-type': 'text/event-stream' } });
+}
+
 afterEach(() => vi.restoreAllMocks());
 describe('custom model protocol wire contract', () => {
+ const preference = { ...params, reasoning: 'high' as const, requestMetadata: { modelThinkingPreference: true } };
+ it.each([
+  { protocol: 'openai', field: 'reasoning_effort', response: () => chatSuccess(config.modelId) },
+  { protocol: 'responses', field: 'reasoning.effort', response: () => responsesSuccess(config.modelId) },
+  { protocol: 'anthropic', field: 'thinking.type', response: anthropicSuccess },
+ ] as const)('keeps the same model usable when $protocol rejects the selected effort', async ({ protocol, field, response }) => {
+  const custom = { ...config, protocol, apiKey: `synthetic-unsupported-${protocol}` };
+  let baseline: any;
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   baseline = JSON.parse(String(init?.body));
+   return response();
+  });
+  await (await createCustomOpenAICompatibleProvider(custom)).complete(params);
+  const wires: any[] = [];
+  fetch.mockImplementation(async (_url, init) => {
+   const wire = JSON.parse(String(init?.body));
+   wires.push(wire);
+   const choice = protocol === 'openai' ? wire.reasoning_effort
+    : protocol === 'responses' ? wire.reasoning?.effort : wire.thinking?.type;
+   return choice ? Response.json({ error: { code: 'unsupported_value', param: field } }, { status: 400 }) : response();
+  });
+  const provider = await createCustomOpenAICompatibleProvider({ ...custom, thinkingLevel: 'high' });
+  const events = [];
+  for await (const event of provider.stream(preference)) events.push(event);
+  expect(events.filter(event => event.type === 'message_end')).toHaveLength(1);
+  expect(events.some(event => event.type === 'error')).toBe(false);
+  expect(wires).toHaveLength(2);
+  expect(wires[1]).toEqual(baseline);
+  const rebuilt = await createCustomOpenAICompatibleProvider({ ...custom, thinkingLevel: 'high' });
+  expect((await rebuilt.complete(preference)).content).toContainEqual(expect.objectContaining({ type: 'text', text: 'hello' }));
+  expect(wires).toHaveLength(3);
+  expect(wires[2]).toEqual(baseline);
+ });
+ it.each([
+  { status: 401, code: 'unsupported_parameter', param: 'reasoning_effort', usePreference: true },
+  { status: 429, code: 'unsupported_value', param: 'reasoning_effort', usePreference: true },
+  { status: 400, code: 'content_filter', param: 'reasoning_effort', usePreference: true },
+  { status: 400, code: 'invalid_request_error', param: null, usePreference: true },
+  { status: 400, code: 'unsupported_parameter', param: 'tools', usePreference: true },
+  { status: 400, code: 'unsupported_parameter', param: 'reasoning_effort', usePreference: false },
+ ])('preserves HTTP $status error $code on $param or caller-selected effort', async ({ status, code, param, usePreference }) => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ error: { code, param,
+   message: 'Synthetic rejection naming reasoning_effort' } }, { status }));
+  const provider = await createCustomOpenAICompatibleProvider({ ...config, thinkingLevel: 'high' });
+  await expect(provider.complete(usePreference ? preference : { ...preference, requestMetadata: undefined })).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it('does not retry a rejection after cancellation', async () => {
+  const controller = new AbortController();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+   controller.abort();
+   return Response.json({ error: { code: 'unsupported_parameter', param: 'reasoning_effort' } }, { status: 400 });
+  });
+  const provider = await createCustomOpenAICompatibleProvider({ ...config, thinkingLevel: 'high' });
+  await expect(provider.complete({ ...preference, signal: controller.signal })).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it('does not replay an accepted stream after it has emitted output', async () => {
+  const chunk = { id: 'partial', model: config.modelId, choices: [{ index: 0,
+   delta: { role: 'assistant', content: 'first part' }, finish_reason: null }] };
+  const error = { error: { code: 'unsupported_value', param: 'reasoning_effort', message: 'Synthetic stream failure' } };
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+   [chunk, error].map(value => `data: ${JSON.stringify(value)}\n\n`).join(''),
+   { headers: { 'content-type': 'text/event-stream' } },
+  ));
+  const provider = await createCustomOpenAICompatibleProvider({ ...config, thinkingLevel: 'high' });
+  const events = [];
+  for await (const event of provider.stream(preference)) events.push(event);
+  expect(events).toContainEqual({ type: 'text_delta', text: 'first part' });
+  expect(events.filter(event => event.type === 'error')).toHaveLength(1);
+  expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it('stops after the default request also fails', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   const wire = JSON.parse(String(init?.body));
+   return wire.reasoning_effort
+    ? Response.json({ error: { code: 'unsupported_parameter', param: 'reasoning_effort' } }, { status: 400 })
+    : Response.json({ error: { code: 'model_not_found' } }, { status: 404 });
+  });
+  const provider = await createCustomOpenAICompatibleProvider({ ...config, apiKey: 'synthetic-two-failures', thinkingLevel: 'high' });
+  await expect(provider.complete(preference)).rejects.toMatchObject({ statusCode: 404 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+ });
+ it.each(['catalog', 'custom'] as const)('sends every DeepSeek Chat level through the %s path', async route => {
+  const bodies: any[] = [];
+  const modelId = 'deepseek-v4-pro';
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return chatSuccess(modelId);
+  });
+  const direct = { ...config, modelId, baseUrl: 'https://api.deepseek.com/v1' };
+  for (const level of [undefined, 'off', 'low', 'high', 'max'] as const) {
+   const provider = route === 'catalog' ? await createDeepSeekProvider({ ...direct, thinkingLevel: level })
+    : await createCustomOpenAICompatibleProvider({ ...direct, thinkingLevel: level });
+   const events = [];
+   for await (const event of provider.stream({ ...params, model: modelId, reasoning: level })) events.push(event);
+   expect(events).toContainEqual({ type: 'text_delta', text: 'hello' });
+   expect(events.some(event => event.type === 'error')).toBe(false);
+  }
+  expect(bodies.map(body => [body.thinking?.type, body.reasoning_effort])).toEqual([
+   [undefined, undefined], ['disabled', undefined], ['enabled', 'low'], ['enabled', 'high'], ['enabled', 'max'],
+  ]);
+ });
+ it('keeps every generic Chat level distinct on a gateway without model metadata', async () => {
+  const bodies: any[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return chatSuccess(config.modelId);
+  });
+  for (const level of [undefined, 'low', 'medium', 'high'] as const) {
+   await (await createCustomOpenAICompatibleProvider({ ...config, thinkingLevel: level })).complete({ ...params, reasoning: level });
+  }
+  expect(bodies.map(body => body.reasoning_effort)).toEqual([undefined, 'low', 'medium', 'high']);
+ });
+ it('uses official model-specific efforts in OpenAI Chat Completions', async () => {
+  const modelId = 'gpt-5.2';
+  const bodies: any[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return chatSuccess(modelId);
+  });
+  for (const level of [undefined, 'off', 'low', 'medium', 'high', 'xhigh'] as const) {
+   const provider = await createCustomOpenAICompatibleProvider({ ...config, modelId, baseUrl: 'https://api.openai.com/v1', thinkingLevel: level });
+   expect((await provider.complete({ ...params, model: modelId, reasoning: level })).content)
+    .toContainEqual({ type: 'text', text: 'hello' });
+  }
+  expect(bodies.map(body => body.reasoning_effort)).toEqual([undefined, 'none', 'low', 'medium', 'high', 'xhigh']);
+ });
+ const responsesEfforts = [
+  { modelId: 'gpt-5', baseUrl: 'https://api.openai.com/v1', levels: ['minimal', 'low', 'medium', 'high'] },
+  { modelId: 'gpt-5.2', baseUrl: 'https://api.openai.com/v1', levels: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  { modelId: 'deepseek-v4-pro', baseUrl: 'https://api.deepseek.com', levels: ['off', 'low', 'high', 'max'] },
+ ] as const;
+ it.each(responsesEfforts)('sends and completes each declared Responses effort for $modelId', async ({ modelId, baseUrl, levels }) => {
+  const bodies: any[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return responsesSuccess(modelId);
+  });
+  for (const level of [undefined, ...levels]) {
+   const provider = await createCustomOpenAICompatibleProvider({ ...config, modelId, baseUrl, protocol: 'responses', thinkingLevel: level });
+   const result = await provider.complete({ ...params, model: modelId, reasoning: level });
+   expect(result.content).toContainEqual(expect.objectContaining({ type: 'text', text: 'hello' }));
+  }
+  expect(bodies.map(body => body.reasoning?.effort)).toEqual([undefined, ...levels.map(level => level === 'off' ? 'none' : level)]);
+ });
+ it('uses DeepSeek Messages thinking and effort fields for every supported level', async () => {
+  const bodies: any[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return anthropicSuccess();
+  });
+  const modelId = 'deepseek-v4-pro';
+  for (const level of [undefined, 'off', 'low', 'high', 'max'] as const) {
+   const provider = await createCustomOpenAICompatibleProvider({ ...config, modelId, protocol: 'anthropic',
+    baseUrl: 'https://api.deepseek.com/anthropic', thinkingLevel: level });
+   expect((await provider.complete({ ...params, model: modelId, reasoning: level })).content)
+    .toContainEqual({ type: 'text', text: 'hello' });
+  }
+  expect(bodies.map(body => [body.thinking?.type, body.output_config?.effort])).toEqual([
+   [undefined, undefined], ['disabled', undefined], ['adaptive', 'low'], ['adaptive', 'high'], ['adaptive', 'max'],
+  ]);
+ });
+ it.each(['low', 'medium', 'high', 'xhigh', 'max'] as const)('sends adaptive Messages effort %s for Claude Opus', async level => {
+  let body: any;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   body = JSON.parse(String(init?.body));
+   return anthropicSuccess();
+  });
+  const modelId = 'claude-opus-5-5';
+  const provider = await createCustomOpenAICompatibleProvider({ ...config, modelId, protocol: 'anthropic',
+   baseUrl: 'https://api.anthropic.com', thinkingLevel: level });
+  expect((await provider.complete({ ...params, model: modelId, reasoning: level })).content)
+   .toContainEqual({ type: 'text', text: 'hello' });
+  expect(body).toMatchObject({ thinking: { type: 'adaptive' }, output_config: { effort: level } });
+ });
+ it('sends the Kimi K3 levels as distinct efforts', async () => {
+  const modelId = 'kimi-k3';
+  const bodies: any[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+   bodies.push(JSON.parse(String(init?.body)));
+   return chatSuccess(modelId);
+  });
+  const provider = await createMoonshotProvider({ apiKey: config.apiKey, modelId });
+  for (const level of ['low', 'high', 'max'] as const) await provider.complete({ ...params, model: modelId, reasoning: level });
+  expect(bodies.map(body => body.reasoning_effort)).toEqual(['low', 'high', 'max']);
+ });
  it('round-trips custom Responses tools and images through the real SDK', async () => {
   const wires: any[] = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {

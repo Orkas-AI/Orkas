@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
-const modelSource = readFileSync(resolve(__dirname, '../../src/renderer/modules/composer-model-picker.js'), 'utf8');
+const modulesDir = resolve(__dirname, '../../src/renderer/modules');
+const modelSource = readFileSync(resolve(modulesDir, 'composer-model-picker.js'), 'utf8');
+const thinkingSource = readFileSync(resolve(modulesDir, 'model-thinking.js'), 'utf8');
 const styleSource = readFileSync(resolve(__dirname, '../../src/renderer/style.css'), 'utf8');
 
 function extractFunction(source: string, name: string): string {
@@ -77,7 +79,7 @@ describe('public composer model selection', () => {
     expect(styleSource).not.toMatch(/\.composer-model-menu-version-list\s*\{[^}]*border-left/s);
   });
 
-  it('shows the configured model on the provider row and keeps a fixed endpoint directly selectable', () => {
+  it('shows the configured model on the provider row and keeps a fixed endpoint directly selectable', async () => {
     class Element {
       type = '';
       className = '';
@@ -88,10 +90,19 @@ describe('public composer model selection', () => {
       children: Element[] = [];
       attributes = new Map<string, string>();
       listeners = new Map<string, () => unknown>();
-      classList = { add: (name: string) => { this.className += ` ${name}`; } };
+      classList = {
+        add: (name: string) => { this.className += ` ${name}`; },
+        toggle: (name: string, enabled: boolean) => {
+          if (enabled) this.className += ` ${name}`;
+        },
+      };
       setAttribute(name: string, value: string) { this.attributes.set(name, value); }
       getAttribute(name: string) { return this.attributes.get(name); }
       appendChild(child: Element) { this.children.push(child); return child; }
+      append(...children: Element[]) { this.children.push(...children); }
+      querySelector(selector: string) {
+        return this.children.find(child => child.className.split(' ').includes(selector.slice(1))) ?? null;
+      }
       addEventListener(name: string, handler: () => unknown) { this.listeners.set(name, handler); }
       focus() {}
     }
@@ -102,6 +113,9 @@ describe('public composer model selection', () => {
       _composerModelOptionsByProvider: new Map(),
       _clearComposerModelVersionCloseTimer() {},
       _scheduleComposerModelVersionMenuClose() {},
+      _closeComposerModelMenu: vi.fn(),
+      _selectComposerModel: vi.fn(async () => {}),
+      _openComposerModelVersionMenu: vi.fn(),
       t: (key: string, values?: { account?: string }) => {
         if (key === 'provider.custom.label') return 'Custom (OpenAI-compatible)';
         return values?.account ? `${key}:${values.account}` : key;
@@ -109,6 +123,7 @@ describe('public composer model selection', () => {
     };
     vm.createContext(context);
     vm.runInContext([
+      thinkingSource,
       extractFunction(modelSource, '_composerModelEntryLabel'),
       extractFunction(modelSource, '_composerModelProviderLabel'),
       extractFunction(modelSource, '_composerModelAccountLabel'),
@@ -116,6 +131,7 @@ describe('public composer model selection', () => {
       extractFunction(modelSource, '_composerModelVersionOptions'),
       extractFunction(modelSource, '_composerModelOfficialIncludedBody'),
       extractFunction(modelSource, '_composerModelOfficialDescription'),
+      extractFunction(modelSource, '_setComposerModelVersionItemCurrent'),
       extractFunction(modelSource, '_buildComposerModelMenuItem'),
     ].join('\n'), context);
 
@@ -142,8 +158,20 @@ describe('public composer model selection', () => {
     expect(copy.children[0].children[0].textContent).toBe('Custom (OpenAI-compatible)');
     expect(copy.children[1].children[0].textContent).toBe('Team gateway');
     expect(copy.children[1].children[2].textContent).toBe('private-fixed-model');
-    expect(item.children).toHaveLength(1);
+    // A fixed endpoint is still directly selectable, while its disclosure
+    // exposes the provider thinking controls and only the configured model.
+    expect(item.children).toHaveLength(2);
     expect(select.getAttribute('aria-haspopup')).toBeUndefined();
+    expect(item.children[1].getAttribute('aria-haspopup')).toBe('menu');
+    item.listeners.get('mouseenter')!();
+    const menu = context._openComposerModelVersionMenu.mock.calls[0][1];
+    expect(menu.children.map((child: Element) => child.className.split(' ')[0])).toEqual([
+      'model-thinking-options', 'composer-model-menu-version-item',
+    ]);
+    expect(menu.children[1].dataset.model).toBe(entry.model);
+    expect(menu.children[1].getAttribute('aria-checked')).toBe('true');
+    await select.listeners.get('click')!();
+    expect(context._selectComposerModel).toHaveBeenCalledExactlyOnceWith(entry);
     expect(context._composerModelVersionOptions(entry)).toEqual([
       { id: 'private-fixed-model', name: 'private-fixed-model' },
     ]);

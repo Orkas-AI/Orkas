@@ -48,18 +48,27 @@ const _convLog = createLogger('preview-host');
     merge(gallery, response.items, before != null);
     if (before != null) gallery.nextCursor = response.nextCursor;
   }
-  window.OrkasPreviewHost = { close, loadGalleryPage, projectScopedFor: cid => !!cid && cid === currentCid && projectScoped,
+  /** Ask the main window to show this HTML file in its task's browser. */
+  async function openInBrowser() {
+    try {
+      const result = await window.orkas.invoke('previewWindows.requestOwner', { kind: 'open-browser' });
+      return result?.ok === true;
+    } catch (_) { return false; }
+  }
+  window.OrkasPreviewHost = { close, loadGalleryPage, openInBrowser, projectScopedFor: cid => !!cid && cid === currentCid && projectScoped,
     setDirty: dirty => window.orkas.invoke('previewWindows.setDirty', { dirty }).catch(() => {}),
     filesChanged: () => window.orkas.invoke('previewWindows.filesChanged', {}).catch(() => {}) };
   window.orkas.onPushEvent('preview-windows:close-request', requestClose);
-  window.orkas.onPushEvent('preview-windows:replace-request', async () => {
+  window.orkas.onPushEvent('preview-windows:replace-request', async (request) => {
     if (closing) return;
     if (replacing) { replaceAgain = true; return; }
     replacing = true;
     try {
       do {
         replaceAgain = false;
-        const accepted = await _confirmDiscardViewerEdits();
+        const accepted = request?.appUpdated === true
+          ? await uiConfirm({ message: t('apps.reload_updated_confirm'), okLabel: t('artifact.reload') })
+          : await _confirmDiscardViewerEdits();
         const result = await window.orkas.invoke('previewWindows.replace', { accepted });
         if (result?.source && !closing) {
           sourceGeneration += 1;
@@ -146,6 +155,10 @@ const _convLog = createLogger('preview-host');
     document.getElementById('preview-loading').hidden = true;
     setupVideoToolbar();
     await window.orkas.invoke('previewWindows.ready');
+    if(s.options?.regionReference){
+      const ref=s.options.regionReference;
+      await window.RegionQuestions.reference(ref.cid,ref.batchId,ref.regionId);
+    }
   }
   async function showFailure() {
     document.getElementById('preview-loading').hidden = true;

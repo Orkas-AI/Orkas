@@ -1095,9 +1095,30 @@ ${shades.map((_shade, index) => `<section data-scene-id="s${index}"><img data-cl
     {
       name: 'check reports layout findings from the real page without rendering',
       run: async () => {
+        // Render a short static page scene followed by independently generated motion.
+        // The page should retain advisory findings while the complete film stays
+        // below the separate held-stills delivery threshold.
+        const busyClip = path.join(root, 'busy.mp4');
+        const busy = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=${FPS}:d=3`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', busyClip]);
+        if (busy.code !== 0) return [`fixture failed: ${busy.stderr.slice(-200)}`];
+        const assets = [{ id: 'clip', kind: 'video', label: 'Busy', path: busyClip, origin: 'generated' }] as const;
         const p = await project(root, 'check', []);
-        await p.writePage(page('<section data-scene-id="a"><h1 data-slot="line" style="font-size:12px">x</h1></section>'));
-        await p.writeManifest(manifest([{ id: 'a', duration: 2, text: { line: { value: 'Tiny words' } } }]));
+        await p.writePage(page(`<section data-scene-id="a"><h1 data-slot="line" style="font-size:12px">x</h1></section>
+<section data-scene-id="b" style="background:#123"><div id="moving-field" style="width:50%;height:100%;background:#fed"></div></section>`, `
+let sceneTime = 0;
+window.__timelines.b = {
+  pause() {},
+  seek(t) {
+    sceneTime = t;
+    document.getElementById('moving-field').style.transform = 'translateX(' + (t * ${WIDTH} / 6) + 'px)';
+  },
+  time() { return sceneTime; },
+  duration() { return 3; },
+};`));
+        await p.writeManifest(manifest([
+          { id: 'a', duration: 2, text: { line: { value: 'Tiny words' } } },
+          { id: 'b', duration: 3 },
+        ]));
         const result = await timelineApi.checkVideoTimeline({
           productionDirAbs: p.production,
           videoDirAbs: p.video,
@@ -1119,13 +1140,9 @@ ${shades.map((_shade, index) => `<section data-scene-id="s${index}"><img data-cl
         if (JSON.stringify(rendered.visual_review) !== JSON.stringify(result.visual_review)) failures.push('render lost the checked findings');
         const ship = await import('../../src/main/features/video_timeline_ship');
         const shipped = await ship.shipVideoFile({ productionDirAbs: p.production, videoDirAbs: p.video, allowedRoots: [root], videoPathAbs: p.out });
-        if (!shipped.ok) failures.push(`advisory findings blocked delivery: ${shipped.errorCode}`);
+        if (!shipped.ok) failures.push(`advisory findings blocked delivery: ${shipped.errorCode}: ${shipped.message}`);
         if (JSON.stringify(shipped.visual_review) !== JSON.stringify(result.visual_review)) failures.push('delivery lost the checked findings');
-        // Real-looking footage: the numbered clip is deliberately a flat field.
-        const busyClip = path.join(root, 'busy.mp4');
-        const busy = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=${FPS}:d=3`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', busyClip]);
-        if (busy.code !== 0) return [`fixture failed: ${busy.stderr.slice(-200)}`];
-        const filled = await project(root, 'check-filled', [{ id: 'clip', kind: 'video', label: 'Busy', path: busyClip, origin: 'generated' }]);
+        const filled = await project(root, 'check-filled', [...assets]);
         await filled.writeManifest(manifest([{ id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 2 }] }]));
         const clean = await timelineApi.checkVideoTimeline({
           productionDirAbs: filled.production,

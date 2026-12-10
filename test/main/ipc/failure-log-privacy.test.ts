@@ -62,6 +62,24 @@ function expectPrivateFailureSummary(method: 'warn' | 'error', label: string) {
 }
 
 describe('IPC failure log privacy and caller recovery', () => {
+  it('keeps Skill metadata failure codes across the real IPC reply without copying private error text into logs', async () => {
+    const event = { sender: trustedIpcSender() };
+    const payload = { id: 'never-present-skill', updates: { description: privateText } };
+    const missingCustom = await invoke(event, { channel: 'skills.update', payload });
+    expect(missingCustom).toMatchObject({ ok: false, error: 'skill not found', code: 'missing_dir' });
+    const missingEditable = await invoke(event, { channel: 'skills.updateForEdit', payload });
+    expect(missingEditable).toMatchObject({ ok: false, error: 'missing_dir', code: 'missing_dir' });
+    const skills = await import('../../../src/main/features/skills');
+    const apply = vi.spyOn(skills, 'applySkillMetadataForEdit').mockResolvedValueOnce({
+      ok: false, skillId: 'never-present-skill', written: false, report: { ok: false } as any,
+    });
+    expect(await invoke(event, { channel: 'skills.updateForEdit', payload }))
+      .toMatchObject({ ok: false, error: 'skill not found or read-only', code: 'quality_validation' });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(JSON.stringify(Object.values(mocks.log).flatMap(logger => logger.mock.calls))).not.toContain(privateText);
+  });
+
+
   it('reports deliberate history closure as cancellation and keeps unexpected worker failures observable', async () => {
     const chats = await import('../../../src/main/features/chats');
     const client = await import('../../../src/main/features/conversation-history-client');

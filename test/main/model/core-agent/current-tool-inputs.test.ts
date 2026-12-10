@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createChatHistoryTool } from '../../../../src/main/model/core-agent/chat-history-tools';
 import { createExecutionPlanTool } from '../../../../src/core-agent/src/tools/execution-plan';
 import { createProjectTasksTool } from '../../../../src/core-agent/src/tools/project-tasks-tool';
+import { createProjectInstructionsTool } from '../../../../src/core-agent/src/tools/project-instructions-tool';
+import { projectToolInput } from '../../../../bin/tool-input-compat.cjs';
 import { processSessionTool, processStartTool } from '../../../../src/core-agent/src/tools/process-session';
 
 vi.mock('../../../../src/main/logger', () => ({
@@ -59,6 +61,20 @@ describe('current-only model tool inputs', () => {
     }
     expect(handler.create).not.toHaveBeenCalled();
     expect(handler.update).not.toHaveBeenCalled();
+  });
+
+  // Observed probes {"instructions":""} and {"instructions":"?"}: the second
+  // replaced a project's whole rules file before the in-place edit contract.
+  it.each([false, true])('does not write project rules from the retired whole-file field (mixed=%s)', async mixed => {
+    const edit = vi.fn(async () => ({ ok: true }));
+    const tool = createProjectInstructionsTool({ edit });
+    // The same projection the runner applies before execute.
+    const fields = [...Object.keys((tool.inputSchema as any).properties), ...(tool.compatibilityInputFields ?? [])];
+    const { input } = projectToolInput({ instructions: '?', ...(mixed ? { new_text: '?' } : {}) }, fields);
+    const result = await tool.execute(input, { state: {} });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content).issues[0].field).toBe('instructions');
+    expect(edit).not.toHaveBeenCalled();
   });
 
   it('does not launch a command through the retired process_session start action', async () => {

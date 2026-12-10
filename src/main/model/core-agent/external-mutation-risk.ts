@@ -8,6 +8,7 @@
  */
 
 import { pythonSqliteResources, type SqliteResource } from './python-sqlite-resources';
+import { safeExternalHttpUrl } from '../../util/window-security';
 
 export type ExternalMutationKind =
   | 'database_write'
@@ -23,9 +24,19 @@ export interface ExternalMutationFinding {
   kind: ExternalMutationKind;
   action: string;
   target?: string;
+  /** Set only for a recognized Git invocation in the current local shell. */
+  localGitPush?: true;
   /** Internal provenance only; the host authorizes the resource and removes it
    * before serializing the existing permission payload. */
   resource?: SqliteResource;
+  /** Internal locality evidence, read only by the `all_files_auto` filter and
+   * removed with `resource` before serialization. `sqlite_script`: a database
+   * write in Python source whose only database module is `sqlite3`. `launch`:
+   * opens a local program or file, not a URL, protocol link or script host. */
+  local?: 'sqlite_script' | 'launch';
+  /** Internal: literal `connect(...)` targets found with `sqlite_script`
+   * evidence, for the host's location check. */
+  sqliteTargets?: string[];
 }
 
 const HELP_FLAGS = new Set(['--help', '-h', '-?', '/?', '--version']);
@@ -43,6 +54,11 @@ const SQL_ARG_FLAGS = new Set(['-e', '--execute', '-c', '--command', '-q', '--qu
 const SERVICE_ACTIONS = new Set(['restart', 'reload', 'start', 'stop', 'enable', 'disable', 'delete']);
 
 const SQL_WRITE_RE = /\b(insert\s+into|update\s+[a-z0-9_$"`.\[\]-]+\s+set|delete\s+from|replace\s+into|merge\s+into|upsert\b|create\s+(?:table|index|view|schema|database|user|role)\b|alter\s+(?:table|view|schema|database|user|role)\b|drop\s+(?:table|index|view|schema|database|user|role)\b|truncate\s+(?:table\s+)?|grant\s+|revoke\s+|rename\s+table\b)\b/i;
+const SQL_IDENTIFIER_CHAR = /[\w$\u0080-\uffff]/;
+const SQL_GROUP_PREFIXES = new Set([
+  'select', 'distinct', 'from', 'where', 'having', 'in', 'exists', 'values',
+  'as', 'on', 'and', 'or', 'not', 'when', 'then', 'else', 'by', 'returning',
+]);
 
 function commandName(raw: string): string {
   return (raw.split(/[\\/]/).pop() || raw).toLowerCase();
@@ -54,16 +70,120 @@ function cleanTarget(raw: string | undefined): string | undefined {
   return value.slice(0, 120);
 }
 
-function sqlFinding(text: string): ExternalMutationFinding | null {
-  const match = SQL_WRITE_RE.exec(text);
+function isSqlCallOpening(code: string, opening: number): boolean {
+  let end = opening - 1;
+  while (end >= 0 && /\s/.test(code[end])) end--;
+  if (code[end] === ']') return true;
+  let start = end;
+  while (start >= 0 && SQL_IDENTIFIER_CHAR.test(code[start])) start--;
+  if (start === end) return false;
+  if (!SQL_GROUP_PREFIXES.has(code.slice(start + 1, end + 1).toLowerCase())) return true;
+  while (start >= 0 && /\s/.test(code[start])) start--;
+  return code[start] === '.';
+}
+
+/** Keep legacy write evidence only in the arguments of an opaque SQL call.
+ * Parentheses and name tokens come from masked SQL, not quoted data/comments. */
+function restoreSqlCallArguments(text: string, code: string, literals: ReadonlyArray<readonly [number, number]>): string {
+  if (!literals.length) return code;
+  const parentheses = code.matchAll(/[()]/g);
+  let next = parentheses.next();
+  let depth = 0;
+  let callDepth = 0;
+  let from = 0;
+  const parts: string[] = [];
+  for (const [start, end] of literals) {
+    while (!next.done && next.value.index < start) {
+      if (next.value[0] === '(') {
+        depth++;
+        if (!callDepth && isSqlCallOpening(code, next.value.index)) callDepth = depth;
+      } else {
+        if (callDepth === depth) callDepth = 0;
+        depth = Math.max(0, depth - 1);
+      }
+      next = parentheses.next();
+    }
+    if (!callDepth) continue;
+    parts.push(code.slice(from, start), text.slice(start, end));
+    from = end;
+  }
+  if (!parts.length) return code;
+  parts.push(code.slice(from));
+  return parts.join('');
+}
+
+/** Keep offsets into the original SQL for target display. Quoted identifiers
+ * still occupy an identifier position but cannot contribute SQL keywords. */
+function sqlCode(text: string, postgres: boolean): string {
+  const delimiter = /--|\/\*|['"`]|\\|#|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/g;
+  const lineBody = /[^\r\n]*/y;
+  const parts: string[] = [];
+  const potentialSqlArguments: Array<readonly [number, number]> = [];
+  let from = 0;
+  for (let match = delimiter.exec(text); match; match = delimiter.exec(text)) {
+    const start = match.index;
+    const token = match[0];
+    const body = delimiter.lastIndex;
+    let end: number;
+    let mask = ' ';
+    if (token === '--') {
+      // MySQL requires whitespace after --. Leave ambiguous input unchanged.
+      if (!postgres && body < text.length && !/\s/.test(text[body])) return text;
+      lineBody.lastIndex = body;
+      lineBody.exec(text);
+      end = lineBody.lastIndex;
+    } else if (token === '/*') {
+      const close = text.indexOf('*/', body);
+      if (close < 0 || /^m?!/i.test(text.slice(body, body + 2))) return text;
+      const nested = text.indexOf('/*', body);
+      if (nested >= 0 && nested < close) return text;
+      end = close + 2;
+    } else if (token.startsWith('$')) {
+      if (!postgres) return text;
+      if (start > 0 && /[\w$\u0080-\uffff]/.test(text[start - 1])) continue;
+      const close = text.indexOf(token, body);
+      if (close < 0) return text;
+      end = close + token.length;
+      mask = '?';
+    } else {
+      // Backslash escape and # comment rules vary across clients and modes.
+      if (token === '\\' || token === '#') return text;
+      end = body;
+      for (;;) {
+        const close = text.indexOf(token, end);
+        if (close < 0 || text.slice(end, close).includes('\\')) return text;
+        end = close + 1;
+        if (text[end] !== token) break;
+        end++;
+      }
+      mask = token === "'" ? '?' : '_';
+    }
+    // Double quotes are also string delimiters in some non-PG SQL modes.
+    if ((mask === '?' || (token === '"' && !postgres)) && SQL_WRITE_RE.test(text.slice(start, end))) {
+      potentialSqlArguments.push([start, end]);
+    }
+    parts.push(text.slice(from, start), mask.repeat(end - start));
+    delimiter.lastIndex = from = end;
+  }
+  parts.push(text.slice(from));
+  const code = parts.join('');
+  // These forms can execute a quoted body as code. Preserve existing
+  // detection inside it when lexical analysis cannot prove it is just data.
+  if (/\b(?:do|exec(?:ute)?|call|create\s+(?:or\s+replace\s+)?(?:function|procedure|trigger))\b|\b(?:dblink(?:_exec)?|eval|sp_executesql)\s*\(/i.test(code)) return text;
+  return restoreSqlCallArguments(text, code, potentialSqlArguments);
+}
+
+function sqlFinding(text: string, postgres = false): ExternalMutationFinding | null {
+  const code = sqlCode(text, postgres);
+  const match = SQL_WRITE_RE.exec(code);
   if (!match) return null;
   const phrase = match[1].toLowerCase().replace(/\s+/g, ' ');
   const action = phrase.split(' ')[0];
-  const statement = text.slice(match.index);
-  const target = cleanTarget(
-    /(?:insert\s+into|update|delete\s+from|replace\s+into|merge\s+into)\s+([a-z0-9_$"`.\[\]-]+)/i.exec(statement)?.[1]
-      || /(?:create|alter|drop|truncate|rename)\s+(?:(?:table|index|view|schema|database|user|role)\s+)?(?:if\s+(?:not\s+)?exists\s+)?([a-z0-9_$"`.\[\]-]+)/i.exec(statement)?.[1],
-  );
+  const statement = code.slice(match.index);
+  const targetMatch = /(?:insert\s+into|update|delete\s+from|replace\s+into|merge\s+into)\s+([a-z0-9_$"`.\[\]-]+)/i.exec(statement)
+    || /(?:create|alter|drop|truncate|rename)\s+(?:(?:table|index|view|schema|database|user|role)\s+)?(?:if\s+(?:not\s+)?exists\s+)?([a-z0-9_$"`.\[\]-]+)/i.exec(statement);
+  const targetEnd = targetMatch ? match.index + targetMatch.index + targetMatch[0].length : 0;
+  const target = targetMatch ? cleanTarget(text.slice(targetEnd - targetMatch[1].length, targetEnd)) : undefined;
   return { kind: 'database_write', action, ...(target ? { target } : {}) };
 }
 
@@ -78,22 +198,114 @@ function firstAction(args: readonly string[], optionsWithValues: ReadonlySet<str
   return undefined;
 }
 
+// Script hosts can run a command line that the shell classifier never sees;
+// launching one through open/Start-Process is not a local program launch.
+const LAUNCH_SCRIPT_HOSTS = /^(?:powershell|pwsh|cmd|command|bash|sh|zsh|dash|ksh|fish|wsl|wt|conhost|python(?:w|3(?:\.\d+)?)?|py|node|deno|bun|ruby|perl|php|wscript|cscript|mshta|rundll32|regsvr32|msiexec|osascript|terminal|iterm2?)(?:\.(?:exe|app|com))?$/i;
+// Script, installer and shortcut files run or redirect to something other than
+// the named local file.
+const LAUNCH_INDIRECT_EXTENSIONS = /\.(?:sh|bash|zsh|command|tool|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|py|pyw|rb|pl|php|scpt|applescript|workflow|reg|msi|msix|appx|pkg|mpkg|dmg|lnk|url|webloc|inetloc|desktop|scr|cpl)$/i;
+
+/** True when every operand and option value of an open/Start-Process call
+ * names a local program or file. Variables, URLs, protocol links, UNC shares,
+ * elevation, alternate credentials, script hosts and shortcuts are not local. */
+function launchIsLocal(args: readonly string[]): boolean {
+  for (const raw of args) {
+    const arg = String(raw || '').trim().replace(/^['"]|['"]$/g, '');
+    const lower = arg.toLowerCase();
+    if (!arg) continue;
+    if (/[$`%\x00-\x1f]/.test(arg)) return false;
+    if (/^-(?:verb|credential)(?::|$)/.test(lower)) return false;
+    // A one-letter prefix is a Windows drive, not a URL scheme.
+    if (/^[a-z][a-z0-9+.-]+:/i.test(arg) || arg.includes('://') || /^(?:\\\\|\/\/)/.test(arg)) return false;
+    if (arg.startsWith('-')) continue;
+    for (const part of arg.split(',')) {
+      const name = (part.trim().replace(/^['"]|['"]$/g, '').split(/[\\/]/).pop() || '');
+      if (LAUNCH_SCRIPT_HOSTS.test(name) || LAUNCH_INDIRECT_EXTENSIONS.test(name)) return false;
+    }
+  }
+  return true;
+}
+
+const START_PROCESS_PARAMETERS = [
+  'filepath', 'argumentlist', 'credential', 'workingdirectory', 'loaduserprofile', 'nonewwindow', 'passthru',
+  'redirectstandarderror', 'redirectstandardinput', 'redirectstandardoutput', 'verb', 'windowstyle', 'wait',
+  'usenewenvironment', 'environment', 'whatif', 'confirm',
+];
+const START_PROCESS_ALIASES: Readonly<Record<string, string>> = {
+  path: 'filepath', pspath: 'filepath', args: 'argumentlist', lup: 'loaduserprofile', nnw: 'nonewwindow',
+  rse: 'redirectstandarderror', rsi: 'redirectstandardinput', rso: 'redirectstandardoutput',
+};
+const START_PROCESS_SWITCHES = new Set(['loaduserprofile', 'nonewwindow', 'passthru', 'wait', 'usenewenvironment', 'whatif', 'confirm']);
+
+/** The program and arguments a `Start-Process` call runs, as one command line,
+ * when it passes arguments; otherwise null. The launched program receives
+ * them as if it ran directly, so the classifier can inspect that command. */
+export function startProcessCommandLine(args: readonly string[]): string | null {
+  let program: string | undefined;
+  const named: string[] = [];
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = String(args[index] ?? '');
+    const option = /^-([A-Za-z]+)(?::([\s\S]*))?$/.exec(arg);
+    const name = option?.[1].toLowerCase();
+    // PowerShell accepts an alias or any unambiguous parameter prefix.
+    const matches = name ? START_PROCESS_PARAMETERS.filter(parameter => parameter.startsWith(name)) : [];
+    const parameter = name && (START_PROCESS_ALIASES[name] ?? (matches.length === 1 ? matches[0] : matches.find(p => p === name)));
+    if (!parameter) { positional.push(arg); continue; }
+    // `-WhatIf` only describes the launch; `-WhatIf:$false` runs it.
+    if (parameter === 'whatif' && !/^\$false$/i.test(option![2] ?? '')) return null;
+    if (START_PROCESS_SWITCHES.has(parameter)) continue;
+    const value = option![2] ?? args[++index];
+    if (value === undefined) continue;
+    if (parameter === 'filepath') program = value;
+    else if (parameter === 'argumentlist') named.push(value);
+  }
+  // Positional binding: FilePath first, then ArgumentList.
+  if (program === undefined) program = positional.shift();
+  // An argument array arrives as one comma-joined word.
+  const argv = [...named, ...positional].map(value => value.replace(/,/g, ' ').trim()).filter(Boolean);
+  if (!program || !argv.length) return null;
+  const file = program.replace(/"/g, '');
+  return `${/\s/.test(file) ? `"${file}"` : file} ${argv.join(' ')}`;
+}
+
+function launchFinding(action: string, target: string | undefined, args: readonly string[]): ExternalMutationFinding | null {
+  if (!target) return null;
+  const displayTarget = cleanTarget(target);
+  return {
+    kind: 'external_launch', action,
+    ...(displayTarget ? { target: displayTarget } : {}),
+    ...(launchIsLocal(args) ? { local: 'launch' as const } : {}),
+  };
+}
+
+function isPlainWebLaunch(args: readonly string[], powershell = false): boolean {
+  const operands = powershell && args[0]?.toLowerCase() === '-filepath' ? args.slice(1) : args;
+  if (operands.length !== 1) return false;
+  const [url] = operands;
+  // The shell must receive one URL operand and no launch options or
+  // expansion markers. Regular percent-encoded URL bytes are supported.
+  return (!powershell || !url.includes(',')) && /^https?:\/\/[^/]/i.test(url)
+    && !/[\s\\$`*{}\u0000-\u001f\u007f]|%(?![a-f0-9]{2})|%[a-z_][\w]*%/i.test(url)
+    && safeExternalHttpUrl(url) !== null;
+}
+
 function hasHelp(args: readonly string[]): boolean {
   return args.some((arg) => HELP_FLAGS.has(arg.toLowerCase()));
 }
 
-function databaseMutation(args: readonly string[]): ExternalMutationFinding | null {
+function databaseMutation(args: readonly string[], postgres: boolean): ExternalMutationFinding | null {
   for (let i = 0; i < args.length; i++) {
     const lower = args[i].toLowerCase();
     if (SQL_ARG_FLAGS.has(lower) && args[i + 1]) {
-      const finding = sqlFinding(args[i + 1]);
+      const finding = sqlFinding(args[i + 1], postgres);
       if (finding) return finding;
       i++;
       continue;
     }
     const equal = /^(?:--execute|--command|--query)=(.*)$/is.exec(args[i]);
     if (equal) {
-      const finding = sqlFinding(equal[1]);
+      const finding = sqlFinding(equal[1], postgres);
       if (finding) return finding;
     }
   }
@@ -200,7 +412,7 @@ function shellLikeMutation(command: string): ExternalMutationFinding | null {
   for (const stage of shellStages(text)) {
     const effective = effectiveRemoteCommand(stage.words);
     if (!effective) continue;
-    const direct = classifyExternalMutationCommand(effective.cmd, effective.args);
+    const direct = classifyExternalMutationCommand(effective.cmd, effective.args, { allowPlainWebLaunch: false });
     if (direct) return direct;
     if (stage.redirectTargets.length) {
       const target = cleanTarget(stage.redirectTargets.at(-1));
@@ -255,19 +467,26 @@ function gitPushIsPreview(args: readonly string[], actionIndex: number): boolean
 }
 
 /** Classify one already-tokenized executable and its quote-stripped args. */
-export function classifyExternalMutationCommand(cmdRaw: string, args: readonly string[]): ExternalMutationFinding | null {
+export function classifyExternalMutationCommand(
+  cmdRaw: string,
+  args: readonly string[],
+  { allowPlainWebLaunch = true }: { allowPlainWebLaunch?: boolean } = {},
+): ExternalMutationFinding | null {
   const cmd = commandName(cmdRaw);
   const dryRun = args.some((arg) => arg === '--dry-run' || arg.startsWith('--dry-run='));
 
   if ((cmd === 'open' || cmd === 'xdg-open') && !hasHelp(args)) {
-    const target = cleanTarget(args.find((arg) => arg && !arg.startsWith('-')));
-    return target ? { kind: 'external_launch', action: 'open', target } : null;
+    if (allowPlainWebLaunch && isPlainWebLaunch(args)) return null;
+    const target = args.find((arg) => arg && !arg.startsWith('-'));
+    return launchFinding('open', target, args);
   }
   if (cmd === 'gio' && args[0]?.toLowerCase() === 'open' && !hasHelp(args)) {
-    const target = cleanTarget(args.slice(1).find((arg) => arg && !arg.startsWith('-')));
-    return target ? { kind: 'external_launch', action: 'open', target } : null;
+    if (allowPlainWebLaunch && isPlainWebLaunch(args.slice(1))) return null;
+    const target = args.slice(1).find((arg) => arg && !arg.startsWith('-'));
+    return launchFinding('open', target, args.slice(1));
   }
   if (cmd === 'start-process' && !hasHelp(args)) {
+    if (allowPlainWebLaunch && isPlainWebLaunch(args, true)) return null;
     const optionsWithValues = new Set(['-argumentlist', '-credential', '-filepath', '-redirectstandarderror', '-redirectstandardinput', '-redirectstandardoutput', '-verb', '-windowstyle', '-workingdirectory']);
     let target: string | undefined;
     for (let index = 0; index < args.length; index++) {
@@ -275,13 +494,13 @@ export function classifyExternalMutationCommand(cmdRaw: string, args: readonly s
       const lower = arg.toLowerCase();
       if (lower === '-whatif' || lower === '-whatif:$true') return null;
       if (optionsWithValues.has(lower)) {
-        if (lower === '-filepath') target = cleanTarget(args[index + 1]);
+        if (lower === '-filepath') target = args[index + 1];
         index++;
         continue;
       }
-      if (!arg.startsWith('-') && !target) target = cleanTarget(arg);
+      if (!arg.startsWith('-') && !target) target = arg;
     }
-    return target ? { kind: 'external_launch', action: 'start', target } : null;
+    return launchFinding('start', target, args);
   }
 
   // SHUTDOWN changes a service even when it targets localhost. It is not the
@@ -304,7 +523,7 @@ export function classifyExternalMutationCommand(cmdRaw: string, args: readonly s
   }
   if (DATABASE_CLIENTS.has(cmd)) {
     if (args.some((arg) => arg === '--help' || arg === '--version' || arg === '-?')) return null;
-    return databaseMutation(args);
+    return databaseMutation(args, cmd === 'psql');
   }
   if (cmd === 'curl' || cmd === 'curl.exe' || cmd === 'invoke-restmethod' || cmd === 'irm' || cmd === 'invoke-webrequest' || cmd === 'iwr') {
     return curlMutation(args);
@@ -474,6 +693,75 @@ function assignedLiteral(source: string, variable: string, code: Uint8Array): st
   return undefined;
 }
 
+// Database drivers, ORMs and SQL clients that can reach a server, a cloud
+// service or a non-sqlite3 engine. Any of them makes a SQL call's connection
+// ambiguous, so the script does not count as sqlite3-only.
+const NON_SQLITE_DATABASE_MODULES = new Set([
+  'psycopg', 'psycopg2', 'psycopg_pool', 'pg8000', 'asyncpg', 'aiopg', 'pgdb',
+  'pymysql', 'mysql', 'mysqldb', 'mysqlclient', 'aiomysql', 'asyncmy', 'mariadb',
+  'pymssql', 'pyodbc', 'pypyodbc', 'cx_oracle', 'oracledb', 'ibm_db', 'ibm_db_dbi',
+  'jaydebeapi', 'jpype', 'teradatasql', 'snowflake', 'redshift_connector', 'vertica_python',
+  'trino', 'prestodb', 'pyhive', 'impala', 'databricks', 'clickhouse_driver',
+  'clickhouse_connect', 'aiochclient', 'pymongo', 'motor', 'mongoengine', 'redis',
+  'aioredis', 'valkey', 'cassandra', 'neo4j', 'py2neo', 'elasticsearch', 'opensearchpy',
+  'influxdb', 'influxdb_client', 'chromadb', 'pinecone', 'weaviate', 'qdrant_client',
+  'pymilvus', 'supabase', 'postgrest', 'firebase_admin', 'google', 'googleapiclient',
+  'boto3', 'botocore', 'aioboto3', 'azure', 'sqlalchemy', 'sqlmodel', 'databases',
+  'peewee', 'pony', 'tortoise', 'django', 'ormar', 'piccolo', 'records', 'dataset',
+  'duckdb', 'apsw', 'libsql', 'libsql_client', 'libsql_experimental', 'sqlitecloud',
+  'pyrqlite', 'rqlite', 'adbc_driver_manager', 'adbc_driver_postgresql',
+  'adbc_driver_snowflake', 'adbc_driver_flightsql', 'sshtunnel', 'paramiko', 'fabric',
+]);
+
+/**
+ * Literal connection targets when Python source imports `sqlite3`, imports
+ * none of the modules above, loads no module or SQLite extension dynamically,
+ * and names no URI/UNC/remote literal connection target; otherwise null. This
+ * is lexical evidence for the user-selected `all_files_auto` locality rule,
+ * not a proof of the resource.
+ */
+function pythonSqliteOnlyScript(source: string, code: Uint8Array): string[] | null {
+  let sqlite = false;
+  // A statement starts a line or follows `;` or a compound header's `:`
+  // (`try: import x`, `if fast: import y`).
+  const statements = /(?:^|[;:])[ \t]*(?:import[ \t]+([^\n#;]+)|from[ \t]+(\.*[A-Za-z_][\w.]*|\.+)[ \t]+import\b)/gm;
+  // The shared mask keeps text after a mid-line `#` (a shell or JS word may
+  // contain one); in Python an unquoted `#` always starts a comment.
+  const inTrailingComment = (index: number): boolean => {
+    for (let i = source.lastIndexOf('\n', index - 1) + 1; i < index; i++) if (source[i] === '#' && code[i]) return true;
+    return false;
+  };
+  for (const match of executableMatches(source, statements, code)) {
+    if (inTrailingComment(match.index!)) continue;
+    // A continued import line can name further modules on the next line.
+    if (match[1]?.trimEnd().endsWith('\\')) return null;
+    const names = match[1] ? match[1].split(',').map(part => part.trim().split(/\s+/)[0]) : [match[2]];
+    for (const name of names) {
+      const root = String(name || '').replace(/^\.+/, '').split('.')[0].toLowerCase();
+      if (!root) continue;
+      if (root === 'sqlite3') sqlite = true;
+      else if (NON_SQLITE_DATABASE_MODULES.has(root)) return null;
+    }
+  }
+  if (!sqlite) return null;
+  // Builtin evaluation (not `re.compile` or `df.eval`), dynamic imports,
+  // extension loading and URI mode can each redirect the connection.
+  if (executableMatches(source, /(?<![.\w])(?:__import__|exec|eval|compile)\s*\(|\b(?:import_module|load_extension|enable_load_extension)\s*\(|\buri\s*=\s*True\b/g, code).next().value) return null;
+  const targets = literalCallArguments(source, new RegExp('\\bconnect\\s*\\(\\s*' + SCRIPT_LITERAL, 'gi'), code);
+  // A plain `DB = "..."` assignment is the common way to name the file.
+  for (const match of executableMatches(source, /\bconnect\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,)]/g, code)) {
+    const value = assignedLiteral(source, match[1], code);
+    if (value) targets.push(value);
+  }
+  for (const target of targets) {
+    // Literal extraction unescapes backslashes, so a raw `r"\\host"` arrives
+    // with one; a leading backslash may be a UNC share.
+    if (/^\s*(?:\\|\/\/|file:)|:\/\//i.test(target)) return null;
+  }
+  const unique = [...new Set(targets)];
+  return unique.length > 16 ? null : unique;
+}
+
 /**
  * Inspect script source for concrete write APIs. This intentionally requires
  * an executable call shape (execute/exec_command/upload/HTTP verb), so a SQL
@@ -540,6 +828,15 @@ function inspectScript(source: string, depth: number, language?: 'python'): Exte
     for (const value of new Set(evaluated)) for (const finding of inspectScript(value, depth + 1)) add(finding);
   }
 
+  const sqliteTargets = language === 'python' && findings.some(f => f.kind === 'database_write')
+    ? pythonSqliteOnlyScript(source, code) : null;
+  if (sqliteTargets) {
+    for (const finding of findings) {
+      if (finding.kind !== 'database_write') continue;
+      finding.local = 'sqlite_script';
+      if (sqliteTargets.length) finding.sqliteTargets = sqliteTargets;
+    }
+  }
   return findings;
 }
 

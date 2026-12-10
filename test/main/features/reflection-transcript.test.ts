@@ -32,6 +32,7 @@ interface ConvSpec {
   agentId: string;
   title?: string;
   createdAt?: string;
+  projectId?: string;
 }
 
 function writeConv(uid: string, spec: ConvSpec): { sessionId: string; gmemberSessionId: string } {
@@ -47,6 +48,7 @@ function writeConv(uid: string, spec: ConvSpec): { sessionId: string; gmemberSes
     agent_id: spec.agentId,
     skill_id: '',
     session_id: sessionId,
+    ...(spec.projectId ? { project_id: spec.projectId } : {}),
     created_at: spec.createdAt || new Date().toISOString(),
     updated_at: new Date().toISOString(),
   });
@@ -273,6 +275,26 @@ describe('reflection-transcript › renderSignalEntry', () => {
 // ── buildTranscript (I/O) ───────────────────────────────────────────────
 
 describe('reflection-transcript › buildTranscript', () => {
+  it('labels the projects the caller chooses and reports them for the batch', async () => {
+    for (const [cid, projectId] of [['c1', 'p_private'], ['c2', 'p_shared'], ['c3', undefined]] as const) {
+      const { sessionId } = writeConv(TEST_UID, { cid, agentId: '', title: `Task ${cid}`, createdAt: '2026-11-20T08:00:00.000Z', projectId });
+      writeSessionJsonl(TEST_UID, sessionId, [userMsg(`question ${cid}`, 100), agentMsg(`answer ${cid}`, 200)]);
+    }
+    const mod = await loadModule();
+    const labelled = await mod.buildTranscript(TEST_UID, '_default', 0, undefined,
+      { projectLabel: (pid) => pid === 'p_shared' ? undefined : pid });
+    expect(labelled.stats.convsIncluded).toBe(3);
+    expect(labelled.text).toContain('### c1 — Task c1 (2026-11-20) · project p_private');
+    expect(labelled.text).toContain('### c2 — Task c2 (2026-11-20)\n');
+    expect(labelled.text).toContain('### c3 — Task c3 (2026-11-20)\n');
+    expect(labelled.text).not.toContain('p_shared');
+    expect(labelled.projectIds).toEqual(['p_private']);
+
+    const plain = await mod.buildTranscript(TEST_UID, '_default', 0);
+    expect(plain.text).not.toContain('· project');
+    expect(plain.projectIds).toEqual([]);
+  });
+
   it('returns empty when no matching conversations exist', async () => {
     const mod = await loadModule();
     const r = await mod.buildTranscript(TEST_UID, '_default', Date.now() - 86400000);
@@ -360,26 +382,75 @@ describe('reflection-transcript › buildTranscript', () => {
     expect(r.stats.convsIncluded).toBe(0);
   });
 
-  it('caps at MAX_CONVS and drops older convs first', async () => {
+  it('reads the oldest settled conversations first and leaves the rest for a later batch', async () => {
     const mod = await loadModule();
-    // Create 7 convs all for agent-x
     for (let i = 0; i < 7; i++) {
       const cid = `c${i}`;
       const { sessionId, gmemberSessionId } = writeConv(TEST_UID, { cid, agentId: 'agent-x' });
       const baseTs = 1_000 + i * 1_000;  // ascending by index
-      writeSessionJsonl(TEST_UID, sessionId, [userMsg(`q${i}`, baseTs, 'user', 'commander')]);
+      writeSessionJsonl(TEST_UID, sessionId, [userMsg(`q${i} ` + 'x'.repeat(4000), baseTs, 'user', 'commander')]);
       writeSessionJsonl(TEST_UID, gmemberSessionId, [agentMsg(`a${i}`, baseTs + 100)]);
     }
 
-    const r = await mod.buildTranscript(TEST_UID, 'agent-x', 0);
+    // Room for about three of these conversations.
+    const r = await mod.buildTranscript(TEST_UID, 'agent-x', 0, 3_500);
     expect(r.stats.convsConsidered).toBe(7);
-    expect(r.stats.convsIncluded).toBe(mod.MAX_CONVS);
-    expect(r.stats.convsTruncated).toBeGreaterThanOrEqual(2);
+    expect(r.stats.convsIncluded).toBe(3);
+    expect(r.text).toContain('q0');
+    expect(r.text).toContain('q2');
+    expect(r.text).not.toContain('q3');
+    // Later conversations are not cropped into this batch; they wait.
+    expect(r.text).not.toContain('omitted');
+    expect(r.through).toEqual({ ms: 3_100, cid: 'c2' });
+    expect(r.remaining).toBe(4);
 
-    // Should have the most recent 5 (c2..c6), drop c0/c1
-    expect(r.text).not.toContain('q0');
-    expect(r.text).not.toContain('q1');
-    expect(r.text).toContain('q6');
+    // The next batch starts exactly where this one ended.
+    const next = await mod.buildTranscript(TEST_UID, 'agent-x', r.through!.ms, 3_500, { afterCid: r.through!.cid });
+    expect(next.text).toContain('q3');
+    expect(next.text).not.toContain('q2');
+    expect(next.through).toEqual({ ms: 6_100, cid: 'c5' });
+    expect(next.remaining).toBe(1);
+  });
+
+  it('crops only a first conversation larger than the whole budget, keeping its newest messages', async () => {
+    const { sessionId } = writeConv(TEST_UID, { cid: 'big', agentId: '' });
+    writeSessionJsonl(TEST_UID, sessionId, [
+      userMsg('OLDEST ' + 'x'.repeat(8000), 100), agentMsg('newest reply', 200),
+    ]);
+    const { sessionId: s2 } = writeConv(TEST_UID, { cid: 'small', agentId: '' });
+    writeSessionJsonl(TEST_UID, s2, [userMsg('later small', 300)]);
+    const mod = await loadModule();
+    const r = await mod.buildTranscript(TEST_UID, '_default', 0, 500);
+    expect(r.text).toContain('newest reply');
+    expect(r.text).not.toContain('OLDEST');
+    expect(r.text).not.toContain('later small');
+    expect(r.through).toEqual({ ms: 200, cid: 'big' });
+    expect(r.remaining).toBe(1);
+  });
+
+  it('skips conversations that have not been quiet for the idle window', async () => {
+    const { sessionId } = writeConv(TEST_UID, { cid: 'busy', agentId: '' });
+    writeSessionJsonl(TEST_UID, sessionId, [userMsg('still going', 5_000)]);
+    const { sessionId: s2 } = writeConv(TEST_UID, { cid: 'settled', agentId: '' });
+    writeSessionJsonl(TEST_UID, s2, [userMsg('done earlier', 1_000)]);
+    const mod = await loadModule();
+    const r = await mod.buildTranscript(TEST_UID, '_default', 0, mod.MAX_TOKENS, { idleBeforeMs: 2_000 });
+    expect(r.text).toContain('done earlier');
+    expect(r.text).not.toContain('still going');
+    expect(r.remaining).toBe(0);
+  });
+
+  it('treats a conversation at the cursor time as read only up to the cursor id', async () => {
+    for (const cid of ['t-a', 't-b']) {
+      const { sessionId } = writeConv(TEST_UID, { cid, agentId: '' });
+      writeSessionJsonl(TEST_UID, sessionId, [userMsg(`same moment ${cid}`, 1_000)]);
+    }
+    const mod = await loadModule();
+    const r = await mod.buildTranscript(TEST_UID, '_default', 1_000, mod.MAX_TOKENS, { afterCid: 't-a' });
+    expect(r.text).toContain('same moment t-b');
+    expect(r.text).not.toContain('same moment t-a');
+    const legacy = await mod.buildTranscript(TEST_UID, '_default', 1_000);
+    expect(legacy.stats.convsIncluded).toBe(0);
   });
 
   it('injects whitelisted system events at the right cid + ts', async () => {
@@ -430,17 +501,36 @@ describe('reflection-transcript › buildTranscript', () => {
     expect(ry.text).not.toContain('for x');
   });
 
-  it('tolerates missing gmember session file (defensive)', async () => {
+  it('counts a legacy conversation started with the agent before it replied', async () => {
     const { sessionId } = writeConv(TEST_UID, { cid: 'c1', agentId: 'agent-x' });
     writeSessionJsonl(TEST_UID, sessionId, [userMsg('lone q', 100, 'user', 'commander')]);
     // No gmember file written — agent never responded yet.
 
     const mod = await loadModule();
     const r = await mod.buildTranscript(TEST_UID, 'agent-x', 0);
+    expect(r.stats.convsIncluded).toBe(1);
+    expect(r.text).toContain('lone q');
+    // Another agent still gets nothing from it.
+    expect((await mod.buildTranscript(TEST_UID, 'agent-y', 0)).stats.convsIncluded).toBe(0);
+  });
 
-    // Filesystem scan finds no gmember-c1-agent-x.jsonl → conv excluded.
-    // (Plan §9.2 fix: ground-truth-based discovery, not conv.agent_id hint.)
-    expect(r.stats.convsIncluded).toBe(0);
+  it('finds a conversation a named agent joined through the synced roster, without a local member session', async () => {
+    writeConv(TEST_UID, { cid: 'roster', agentId: '' });
+    const idxPath = path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json');
+    const list = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+    Object.assign(list[0], { agent_ids: ['target'], commander_in_chat: true, participant_summary_updated_at: list[0].updated_at });
+    fs.writeFileSync(idxPath, JSON.stringify(list));
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(TEST_UID, 'roster');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      { id: 'a', ts: new Date(100).toISOString(), from: 'user', to: ['commander'], text: 'please analyse' },
+      { id: 'b', ts: new Date(200).toISOString(), from: 'target', to: ['user'], text: 'analysis done on another device' },
+    ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+    const mod = await loadModule();
+    const r = await mod.buildTranscript(TEST_UID, 'target', 0);
+    expect(r.stats.convsIncluded).toBe(1);
+    expect(r.text).toContain('analysis done on another device');
   });
 
   it('includes convs where agent was dispatched into another agent\'s conv', async () => {
@@ -589,6 +679,85 @@ describe('reflection evidence budget and complete conversation', () => {
     expect(result.text).toContain('agent x reply');
   });
 
+  it('resumes tied activity in the same ID order used to select a batch', async () => {
+    const mod = await loadModule();
+    const ids = ['Z', ...Array.from({ length: mod.MAX_CONVS }, (_, i) => 'a' + String(i).padStart(2, '0'))];
+    for (const cid of ids) {
+      const { gmemberSessionId } = writeConv(TEST_UID, { cid, agentId: 'agent-x' });
+      writeSessionJsonl(TEST_UID, gmemberSessionId, [agentMsg('message for ' + cid, 300)]);
+    }
+    const first = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+    expect(first.remaining).toBe(1);
+    const next = await mod.buildTranscript(TEST_UID, 'agent-x', first.through!.ms, mod.MAX_TOKENS,
+      { afterCid: first.through!.cid });
+    expect(next.stats.convsIncluded).toBe(1);
+    expect(next.remaining).toBe(0);
+    expect(first.stats.convsIncluded + next.stats.convsIncluded).toBe(ids.length);
+  });
+
+  it.each(['conversations', 'signals'])('keeps private %s read errors out of transcript diagnostics', async boundary => {
+    const logger = await import('../../../src/main/logger');
+    const warn = vi.fn();
+    const scoped = vi.spyOn(logger, 'createLogger').mockReturnValue({ warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() });
+    const mod = await loadModule();
+    const chats = await import('../../../src/main/features/chats');
+    const signals = await import('../../../src/main/features/expert_signals');
+    const marker = 'private-transcript-fixture';
+    writeConv(TEST_UID, { cid: 'task', agentId: 'agent-x' });
+    const error = Object.assign(new Error(marker), { name: marker, code: marker });
+    const failure = boundary === 'conversations' ? vi.spyOn(chats, 'listConversations').mockRejectedValue(error)
+      : vi.spyOn(signals, 'querySignalsForUser').mockRejectedValue(error);
+    try {
+      const result = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+      expect(Boolean(result.unavailable)).toBe(boundary === 'conversations');
+      expect(warn).toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('uid=' + TEST_UID);
+    } finally { failure.mockRestore(); scoped.mockRestore(); }
+  });
+
+  it('keeps the cursor pending when an older legacy message file cannot be read', async () => {
+    const older = writeConv(TEST_UID, { cid: 'older', agentId: 'agent-x' });
+    const newer = writeConv(TEST_UID, { cid: 'newer', agentId: 'agent-x' });
+    writeSessionJsonl(TEST_UID, newer.gmemberSessionId, [agentMsg('newer dialogue', 400)]);
+    const file = path.join(tmpDir, TEST_UID, 'cloud', 'sessions', older.gmemberSessionId + '.jsonl');
+    fs.mkdirSync(file);
+    const mod = await loadModule();
+    const blocked = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+    expect(blocked.unavailable).toBe(true);
+    expect(blocked.through).toBeUndefined();
+    fs.rmdirSync(file);
+    writeSessionJsonl(TEST_UID, older.gmemberSessionId, [agentMsg('older dialogue', 300)]);
+    const recovered = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+    expect(recovered.stats.convsIncluded).toBe(2);
+    expect(recovered.text).toContain('older dialogue');
+  });
+
+  it('retains the reading position while the legacy membership directory is unreadable', async () => {
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    for (const [cid, agentId, ms] of [['older', '', 300], ['newer', 'agent-x', 400]] as const) {
+      writeConv(TEST_UID, { cid, agentId });
+      const file = conversationMessageReadFile(TEST_UID, cid);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ id: cid, ts: new Date(ms).toISOString(),
+        from: 'user', to: ['agent-x'], text: cid }) + '\n');
+    }
+    const sessions = path.join(tmpDir, TEST_UID, 'cloud', 'sessions');
+    writeSessionJsonl(TEST_UID, 'gmember-older-agent-x', []);
+    fs.renameSync(sessions, sessions + '-saved');
+    fs.writeFileSync(sessions, '');
+    const mod = await loadModule();
+    const blocked = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+    expect(blocked.unavailable).toBe(true);
+    expect(blocked.through).toBeUndefined();
+
+    fs.unlinkSync(sessions);
+    fs.renameSync(sessions + '-saved', sessions);
+    const recovered = await mod.buildTranscript(TEST_UID, 'agent-x', 200);
+    expect(recovered.stats.convsIncluded).toBe(2);
+    expect(recovered.through).toEqual({ ms: 400, cid: 'newer' });
+  });
+
   it('does not revive deleted canonical dialogue from an old member session', async () => {
     const { gmemberSessionId } = writeConv(TEST_UID, { cid: 'deleted', agentId: 'agent-x' });
     writeSessionJsonl(TEST_UID, gmemberSessionId, [agentMsg('MUST STAY DELETED', 300)]);
@@ -628,5 +797,30 @@ describe('reflection evidence budget and complete conversation', () => {
     expect(trimmed.text).not.toContain('original request');
     expect(trimmed.text).not.toContain('other agent');
     expect(trimmed.text).toContain('current reply');
+  });
+});
+
+describe('reflection-transcript › selection rule', () => {
+  it('reads only unread, settled, idle conversations, breaking time ties by id', async () => {
+    const { isUnreadSettledConversation: rule } = await loadModule();
+    const conv = (id: string, processing = false) => ({ conversation_id: id, processing });
+    expect(rule(conv('b'), 2_000, { ms: 1_000 })).toBe(true);
+    expect(rule(conv('b'), 1_000, { ms: 1_000 })).toBe(false);
+    expect(rule(conv('b'), 1_000, { ms: 1_000, cid: 'a' })).toBe(true);
+    expect(rule(conv('a'), 1_000, { ms: 1_000, cid: 'a' })).toBe(false);
+    expect(rule(conv('b'), 2_000, { ms: 1_000 }, 1_500)).toBe(false);
+    expect(rule(conv('b', true), 2_000, { ms: 1_000 })).toBe(false);
+    expect(rule(conv('b'), Number.NaN, { ms: 1_000 })).toBe(false);
+  });
+
+  it('assigns conversations to Commander or to the named agents that joined them', async () => {
+    const { conversationBelongsToAgent: owns } = await loadModule();
+    const none = new Set<string>();
+    const c = (extra: Record<string, unknown>) => ({ conversation_id: 'c', agent_id: '', ...extra }) as any;
+    expect(owns(c({}), '_default', none)).toBe(true);
+    expect(owns(c({ agent_id: 'legacy' }), '_default', none)).toBe(false);
+    expect(owns(c({ agent_ids: ['x'] }), 'x', none)).toBe(true);
+    expect(owns(c({ agent_ids: ['x'] }), 'y', none)).toBe(false);
+    expect(owns(c({}), 'y', new Set(['c']))).toBe(true);
   });
 });

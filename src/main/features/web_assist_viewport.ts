@@ -2,6 +2,7 @@
  * alone would change every same-origin tab in the shared login session. */
 import { ipcMain, type IpcMainEvent, type WebContents } from 'electron';
 import { withOperationTimeout } from '../util/operation-timeout';
+import { MAX_PAGE_ZOOM } from './web_assist_page_size';
 
 interface Viewport {
   factor: number;
@@ -34,6 +35,10 @@ export function attachWebAssistViewport(contents: WebContents, factor: number): 
     if (!main(event)) return;
     state.ready = true;
     state.wake?.();
+    // A resend can reach the old document just before a fast reload commits;
+    // its receipt is then stale. The replacement re-sends at once instead of
+    // waiting out the timeout.
+    if (state.receipt && state.receipt.frame !== event.senderFrame.frameToken) state.receipt.resolve(false);
   };
   const applied = (event: IpcMainEvent, revision: unknown) => {
     if (!state.receipt || !main(event) || revision !== state.receipt.revision
@@ -65,7 +70,7 @@ export function attachWebAssistViewport(contents: WebContents, factor: number): 
 }
 
 export function setWebAssistViewport(contents: WebContents, factor: number): Promise<void> {
-  if (!Number.isFinite(factor) || factor <= 0 || factor > 1) return Promise.reject(new Error('browser_viewport_unavailable'));
+  if (!Number.isFinite(factor) || factor <= 0 || factor > MAX_PAGE_ZOOM) return Promise.reject(new Error('browser_viewport_unavailable'));
   const state = viewports.get(contents);
   if (!state) return Promise.reject(new Error('browser_viewport_unavailable'));
   state.factor = factor;

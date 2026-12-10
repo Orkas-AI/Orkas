@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createServer } from 'node:http';
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 import { trayMenu, selectTrayItem } from './fixtures/desktop-tray';
+import { elementsOf } from './fixtures/observed-elements';
 
 const closeDialog = (app: OrkasTestApp) => app.page!.locator('.ui-dialog-overlay').filter({ has: app.page!.locator('[data-id="background"]') });
 const records = (file: string): any[] => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
@@ -140,7 +141,7 @@ test(`a ${entry} fills and navigates its browser after closing without waking wi
     const act = async (label: string, page_action: string, text?: string) => {
       const observed = await call({ operation: 'observe', tab_id });
       expect(observed).toMatchObject({ ok: true });
-      const element = observed.elements.find((row: any) => row.label === label);
+      const element = elementsOf(observed).find((row: any) => row.label === label);
       expect(element).toBeTruthy();
       const input = { operation: 'act', tab_id, page_id: observed.page_id, element_ref: element.ref, page_action, ...(text === undefined ? {} : { text }) };
       expect(await call(input)).toMatchObject({ ok: true });

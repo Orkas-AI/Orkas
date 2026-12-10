@@ -51,6 +51,7 @@ When no sample exists, default to clear, concrete, reader-aware prose. Use neutr
 
 ### Developmental edit
 
+- When the user says a delivered piece is too short or too thin, or asks for a rewrite, treat it as a new draft of the whole artifact: re-check that the evidence covers the expanded scope (reopen primary sources as needed) and re-plan the title, structure and images, not only the body length.
 - Restate the reader promise and thesis from the draft; flag drift.
 - Give every section one necessary job. Merge duplicate sections and remove throat-clearing.
 - Check that each section answers the question established by its heading or transition.

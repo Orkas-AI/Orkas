@@ -23,7 +23,10 @@ import { appConversationRoot } from '../paths';
  * — `_normaliseConfig` migrates the legacy shape on first read (no
  * schema_version field; absence of `default` key is the migration signal).
  *
- * **Resolver shape**: `getWorkspacePath(uid, projectId?)` is **synchronous**.
+ * An initialized task keeps its original workspace when filed or unfiled.
+ * The binding is device-local and keyed by conversation ID.
+ *
+ * **Resolver shape**: `getWorkspacePath(uid, projectId?, cid?)` is synchronous.
  * Callers that have a cid (file-tools, group_chat bus, etc.) thread the
  * `project_id` through their opts pipeline rather than re-reading the conv
  * index per tool call — group_chat resolves the projectId once at the top
@@ -39,7 +42,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { dialog, BrowserWindow, shell } from 'electron';
 
-import { DEFAULT_USER_WORKSPACE, userWorkspaceConfigFile } from '../paths';
+import { conversationWorkspaceBindingFile, DEFAULT_USER_WORKSPACE, userWorkspaceConfigFile } from '../paths';
+import { safeId } from '../storage';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
 import { macosTccSensitivePath } from '../util/macos-tcc';
@@ -141,12 +145,74 @@ function readConfig(userId: string): WorkspaceConfig {
   return cfg;
 }
 
-function writeConfig(userId: string, cfg: WorkspaceConfig): void {
-  const p = configPath(userId);
+function writeWorkspaceSelection(p: string, value: WorkspaceConfig | ConversationWorkspaceBinding): void {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   const tmp = p + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf-8');
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8');
   fs.renameSync(tmp, p);
+}
+
+function writeConfig(userId: string, cfg: WorkspaceConfig): void {
+  writeWorkspaceSelection(configPath(userId), cfg);
+}
+
+interface ConversationWorkspaceBinding extends ScopeEntry {
+  originalPath: string;
+  originalDirectory: string;
+  // A prepared binding becomes active when membership leaves this scope.
+  // Keep it dormant if relocation fails or journal recovery restores the source.
+  fromProject?: string;
+}
+
+function readConversationWorkspaceBinding(userId: string, cid: string): ConversationWorkspaceBinding | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(conversationWorkspaceBindingFile(userId, cid), 'utf-8'));
+    if (typeof raw?.selectedPath !== 'string' || !path.isAbsolute(raw.selectedPath)
+      || typeof raw.originalPath !== 'string' || !path.isAbsolute(raw.originalPath)
+      || typeof raw.originalDirectory !== 'string' || !raw.originalDirectory) {
+      throw new Error('Invalid conversation workspace binding');
+    }
+    return {
+      ..._normaliseEntry(raw),
+      originalPath: raw.originalPath,
+      originalDirectory: raw.originalDirectory,
+      ...(typeof raw.fromProject === 'string' ? { fromProject: raw.fromProject } : {}),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function activeConversationBinding(userId: string, projectId?: string, cid?: string): ConversationWorkspaceBinding | null {
+  if (!cid || !safeId(cid)) return null;
+  const binding = readConversationWorkspaceBinding(userId, cid);
+  return binding?.fromProject === (projectId || '') ? null : binding;
+}
+
+export function prepareConversationWorkspaceMove(userId: string, cid: string, projectId: string | undefined, directory: string | undefined): void {
+  if (!directory || appConversationRoot(userId, cid)) return;
+  const existing = activeConversationBinding(userId, projectId, cid);
+  if (existing) {
+    if (existing.fromProject === undefined) return;
+    // Keep the first move's binding active when moving back into its source.
+    const { fromProject: _source, ...binding } = existing;
+    writeWorkspaceSelection(conversationWorkspaceBindingFile(userId, cid), binding);
+    return;
+  }
+  const cfg = readConfig(userId);
+  const selectedPath = _configuredDisplayPath(cfg, projectId);
+  writeWorkspaceSelection(conversationWorkspaceBindingFile(userId, cid), {
+    selectedPath,
+    originalPath: selectedPath,
+    originalDirectory: directory,
+    recentPaths: [],
+    fromProject: projectId || '',
+  });
+}
+
+export function purgeConversationWorkspaceBinding(userId: string, cid: string): void {
+  fs.rmSync(conversationWorkspaceBindingFile(userId, cid), { force: true });
 }
 
 // ── Scope helpers ────────────────────────────────────────────────────────
@@ -279,11 +345,47 @@ function _isManagedWorkspaceRoot(dirPath: string): boolean {
  * their downstream opts (group_chat does this at the top of runTurn,
  * threading through ChatOptions / LocalToolsOpts / FileToolsOpts).
  */
-export function getWorkspacePath(userId: string, projectId?: string, cid?: string): string {
-  const appRoot = cid && appConversationRoot(userId, cid);
-  if (appRoot) return path.join(appRoot, 'workspace');
+export function getWorkspacePath(userId: string, projectId?: string, cid?: string, useScopeFallback = false): string {
+  return getWorkspaceLocation(userId, projectId, cid, useScopeFallback).root;
+}
+
+export function getWorkspaceLocation(userId: string, projectId?: string, cid?: string, useScopeFallback = false): {
+  root: string;
+  directoryName?: string;
+} {
+  // Some callers used the project/default scope before they supported task
+  // bindings. Preserve their behavior for conversations without a binding.
+  const appRoot = !useScopeFallback && cid && appConversationRoot(userId, cid);
+  if (appRoot) return { root: path.join(appRoot, 'workspace') };
+  const binding = activeConversationBinding(userId, projectId, cid);
+  if (binding) {
+    return {
+      root: binding.selectedPath,
+      // Selecting another root must never reuse the basename of an unrelated
+      // task there. This name also survives revisiting the selected folder.
+      directoryName: binding.selectedPath === binding.originalPath ? binding.originalDirectory : `task-${cid}`,
+    };
+  }
   const cfg = readConfig(userId);
-  return _effectivePath(cfg, projectId);
+  // A conversation owns a child of its configured root. Resolving that child
+  // under a different root on disk failure may select another task's files.
+  return { root: cid && !useScopeFallback ? _configuredDisplayPath(cfg, projectId) : _effectivePath(cfg, projectId) };
+}
+
+/** Check a selected root only at actual access. The app-managed root and
+ * conversation child directories can legitimately be created lazily. */
+export function workspaceAccessError(
+  userId: string | undefined, projectId: string | undefined, cid: string | undefined, target: string,
+): string | null {
+  if (!userId || !cid) return null;
+  const root = getWorkspacePath(userId, projectId, cid);
+  if (root === DEFAULT_USER_WORKSPACE || appConversationRoot(userId, cid)) return null;
+  const relative = path.relative(root, target);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  try {
+    if (fs.statSync(root).isDirectory()) return null;
+  } catch { /* File tools report the selected workspace as unavailable. */ }
+  return 'E_WORKSPACE_UNAVAILABLE: The selected workspace directory is unavailable. Reconnect it or ask the user to choose an accessible workspace.';
 }
 
 /**
@@ -335,6 +437,7 @@ export function setWorkspacePath(
   userId: string,
   dirPath: string,
   projectId?: string,
+  cid?: string,
 ): { ok: true; path: string } | { ok: false; error: string } {
   const selection = _resolveWorkspaceSelection(dirPath);
   const resolved = selection.path;
@@ -348,7 +451,8 @@ export function setWorkspacePath(
   }
 
   const cfg = readConfig(userId);
-  const oldEntry = _readEntry(cfg, projectId);
+  const binding = activeConversationBinding(userId, projectId, cid);
+  const oldEntry = binding || _readEntry(cfg, projectId);
 
   const recents = (oldEntry.recentPaths || []).slice();
   if (oldEntry.selectedPath && oldEntry.selectedPath !== resolved) {
@@ -359,12 +463,18 @@ export function setWorkspacePath(
   const newIdx = recents.indexOf(resolved);
   if (newIdx !== -1) recents.splice(newIdx, 1);
 
-  const next = _writeEntry(cfg, projectId, {
+  const entry = {
     selectedPath: resolved,
     recentPaths: recents.slice(0, MAX_RECENT),
     ...(selection.macosTccSensitive ? { macosTccSensitive: true } : {}),
-  });
-  writeConfig(userId, next);
+  };
+  if (binding && cid) {
+    writeWorkspaceSelection(conversationWorkspaceBindingFile(userId, cid), {
+      ...entry, originalPath: binding.originalPath, originalDirectory: binding.originalDirectory,
+    });
+  } else {
+    writeConfig(userId, _writeEntry(cfg, projectId, entry));
+  }
   log.info('workspace path updated', {
     user_id: maskId(userId),
     project_id: projectId ? maskId(projectId) : '(default)',
@@ -378,7 +488,11 @@ export function setWorkspacePath(
  * Reset the given scope's selection. After reset, the effective path falls
  * through to the parent scope (project → default → DEFAULT_USER_WORKSPACE).
  */
-export function resetWorkspacePath(userId: string, projectId?: string): { ok: true; path: string } {
+export function resetWorkspacePath(userId: string, projectId?: string, cid?: string):
+  { ok: true; path: string } | { ok: false; error: string } {
+  if (activeConversationBinding(userId, projectId, cid)) {
+    return setWorkspacePath(userId, DEFAULT_USER_WORKSPACE, projectId, cid);
+  }
   const cfg = readConfig(userId);
   const oldEntry = _readEntry(cfg, projectId);
 
@@ -430,20 +544,21 @@ function _sweepFileCacheForWorkspace(userId: string, workspacePath: string): voi
  * UI which bucket the chip is acting on so the chip tooltip can show
  * context.
  */
-export function getWorkspaceInfo(userId: string, projectId?: string): {
+export function getWorkspaceInfo(userId: string, projectId?: string, cid?: string): {
   currentPath: string;
   defaultPath: string;
   isDefault: boolean;
   recentPaths: string[];
-  scope: 'default' | 'project';
+  scope: 'default' | 'project' | 'conversation';
   projectId?: string;
 } {
   const cfg = readConfig(userId);
-  const entry = _readEntry(cfg, projectId);
+  const binding = activeConversationBinding(userId, projectId, cid);
+  const entry = binding || _readEntry(cfg, projectId);
   // This runs on renderer boot to paint the workspace chip. It uses configured
   // strings only and never touches external directories.
-  const currentPath = _configuredDisplayPath(cfg, projectId);
-  const isDefault = !entry.selectedPath;
+  const currentPath = binding?.selectedPath || _configuredDisplayPath(cfg, projectId);
+  const isDefault = binding ? currentPath === DEFAULT_USER_WORKSPACE : !entry.selectedPath;
   const recentPaths = (entry.recentPaths || [])
     .filter((p) => p !== currentPath && p !== DEFAULT_USER_WORKSPACE)
     // Re-select protected recents through NSOpenPanel so the action carries
@@ -455,8 +570,8 @@ export function getWorkspaceInfo(userId: string, projectId?: string): {
     defaultPath: DEFAULT_USER_WORKSPACE,
     isDefault,
     recentPaths,
-    scope: projectId ? 'project' : 'default',
-    ...(projectId ? { projectId } : {}),
+    scope: binding ? 'conversation' : projectId ? 'project' : 'default',
+    ...(!binding && projectId ? { projectId } : {}),
   };
 }
 
@@ -539,6 +654,7 @@ export function sweepEmptyConvDirs(userId: string): { swept: number } {
 export async function openWorkspaceInFileManager(
   userId: string,
   projectId?: string,
+  cid?: string,
 ): Promise<
   | {
     ok: true;
@@ -553,10 +669,11 @@ export async function openWorkspaceInFileManager(
   // workspace. That is not a degradation. Only mark a fallback when the
   // first configured candidate for this scope differs from the effective
   // path because the configured candidate can no longer be used.
-  const configuredPath = projectId && cfg.projects[projectId]?.selectedPath
+  const binding = activeConversationBinding(userId, projectId, cid);
+  const configuredPath = binding?.selectedPath || (projectId && cfg.projects[projectId]?.selectedPath
     ? cfg.projects[projectId].selectedPath
-    : cfg.default.selectedPath;
-  const target = _effectivePath(cfg, projectId);
+    : cfg.default.selectedPath);
+  const target = binding?.selectedPath || _effectivePath(cfg, projectId);
   const fallbackUsed = !!configuredPath
     && path.resolve(configuredPath) !== path.resolve(target);
   // This is an explicit user action. Delegate availability and directory

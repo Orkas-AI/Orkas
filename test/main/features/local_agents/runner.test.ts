@@ -250,10 +250,12 @@ describe('local_agents/runner', () => {
     expect(restricted).not.toContain('Decide from meaning');
     expect(restricted).not.toContain('stable, reusable information');
     expect(restricted).not.toContain('save only compact facts');
-    // A CLI also loads its own native memory; Orkas memory wins for both
-    // saving and conflicts, without disabling the native store.
-    const precedence = "Orkas memory takes precedence over this CLI's native memory: save durable facts with cross_session_memory, "
-      + 'and when native memory conflicts with Orkas memory or project context, follow Orkas.';
+    // A CLI also loads its own native memory: project memory takes only
+    // project decisions, judgments and stable facts, the CLI's working lessons
+    // stay native, and Orkas wins conflicts without disabling the native store.
+    const precedence = 'Project memory is shared by everyone in the project: save there only decisions, judgments and stable facts about the project; '
+      + "keep your own working lessons (debugging and troubleshooting steps, environment quirks, task progress, commit status) in this CLI's native memory. "
+      + 'When native memory conflicts with Orkas memory or project context, follow Orkas.';
     expect(restricted).toContain(precedence);
     expect(restricted.indexOf(precedence)).toBeGreaterThan(restricted.indexOf('user/shared global memory is read-only'));
     expect(runner.buildBridgeSystemPrompt(['skills.read', 'chat.read', 'commander.handoff'])).not.toContain('native memory');
@@ -609,11 +611,13 @@ describe('local_agents/runner', () => {
     }
   });
 
-  it.each(['submitted', 'missing-context', 'cancelled', 'deadline', 'non-timeout', 'non-codex', 'tool-completed'])('does not restart Codex on %s without a safe recovery boundary', async boundary => {
+  it.each(['submitted', 'missing-context', 'cancelled', 'deadline', 'non-timeout', 'non-codex', 'tool-completed',
+    'checkpoint-timeout', 'checkpoint-protocol-error'])('does not restart Codex on %s without a safe recovery boundary', async boundary => {
     const bin = path.join(tmpDir, 'codex'); fs.writeFileSync(bin, 'fixture');
     const cli = boundary === 'non-codex' ? 'claude' : 'codex';
+    const requireResumeSession = boundary.startsWith('checkpoint-');
     mockDetect.mockResolvedValue({ type: cli, available: true, path: bin, version: cli === 'codex' ? '0.160.0' : '2.1.0' });
-    if (boundary === 'missing-context' || boundary === 'tool-completed') {
+    if (boundary === 'missing-context' || boundary === 'tool-completed' || requireResumeSession) {
       mockCliFallback.mockImplementation(current => current.path === bin
         ? { type: cli, available: true, path: path.join(tmpDir, 'other-codex'), version: '0.159.3' } : null);
     }
@@ -629,17 +633,18 @@ describe('local_agents/runner', () => {
       if (boundary === 'cancelled') controller.abort();
       if (boundary === 'deadline') now = deadlineAt;
       opts.onEvent({ type: 'done', status: 'failed', failureKind: 'cli_protocol',
-        bootstrapTimeout: boundary !== 'non-timeout', retrySafe: boundary !== 'submitted' });
+        bootstrapTimeout: !['non-timeout', 'checkpoint-protocol-error'].includes(boundary), retrySafe: boundary !== 'submitted' });
     });
     mockCodexBackendImpl = backend;
     mockBackendImpl = backend;
     const previous = process.env.ORKAS_BRIDGE_DISABLED; process.env.ORKAS_BRIDGE_DISABLED = '1';
     try {
       const result = await (await loadRunner()).run({ uid: TEST_UID, cid: 'bootstrap-boundary', agentId: 'a',
-        cli, cwd: tmpDir, prompt: 'current delta', resumeSessionId: 'old-thread',
+        cli, cwd: tmpDir, prompt: 'current delta', resumeSessionId: 'old-thread', requireResumeSession,
         ...(boundary === 'missing-context' ? {} : { resumeFallbackPrompt: 'bounded history and task' }),
         deadlineAt, signal: controller.signal, onEvent: () => {} });
       expect(backend).toHaveBeenCalledOnce();
+      if (requireResumeSession) expect(backend).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: 'old-thread', requireResumeSession: true }));
       expect(result.status).toBe('failed');
     } finally {
       clock.mockRestore();
@@ -882,6 +887,26 @@ describe('local_agents/runner', () => {
       expect((await run).status).toBe('cancelled'); expect(backend).not.toHaveBeenCalled();
     } finally { capabilities.mockRestore(); if (previous === undefined) delete process.env.ORKAS_BRIDGE_DISABLED; else process.env.ORKAS_BRIDGE_DISABLED = previous; }
   });
+  it('keeps what each browser batch step does and drops what it enters', async () => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
+    mockBackendImpl = async ({ onEvent }) => {
+      onEvent({ type: 'tool-event', tool: 'mcp__orkas__inner_browser', callId: 'batch-1', phase: 'use', input: { operation: 'act', steps: [
+        { element_ref: 'e1', page_action: 'fill', text: 'private-phone-138' }, { element_ref: 'e2', page_action: 'select', values: ['private-option'] },
+        { page_action: 'press', keys: 'private-keys' }, { page_action: 'Not an action: private-text' }, 'private-string', null,
+      ] } });
+      onEvent({ type: 'tool-event', tool: 'other_tool', callId: 'other-1', phase: 'use', input: { steps: ['private-plan'] } });
+      onEvent({ type: 'done', status: 'completed', output: 'done', durationMs: 1 });
+    };
+    const events: any[] = [];
+    const result = await (await loadRunner()).run({ uid: TEST_UID, cid: 'c-batch-steps', agentId: 'agent-x', cli: 'claude',
+      prompt: 'order', cwd: tmpDir, signal: new AbortController().signal, onEvent: e => events.push(e) });
+    expect(events.find(event => event.callId === 'batch-1').input).toEqual({ operation: 'act',
+      steps: [{ page_action: 'fill' }, { page_action: 'select' }, { page_action: 'press' }] });
+    expect(events.find(event => event.callId === 'other-1').input).not.toHaveProperty('steps');
+    const persisted = fs.readFileSync(path.join(tmpDir, TEST_UID, 'local', 'file_cache', 'local-agent-runs', result.runId, 'events.jsonl'), 'utf8');
+    expect(JSON.stringify(events) + persisted).not.toContain('private-');
+  });
+
   it('adds and persists a duration for each correlated CLI tool result', async () => {
     mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
     mockBackendImpl = async ({ onEvent }) => {
@@ -1337,7 +1362,9 @@ describe('local_agents/runner', () => {
     const selected: string[][] = [];
     mockBackendImpl = async ({ bridge, onEvent }) => {
       expect((await callRunnerBridge(bridge, 'publish_outputs', { paths: ['report.txt'] })).result).toMatchObject({ requested: 1, published: 1, outputs: [{ path: output }] });
-      expect((await callRunnerBridge(bridge, 'publish_outputs', { paths: [] })).result).toEqual({ requested: 0, published: 0, outputs: [] });
+      expect((await callRunnerBridge(bridge, 'publish_outputs', { paths: [] })).result).toMatchObject({
+        evidence_scope: 'turn_output_selection', selection_complete: true, requested: 0, published: 0, outputs: [],
+      });
       onEvent({ type: 'done', status: 'completed', output: 'Ready' });
     };
     const runner = await loadRunner();

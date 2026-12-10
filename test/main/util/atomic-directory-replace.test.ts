@@ -29,6 +29,25 @@ describe('atomic directory replacement', () => {
     return fs.readdirSync(root).filter((name) => name.startsWith('.installed-item.install-'));
   }
 
+  it.runIf(process.platform === 'win32')('activates and rolls back a directory with a long staging path', async () => {
+    const parent = path.join(root, 's'.repeat(140));
+    target = path.join(parent, `app-${'a'.repeat(64)}`);
+    writeCurrent();
+    const prepare = async (staged: string) => {
+      expect(path.dirname(staged)).toBe(parent);
+      expect(staged.length).toBeGreaterThan(260);
+      fs.writeFileSync(path.join(staged, 'content.txt'), 'replacement', 'utf8');
+    };
+
+    await expect(replaceDirectoryAtomically(target, prepare, async () => {
+      throw new Error('metadata rejected');
+    })).rejects.toThrow('metadata rejected');
+    expect(fs.readFileSync(path.join(target, 'content.txt'), 'utf8')).toBe('working');
+    await replaceDirectoryAtomically(target, prepare);
+    expect(fs.readFileSync(path.join(target, 'content.txt'), 'utf8')).toBe('replacement');
+    expect(fs.readdirSync(parent)).toEqual([path.basename(target)]);
+  });
+
   it('sweeps abandoned staging while preserving prior copies and live work', async () => {
     // Directory presence cannot establish that a crashed replacement committed.
     // Keep its prior copy even when an installed-looking target also exists.
@@ -82,6 +101,34 @@ describe('atomic directory replacement', () => {
       fs.writeFileSync(path.join(staged, 'content.txt'), 'replacement', 'utf8');
     }, commit);
 
+    expect(fs.readFileSync(path.join(target, 'content.txt'), 'utf8')).toBe('replacement');
+    expect(commit).toHaveBeenCalledOnce();
+    expect(transactionArtifacts()).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'win32')('installs prepared content after a transient Windows sharing violation', async () => {
+    writeCurrent();
+    const rename = nativeFs.promises.rename.bind(nativeFs.promises);
+    const locked = Object.assign(new Error('injected staging directory sharing violation'), { code: 'EPERM' });
+    let stagingWasLocked = false;
+    const spy = vi.spyOn(nativeFs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === target && !stagingWasLocked) {
+        stagingWasLocked = true;
+        throw locked;
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    const commit = vi.fn(async () => undefined);
+    try {
+      await replaceDirectoryAtomically(target, async (staged) => {
+        fs.writeFileSync(path.join(staged, 'content.txt'), 'replacement', 'utf8');
+      }, commit);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(stagingWasLocked).toBe(true);
     expect(fs.readFileSync(path.join(target, 'content.txt'), 'utf8')).toBe('replacement');
     expect(commit).toHaveBeenCalledOnce();
     expect(transactionArtifacts()).toEqual([]);

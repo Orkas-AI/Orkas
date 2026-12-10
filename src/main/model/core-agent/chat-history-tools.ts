@@ -1,6 +1,7 @@
 import { defaultNumericRange } from '../../../../bin/tool-input-compat.cjs';
 import { readToolResultExcerpt } from './tool-result-tools';
-import { hasHistoryProcess, historyMessageIndex, historyMessages, historyProcessTextAt, historyRecordText, historyToolResultSource } from '../../features/chat-history-records';
+import { hasHistoryProcess, historyMessageIndex, historyMessages, historyProcessTextAt, historyRecordText, historyRunTimingSummary,
+  historyToolResultSource, matchesPredecessorHistoryRecord, predecessorProducedFiles, type PredecessorHistoryRecord } from '../../features/chat-history-records';
 import { withRetrievalBudget, RETRIEVAL_OUTPUT_BUDGET_KEY, DEFAULT_INLINE_RESULT_TOKENS, boundedRetrievalText, estimateToolResultTokens } from '../../util/tool-result-cap';
 /**
  * Conversation-history tools injected into main-conversation runners.
@@ -16,6 +17,8 @@ import { safeId } from '../../storage';
 import { conversationMessageReadFile } from '../../util/project-layout';
 import * as chats from '../../features/chats';
 import * as search from '../../features/search';
+import * as projectTasks from '../../features/project_tasks';
+import * as autoTasks from '../../features/auto_tasks';
 import { z } from 'zod';
 
 const historyContract = require('../../../../bin/chat-history-contract.cjs');
@@ -27,10 +30,18 @@ export interface ChatHistoryToolsOpts {
   /** Stable id of the message that triggered this run. Current-scope reads
    * stop strictly before it so a tool cannot observe concurrent/future rows. */
   currentMessageId?: string;
+  /** Body-only exact reads of deliveries already handed to this turn. */
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
   projectId?: string;
   /** Host-authoritative capability boundary. Group Agents and CLI Agents pass
    * only `current`; Commander passes all three scopes. */
   allowedScopes?: readonly ChatHistoryScope[];
+  /** Scope used when a call names none. Named Agents keep `current` even
+   *  where `project` is also allowed (requester-confirmed 2026-11-27). */
+  defaultScope?: ChatHistoryScope;
+  /** Commander inside a project: offer `list` over `projectId`'s
+   *  conversations (requester-confirmed 2026-11-26). */
+  listProjectConversations?: boolean;
 }
 
 export type ChatHistoryScope = 'current' | 'project' | 'all';
@@ -199,6 +210,7 @@ function allowedScopes(opts: ChatHistoryToolsOpts): readonly ChatHistoryScope[] 
 function defaultScope(opts: ChatHistoryToolsOpts): ChatHistoryScope {
   const allowed = allowedScopes(opts);
   if (allowed.length === 1) return allowed[0];
+  if (opts.defaultScope && allowed.includes(opts.defaultScope)) return opts.defaultScope;
   return opts.projectId ? 'project' : 'all';
 }
 
@@ -495,10 +507,22 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
       const historySource = await historyMessageIndex(opts.userId, cid);
       if (!historySource.stamp) return unavailableHistory('read', 'source_unavailable');
       const indexedMessages = historySource.entries.map((entry) => ({ index: entry.index, message: entry.metadata }));
-      const available = cid === opts.currentCid && opts.currentMessageId
+      let available = cid === opts.currentCid && opts.currentMessageId
         ? currentVisibleRows(indexedMessages, opts.currentMessageId)
         : indexedMessages.filter(({ message }) => !message.deleted_at && !message.dispatch);
       if (!available) return unavailableHistory('read', 'boundary_unavailable');
+      // Task deliveries can be newer than the recipient's triggering message.
+      // Only an exact delivery read can reach a record beyond this window.
+      const predecessor = opts.predecessorHistoryRecords?.length && scope === 'current' && typeof input.record_id === 'string'
+        && input.page === undefined && input.turn_id === undefined && input.tool_call_id === undefined
+        && processIndex === undefined && input.output_cursor === undefined && input.include_process !== true
+        && !available.some(({ message }) => message.id === input.record_id)
+        ? opts.predecessorHistoryRecords?.find(record => record.messageId === input.record_id)
+        : undefined;
+      if (predecessor) {
+        available = indexedMessages.filter(({ message }) => matchesPredecessorHistoryRecord(message, predecessor));
+        if (available.length !== 1) return unavailableHistory('read', 'source_unavailable');
+      }
       if (!available.length) return { content: `chat_history(read): No readable messages in the requested history scope — ${cid}` };
 
       let selected: IndexedMessage[];
@@ -606,12 +630,13 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
         page: { mode: 'before', index: lo, count: 10 }, include_process: includeProcess }))}. -->`
         : '<!-- This window reaches the start of readable history. -->';
       const footer = (locator: string) => `\n<next_read>${attrOf(locator)}</next_read>`
-        + (locator === 'done' ? `\n${olderHint}` : '') + '\n</chat-history>';
+        + (locator === 'done' && !predecessor ? `\n${olderHint}` : '') + '\n</chat-history>';
       const locatorFor = (position: number, cursor: number) => JSON.stringify(historyContract.locator({
         ...readIdentity,
         record_id: selected[position].message.id,
-        ...(processIndex !== undefined ? { process_index: processIndex }
-          : { page: { mode: 'from', index: selected[position].index, count: selected.length - position } }),
+        ...(processIndex !== undefined ? { process_index: processIndex } : {}),
+        ...(!predecessor && processIndex === undefined
+          ? { page: { mode: 'from', index: selected[position].index, count: selected.length - position } } : {}),
         cursor, include_process: includeProcess,
         ...(input.turn_id ? { turn_id: input.turn_id } : {}),
         ...(input.tool_call_id ? { tool_call_id: input.tool_call_id } : {}),
@@ -620,14 +645,25 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
       let next = 'done';
       let outputHintsRemaining = 2;
       for (let i = 0; i < selected.length; i++) {
-        const [msg] = await historyMessages(opts.userId, cid, [selected[i].index], historySource);
-        const body = processIndex !== undefined ? historyProcessTextAt(msg, Number(processIndex)) : historyRecordText(msg, includeProcess);
+        const [msg] = await historyMessages(opts.userId, cid, [selected[i].index], historySource).catch(error => {
+          if (!predecessor) throw error;
+          return [];
+        });
+        if (predecessor && (!msg || !matchesPredecessorHistoryRecord(msg, predecessor))) {
+          return unavailableHistory('read', 'source_unavailable');
+        }
+        const record = predecessor ? {
+          text: msg.text,
+          ...(predecessor.includeProduced ? { produced: predecessorProducedFiles(msg.produced) } : {}),
+        } : msg;
+        const body = processIndex !== undefined ? historyProcessTextAt(msg, Number(processIndex))
+          : historyRecordText(record, includeProcess);
         if (body === undefined) return { content: 'chat_history(read): public process segment unavailable in the selected record.', isError: true };
         const item = processIndex !== undefined ? msg.process?.[Number(processIndex)] as any : undefined;
         if (input.tool_call_id && processIndex !== undefined && item?.event?.data?.id !== input.tool_call_id) {
           return { content: 'chat_history(read): process segment does not belong to tool_call_id.', isError: true };
         }
-        let processRead = !includeProcess && hasHistoryProcess(msg)
+        let processRead = !predecessor && !includeProcess && hasHistoryProcess(msg)
           ? `\n<process_read>${attrOf(JSON.stringify(historyContract.locator({ action: 'read', scope,
             ...(scope !== 'current' ? { cid } : {}), record_id: msg.id, include_process: true })))}</process_read>` : '';
         // A start event and its captured end share one call identity. Whole
@@ -653,8 +689,12 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
         }
         const cursor = i === 0 ? boundedInt(input.cursor, 0, 0, Number.MAX_SAFE_INTEGER) : 0;
         if (cursor > body.length) return { content: 'chat_history(read): cursor exceeds the selected record length.', isError: true };
+        const timing = !predecessor && processIndex === undefined && messageActor(msg) !== 'user'
+          ? historyRunTimingSummary(msg) : undefined;
+        const timingAttrs = timing ? ' runtime_scope="actor_run"' + Object.entries(timing)
+          .map(([key, value]) => ` runtime_${key}="${attrOf(String(value))}"`).join('') : '';
         const envelope = (text: string, end: number) =>
-          `<msg index="${selected[i].index}" id="${attrOf(msg.id)}" from="${attrOf(messageActor(msg))}" time="${attrOf(messageTime(msg))}" covered="${cursor}-${end}" next_cursor="${end < body.length ? end : 'done'}">\n${attrOf(text)}${processRead}\n</msg>`;
+          `<msg index="${selected[i].index}" id="${attrOf(msg.id)}" from="${attrOf(messageActor(msg))}" time="${attrOf(messageTime(msg))}"${timingAttrs} covered="${cursor}-${end}" next_cursor="${end < body.length ? end : 'done'}">\n${attrOf(text)}${processRead}\n</msg>`;
         const nextLocator = (end: number) => locatorFor(i, end);
         const render = (item: string, locator: string) => header + [...outputs, item].filter(Boolean).join('\n')
           + footer(locator);
@@ -686,28 +726,102 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
   };
 }
 
-type ChatHistoryAction = 'search' | 'read';
+type ChatHistoryAction = 'search' | 'read' | 'list';
 
 const CHAT_HISTORY_ACTION_FIELDS: Readonly<Record<ChatHistoryAction, ReadonlySet<string>>> = {
   search: new Set(['action', 'query', 'k', 'scope', 'include_current']),
   read: new Set([
     'action', 'cid', 'page', 'scope', 'record_id', 'turn_id', 'tool_call_id', 'process_index', 'include_process', 'cursor', 'max_tokens', 'output_cursor',
   ]),
+  list: new Set(['action', 'offset', 'limit']),
 };
+
+const LIST_TODOS_PER_CONVERSATION = 5;
+const LIST_TEXT_CHARS = 120;
+
+function firstLine(text: string): string {
+  const line = String(text || '').split('\n')[0].trim();
+  return line.length > LIST_TEXT_CHARS ? `${line.slice(0, LIST_TEXT_CHARS)}…` : line;
+}
+
+function dayOf(iso: string | undefined): string | undefined {
+  const ms = Date.parse(iso || '');
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : undefined;
+}
+
+/** This project's conversations, newest activity first, each with the to-dos
+ *  started from it (first line and status), the automation it came from and
+ *  whether it is running. Reads only the conversation and task indexes. */
+function createChatListTool(opts: ChatHistoryToolsOpts): AgentTool {
+  return {
+    name: 'chat_history_list',
+    description: 'List project conversations.',
+    inputSchema: { type: 'object', properties: {} },
+    async execute(input) {
+      const pid = opts.projectId || '';
+      if (!pid) return { content: JSON.stringify({ tool: 'chat_history', code: 'list_unavailable', message: 'list needs a project' }), isError: true };
+      const offset = Number.isInteger(input.offset) ? Number(input.offset) : 0;
+      const limit = Number.isInteger(input.limit) ? Number(input.limit) : historyContract.LIST_DEFAULT_LIMIT;
+      const activity = (conv: chats.Conversation) => Date.parse(conv.last_active_at || conv.updated_at || conv.created_at || '') || 0;
+      const conversations = (await chats.listConversations(opts.userId))
+        .filter((conv) => conv.project_id === pid && !conv.deleted_at)
+        .sort((a, b) => activity(b) - activity(a) || a.conversation_id.localeCompare(b.conversation_id));
+      const page = conversations.slice(offset, offset + limit);
+      const todosByCid = new Map<string, Array<{ text: string; status: string }>>();
+      if (page.length) {
+        const cids = new Set(page.map((conv) => conv.conversation_id));
+        for (const task of await projectTasks.listTaskSearchRows(opts.userId, pid)) {
+          if (!task.origin_cid || !cids.has(task.origin_cid)) continue;
+          const list = todosByCid.get(task.origin_cid) || [];
+          if (list.length < LIST_TODOS_PER_CONVERSATION) list.push({ text: firstLine(task.content), status: String(task.status || '') });
+          todosByCid.set(task.origin_cid, list);
+        }
+      }
+      const automationIds = new Set(page.map((conv) => conv.origin_auto_task_id).filter(Boolean));
+      const automations = new Map<string, string>();
+      if (automationIds.size) {
+        for (const task of await autoTasks.listTaskSearchRows(opts.userId)) {
+          if (automationIds.has(task.id)) automations.set(task.id, firstLine(task.title || task.content || ''));
+        }
+      }
+      const rows = page.map((conv) => {
+        const todos = todosByCid.get(conv.conversation_id) || [];
+        const automation = conv.origin_auto_task_id ? automations.get(conv.origin_auto_task_id) : undefined;
+        return {
+          cid: conv.conversation_id,
+          title: firstLine(conv.title || ''),
+          started: dayOf(conv.created_at),
+          last_active: dayOf(conv.last_active_at || conv.updated_at),
+          ...(todos.length ? { todos } : {}),
+          ...(automation ? { automation } : {}),
+          ...(conv.processing ? { running: true } : {}),
+        };
+      });
+      const next = offset + rows.length;
+      return { content: JSON.stringify({
+        conversations: rows,
+        total: conversations.length,
+        ...(next < conversations.length ? { next_offset: next } : {}),
+      }) };
+    },
+  };
+}
 
 export function createChatHistoryTool(opts: ChatHistoryToolsOpts): AgentTool {
   const search = createChatSearchTool(opts);
   const read = createChatReadTool(opts);
   const scopeEnum = [...allowedScopes(opts)];
-  const operations: Readonly<Record<ChatHistoryAction, AgentTool>> = { search, read };
+  const listing = !!opts.listProjectConversations && !!opts.projectId;
+  const contractOpts = { list: listing, defaultScope: defaultScope(opts) };
+  const operations: Readonly<Record<ChatHistoryAction, AgentTool>> = { search, read, list: createChatListTool(opts) };
   return {
     name: 'chat_history',
     executionMode: 'parallel',
     description: historyContract.description,
     compatibilityInputFields: ['cid', ...historyContract.rejectedFields, ...historyContract.legacyReadFields],
-    inputSchema: historyContract.inputSchema(z, scopeEnum),
+    inputSchema: historyContract.inputSchema(z, scopeEnum, contractOpts),
     async execute(input, ctx) {
-      const projected = historyContract.project(z, input, scopeEnum);
+      const projected = historyContract.project(z, input, scopeEnum, contractOpts);
       if (projected.error) return { content: JSON.stringify({ tool: 'chat_history', ...projected.error }), isError: true };
       const effective = projected.input as Record<string, unknown>;
       const action = effective.action as ChatHistoryAction;

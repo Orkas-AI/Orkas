@@ -425,6 +425,46 @@ export type PptxChartSpec = {
   [key: string]: unknown;
 };
 
+/**
+ * A labelled point series such as `Rate:East:75,West:35,North:90`
+ * is unambiguous when the caller supplies the same explicit categories.
+ * OfficeCLI otherwise interprets the commas as separate series, all with
+ * a value at the first category. Convert only this distinct one-series
+ * representation; the normal positional and semicolon-separated formats
+ * (including sparse values) retain their existing engine contract.
+ */
+export function normalizePptxLabelledSeries(data: unknown, categories: unknown):
+  { data: string } | { error: string } | undefined {
+  if (typeof data !== 'string' || typeof categories !== 'string' || data.includes(';')) return;
+  const first = data.indexOf(':');
+  if (first < 1) return;
+  const series = data.slice(0, first).trim();
+  const points = data.slice(first + 1).split(',');
+  if (!series || points.length < 2) return;
+  const values = new Map<string, string>();
+  let duplicate = false;
+  for (const point of points) {
+    const match = /^([^:]+):[^\S\r\n]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/.exec(point.trim());
+    if (!match || !match[1].trim() || !Number.isFinite(Number(match[2]))) return;
+    const label = match[1].trim();
+    if (values.has(label)) duplicate = true;
+    values.set(label, match[2]);
+  }
+  const labels = categories.split(',').map(label => label.trim());
+  if (duplicate || labels.some(label => !label || !values.has(label))
+    || new Set(labels).size !== labels.length || labels.length !== values.size) {
+    return { error: 'Labelled chart data must match the explicit category labels exactly once each; supply matching labels or use positional Series:1,2,3 with the category order.' };
+  }
+  return { data: series + ':' + labels.map(label => values.get(label)).join(',') };
+}
+
+function normalizePptxChartProps(props: Record<string, string>): Record<string, string> {
+  const labelled = normalizePptxLabelledSeries(props.data, props.categories);
+  if (!labelled) return props;
+  if ('error' in labelled) throw new OfficeEditInputError(labelled.error);
+  return { ...props, data: labelled.data };
+}
+
 export const PPTX_THEME_KEYS = [
   'headingFont', 'bodyFont', 'headingFont.ea', 'bodyFont.ea',
   'headingFont.cs', 'bodyFont.cs', 'dk1', 'lt1', 'dk2', 'lt2',
@@ -615,7 +655,7 @@ function buildPptxSlideBatch(
       if (!chartType) continue;
       const chartProps: Record<string, string> = { chartType };
       addPassthrough(chartProps, chart, PPTX_CHART_STRUCTURAL);
-      ops.push({ command: 'add', parent: slidePath, type: 'chart', props: chartProps });
+      ops.push({ command: 'add', parent: slidePath, type: 'chart', props: normalizePptxChartProps(chartProps) });
     }
   }
 
@@ -761,7 +801,9 @@ export function buildEditBatch(ops: readonly EditOp[], options: { pptx?: boolean
           out.push(operation);
         }
       } else {
-        out.push({ command: 'add', parent: op.parent, type: op.type, props: normAddProps(op) });
+        const props = normAddProps(op);
+        out.push({ command: 'add', parent: op.parent, type: op.type,
+          props: options.pptx && op.type === 'chart' ? normalizePptxChartProps(props) : props });
       }
     } else if (op.action === 'remove' && typeof op.path === 'string' && op.path) {
       out.push({ command: 'remove', path: op.path });

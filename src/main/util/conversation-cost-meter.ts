@@ -35,21 +35,22 @@ function resolveMaxTaskTokens(): number {
 // cid → cumulative metered tokens for the current task.
 const _taskTokens = new Map<string, number>();
 
-/** Record one model request's token usage against a conversation's current task.
- *  No-op without a cid (anonymous/reflection/memory sessions that don't belong
- *  to a user conversation). Counts cache writes with the other fresh work.
- *  Native callers omit provider totals to exclude cache reads from this proxy. */
-export function recordUsageTokens(cid: string | undefined, usage: {
-  inputTokens?: number; outputTokens?: number; cacheWriteTokens?: number; totalTokens?: number;
-} | undefined): void {
-  if (!cid || !usage) return;
+type MeteredUsage = { inputTokens?: number; outputTokens?: number; cacheWriteTokens?: number; totalTokens?: number };
+
+function meteredTokens(usage: MeteredUsage): number {
   const cacheWrites = Number.isFinite(usage.cacheWriteTokens)
-    ? Math.max(0, Number(usage.cacheWriteTokens))
-    : 0;
+    ? Math.max(0, Number(usage.cacheWriteTokens)) : 0;
   const total = Number.isFinite(usage.totalTokens)
     ? Number(usage.totalTokens)
     : (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0) + cacheWrites;
-  if (!(total > 0)) return;
+  return total > 0 ? total : 0;
+}
+
+
+export function recordUsageTokens(cid: string | undefined, usage: MeteredUsage | undefined): void {
+  if (!cid || !usage) return;
+  const total = meteredTokens(usage);
+  if (!total) return;
   _taskTokens.set(cid, (_taskTokens.get(cid) || 0) + total);
 }
 
@@ -76,3 +77,15 @@ export function isOverTaskBudget(cid: string): boolean {
 export function maxTaskTokens(): number {
   return resolveMaxTaskTokens();
 }
+
+/** A short-lived host operation can use the same accounting without a chat
+ * identity or sharing the conversation's allowance. */
+export function createScopedTaskBudget(limit: number) {
+  let used = 0;
+  return {
+    recordUsage(usage: MeteredUsage) { used += meteredTokens(usage); },
+    isExhausted() { return used >= limit; },
+  };
+}
+export type ScopedTaskBudget = ReturnType<typeof createScopedTaskBudget>;
+

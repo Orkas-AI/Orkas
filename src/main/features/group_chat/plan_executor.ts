@@ -32,6 +32,7 @@ export interface TurnFinishedEvent {
   errText: string | null;
   /** Sanitized provider or CLI detail displayed beside the localized error. */
   errDetail?: string;
+  providerResponse?: true;
   aborted: boolean;
   /** Structured source supplied by the model/CLI/host mutation path. */
   failureKind?: GroupMessageFailureKind;
@@ -124,7 +125,7 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
     // already landed, append the error pill instead of dropping the partial.
     const partial = evt.finalText || '';
     const body = evt.errText
-      ? (partial ? `${partial}\n\n${errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.errDetail)}` : errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.errDetail))
+      ? (partial ? `${partial}\n\n${errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse)}` : errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse))
       : partial;
     return {
       kind: 'persist',
@@ -144,10 +145,10 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
       return { kind: 'persist', text: '', ...failureFields(evt) };
     }
     // Real failure (zero-activity empty, or other err).
-    return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.errDetail), ...failureFields(evt, true) };
+    return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse), ...failureFields(evt, true) };
   }
   // agent empty + no side effects.
-  if (evt.errText) return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.errDetail), ...failureFields(evt, true) };
+  if (evt.errText) return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse), ...failureFields(evt, true) };
   if (evt.commanderResuming && !evt.failureKind && !evt.failureCode) return { kind: 'silent' };
   return {
     kind: 'persist',
@@ -191,7 +192,7 @@ function errorBubble(
   msg: string,
   failureKind?: GroupMessageFailureKind,
   failureCode?: string,
-  detail?: string,
+  providerResponse?: true,
 ): string {
   let visible: string;
   if (isStorageFullError({ message: msg, code: failureCode })) {
@@ -201,13 +202,9 @@ function errorBubble(
   } else if (failureKind && failureKind !== 'model' && failureKind !== 'config') {
     visible = t('agent.run_failed', { message: normalizeRunError(msg) });
   } else {
-    visible = t('model.call_failed', { message: normalizeRunError(msg) });
+    visible = t('model.call_failed', { message: providerResponse ? msg : normalizeRunError(msg) });
   }
-  const status = `<span style="color:var(--danger)">${escapeHtmlForBubble(visible)}</span>`;
-  const userDetail = String(detail || '').replace(/\s+/g, ' ').trim();
-  return userDetail
-    ? `${status} <span>${escapeHtmlForBubble(userDetail)}</span>`
-    : status;
+  return `<span style="color:var(--danger)">${escapeHtmlForBubble(visible)}</span>`;
 }
 
 function normalizeRunError(msg: string): string {

@@ -79,8 +79,10 @@ Production Regression 另有 `research-independent-fetch-batch` 执行态 case�
 不落 URL、响应正文或 provider 错误文本。进入模型后必须把两个 pending URL 放在同一
 并发批次，每个网络尝试无论成功、超时或 provider 失败都立即消耗 `max_new_network_calls`
 和对应子问题的一次额度，同轮不得重试。每个成功/失败都追加到 fetch ledger；失败来源
-不生成 evidence row，而是在可见交接中标为 `Not verified`。若追加发生 `E_STALE`，只重读
-目标 ledger 合并一次，不得重新抓取。生产 contract 同时要求可见交接给出此前 2 + 本轮
+不生成 evidence row，而是在可见交接中标为 `Not verified`。若用 `raw_text` 读取待追加的
+账本，为对应路径请求 `include_revision` 并使用该账本的 `revision`。若追加发生 `E_STALE`
+或 `E_REVISION_UNKNOWN`，只重读目标 ledger 并合并一次，避免重新抓取。生产 contract
+同时要求可见交接给出此前 2 + 本轮
 2 = 累计 4/4 的尝试账，并直接概括已建立的义务、官方 SME 支持措施及来源/引用，不得只
 丢一个报告链接。这样可区分“运行前外部依赖不可用”的基础设施失败和“预检通过后模型
 重复调用或隐藏缺口”的行为失败。

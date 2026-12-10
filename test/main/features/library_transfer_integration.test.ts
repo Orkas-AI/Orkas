@@ -285,9 +285,10 @@ describe('library_transfer filesystem lifecycle', () => {
     } finally { fs.closeSync(reader); }
   }, 20000);
 
-  it('preserves both source and existing destination when a move conflicts', async () => {
+  it('moves under the first available numbered name and keeps occupied names intact', async () => {
     seed(globalPath('plan.md'), 'source version');
     seed(projectPath('plan.md'), 'existing destination');
+    seed(projectPath('plan-2.md'), 'previous numbered destination');
     const transfer = await import('../../../src/main/features/library_transfer');
 
     const result = await transfer.transferLibraryEntries('u1', {
@@ -299,40 +300,127 @@ describe('library_transfer filesystem lifecycle', () => {
 
     expect(result).toMatchObject({
       ok: true,
-      succeeded: 0,
-      failed: 1,
-      results: [{ source: 'plan.md', error: 'target_exists' }],
+      succeeded: 1,
+      failed: 0,
+      results: [{ source: 'plan.md', destination: 'plan-3.md', ok: true }],
     });
-    expect(fs.readFileSync(globalPath('plan.md'), 'utf8')).toBe('source version');
+    expect(fs.existsSync(globalPath('plan.md'))).toBe(false);
     expect(fs.readFileSync(projectPath('plan.md'), 'utf8')).toBe('existing destination');
+    expect(fs.readFileSync(projectPath('plan-2.md'), 'utf8')).toBe('previous numbered destination');
+    expect(fs.readFileSync(projectPath('plan-3.md'), 'utf8')).toBe('source version');
   });
+
+  it('keeps the original empty folder when moving a same-named folder within the global Library', async () => {
+    seed(globalPath('inbox/quarter.4/notes.md'), 'source notes');
+    const existing = globalPath('archive/quarter.4');
+    fs.mkdirSync(existing, { recursive: true });
+    const identity = fs.statSync(existing).ino;
+    const { transferLibraryEntries } = await import('../../../src/main/features/library_transfer');
+
+    const result = await transferLibraryEntries('u1', {
+      mode: 'move', source: { scope: 'global' }, paths: ['inbox/quarter.4'],
+      destination: { scope: 'global', dir: 'archive' },
+    });
+
+    expect(result).toMatchObject({ ok: true, succeeded: 1, failed: 0, results: [
+      { source: 'inbox/quarter.4', destination: 'archive/quarter.4-2', ok: true },
+    ] });
+    expect(fs.existsSync(globalPath('inbox/quarter.4'))).toBe(false);
+    expect(fs.statSync(existing).ino).toBe(identity);
+    expect(fs.readdirSync(existing)).toEqual([]);
+    expect(fs.readFileSync(globalPath('archive/quarter.4-2/notes.md'), 'utf8')).toBe('source notes');
+  });
+
+  it('keeps both files when two moves race for the same project Library name', async () => {
+    seed(projectPath('first/estimate.md'), 'First original estimate');
+    seed(projectPath('second/estimate.md'), 'Second original estimate');
+    fs.mkdirSync(projectPath('archive'), { recursive: true });
+    const { transferLibraryEntries } = await import('../../../src/main/features/library_transfer');
+    const nodeFsp = (await import('node:fs/promises')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const waits = new Map(['first', 'second'].map(folder => {
+      let entered!: () => void;
+      const entry = new Promise<void>(resolve => { entered = resolve; });
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      return [projectPath(`${folder}/estimate.md`), { entry, entered, gate, release }] as const;
+    }));
+    const originalStat = nodeFsp.stat;
+    // Pause both real requests at the file-tree scan that used to separate the
+    // empty-target check from the overwriting rename.
+    const seam = vi.spyOn(nodeFsp, 'stat').mockImplementation((async (target, options) => {
+      const wait = waits.get(String(target));
+      if (wait) {
+        wait.entered();
+        await wait.gate;
+      }
+      return originalStat(target, options);
+    }) as typeof originalStat);
+    syncBuiltinESMExports();
+    const move = (folder: string) => transferLibraryEntries('u1', {
+      mode: 'move', source: { scope: 'project', projectId: 'p1' },
+      destination: { scope: 'project', projectId: 'p1', dir: 'archive' },
+      paths: [`${folder}/estimate.md`],
+    });
+    const first = move('first');
+    const second = move('second');
+    try {
+      await Promise.all([...waits.values()].map(wait => wait.entry));
+      waits.get(projectPath('first/estimate.md'))!.release();
+      expect(await first).toMatchObject({ succeeded: 1, results: [{ destination: 'archive/estimate.md' }] });
+      waits.get(projectPath('second/estimate.md'))!.release();
+      const result = await second;
+      expect(fs.readFileSync(projectPath('archive/estimate.md'), 'utf8')).toBe('First original estimate');
+      expect(result).toMatchObject({ succeeded: 1, results: [{ destination: 'archive/estimate-2.md' }] });
+      expect(fs.readFileSync(projectPath('archive/estimate-2.md'), 'utf8')).toBe('Second original estimate');
+      expect(fs.existsSync(projectPath('first/estimate.md'))).toBe(false);
+      expect(fs.existsSync(projectPath('second/estimate.md'))).toBe(false);
+    } finally {
+      for (const wait of waits.values()) wait.release();
+      await Promise.allSettled([first, second]);
+      seam.mockRestore();
+      syncBuiltinESMExports();
+    }
+  }, 10_000);
 });
 
 
 it.each([
   ['global', 'file'], ['global', 'directory'],
   ['project', 'file'], ['project', 'directory'],
-] as const)('preserves move sources and concurrent destinations when copying into %s loses a %s allocation race', async (destinationScope, kind) => {
+] as const)('preserves concurrent destinations when moving a %s Library %s', async (destinationScope, kind) => {
   const destination = destinationScope === 'global' ? globalPath : projectPath;
   const source = destinationScope === 'global' ? projectPath : globalPath;
   const name = kind === 'file' ? 'source.md' : 'source-folder';
   const sourceFile = kind === 'file' ? source(name) : source(`${name}/copied.md`);
   const target = destination(`archive/${name}`);
   const winner = kind === 'file' ? target : path.join(target, 'winner.md');
+  const numbered = kind === 'file' ? 'archive/source-2.md' : 'archive/source-folder-2';
   seed(sourceFile, 'Preserved move source'); fs.mkdirSync(destination('archive'), { recursive: true });
   const transfer = await import('../../../src/main/features/library_transfer');
   const nodeFs = (await import('node:fs')).default;
   const { syncBuiltinESMExports } = await import('node:module');
-  const exists = nodeFs.existsSync; let checks = 0; let injected = false;
-  const spy = vi.spyOn(nodeFs, 'existsSync').mockImplementation((filename: any) => {
-    const present = exists(filename);
-    if (String(filename) === target && ++checks === (destinationScope === 'global' ? 1 : 2) && !present) {
-      if (kind === 'directory') fs.mkdirSync(target);
-      fs.writeFileSync(winner, 'Preserved destination winner'); injected = true;
+  const copy = nodeFs.copyFileSync;
+  const mkdir = nodeFs.mkdirSync;
+  let injected = false;
+  const injectWinner = (filename: unknown) => {
+    if (String(filename) === target && !injected) {
+      injected = true;
+      if (kind === 'directory') mkdir(target);
+      fs.writeFileSync(winner, 'Preserved destination winner');
     }
-    return present;
-  }); syncBuiltinESMExports();
-  let result: any;
+  };
+  const spy = kind === 'file'
+    ? vi.spyOn(nodeFs, 'copyFileSync').mockImplementation((from, to, mode) => {
+      injectWinner(to);
+      copy(from, to, mode);
+    })
+    : vi.spyOn(nodeFs, 'mkdirSync').mockImplementation(((directory, options) => {
+      injectWinner(directory);
+      return mkdir(directory, options);
+    }) as typeof mkdir);
+  syncBuiltinESMExports();
+  let result: Awaited<ReturnType<typeof transfer.transferLibraryEntries>>;
   try {
     result = await transfer.transferLibraryEntries('u1', {
       mode: 'move', paths: [name],
@@ -342,19 +430,14 @@ it.each([
     });
   } finally { spy.mockRestore(); syncBuiltinESMExports(); }
   expect(injected).toBe(true);
-  expect({
-    result: { ok: result.ok, succeeded: result.succeeded, failed: result.failed, error: result.results[0]?.error },
-    source: fs.existsSync(sourceFile) ? fs.readFileSync(sourceFile, 'utf8') : null,
-    winner: fs.existsSync(winner) ? fs.readFileSync(winner, 'utf8') : null,
-    names: kind === 'directory' && fs.existsSync(target) ? fs.readdirSync(target).sort() : [],
-  }).toEqual({
-    result: { ok: true, succeeded: 0, failed: 1, error: 'target_exists' },
-    source: 'Preserved move source', winner: 'Preserved destination winner',
-    names: kind === 'directory' ? ['winner.md'] : [],
-  });
-  const kb = await import('../../../src/main/features/kb_indexer');
-  const projects = await import('../../../src/main/features/project_library_indexer');
-  expect(kb.enqueue).not.toHaveBeenCalled(); expect(projects.enqueue).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ ok: true, succeeded: 1, failed: 0, results: [
+    { source: name, destination: numbered, ok: true },
+  ] });
+  expect(fs.existsSync(source(name))).toBe(false);
+  expect(fs.readFileSync(winner, 'utf8')).toBe('Preserved destination winner');
+  if (kind === 'directory') expect(fs.readdirSync(target)).toEqual(['winner.md']);
+  const movedFile = kind === 'file' ? destination(numbered) : destination(`${numbered}/copied.md`);
+  expect(fs.readFileSync(movedFile, 'utf8')).toBe('Preserved move source');
 });
 
 
@@ -411,14 +494,44 @@ it('continues a same-Library move batch after a recoverable parent-directory fai
   expect(kb.enqueue).toHaveBeenNthCalledWith(2, 'u1', 'archive/ready.md', 'upsert');
 });
 
+it('keeps the original file and permits retry if removal fails after a same-Library numbered publish', async () => {
+  const from = globalPath('notes.md');
+  const existing = globalPath('archive/notes.md');
+  const numbered = globalPath('archive/notes-2.md');
+  seed(from, 'Original notes');
+  seed(existing, 'Existing notes');
+  const { transferLibraryEntries } = await import('../../../src/main/features/library_transfer');
+  const nodeFs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const unlink = nodeFs.unlinkSync;
+  const seam = vi.spyOn(nodeFs, 'unlinkSync').mockImplementation(entry => {
+    if (String(entry) === from) throw Object.assign(new Error('Injected source removal failure'), { code: 'EACCES' });
+    unlink(entry);
+  });
+  syncBuiltinESMExports();
+  const move = () => transferLibraryEntries('u1', {
+    mode: 'move', source: { scope: 'global' }, paths: ['notes.md'],
+    destination: { scope: 'global', dir: 'archive' },
+  });
+  try {
+    expect(await move()).toMatchObject({ succeeded: 0, results: [{ ok: false }] });
+    expect(fs.readFileSync(from, 'utf8')).toBe('Original notes');
+    expect(fs.readFileSync(existing, 'utf8')).toBe('Existing notes');
+    expect(fs.existsSync(numbered)).toBe(false);
+  } finally { seam.mockRestore(); syncBuiltinESMExports(); }
+  expect(await move()).toMatchObject({ succeeded: 1, results: [{ ok: true, destination: 'archive/notes-2.md' }] });
+  expect(fs.existsSync(from)).toBe(false);
+  expect(fs.readFileSync(numbered, 'utf8')).toBe('Original notes');
+});
+
 it.each(['global', 'project'] as const)(
-  'keeps a recoverable copy when recursive deletion partially removes a %s move source',
+  'keeps a recoverable numbered copy when recursive deletion partially removes a %s move source',
   async (sourceScope) => {
     const source = sourceScope === 'global' ? globalPath : projectPath;
     const destination = sourceScope === 'global' ? projectPath : globalPath;
     seed(source('folder/first.md'), 'First original document');
     seed(source('folder/second.md'), 'Second original document');
-    seed(destination('unrelated.md'), 'Unrelated destination');
+    seed(destination('folder/existing.md'), 'Existing destination');
     const transfer = await import('../../../src/main/features/library_transfer');
     const nodeFs = (await import('node:fs')).default;
     const { syncBuiltinESMExports } = await import('node:module');
@@ -442,10 +555,12 @@ it.each(['global', 'project'] as const)(
       });
     } finally { spy.mockRestore(); syncBuiltinESMExports(); }
     expect(injected).toBe(true);
-    expect(result).toMatchObject({ ok: true, succeeded: 0, failed: 1 });
-    expect(fs.readFileSync(destination('unrelated.md'), 'utf8')).toBe('Unrelated destination');
+    expect(result).toMatchObject({ ok: true, succeeded: 0, failed: 1, results: [
+      { destination: 'folder-2', ok: false, error: 'rollback_failed' },
+    ] });
+    expect(fs.readFileSync(destination('folder/existing.md'), 'utf8')).toBe('Existing destination');
     for (const [name, body] of [['first.md', 'First original document'], ['second.md', 'Second original document']]) {
-      const remaining = [source(`folder/${name}`), destination(`folder/${name}`)]
+      const remaining = [source(`folder/${name}`), destination(`folder-2/${name}`)]
         .filter(file => fs.existsSync(file)).map(file => fs.readFileSync(file, 'utf8'));
       expect(remaining, `Recoverable original ${name}`).toContain(body);
     }
@@ -453,14 +568,14 @@ it.each(['global', 'project'] as const)(
     if (sourceScope === 'global') {
       const projectFiles = await import('../../../src/main/features/project_files');
       expect(await projectFiles.listProjectFiles('u1', 'p1')).toEqual(expect.arrayContaining([
-        expect.objectContaining({ relPath: 'folder/first.md' }),
-        expect.objectContaining({ relPath: 'folder/second.md' }),
+        expect.objectContaining({ relPath: 'folder-2/first.md' }),
+        expect.objectContaining({ relPath: 'folder-2/second.md' }),
       ]));
-      expect(await projectFiles.readProjectTextFile('u1', 'p1', 'folder/first.md'))
+      expect(await projectFiles.readProjectTextFile('u1', 'p1', 'folder-2/first.md'))
         .toMatchObject({ ok: true, content: 'First original document' });
     } else {
       const contexts = await import('../../../src/main/features/contexts');
-      expect(contexts.readContextFile('folder/first.md'))
+      expect(contexts.readContextFile('folder-2/first.md'))
         .toMatchObject({ ok: true, content: 'First original document' });
     }
   },

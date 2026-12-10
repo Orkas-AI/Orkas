@@ -46,7 +46,7 @@ async function setupProjectStateTools() {
   const memoryScope = (tier: MemoryTier) => tier === 'project' ? { project: pid } as const : 'memory' as const;
 
   const instructionsTool = createProjectInstructionsTool({
-    set: (instructions) => projects.writeProjectInstructions(UID, pid, instructions),
+    edit: (oldText, newText) => projects.editProjectInstructions(UID, pid, oldText, newText),
   });
   const memoryHandler = {
     batch: (tier: MemoryTier, revision: unknown, operations: unknown) => memory.applyMemoryBatch(UID, memoryScope(tier), revision, operations),
@@ -118,6 +118,26 @@ describe('project state tools → durable feature stores', () => {
     } finally { clock.mockRestore(); }
   });
 
+  it('shows a status the user set in the app through the real list and get, and not the model\'s own', async () => {
+    const { projectTasks, pid } = await setupProjectStateTools();
+    const { createProjectTasksHandler } = await import('../../../../src/main/features/project_tasks_tool_handler');
+    const tool = createProjectTasksTool(createProjectTasksHandler(UID, pid, 'approval-chat', new Map()));
+    const run = async (input: Record<string, unknown>) => JSON.parse((await tool.execute(input, { state: {} })).content);
+    const created = await run({ action: 'create', content: 'Check renewal risk', status: 'review' });
+    const id = created.task.id as string;
+    expect(created.task).not.toHaveProperty('status_changed_by');
+
+    expect((await projectTasks.decideReview(UID, pid, id, 'approved')).ok).toBe(true);
+    expect((await run({ action: 'list' })).tasks).toEqual([
+      expect.objectContaining({ id, status: 'done', status_changed_by: 'user' }),
+    ]);
+    expect((await run({ action: 'get', task_id: id })).task).toMatchObject({ status: 'done', status_changed_by: 'user' });
+
+    const reopened = await run({ action: 'update', task_id: id, status: 'review' });
+    expect(reopened.task).toMatchObject({ id, status: 'review' });
+    expect(reopened.task).not.toHaveProperty('status_changed_by');
+  });
+
 
 
   it('resolves global task owners only from the enabled account registry and rejects scope overrides', async () => {
@@ -182,11 +202,13 @@ describe('project state tools → durable feature stores', () => {
     const ctx = {} as any;
 
     const instructions = await state.instructionsTool.execute({
-      instructions: 'Goal: ship checkout.\nRule: customer copy is English.',
+      new_text: 'Rule: ship checkout first.\nRule: customer copy is English.',
     }, ctx);
     expect(instructions.isError).toBe(false);
+    const reworded = await state.instructionsTool.execute({ old_text: 'is English.', new_text: 'is English or French.' }, ctx);
+    expect(reworded.isError).toBe(false);
     expect(state.projects.formatProjectInstructionsForSystemPrompt(UID, state.pid))
-      .toContain('customer copy is English');
+      .toContain('Rule: ship checkout first.\nRule: customer copy is English or French.');
 
     const remembered = await state.memoryTool.execute({
       action: 'add',

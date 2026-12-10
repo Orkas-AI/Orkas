@@ -7,13 +7,25 @@ import { userCloudRoot, userMetacognitionDraftsDir } from '../paths';
 import { writeTextAtomicGuardedSync, writeBytesAtomic, writeJsonSync } from '../storage';
 import { mergeThreeWayText } from '../util/three-way-text';
 
+/** The two notes before 2026-11-26. Older app versions still write them;
+ *  sync keeps merging them for those devices. */
 export const COMPETENCE_CHAR_LIMIT = 3000;
 export const STRATEGIES_CHAR_LIMIT = 4000;
+/** One experience note since 2026-11-26: the two old limits combined, so the
+ *  one-time conversion keeps every character of a full pair. */
+export const EXPERIENCE_CHAR_LIMIT = 7000;
 export const MAX_METACOGNITION_BYTES = 32 * 1024;
 
+const NOTE_LIMITS: Record<string, number> = {
+  COMPETENCE: COMPETENCE_CHAR_LIMIT,
+  LEARNING_STRATEGIES: STRATEGIES_CHAR_LIMIT,
+  // Concatenating two full old notes adds the blank line between them.
+  EXPERIENCE: EXPERIENCE_CHAR_LIMIT + 2,
+};
+
 export function metacognitionLimit(relPath: string): number | null {
-  const match = /^cloud\/agents\/[A-Za-z0-9_-]+\/meta\/(COMPETENCE|LEARNING_STRATEGIES)\.md$/.exec(relPath);
-  return match ? match[1] === 'COMPETENCE' ? COMPETENCE_CHAR_LIMIT : STRATEGIES_CHAR_LIMIT : null;
+  const match = /^cloud\/agents\/[A-Za-z0-9_-]+\/meta\/(COMPETENCE|LEARNING_STRATEGIES|EXPERIENCE)\.md$/.exec(relPath);
+  return match ? NOTE_LIMITS[match[1]] : null;
 }
 
 export function textSha(text: string): string {

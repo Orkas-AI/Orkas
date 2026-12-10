@@ -44,6 +44,92 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+describe('user-configured model thinking', () => {
+  it('keeps the rejecting model selectable at Default and preserves the saved preference for sibling models', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const { createCustomOpenAICompatibleProvider } = await import('../../../src/main/model/core-agent/external-providers');
+    const { createRotatingProvider } = await import('../../../src/main/model/core-agent/rotating-provider');
+    const { providerUserCacheKey } = await import('../../../src/main/model/core-agent/provider-cache-scope');
+    const baseUrl = 'https://thinking-compat.example.test/v1';
+    const primary = await auth.addCustomModelEntry({ baseUrl, label: 'Rejecting', model: 'rejecting-model', apiKey: 'fixture-rejecting' });
+    const other = await auth.addCustomModelEntry({ baseUrl, label: 'Sibling', model: 'sibling-model', apiKey: 'fixture-sibling' });
+    await auth.setEntryThinking(TEST_UID, primary.entryId, 'rejecting-model', 'high');
+    const candidate = (await auth.pickChatEntryGroup()).find(entry => entry.entryId === primary.entryId)!;
+    const wired = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const wire = JSON.parse(String(init?.body));
+      if (wire.reasoning_effort) {
+        return Response.json({ error: { code: 'unsupported_parameter', param: 'reasoning_effort' } }, { status: 400 });
+      }
+      const chunk = { id: 'fixture', model: wire.model, choices: [{ index: 0,
+        delta: { role: 'assistant', content: 'Model still works' }, finish_reason: 'stop' }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    try {
+      const provider = createRotatingProvider({ providerId: 'custom', candidates: [{
+        providerId: 'custom', profileId: candidate.profileId, modelId: candidate.model, thinkingLevel: candidate.thinkingLevel,
+        build: () => createCustomOpenAICompatibleProvider({ ...candidate.customConfig!, apiKey: candidate.apiKey,
+          modelId: candidate.model, thinkingLevel: candidate.thinkingLevel, userCacheKey: providerUserCacheKey(TEST_UID) }),
+      }] });
+      const output = await provider.complete({ model: candidate.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Fixture' }] }] });
+      expect(output.content).toContainEqual({ type: 'text', text: 'Model still works' });
+      expect(wired).toHaveBeenCalledTimes(2);
+      expect(await auth.getEntryThinking(TEST_UID, primary.entryId)).toMatchObject({ levels: ['low', 'medium'], level: null });
+      expect(await auth.getEntryThinking(TEST_UID, other.entryId)).toMatchObject({ level: 'high' });
+      expect((await auth.listComposerEntries()).entries.find(entry => entry.entryId === primary.entryId))
+        .toMatchObject({ selectable: true });
+      expect((await auth.pickChatEntryGroup()).find(entry => entry.entryId === primary.entryId)?.thinkingLevel).toBeUndefined();
+    } finally {
+      wired.mockRestore();
+    }
+  });
+
+  it('keeps a gateway alias on generic choices while direct DeepSeek uses its actual enum', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const input = { model: 'deepseek-v4-pro', apiKey: 'fixture-key', contextWindow: 131072 };
+    const direct = await auth.addCustomModelEntry({ ...input, label: 'direct', baseUrl: 'https://api.deepseek.com/v1' });
+    const gateway = await auth.addCustomModelEntry({ ...input, label: 'gateway', baseUrl: 'https://gateway.example.test/v1' });
+    expect(await auth.getEntryThinking(TEST_UID, direct.entryId)).toMatchObject({
+      levels: ['off', 'low', 'high', 'max'],
+    });
+    expect(await auth.getEntryThinking(TEST_UID, gateway.entryId)).toMatchObject({
+      levels: ['low', 'medium', 'high'],
+    });
+    await expect(auth.setEntryThinking(TEST_UID, direct.entryId, input.model, 'medium')).rejects.toThrow();
+    for (const level of ['off', 'low', 'high', 'max']) {
+      await auth.setEntryThinking(TEST_UID, direct.entryId, input.model, level);
+      expect((await auth.pickChatEntryGroup()).find(item => item.entryId === direct.entryId)?.thinkingLevel).toBe(level);
+      expect((await auth.getEntryThinking(TEST_UID, gateway.entryId)).level).toBeNull();
+    }
+  });
+
+  it('offers only distinct effort levels for adaptive Claude', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const claude = await auth.addCustomModelEntry({ baseUrl: 'https://api.anthropic.com', protocol: 'anthropic',
+      label: 'opus', model: 'claude-opus-4-6', apiKey: 'fixture-claude', contextWindow: 131072 });
+    expect((await auth.getEntryThinking(TEST_UID, claude.entryId)).levels).toEqual(['low', 'medium', 'high', 'max']);
+    await expect(auth.setEntryThinking(TEST_UID, claude.entryId, 'claude-opus-4-6', 'minimal')).rejects.toThrow();
+  });
+
+  it('reuses the saved provider level, defaults for an unsupported model, and clears it from either model', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const config = { baseUrl: 'https://api.openai.com/v1', protocol: 'responses' as const, contextWindow: 131072 };
+    const current = await auth.addCustomModelEntry({ ...config, label: 'current', model: 'gpt-5.2', apiKey: 'fixture-current' });
+    const limited = await auth.addCustomModelEntry({ ...config, label: 'limited', model: 'gpt-5', apiKey: 'fixture-limited' });
+    await auth.setEntryThinking(TEST_UID, current.entryId, 'gpt-5.2', 'low');
+    expect((await auth.getEntryThinking(TEST_UID, limited.entryId)).level).toBe('low');
+    await auth.setEntryThinking(TEST_UID, current.entryId, 'gpt-5.2', 'xhigh');
+    expect((await auth.getEntryThinking(TEST_UID, limited.entryId)).level).toBeNull();
+    await auth.selectEntry(limited.entryId);
+    expect((await auth.pickChatEntryGroup())[0]).toMatchObject({ entryId: limited.entryId, model: 'gpt-5' });
+    expect((await auth.pickChatEntryGroup())[0].thinkingLevel).toBeUndefined();
+    await auth.selectEntry(current.entryId);
+    expect((await auth.pickChatEntryGroup())[0].thinkingLevel).toBe('xhigh');
+    await auth.setEntryThinking(TEST_UID, limited.entryId, 'gpt-5', null);
+    expect((await auth.getEntryThinking(TEST_UID, current.entryId)).level).toBeNull();
+  });
+});
+
 async function setDeepSeekEnabled(enabled: boolean): Promise<void> {
   const { clientConfig } = await import('../../../src/main/features/client_config');
   clientConfig.applyServerPayload({
@@ -464,6 +550,115 @@ describe('auth › listProviders grouping', () => {
 });
 
 describe('auth › custom model configuration', () => {
+  describe('model configuration read recovery', () => {
+    async function prepare(faults: string[], rawOverride?: string) {
+      const paths = await import('../../../src/main/paths');
+      const secrets = await import('../../../src/main/util/local-secret-store');
+      const file = paths.userAuthProfilesFile(TEST_UID);
+      const raw = rawOverride ?? secrets.encryptLocalSecret(
+        { namespace: 'auth.profiles', ownerId: TEST_UID, recordId: 'auth-profiles.json' },
+        JSON.stringify({ version: 6, profiles: { 'anthropic:default': {
+          provider: 'anthropic', type: 'api_key', key: 'sk-recovery-fixture-xxxxxxxx', label: 'default',
+          createdAt: 1, lastUsed: 0,
+        } }, entries: [{ entryId: 'recovery-entry', provider: 'anthropic', model: 'claude-opus-5',
+          profileId: 'anthropic:default', createdAt: 1, lastUsed: 0 }] }),
+      );
+      fs.writeFileSync(file, raw, 'utf8');
+      let reads = 0;
+      vi.doMock('node:fs', async (importOriginal) => {
+        const actual = await importOriginal<typeof import('node:fs')>();
+        return { ...actual, readFileSync: (target: fs.PathOrFileDescriptor, ...args: any[]) => {
+          if (String(target) === file) {
+            const code = faults[reads++];
+            if (code) throw Object.assign(new Error('private fixture failure ' + file), { code, errno: -4094, syscall: 'read' });
+          }
+          return (actual.readFileSync as any)(target, ...args);
+        } };
+      });
+      const auth = await import('../../../src/main/features/auth');
+      return { auth, file, raw, reads: () => reads };
+    }
+
+    it.each([{ faults: ['UNKNOWN'] }, { faults: ['EBUSY', 'EIO'] }])('recovers the actual saved candidate after transient reads fail ($faults)', async ({ faults }) => {
+      const f = await prepare(faults);
+      const choices = await f.auth.pickChatEntryGroup();
+      expect(choices.map(c => c.entryId)).toEqual(['recovery-entry']);
+      expect(choices[0].apiKey).toBe('sk-recovery-fixture-xxxxxxxx');
+      expect(f.reads()).toBe(faults.length + 1);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+    });
+
+    it('exhausts exactly two retries, reports a read error instead of no model, then permits recovery', async () => {
+      const f = await prepare(['UNKNOWN', 'UNKNOWN', 'UNKNOWN']);
+      await expect(f.auth.pickChatEntryGroup()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
+      expect(f.reads()).toBe(3);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+      expect((await f.auth.pickChatEntryGroup())[0]?.entryId).toBe('recovery-entry');
+    });
+
+    it.each(['ENOENT', 'EISDIR', 'ENOTDIR'])('does not retry a non-transient %s read', async (code) => {
+      const f = await prepare([code]);
+      if (code === 'ENOENT') await expect(f.auth.pickChatEntryGroup()).resolves.toEqual([]);
+      else await expect(f.auth.pickChatEntryGroup()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
+      expect(f.reads()).toBe(1);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+    });
+
+    it.each(['ORKLSEC1:damaged-fixture', 'invalid-json', '{"profiles":[]}'])('does not retry invalid persisted data', async (raw) => {
+      const f = await prepare([], raw);
+      await expect(f.auth.pickChatEntryGroup()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
+      expect(f.reads()).toBe(1);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(raw);
+    });
+
+    it('does not read or return the old account after switching during retry wait', async () => {
+      const f = await prepare(['UNKNOWN']);
+      const users = await import('../../../src/main/features/users');
+      const pending = f.auth.pickChatEntryGroup();
+      users.activateUser('another-account');
+      await expect(pending).resolves.toEqual([]);
+      expect(f.reads()).toBe(1);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+    });
+
+    it('reads the latest configuration after a concurrent edit during retry wait', async () => {
+      const f = await prepare(['UNKNOWN']);
+      const pending = f.auth.pickChatEntryGroup();
+      const replacement = JSON.stringify({ version: 6, profiles: {}, entries: [] });
+      fs.writeFileSync(f.file, replacement, 'utf8');
+      await expect(pending).resolves.toEqual([]);
+      expect(f.reads()).toBe(2);
+      expect(await f.auth.listEntries()).toEqual({ entries: [] });
+    });
+
+    it('does not confuse a failed retry followed by corrupt data with retry exhaustion', async () => {
+      const f = await prepare(['UNKNOWN'], 'invalid-json');
+      await expect(f.auth.pickChatEntryGroup()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
+      expect(f.reads()).toBe(2);
+    });
+
+    it('keeps the composer guard optimistic when the configuration cannot be read', async () => {
+      const f = await prepare([], 'invalid-json');
+      await expect(f.auth.hasConfiguredModelAsync()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
+      expect(f.reads()).toBe(1);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+    });
+
+    it.each([
+      'listComposerEntries', 'listSettingsEntries', 'listRotationEntries', 'listEntries',
+      'listProviders', 'hasConfiguredModelAsync', 'getConfig',
+    ] as const)('recovers %s instead of reporting a missing configuration', async (method) => {
+      const f = await prepare(['UNKNOWN']);
+      const result = await f.auth[method]();
+      if ('entries' in result) expect(result.entries.map(e => e.entryId)).toEqual(['recovery-entry']);
+      else if ('providers' in result) expect(result.providers.find(p => p.id === 'anthropic')?.profiles).toHaveLength(1);
+      else if ('configured' in result) expect(result.configured).toBe(true);
+      else expect(result).toMatchObject({ provider: 'anthropic', model: 'claude-opus-5' });
+      expect(f.reads()).toBe(2);
+      expect(fs.readFileSync(f.file, 'utf8')).toBe(f.raw);
+    });
+  });
+
 
   it('retains legacy OpenAI configuration when protocol is absent after restart', async () => {
     const paths = await import('../../../src/main/paths');
@@ -483,7 +678,7 @@ describe('auth › custom model configuration', () => {
     expect((await auth.pickChatEntryGroup())[0]).toMatchObject({
       entryId: 'legacy-entry', model: 'legacy-model', apiKey: 'synthetic-legacy-key',
       customConfig: { protocol: 'openai', baseUrl: 'https://gateway.example.test/v1',
-        contextWindow: 131072, maxTokens: 32768 },
+        contextWindow: 131072, maxTokens: 16_384 },
     });
   });
 
@@ -670,7 +865,7 @@ describe('auth › custom model configuration', () => {
       customConfig: {
         baseUrl: 'https://gateway.example.test/v1',
         contextWindow: 131_072,
-        maxTokens: 32_768,
+        maxTokens: 16_384,
       },
     });
     await expect(a.addCustomModelEntry({
@@ -713,11 +908,22 @@ describe('auth › custom model configuration', () => {
     });
   });
 
-  it.each([1, 131_072, 16_777_216])('retains a valid output boundary %s without clamping', async maxTokens => {
+  it.each([1, 131_072, 16_777_215])('retains a valid output boundary %s without clamping', async maxTokens => {
     const auth = await import('../../../src/main/features/auth');
     await auth.addCustomModelEntry({ label: 'sizing-boundary', model: 'fixture-model',
       baseUrl: 'https://fixture.invalid/v1', apiKey: 'synthetic', contextWindow: 16_777_216, maxTokens });
     expect((await auth.pickChatEntryGroup())[0]?.customConfig?.maxTokens).toBe(maxTokens);
+  });
+
+  // Requester decision 2026-11-28: equal limits leave no input room, so the
+  // saved model could never send a request.
+  it.each([[131_072, 131_072], [16_777_216, 16_777_216], [40_000, 32_000]])(
+    'rejects output %s that is not smaller than the window %s before saving a credential', async (maxTokens, contextWindow) => {
+    const auth = await import('../../../src/main/features/auth');
+    await expect(auth.addCustomModelEntry({ label: 'sizing-boundary', model: 'fixture-model',
+      baseUrl: 'https://fixture.invalid/v1', apiKey: 'synthetic', contextWindow, maxTokens }))
+      .rejects.toMatchObject({ code: 'CUSTOM_TOKEN_LIMIT_INVALID' });
+    expect((await auth.listEntries({ includeUnavailable: true })).entries).toHaveLength(0);
   });
 
   it.each([0, -1, 1.5, 16_777_217])('rejects invalid output boundary %s before saving a credential', async maxTokens => {
@@ -744,7 +950,7 @@ describe('auth › custom model configuration', () => {
     ).toEqual([]);
   });
 
-  it('uses the 32K runtime default without persisting an omitted maxTokens field', async () => {
+  it('uses the 16K runtime default without persisting an omitted maxTokens field', async () => {
     const a = await import('../../../src/main/features/auth');
     await a.addCustomModelEntry({
       label: 'local',
@@ -759,7 +965,7 @@ describe('auth › custom model configuration', () => {
       protocol: 'openai',
       baseUrl: 'http://127.0.0.1:11434/v1',
       contextWindow: 131_072,
-      maxTokens: 32_768,
+      maxTokens: 16_384,
     });
 
     const paths = await import('../../../src/main/paths');
@@ -806,7 +1012,7 @@ describe('auth › custom model configuration', () => {
     })), 'utf8');
 
     const a = await import('../../../src/main/features/auth');
-    expect((await a.pickChatEntryGroup())[0]?.customConfig?.maxTokens).toBe(32_768);
+    expect((await a.pickChatEntryGroup())[0]?.customConfig?.maxTokens).toBe(16_384);
 
     const rewritten = JSON.parse(localSecrets.decryptLocalSecret(
       ctx,
@@ -1307,6 +1513,28 @@ describe('auth › listModels', () => {
       ]));
     },
   );
+
+  it('shows a rejected custom connection response and redacts a credential echoed by the provider', async () => {
+    const model = 'accounts/example/models/custom-v3';
+    vi.doMock('#core-agent', () => ({}));
+    vi.doMock('../../../src/main/model/core-agent/external-providers', () => ({
+      createCustomOpenAICompatibleProvider: vi.fn(async (config: { apiKey: string }) => ({
+        stream: vi.fn(() => (async function* () {
+          throw Object.assign(new Error(`Model ${model} not found on POST /v1/chat/completions with API key ${config.apiKey}`),
+            { status: 404 });
+        })()),
+      })),
+    }));
+    const a = await import('../../../src/main/features/auth');
+    const apiKey = 'opaque-synthetic-connection-key';
+    const added = await a.addCustomModelEntry({ label: 'gateway', baseUrl: 'https://gateway.example.test/v1', model, apiKey });
+    const result = await a.testConnection('custom', model, added.profileId);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('HTTP 404');
+    expect(result.error).toContain('not found on POST /v1/chat/completions');
+    expect(result.error).not.toContain(apiKey);
+  });
 
   it('keeps the implicit Google connection probe on Flash and tests explicit model ids', async () => {
     const stream = vi.fn(() => (async function* () { yield { type: 'text_delta', text: 'OK' }; })());
@@ -2144,6 +2372,30 @@ describe('auth › rotating OAuth credential ownership', () => {
     } finally { release(); await pending; }
   });
 
+  it('lets a deliberate retry try locally cooled models only when ordinary candidates are exhausted', async () => {
+    const a = await import('../../../src/main/features/auth');
+    const cd = await import('../../../src/main/model/core-agent/profile-cooldown');
+    cd._clearAll();
+    const p1 = await a.addApiKey('anthropic', 'k-first-xxxxxxx', 'first');
+    const p2 = await a.addApiKey('anthropic', 'k-second-xxxxxxx', 'second');
+    const first = await a.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: p1.profileId });
+    const second = await a.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: p2.profileId });
+    await a.reorderEntries([first.entryId, second.entryId]);
+    const retry = () => a.pickChatEntryGroup({ retryLocalCooldown: true });
+
+    cd.markCooldown(p1.profileId, 'balance', 'HTTP 402');
+    expect((await retry()).map(c => c.entryId)).toEqual([second.entryId]);
+    cd.markCooldown(p2.profileId, 'permission', 'HTTP 403');
+    expect(await a.pickChatEntryGroup()).toEqual([]);
+    expect((await retry()).map(c => [c.entryId, c.cooldownProbe])).toEqual([
+      [first.entryId, true], [second.entryId, true],
+    ]);
+    expect(cd.isCooledDown(p1.profileId)).toBe(true);
+
+    cd.markCooldown(p1.profileId, 'rate_limit', 'HTTP 429', 60_000);
+    expect((await retry()).map(c => c.entryId)).toEqual([second.entryId]);
+  });
+
   it('keeps a newer credential grant pending after the obsolete grant settles', async () => {
     const f = await fixture();
     const first = f.auth.pickRotationKey('openai-codex');
@@ -2558,10 +2810,13 @@ describe('auth › native 32000-token context minimum', () => {
     await expect(auth.addCustomModelEntry({ ...config, contextWindow: 31999 }))
       .rejects.toMatchObject({ code: 'CUSTOM_TOKEN_LIMIT_INVALID' });
     expect((await auth.listSettingsEntries()).entries).toHaveLength(0);
-    // The implicit 32768 output allowance cannot fit a 32000 window either.
-    await expect(auth.addCustomModelEntry({ ...config, maxTokens: undefined, contextWindow: 32000 }))
+    // An output limit equal to the window leaves no input room.
+    await expect(auth.addCustomModelEntry({ ...config, maxTokens: 32000, contextWindow: 32000 }))
       .rejects.toMatchObject({ code: 'CUSTOM_TOKEN_LIMIT_INVALID' });
     expect((await auth.listSettingsEntries()).entries).toHaveLength(0);
+    // The implicit 16384 output allowance fits the 32000 minimum window.
+    await auth.addCustomModelEntry({ ...config, maxTokens: undefined, contextWindow: 32000 });
+    expect((await auth.pickChatEntryGroup())[0]?.customConfig).toMatchObject({ contextWindow: 32000, maxTokens: 16384 });
     const saved = await auth.addCustomModelEntry({ ...config, contextWindow: 32000 });
     expect((await auth.pickChatEntryGroup())[0]).toMatchObject({ entryId: saved.entryId,
       customConfig: { contextWindow: 32000, maxTokens: 8192 } });
@@ -3008,7 +3263,7 @@ describe('public availability remediation', () => {
       fs.writeFileSync(foreignFile, raw, 'utf8');
       const a = await import('../../../src/main/features/auth');
 
-      expect((await a.listProviders()).providers.flatMap(p => p.profiles)).toEqual([]);
+      await expect(a.listProviders()).rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED' });
       await expect(a.addApiKey('openai', 'sk-do-not-replace-xxxxxxxx')).rejects.toThrow();
       expect(fs.readFileSync(file, 'utf8')).toBe(raw);
       expect(fs.readFileSync(foreignFile, 'utf8')).toBe(raw);

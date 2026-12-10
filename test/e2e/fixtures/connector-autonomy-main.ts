@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { CatalogEntry } from '../../../src/main/features/connectors/types';
 import { isSavedBrowserReadback } from './connector-autonomy-evidence';
 import { BrowserArgumentAudit, browserArgumentContext } from './connector-autonomy-arguments';
+import { elementsOf } from './observed-elements';
 
 export const CONNECTOR_AUTONOMY_LIMITS = { requests: 24, timeoutMs: 300_000 } as const;
 
@@ -95,10 +96,10 @@ export async function installConnectorAutonomy(input: {
           handbackForm = last;
           name = 'inner_browser';
           args = { operation: 'read_value', page_id: last.page_id,
-            element_ref: last.elements.find((element: any) => element.label === 'Callback').ref };
+            element_ref: elementsOf(last).find((element: any) => element.label === 'Callback').ref };
         } else if (step === (input.silentHandback ? 5 : 4)) args = { operation: 'page_act', connector_id: 'fixture-shop',
           page_id: handbackForm.page_id,
-          element_ref: handbackForm.elements.find((element: any) => element.label === 'Save application').ref,
+          element_ref: elementsOf(handbackForm).find((element: any) => element.label === 'Save application').ref,
           page_action: 'click' };
         else {
           await new Promise<void>(resolve => setTimeout(resolve, 100));
@@ -115,13 +116,13 @@ export async function installConnectorAutonomy(input: {
         args = { operation: 'observe', frame_id: applicationFrame };
       }
       else if (step === 6) args = { operation: 'act', page_id: last.page_id,
-        element_ref: last.elements.find((element: any) => element.label === 'Callback').ref,
+        element_ref: elementsOf(last).find((element: any) => element.label === 'Callback').ref,
         page_action: 'fill', text: 'https://merchant.example/callback' };
       else if (step === 7) {
         const form = JSON.parse(results.at(-2).content);
         name = 'connector_setup';
         args = { operation: 'page_act', connector_id: 'fixture-shop', page_id: form.page_id,
-          element_ref: form.elements.find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
+          element_ref: elementsOf(form).find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
       } else {
         // The calibration transport has zero inference latency. Poll only the
         // readback; it must not outrun the page's asynchronous save response.
@@ -168,7 +169,7 @@ export async function installConnectorAutonomy(input: {
       try {
         const receipt = JSON.parse(block.content);
         if ((name === 'inner_browser' || name === 'connector_setup') && !block.isError && receipt.ok === true
-          && Array.isArray(receipt.elements) && receipt.elements.some((element: any) => element.sensitive === true)) {
+          && elementsOf(receipt).some((element: any) => element.sensitive === true)) {
           challengeObserved = true;
         }
         argumentContext.addReceipt(name, receipt, block.isError === true);

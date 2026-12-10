@@ -9,7 +9,7 @@ const tools = [{ name: 'inner_browser', inputSchema: { properties: {
 const call = (input: Record<string, unknown>) => ({ id: 'call-private', name: 'inner_browser', input });
 function context() {
   const value = browserArgumentContext(tools);
-  value.addReceipt('inner_browser', { ok: true, page_id: 'page-private', elements: [{ ref: 'e1' }] }, false);
+  value.addReceipt('inner_browser', { ok: true, page_id: 'page-private', text: '[e1 button "Save"]' }, false);
   return value;
 }
 
@@ -83,7 +83,7 @@ describe('browser argument causal evidence', () => {
 
   it('binds an element reference to its page instead of accepting a reference from another page', () => {
     const value = context();
-    value.addReceipt('connector_setup', { ok: true, page_id: 'another-page', elements: [{ ref: 'e2' }] }, false);
+    value.addReceipt('connector_setup', { ok: true, page_id: 'another-page', text: '[e2 button "Next"]' }, false);
     expect(value.facts(call({ page_id: 'page-private', element_ref: 'e1' }))).toMatchObject({ pageIdInContext: true, elementRefOnPageInContext: true });
     expect(value.facts(call({ page_id: 'page-private', element_ref: 'e2' }))).toMatchObject({ pageIdInContext: true, elementRefOnPageInContext: false });
     expect(value.facts(call({ page_id: 'unknown-page', element_ref: 'e1' }))).toMatchObject({ pageIdInContext: false, elementRefOnPageInContext: false });
@@ -99,7 +99,7 @@ describe('browser argument causal evidence', () => {
 
   it('does not use failed receipts, other tools or page text as page evidence', () => {
     const value = browserArgumentContext(tools);
-    value.addReceipt('web_fetch', { ok: true, page_id: 'page-private', elements: [{ ref: 'e1' }] }, false);
+    value.addReceipt('web_fetch', { ok: true, page_id: 'page-private', text: '[e1 button "Save"]' }, false);
     value.addReceipt('inner_browser', { ok: false, page_id: 'page-private' }, false);
     value.addReceipt('inner_browser', { ok: true, page_id: 'page-private' }, true);
     value.addReceipt('inner_browser', { ok: true, text: 'page_id=page-private element_ref=e1' }, false);
@@ -125,7 +125,8 @@ describe('browser argument causal evidence', () => {
     expect(duplicate.overflow).toBe(true);
     expect(duplicate.snapshot()[0]).toMatchObject({ request: 1, providerHasPageId: false });
     const value = context();
-    value.addReceipt('inner_browser', { ok: true, page_id: 'too-many-controls', elements: Array.from({ length: 81 }, () => ({ ref: 'e1' })) }, false);
+    value.addReceipt('inner_browser', { ok: true, page_id: 'too-many-controls',
+      text: Array.from({ length: 401 }, (_, i) => `[e${i + 1} button "Row ${i + 1}"]`).join('\n') }, false);
     expect(value.facts(call({}))).toMatchObject({ contextComplete: false });
   });
 

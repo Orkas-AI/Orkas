@@ -814,6 +814,54 @@ module.exports = {
                   "additionalProperties": false
                 },
                 "maxItems": 10
+              },
+              "mpn": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "customs_commodity_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              },
+              "customs_country_of_origin": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[A-Z]{2})?$"
+              },
+              "customs_description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 35
+              },
+              "cost_of_goods_sold": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "values": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "defined_value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "defined_value": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
             "additionalProperties": false,
@@ -1401,6 +1449,54 @@ module.exports = {
                   "additionalProperties": false
                 },
                 "maxItems": 10
+              },
+              "mpn": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "customs_commodity_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              },
+              "customs_country_of_origin": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[A-Z]{2})?$"
+              },
+              "customs_description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 35
+              },
+              "cost_of_goods_sold": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "values": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "defined_value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "defined_value": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
             "additionalProperties": false,
@@ -1970,6 +2066,54 @@ module.exports = {
                         "additionalProperties": false
                       },
                       "maxItems": 10
+                    },
+                    "mpn": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "customs_commodity_code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "customs_country_of_origin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^(?:[A-Z]{2})?$"
+                    },
+                    "customs_description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 35
+                    },
+                    "cost_of_goods_sold": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "minProperties": 1,
+                      "properties": {
+                        "values": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "defined_value"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "defined_value": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   },
                   "additionalProperties": false,
@@ -2476,6 +2620,54 @@ module.exports = {
                         "additionalProperties": false
                       },
                       "maxItems": 10
+                    },
+                    "mpn": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "customs_commodity_code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "customs_country_of_origin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^(?:[A-Z]{2})?$"
+                    },
+                    "customs_description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 35
+                    },
+                    "cost_of_goods_sold": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "minProperties": 1,
+                      "properties": {
+                        "values": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "defined_value"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "defined_value": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
                     },
                     "id": {
                       "type": "integer",
@@ -3146,6 +3338,57 @@ module.exports = {
                   "additionalProperties": false
                 },
                 "maxItems": 10
+              },
+              "mpn": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "customs_commodity_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              },
+              "customs_country_of_origin": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[A-Z]{2})?$"
+              },
+              "customs_description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 35
+              },
+              "cost_of_goods_sold": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "values": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "defined_value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "defined_value": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  },
+                  "defined_value_is_additive": {
+                    "type": "boolean"
+                  }
+                }
               }
             },
             "additionalProperties": false,
@@ -3537,6 +3780,57 @@ module.exports = {
                   "additionalProperties": false
                 },
                 "maxItems": 10
+              },
+              "mpn": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "customs_commodity_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              },
+              "customs_country_of_origin": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[A-Z]{2})?$"
+              },
+              "customs_description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 35
+              },
+              "cost_of_goods_sold": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "values": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "defined_value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "defined_value": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  },
+                  "defined_value_is_additive": {
+                    "type": "boolean"
+                  }
+                }
               }
             },
             "additionalProperties": false,
@@ -3917,6 +4211,57 @@ module.exports = {
                         "additionalProperties": false
                       },
                       "maxItems": 10
+                    },
+                    "mpn": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "customs_commodity_code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "customs_country_of_origin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^(?:[A-Z]{2})?$"
+                    },
+                    "customs_description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 35
+                    },
+                    "cost_of_goods_sold": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "minProperties": 1,
+                      "properties": {
+                        "values": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "defined_value"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "defined_value": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        },
+                        "defined_value_is_additive": {
+                          "type": "boolean"
+                        }
+                      }
                     }
                   },
                   "additionalProperties": false,
@@ -4214,6 +4559,57 @@ module.exports = {
                         "additionalProperties": false
                       },
                       "maxItems": 10
+                    },
+                    "mpn": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "customs_commodity_code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "customs_country_of_origin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^(?:[A-Z]{2})?$"
+                    },
+                    "customs_description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 35
+                    },
+                    "cost_of_goods_sold": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "minProperties": 1,
+                      "properties": {
+                        "values": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "defined_value"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "defined_value": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        },
+                        "defined_value_is_additive": {
+                          "type": "boolean"
+                        }
+                      }
                     },
                     "id": {
                       "type": "integer",
@@ -11090,6 +11486,73 @@ module.exports = {
               "compute_totals": {
                 "type": "boolean",
                 "description": "When true, the server computes per-line refund amounts from quantities using the order's stored prices and taxes, validating the request against the order's refund history. Defaults to false, which preserves the pre-existing behavior of this endpoint."
+              },
+              "line_items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[1-9][0-9]{0,15}$"
+                        }
+                      ]
+                    },
+                    "quantity": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "refund_total": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "refund_tax": {
+                      "type": "array",
+                      "maxItems": 10,
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "refund_total"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 9007199254740991
+                              },
+                              {
+                                "type": "string",
+                                "pattern": "^[1-9][0-9]{0,15}$"
+                              }
+                            ]
+                          },
+                          "refund_total": {
+                            "type": "number",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
             "additionalProperties": false,

@@ -64,6 +64,7 @@ export interface CliSessionRecord {
   sourceMessageId?: string;
   turnId?: string;
   runId?: string;
+  /** Codex stores 'running' after native acceptance, before terminal status is known. */
   terminalStatus?: string;
   /** Canonical visible reply through which this CLI session was successfully
    * synchronized. Updated only after that reply is durably appended. */

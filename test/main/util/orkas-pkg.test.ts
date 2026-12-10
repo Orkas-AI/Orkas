@@ -408,6 +408,29 @@ describe('orkas-pkg.cjs registry lock recovery', () => {
 });
 
 describe.skipIf(!gitAvailable)('orkas-pkg.cjs', () => {
+  it('requires a CLI on the automatic package route and keeps explicit whole-repository installation available', () => {
+    const repo = makeRepo('standalone-skill', {
+      'SKILL.md': '---\nname: standalone-skill\ndescription: Editing workflow\n---\nReview the draft.',
+      'package.json': JSON.stringify({ name: 'standalone-skill', bin: 'missing-launcher.js' }),
+      'scripts/check.py': 'print("report")',
+    });
+    const rejected = runPkg('install', repo, '--require-cli');
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.json).toMatchObject({ ok: false, code: 'package_cli_required' });
+    expect(fs.existsSync(path.join(pkgsDir(), 'standalone-skill'))).toBe(false);
+    expect(fs.existsSync(path.join(pkgsDir(), '_registry.json'))).toBe(false);
+    expect(runPkg('install', repo).json).toMatchObject({ ok: true, skill_roots: ['.'] });
+
+    const mixed = makeRepo('workspace-suite', {
+      'package.json': JSON.stringify({ name: 'workspace-suite', bin: { 'workspace-suite': 'cli.js' } }),
+      'cli.js': '#!/usr/bin/env node\nconsole.log("workspace")',
+      'skills/agenda/SKILL.md': '---\nname: agenda\ndescription: Read Calendar.\n---\nUse the workspace suite.',
+    });
+    expect(runPkg('install', mixed, '--require-cli').json).toMatchObject({
+      ok: true, kind: 'both', bin_entries: ['workspace-suite'],
+    });
+  });
+
   it('installs a skill-shaped repo verbatim and records skill roots', () => {
     const repo = makeRepo('skillpack', {
       'SKILL.md': '---\nname: skillpack\ndescription: top-level\n---\nbody',
@@ -518,6 +541,44 @@ describe.skipIf(!gitAvailable)('orkas-pkg.cjs', () => {
 
     const shim = fs.readFileSync(path.join(pkgsDir(), '.bin', 'native-tool'), 'utf8');
     expect(shim).toContain(path.join(pkgsDir(), 'nativepkg', 'npm/bin/native-tool'));
+  });
+
+  it('withholds an npm-subdirectory launcher until its own install command is authorized', () => {
+    const repo = makeRepo('nested-cli', {
+      'skills/agenda/SKILL.md': '---\nname: agenda\ndescription: Calendar workflow\n---\nBody',
+      'npm/package.json': JSON.stringify({
+        name: 'nested-cli', bin: { 'nested-cli': 'run.js' }, scripts: { postinstall: 'node bootstrap.js' },
+      }),
+      'npm/run.js': 'console.log("launcher")',
+      'npm/bootstrap.js': 'throw new Error("This test uses a fake npm executable.");',
+    });
+    const command = 'npm install --prefix npm --omit=dev';
+    expect(runPkg('install', repo, '--require-cli').json).toMatchObject({
+      ok: true, kind: 'both', bin_entries: ['nested-cli'], shims: [], deps_pending_consent: [command],
+    });
+    expect(fs.existsSync(path.join(pkgsDir(), '.bin', 'nested-cli'))).toBe(false);
+
+    // Root-only consent from an older client does not cover the nested project.
+    const registry = readRegistry();
+    registry.packages[0].deps_consent = true;
+    fs.writeFileSync(path.join(pkgsDir(), '_registry.json'), JSON.stringify(registry));
+    const fakeBin = path.join(tmpDir, 'nested-fake-bin');
+    const npmPath = path.join(fakeBin, process.platform === 'win32' ? 'npm.cmd' : 'npm');
+    const argvLog = path.join(tmpDir, 'nested-npm-args');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(npmPath, process.platform === 'win32'
+      ? '@echo off\r\necho %*> "%NPM_ARGS_LOG%"\r\n'
+      : '#!/bin/sh\nprintf "%s\\n" "$*" > "$NPM_ARGS_LOG"\n', { mode: 0o755 });
+    const env = { PATH: fakeBin + path.delimiter + process.env.PATH, NPM_ARGS_LOG: argvLog };
+    expect(runPkgWithOptions(['update', 'nested-cli'], { env }).json).toMatchObject({
+      deps_installed: [], deps_pending_consent: [command], shims: [],
+    });
+    expect(fs.existsSync(argvLog)).toBe(false);
+    expect(runPkgWithOptions(['consent-deps', 'nested-cli'], { env }).json).toMatchObject({
+      ok: true, shims: ['nested-cli'], deps_installed: [command],
+    });
+    expect(fs.readFileSync(argvLog, 'utf8').trim()).toBe('install --prefix npm --omit=dev --no-fund --no-audit');
+    expect(readRegistry().packages[0].npm_subdir_deps_consent).toBe(true);
   });
 
   it('installs Node deps under the user package tree with Orkas npm cache/prefix', () => {

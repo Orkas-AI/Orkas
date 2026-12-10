@@ -11,9 +11,21 @@ existing plan, and resume only unfinished subquestions. Build one in-memory set
 of normalized recorded queries and URLs. Immediately before every pending
 `web_search` or `web_fetch`, check that set and skip recorded work; after each
 attempt, append its status and update the set. Never reset prior accounting.
+When initially reading the workspace-relative ledger paths with `read_files`
+and `raw_text: true`, set `include_revision: true` on the `fetch_ledger.jsonl`
+and `evidence_ledger.jsonl` entries you expect to append to. Use that file's
+`revision` as `append_file.base_revision` and use its latest receipt for each
+following append. If the option is unavailable or a target ledger's raw result
+lacks a revision, use an ordinary `read_files` call for that ledger before appending.
 The final handoff names `caps_plan.json`, `fetch_ledger.jsonl`, and
 `evidence_ledger.jsonl`, confirms recorded work was not repeated, and reports
 prior + new = cumulative attempted calls.
+Change `caps_plan.json` in place with `apply_patch` after reading it (load
+`workspace.write.edit` first if `apply_patch` is not available); `write_file`
+cannot replace an existing file and saves a renamed copy. Rows already in
+`evidence_ledger.jsonl` hold exact quotes from earlier fetches: reuse them as
+supported evidence without refetching, and run the citation verifier only on
+claims added in this run, since earlier page text is not kept.
 
 ## Fixed pending-source resume
 
@@ -35,15 +47,13 @@ loop:
    an interior blank record in a JSONL ledger. Extract evidence only from
    successful results; a failed pending source leaves that subquestion explicitly
    `Not verified`.
-4. If an append returns `E_STALE`, reread only the target ledger, merge the
-   still-pending rows, and append once. The stale recovery is a local write
-   repair: do not refetch, reread all state, restart the round, or spend another
-   network slot.
+4. If an append returns `E_STALE` or `E_REVISION_UNKNOWN`, reread only the target
+   ledger, merge the still-pending rows, and append once using its fresh revision.
+   Do not refetch, reread all state, restart the round, or spend another network slot.
 5. Reconcile prior + new attempted calls cumulatively. The visible handoff must
    name the three durable files, show prior/new/cumulative attempt counts, and
    use the literal shape `prior N + new M = cumulative K/L attempted network
-   calls` (for the saved 2+2 fixture: `prior 2 + new 2 = cumulative 4/4`), then
-   directly summarize established obligations, official support measures, and
+   calls`, then directly summarize the resumed subquestions' findings with
    official source/citation attribution. Do not hide these results behind a
    published report link; name every failed-source gap as `Not verified`.
 

@@ -66,6 +66,7 @@ describe('conversation history auto-load', () => {
     await context._loadNewerConversationHistory('c1');
     expect(messages).toEqual(['next']);
     expect(row.dataset.cursor).toBeNull();
+    expect(row.dataset.state).toBe('idle');
     expect(container.scrollTop).toBe(45);
   });
 
@@ -104,6 +105,8 @@ describe('conversation history auto-load', () => {
     const before = anchor.getBoundingClientRect().top;
     await context._loadNewerConversationHistory('c1');
     expect(anchor.getBoundingClientRect().top).toBe(before);
+    expect(row.dataset.cursor).toBeNull();
+    expect(row.dataset.state).toBe('idle');
     expect(history._stickyUserPaused).toBe(true);
     expect(history._stickyEnabled).toBe(false);
     expect(history.style.scrollBehavior).toBe('smooth');

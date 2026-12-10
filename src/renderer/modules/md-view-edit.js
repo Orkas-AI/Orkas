@@ -112,6 +112,8 @@ function mountMdViewEdit(opts) {
     // Canonical content (from disk / source). Ephemeral seeds this with
     // initialText; the "is dirty" check compares draft vs. this.
     content: '',
+    editRevision: opts.initialEditRevision,
+    draftRevision: opts.initialEditRevision,
     // Modes:
     //   'view' — renderMarkdown of content + (optional) clickable tasks
     //   'edit' — textarea + toolbar (preview is a sub-toggle of edit)
@@ -145,6 +147,7 @@ function mountMdViewEdit(opts) {
   // Optional inherited draft (KB per-file survival).
   if (opts.initialDraft && typeof opts.initialDraft.content === 'string') {
     state.draft = opts.initialDraft.content;
+    state.draftRevision = opts.initialDraft.editRevision;
     state.preview = !!opts.initialDraft.isPreview;
     state.mode = 'edit';
   }
@@ -165,7 +168,7 @@ function mountMdViewEdit(opts) {
   }
 
   async function refreshContent() {
-    if (state.destroyed) return;
+    if (state.destroyed || isDirty()) return;
     if (state.source.kind === 'ephemeral') return;
     await _mveLoadAndRender(state);
   }
@@ -178,7 +181,7 @@ function mountMdViewEdit(opts) {
     else _mveRenderView(state);
   }
   function isDirty()  { return state.mode === 'edit' && state.draft !== state.content; }
-  function getDraft() { return { content: state.draft, isPreview: state.preview }; }
+  function getDraft() { return { content: state.draft, isPreview: state.preview, editRevision: state.draftRevision }; }
   function getSource() { return state.source; }
   async function save() {
     if (state.destroyed || !state.caps.save) return false;
@@ -238,7 +241,7 @@ async function _mveReadSource(source) {
       const res = await apiFetch(`/api/contexts/read?path=${encodeURIComponent(source.rel)}`);
       const data = await res.json();
       if (!data.ok) return { ok: false, error: data.error || 'read_failed' };
-      return { ok: true, content: String(data.content || '') };
+      return { ok: true, content: String(data.content || ''), editRevision: data.editRevision };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
@@ -250,7 +253,7 @@ async function _mveReadSource(source) {
       if (source.projectId) payload.projectId = source.projectId;
       const res = await window.orkas.invoke('produced.readText', payload);
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'read_failed', detail: res };
-      return { ok: true, content: String(res.text || '') };
+      return { ok: true, content: String(res.text || ''), editRevision: res.editRevision };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
@@ -262,7 +265,7 @@ async function _mveReadSource(source) {
         name: source.name,
       });
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'read_failed' };
-      return { ok: true, content: String(res.content || '') };
+      return { ok: true, content: String(res.content || ''), editRevision: res.editRevision };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
@@ -270,29 +273,30 @@ async function _mveReadSource(source) {
   return { ok: false, error: 'unknown source kind' };
 }
 
-async function _mveWriteSource(source, content) {
+async function _mveWriteSource(source, content, editRevision) {
+  const snapshot = editRevision === undefined ? {} : { editRevision };
   if (source.kind === 'context') {
     try {
       const res = await apiFetch('/api/contexts/update', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: source.rel, content }),
+        body: JSON.stringify({ path: source.rel, content, ...snapshot }),
       });
       const data = await res.json();
       if (!data.ok) return { ok: false, error: data.error || 'save_failed' };
-      return { ok: true };
+      return { ok: true, editRevision: data.editRevision };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
   }
   if (source.kind === 'workspace') {
     try {
-      const payload = { path: source.absPath, content };
+      const payload = { path: source.absPath, content, ...snapshot };
       if (source.cid) payload.cid = source.cid;
       if (source.projectId) payload.projectId = source.projectId;
       const res = await window.orkas.invoke('produced.writeText', payload);
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'save_failed' };
-      return { ok: true };
+      return { ok: true, editRevision: res.editRevision, content: res.text };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
@@ -303,9 +307,10 @@ async function _mveWriteSource(source, content) {
         projectId: source.projectId,
         name: source.name,
         content,
+        ...snapshot,
       });
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'save_failed' };
-      return { ok: true };
+      return { ok: true, editRevision: res.editRevision };
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
@@ -323,6 +328,8 @@ async function _mveLoadAndRender(state) {
     return;
   }
   state.content = res.content;
+  state.editRevision = res.editRevision;
+  state.draftRevision = res.editRevision;
   if (!state.draft) state.draft = state.content;
   if (state.callbacks.onContentLoaded) {
     try { state.callbacks.onContentLoaded(state.content); }
@@ -352,7 +359,7 @@ function _mveActionButton(state, action, labelKey, iconName, extraClass) {
   const icon = (typeof window !== 'undefined' && typeof window.uiIconHtml === 'function')
     ? window.uiIconHtml(iconName, 'ui-icon ctx-viewer-action-icon')
     : escapeHtml(label);
-  return `<button type="button" class="${cls}" data-mve-action="${action}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${icon}</button>`;
+  return `<button data-action-tooltip type="button" class="${cls}" data-mve-action="${action}" aria-label="${escapeHtml(label)}">${icon}</button>`;
 }
 
 function _mveRenderView(state) {
@@ -383,13 +390,20 @@ function _mveRenderView(state) {
 }
 
 function _mveEnterEdit(state) {
-  if (!state.caps.edit) return;
-  state.mode = 'edit';
-  // Only seed the draft from canonical content if we don't have a draft yet
-  // — caller-provided initialDraft and prior edit state both reach here.
-  if (!state.draft) state.draft = state.content || '';
-  _mveRenderEditor(state);
-  _mveEmitDirty(state);
+  if (!state.caps.edit || state.destroyed || state.enteringEdit || state.checkingTask) return;
+  const enter = () => {
+    if (state.destroyed) return;
+    state.mode = 'edit';
+    // Preserve caller-provided initialDraft and prior edit state.
+    if (!state.draft) state.draft = state.content || '';
+    _mveRenderEditor(state);
+    _mveEmitDirty(state);
+  };
+  if (!state.callbacks.beforeEnterEdit) return enter();
+  state.enteringEdit = true;
+  return Promise.resolve().then(() => state.callbacks.beforeEnterEdit()).then(allowed => {
+    if (allowed) enter();
+  }).finally(() => { state.enteringEdit = false; });
 }
 
 function _mveRenderEditor(state) {
@@ -402,7 +416,7 @@ function _mveRenderEditor(state) {
     const icon = item.iconName && typeof window !== 'undefined' && typeof window.uiIconHtml === 'function'
       ? window.uiIconHtml(item.iconName, 'ui-icon ctx-editor-svg-icon')
       : escapeHtml(item.icon || '');
-    return `<button type="button" class="btn btn-sm btn-icon ctx-editor-tb-btn${extraCls}" data-kind="${item.kind}" title="${escapeHtml(t(item.label))}" ${disabled}>${icon}</button>`;
+    return `<button data-action-tooltip type="button" class="btn btn-sm btn-icon ctx-editor-tb-btn${extraCls}" data-kind="${item.kind}" aria-label="${escapeHtml(t(item.label))}" ${disabled}>${icon}</button>`;
   }).join('');
   const toggleKey = state.preview ? 'contexts.editor.tb.edit_back' : 'contexts.editor.tb.preview';
   const toggleIcon = typeof window !== 'undefined' && typeof window.uiIconHtml === 'function'
@@ -463,6 +477,7 @@ function _mveRenderEditor(state) {
 
 function _mveCancelEdit(state) {
   state.draft = state.content;
+  state.draftRevision = state.editRevision;
   state.preview = false;
   _mveRenderView(state);
   _mveEmitDraftChange(state, /* cleared = */ true);
@@ -483,6 +498,25 @@ function _mveSourceType(source) {
   return source.cid ? 'conversation' : 'workspace';
 }
 
+// Both text editors use the same recovery and keep the draft active.
+function _showTextEditConflict(draft) {
+  const message = t('contexts.save_conflict');
+  if (typeof draft !== 'string') return uiAlert(message);
+  return uiConfirm({
+    message,
+    okLabel: t('chat.md_drawer.copy_draft'),
+    cancelLabel: t('common.close'),
+    onConfirm: async () => {
+      try { await navigator.clipboard.writeText(draft); }
+      catch (_) {
+        await uiAlert(t('chat.copy_failed'));
+        return false;
+      }
+      return true;
+    },
+  });
+}
+
 async function _mveSave(state) {
   if (state.saving && state.savePromise) return state.savePromise;
   const ta = state.bodyEl.querySelector('[data-mve-textarea]');
@@ -491,20 +525,23 @@ async function _mveSave(state) {
   state.saving = true;
   _mveSetSavingUi(state, true);
   const operation = (async () => {
-    const res = await _mveWriteSource(state.source, next);
+    const res = await _mveWriteSource(state.source, next, state.draftRevision);
     if (state.destroyed) return;
     if (!res.ok) {
-      await uiAlert(t('contexts.save_failed'));
+      if (res.error === 'file_edit_conflict') await _showTextEditConflict(next);
+      else await uiAlert(t('contexts.save_failed'));
       return;
     }
-    state.content = next;
-    state.draft = next;
+    state.content = res.content ?? next;
+    state.draft = state.content;
+    state.editRevision = res.editRevision;
+    state.draftRevision = res.editRevision;
     state.preview = false;
     _mveRenderView(state);
     _mveEmitDraftChange(state, /* cleared = */ true);
     _mveEmitDirty(state);
     if (state.callbacks.onSaved) {
-      try { state.callbacks.onSaved(next); }
+      try { state.callbacks.onSaved(state.content); }
       catch (e) { _mveLog.warn('onSaved threw', e); }
     }
   })();
@@ -587,20 +624,40 @@ async function _mveToggleTask(state, lineIdx, liEl, boxEl) {
   const m = (lines[lineIdx] || '').match(_MVE_TODO_LINE_RE);
   if (!m) return;
   const wasChecked = m[2].toLowerCase() === 'x';
+  if (state.checkingTask) {
+    if (boxEl) boxEl.checked = wasChecked;
+    return;
+  }
   const nextMark = wasChecked ? ' ' : 'x';
   lines[lineIdx] = `${m[1]}- [${nextMark}] ${m[3]}`;
   const next = lines.join('\n');
-  const startedAt = Date.now();
   if (liEl) liEl.classList.toggle('is-done', !wasChecked);
   if (boxEl) boxEl.checked = !wasChecked;
-  const res = await _mveWriteSource(state.source, next);
+  const inputs = state.bodyEl.querySelectorAll('.task-item input[type="checkbox"]');
+  const edit = state.actionsEl.querySelector('[data-mve-action="edit"]');
+  state.checkingTask = true;
+  inputs.forEach(input => { input.disabled = true; });
+  if (edit) edit.disabled = true;
+  let res;
+  try { res = await _mveWriteSource(state.source, next, state.editRevision); }
+  finally {
+    state.checkingTask = false;
+    inputs.forEach(input => { input.disabled = false; });
+    if (edit) edit.disabled = false;
+  }
+  if (state.destroyed) return;
   if (!res.ok) {
     if (liEl) liEl.classList.toggle('is-done', wasChecked);
     if (boxEl) boxEl.checked = wasChecked;
-    await uiAlert(t('contexts.todo.save_failed'));
+    if (res.error === 'file_edit_conflict') await _showTextEditConflict();
+    else await uiAlert(t('contexts.todo.save_failed'));
     return;
   }
-  state.content = next;
+  state.content = res.content ?? next;
+  state.draft = state.content;
+  state.editRevision = res.editRevision;
+  state.draftRevision = res.editRevision;
+  if (state.content !== next) _mveRenderView(state);
 }
 
 // ── Toolbar / keyboard operations (textarea selection math) ─────────────
@@ -871,7 +928,7 @@ function _mveEmitDraftChange(state, cleared = false) {
   if (!state.callbacks.onDraftChange) return;
   try {
     state.callbacks.onDraftChange(
-      cleared ? null : { content: state.draft, isPreview: state.preview }
+      cleared ? null : { content: state.draft, isPreview: state.preview, editRevision: state.draftRevision }
     );
   } catch (e) { _mveLog.warn('onDraftChange threw', e); }
 }

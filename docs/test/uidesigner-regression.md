@@ -111,3 +111,12 @@ not subjective visual quality or pixel identity.
    `email` 等普通 token 重合而跨字段或跨表单推断。无法确定归属的语义错误只提示人工
    review，不以启发式猜测阻塞交付。
 
+
+### Local preview evidence
+
+The published validator checks syntax and package structure. The desktop HTML preview cases exercise explicit control actions, responsive viewports, offline request denial, and separate standalone-download evidence on actual files. Verify the observed result and response before marking a generated UI complete.
+
+### Requested viewports and transitions
+
+- Pass an explicitly requested width as `mobile.width` or `desktop.width` and verify the viewport receipt. For offline HTML layout changes, use explicit `steps` and `capture_after_steps` to check the reached state, its retired controls, and measured layout.
+- Compare preserved components and screenshot geometry at the same scale, including existing labels, structure and interactions.

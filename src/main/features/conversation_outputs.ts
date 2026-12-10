@@ -30,7 +30,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { createLogger } from '../logger';
-import { getConversationWorkspacePath } from './group_chat/conv_workspace';
+import { resolveConversationWorkspace } from './group_chat/conv_workspace';
 import * as chatArtifacts from './chat_artifacts';
 import type { ArtifactSummary } from './chat_artifacts';
 import { listWorkspaceFiles } from './conversation_files';
@@ -62,7 +62,8 @@ export interface ConversationOutput {
 
 export interface ConversationOutputList {
   root: string;
-  rootExists: boolean;
+  rootExists: boolean | null;
+  readIncomplete?: true;
   items: ConversationOutput[];
   count: number;
   truncated: boolean;
@@ -75,9 +76,7 @@ export interface ProducedFileStat {
   mtime: number;
 }
 
-/** How many history-recorded paths may be added on top of the disk scan.
- *  History is already bounded by the caller's message limit; this bounds the
- *  pathological case where one conversation recorded thousands of paths. */
+/** How many existing history-recorded files may be added after the disk scan. */
 export const MAX_HISTORY_OUTPUTS = 200;
 
 function toPosix(input: string): string {
@@ -145,12 +144,12 @@ export function mergeConversationOutputs(input: {
     const abs = path.resolve(value);
     if (seen.has(abs)) continue;
     seen.add(abs);
-    if (added >= MAX_HISTORY_OUTPUTS) {
-      truncated = true;
-      continue;
-    }
     const stat = statProducedFile(abs);
     if (!stat) continue;
+    if (added >= MAX_HISTORY_OUTPUTS) {
+      truncated = true;
+      break;
+    }
     added += 1;
     // Under the scan root but missing from the scan: a dot-prefixed file or
     // directory the walker skips, or a scan that hit its own cap. It still
@@ -172,23 +171,28 @@ export function mergeConversationOutputs(input: {
     items,
     count: items.length,
     truncated,
+    ...(workspace.readIncomplete ? { readIncomplete: true } : {}),
     ...(workspace.scanSkipped ? { scanSkipped: true } : {}),
     ...(workspace.skipReason ? { skipReason: workspace.skipReason } : {}),
   };
 }
 
-/** History depth the produced-path merge reads. Matches the ceiling
- *  `conversations.history` serves the panel, so this listing never claims a
- *  file the panel's own history could not have shown — and never exceeds the
- *  window `ipc/index.ts::_isConversationRecordedFile` uses to authorize opening
- *  a path outside the sandbox roots. */
-const PRODUCED_HISTORY_LIMIT = 500;
-
-function statRegularFile(absPath: string): ProducedFileStat | null {
+async function statRegularFile(absPath: string): Promise<ProducedFileStat | null> {
   try {
-    const st = fs.statSync(absPath);
+    const st = await fs.promises.stat(absPath);
     if (!st.isFile()) return null;
     return { bytes: st.size, mtime: Math.floor(st.mtimeMs) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+function statRecentOutput(absPath: string): ProducedFileStat | null {
+  try {
+    const st = fs.statSync(absPath);
+    return st.isFile() ? { bytes: st.size, mtime: Math.floor(st.mtimeMs) } : null;
   } catch {
     return null;
   }
@@ -199,30 +203,60 @@ function statRegularFile(absPath: string): ProducedFileStat | null {
 export async function listConversationOutputs(
   userId: string,
   cid: string,
+  canPreview?: (absPath: string) => Promise<boolean>,
+  options: { includeArtifactSummaries?: boolean } = {},
 ): Promise<ConversationOutputList> {
   // The folder its turns run in. One that has not run yet gets it named here, as its first
   // turn would, so its panel never lists the whole workspace.
-  const root = await getConversationWorkspacePath(userId, cid);
-  const workspace = await listWorkspaceFiles(root);
+  const { root, directory } = await resolveConversationWorkspace(userId, cid);
+  const workspace = await listWorkspaceFiles(directory, { workspaceRoot: root });
 
   let artifacts: ArtifactSummary[] = [];
-  try { artifacts = await chatArtifacts.listArtifacts(userId, cid); }
-  catch (err) {
+  try { if (options.includeArtifactSummaries !== false) artifacts = await chatArtifacts.listArtifacts(userId, cid); }
+  catch {
     // An unreadable artifact pool must not blank the file list.
-    log.warn('artifact listing failed', { error: (err as Error).message });
+    workspace.readIncomplete = true;
+    log.warn('artifact listing failed');
   }
 
-  let producedPaths: string[] = [];
+  // App-task receipts have their own bounded live-output discovery contract.
+  if (!canPreview) {
+    const producedPaths = await chats.listProducedPaths(userId, cid, 500).catch(() => {
+      log.warn('recent produced file listing failed');
+      return [];
+    });
+    return mergeConversationOutputs({ workspace, artifacts, producedPaths, statProducedFile: statRecentOutput });
+  }
+
+  const workspacePaths = new Set(workspace.items.map(item => path.resolve(item.path)));
+  const produced = new Map<string, ProducedFileStat>();
   try {
-    producedPaths = await chats.listProducedPaths(userId, cid, PRODUCED_HISTORY_LIMIT);
-  } catch (err) {
-    log.warn('produced-path history read failed', { error: (err as Error).message });
+    pages: for await (const files of chats.iterateConversationProducedPaths(userId, cid)) {
+      const checked = new Set<string>();
+      for (const file of files) {
+        const abs = path.resolve(file.trim());
+        if (workspacePaths.has(abs) || produced.has(abs) || checked.has(abs)) continue;
+        checked.add(abs);
+        if (!await canPreview(abs)) continue;
+        const stat = await statRegularFile(abs).catch(() => {
+          workspace.readIncomplete = true;
+          return null;
+        });
+        if (!stat) continue;
+        produced.set(abs, stat);
+        // One extra existing file establishes that the listing is truncated.
+        if (produced.size > MAX_HISTORY_OUTPUTS) break pages;
+      }
+    }
+  } catch {
+    workspace.readIncomplete = true;
+    log.warn('produced file listing incomplete');
   }
 
   return mergeConversationOutputs({
     workspace,
     artifacts,
-    producedPaths,
-    statProducedFile: statRegularFile,
+    producedPaths: produced.keys(),
+    statProducedFile: absPath => produced.get(absPath) ?? null,
   });
 }

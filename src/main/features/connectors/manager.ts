@@ -16,25 +16,30 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { app } from 'electron';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 
 import * as registry from './registry';
 import * as paths from '../../paths';
 import { McpConnection } from './mcp-client';
-import { isLarkMessageDownload, receiveLocalCliDownload } from './local-cli-downloads';
+import { isLarkMessageDownload, isXeroInvoiceDownload, receiveLocalCliDownload } from './local-cli-downloads';
+import { receiveWps365File, WPS365_FILE_TOOLS, wps365ExportFormat } from './wps365-downloads';
+import { isTikTokAdsWrite, prepareTikTokAdsWrite, projectTikTokAdsWrite } from './tiktok-ads-writes';
 import { connectorCatalog, findCatalogEntry } from './catalog';
 import { applyTemplate } from './apply-template';
 import { resolveCatalogConnection } from './connection-parameters';
 import { assertConnectorRuntimeEnabled, isConnectorRuntimeEnabled } from './availability';
 import { startComposioConnect, startOAuth, refreshIfStale, startGoogleSheetsPicker } from './oauth';
 import { startMcpDcrOAuth, startCustomMcpOAuth, refreshDcrIfStale } from './oauth-dcr';
+import { wps365McpArguments, wps365McpSchema } from './wps365-policy';
+import { wps365ProxyEnvironment } from './wps365-runtime';
 import { createLogger } from '../../logger';
 import { missingRequiredOAuthScopes } from './oauth-scopes';
 import { isConnectorActionBlocked } from './action_policy';
 import { logErrorSummary } from '../../util/log-redact';
 import { resolveBackgroundNodeRuntime, withBackgroundNodeEnv } from '../../util/background-node';
-import { fetchWithTimeout } from '../../util/abort';
+import { fetchAndReadWithTimeout, fetchWithTimeout } from '../../util/abort';
 import { commonHeaders, withCommonHeaders } from '../api_common';
-import { accountApiBase } from './_server_bridge';
+import { accountApiBase, tokenStore } from './_server_bridge';
 import { connectorApiKeyHeaders } from './api-key';
 import { preflightConnectorCredits } from './usage-metering';
 import { registerUserSwitchHook } from '../user-switch-hooks';
@@ -60,6 +65,25 @@ import { isConnectorUsable } from './types';
 import type { CatalogEntry, ComposioGrant, ConnectorInstance, OAuthGrant, ToolSchema, Transport } from './types';
 
 const log = createLogger('connectors:manager');
+const REVOCABLE_OAUTH_CATALOG_IDS = new Set(['square-oauth', 'resend', 'posthog', 'vercel', 'zoho-desk', 'zoho-books']);
+const oauthDisconnects = new Set<string>();
+const oauthReplacementCleanups = new Map<string, Promise<void>>();
+
+function _isOAuthDisconnectPending(inst: ConnectorInstance | undefined | null): boolean {
+  const pending = inst?.oauth_revocation?.disconnect_grant_id;
+  return !!pending && pending === inst?.oauth_grant?.server_grant_id;
+}
+
+function _pendingOAuthDisconnectStatus(inst: ConnectorInstance): ConnectorInstance {
+  return {
+    ...inst,
+    status: {
+      kind: 'error',
+      message: 'connector_disconnect_in_progress',
+      at: inst.status.kind === 'error' ? inst.status.at : _now(),
+    },
+  };
+}
 
 function _runtimeKey(uid: string, id: string): string {
   return `${uid}\u0000${id}`;
@@ -124,6 +148,7 @@ function _detachConnectorRuntime(): McpConnection[] {
   _connectLocks.clear();
   _localCliConnectAttempts.clear();
   _refreshLocks.clear();
+  oauthReplacementCleanups.clear();
   _bootedFor = null;
   return all;
 }
@@ -221,7 +246,12 @@ function _transportForPersistence(
 /** Apply the catalog's reviewed MCP action boundary before schemas reach persistence or the LLM.
  *  This is separate from the user's `enabled_subtools`: the catalog list is the hard product
  *  policy, while the per-user list can only narrow it further. */
-function _applyCatalogToolPolicy(id: string, tools: ToolSchema[]): ToolSchema[] {
+function _hasActionScopes(entry: CatalogEntry | null, name: string, grant: OAuthGrant | null | undefined): boolean {
+  const required = entry?.tool_policies?.[name]?.oauth_scopes;
+  return !required?.length || missingRequiredOAuthScopes(required, grant?.scopes || []).length === 0;
+}
+
+function _applyCatalogToolPolicy(id: string, tools: ToolSchema[], grant: OAuthGrant | null): ToolSchema[] {
   tools = tools.filter((tool) => !isConnectorActionBlocked(id, tool.name));
   const entry = findCatalogEntry(id);
   const configured = entry?.allowed_tools;
@@ -236,7 +266,15 @@ function _applyCatalogToolPolicy(id: string, tools: ToolSchema[]): ToolSchema[] 
       throw new Error(`connector_tool_policy_invalid: ${id} policy keys must match allowed_tools`);
     }
   }
-  const filtered = tools.filter((tool) => allowed.has(tool.name));
+  const filtered = tools.filter((tool) => allowed.has(tool.name) && _hasActionScopes(entry, tool.name, grant)).flatMap(tool => {
+    if (id === 'tiktok-ads') {
+      const projected = projectTikTokAdsWrite(tool);
+      return projected ? [projected] : [];
+    }
+    if (entry?.local_cli?.provider !== 'wps365') return [tool];
+    const input_schema = wps365McpSchema(tool.input_schema, tool.name);
+    return input_schema ? [{ ...tool, input_schema }] : [];
+  });
   if (!filtered.length) {
     throw new Error(`connector_tool_policy_empty: ${id} returned no reviewed tools`);
   }
@@ -328,6 +366,77 @@ async function _deleteComposioConnectionOnServer(id: string, grant?: ComposioGra
   } catch (err) {
     log.warn('Composio disconnect failed', { id, error: logErrorSummary(err) });
   }
+}
+
+async function _revokeOAuthGrant(provider: string, grantId: string, replacementGrantId?: string): Promise<void> {
+  try {
+    const { response, body } = await fetchAndReadWithTimeout(
+      `${accountApiBase()}/connectors/oauth/${replacementGrantId ? 'retire' : 'revoke'}`,
+      {
+        method: 'POST',
+        headers: withCommonHeaders({
+          'Content-Type': 'application/json', Accept: 'application/json',
+        }),
+        body: JSON.stringify({
+          provider, grant_id: grantId, device_id: tokenStore.getDeviceId(),
+          ...(replacementGrantId ? { replacement_grant_id: replacementGrantId } : {}),
+        }),
+        redirect: 'error',
+      },
+      60_000, undefined, 'connector revoke timed out',
+      async result => {
+        if (result.ok) return await result.json() as { code?: unknown; revoked?: unknown } | null;
+        await result.body?.cancel();
+        return null;
+      },
+    );
+    if (response.ok && body?.code === 0 && body.revoked === true) return;
+    log.warn('Connector grant revocation rejected', { provider, status: response.status });
+  } catch (error) {
+    log.warn('Connector grant revocation failed', { provider, error: logErrorSummary(error) });
+  }
+  throw new Error('connector_disconnect_failed');
+}
+
+function _retireReplacedOAuthGrant(uid: string, entry: CatalogEntry, runtimeEpoch: number): Promise<void> {
+  const key = _runtimeKey(uid, entry.id);
+  const existing = oauthReplacementCleanups.get(key);
+  if (existing) return existing;
+  const cleanup = (async () => {
+    _assertRuntimeEpoch(runtimeEpoch);
+    const current = registry.load(uid).connections[entry.id];
+    const retired = current?.oauth_revocation?.replaced_grant_ids?.[0];
+    const replacement = current?.oauth_grant?.server_grant_id;
+    if (!retired || !replacement || retired === replacement) return;
+    await _revokeOAuthGrant(entry.oauth?.provider_id || entry.id, retired, replacement);
+    _assertRuntimeEpoch(runtimeEpoch);
+    await registry.update(uid, entry.id, inst => {
+      if (!inst.oauth_revocation?.replaced_grant_ids?.includes(retired)) return inst;
+      const remaining = inst.oauth_revocation.replaced_grant_ids.filter(id => id !== retired);
+      const { disconnect_grant_id } = inst.oauth_revocation;
+      return {
+        ...inst,
+        oauth_revocation: remaining.length || disconnect_grant_id ? {
+          ...(disconnect_grant_id ? { disconnect_grant_id } : {}),
+          ...(remaining.length ? { replaced_grant_ids: remaining } : {}),
+        } : undefined,
+        updated_at: _nowIso(),
+      };
+    });
+  })().finally(() => {
+    if (oauthReplacementCleanups.get(key) === cleanup) oauthReplacementCleanups.delete(key);
+  });
+  oauthReplacementCleanups.set(key, cleanup);
+  return cleanup;
+}
+
+function _retryOAuthCleanupInBackground(uid: string, entry: CatalogEntry, runtimeEpoch: number): void {
+  void _retireReplacedOAuthGrant(uid, entry, runtimeEpoch).catch(error => {
+    if (_isAccountChangedError(error)) return;
+    log.warn('Replaced OAuth grant cleanup remains pending', {
+      id: entry.id, error: logErrorSummary(error),
+    });
+  });
 }
 
 function _missingRequiredScopes(entry: CatalogEntry, grant: OAuthGrant | undefined): string[] {
@@ -700,6 +809,7 @@ async function _refreshGrantIfStale(
       const inst = registry.load(uid).connections[instId];
       if (!inst) throw new Error('instance not found');
       if (registry.hasUnavailableSecrets(inst)) throw _secretsUnavailableError(inst.id);
+      if (_isOAuthDisconnectPending(inst)) throw new Error('connector_disconnect_in_progress');
       if (!inst.oauth_grant) throw new Error('no oauth_grant');
       if (await _dropMissingScopeInstance(uid, inst, 'missing_required_scopes_refresh')) {
         const err = new Error('missing_required_scopes') as Error & { code?: string };
@@ -817,6 +927,7 @@ async function _refreshGrantIfStale(
 }
 
 async function _resolveTransport(uid: string, inst: ConnectorInstance): Promise<{ transport: Transport; grant: OAuthGrant | null } | null> {
+  if (oauthDisconnects.has(_runtimeKey(uid, inst.id))) throw new Error('connector_disconnect_in_progress');
   if (inst.origin === 'custom') {
     if (!inst.transport) {
       log.warn('custom instance has no transport', { id: inst.origin === 'custom' ? 'custom' : inst.id });
@@ -866,7 +977,8 @@ async function _resolveTransport(uid: string, inst: ConnectorInstance): Promise<
     return { transport: _composioTransport(inst), grant: null };
   }
   if (entry.auth_mode === 'local_cli') {
-    return { transport: localCliTransport(uid, entry), grant: null };
+    const proxyEnv = entry.local_cli?.provider === 'wps365' ? await wps365ProxyEnvironment() : undefined;
+    return { transport: localCliTransport(uid, entry, proxyEnv), grant: null };
   }
   if (entry.auth_mode === 'local_api') {
     return { transport: await localApiTransport(uid, entry, inst.connection_parameters), grant: null };
@@ -952,6 +1064,7 @@ async function _connectAndCacheToolsOnce(
   runtimeEpoch: number,
 ): Promise<ConnectorInstance> {
   _assertRuntimeEpoch(runtimeEpoch);
+  if (_isOAuthDisconnectPending(inst)) return inst;
   // A decrypt failure is local to this device. Never turn it into a metadata patch: doing so
   // syncs a false authorization failure to devices that can still open and use the same grant.
   if (registry.hasUnavailableSecrets(inst)) {
@@ -963,6 +1076,7 @@ async function _connectAndCacheToolsOnce(
   const runtimeKey = _runtimeKey(uid, inst.id);
   const entry = findCatalogEntry(inst.id);
   let transport: Transport;
+  let activeGrant: OAuthGrant | null;
   try {
     const resolved = await _resolveTransport(uid, inst);
     _assertRuntimeEpoch(runtimeEpoch);
@@ -978,6 +1092,7 @@ async function _connectAndCacheToolsOnce(
       }), statusPatches);
     }
     transport = resolved.transport;
+    activeGrant = resolved.grant;
   } catch (err) {
     _assertRuntimeEpoch(runtimeEpoch);
     if (_isSecretsUnavailableError(err) || _isLocalApiCredentialsMissingError(err)) {
@@ -1001,7 +1116,7 @@ async function _connectAndCacheToolsOnce(
   try {
     await conn.connect();
     _assertRuntimeEpoch(runtimeEpoch);
-    const tools = _applyCatalogToolPolicy(inst.id, await conn.listTools());
+    const tools = _applyCatalogToolPolicy(inst.id, await conn.listTools(), activeGrant);
     const toolsCacheKey = _catalogToolsCacheKey(inst.id);
     await _publishConnection(uid, inst.id, conn, runtimeEpoch);
     return _patchStatus(uid, inst, (cur) => ({
@@ -1029,7 +1144,7 @@ async function _connectAndCacheToolsOnce(
         retryConn = new McpConnection(inst.id, transport);
         await retryConn.connect();
         _assertRuntimeEpoch(runtimeEpoch);
-        const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools());
+        const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools(), activeGrant);
         const toolsCacheKey = _catalogToolsCacheKey(inst.id);
         await _publishConnection(uid, inst.id, retryConn, runtimeEpoch);
         return _patchStatus(uid, inst, (cur) => ({
@@ -1063,7 +1178,7 @@ async function _connectAndCacheToolsOnce(
         retryConn = new McpConnection(inst.id, retryTransport);
         await retryConn.connect();
         _assertRuntimeEpoch(runtimeEpoch);
-        const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools());
+        const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools(), grant);
         const toolsCacheKey = _catalogToolsCacheKey(inst.id);
         await _publishConnection(uid, inst.id, retryConn, runtimeEpoch);
         return _patchStatus(uid, inst, (cur) => ({
@@ -1238,10 +1353,13 @@ export async function bootstrap(uid: string): Promise<void> {
     return;
   }
   const connectCandidates: ConnectorInstance[] = [];
+  const cleanupIds: string[] = [];
   let reusedCached = 0;
   for (const id of ids) {
     _assertRuntimeEpoch(runtimeEpoch);
     let inst = file.connections[id];
+    if (_isOAuthDisconnectPending(inst)) continue;
+    if (inst.oauth_revocation?.replaced_grant_ids?.length) cleanupIds.push(id);
     if (_isUnknownCatalogInstance(inst)) {
       log.warn('skipping synced connector unsupported by this app version', { id });
       continue;
@@ -1302,6 +1420,16 @@ export async function bootstrap(uid: string): Promise<void> {
   });
   _assertRuntimeEpoch(runtimeEpoch);
   await registry.updateMany(uid, statusPatches);
+  if (cleanupIds.length) {
+    const latest = registry.load(uid).connections;
+    for (const id of cleanupIds) {
+      if (latest[id]?.status.kind !== 'connected') continue;
+      const entry = findCatalogEntry(id);
+      if (entry && REVOCABLE_OAUTH_CATALOG_IDS.has(id)) {
+        _retryOAuthCleanupInBackground(uid, entry, runtimeEpoch);
+      }
+    }
+  }
   const runtimePrefix = `${uid}\u0000`;
   const connected = Array.from(_conns.entries())
     .filter(([key, conn]) => key.startsWith(runtimePrefix) && conn.isConnected)
@@ -1321,6 +1449,7 @@ export function listInstances(uid: string): ConnectorInstance[] {
   const file = registry.load(uid);
   return Object.values(file.connections).filter((inst) => {
     if (_isUnknownCatalogInstance(inst)) return false;
+    if (_isOAuthDisconnectPending(inst)) return true;
     if (registry.hasUnavailableSecrets(inst)) return true;
     if (_hasMissingRequiredScopes(inst)) {
       _dropMissingScopeInstanceSoon(uid, inst, 'missing_required_scopes_list');
@@ -1328,6 +1457,7 @@ export function listInstances(uid: string): ConnectorInstance[] {
     }
     return true;
   }).map((inst) => {
+    if (_isOAuthDisconnectPending(inst)) return _pendingOAuthDisconnectStatus(inst);
     if (registry.hasUnavailableSecrets(inst)) return inst;
     const entry = findCatalogEntry(inst.id);
     if (entry?.auth_mode === 'local_api' && !hasLocalApiAuthorization(uid, entry)) {
@@ -1365,6 +1495,7 @@ export function getInstance(uid: string, id: string): ConnectorInstance | null {
   const inst = file.connections[id] || null;
   if (inst) {
     if (_isUnknownCatalogInstance(inst)) return null;
+    if (_isOAuthDisconnectPending(inst)) return _pendingOAuthDisconnectStatus(inst);
     if (registry.hasUnavailableSecrets(inst)) return inst;
     if (_hasMissingRequiredScopes(inst)) {
       _dropMissingScopeInstanceSoon(uid, inst, 'missing_required_scopes_get');
@@ -1430,6 +1561,11 @@ export async function connectViaOAuth(
   const runtimeEpoch = _runtimeEpoch;
   const catalogEntry = findCatalogEntry(catalogId);
   if (!catalogEntry) throw new Error('unknown catalog id');
+  if (REVOCABLE_OAUTH_CATALOG_IDS.has(catalogId)
+    && (oauthDisconnects.has(_runtimeKey(uid, catalogId))
+      || _isOAuthDisconnectPending(registry.load(uid).connections[catalogId]))) {
+    throw new Error('connector_disconnect_in_progress');
+  }
   _assertProductionInstallBoundary(uid, catalogEntry);
   if (catalogEntry.auth_mode === 'local_api') {
     _assertNoInstalledSiblingVariant(uid, catalogEntry);
@@ -1735,12 +1871,18 @@ async function _provisionMemberInstance(
     expires_at_ms: grant.expires_at,
     has_dcr_client: !!dcrClient,
   });
-  await registry.upsert(uid, draft);
+  const trackOAuthReplacement = REVOCABLE_OAUTH_CATALOG_IDS.has(entry.id);
+  await registry.upsert(uid, draft, trackOAuthReplacement ? { trackOAuthReplacement: true } : undefined);
   _assertRuntimeEpoch(runtimeEpoch);
   if (_isGitHubEntry(entry)) {
     await registry.setReauthorizeHint(uid, entry.id, true);
   }
-  return _connectAndCacheTools(uid, draft, undefined, runtimeEpoch);
+  const connected = await _connectAndCacheTools(uid, draft, undefined, runtimeEpoch);
+  if (trackOAuthReplacement && connected.status.kind === 'connected'
+    && registry.load(uid).connections[entry.id]?.oauth_revocation?.replaced_grant_ids?.length) {
+    _retryOAuthCleanupInBackground(uid, entry, runtimeEpoch);
+  }
+  return connected;
 }
 
 async function _provisionLocalCliInstance(
@@ -1919,6 +2061,40 @@ export async function removeInstance(
   if (!uid) return false;
   const runtimeEpoch = _runtimeEpoch;
   const entry = findCatalogEntry(id);
+  const instance = REVOCABLE_OAUTH_CATALOG_IDS.has(id) ? registry.load(uid).connections[id] : undefined;
+  const grant = instance?.oauth_grant;
+  if (instance && (registry.hasUnavailableSecrets(instance) || (grant?.server_managed && !grant.server_grant_id))) {
+    throw new Error('connector_disconnect_failed');
+  }
+  if (entry && grant?.server_grant_id) {
+    const key = _runtimeKey(uid, id);
+    if (oauthDisconnects.has(key)) throw new Error('connector_disconnect_in_progress');
+    oauthDisconnects.add(key);
+    try {
+      const pending = await registry.update(uid, id, cur => {
+        if (cur.oauth_grant?.server_grant_id !== grant.server_grant_id) return cur;
+        return {
+          ...cur,
+          oauth_revocation: { ...cur.oauth_revocation, disconnect_grant_id: grant.server_grant_id },
+          status: { kind: 'error', message: 'connector_disconnect_in_progress', at: _now() },
+          updated_at: _nowIso(),
+        };
+      });
+      if (pending?.oauth_grant?.server_grant_id !== grant.server_grant_id) return false;
+      await _closeDiscoveredConnection(uid, id, runtimeEpoch);
+      _assertRuntimeEpoch(runtimeEpoch);
+      for (const _ of pending.oauth_revocation?.replaced_grant_ids ?? []) {
+        await _retireReplacedOAuthGrant(uid, entry, runtimeEpoch);
+      }
+      _assertRuntimeEpoch(runtimeEpoch);
+      if (registry.load(uid).connections[id]?.oauth_grant?.server_grant_id !== grant.server_grant_id) return false;
+      await _revokeOAuthGrant(entry.oauth?.provider_id || id, grant.server_grant_id);
+      _assertRuntimeEpoch(runtimeEpoch);
+      return await registry.remove(uid, id, grant.server_grant_id);
+    } finally {
+      oauthDisconnects.delete(key);
+    }
+  }
   _assertRuntimeEpoch(runtimeEpoch);
   await _closeDiscoveredConnection(uid, id, runtimeEpoch);
   _assertRuntimeEpoch(runtimeEpoch);
@@ -1951,6 +2127,7 @@ export async function refreshTools(uid: string, id: string): Promise<ToolSchema[
   assertConnectorRuntimeEnabled(id);
   const inst = getInstance(uid, id);
   if (!inst) throw new Error('instance not found');
+  if (_isOAuthDisconnectPending(inst)) throw new Error('connector_disconnect_in_progress');
   if (registry.hasUnavailableSecrets(inst)) throw _secretsUnavailableError(id);
   const entry = findCatalogEntry(id);
   if (entry) await preflightConnectorCredits(entry, 'tool_call');
@@ -2010,12 +2187,14 @@ export async function callTool(
   opts: { signal?: AbortSignal; conversationId?: string } = {},
 ): Promise<unknown> {
   if (!uid) throw new Error('uid required');
+  if (oauthDisconnects.has(_runtimeKey(uid, id))) throw new Error('connector_disconnect_in_progress');
   if (isConnectorActionBlocked(id, name)) throw new Error('E_CONNECTOR_ACTION_UNAVAILABLE: this action is not available in Orkas');
   const runtimeEpoch = _runtimeEpoch;
   if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
   assertConnectorRuntimeEnabled(id);
   let inst = getInstance(uid, id);
   if (!inst) throw new Error('instance not found');
+  if (_isOAuthDisconnectPending(inst)) throw new Error('connector_disconnect_in_progress');
   if (registry.hasUnavailableSecrets(inst)) throw _secretsUnavailableError(id);
   const toolsCacheStale = _isToolsCacheStale(inst);
   // Circuit breaker. Each connect attempt is bounded on its own (3 tries in
@@ -2046,6 +2225,20 @@ export async function callTool(
   }
   if (entry?.tool_policies && !entry.tool_policies[name]) {
     throw new Error(`connector_tool_policy_missing: ${id}/${name}`);
+  }
+  if (!_hasActionScopes(entry, name, inst.oauth_grant)) {
+    throw Object.assign(new Error('Reconnect this connector to authorize the requested action.'), { code: 'missing_required_scopes' });
+  }
+  const wpsFile = entry?.local_cli?.provider === 'wps365' && WPS365_FILE_TOOLS.has(name);
+  if (entry?.local_cli?.provider === 'wps365') {
+    args = wps365McpArguments(args);
+    if (wpsFile && name !== 'drive_file_download') {
+      wps365ExportFormat(args);
+      if (name === 'airpage_export_get') {
+        if (args['internal-link'] === true) throw new Error('WPS export requires a public storage gateway.');
+        args['internal-link'] = false;
+      }
+    }
   }
   if (entry) await preflightConnectorCredits(entry, 'tool_call');
   _assertRuntimeEpoch(runtimeEpoch);
@@ -2080,6 +2273,16 @@ export async function callTool(
     }
   }
   _assertRuntimeEpoch(runtimeEpoch);
+  if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
+  if (oauthDisconnects.has(runtimeKey)) throw new Error('connector_disconnect_in_progress');
+  if (entry?.tool_policies?.[name]?.oauth_scopes?.length
+      && !_hasActionScopes(entry, name, registry.load(uid).connections[id]?.oauth_grant)) {
+    throw Object.assign(new Error('Reconnect this connector to authorize the requested action.'), { code: 'missing_required_scopes' });
+  }
+  if (id === 'tiktok-ads' && isTikTokAdsWrite(name)) {
+    const current = registry.load(uid).connections[id];
+    args = prepareTikTokAdsWrite(name, args, current?.tools_cache.find(tool => tool.name === name));
+  }
   try {
     const requestOpts = {
       ...(opts.signal ? { signal: opts.signal } : {}),
@@ -2088,13 +2291,23 @@ export async function callTool(
       const options = { ...requestOpts, ...(localFileOutputDirectory ? { localFileOutputDirectory } : {}) };
       return Object.keys(options).length ? conn.callTool(name, args, options) : conn.callTool(name, args);
     };
-    const result = entry?.auth_mode === 'local_cli' && entry.local_cli?.provider === 'lark'
-        && isLarkMessageDownload(name, args)
-      ? await receiveLocalCliDownload(uid, opts.conversationId, invoke, () => {
-        _assertRuntimeEpoch(runtimeEpoch);
-        if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
-      })
-      : await invoke();
+    const localCliProvider = entry?.auth_mode === 'local_cli' ? entry.local_cli?.provider : undefined;
+    const download = (localCliProvider === 'lark' && isLarkMessageDownload(name, args))
+      || (localCliProvider === 'xero' && isXeroInvoiceDownload(name, args))
+      || (entry?.id === 'sharepoint' && name === 'download_file');
+    const assertActive = () => {
+      _assertRuntimeEpoch(runtimeEpoch);
+      if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
+    };
+    const result = wpsFile
+      ? await receiveWps365File(uid, opts.conversationId, name, args, await invoke(), () => {
+        assertActive();
+        const fileArgs = { 'drive-id': args['drive-id'], 'file-id': args['file-id'], token_type: 'delegated' };
+        return opts.signal ? conn.callTool('drive_file_get', fileArgs, { signal: opts.signal })
+          : conn.callTool('drive_file_get', fileArgs);
+      }, assertActive, opts.signal)
+      : download ? await receiveLocalCliDownload(uid, opts.conversationId, invoke, assertActive, localCliProvider === 'xero')
+        : await invoke();
     _assertRuntimeEpoch(runtimeEpoch);
     const adapterResult = result as { isError?: boolean; _meta?: { orkas?: { errorCode?: string } } } | null;
     const adapterCode = adapterResult?._meta?.orkas?.errorCode;

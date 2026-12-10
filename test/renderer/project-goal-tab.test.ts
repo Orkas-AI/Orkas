@@ -1,9 +1,8 @@
 /**
  * Project goal tab (Common/docs/plans/commander-project-continuity.md §3.6).
  *
- * What only this layer decides: which Context tab a project opens on, that a
- * slow answer for another project never paints over the open one, that the
- * tab stays hidden when unavailable, and that goal text renders as text.
+ * Protect the goal panel during pending and failed reads, prevent stale
+ * project results, and render project goal text safely.
  */
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
@@ -45,12 +44,12 @@ function element(): Stub {
 
 const IDS = [
   'project-goal-tab', 'project-goal-head', 'project-goal-status', 'project-goal-body',
-  'project-goal-text', 'project-goal-criteria', 'project-goal-empty', 'project-goal-setup-btn', 'project-goal-edit-btn',
+  'project-goal-text', 'project-goal-criteria', 'project-goal-loading', 'project-goal-empty', 'project-goal-setup-btn', 'project-goal-edit-btn',
   'project-goal-menu-btn', 'project-goal-feedback', 'project-goal-modal', 'project-goal-input', 'project-goal-criteria-editor',
   'project-goal-criteria-add', 'project-goal-cancel-btn', 'project-goal-save-btn', 'project-goal-counter',
 ];
 
-interface Answer { goal?: unknown; enabled?: boolean }
+interface Answer { goal?: unknown; error?: string }
 
 function mount(answers: Record<string, Answer>) {
   const elements: Record<string, Stub> = Object.fromEntries(IDS.map((id) => [id, element()]));
@@ -64,7 +63,7 @@ function mount(answers: Record<string, Answer>) {
     currentView: 'project',
     _projectDetailPid: 'p_a',
     _projectDetailMeta: { project: { project_id: 'p_a' } },
-    _projectSideActiveTabs: { context: 'instructions', resources: 'agents' },
+    _projectSideActiveTabs: { context: 'goal', resources: 'agents' },
     _syncProjectSideTabState: () => {},
     createLogger: () => ({ warn() {}, info() {}, error() {} }),
     getLang: () => 'en',
@@ -88,7 +87,7 @@ function mount(answers: Record<string, Answer>) {
           if (hold) await new Promise<void>((resolve) => pending.push(resolve));
           const answer = answers[payload?.projectId] || {};
           if (channel === 'projects.goal.get') {
-            if (answer.enabled === false) return { ok: true, enabled: false };
+            if (answer.error) return { ok: false, error: answer.error };
             return { ok: true, shared: false, goal: null, ...(answer.goal as object) };
           }
           return { ok: true };
@@ -110,22 +109,27 @@ function mount(answers: Record<string, Answer>) {
 const GOAL = { goal: '把店铺月销做到 10 万', success_criteria: ['月销连续两个月不低于 10 万'], status: 'active', updated_at: '', achieved_at: null };
 
 describe('project goal tab', () => {
-  it('keeps Goal out of the project navigation while availability loads and after it is disabled', async () => {
-    const view = mount({ p_a: { enabled: false } });
+  it('waits for a readable goal and loads it normally in the next project after a read failure', async () => {
+    const view = mount({ p_a: { error: 'unavailable' } });
     const goalTab = view.elements['project-goal-tab'];
     view.hold(true);
-    const loading = view.run('loadProjectGoal("p_a", { chooseTab: true })');
-    expect(goalTab.hidden).toBe(true);
+    const loading = view.run('loadProjectGoal("p_a")');
+    expect(goalTab.hidden).toBe(false);
+    expect(view.elements['project-goal-loading'].hidden).toBe(false);
+    expect(view.elements['project-goal-setup-btn'].disabled).toBe(true);
     view.hold(false);
     view.release();
     await loading;
     expect(goalTab.hidden).toBe(true);
     expect(view.elements['project-goal-setup-btn'].disabled).toBe(true);
-    view.run('_projectDetailPid = "p_b"');
-    await view.run('loadProjectGoal("p_b", { chooseTab: true })');
-    expect(goalTab.hidden).toBe(true);
     expect(view.run('_projectSideActiveTabs.context')).toBe('instructions');
-    expect(view.invoked.map((call) => call.payload.projectId)).toEqual(['p_a']);
+    view.run('_projectDetailPid = "p_b"; _projectSideActiveTabs.context = "goal"');
+    await view.run('loadProjectGoal("p_b")');
+    expect(goalTab.hidden).toBe(false);
+    expect(view.elements['project-goal-loading'].hidden).toBe(true);
+    expect(view.elements['project-goal-empty'].hidden).toBe(false);
+    expect(view.run('_projectSideActiveTabs.context')).toBe('goal');
+    expect(view.invoked.map((call) => call.payload.projectId)).toEqual(['p_a', 'p_b']);
   });
 
   it('never applies a pending clear confirmation to another account', async () => {
@@ -140,9 +144,9 @@ describe('project goal tab', () => {
     expect(view.invoked.filter((call) => call.channel === 'projects.goal.set')).toEqual([]);
   });
 
-  it('opens on Goal when the project has a goal, on Rules otherwise, and keeps a tab the user picked', async () => {
+  it('renders saved and empty goals without overriding a Context tab picked during a pending read', async () => {
     const view = mount({ p_a: { goal: { goal: GOAL } }, p_b: {}, p_c: { goal: { goal: { ...GOAL, status: 'achieved' } } } });
-    await view.run('loadProjectGoal("p_a", { chooseTab: true })');
+    await view.run('loadProjectGoal("p_a")');
     expect(view.run('_projectSideActiveTabs.context')).toBe('goal');
     expect(view.elements['project-goal-text'].textContent).toBe('把店铺月销做到 10 万');
     expect(view.elements['project-goal-status'].textContent).toBe('project.goal.status_active');
@@ -150,51 +154,47 @@ describe('project goal tab', () => {
     expect(view.elements['project-goal-empty'].hidden).toBe(true);
 
     view.run('_projectDetailPid = "p_b"');
-    await view.run('loadProjectGoal("p_b", { chooseTab: true })');
-    expect(view.run('_projectSideActiveTabs.context')).toBe('instructions');
+    await view.run('loadProjectGoal("p_b")');
+    expect(view.run('_projectSideActiveTabs.context')).toBe('goal');
     // No goal is ordinary: only the quiet setup entry shows.
     expect(view.elements['project-goal-head'].hidden).toBe(true);
     expect(view.elements['project-goal-empty'].hidden).toBe(false);
 
     view.run('_projectDetailPid = "p_c"');
-    await view.run('loadProjectGoal("p_c", { chooseTab: true })');
-    expect(view.run('_projectSideActiveTabs.context')).toBe('goal');
-    expect(view.elements['project-goal-status'].textContent).toBe('project.goal.status_achieved');
-    // A background refresh never moves the tab.
+    view.hold(true);
+    const loading = view.run('loadProjectGoal("p_c")');
     view.run('_projectSideActiveTabs.context = "memory"');
-    await view.run('loadProjectGoal("p_c")');
-    expect(view.run('_projectSideActiveTabs.context')).toBe('memory');
-
-    // Once the user picks a tab, opening another project keeps it.
-    view.run('_projectSideActiveTabs.context = "memory"; projectGoalNoteTabChoice()');
-    view.run('_projectDetailPid = "p_a"');
-    await view.run('loadProjectGoal("p_a", { chooseTab: true })');
+    view.hold(false);
+    view.release();
+    await loading;
+    expect(view.elements['project-goal-status'].textContent).toBe('project.goal.status_achieved');
     expect(view.run('_projectSideActiveTabs.context')).toBe('memory');
   });
 
-  it('renders the goal and its criteria as text and hides the tab of a shared project', async () => {
+  it('renders the goal and criteria as text and keeps Goal available in an empty project', async () => {
     const view = mount({
       p_a: { goal: { goal: { ...GOAL, goal: '<b>把店铺月销做到 10 万</b>', success_criteria: ['<i>月销</i>'] } } },
-      p_s: { goal: { shared: true } },
+      p_s: {},
     });
-    await view.run('loadProjectGoal("p_a", { chooseTab: true })');
+    await view.run('loadProjectGoal("p_a")');
     expect(view.elements['project-goal-text'].textContent).toBe('<b>把店铺月销做到 10 万</b>');
     expect(view.elements['project-goal-criteria'].innerHTML).toBe('<li>&lt;i&gt;月销&lt;/i&gt;</li>');
     expect(view.elements['project-goal-tab'].hidden).toBe(false);
 
-    view.run('_projectSideActiveTabs.context = "goal"; _projectDetailPid = "p_s"');
-    await view.run('loadProjectGoal("p_s", { chooseTab: true })');
-    expect(view.elements['project-goal-tab'].hidden).toBe(true);
-    expect(view.run('_projectSideActiveTabs.context')).toBe('instructions');
+    view.run('_projectDetailPid = "p_s"');
+    await view.run('loadProjectGoal("p_s")');
+    expect(view.elements['project-goal-tab'].hidden).toBe(false);
+    expect(view.elements['project-goal-empty'].hidden).toBe(false);
+    expect(view.run('_projectSideActiveTabs.context')).toBe('goal');
   });
 
   it('never paints a slow answer for another project over the open one', async () => {
     const view = mount({ p_a: { goal: { goal: GOAL } }, p_b: {} });
     view.hold(true);
-    const slow = view.run('loadProjectGoal("p_a", { chooseTab: true })');
+    const slow = view.run('loadProjectGoal("p_a")');
     view.run('_projectDetailPid = "p_b"');
     view.hold(false);
-    await view.run('loadProjectGoal("p_b", { chooseTab: true })');
+    await view.run('loadProjectGoal("p_b")');
     view.release();
     await slow;
     expect(view.elements['project-goal-text'].textContent).toBe('');

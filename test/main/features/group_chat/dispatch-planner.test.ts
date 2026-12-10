@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   _setDispatchPlannerModelForTest,
@@ -58,6 +58,19 @@ describe('dispatch planner › validateDispatchPlan', () => {
     // "把 @A 的报告发给 @B 改一下": A is context, B does the work.
     const result = validateDispatchPlan(plan([{ assignee: 'a2', part: '改一下 A 的报告' }], { references: ['a1'] }), ctx);
     expect(result).toMatchObject({ ok: true, plan: { references: ['agent-a'], tasks: [{ assignee: 'agent-b' }] } });
+  });
+
+  it.each([1, 8])('accepts a valid plan with %i task(s) at the supported limits', (count) => {
+    const tasks = Array.from({ length: count }, (_, index) => ({
+      key: `t${index + 1}`, assignee: 'a1', part: `Review section ${index + 1}`,
+      after: index ? [`t${index}`] : [],
+    }));
+    const result = validateDispatchPlan(plan(tasks, { references: ['a2'] }), ctx);
+    expect(result).toMatchObject({ ok: true, plan: { references: ['agent-b'] } });
+    if (result.ok) {
+      expect(result.plan.tasks).toHaveLength(count);
+      expect(result.plan.tasks.at(-1)?.after).toEqual(count === 1 ? [] : [count - 2]);
+    }
   });
 
   it.each(['t1', { task: 't1' }, null, false, 1])('rejects malformed dependencies %j instead of removing their order', (after) => {
@@ -149,5 +162,22 @@ describe('dispatch planner › planUserDispatch', () => {
       return '{}';
     });
     expect(await planUserDispatch({ ...base, signal: controller.signal })).toEqual({ ok: false, reason: 'aborted' });
+  });
+
+  it('sets a 60-second deadline and reports when that deadline aborts the conversation planner', async () => {
+    const deadline = new AbortController();
+    const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    _setDispatchPlannerModelForTest(async ({ signal }) => {
+      deadline.abort(new DOMException('Deadline reached', 'TimeoutError'));
+      signal.throwIfAborted();
+      return '';
+    });
+    try {
+      const result = await planUserDispatch({ ...base, signal: new AbortController().signal });
+      expect(timer).toHaveBeenCalledWith(60_000);
+      expect(result).toEqual({ ok: false, reason: 'timeout' });
+    } finally {
+      timer.mockRestore();
+    }
   });
 });

@@ -26,6 +26,13 @@ MARKET_META = {
     "HK": {"currency": "HKD", "timezone": "Asia/Hong_Kong"},
     "US": {"currency": "USD", "timezone": "America/New_York"},
 }
+# Free daily feeds can put an open/close a hair outside the day's high/low:
+# float32 storage (Sina HK writes 481.2 as 481.20001) or a closing-auction
+# print outside the continuous-session range. Up to OHLC_TOLERANCE of the bar's
+# price the range is widened to cover them; wider gaps are rejected as corrupt.
+# Gaps under OHLC_FLOAT_NOISE are storage precision, not a data-quality event.
+OHLC_TOLERANCE = 0.01
+OHLC_FLOAT_NOISE = 1e-6
 
 
 class StockError(ValueError):
@@ -199,6 +206,7 @@ def normalize_bars(payload: Any, *, as_of: str | None = None) -> dict[str, Any]:
         raise StockError("at least two price bars are required")
 
     clean = []
+    widened: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise StockError(f"bar {index} must be an object")
@@ -210,12 +218,21 @@ def normalize_bars(payload: Any, *, as_of: str | None = None) -> dict[str, Any]:
             value = _finite(_lookup(row, field), f"bar {index} {field}", optional=True)
             if value is not None:
                 item[field] = value
-        if min(item["open"], item["high"], item["low"], item["close"]) <= 0:
-            raise StockError(f"bar {index} prices must be positive")
-        if item["high"] < max(item["open"], item["low"], item["close"]):
-            raise StockError(f"bar {index} high is below another OHLC value")
-        if item["low"] > min(item["open"], item["high"], item["close"]):
-            raise StockError(f"bar {index} low is above another OHLC value")
+        prices = (item["open"], item["high"], item["low"], item["close"])
+        if min(prices) <= 0:
+            raise StockError(f"bar {index} ({item['date']}) prices must be positive")
+        high_gap = max(item["open"], item["low"], item["close"]) - item["high"]
+        low_gap = item["low"] - min(item["open"], item["high"], item["close"])
+        if high_gap > 0 or low_gap > 0:
+            scale = max(prices)
+            if high_gap > OHLC_TOLERANCE * scale:
+                raise StockError(f"bar {index} ({item['date']}) high is below another OHLC value")
+            if low_gap > OHLC_TOLERANCE * scale:
+                raise StockError(f"bar {index} ({item['date']}) low is above another OHLC value")
+            item["high"], item["low"] = max(prices), min(prices)
+            gap = max(high_gap, low_gap) / scale
+            if gap > OHLC_FLOAT_NOISE:
+                widened.append({"date": item["date"], "relative_gap": round(gap, 6)})
         if item["volume"] < 0:
             raise StockError(f"bar {index} volume must be non-negative")
         clean.append(item)
@@ -244,19 +261,25 @@ def normalize_bars(payload: Any, *, as_of: str | None = None) -> dict[str, Any]:
         flags.append("calendar_gaps_over_10_days")
     if not all(row["volume"] > 0 for row in clean):
         flags.append("zero_volume_bars")
-    return {
-        "bars": clean,
-        "meta": meta,
-        "quality": {
-            "bar_count": len(clean),
-            "first_date": dates[0],
-            "last_date": dates[-1],
-            "age_days": age,
-            "gap_count": gaps,
-            "price_field": "adjusted_close" if all(adjusted) else "close",
-            "flags": flags,
-        },
+    quality = {
+        "bar_count": len(clean),
+        "first_date": dates[0],
+        "last_date": dates[-1],
+        "age_days": age,
+        "gap_count": gaps,
+        "price_field": "adjusted_close" if all(adjusted) else "close",
+        "flags": flags,
     }
+    if widened:
+        flags.append("ohlc_range_widened")
+        widened.sort(key=lambda entry: entry["date"])
+        quality["ohlc_widened"] = {
+            "count": len(widened),
+            "tolerance": OHLC_TOLERANCE,
+            "max_relative_gap": max(entry["relative_gap"] for entry in widened),
+            "bars": widened[:20],
+        }
+    return {"bars": clean, "meta": meta, "quality": quality}
 
 
 def select_history_cutoff(payload: Any, cutoff: str) -> tuple[Any, list[dict[str, Any]]]:

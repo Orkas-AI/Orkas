@@ -106,11 +106,12 @@ than introduce an unsupported claim or contradict the body.
 
 Build one argument, not a list of topics. Select a structure that fits the presentation job, such as situation-complication-resolution, problem-evidence-choice, before-after-bridge, lesson-concept-example-practice, or context-progress-risk-decision.
 
-Convert every user-specified content role into a coverage checklist before
-outlining, then map each role to at least one slide. Do not silently replace a
+Build a coverage checklist before outlining for every user-specified content
+role and the key source facts supporting the core conclusions, and map each requested role to at least one slide. Choose how to present the source facts according to the communication job, not a requirement to reproduce every source fact.
+Do not silently replace a
 requested use-case page with capability pages, a requested risk page with a
 generic problem page, or another named role with a nearby topic. Run the
-coverage checklist again before returning the storyboard.
+coverage checklist again before returning the storyboard; check that required roles and key supporting facts are covered.
 
 For a product-introduction use-case page, include at least three concrete
 actor–task–result examples (for example, who supplies what input, what the
@@ -197,21 +198,26 @@ Do not reject a build merely because it uses an unusual color count, repeats a s
 ## 8. Planning-only visible output contract
 
 When the requested deliverable stops at an outline, storyboard, or production
-plan, make the locked decisions visible instead of returning only topical slide
-titles. The response must be usable by a different slide builder without
-guessing. Use ordinary presentation language and include:
+plan, keep the complete internal planning records and make their decisions
+visible in a form another slide builder can use without guessing. Combine
+related details in ordinary presentation language, not internal field names
+or a repeated checklist of working fields. State shared choices once and
+describe page-specific differences where they matter. Include:
 
 1. one short opening sentence that says what is being organized now and what
    the next production step would be;
 2. the audience, decision/action, evidence boundary, and total slide count as
    explicit values;
-3. a `视觉方案` block with `自主设计 / 文字方向 / 参考图 / 参考 PPT` as the
-   visual source, the named art direction and reasoning, visual-DNA summary,
-   exact working palette, point-size anchors, canvas/alignment logic,
-   background language, crop/chart treatment, and reference reuse boundary;
-4. a numbered card for every slide containing its takeaway, semantic visual
-   focus, layout mode, background intent, asset plan, reference anchor,
-   evidence label, and content budget;
+3. a `视觉方案` block describing the visual source (self-designed, written
+   direction, reference image or reference PPT), chosen visual style and why
+   it fits, exact working palette, point-size anchors, canvas and alignment,
+   backgrounds, crop/chart treatment, and reference reuse boundary;
+4. a numbered entry for every slide with its takeaway, concrete content
+   and visual design. Integrate the visual focus, layout, background, asset
+   and reference choices, and planned amount of content in the description;
+   make source facts, assumptions and missing content explicit. Use familiar
+   headings such as content and design rather than separate labels for
+   engineering or planning fields;
 5. a final deck-rhythm line explaining how repeated and varied silhouettes
    support the story. Do not invent a numeric layout-family quota, density
    sequence, or repetition ceiling merely to satisfy the plan format.
@@ -246,9 +252,10 @@ restating the same information with a second decorative chart; combine closely
 related annotations or use the next page for a different comparison, action,
 or decision role.
 
-Before returning a planning-only answer, perform a text-level completeness
-check against these visible fields. Do not expose private route/depth codes,
-skill names, tool names, or YAML workflow metadata while doing so.
+Before returning a planning-only answer, check that all required information
+is present and useful, not that it matches the internal field headings. Do not
+expose private route/depth codes, skill names, tool names, or YAML workflow
+metadata while doing so.
 The storyboard is already the execution plan for an `OUTLINE` request; do not
 create or update a separate runtime execution plan. Return the complete visible
 storyboard directly in this turn.

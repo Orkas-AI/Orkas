@@ -682,6 +682,18 @@ describe.each(["legacy", "managed"] as const)("explicit command completion waits
     expect(sessionTool().inspectReadContinuation!({ action: "read", session_id, wait_for: "exit" }, ctx())?.waiting).toBe(false);
   });
 
+  it("keeps stdin usable after rejecting a write above the UTF-16 limit", async () => {
+    const session_id = await start();
+    const atLimit = `finish${"📌".repeat(31_997)}`;
+    const rejected = await write(session_id, `${atLimit}x`);
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toMatch(/64000|64,000/);
+    expect(json((await wait(session_id, { yield_time_ms: 0 })).content).status).toBe("running");
+    const accepted = await write(session_id, atLimit);
+    expect(json(accepted.content)).toMatchObject({ written_chars: 64_000 });
+    expect(json((await wait(session_id)).content).status).toBe("exited");
+  });
+
   it("returns running at the wait deadline and resumes the same command with exact bounded output", async () => {
     const session_id = await start();
     const poll = await wait(session_id, { yield_time_ms: 0 });
@@ -963,6 +975,23 @@ describe("bash managed continuation", () => {
     expect(repeated.observations).toBeUndefined();
     expect(repeated.streamedOutput).toBeUndefined();
     if (ending === "stop") expect((await read(initial.session_id)).isError).toBe(true);
+  });
+
+  it("cleans up a streamed result whose host never confirmed adoption", async () => {
+    const ctx = managed();
+    ctx.state.acknowledgeCommandSpoolAdoption = true;
+    const command = node("process.stdout.write('unadopted'.repeat(140000))");
+    const started = json((await bashTool.execute({ command, yield_time_ms: 0 }, ctx)).content);
+    const terminal = await tool("process_session").execute({
+      action: "read", session_id: started.session_id, wait_for: "exit", yield_time_ms: 10_000, max_chars: 128,
+    }, ctx);
+    expect(terminal.observations?.execution?.status).toBe("succeeded");
+    expect(terminal.streamedOutput).toBeDefined();
+    const spool = terminal.streamedOutput!.path;
+    expect((await fs.stat(spool)).size).toBeGreaterThan(1_000_000);
+    await _resetProcessSessionsForTest();
+    await expect(fs.stat(spool)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await read(started.session_id, 0, ctx)).isError).toBe(true);
   });
 
   // Completed records are capped at 32. A record whose terminal result was

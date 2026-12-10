@@ -25,7 +25,7 @@ import {
   quoteProductionIntents,
   videoParametersRefusal,
 } from '../../features/video_production_spend';
-import { transcribeSpeech, type VideoStudioResult } from '../../features/video_studio';
+import { transcribeSpeech, type MediaProbe, type VideoStudioResult } from '../../features/video_studio';
 import { heardClauses } from '../../features/video_phrases';
 import {
   checkVideoTimeline,
@@ -154,15 +154,21 @@ function statusVersions(versions: unknown[]): { versions: Array<Record<string, u
 }
 const MAX_LISTED_PRODUCTION_CANDIDATES = 200;
 const VIDEO_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const VIDEO_ID_FORMAT = 'Use only ASCII letters, digits, _ and -, starting with a letter or digit (e.g. product-demo_01).';
+const VIDEO_ID_ERROR = `video_id must be the timeline folder name under videos/, not a path. ${VIDEO_ID_FORMAT}`;
 const DEFAULT_VIDEO_ID = 'main';
-/** The frames invite a fix after delivery: the first ship plus at most two repairs, per video. */
+/** The frames invite a fix after delivery: the first ship plus at most two repairs, per video.
+ *  Deliveries stopped by a blocking finding count the same way, on their own. */
 const MAX_DELIVERIES_TO_REWORK = 3;
+/** Added to a blocked delivery from the third of one video in a run (review 2026-12-03 S2-12):
+ *  a blocking finding that keeps firing after honest repairs had no limit. The block stays. */
+const BLOCKED_REWORK_SPENT = 'This video was stopped at delivery three times this turn, which is the rework limit. Do not change it again: report what still blocks it, what you kept, and what the user can choose.';
 const MAX_UPGRADE_NOTES_CHARS = 4000;
 const DELIVERED_FRAMES = 'These are frames from the published file.';
 const DELIVERED_HEARD_FRAMES = 'These are frames from the published file, each taken as a line of its voice ends, then its last frame; delivered_frames lists the words heard at each.';
 const HEARD_FRAMES_REPAIR = 'Where a line names a step, a result or an event that its frame does not show, fix the cut or the line.';
 const HEARD_FRAMES_REPORT = 'Where a line names a step, a result or an event that its frame does not show, say so in your reply.';
-const REWORK_OPEN = "Rework is still available this turn. Apply the video-studio Skill's Deliver section to decide whether to repair, report a blocker, or finish.";
+const REWORK_OPEN = "The file is delivered. Review the final frames against the user's request. Repair only concrete unmet requirements or actionable defects; otherwise finish. Advisory findings alone do not require rework. Apply the video-studio Skill's Deliver section.";
 const REWORK_SPENT = "This turn's rework limit has been reached; do not rework again. Apply the video-studio Skill's Deliver section for an honest final status.";
 /** A voiced delivery is listened to up to this length; a longer one keeps evenly spaced frames. */
 const HEARD_FRAMES_MAX_SEC = 600;
@@ -283,14 +289,24 @@ function resolveRenderOutputPath(
 }
 
 /** Keep render bookkeeping out: a live run mistook cost_units for credits.
- *  Advisory visual evidence remains explicit even when media checks are clean. */
+ *  Return the technical checks for this output separately from visual review. */
 export function renderResultForModel(result: Record<string, unknown>): Record<string, unknown> {
-  const { render_profile: _profile, probe: _probe, media_qa: mediaQa, loudness, ...rest } = result;
-  const qa = mediaQa as { issue_count?: number } | undefined;
+  const { render_profile: _profile, probe, media_qa: mediaQa, loudness, ...rest } = result;
+  const measured = probe as MediaProbe | null | undefined;
+  const qa = mediaQa as { ok?: boolean; issue_count?: number } | undefined;
+  const hasFindings = qa?.ok === false || (qa?.issue_count ?? 0) > 0;
+  const noFindings = qa?.ok === true && qa.issue_count === 0;
   const level = loudness as { skipped?: boolean } | undefined;
   return {
     ...rest,
-    ...(qa?.issue_count ? { media_qa: qa } : {}),
+    probe: measured ? {
+      duration_seconds: measured.duration_seconds,
+      video: measured.video ?? null,
+      audio: measured.audio ?? null,
+    } : null,
+    media_qa: hasFindings ? { ...qa, status: 'has_findings' }
+      : noFindings ? { ok: true, issue_count: 0, status: 'no_findings' }
+        : { status: 'unavailable' },
     ...(level && !level.skipped ? { loudness: level } : {}),
   };
 }
@@ -583,6 +599,9 @@ function deliveryKey(productionDirAbs: string, videoId: unknown, videoPathAbs: s
 export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: AgentTool): AgentTool {
   // Deliveries this run, per video: the first ship plus at most two repairs each.
   const deliveries = new Map<string, number>();
+  // Deliveries stopped at a blocking finding this run, per video, by the same key.
+  const blockedDeliveries = new Map<string, number>();
+  // Productions with no version delivered before this run, read at their first ship in it.
   const firstDelivery = new Map<string, boolean>();
   // Reference sources inspected in this run, oldest first: the last is the one a remake follows.
   const inspectedReferences: string[] = [];
@@ -607,7 +626,7 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
           description: 'video.status: local generation requests, videos and delivered versions. video.import: copy attachments or scoped local media into the production and add them to assets.json. video.request_budget: check that configured services can make what you plan; service accounts bill directly. video.check: structure, files and page layout, no render. video.sheet: frames without rendering. video.render: write the mp4. video.ship: judge the final file and record it as a version.',
         },
         production_dir: { type: 'string', description: 'Folder holding this production, relative to the workspace. Required by video.* ops, except video.status, which without it lists the productions here.' },
-        video_id: { type: 'string', description: 'A folder name under videos/. Required by check, sheet and render; on ship, names the timeline the file came from.' },
+        video_id: { type: 'string', description: `A folder name under videos/. ${VIDEO_ID_FORMAT} Required by check, sheet and render; on ship, names the timeline the file came from.` },
         names: { type: 'array', items: { type: 'string' }, maxItems: 32, description: 'video.import: attachment file names, instead of paths. Omit both to import all attachments.' },
         paths: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'video.import: local image, video or audio paths, relative to the workspace or absolute; a file outside the workspace follows the user\'s access setting and may ask the user first. Use instead of names; omit both to import conversation attachments.' },
         planned: {
@@ -772,7 +791,7 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         if (!raw) return refuse(op, 'E_VIDEO_SHIP_PATH', 'path is required: the file to deliver.');
         const videoPathAbs = await resolveDeliveredPath(raw, productionDirAbs, ctx, opts, roots);
         const videoDirAbs = input.video_id === undefined ? undefined : videoDirOf(productionDirAbs, input.video_id);
-        if (videoDirAbs === null) return refuse(op, 'E_VIDEO_ID', 'video_id must be a folder name under videos/.');
+        if (videoDirAbs === null) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
         const accepted = Array.isArray(input.accept_findings) ? input.accept_findings.map(String) : [];
         if (!firstDelivery.has(productionDirAbs)) {
           firstDelivery.set(productionDirAbs, await fs.readFile(path.join(productionDirAbs, 'versions.json'), 'utf8')
@@ -789,7 +808,7 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         const referenceAbs = followsNotes
           ? await findFollowedReference({ productionDirAbs, allowedRoots: roots, inspectedThisRun: inspectedReferences, ...signalOpt })
           : null;
-        const result = await shipVideoFile({
+        const { sourceVideoDirAbs, ...result } = await shipVideoFile({
           productionDirAbs,
           allowedRoots: roots,
           videoPathAbs,
@@ -808,14 +827,22 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
           },
           ...signalOpt,
         });
-        if (!result.ok) return reply(result as Record<string, unknown>);
-        const delivered = result.version as VideoVersion;
+        if (!result.ok) {
+          const refused = result as Record<string, unknown>;
+          if (refused.errorCode !== 'E_VIDEO_SHIP_BLOCKED') return reply(refused);
+          const blockedKey = deliveryKey(productionDirAbs, input.video_id ?? (sourceVideoDirAbs && path.basename(sourceVideoDirAbs)), videoPathAbs);
+          const blocked = (blockedDeliveries.get(blockedKey) ?? 0) + 1;
+          blockedDeliveries.set(blockedKey, blocked);
+          return reply(blocked < MAX_DELIVERIES_TO_REWORK ? refused
+            : { ...refused, message: [refused.message, BLOCKED_REWORK_SPENT].filter(Boolean).join(' ') });
+        }
+          const delivered = result.version as VideoVersion;
         const deliveredAbs = path.resolve(productionDirAbs, delivered.path);
         await notifyWritten(opts, [deliveredAbs]);
-        const key = deliveryKey(productionDirAbs, input.video_id, videoPathAbs);
+        const key = deliveryKey(productionDirAbs, input.video_id ?? (sourceVideoDirAbs && path.basename(sourceVideoDirAbs)), videoPathAbs);
         const shipped = (deliveries.get(key) ?? 0) + 1;
         deliveries.set(key, shipped);
-        const credits = await stockCredits(productionDirAbs, deliveredAbs, videoDirAbs);
+        const credits = await stockCredits(productionDirAbs, deliveredAbs, videoDirAbs ?? sourceVideoDirAbs);
         if (credits) await notifyWritten(opts, [credits.file]);
         // The host replaces the visible output selection on each publication.
         await publishVisibleOutputs(opts, credits ? [deliveredAbs, credits.file] : [deliveredAbs]);
@@ -861,7 +888,7 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
       }
 
       const videoDirAbs = videoDirOf(productionDirAbs, input.video_id);
-      if (!videoDirAbs) return refuse(op, 'E_VIDEO_ID', 'video_id must be a folder name under videos/.');
+      if (!videoDirAbs) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
       const segmentCacheDirAbs = videoStudioSegmentCachePath(opts, productionDirAbs);
       const paths = { productionDirAbs, videoDirAbs, allowedRoots: roots, segmentCacheDirAbs };
 
@@ -936,7 +963,7 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         ...signalOpt,
       });
       if (result.ok) await notifyWritten(opts, [outputAbsPath]);
-      return reply(renderResultForModel(result as Record<string, unknown>));
+      return reply(renderResultForModel({ ...result, ...(result.ok ? { video_id: path.basename(videoDirAbs) } : {}) }));
     },
   };
 }

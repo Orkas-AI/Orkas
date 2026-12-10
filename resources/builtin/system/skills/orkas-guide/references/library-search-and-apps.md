@@ -8,6 +8,8 @@ Use **Library** for sources and deliverables needed across tasks. The global Lib
 
 Open sidebar **Search** (Cmd/Ctrl+K), enter a distinctive title, phrase, file name or Project name, and press **Enter**. Filter by **Tasks**, **Agents**, **Skills**, **Library**, **Automation**, **To-do** or **Connectors**. Automation and To-do include disabled or completed items; connector results include catalog and custom connections. Open a result to reveal its entry.
 
+Search covers synced messages in shared tasks. If **Search older messages in this task** appears, choose it to load older messages and check the results again.
+
 Outside a Project, Library search covers processed sources across Projects; inside one, it covers that Project plus the global Library. If something is missing, clear filters, check its Project/device and active account, allow processing or commercial cloud sync to finish, then check **Account settings > Data > Recycle Bin**.
 
 ## Create, save, and revise an app
@@ -67,7 +69,7 @@ Local apps built for Orkas can use configured models, private storage, selected 
 
 - Selecting a file gives the app a read-only copy; it cannot edit the original. Export text to a new filename; existing files are protected.
 - Model generation can incur charges and does not ask for separate app consent. It uses the app's submitted text without automatically including conversation, Agent or Project context.
-- Library access needs no separate app consent. Connector actions follow existing tool permissions and may change external data or incur fees. **Allow for this use** covers the approved connector account and sensitive action type while this app stays open. Closing and reopening requires a new approval; other apps do not share it. **Trusted** runs available actions without confirmation. Prohibited actions remain unavailable.
+- Library access needs no separate app consent. Connector actions follow your operation permissions. Some actions, such as certain payments, refunds, and making a file link public, still ask in **Trusted** mode. When offered, **Allow for this use** covers that connector account and operation type while this app stays open. If the app closes, approval is requested again when needed. Other apps need their own approval. Prohibited actions remain unavailable.
 - Apps with Agent-task support show their own runs and files. Tasks needing an answer show questions/approvals inside the app through **Continue**; **Stop task** requests cancellation. Each app can access only its own runs. Check uncertain outcomes before repeating a generation or store action.
 - Each app has independent private data and files, kept locally in the open-source build. Cloud storage syncs (commercial edition only) when the same account enables sync on each device. Saved does not mean uploaded. Older local data is not moved automatically. Reopening restores the same app's data; a new copy starts independently. Resolve competing edits in **Account settings > Data**, then close and reopen.
 - Apps can follow Orkas's language; reopen after changing it. A fixed-language app needs a revision. Apps may send data to external services directly without a connector approval dialog. Those services may require their own sign-in or permissions.

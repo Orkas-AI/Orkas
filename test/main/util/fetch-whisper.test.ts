@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -18,6 +19,9 @@ const fetchWhisper = require('../../../scripts/fetch-whisper.cjs') as {
   ) => void;
   runtimeVersion: (target: any) => string;
   targetOptions: (argv: string[]) => { platform: string; arch: string; force: boolean };
+  writeLinuxFiles: (archive: string, destination: string, target: {
+    files: Record<string, { archivePath: string; bytes: number; sha256: string; executable?: boolean }>;
+  }) => void;
   writeCapabilityState: (dir: string, capability: { status: string; reason?: string }) => void;
 };
 const { WHISPER_RUNTIME_CONTRACT } = require('../../../bin/runtime-gate.cjs') as {
@@ -40,6 +44,35 @@ afterEach(() => {
 });
 
 describe('fetch-whisper', () => {
+  it('installs only the pinned Linux files from a real archive', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-whisper-archive-'));
+    tempDirs.push(root);
+    const source = path.join(root, 'source');
+    const destination = path.join(root, 'runtime');
+    fs.mkdirSync(source);
+    const binary = Buffer.from('fixture whisper runtime');
+    fs.writeFileSync(path.join(source, 'whisper-cli'), binary);
+    fs.writeFileSync(path.join(source, 'unused.txt'), 'not part of the runtime');
+    const archive = path.join(root, 'whisper.tar.gz');
+    await require('tar').create({ file: archive, cwd: source, gzip: true }, ['whisper-cli', 'unused.txt']);
+
+    const spec = {
+      archivePath: 'whisper-cli',
+      bytes: binary.length,
+      sha256: createHash('sha256').update(binary).digest('hex'),
+    };
+    fetchWhisper.writeLinuxFiles(archive, destination, { files: { 'bin/whisper-cli': spec } });
+    expect(fs.readFileSync(path.join(destination, 'bin', 'whisper-cli'))).toEqual(binary);
+    expect(fs.readdirSync(destination)).toEqual(['bin']);
+    expect(fs.readdirSync(path.join(destination, 'bin'))).toEqual(['whisper-cli']);
+
+    const rejected = path.join(root, 'rejected');
+    expect(() => fetchWhisper.writeLinuxFiles(archive, rejected, {
+      files: { 'bin/whisper-cli': { ...spec, sha256: '0'.repeat(64) } },
+    })).toThrow(/pinned Whisper source mismatch/);
+    expect(fs.readdirSync(rejected)).toEqual([]);
+  });
+
   it('parses the explicit package target without a system-install option', () => {
     expect(fetchWhisper.targetOptions([
       'node', 'fetch-whisper.cjs', '--platform', 'win32', '--arch', 'x64', '--force',

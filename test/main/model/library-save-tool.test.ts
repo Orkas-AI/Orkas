@@ -6,13 +6,13 @@ import { runProgramWithTools } from '../../helpers/programmatic-tools';
 
 // Keep the test hermetic: mock the project_files feature so we assert
 // library_save's OWN logic (workspace-scope sandbox gate, arg mapping, result
-// passthrough) without the real copy or the KB indexer. copyProjectEntryFromPath
+// passthrough) without the real copy or the KB indexer. saveProjectEntryFromPath
 // is exercised by the project_files tests.
 const { copyMock, checkoutMock, replaceMock } = vi.hoisted(() => ({
   copyMock: vi.fn(), checkoutMock: vi.fn(), replaceMock: vi.fn(),
 }));
 vi.mock('../../../src/main/features/project_files', () => ({
-  copyProjectEntryFromPath: (...args: unknown[]) => copyMock(...args),
+  saveProjectEntryFromPath: (...args: unknown[]) => copyMock(...args),
   checkoutProjectFile: (...args: unknown[]) => checkoutMock(...args),
   replaceProjectFileFromPath: (...args: unknown[]) => replaceMock(...args),
 }));
@@ -99,6 +99,7 @@ describe('local-tools › library_save', () => {
     expect(res.isError).toBeFalsy();
     expect(copyMock).toHaveBeenCalledWith('u1', PID, path.join(tmpDir, 'report.pdf'), 'report.pdf');
     expect(JSON.parse(res.content)).toMatchObject({ ok: true, path: 'report.pdf' });
+    expect(res.observations?.fileChanges).toBeUndefined();
   });
 
   it('uses the optional name for the library filename', async () => {
@@ -111,11 +112,11 @@ describe('local-tools › library_save', () => {
 
   it('surfaces a copy failure as an error result', async () => {
     const tool = await librarySaveTool(PID);
-    fs.writeFileSync(path.join(tmpDir, 'dup.pdf'), 'x');
-    copyMock.mockResolvedValue({ ok: false, error: 'target_exists' });
-    const res = await tool!.execute({ source_path: 'dup.pdf' }, ctx());
+    fs.writeFileSync(path.join(tmpDir, 'unreadable.pdf'), 'x');
+    copyMock.mockResolvedValue({ ok: false, error: 'read_failed' });
+    const res = await tool!.execute({ source_path: 'unreadable.pdf' }, ctx());
     expect(res.isError).toBe(true);
-    expect(res.content).toContain('target_exists');
+    expect(res.content).toContain('read_failed');
   });
 
   it('requires source_path', async () => {
@@ -129,9 +130,14 @@ describe('local-tools › library_save', () => {
   it('checks out and explicitly replaces only the bound project file', async () => {
     const tool = await librarySaveTool(PID);
     const revision = 'a'.repeat(64);
-    checkoutMock.mockResolvedValue({ ok: true, name: 'report.pdf', bytes: 1, revision });
+    checkoutMock.mockImplementation(async (_uid, _pid, _name, destination, onCopied) => {
+      fs.writeFileSync(destination, 'x', { flag: 'wx' });
+      onCopied();
+      return { ok: true, name: 'report.pdf', bytes: 1, revision };
+    });
     const read = await tool!.execute({ action: 'checkout', name: 'report.pdf', source_path: 'edit.pdf' }, ctx());
-    expect(checkoutMock).toHaveBeenCalledWith('u1', PID, 'report.pdf', path.join(tmpDir, 'edit.pdf'));
+    expect(checkoutMock).toHaveBeenCalledWith('u1', PID, 'report.pdf', path.join(tmpDir, 'edit.pdf'), expect.any(Function));
+    expect(read.observations?.fileChanges).toEqual([{ operation: 'create', sourcePath: path.join(tmpDir, 'edit.pdf'), beforeExists: false, afterExists: true, afterBytes: 1, coverage: 'partial' }]);
     expect(JSON.parse(read.content)).toMatchObject({ path: 'report.pdf', revision });
     replaceMock.mockResolvedValue({ ok: false, error: 'conflict' });
     const saved = await tool!.execute({ source_path: 'edit.pdf', name: 'report.pdf', expected_revision: revision }, ctx());
@@ -139,6 +145,21 @@ describe('local-tools › library_save', () => {
     expect(saved.isError).toBe(true);
     expect(JSON.parse(saved.content)).toMatchObject({ error: 'conflict' });
     expect(copyMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps actual checkout bytes as evidence even when the revision receipt fails', async () => {
+    const tool = (await librarySaveTool(PID))!;
+    checkoutMock.mockImplementation(async (_uid, _pid, _name, destination, onCopied) => {
+      fs.writeFileSync(destination, 'copy', { flag: 'wx' });
+      onCopied();
+      return { ok: false, error: 'checkout_failed' };
+    });
+    const output = path.join(tmpDir, 'checked.md');
+    const result = await tool.execute({ action: 'checkout', name: 'report.md', source_path: output }, ctx());
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content)).toMatchObject({ error: 'checkout_failed' });
+    expect(fs.readFileSync(output, 'utf8')).toBe('copy');
+    expect(result.observations?.fileChanges).toEqual([{ operation: 'create', sourcePath: output, beforeExists: false, afterExists: true, afterBytes: 4, coverage: 'partial' }]);
   });
 
   it.each([

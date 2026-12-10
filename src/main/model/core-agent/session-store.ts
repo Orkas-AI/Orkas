@@ -76,6 +76,9 @@ const EPHEMERAL_KINDS = ['extract-img', 'reflect', 'anon', 'gworker'] as const;
 const KNOWN_KINDS_RE = /^(gmember|gworker|gconv|extract-img|reflect|skill|agent|anon|cli)(?:-|$)/;
 
 export function isEphemeralSessionId(sessionId: string): boolean {
+  // Retry executions keep the actor kind but use a device-local checkpoint.
+  // The dot cannot occur in a conversation or Agent ID.
+  if (/^g(?:conv|member)-.+-retry\.[a-f0-9]{12}$/.test(sessionId)) return true;
   for (const kind of EPHEMERAL_KINDS) {
     if (sessionId === kind || sessionId.startsWith(`${kind}-`)) return true;
   }
@@ -95,7 +98,8 @@ export function sessionKindOf(sessionId: string): string | null {
  *  agent workers (gmember / gworker / cli) → their agent id; authoring /
  *  ephemeral sessions (agent-edit / skill-edit / extract-img / anon / reflect /
  *  one-shots) → null (no memory read or write). When null the runner
- *  injects no memory block and does not expose the memory tool. */
+ *  injects no memory block and does not expose the ordinary memory tool;
+ *  Commander's reflection gets its own restricted one from the runner. */
 export function memoryScopeForSession(sessionId: string, agentId: string): string | null {
   const kind = sessionKindOf(sessionId);
   if (kind === 'gconv') return agentId || 'commander';

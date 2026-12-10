@@ -192,7 +192,7 @@ describe('video.ship frames matched to what is heard', () => {
       { frame: 2, at_sec: 1.8, heard: 'The file is saved.' },
     ]);
     expect(reply.message).toContain('a step, a result or an event that its frame does not show');
-    expect(reply.message).toContain('Rework is still available');
+    expect(reply.message).toContain('otherwise finish');
     expect(reply.message).toContain("video-studio Skill's Deliver section");
   }, 60_000);
 
@@ -205,7 +205,7 @@ describe('video.ship frames matched to what is heard', () => {
     expect(fs.existsSync(calls)).toBe(false);
     expect(reply.version.voiced).toBeUndefined();
     expect(reply.delivered_frames).toBeUndefined();
-    expect(reply.message).toContain('These are frames from the published file. Rework is still available');
+    expect(reply.message).toContain('These are frames from the published file. The file is delivered.');
   }, 60_000);
 });
 
@@ -251,9 +251,11 @@ describe('video.ship', () => {
     expect(reply.ok).toBe(true);
     expect(result.images).toHaveLength(1);
     expect(reply.visual_evidence).toEqual({ attached: true, role: 'delivered_frames' });
-    // The host reports available rework; the Skill owns the repair/blocked/
-    // complete decision. Publication alone must not end the actor's turn.
-    expect(reply.message).toContain('Rework is still available');
+    // A successful delivery invites only a concrete repair, not use of the
+    // remaining rework budget. The model still reviews the frames before replying.
+    expect(reply.message).toContain("Review the final frames against the user's request");
+    expect(reply.message).toContain("Repair only concrete unmet requirements or actionable defects; otherwise finish.");
+    expect(reply.message).not.toContain('Rework is still available');
     expect(reply.message).toContain("video-studio Skill's Deliver section");
     expect(reply.message).not.toContain('one for each known gap');
     expect(reply.outcome).toBe('continue');
@@ -300,12 +302,30 @@ describe('video.ship', () => {
     expect(fs.realpathSync(chatMediaLocalPathFromUrl(url!))).toBe(fs.realpathSync(path.join(workspace, directory, reply.version.path)));
   });
 
+  it('keeps advisory-only stillness reviewable without asking for another delivery', async () => {
+    const { makeBeatMontage } = await import('../../../fixtures/beat-montage');
+    fs.mkdirSync(path.join(workspace, 'ad', 'render'), { recursive: true });
+    makeBeatMontage(path.join(workspace, 'ad', 'render', 'still.mp4'), 6, [], 'tone');
+    const tool = await makeTool();
+    const result: any = await tool.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/still.mp4' }, ctx());
+    const delivered = body(result);
+    expect(delivered).toMatchObject({ ok: true, outcome: 'continue', warnings: expect.arrayContaining([
+      expect.objectContaining({ code: 'DELIVERY_MOSTLY_STATIC', severity: 'warning' }),
+    ]) });
+    expect(result.images).toHaveLength(1);
+    expect(result.synthesizeAndEndTurn).not.toBe(true);
+    expect(delivered.message).toContain('Advisory findings alone do not require rework.');
+    expect(delivered.message).toContain('otherwise finish');
+    expect(delivered.message).not.toContain('Repair before you reply');
+    expect(delivered.message).not.toContain('rework limit has been reached');
+  }, 60_000);
+
   it('reports the existing third-delivery rework limit without adding a publication gate', async () => {
     await makeVideo('ad/render/final.mp4');
     const tool = await makeTool();
     const ship = () => tool.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/final.mp4' }, ctx());
-    expect(body(await ship()).message).toContain('Rework is still available');
-    expect(body(await ship()).message).toContain('Rework is still available');
+    expect(body(await ship()).message).toContain('otherwise finish');
+    expect(body(await ship()).message).toContain('otherwise finish');
     for (const attempt of [3, 4]) {
       const result = await ship();
       const delivered = body(result);
@@ -320,6 +340,46 @@ describe('video.ship', () => {
     expect(JSON.parse(fs.readFileSync(path.join(workspace, 'ad', 'versions.json'), 'utf8')).versions).toHaveLength(1);
   }, repeatedShipTimeoutMs);
 
+  // Review 2026-12-03 S2-12: a blocked delivery counted against no limit, so a blocking finding
+  // that kept firing after honest repairs could send the Agent round and round.
+  it('tells the Agent to stop reworking a video stopped at delivery a third time, per video', async () => {
+    await makeVideo('ad/render/final.mp4', 1, 'anullsrc=r=48000:cl=stereo:d=1');
+    await makeVideo('ad/render/other.mp4', 1, 'anullsrc=r=48000:cl=stereo:d=1');
+    const tool = await makeTool();
+    const ship = (file: string) => tool.execute({ op: 'video.ship', production_dir: 'ad', path: `ad/render/${file}.mp4`, expect_audio: true }, ctx());
+    const stop = 'This video was stopped at delivery three times this turn, which is the rework limit. Do not change it again: report what still blocks it, what you kept, and what the user can choose.';
+    for (const attempt of [1, 2]) {
+      const blocked = body(await ship('final'));
+      expect(blocked, `attempt ${attempt}`).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED', issues: [{ code: 'DELIVERY_AUDIO_SILENT' }] });
+      expect(blocked.message ?? '').not.toContain('rework limit');
+    }
+    for (const attempt of [3, 4]) {
+      const result: any = await ship('final');
+      const blocked = body(result);
+      // The block itself stays: nothing is published and the turn is not ended for the Agent.
+      expect(blocked, `attempt ${attempt}`).toMatchObject({ ok: false, outcome: 'continue', errorCode: 'E_VIDEO_SHIP_BLOCKED', issues: [{ code: 'DELIVERY_AUDIO_SILENT' }] });
+      expect(blocked.message).toContain(stop);
+      expect(result.synthesizeAndEndTurn).not.toBe(true);
+    }
+    // Another video starts its own count.
+    expect(body(await ship('other')).message ?? '').not.toContain('rework limit');
+    expect(fs.existsSync(path.join(workspace, 'ad', 'versions.json'))).toBe(false);
+  }, repeatedShipTimeoutMs);
+
+  // P20261206-13: an account writing in Turkish copied the video to a Turkish-named folder and
+  // was refused twice by a message that only said "a folder name under videos/".
+  it('says which names a video_id can take, in its description and when one is refused', async () => {
+    await makeVideo('ad/render/final.mp4');
+    const tool: any = await makeTool();
+    const rule = 'Use only ASCII letters, digits, _ and -, starting with a letter or digit (e.g. product-demo_01).';
+    expect(tool.inputSchema.properties.video_id.description).toContain(rule);
+    for (const op of ['video.check', 'video.ship']) {
+      const refused = body(await tool.execute({ op, production_dir: 'ad', video_id: 'ana-türkçe', path: 'ad/render/final.mp4' }, ctx()));
+      expect(refused, op).toMatchObject({ ok: false, errorCode: 'E_VIDEO_ID' });
+      expect(refused.message, op).toBe(`video_id must be the timeline folder name under videos/, not a path. ${rule}`);
+    }
+  });
+
   it('counts repairs per clip, so a batch of clips does not exhaust one limit', async () => {
     // Five clips cut from one recording are five videos: shipping the third must not tell
     // the Agent that rework is over for the fourth and fifth.
@@ -328,11 +388,11 @@ describe('video.ship', () => {
     for (const name of ['clip-01', 'clip-02', 'clip-03', 'clip-04']) {
       const delivered = body(await tool.execute({ op: 'video.ship', production_dir: 'ad', path: `ad/render/${name}.mp4` }, ctx()));
       expect(delivered, name).toMatchObject({ ok: true });
-      expect(delivered.message, name).toContain('Rework is still available');
+      expect(delivered.message, name).toContain('otherwise finish');
     }
     // The same clip shipped a third time still reaches its own limit.
     const again = () => tool.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/clip-02.mp4' }, ctx());
-    expect(body(await again()).message).toContain('Rework is still available');
+    expect(body(await again()).message).toContain('otherwise finish');
     expect(body(await again()).message).toContain('rework limit has been reached');
   }, repeatedShipTimeoutMs);
 
@@ -410,7 +470,7 @@ describe('video.ship', () => {
       await earlier.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/final.mp4' }, ctx());
     }
     const later = await makeTool();
-    expect(body(await later.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/final.mp4' }, ctx())).message).toContain('Rework is still available');
+    expect(body(await later.execute({ op: 'video.ship', production_dir: 'ad', path: 'ad/render/final.mp4' }, ctx())).message).toContain('otherwise finish');
   }, repeatedShipTimeoutMs);
 
   it('asks the first delivery of a video made from a reference to say what it left out, and only then', async () => {
@@ -558,21 +618,34 @@ describe('configured-service preflight without hosted billing',()=>{
 });
 
 describe('video.ship paths', () => {
-  it.each([false, true])('delivers a shorter cut with an advisory (timeline: %s)', async (useTimeline) => {
+  const deliverySources = ['standalone', 'explicit timeline', 'recorded timeline'] as const;
+  it.each(deliverySources)('delivers a shorter cut with an advisory (%s)', async (source) => {
     await makeVideo('ad/render/final.mp4', 15);
-    if (useTimeline) {
-      const video = path.join(workspace, 'ad', 'videos', 'main');
+    if (source !== 'standalone') {
+      const production = path.join(workspace, 'ad');
+      const video = path.join(production, 'videos', 'main');
       fs.mkdirSync(video, { recursive: true });
-      fs.writeFileSync(path.join(video, 'manifest.json'), JSON.stringify({
+      const manifest = JSON.stringify({
         schema_version: 3, id: 'main', label: 'Clip', canvas: { width: 360, height: 640, fps: 30 },
         scenes: [{ id: 'opening', duration: 15 }],
-      }));
-      fs.writeFileSync(path.join(workspace, 'ad', 'assets.json'), JSON.stringify({ assets: [] }));
+      });
+      fs.writeFileSync(path.join(video, 'manifest.json'), manifest);
+      fs.writeFileSync(path.join(production, 'assets.json'), JSON.stringify({ assets: [] }));
+      if (source === 'recorded timeline') {
+        const { videoTimelineSourceHash } = await import('../../../../src/main/features/video_timeline_render');
+        const { sha256OfFileStream } = await import('../../../../src/main/util/sha256');
+        const output = 'render/final.mp4';
+        fs.writeFileSync(path.join(video, '.last-render.json'), JSON.stringify({
+          output,
+          source_sha256: videoTimelineSourceHash({ manifest, page: '', product: '' }),
+          visual_render: { output_sha256: await sha256OfFileStream(path.join(production, output)) },
+        }));
+      }
     }
     const tool = await makeTool();
     const result = await tool.execute({
       op: 'video.ship', production_dir: 'ad', path: 'render/final.mp4', expect_duration_sec: 30,
-      ...(useTimeline ? { video_id: 'main' } : {}),
+      ...(source === 'explicit timeline' ? { video_id: 'main' } : {}),
     }, ctx());
     const delivered = body(result);
     expect(result.isError).toBeUndefined();
@@ -583,8 +656,12 @@ describe('video.ship paths', () => {
         code: 'DELIVERY_REQUESTED_DURATION_DRIFT', severity: 'warning',
         message: expect.stringMatching(/15\.00s.*30(?:\.00)?s/),
       })]),
-      version: { warnings: expect.arrayContaining(['DELIVERY_REQUESTED_DURATION_DRIFT']) },
+      version: {
+        warnings: expect.arrayContaining(['DELIVERY_REQUESTED_DURATION_DRIFT']),
+        ...(source === 'standalone' ? {} : { video_id: 'main' }),
+      },
     });
+    expect(delivered).not.toHaveProperty('sourceVideoDirAbs');
     expect(delivered.message ?? '').not.toContain('Repair before you reply');
     expect(fs.existsSync(path.join(workspace, 'ad', delivered.version.path))).toBe(true);
   }, 60_000);
@@ -646,11 +723,15 @@ describe('video.render paths', () => {
   beforeEach(async () => {
     rendered.length = 0;
     await makeVideo('source/new.mp4', 3);
+    const { bundledFfmpegPaths } = await import('../../../../src/main/util/bundled-runtime');
+    const { probeMedia } = await import('../../../../src/main/features/video_studio');
+    const source = path.join(workspace, 'source/new.mp4');
+    const probe = await probeMedia(bundledFfmpegPaths().ffprobe!, source);
     renderer.fake = async ({ outputAbsPath }) => {
       rendered.push(outputAbsPath);
       fs.mkdirSync(path.dirname(outputAbsPath), { recursive: true });
-      fs.copyFileSync(path.join(workspace, 'source/new.mp4'), outputAbsPath);
-      return { ok: true, op: 'video.render', path: outputAbsPath };
+      fs.copyFileSync(source, outputAbsPath);
+      return { ok: true, op: 'video.render', path: outputAbsPath, probe, media_qa: { ok: true, issue_count: 0 } };
     };
   });
   const render = async (outputPath: string) => body(await (await makeTool()).execute(
@@ -671,12 +752,49 @@ describe('video.render paths', () => {
 
   it.each(['render/final.mp4', 'ad/render/final.mp4'])('writes %s into the production, and video.ship delivers that render', async (outputPath) => {
     await makeVideo('ad/render/final.mp4');
-    expect(await render(outputPath)).toMatchObject({ ok: true });
+    const receipt = await render(outputPath);
+    expect(receipt).toMatchObject({
+      ok: true,
+      video_id: 'main',
+      probe: { duration_seconds: 3, video: { codec: 'h264' }, audio: { codec: 'aac' } },
+      media_qa: { ok: true, issue_count: 0, status: 'no_findings' },
+    });
     expect(fs.existsSync(path.join(workspace, 'render'))).toBe(false);
     expect(fs.existsSync(path.join(workspace, 'ad', 'ad'))).toBe(false);
-    const delivered = await shipped(outputPath);
+    const delivered = await shipped(receipt.path);
     expect(delivered.ok).toBe(true);
     expect(delivered.version.duration_sec).toBeCloseTo(3, 0);
+  });
+
+  it('checks the current file at delivery even after a clean render receipt', async () => {
+    const receipt = await render('render/final.mp4');
+    expect(receipt.media_qa).toMatchObject({ status: 'no_findings' });
+    fs.writeFileSync(receipt.path, 'Incomplete replacement');
+    expect(await shipped(receipt.path)).toMatchObject({
+      ok: false,
+      errorCode: 'E_VIDEO_SHIP_BLOCKED',
+      issues: [expect.objectContaining({ code: 'DELIVERY_VIDEO_UNREADABLE' })],
+    });
+    expect(fs.existsSync(path.join(workspace, 'ad', 'versions.json'))).toBe(false);
+  });
+
+  it('returns the blocking media finding without publishing a failed render', async () => {
+    const issue = { code: 'AUDIO_STREAM_MISSING', severity: 'error', message: 'The rendered file has no audio stream.' };
+    renderer.fake = async () => ({
+      ok: false, op: 'video.render', errorCode: 'E_MEDIA_QA_BLOCKED', message: issue.message,
+      media_qa: { ok: false, issue_count: 1, issues: [issue] },
+    });
+    const result = await (await makeTool()).execute({
+      op: 'video.render', production_dir: 'ad', video_id: 'main', output_path: 'render/final.mp4',
+    }, ctx());
+    expect(result.isError).toBe(true);
+    expect(body(result)).toMatchObject({
+      ok: false, errorCode: 'E_MEDIA_QA_BLOCKED',
+      media_qa: { ok: false, status: 'has_findings', issues: [issue] },
+    });
+    expect(body(result)).not.toHaveProperty('video_id');
+    expect(fs.existsSync(path.join(workspace, 'ad', 'render', 'final.mp4'))).toBe(false);
+    expect(fs.existsSync(path.join(workspace, 'ad', 'versions.json'))).toBe(false);
   });
 
   it('ships the exact render receipt when a same-named earlier video exists in the production', async () => {
@@ -696,6 +814,51 @@ describe('video.render paths', () => {
     fs.mkdirSync(path.join(workspace, 'ad'), { recursive: true });
     expect(await render('../../elsewhere.mp4')).toMatchObject({ ok: false, errorCode: 'E_PATH_OUT_OF_SCOPE' });
     expect(rendered).toEqual([]);
+  });
+});
+
+describe('video timeline identifier recovery', () => {
+  it('advertises the accepted folder-name format before the model creates a timeline', async () => {
+    const tool = await makeTool();
+    const field = (tool.inputSchema as { properties: Record<string, { type?: string; description?: string }> }).properties.video_id;
+    expect(field.type).toBe('string');
+    expect(field.description).toMatch(/ASCII letters.*digits.*_.*-/);
+    expect(field.description).toMatch(/start.*letter or digit/i);
+    expect(field.description).toContain('product-demo_01');
+  });
+
+  it.each(['video.check', 'video.sheet', 'video.render', 'video.ship'])('explains rejected identifiers in %s without altering existing files', async op => {
+    const production = path.join(workspace, 'ad');
+    const id = '1-product_demo';
+    const timeline = path.join(production, 'videos', id);
+    fs.mkdirSync(timeline, { recursive: true });
+    const manifest = path.join(timeline, 'manifest.json');
+    fs.writeFileSync(manifest, 'original timeline');
+    fs.mkdirSync(path.join(production, 'render'));
+    const output = path.join(production, 'render', 'final.mp4');
+    fs.writeFileSync(output, 'existing render');
+    const checked: string[] = [];
+    renderer.check = async ({ videoDirAbs }) => {
+      checked.push(fs.readFileSync(path.join(videoDirAbs, 'manifest.json'), 'utf8'));
+      return { ok: true, op: 'video.check' };
+    };
+    const tool = await makeTool();
+    for (const invalid of ['产品演示', 'ürün', '-demo', '../other', 'videos/main', 'a b']) {
+      const result = await tool.execute({ op, production_dir: 'ad', video_id: invalid, path: 'render/final.mp4' }, ctx());
+      expect(result.isError).toBe(true);
+      const receipt = body(result);
+      expect(receipt).toMatchObject({ ok: false, errorCode: 'E_VIDEO_ID' });
+      expect(receipt.message).toMatch(/ASCII letters.*digits.*_.*-/);
+      expect(receipt.message).toMatch(/start.*letter or digit/i);
+      expect(receipt.message).toContain('product-demo_01');
+    }
+    expect(checked).toEqual([]);
+    expect(fs.readdirSync(path.join(production, 'videos'))).toEqual([id]);
+    expect(fs.readFileSync(manifest, 'utf8')).toBe('original timeline');
+    expect(fs.readFileSync(output, 'utf8')).toBe('existing render');
+    expect(fs.existsSync(path.join(production, 'versions.json'))).toBe(false);
+    expect(body(await tool.execute({ op: 'video.check', production_dir: 'ad', video_id: id }, ctx())).ok).toBe(true);
+    expect(checked).toEqual(['original timeline']);
   });
 });
 
@@ -778,25 +941,40 @@ describe('video.check asking to move words off the product', () => {
 });
 
 describe('renderResultForModel', () => {
-  it('drops the render\'s own bookkeeping and clean checks, and keeps what was asked for', async () => {
+  it('keeps the clean checks compact and drops render bookkeeping', async () => {
     const { renderResultForModel } = await import('../../../../src/main/model/core-agent/video-timeline-tool');
     const out = renderResultForModel({
       ok: true,
       op: 'video.render',
       path: '/x.mp4',
       render_profile: { cost_units: 1244 },
-      probe: { duration_seconds: 20 },
-      media_qa: { ok: true, issue_count: 0 },
+      probe: { duration_seconds: 20, size_bytes: 75_000, video: { codec: 'h264' } },
+      media_qa: { ok: true, issue_count: 0, issues: [], source_audio_tracks: [] },
       loudness: { skipped: true },
       scene_segments: { total: 2, rendered: 1, reused: 1 },
     });
-    expect(out).toEqual({ ok: true, op: 'video.render', path: '/x.mp4', scene_segments: { total: 2, rendered: 1, reused: 1 } });
+    expect(out).toEqual({
+      ok: true, op: 'video.render', path: '/x.mp4', scene_segments: { total: 2, rendered: 1, reused: 1 },
+      probe: { duration_seconds: 20, video: { codec: 'h264' }, audio: null },
+      media_qa: { ok: true, issue_count: 0, status: 'no_findings' },
+    });
   });
 
   it('keeps findings and a real loudness result', async () => {
     const { renderResultForModel } = await import('../../../../src/main/model/core-agent/video-timeline-tool');
-    const out = renderResultForModel({ ok: true, media_qa: { issue_count: 1, issues: ['x'] }, loudness: { integrated_lufs: -14 } });
-    expect(out).toEqual({ ok: true, media_qa: { issue_count: 1, issues: ['x'] }, loudness: { integrated_lufs: -14 } });
+    const issue = { code: 'warning', severity: 'warning' };
+    const out = renderResultForModel({ ok: true, media_qa: { ok: true, issue_count: 1, issues: [issue] }, loudness: { integrated_lufs: -14 } });
+    expect(out).toMatchObject({
+      ok: true, media_qa: { ok: true, issue_count: 1, issues: [issue], status: 'has_findings' },
+      loudness: { integrated_lufs: -14 },
+    });
+  });
+
+  it('makes missing render measurements explicit without calling them a pass', async () => {
+    const { renderResultForModel } = await import('../../../../src/main/model/core-agent/video-timeline-tool');
+    const out = renderResultForModel({ ok: false, op: 'video.render', errorCode: 'E_RENDER_ABORTED' });
+    expect(out).toMatchObject({ ok: false, errorCode: 'E_RENDER_ABORTED', probe: null, media_qa: { status: 'unavailable' } });
+    expect(out.media_qa).not.toHaveProperty('ok');
   });
 });
 

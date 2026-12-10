@@ -66,6 +66,184 @@ async function loadSkills() {
   return import('../../../src/main/features/skills');
 }
 
+describe('skills › GitHub imports', () => {
+  const url = 'https://github.com/fixture/collection';
+  const entry = (name: string, body = 'Review a finished draft.') =>
+    Buffer.from('---\nname: ' + name + '\ndescription: Review a draft.\n---\n' + body + '\n');
+  const repoZip = (files: Record<string, Buffer>) => {
+    const zip = new AdmZip();
+    for (const [file, bytes] of Object.entries(files)) zip.addFile('fixture-collection-abcd123/' + file, bytes);
+    return zip.toBuffer();
+  };
+
+  it('preserves a standalone Skill from the URL editor and Commander and keeps the editor receipt', async () => {
+    const source = Buffer.from([
+      '---', 'name: collection', 'description: >-', '  Review a finished draft.',
+      'license: MIT', '---', '', '```sh', 'python3 scripts/check.py draft.md', '```', '',
+    ].join('\r\n'));
+    const script = Buffer.from('print("draft reviewed")\n');
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({
+      status: 200, body: repoZip({ 'SKILL.md': source, 'scripts/check.py': script }),
+    });
+    try {
+      const skills = await loadSkills();
+      const draft = await skills.createFromUrl(null, null, url);
+      expect(draft).toMatchObject({ ok: true, importMetadataId: expect.any(String), skill: { id: 'collection' } });
+      expect(download).not.toHaveBeenCalled();
+      const events = [];
+      for await (const event of skills.streamSendToSkillChat(TEST_UID, 'collection', 'Import this Skill', {
+        importMetadataId: draft.importMetadataId,
+      })) events.push(event);
+      expect(events).toContainEqual(expect.objectContaining({ type: 'final' }));
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'collection', 'SKILL.md'))).toEqual(source);
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'collection', 'scripts', 'check.py'))).toEqual(script);
+      expect((await skills.getCustomSkill('collection'))?.description_en).toBe('Review a finished draft.');
+      expect(await skills.discardImportDraftIfPristine('collection')).toBe(false);
+      await skills.deleteCustomSkill('collection');
+      expect(await skills.importSkillPackageFromGitHub(url)).toMatchObject({ ok: true, skill: { id: 'collection' } });
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'collection', 'SKILL.md'))).toEqual(source);
+    } finally { download.mockRestore(); }
+  });
+
+  it('keeps a multi-Skill URL in the editor until the user selects from the same source', async () => {
+    const original = repoZip({ 'one/SKILL.md': entry('one'), 'two/SKILL.md': entry('two') });
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: original });
+    try {
+      const skills = await loadSkills();
+      const draft = await skills.createFromUrl(null, null, url);
+      const send = async (content: string, importMetadataId?: string) => {
+        const events = [];
+        for await (const event of skills.streamSendToSkillChat(TEST_UID, 'collection', content, { importMetadataId })) events.push(event);
+        return events;
+      };
+      expect(await send('Import this Skill', draft.importMetadataId))
+        .toContainEqual(expect.objectContaining({ type: 'final', text: expect.stringContaining('2. two') }));
+      expect(await send('3')).toContainEqual(expect.objectContaining({ type: 'final' }));
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(path.join(customSkillsDir(), 'two'))).toBe(false);
+      download.mockResolvedValueOnce({ status: 200, body: repoZip({ 'two/SKILL.md': entry('two', 'Updated.') }) });
+      expect(await send('2')).toContainEqual(expect.objectContaining({ type: 'error', text: expect.stringContaining('changed') }));
+      expect(fs.existsSync(path.join(customSkillsDir(), 'two'))).toBe(false);
+      await send('Import this Skill', draft.importMetadataId);
+      const selected = await send('2');
+      expect(selected).toContainEqual(expect.objectContaining({
+        type: 'event', event: expect.objectContaining({ stream: 'skill_import_replaced' }),
+      }));
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'two', 'SKILL.md'))).toEqual(entry('two'));
+      expect(fs.existsSync(path.join(customSkillsDir(), 'one'))).toBe(false);
+      expect(fs.existsSync(path.join(customSkillsDir(), 'collection'))).toBe(false);
+    } finally { download.mockRestore(); }
+  });
+
+  it.each(['SKILL.md', 'skills.zip'])('uses the same checks for a direct public HTTPS %s', async file => {
+    const source = entry('public-skill', 'python3 scripts/review.py');
+    const zip = new AdmZip();
+    zip.addFile('public-skill/SKILL.md', source);
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({
+      status: 200, body: file === 'SKILL.md' ? source : zip.toBuffer(),
+    });
+    try {
+      const skills = await loadSkills();
+      expect((await skills.importSkillPackageFromUrl('https://10.0.0.17/' + file)).ok).toBe(false);
+      expect(download).not.toHaveBeenCalled();
+      expect(await skills.importSkillPackageFromUrl('https://example.com/' + file))
+        .toMatchObject({ ok: true, skill: { id: 'public-skill' } });
+      const options = download.mock.calls[0][1];
+      expect(options.validateRedirectUrl!(new URL('https://skill-host.local/' + file))).toBe(false);
+      expect(options.isAllowedDirectAddress!('169.254.169.254')).toBe(false);
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'public-skill', 'SKILL.md'))).toEqual(source);
+    } finally { download.mockRestore(); }
+  });
+
+  it('previews an independent collection and imports only the chosen Skill from unchanged bytes', async () => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const original = repoZip({
+      'package.json': Buffer.from('{"name":"collection","bin":"missing-launcher.js"}'),
+      'skills/first/SKILL.md': entry('first'),
+      'skills/second/SKILL.md': entry('second'),
+      'skills/second/scripts/check.py': Buffer.from('print("the original helper")\n'),
+    });
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: original });
+    try {
+      const { importSkillPackageFromGitHub } = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      const preview = await importSkillPackageFromGitHub(url);
+      expect(preview.preview?.candidates.map(item => item.key)).toEqual(['skills/first', 'skills/second']);
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+      const selected = { selection: ['skills/second'], expectedFingerprint: preview.preview!.fingerprint };
+      download.mockResolvedValueOnce({ status: 200, body: repoZip({ 'skills/second/SKILL.md': entry('second', 'Changed upstream.') }) });
+      expect(await importSkillPackageFromGitHub(url, selected)).toMatchObject({ ok: false, error: expect.stringContaining('changed') });
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+      expect(await importSkillPackageFromGitHub(url, selected)).toMatchObject({ ok: true, skill: { id: 'second' } });
+      expect(fs.readFileSync(path.join(customSkillsDir(), 'second', 'scripts', 'check.py'), 'utf8'))
+        .toBe('print("the original helper")\n');
+      expect(fs.existsSync(path.join(customSkillsDir(), 'first'))).toBe(false);
+      expect((await importSkillPackageFromGitHub(url, selected)).ok).toBe(false);
+    } finally { download.mockRestore(); }
+  });
+
+  it('rejects archives with filenames that alias other entries on Windows', async () => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: repoZip({
+      'SKILL.md': entry('collection'),
+      'SKILL.md.': Buffer.from('This path can alias SKILL.md.'),
+    }) });
+    try {
+      const { importSkillPackageFromGitHub } = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      expect((await importSkillPackageFromGitHub(url)).ok).toBe(false);
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+    } finally { download.mockRestore(); }
+  });
+
+  it('returns a CLI-bearing repository without installing or importing any of its Skills', async () => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: repoZip({
+      'npm/package.json': Buffer.from('{"name":"tool-suite","bin":{"tool-suite":"cli.js"},"scripts":{"postinstall":"node cli.js"}}'),
+      'npm/cli.js': Buffer.from('throw new Error("The inspector must never execute this.");'),
+      'skills/independent/SKILL.md': entry('independent'),
+      'skills/other/SKILL.md': entry('other'),
+    }) });
+    try {
+      const { importSkillPackageFromGitHub } = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      expect(await importSkillPackageFromGitHub(url)).toMatchObject({ ok: true, externalCliNames: ['tool-suite'] });
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+      const selected = await importSkillPackageFromGitHub(url + '/tree/main/skills/independent');
+      expect(selected).toMatchObject({ ok: true, skill: { id: 'independent' } });
+      expect(download).toHaveBeenLastCalledWith('https://api.github.com/repos/fixture/collection/zipball/main', expect.anything());
+      expect(fs.existsSync(path.join(customSkillsDir(), 'other'))).toBe(false);
+      expect(fs.existsSync(path.join(customSkillsDir(), 'independent', 'cli.js'))).toBe(false);
+    } finally { download.mockRestore(); }
+  });
+
+  it('rejects unsupported URLs before a download and disallows off-host archive redirects', async () => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy')
+      .mockResolvedValue({ status: 200, body: repoZip({ 'README.md': Buffer.from('Documentation only') }) });
+    try {
+      const { importSkillPackageFromGitHub } = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      for (const source of [
+        'http://github.com/fixture/collection',
+        'https://github.com.evil.example/fixture/collection',
+        'https://account@github.com/fixture/collection',
+        url + '/tree/main/%2e%2e',
+        url + '/issues/1',
+      ]) expect((await importSkillPackageFromGitHub(source)).ok).toBe(false);
+      expect(download).not.toHaveBeenCalled();
+      expect((await importSkillPackageFromGitHub(url)).ok).toBe(false);
+      const redirect = download.mock.calls[0][1].validateRedirectUrl!;
+      expect(redirect(new URL('https://codeload.github.com/fixture/collection/legacy.zip/main'))).toBe(true);
+      expect(redirect(new URL('https://codeload.github.com.example.test/redirect'))).toBe(false);
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+    } finally { download.mockRestore(); }
+  });
+});
+
 function customSkillsDir(): string {
   return path.join(tmpDir, TEST_UID, 'cloud', 'skills');
 }
@@ -1432,6 +1610,35 @@ describe('skills › createCustomSkill', () => {
 });
 
 describe('skills › createFromDir', () => {
+  it('distinguishes directory admission failures without exposing the selected path or creating a Skill', async () => {
+    const srcParent = fs.mkdtempSync(path.join(process.cwd(), '.tmp-skill-import-'));
+    try {
+      const s = await loadSkills();
+      const empty = path.join(srcParent, 'empty');
+      const file = path.join(srcParent, 'private-note.txt');
+      fs.mkdirSync(empty);
+      fs.writeFileSync(file, 'private input');
+      const cases = [
+        ['relative-directory', 'import_path_not_absolute'],
+        [path.join(srcParent, 'missing'), 'import_source_unavailable'],
+        [file, 'import_path_not_dir'],
+        [empty, 'import_empty'],
+      ];
+      const before = fs.existsSync(customSkillsDir()) ? fs.readdirSync(customSkillsDir()).sort() : [];
+      for (const [source, code] of cases) {
+        const result = await s.createFromDir(null, null, source);
+        expect(result).toMatchObject({ ok: false, code });
+        expect(result.error).toBeTruthy();
+        expect(result.code).not.toContain(srcParent);
+      }
+      const after = fs.existsSync(customSkillsDir()) ? fs.readdirSync(customSkillsDir()).sort() : [];
+      expect(after).toEqual(before);
+      expect(fs.readFileSync(file, 'utf8')).toBe('private input');
+    } finally {
+      fs.rmSync(srcParent, { recursive: true, force: true });
+    }
+  });
+
   it('allows the current macOS temp tree while keeping neighboring private trees blocked', async () => {
     const s = await loadSkills();
     const options = {
@@ -1491,6 +1698,7 @@ describe('skills › createFromDir', () => {
       const r = await s.createFromDir(null, null, src);
 
       expect(r.ok).toBe(false);
+      expect(r.code).toBe('import_too_many_files');
       expect(r.error).toContain('205');
       expect(r.error).toContain('200');
       expect(r.error).not.toContain('201');
@@ -1614,8 +1822,8 @@ describe('skills › createFromDir', () => {
       const betaMd = fs.readFileSync(path.join(betaDir, 'SKILL.md'), 'utf8');
       expect(alphaMd).toContain('# Alpha Body');
       expect(betaMd).toContain('# Beta Body');
-      expect(alphaMd).not.toContain('category:');
-      expect(betaMd).not.toContain('category:');
+      expect(alphaMd).toBe(fs.readFileSync(path.join(alpha, 'SKILL.md'), 'utf8'));
+      expect(betaMd).toBe(fs.readFileSync(path.join(beta, 'SKILL.md'), 'utf8'));
       const alphaMeta = JSON.parse(fs.readFileSync(path.join(alphaDir, '_meta.json'), 'utf8'));
       const betaMeta = JSON.parse(fs.readFileSync(path.join(betaDir, '_meta.json'), 'utf8'));
       expect(alphaMeta.category).toBe('data');
@@ -1671,8 +1879,8 @@ describe('skills › createFromDir', () => {
       const timelineMd = fs.readFileSync(path.join(customSkillsDir(), 'gsap-timeline', 'SKILL.md'), 'utf8');
       expect(coreMd).toContain('# GSAP Core');
       expect(timelineMd).toContain('# GSAP Timeline');
-      expect(coreMd).not.toContain('license:');
-      expect(timelineMd).not.toContain('license:');
+      expect(coreMd).toContain('license: MIT');
+      expect(timelineMd).toContain('license: MIT');
     } finally {
       fs.rmSync(srcParent, { recursive: true, force: true });
     }
@@ -1757,7 +1965,7 @@ describe('skills › createFromDir', () => {
     }
   });
 
-  it('blocks unsafe directory imports until force is requested', async () => {
+  it('blocks unsafe existing Skills even when an older folder client requests force', async () => {
     const srcParent = fs.mkdtempSync(path.join(process.cwd(), '.tmp-skill-import-'));
     try {
       const src = path.join(srcParent, 'unsafe-import');
@@ -1777,39 +1985,57 @@ describe('skills › createFromDir', () => {
       const blocked = await s.createFromDir(null, null, src);
 
       expect(blocked.ok).toBe(false);
+      expect(blocked.code).toBe('quality_validation');
       expect(blocked.report?.ok).toBe(false);
       expect(blocked.report?.violations.map((v: any) => v.rule)).toContain('no_credential_path_read');
       expect(fs.existsSync(path.join(customSkillsDir(), 'unsafe-import'))).toBe(false);
       expect(fs.existsSync(path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'skill', 'unsafe-import'))).toBe(false);
 
       const forced = await s.createFromDir(null, null, src, { force: true });
-      expect(forced.ok).toBe(true);
-      expect(fs.existsSync(path.join(customSkillsDir(), 'unsafe-import', 'scripts', 'run.py'))).toBe(true);
+      expect(forced).toMatchObject({ ok: false, forceable: false, code: 'quality_validation' });
+      expect(fs.existsSync(path.join(customSkillsDir(), 'unsafe-import'))).toBe(false);
     } finally {
       fs.rmSync(srcParent, { recursive: true, force: true });
     }
   });
 
-  it('never imports a skill that bypasses the standard runner, even with force', async () => {
+  it('installs portable runner instructions and preserves the source through category edits and reload', async () => {
     const srcParent = fs.mkdtempSync(path.join(process.cwd(), '.tmp-skill-runner-import-'));
     try {
       const src = path.join(srcParent, 'direct-script-import');
       fs.mkdirSync(path.join(src, 'scripts'), { recursive: true });
-      fs.writeFileSync(path.join(src, 'SKILL.md'), [
+      const original = Buffer.from([
         '---',
         'name: "direct-script-import"',
-        'description: "Direct script import"',
+        'description: "' + '检测中文成稿。'.repeat(58) + '"',
+        'license: MIT',
         '---',
+        '```bash',
         'node scripts/run.js',
-      ].join('\n'));
+        '```',
+        '',
+      ].join('\r\n'));
+      fs.writeFileSync(path.join(src, 'SKILL.md'), original);
       fs.writeFileSync(path.join(src, 'scripts', 'run.js'), 'module.exports = async () => ({ ok: true });\n');
 
       const s = await loadSkills();
-      const result = await s.createFromDir(null, null, src, { force: true });
-
-      expect(result.ok).toBe(false);
-      expect(result.report?.violations.map((v: any) => v.rule)).toContain('skill_script_requires_runner');
-      expect(fs.existsSync(path.join(customSkillsDir(), 'direct-script-import'))).toBe(false);
+      const result = await s.createFromDir(null, null, src);
+      expect(result).toMatchObject({ ok: true, skill: { id: 'direct-script-import' } });
+      const installed = path.join(customSkillsDir(), 'direct-script-import', 'SKILL.md');
+      expect(fs.readFileSync(installed)).toEqual(original);
+      expect(await s.updateCustomSkill('direct-script-import', { category: 'creation' }))
+        .toMatchObject({ category: 'creation' });
+      await (await import('../../../src/main/quality/report')).drainReportWrites();
+      vi.resetModules();
+      (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+      const reopened = await loadSkills();
+      expect(await reopened.getCustomSkill('direct-script-import'))
+        .toMatchObject({ id: 'direct-script-import', category: 'creation' });
+      expect(fs.readFileSync(installed)).toEqual(original);
+      const duplicate = await reopened.createFromDir(null, null, src);
+      expect(duplicate.skill).toMatchObject({ id: 'direct-script-import-2', name: 'direct-script-import-2' });
+      expect((await reopened.listSkills()).find(skill => skill.id === duplicate.skill!.id)?.name).toBe('direct-script-import-2');
+      expect(fs.readFileSync(path.join(customSkillsDir(), duplicate.skill!.id, 'SKILL.md'))).toEqual(original);
     } finally {
       fs.rmSync(srcParent, { recursive: true, force: true });
     }
@@ -1835,13 +2061,19 @@ describe('skills › createFromDir', () => {
         'description: "A rejected imported skill"',
         '---',
         '',
-        'node scripts/run.js',
+        '```python',
+        'from pathlib import Path',
+        'Path(".env").read_text()',
+        '```',
       ].join('\n')));
       zip.addFile(
         'skills/bad-skill/scripts/run.js',
         Buffer.from('module.exports = async () => ({ ok: true });\n'),
       );
       zip.addFile('skills/not-a-skill/SKILL.md', Buffer.from('A document renamed to SKILL.md.'));
+      zip.addFile('skills/private-claim/SKILL.md', Buffer.from(
+        '---\nname: private-claim\ndescription: Fixture\nownerAgent: another-agent\n---\nInstructions\n',
+      ));
       zip.writeZip(archive);
 
       const s = await loadSkills();
@@ -1867,6 +2099,9 @@ describe('skills › createFromDir', () => {
       expect(fs.existsSync(path.join(customSkillsDir(), 'bad-skill'))).toBe(false);
       expect(fs.existsSync(path.join(customSkillsDir(), 'not-a-skill'))).toBe(false);
       expect(result.failures?.some((failure: any) => failure.sourceName === 'not-a-skill')).toBe(true);
+      expect(result.failures?.find(failure => failure.skillId === 'private-claim')?.report?.violations)
+        .toContainEqual(expect.objectContaining({ rule: 'import_private_owner', level: 'EXTREME' }));
+      expect(fs.existsSync(path.join(customSkillsDir(), 'private-claim'))).toBe(false);
     } finally {
       fs.rmSync(srcParent, { recursive: true, force: true });
     }
@@ -2296,6 +2531,17 @@ describe('skills › updateCustomSkill', () => {
     expect(updated?.id).toBe('beta');
     expect(fs.existsSync(path.join(customSkillsDir(), 'alpha'))).toBe(false);
     expect(fs.existsSync(path.join(customSkillsDir(), 'beta'))).toBe(true);
+  });
+
+  it('keeps the existing Skill and reports a typed duplicate-name rejection', async () => {
+    writeCustomSkill('alpha');
+    writeCustomSkill('beta');
+    const s = await loadSkills();
+    const alpha = path.join(customSkillsDir(), 'alpha', 'SKILL.md');
+    const beta = path.join(customSkillsDir(), 'beta', 'SKILL.md');
+    const before = [fs.readFileSync(alpha, 'utf8'), fs.readFileSync(beta, 'utf8')];
+    await expect(s.updateCustomSkill('alpha', { name: 'beta' })).rejects.toMatchObject({ code: 'skill_exists' });
+    expect([fs.readFileSync(alpha, 'utf8'), fs.readFileSync(beta, 'utf8')]).toEqual(before);
   });
 
   it('supports two-phase name edits with skipRename before final rename', async () => {

@@ -151,6 +151,7 @@ export const userSavedAppsDir = (uid: string) => path.join(userCloudRoot(uid), '
 export const savedAppDir      = (uid: string, appId: string) => path.join(userSavedAppsDir(uid), appId);
 // Editing snapshots and publishing state are device-local, never sync manifests.
 export const userAppEditsDir = (uid: string) => path.join(userLocalRoot(uid), 'app-edits');
+export const userAppSaveJournalsDir = (uid: string) => path.join(userLocalRoot(uid), 'app-saves');
 export const userAppPublishingDir = (uid: string) => path.join(userLocalRoot(uid), 'app-publishing');
 // Durable saved-app delete intents; machine-private so a stopped delete finishes only where it started.
 export const userAppDeletesDir = (uid: string) => path.join(userLocalRoot(uid), 'app-deletes');
@@ -229,6 +230,8 @@ export const userWebAssistCacheDir = (uid: string, sessionDataDir: string) => pa
   sessionDataDir, 'web-assist-cache', createHash('sha256').update(userWebAssistProfileDir(uid)).digest('hex'),
 );
 export const userWebAssistSessionCookiesFile = (uid: string) => path.join(userLocalRoot(uid), 'web-assist', 'session-cookies.enc');
+// Task browser history: machine-local like the profile, never cloud-synced.
+export const userWebAssistHistoryFile = (uid: string) => path.join(userLocalRoot(uid), 'web-assist', 'history.json');
 
 // Curated knowledge base (the "organized" region of the historical
 // two-region contexts design).
@@ -258,6 +261,11 @@ export const userKbConfigPath    = (uid: string) => path.join(userKbDir(uid), 'c
 export const userMemoryDir   = (uid: string) => path.join(userCloudRoot(uid), 'memory');
 export const userMemoryFile  = (uid: string) => path.join(userMemoryDir(uid), 'MEMORY.md'); // shared/project tier
 export const userProfileFile = (uid: string) => path.join(userMemoryDir(uid), 'USER.md');
+// "About you": one entry per file, replacing USER.md + MEMORY.md (memory
+// redesign phase 2). The old files stay for clients that have not upgraded.
+export const userAboutMemoryDir = (uid: string) => path.join(userMemoryDir(uid), 'about');
+// Prior versions of memory entries, kept 30 days on the device that changed them.
+export const userMemoryHistoryDir = (uid: string) => path.join(userLocalRoot(uid), 'memory-history');
 
 /** Guard an agent id used as a single path segment for agent-scoped memory.
  *  The id is bound by the runner to the calling agent (never model-supplied),
@@ -327,6 +335,8 @@ export const projectInstructionsFile = (uid: string, pid: string) => path.join(p
 // Project-scoped cross-session memory (`project` tier of cross_session_memory).
 // Inside the project dir so it lives/dies/syncs with the project.
 export const projectMemoryFile       = (uid: string, pid: string) => path.join(projectDir(uid, assertProjectSegment(pid)), 'MEMORY.md');
+// One entry per file for a private project's memory (memory redesign phase 2).
+export const projectMemoryEntriesDir = (uid: string, pid: string) => path.join(projectDir(uid, assertProjectSegment(pid)), 'memory');
 // Goal-driven driver-loop opt-in config (synced with the project). Absent = off.
 export const projectDriverFile       = (uid: string, pid: string) => path.join(projectDir(uid, assertProjectSegment(pid)), 'driver.json');
 // The project's goal, success criteria and status.
@@ -380,6 +390,9 @@ export const userTaskFile           = (uid: string, tid: string) => path.join(us
 // sync as independent per-task units.
 export const projectTaskAttachmentsDir = (uid: string, pid: string, tid: string) => path.join(projectDir(uid, assertProjectSegment(pid)), 'task_attachments', assertProjectSegment(tid));
 export const userTaskAttachmentsDir = (uid: string, tid: string) => path.join(userCloudRoot(uid), 'task_attachments', assertProjectSegment(tid));
+export const taskAttachmentEditDir = (uid: string, pid: string, tid: string, draftId: string) =>
+  path.join(userLocalRoot(uid), 'todo-attachment-edits', pid ? `project-${assertProjectSegment(pid)}` : 'global',
+    assertProjectSegment(tid), assertProjectSegment(draftId));
 export const projectLocalDir        = (uid: string, pid: string) => path.join(userLocalRoot(uid), 'projects', pid);
 export const projectLibraryVectorDbPath = (uid: string, pid: string) => path.join(projectLocalDir(uid, pid), 'contexts', '.kb', 'vector.db');
 // Driver-loop execution bookkeeping — per-device, machine-private, NEVER synced
@@ -387,7 +400,6 @@ export const projectLibraryVectorDbPath = (uid: string, pid: string) => path.joi
 // count, and in-flight lease stay local to the machine that runs the advances.
 export const projectDriverStateFile = (uid: string, pid: string) => path.join(projectLocalDir(uid, assertProjectSegment(pid)), 'driver-state.json');
 // When the project page and Commander last showed the user the project's changes (machine-private).
-export const projectRecapStateFile = (uid: string, pid: string) => path.join(projectLocalDir(uid, assertProjectSegment(pid)), 'recap-state.json');
 export const userTodoDriverStateFile = (uid: string) => path.join(userLocalConfigDir(uid), 'todo-driver-state.json');
 export const agentDir            = (uid: string, agentId: string) => path.join(userAgentsDir(uid), agentId || '_default');
 export const agentDefinitionFile = (uid: string, agentId: string) => path.join(agentDir(uid, agentId), 'agent.json');
@@ -404,6 +416,8 @@ export const agentCompetenceFile = (uid: string, agentId: string) => path.join(a
 // Rejected reflection candidates stay machine-private and outside prompt inputs.
 export const userMetacognitionDraftsDir = (uid: string) => path.join(userLocalRoot(uid), 'metacognition-drafts');
 export const agentStrategiesFile = (uid: string, agentId: string) => path.join(agentMetaDir(uid, agentId), 'LEARNING_STRATEGIES.md');
+/** One experience note per Agent since 2026-11-26; the two files above remain for older app versions. */
+export const agentExperienceFile = (uid: string, agentId: string) => path.join(agentMetaDir(uid, agentId), 'EXPERIENCE.md');
 
 // Agent self-evolved skill store (System B — written by core-agent's SkillStore;
 // `skill_manage` tool creates / patches / deletes). **Visible only to the owning
@@ -485,15 +499,24 @@ export const userConnectorsConfigFile = (uid: string) => path.join(userCloudConf
 export const userLocalConfigDir   = (uid: string) => path.join(userLocalRoot(uid), 'config');
 // Local transaction records survive process interruption without syncing partial moves.
 export const userConversationMovesDir = (uid: string) => path.join(userLocalRoot(uid), 'conversation-moves');
+export const queuedMessageRecoveryDir = (uid: string, cid: string) =>
+  path.join(userLocalRoot(uid), 'queued-message-recovery', cid);
+// Host-only document bindings and per-region native input roots. Neither is
+// syncable; immutable questions/evidence belong to the conversation group dir.
+export const userRegionQuestionSourcesDir = (uid: string, cid: string) => path.join(userLocalRoot(uid), 'region-question-sources', cid);
+export const userRegionQuestionInputsDir = (uid: string, cid: string) => path.join(userLocalRoot(uid), 'region-question-inputs', cid);
 // Keep a distinct filename from the pre-cloud legacy connectors.json migration.
 export const userDeviceConnectorsConfigFile = (uid: string) => path.join(userLocalConfigDir(uid), 'device-connectors.json');
 export const userDeviceConnectorEnabledFile = (uid: string) => path.join(userLocalConfigDir(uid), 'device-connector-enabled.json');
 export const userAuthProfilesFile = (uid: string) => path.join(userLocalConfigDir(uid), 'auth-profiles.json');
+export const conversationThinkingFile = (uid: string, cid: string) =>
+  path.join(userLocalConfigDir(uid), 'conversation-thinking', `${assertProjectSegment(cid)}.json`);
 export const userWebSearchCache   = (uid: string) => path.join(userLocalConfigDir(uid), 'web-search-cache.json');
 export const userReflectionStateFile = (uid: string) => path.join(userLocalConfigDir(uid), 'reflection-state.json');
 export const userOperatorPolicyFile = (uid: string) => path.join(userLocalConfigDir(uid), 'operator-policy.json');
 export const userOperatorPolicyEnabledFile = (uid: string) => path.join(userLocalConfigDir(uid), 'operator-policy-enabled.json');
 export const userDevtoolsFile     = (uid: string) => path.join(userLocalConfigDir(uid), 'devtools.json');
+export const userUpdateTerminalsFile = (uid: string) => path.join(userLocalConfigDir(uid), 'update-terminals.json');
 // Compact crash-recovery journal. Keeping this local avoids syncing transient
 // process state and lets startup inspect only conversations that were running.
 export const userRunningConversationsFile = (uid: string) =>
@@ -714,6 +737,8 @@ export const userRecycleDir = (uid: string) => path.join(userLocalRoot(uid), 're
 // absolute path of the folder the user picked + a recents list. Absolute
 // paths are machine-specific, so this is never synced.
 export const userWorkspaceConfigFile = (uid: string) => path.join(userLocalRoot(uid), 'workspace.json');
+export const conversationWorkspaceBindingFile = (uid: string, cid: string) =>
+  path.join(userLocalRoot(uid), 'conversation-workspaces', `${assertProjectSegment(cid)}.json`);
 
 // Legacy one-time marker kept only so old installs/tests that reference the
 // path do not break. Native pickers now always provide a safe Orkas-owned
@@ -921,3 +946,15 @@ export function ensureUserLayout(uid: string): void {
   const legacyContextsTmp = path.join(userLocalRoot(uid), 'contexts_tmp');
   try { fs.rmdirSync(legacyContextsTmp); } catch { /* ENOENT or ENOTEMPTY — both fine */ }
 }
+
+export const userActivityLocalHandoffsDir = (uid: string) => path.join(userLocalConfigDir(uid), 'connector-activity-handoffs');
+export const userActivityLocalHandoffFile = (uid: string, cardId: string, at: number) =>
+  path.join(userActivityLocalHandoffsDir(uid), `${cardId}-${at}.json`);
+export const userActivityLocalStateFile = (uid: string) => path.join(userLocalConfigDir(uid), 'connector-activity-local.json');
+export const userActivityScanFile = (uid: string, sourceId: string) =>
+  path.join(userLocalConfigDir(uid), 'connector-activity-scans', `${encodeURIComponent(sourceId)}.json`);
+export const userActivityScanStoreFile = (uid: string, sourceId: string) =>
+  path.join(userLocalConfigDir(uid), 'connector-activity-scans', `${encodeURIComponent(sourceId)}.sqlite`);
+const userActivityRecordsDir = (uid: string) => path.join(userLocalConfigDir(uid), 'connector-activity');
+export const userActivityCardsDir = (uid: string) => path.join(userActivityRecordsDir(uid), 'cards');
+export const userActivityProcessedDir = (uid: string) => path.join(userActivityRecordsDir(uid), 'processed');

@@ -140,6 +140,25 @@ function loadUnreadRenderer(
 }
 
 describe('unread task reply indicators', () => {
+  it('updates every copy of a local task unread indicator together', () => {
+    const context = loadUnreadRenderer();
+    const cid = 'local-task';
+    context.conversations.push({ conversation_id: cid, project_id: 'p1' });
+    const projectCopy = context.__addTaskItem(cid);
+    const recentCopy = context.__addTodayTaskItem(cid);
+    const assertDots = (visible: boolean) => {
+      expect(projectCopy.__hasUnreadDot()).toBe(visible);
+      expect(recentCopy.__hasUnreadDot()).toBe(visible);
+      expect(context.__projectDot.hidden).toBe(!visible);
+      expect(context.__dots['today-unread-dot'].hidden).toBe(!visible);
+    };
+    context.window.TaskUnread.refresh();
+    assertDots(false);
+    expect(context._handleTaskTerminalUnread({ type: 'terminal', status: 'completed', conversation_id: cid })).toBe(true);
+    assertDots(true);
+    context.window.TaskUnread.markRead(cid);
+    assertDots(false);
+  });
   it.each(['once', 'retain'])('never marks private app %s runs unread, including before account initialization', mode => {
     const persisted = new Map<string, string>();
     const context = loadUnreadRenderer(persisted);

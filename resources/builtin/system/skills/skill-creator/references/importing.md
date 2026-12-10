@@ -4,18 +4,18 @@ Read this file for a URL, local directory, ZIP, attachment, pasted existing SKIL
 
 ## Route before importing
 
-- Explicit custom-Skill creation/import intent or a source whose payload is Skill content → use this protocol.
-- Plain install request for a runnable repo/CLI/package → use the package installer.
-- If the outcome is genuinely ambiguous and changes portability versus machine-local execution, explain the tradeoff in one line and ask one focused question.
+- For an install request with a supported public Skill URL and no settled route, use the native importer where available. Use preview for a read-only request. For a local Git repository with unclear contents, inspect the supplied source first. If the native importer is unavailable, inspect the source in the bound editor before choosing a route.
+- Import independently usable Skills as custom Skills. In a repository with both Skills and a CLI, use the custom route for an explicitly selected independent Skill; use `package-installer` for a requested CLI tool or whole external package. A Skill that requires that repository's CLI belongs with the CLI. Ask a focused question only if either outcome is plausible and the user's choice is unresolved.
+- A failed or unavailable import is not evidence that a project should be installed as an external package. Report the failure and use the applicable source or compatibility recovery.
 
-## Native local package import in Commander
+## Native import in Commander
 
-When `import_skill_package` is available and the user requests importing a local Skill directory or ZIP:
+When `import_skill_package` is available:
 
-1. Use the exact user-supplied `source_path` allowed by the tool's source-authorization contract; never infer a parent or sibling. Follow its clarification result when the source is ambiguous, changed, or unverifiable.
+1. Pass the exact public GitHub, SKILL.md or ZIP URL from the current user message as `source_url`, or the authorized directory/ZIP as `source_path`. Use `management.skills` if the importer is dormant. Use the exact source and follow the tool's recovery guidance.
 2. Use the native importer's preview for multiple Skills. Recommend a small relevant selection; use all only when the user explicitly requests it. Import selected keys in bounded batches; for all, continue through the returned cursor. Keep the original source and directory layout instead of staging or flattening a replacement tree. The host validates each Skill independently and preserves successful siblings.
 3. Do not re-emit unchanged package files or pass them through model output.
-4. Report rejected siblings with their reason; do not retry by silently renaming or overriding them. Successful siblings remain installed.
+4. Report rejected siblings with their reason. Successful siblings remain installed. Handle runtime compatibility only when needed for use. Keep the source files and features if the user requests an adaptation.
 5. After success, use only a small metadata edit when category/routing clearly needs correction. Do not rewrite source files for review alone.
 6. If no SKILL.md exists, explain that the source is not an existing Skill package. Convert it from scratch only when the user separately asked for that outcome.
 
@@ -29,7 +29,7 @@ This is scratch authoring, so follow `authoring.md` after understanding the mate
 
 ### URL import
 
-1. Enter only on explicit Skill import/create intent.
+1. Follow the routing decision above. If the repository has multiple independent Skills, list them and ask which to import before any writes to their definitions. The initial URL draft is a placeholder.
 2. Fetch every SKILL.md, script, configuration, reference, and asset required to restore behavior. State any source file that cannot be fetched.
 3. One source SKILL.md becomes one Skill. For multiple source files, emit one `<skill>` container per source skill, make the first source skill become the current import draft, and keep siblings separate. Do not merge multiple source skills into one Orkas skill.
 4. If the page contains no clear SKILL.md, do not invent a Skill unless the user explicitly asked to convert the page into one.

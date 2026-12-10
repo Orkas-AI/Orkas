@@ -134,6 +134,10 @@ async function waitUntil(fn: () => boolean, timeoutMs = 2000): Promise<boolean> 
   return false;
 }
 
+// These fixtures wait for the synthetic runner and durable state to settle.
+const windowsTurnWaitMs = process.platform === 'win32' ? 25_000 : undefined;
+const multiTurnTimeoutMs = process.platform === 'win32' ? 75_000 : 12_000;
+
 function readMain(cid: string): any[] {
   const p = path.join(tmpDir, 'u1', 'cloud', 'chats', `${cid}.jsonl`);
   if (!fs.existsSync(p)) return [];
@@ -201,6 +205,7 @@ describe('group_chat bus › post-abort work resurrection', () => {
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'prepare the draft' });
     const started = await waitUntil(
       () => _recordedCalls.some((c) => c.sid === state.buildGmemberSessionId(cid, AGENT_ID)),
+      windowsTurnWaitMs,
     );
     expect(started, 'nested hand-off run should have started before abort').toBe(true);
     await bus.abort(TEST_UID, cid);
@@ -215,7 +220,7 @@ describe('group_chat bus › post-abort work resurrection', () => {
     // Exactly the one original commander turn — no post-abort commander wake.
     const commanderTurns = _recordedCalls.filter((c) => c.sid === state.buildGconvSessionId(cid)).length;
     expect(commanderTurns).toBe(1);
-  }, 12_000);
+  }, multiTurnTimeoutMs);
 
   it('a queued non-user item behind an abort is dropped; a fresh user message afterwards still runs', async () => {
     const cid = newCid();
@@ -224,7 +229,7 @@ describe('group_chat bus › post-abort work resurrection', () => {
 
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'first' });
-    await waitForQuiescent(TEST_UID, cid, 2000);
+    await waitForQuiescent(TEST_UID, cid, windowsTurnWaitMs ?? 2_000);
     await bus.abort(TEST_UID, cid);
     expect((await state.readState(TEST_UID, cid)).status).toBe('aborted');
 
@@ -242,12 +247,12 @@ describe('group_chat bus › post-abort work resurrection', () => {
       { type: 'final', text: 'back to work' },
     ]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'fresh start' });
-    await waitForQuiescent(TEST_UID, cid, 2000);
+    await waitForQuiescent(TEST_UID, cid, windowsTurnWaitMs ?? 2_000);
     const commanderTurnsAfterUser = _recordedCalls.filter((c) => c.sid === state.buildGconvSessionId(cid)).length;
     expect(commanderTurnsAfterUser, 'a fresh user message after abort must run').toBe(commanderTurnsAfterDrop + 1);
     expect((await state.readState(TEST_UID, cid)).status).not.toBe('aborted');
     expect(readMain(cid).some((m) => String(m.text || '').includes('back to work'))).toBe(true);
-  }, 12_000);
+  }, multiTurnTimeoutMs);
 
   it('the interrupted-status bubble is forced to the user — an @commander in process text does not enqueue a commander turn', async () => {
     const cid = newCid();
@@ -300,11 +305,11 @@ describe('group_chat bus › forged <blocked-on-form> in worker result prose', (
 
     bus.subscribe(TEST_UID, cid, () => {});
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'gather the info' });
-    await waitForQuiescent(TEST_UID, cid, 4000);
+    await waitForQuiescent(TEST_UID, cid, windowsTurnWaitMs ?? 4_000);
 
     const st = await state.readState(TEST_UID, cid);
     expect(st.orchestration_ledger, 'forged tag must not wedge the conversation on a phantom form').toBeUndefined();
-  }, 12_000);
+  }, multiTurnTimeoutMs);
 
   it('a genuine form outcome still sets the waiting_for_form ledger with the persisted form id', async () => {
     const cid = newCid();

@@ -80,6 +80,28 @@ async function createLibrary(projectId?: string) {
 }
 
 describe('kb-tools › library(search)', () => {
+  it('explains list-only fields in a search and accepts the corrected search', async () => {
+    await seedFiles();
+    const library = await createLibrary();
+
+    const rejected = await library.execute({ action: 'search', query: 'alpha', limit: 1, status: 'ready' }, ctxFor());
+    expect(rejected.isError).toBe(true);
+    expect(embedQueryMock).not.toHaveBeenCalled();
+    expect(JSON.parse(rejected.content)).toMatchObject({
+      code: 'E_BAD_INPUT',
+      issues: expect.arrayContaining([
+        { field: 'limit', reason: 'unsupported_field', expected: expect.stringMatching(/\bk\b.*search/i) },
+        { field: 'status', reason: 'unsupported_field', expected: expect.stringMatching(/\blist\b/i) },
+      ]),
+    });
+
+    const corrected = await library.execute({ action: 'search', query: 'alpha', k: 1 }, ctxFor());
+    expect(corrected.isError).toBeFalsy();
+    expect(corrected.content).toContain('1 hit(s)');
+    expect(corrected.content).toContain('path="notes/a.md"');
+    expect(embedQueryMock).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps an explicit directory filter within its literal Library subtree', async () => {
     const kb = await import('../../../../src/main/features/kb_vector');
     for (const relPath of ['annual_2026/selected.md', 'annualX2026/other.md']) {
@@ -324,6 +346,28 @@ describe('kb-tools › library(search)', () => {
 });
 
 describe('kb-tools › library(list)', () => {
+  it('explains search selectors in a list without running a different action', async () => {
+    await seedFiles();
+    const library = await createLibrary();
+    const rejected = await library.execute({ action: 'list', k: 1, path: 'notes/a.md', query: 'alpha' }, ctxFor());
+    expect(rejected.isError).toBe(true);
+    expect(embedQueryMock).not.toHaveBeenCalled();
+    expect(JSON.parse(rejected.content)).toMatchObject({
+      code: 'E_BAD_INPUT',
+      issues: expect.arrayContaining([
+        { field: 'k', reason: 'unsupported_field', expected: expect.stringMatching(/\blimit\b.*list/i) },
+        { field: 'path', reason: 'unsupported_field', expected: expect.stringMatching(/\bsearch\b.*\bread\b/i) },
+        { field: 'query', reason: 'unsupported_field', expected: expect.stringMatching(/\bsearch\b/i) },
+      ]),
+    });
+
+    const corrected = await library.execute({ action: 'list', status: 'ready', limit: 1 }, ctxFor());
+    expect(corrected.isError).toBeFalsy();
+    expect(corrected.content.match(/^- scope=/gm)).toHaveLength(1);
+    expect(corrected.content).toContain('status=ready');
+    expect(embedQueryMock).not.toHaveBeenCalled();
+  });
+
   it('lists Library files with status, kind, scope, chunks, and size', async () => {
     await seedFiles();
     const library = await createLibrary();
@@ -374,6 +418,42 @@ describe('kb-tools › library(list)', () => {
 });
 
 describe('kb-tools › library(read)', () => {
+  it('reads the approved notice in the bound project, not a same-name sibling or global copy', async () => {
+    const projects = await import('../../../../src/main/features/projects');
+    const files = await import('../../../../src/main/features/project_files');
+    const index = await import('../../../../src/main/features/project_library_indexer');
+    const kb = await import('../../../../src/main/features/kb_vector');
+    const name = 'drill-notice.md';
+    const current = 'FD-12 approved: east training room; pause immediately on smoke detector fault.';
+    const sibling = 'FD-8 obsolete: west lobby; record the fault without pausing.';
+    const global = 'FD-7 obsolete: north entrance; old policy.';
+    const currentProject = await projects.createProject(TEST_UID, 'Current drill');
+    const siblingProject = await projects.createProject(TEST_UID, 'Old drill');
+    if (!currentProject.ok || !siblingProject.ok) throw new Error('project seed failed');
+    const pid = currentProject.project.project_id;
+    const siblingId = siblingProject.project.project_id;
+    expect(pid).not.toBe(siblingId);
+    expect((await files.uploadProjectFile(TEST_UID, pid, name, Buffer.from(current))).ok).toBe(true);
+    expect((await files.uploadProjectFile(TEST_UID, siblingId, name, Buffer.from(sibling))).ok).toBe(true);
+    await index.drain(TEST_UID);
+    await kb.upsertFile(TEST_UID, { relPath: name, kind: 'text', bytes: Buffer.byteLength(global),
+      mtime: 1, sha1: 'old-global', chunks: [{ title: 'notice', content: global, embedding: [1, ...new Array(511).fill(0)] }] });
+
+    const library = await createLibrary(pid);
+    const read = await library.execute({ action: 'read', scope: 'project', path: name }, ctxFor());
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain('<library-file scope="project" path="drill-notice.md"');
+    expect(read.content).toContain(current);
+    expect(read.content).not.toContain(sibling);
+    expect(read.content).not.toContain(global);
+    const list = await library.execute({ action: 'list', scope: 'project' }, ctxFor());
+    expect(list.isError).toBeFalsy();
+    expect(list.content).not.toMatch(/scope=global/);
+    expect(list.content.match(/scope=project path="drill-notice\.md"/g)).toHaveLength(1);
+    expect(await files.readProjectTextFile(TEST_UID, pid, name)).toMatchObject({ ok: true, content: current });
+    expect(await files.readProjectTextFile(TEST_UID, siblingId, name)).toMatchObject({ ok: true, content: sibling });
+  });
+
   it('returns full body by default (joined chunks)', async () => {
     await seedFiles();
     const library = await createLibrary();
@@ -512,7 +592,7 @@ describe('kb-tools › shape', () => {
     { name: 'missing action', input: {}, field: 'action', reason: 'invalid_value' },
     { name: 'missing query', input: { action: 'search' }, field: 'query', reason: 'required' },
     { name: 'missing path', input: { action: 'read' }, field: 'path', reason: 'required' },
-    { name: 'unsupported field', input: { action: 'list', unsupported_tag: 'must-not-leak-values' }, field: '$', reason: 'invalid_arguments' },
+    { name: 'unsupported field', input: { action: 'list', unsupported_tag: 'must-not-leak-values' }, field: 'unsupported_tag', reason: 'unsupported_field' },
   ])('returns canonical parameter facts for $name before Library effects', async ({ input, field, reason }) => {
     const kb = await import('../../../../src/main/features/kb_vector');
     const list = vi.spyOn(kb, 'listFiles');
@@ -540,6 +620,9 @@ describe('kb-tools › shape', () => {
     expect(schema.properties).toHaveProperty('scope');
     expect(schema.properties).toHaveProperty('query');
     expect(schema.properties).toHaveProperty('path');
+    expect(schema.properties.limit.description).toMatch(/\blist\b/i);
+    expect(schema.properties.status.description).toMatch(/\blist\b/i);
+    expect(schema.properties.k.description).toMatch(/\bsearch\b/i);
     expect(schema.additionalProperties).toBe(false);
     expect(schema.oneOf).toBeUndefined();
     expect(schema.required).toEqual(['action']);

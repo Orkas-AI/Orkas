@@ -1,4 +1,5 @@
 import { frontmatterCloseIndex } from '../util/skill-frontmatter';
+import { parseFrontmatter as parsePortableSkillFrontmatter } from '../../core-agent/src/skills/frontmatter';
 /**
  * Quality validator — public API.
  *
@@ -59,6 +60,7 @@ export type SkillValidationSource =
 
 export interface SkillValidationOptions {
   enforceSkillRunner?: boolean;
+  externalImport?: boolean;
   /** Source ownership decides whether standalone Marketplace metadata is
    * required. System freshness belongs to its manifest; private-Skill
    * freshness and category belong to the parent Agent. */
@@ -143,8 +145,9 @@ export function validateSkillDir(
       options.enforceSkillRunner !== false,
       options.source === 'system',
       options.operatorRules,
+      options.externalImport === true,
     ));
-    if (options.source !== 'system' && options.source !== 'agent-private') {
+    if (!options.externalImport && options.source !== 'system' && options.source !== 'agent-private') {
       violations.push(...validateSkillMeta(meta));
     }
   } catch (err) {
@@ -156,8 +159,8 @@ export function validateSkillDir(
     return _finalize(violations);
   }
 
-  // Walk all other recognized files (scripts and _meta.json policy targets).
-  for (const rel of _walkFiles(skillDir, '')) {
+  // Walk all other recognized files (scripts).
+  for (const rel of _walkFiles(skillDir, '', options.externalImport === true)) {
     if (rel.toUpperCase() === 'SKILL.MD') continue;
     const kind = detectSkillFileKind(rel);
     if (kind !== 'script' && kind !== 'skill_meta') continue;
@@ -169,7 +172,10 @@ export function validateSkillDir(
       violations.push(..._policyScan(options.operatorRules, scanArgs));
     } catch (err) {
       if (options.operatorRules !== undefined) throw err;
-      // unreadable file (binary / permission) — skip; no violation surfaced
+      if (options.externalImport) violations.push({
+        level: 'EXTREME', rule: 'import_script_unreadable', field: rel, snippet: '',
+        suggested_fix: 'Import a package with readable script files.',
+      });
     }
   }
 
@@ -271,7 +277,7 @@ function detectSkillFileKind(relpath: string): ScanKind {
   if (norm.toUpperCase() === 'SKILL.MD') return 'skill_md';
   if (norm === '_meta.json') return 'skill_meta';
   const ext = path.extname(norm).toLowerCase();
-  if (['.py', '.sh', '.bash', '.zsh', '.ts', '.mjs', '.js', '.rb', '.ps1', '.cmd', '.bat'].includes(ext)) {
+  if (['.py', '.sh', '.bash', '.zsh', '.ts', '.mjs', '.js', '.cjs', '.rb', '.ps1', '.cmd', '.bat'].includes(ext)) {
     return 'script';
   }
   // Anything else (README.md, .json, .yaml, images, …) is skipped.
@@ -285,13 +291,14 @@ function _scanSkillMd(
   enforceSkillRunner = true,
   allowFrontmatterExtensions = false,
   operatorRules?: ReadonlyArray<RuleDef>,
+  externalImport = false,
 ): Violation[] {
   const violations: Violation[] = [];
 
   // Frontmatter: parse with a minimal YAML-subset (same shape as
   // `features/skills.ts::parseSkillFrontmatter`). We intentionally don't
   // import that function — quality/ must not depend on features/.
-  const { meta, body, parseError } = _splitSkillMd(content);
+  const { meta, body, parseError } = _splitSkillMd(externalImport ? content.replace(/^\uFEFF/, '') : content);
   if (parseError) {
     violations.push(parseFailureViolation({
       kind: 'frontmatter',
@@ -299,10 +306,29 @@ function _scanSkillMd(
     }));
     return violations;
   }
-  violations.push(...validateSkillFrontmatter(meta, skillMeta, {
+  const portable = externalImport ? parsePortableSkillFrontmatter(content).data : undefined;
+  if (portable) {
+    for (const [field, value] of Object.entries(meta)) {
+      if (/^[|>][+-]?\d*$/.test(value)) meta[field] = portable[field] || '';
+    }
+  }
+  const frontmatter = validateSkillFrontmatter(meta, skillMeta, {
     allowExtensionFields: allowFrontmatterExtensions,
-  }));
-  if (enforceSkillRunner) {
+  });
+  if (externalImport) {
+    for (const violation of frontmatter) {
+      if (violation.level === 'EXTREME' || ['frontmatter_name_invalid', 'frontmatter_description_missing'].includes(violation.rule)) {
+        violations.push({ ...violation, level: 'EXTREME' });
+      }
+    }
+    if (meta.ownerAgent?.trim() || portable?.ownerAgent?.trim()) violations.push({
+      level: 'EXTREME', rule: 'import_private_owner', field: 'frontmatter:ownerAgent', snippet: '',
+      suggested_fix: 'Supply a standalone Skill without an Agent-private ownership declaration.',
+    });
+  } else {
+    violations.push(...frontmatter);
+  }
+  if (enforceSkillRunner && !externalImport) {
     violations.push(...scanSkillRunnerContract({ content, field }));
   }
 
@@ -393,18 +419,18 @@ function _unquote(raw: string): string {
   return raw;
 }
 
-function* _walkFiles(root: string, rel: string): Generator<string> {
+function* _walkFiles(root: string, rel: string, includeHidden: boolean): Generator<string> {
   const dir = rel ? path.join(root, rel) : root;
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
   catch { return; }
   for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
+    if (!includeHidden && e.name.startsWith('.')) continue;
     if (e.name === 'node_modules' || e.name === '__pycache__') continue;
     if (e.name === '_install.json' || e.name === '_cache.json') continue;
     const subRel = rel ? `${rel}/${e.name}` : e.name;
     if (e.isDirectory()) {
-      yield* _walkFiles(root, subRel);
+      yield* _walkFiles(root, subRel, includeHidden);
     } else if (e.isFile()) {
       yield subRel;
     }

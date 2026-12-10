@@ -27,6 +27,7 @@
 .preview-window .chat-lightbox-actions {
   position: absolute; top: 12px; right: 12px; --orkas-ui-layer: chrome; z-index: 4;
   gap: 6px; padding: 6px;
+  max-width: calc(100% - 24px); flex-wrap: wrap;
 }
 .preview-window .chat-file-viewer-actions:hover,
 .preview-window .chat-file-viewer-actions:focus-within,
@@ -34,7 +35,15 @@
 .preview-window .chat-lightbox-actions:focus-within { opacity: 1; }
 .preview-window .chat-lightbox-actions:not(:has(> button:not([hidden]):not(.chat-lightbox-close))) { display: none; }
 .preview-window .chat-lightbox-actions > button {
-  width: 28px; height: 28px; background: transparent; box-shadow: none;
+  background: transparent; box-shadow: none;
+}
+/* Text actions retain their shared button sizing; only icons are square. */
+.preview-window .chat-lightbox-actions > button:not(.btn) {
+  width: 28px; height: 28px;
+}
+.preview-window :is(.chat-lightbox-actions, .chat-file-viewer-actions) > .btn {
+  flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 28px;
+  white-space: normal; overflow-wrap: anywhere;
 }
 .preview-window .chat-file-viewer.is-video-idle .chat-file-viewer-actions:not(:hover):not(:focus-within) {
   opacity: 0; pointer-events: none;

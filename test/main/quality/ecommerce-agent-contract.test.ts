@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { normalizeAgent } from '../../../src/main/features/agents';
 import { _buildAgentInGroupSystemPromptForTest } from '../../../src/main/features/group_chat/bus';
-import { toolNamesForAgentGroups } from '../../../src/main/model/core-agent/tool-catalog';
+import { isToolVisibleToAgent, toolNamesForAgentGroups } from '../../../src/main/model/core-agent/tool-catalog';
 
 const marketplaceRoot = path.resolve(__dirname, '../../..', 'resources/builtin/marketplace');
 const agentsRoot = path.join(marketplaceRoot, 'agents');
@@ -15,6 +15,23 @@ const agents = fs.readdirSync(agentsRoot)
   .filter(agent => agent.category === 'ecommerce');
 
 describe('ecommerce identity and effective Agent handoff', () => {
+  it('binds report figures to one reconciled calculation in the on-demand Analytics Skill', () => {
+    const analyzer = agents.find(agent => agent.name === 'ECommerceAnalyzer');
+    const skill = fs.readFileSync(path.join(skillsRoot, 'c91a84e7b206', 'SKILL.md'), 'utf8');
+    const calculation = skill.split('\n').find(line => /^3\./.test(line));
+
+    expect(analyzer.skill_list).toContain('c91a84e7b206');
+    expect(toolNamesForAgentGroups(analyzer.tool_list)).toContain('bash');
+    expect(isToolVisibleToAgent('run_program', analyzer.agent_id)).toBe(true);
+    expect(calculation).toMatch(/reports with derived totals.+script or query on the source records before drafting/i);
+    expect(calculation).toMatch(/original file paths.+`bash`.+`run_program`.+records returned by tools/i);
+    expect(calculation).toMatch(/aggregate by match key and classify missing sides before calculating signed differences/i);
+    expect(calculation).toMatch(/detail rows and all totals together.+contributing rows.+sign convention and inclusion rule for conditional totals/i);
+    expect(calculation).toMatch(/correct and rerun an inconsistent calculation before using its results to write and verify the report/i);
+    expect(calculation).toMatch(/runnable calculations.+finished artifact.+normal inputs and key boundaries/i);
+    expect(analyzer.workflow).not.toMatch(/rerun an inconsistent calculation/i);
+  });
+
   it('keeps detailed Researcher evidence and commitment methods in the owning Skill', () => {
     const researcher = agents.find(agent => agent.name === 'ECommerceResearcher');
     const skill = fs.readFileSync(path.join(skillsRoot, '272355bc883d', 'SKILL.md'), 'utf8');
@@ -73,7 +90,7 @@ describe('ecommerce identity and effective Agent handoff', () => {
     expect(output).toMatch(/return this formula as the advancement rule rather than substituting illustrative numbers/);
   });
 
-  it('lets Writer execute and continue its local copy constructor without interactive CLI or media generation', () => {
+  it('lets Writer execute its local copy constructor and illustrate copy without interactive CLI or Studio runtimes', () => {
     const writer = JSON.parse(fs.readFileSync(path.join(agentsRoot, '173d4235a431/agent.json'), 'utf8'));
     const tools = toolNamesForAgentGroups(writer.tool_list);
     expect(tools).toContain('bash');
@@ -81,7 +98,9 @@ describe('ecommerce identity and effective Agent handoff', () => {
     expect(tools).toContain('publish_outputs');
     expect(tools).toContain('process_session');
     expect(tools).not.toContain('interactive_cli');
-    expect(tools).not.toContain('generate_image');
+    expect(tools).toContain('generate_image');
+    expect(isToolVisibleToAgent('image_studio', writer.agent_id)).toBe(false);
+    expect(tools).not.toContain('generate_video');
     expect(writer.workflow).toMatch(/no store writes/i);
     expect(toolNamesForAgentGroups(writer.tool_list.filter((id: string) => id !== 'workspace.execute.command'))).not.toContain('bash');
     expect(toolNamesForAgentGroups(writer.tool_list.filter((id: string) => id !== 'workspace.execute.command'))).not.toContain('process_session');

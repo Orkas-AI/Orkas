@@ -60,7 +60,7 @@ Every SKILL.md command that executes a bundled script uses:
 Runtime selection:
 
 - `.py`: `python3`, with Windows fallback.
-- `.js` / `.mjs` / `.ts`: require a default async function that returns JSON-serializable data; retain direct CLI behavior only behind an explicit main-module guard.
+- `.js` / `.mjs` / `.ts` / `.cjs`: export an async entry function returning JSON-serializable data (default export or CommonJS `module.exports`); retain direct CLI behavior only behind an explicit main-module guard.
 - `.ps1`, `.cmd`, `.bat`: Windows-native flows.
 - `.sh`: requires a compatible shell and is not the default for new portable Skills.
 - `.rb`: Ruby.

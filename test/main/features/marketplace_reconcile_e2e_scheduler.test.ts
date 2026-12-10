@@ -73,11 +73,76 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   if (previousRoot === undefined) delete process.env.ORKAS_WORKSPACE_ROOT;
   else process.env.ORKAS_WORKSPACE_ROOT = previousRoot;
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('marketplace update scheduling end to end', () => {
+  it('keeps a bundled Agent available in an existing project after a marketplace update and restart', async () => {
+    const builtinId = '222222222222';
+    const platformId = '333333333333';
+    const builtinRoot = path.join(root, 'builtin');
+    vi.stubEnv('ORKAS_BUILTIN_ROOT', builtinRoot);
+    const source = path.join(builtinRoot, 'marketplace', 'agents', builtinId);
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, 'agent.json'), JSON.stringify({
+      agent_id: builtinId, name: 'BundledWriter', version: '1.0.0',
+    }));
+    fs.writeFileSync(path.join(builtinRoot, '_manifest.json'), JSON.stringify({
+      schema: 1, inventory: { marketplace_agents: [{ id: builtinId }] },
+    }));
+
+    const { activateUser } = await import('../../../src/main/features/users');
+    const projects = await import('../../../src/main/features/projects');
+    const { seedBuiltinMarketplaceForUser } = await import('../../../src/main/features/builtin_marketplace');
+    const { addAgentInstall } = await import('../../../src/main/features/marketplace_installs');
+    const reconcile = await import('../../../src/main/features/marketplace_reconcile');
+    activateUser('u1');
+    expect(await seedBuiltinMarketplaceForUser('u1')).toMatchObject({ seeded_agents: 1 });
+    const created = await projects.createProject('u1', 'Project without added Agents');
+    if (!created.ok) throw new Error('Project fixture failed');
+    const pid = created.project.project_id;
+    expect((await projects.resolveProjectScope('u1', pid))?.agents).toEqual([builtinId]);
+
+    const defaultInstall = { ...agentRow(platformId), default_install: true };
+    await addAgentInstall('u1', defaultInstall);
+    postJson.mockResolvedValue({ list: [agentRow(builtinId), defaultInstall], total: 2 });
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const id = new URL(String(input)).pathname.slice(1);
+      return Response.json({ agent_id: id, name: 'UpdatedWriter', ...(id === platformId ? { builtin: true } : {}) });
+    }));
+    expect(await reconcile.checkServerUpdatesForInstalls('u1')).toMatchObject({ updated_agents: 1 });
+    expect(await reconcile.reconcileInstalls('u1')).toMatchObject({ pulled_agents: 2, failed: [] });
+    expectInstalled('agents', [builtinId, platformId]);
+
+    expect((await projects.resolveProjectScope('u1', pid))?.agents).toEqual([builtinId]);
+    expect((await projects.getBindings('u1', pid)).agents).toEqual([]);
+
+    // An older app can have cached the updated install without its built-in identity.
+    const { userAgentCatalogCacheFile } = await import('../../../src/main/paths');
+    const cacheFile = userAgentCatalogCacheFile('u1');
+    const stale = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    stale.version = 4;
+    for (const agent of stale.data) delete agent.builtin;
+    fs.writeFileSync(cacheFile, JSON.stringify(stale));
+
+    vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser('u1');
+    const reopened = await import('../../../src/main/features/projects');
+    const agents = await import('../../../src/main/features/agents');
+    expect(await reopened.availableProjectAgentIds('u1', pid)).toEqual([builtinId]);
+    const candidates = await agents.listAgentSearchListings();
+    for (const [id, source] of [[builtinId, 'builtin'], [platformId, 'platform']]) {
+      const candidate = candidates.find((agent) => agent.agent_id === id);
+      expect(candidate && agents.agentPrioritySource(candidate)).toBe(source);
+      const installed = await agents.getAgent(id);
+      expect(installed).toMatchObject({ name: 'UpdatedWriter', version: '2.0.0' });
+      expect(installed && agents.agentPrioritySource(installed)).toBe(source);
+    }
+    expect(warnings).not.toHaveBeenCalled();
+  });
+
   it('bounds mixed update downloads and installs every selected resource', async () => {
     const agents = Array.from({ length: 12 }, (_, i) => `agent-${i}`);
     const skills = Array.from({ length: 32 }, (_, i) => `skill-${i}`);

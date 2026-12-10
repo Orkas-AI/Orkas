@@ -56,6 +56,7 @@ function fakeRuntime(options: {
   downloadBytes?: number;
   downloadUrl?: string;
   keyboardFocusIndicator?: boolean;
+  keyboardFocusComparable?: boolean;
   controlsExercised?: number;
   stateChangesObserved?: number;
   artifactMessagesObserved?: number;
@@ -136,6 +137,7 @@ function fakeRuntime(options: {
                 label: 'Contact',
                 visible: true,
                 visibleFocusIndicator: options.keyboardFocusIndicator !== false,
+                focusComparable: options.keyboardFocusComparable !== false,
               }
               : null;
           }
@@ -614,6 +616,15 @@ describe('responsive HTML preview renderer', () => {
       failures: ['Tab traversal found no visible focus indicator'],
     });
     expect(result.evidence.blockers).toContain('1 keyboard traversal check(s) failed');
+  });
+
+  it('reports unverified focus paint as a warning when the control has no comparable baseline', async () => {
+    const runtime = fakeRuntime({ keyboardFocusIndicator: false, keyboardFocusComparable: false });
+    const result = await renderResponsiveHtmlPreview(path.join(root, 'index.html'), viewports, runtime.deps);
+
+    expect(result.evidence.ok).toBe(true);
+    expect(result.evidence.warnings).toContain('Could not verify a visible focus indicator for Contact');
+    expect(result.evidence.interactions.keyboard.failures).toEqual([]);
   });
 
   it.each([false, true])('retains inconclusive coverage without hiding explicit failures (failure=%s)', async (explicitFailure) => {

@@ -17,6 +17,7 @@ it.each(['fresh', 'resume', 'unsafe-mode', 'reject', 'failed', 'failed-without-d
     assert.deepEqual(process.argv.slice(1), ['app-server','--stdio']);
     const mode = ${JSON.stringify(mode)};
     const send = message => process.stdout.write(JSON.stringify(message) + '\n');
+    process.stderr.write('ZCode diagnostic only\n');
     const event = (seq, type, payload, sessionId = 'bound', turnId = 'this-turn') =>
       send({method:'session/event',params:{seq,type,payload,sessionId,turnId}});
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
@@ -92,4 +93,22 @@ it.each(['fresh', 'resume', 'unsafe-mode', 'reject', 'failed', 'failed-without-d
     if (mode === 'failed-without-detail') expect(events.at(-1)).not.toHaveProperty('nativeError');
     expect(JSON.stringify(events.filter(event => event.type !== 'process-info'))).not.toMatch(/Private stack|Other turn error/);
   }
+  expect(events.some(event => event.type === 'stderr-line' || event.type === 'raw-line')).toBe(false);
+  if (events.at(-1)?.status === 'failed') expect(events.at(-1)?.stderrTail).toContain('ZCode diagnostic only');
+  else expect(events.at(-1)).not.toHaveProperty('stderrTail');
+});
+
+it('preserves the actual exit code and bounded diagnostic when ZCode crashes without a protocol result', async () => {
+  const events: LocalEvent[] = [];
+  await zcodeBackend.run({
+    binPath: `process.stderr.write('x'.repeat(70000) + '\\nNo inference provider configured.\\n', () => process.exit(17))`,
+    cwd: process.cwd(), prompt: 'Finish the task', signal: new AbortController().signal,
+    timeoutMs: 3000, onEvent: event => events.push(event),
+  });
+  const done = events.filter(event => event.type === 'done');
+  expect(done).toHaveLength(1);
+  expect(done[0]).toMatchObject({ status: 'failed', error: 'cli exited with code 17', exitCode: 17 });
+  expect(String(done[0].stderrTail ?? '').length).toBeLessThanOrEqual(64 * 1024);
+  expect(done[0].stderrTail).toMatch(/No inference provider configured\.\n$/);
+  expect(events.some(event => event.type === 'stderr-line' || event.type === 'raw-line')).toBe(false);
 });

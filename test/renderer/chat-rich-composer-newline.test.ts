@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { composerDraftSource } from './composer-test-source';
 
 function model(tokens: Array<{ raw: string; selection: object }> = []) {
   const context = vm.createContext({
@@ -88,38 +89,73 @@ describe('composer document preserves the authored text', () => {
 
 // Run the production ownership boundary with real editor documents/history.
 // Only the view mount is replaced; no browser layout is needed for this state.
-function projectComposer() {
+function draftComposer(inputId = 'project-chat-input', stored = new Map<string, string>()) {
+  const lifecycle = new EventTarget();
   const context = vm.createContext({ currentUserId: 'first',
+    inputId, window: lifecycle,
     Event: class { constructor(public type: string) {} },
     _findChatComposerTokens: () => [],
+    _DRAFT_KEY: (id: string) => `draft_${id}`,
+    setTimeout, clearTimeout,
+    localStorage: {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    },
   });
   vm.runInContext(readFileSync(path.join(__dirname, '../../src/renderer/vendor/prosemirror/prosemirror.min.js'), 'utf8'), context);
   vm.runInContext(readFileSync(path.join(__dirname, '../../src/renderer/modules/composer-input.js'), 'utf8'), context);
+  vm.runInContext(composerDraftSource, context);
   const api = vm.runInContext(`(() => {
-    const input = { id: 'project-chat-input', matches: () => true, dispatchEvent() {} };
+    const input = { id: inputId, dataset: {}, matches: () => true, dispatchEvent() {} };
+    globalThis.document = { getElementById: id => id === inputId ? input : null };
     const api = { editor: input, owner: null, revision: 0, epoch: 0, stamp: {}, anchors: new Set(),
       plugins: [OrkasEditor.history()], autoGrow() {}, view: {
         composing: false, state: OrkasEditor.EditorState.create({schema: _composerSchema}),
         updateState(state) { this.state = state; },
       } };
+    api.setText = text => api.view.updateState(OrkasEditor.EditorState.create({schema: _composerSchema,
+      doc: _composerDocument(text, input.id), plugins: api.plugins }));
     _composerInputs.set(input.id, api);
     return {
+      restoreHome: () => composerRestoreNewChatDraft(currentUserId),
       bind: owner => composerBindOwner(input, owner),
       text: () => composerText(input),
       edit: text => { api.view.state = api.view.state.apply(api.view.state.tr
         .replaceWith(0, api.view.state.doc.content.size, _composerDocument(text, input.id).content));
-        api.revision++; api.stamp = {}; },
+        api.revision++; api.stamp = {}; _saveNewTaskDraft(api); },
       snapshot: () => composerSnapshot(input),
       discard: (owner, snapshot) => composerDiscardStoredDraft(input, owner, snapshot),
       undo: () => OrkasEditor.undo(api.view.state, tr => { api.view.state = api.view.state.apply(tr); }),
     };
   })()`, context);
-  return { ...api, account: (id: string) => { context.currentUserId = id; } };
+  return { ...api,
+    account: (id: string) => { context.currentUserId = id; },
+    close: () => lifecycle.dispatchEvent(new Event('beforeunload')),
+  };
 }
+
+it('keeps typing during startup and saves it over the earlier home draft', () => {
+  const stored = new Map<string, string>();
+  const previous = draftComposer('new-chat-input', stored);
+  previous.restoreHome();
+  previous.edit('Earlier draft');
+  previous.close();
+
+  const starting = draftComposer('new-chat-input', stored);
+  starting.edit('Typed while starting');
+  starting.restoreHome();
+  expect(starting.text()).toBe('Typed while starting');
+  starting.close();
+
+  const reopened = draftComposer('new-chat-input', stored);
+  reopened.restoreHome();
+  expect(reopened.text()).toBe('Typed while starting');
+});
 
 describe('project composer draft isolation', () => {
   it('restores each project’s unsent text, preserves refreshes and fences undo after navigation', () => {
-    const p = projectComposer();
+    const p = draftComposer();
     p.bind('A'); p.edit('中文 A\nunsent');
     const submitted = p.snapshot();
     p.bind('B');
@@ -138,7 +174,7 @@ describe('project composer draft isolation', () => {
   });
 
   it('does not expose a previous account’s drafts even when the project id is the same', () => {
-    const p = projectComposer();
+    const p = draftComposer();
     p.bind('A'); p.edit('first account'); p.bind('B'); p.edit('other first draft');
     p.account('second'); p.bind('B');
     expect(p.text()).toBe('');
@@ -147,7 +183,7 @@ describe('project composer draft isolation', () => {
   });
 
   it.each([false, true])('a delayed successful send consumes only its saved revision (edited=%s)', edited => {
-    const p = projectComposer();
+    const p = draftComposer();
     p.bind('A'); p.edit('submitted');
     const submitted = p.snapshot();
     if (edited) { p.edit('different'); p.edit('submitted'); }

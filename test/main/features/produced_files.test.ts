@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { selectVisibleProducedFiles } from '../../../src/main/features/produced_files';
+import { selectProducedFilePresentation, selectVisibleProducedFiles } from '../../../src/main/features/produced_files';
 
 describe('produced file presentation', () => {
   it('keeps an ordinary ambiguous deliverable when there is no export signal', () => {
@@ -15,28 +15,28 @@ describe('produced file presentation', () => {
     expect(selectVisibleProducedFiles([metadata, transcript], [metadata])).toEqual([metadata]);
   });
 
-  it('shows document exports instead of their source and rendering assets', () => {
-    expect(selectVisibleProducedFiles([
+  it('orders document exports first and keeps source files and assets available', () => {
+    expect(selectProducedFilePresentation([
       '/workspace/report.md',
       '/workspace/assets/chart.png',
       '/workspace/report.docx',
       '/workspace/report.pdf',
-    ])).toEqual([
-      '/workspace/report.docx',
-      '/workspace/report.pdf',
-    ]);
+    ])).toEqual({
+      files: ['/workspace/report.docx', '/workspace/report.pdf', '/workspace/assets/chart.png', '/workspace/report.md'],
+      primary: ['/workspace/report.docx', '/workspace/report.pdf'],
+    });
   });
 
-  it('shows a rendered video and subtitle instead of composition assets', () => {
-    expect(selectVisibleProducedFiles([
+  it('keeps a rendered video together with its subtitle and offers the composition files', () => {
+    expect(selectProducedFilePresentation([
       '/workspace/composition.html',
       '/workspace/frame.png',
       '/workspace/final.mp4',
       '/workspace/final.srt',
-    ])).toEqual([
-      '/workspace/final.mp4',
-      '/workspace/final.srt',
-    ]);
+    ])).toEqual({
+      files: ['/workspace/final.mp4', '/workspace/final.srt', '/workspace/composition.html', '/workspace/frame.png'],
+      primary: ['/workspace/final.mp4', '/workspace/final.srt'],
+    });
   });
 
   it('shows final images instead of generated metadata', () => {

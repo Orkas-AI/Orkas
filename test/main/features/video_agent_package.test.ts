@@ -104,12 +104,19 @@ describe('the VideoStudio package', () => {
 
   it('distinguishes plain subtitles from designed page text in its owning route', () => {
     const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
-    const route = guide.split('## The two tools')[1].split('## 1. Brief')[0];
+    const route = guide.split('## Production routes')[1].split('## 1. Brief')[0];
     expect(route).toMatch(/designed text.*page/i);
     expect(route).toMatch(/read.*@skill\/stage-edit.*subtitles on existing footage.*`burnsubs`/i);
     const edit = fs.readFileSync(path.join(packageDir, 'skills/stage-edit/SKILL.md'), 'utf8');
     expect(edit).toMatch(/UTF-8 subtitle file.*`write_file`/i);
     expect(edit).toMatch(/escape notation.*requested as literal text/i);
+    // 2026-12-06: four of six talk-to-camera runs lost on captions each run wrote by script
+    // (words rewritten, a sentence at once, a line off the frame). Spoken words go through `captions`.
+    expect(edit).toContain('Other ops: `captions`, `burnsubs`');
+    expect(edit).toContain('To caption what someone says in the video, transcribe the finished cut with `speech.transcribe` (`timestamps: "word"`) and run `--op captions --input render/cut.mp4 --transcript <that transcript> --output subs/captions.srt`, then `burnsubs` that file. It writes the words as heard, one short phrase at a time in step with the speech, each line fitting the frame. `--emphasis 三个坑,20%` highlights those words or numbers wherever they are said; `--fixes \'{"户眼":"护眼"}\'` corrects words the transcript misheard; the result names any it did not find.');
+    expect(edit).toContain('For other caption text, put the intended caption characters directly in a UTF-8 subtitle file with `write_file`');
+    const grounded = fs.readFileSync(path.join(packageDir, 'skills/stage-edit/references/transcript-and-screen-grounded-editing.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(grounded).toContain('**Auto-captions:** make the `.srt` with `--op captions` from a transcript of the finished cut, not of the source: every cut moves the times after it. Pass misheard names, numbers and product words in `--fixes`');
     // The implementation and font caveat stay in the editing Skill, rather
     // than becoming another resident command manual.
     expect(agent.workflow).not.toContain('burnsubs');
@@ -122,16 +129,21 @@ describe('the VideoStudio package', () => {
     expect(delivery).toMatch(/unmet requirements.*repair/i);
     expect(delivery).toMatch(/incomplete/i);
     expect(delivery).toMatch(/existing rework limit/i);
+    // 2026-12-06 baseline: 6 of 32 runs replied that the video was not finished, or that they
+    // would do the next step, and ended the turn with that step still theirs to take.
+    expect(delivery).toMatch(/End a turn only on a delivered video that meets the request, a question from When to stop and ask, or a blocker/);
+    expect(delivery).toMatch(/A reply that the video is not finished, or that you will do it next, stops without doing it\./);
     expect(delivery).toMatch(/optional enhancements.*request is satisfied/i);
     expect(delivery).not.toMatch(/each known gap that can still be closed needs one/i);
     expect(agent.standards.join('\n')).toMatch(/unmet requirements.*incomplete/i);
     expect(agent.standards.join('\n')).not.toMatch(/next steps.*each gap/i);
   });
 
-  it('carries the completion standards once through the real named-Agent prompt', async () => {
+  it('carries the workflow and completion standards once through the real named-Agent prompt', async () => {
     const { normalizeAgent } = await import('../../../src/main/features/agents');
     const { _buildAgentInGroupSystemPromptForTest } = await import('../../../src/main/features/group_chat/bus');
     const prompt = await _buildAgentInGroupSystemPromptForTest(normalizeAgent(agent, 'builtin')!, '/tmp/video-package-contract', 'zh');
+    expect(prompt.split(agent.workflow)).toHaveLength(2);
     for (const standard of agent.standards) expect(prompt.split(standard)).toHaveLength(2);
     for (const displayOnly of agent.knowhow) expect(prompt).not.toContain(displayOnly);
     expect(prompt).not.toMatch(/next steps.*each gap/i);
@@ -315,6 +327,21 @@ describe('the VideoStudio package', () => {
     expect(toolNamesForGroups(['web'])).toEqual(expect.arrayContaining(['web_search', 'web_fetch']));
   });
 
+  it('plans a visual demonstration for long procedural explainers and carries it from sample to full video', () => {
+    const explainer = fs.readFileSync(path.join(packageDir, 'skills/video-craft/references/explainer.md'), 'utf8');
+    const plan = (explainer.split('## Plan')[1]?.split('## Show it')[0] ?? '').replace(/\s+/g, ' ');
+    expect(plan).toMatch(/long procedural explainer[^.]*key step[^.]*scene or beat[^.]*object[^.]*action[^.]*result/i);
+    expect(plan).toMatch(/labeled[^.]*illustration[^.]*source/i);
+    expect(plan).toMatch(/draw[^.]*object[^.]*short labels[^.]*visible change/i);
+    expect(plan).toMatch(/one complete step[^.]*same example[^.]*representative sample[^.]*full video/i);
+    const show = (explainer.split('## Show it')[1]?.split('## Tutorials from a screen recording')[0] ?? '').replace(/\s+/g, ' ');
+    expect(show).toMatch(/existing continuous take[^.]*narration track/i);
+    expect(show).toMatch(/narration track.*timeline\.md\).*across.*scenes/i);
+    expect(show).toMatch(/align[^.]*visuals and captions[^.]*measured speech timing/i);
+    const review = (explainer.split('## Review before delivery')[1] ?? '').replace(/\s+/g, ' ');
+    expect(review).toMatch(/repairing a still-frame warning[^.]*demonstrated action[^.]*result/i);
+  });
+
   it('routes commentary recaps to guidance whose assembly the edit scripts accept', () => {
     const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
     expect(guide.split('## 2. Material')[0]).toContain('(@skill/video-craft/references/commentary.md)');
@@ -368,7 +395,7 @@ describe('the VideoStudio package', () => {
     expect(commerce).toContain('A one-step edit still goes directly to `stage-edit`');
   });
 
-  it('routes short films to their on-demand story guidance before any script is written', () => {
+  it('routes short films to their story guidance and surfaces recurring-subject preparation before pricing', () => {
     // The Commander selects on the description alone, so a story request must find the Agent there.
     expect(agent.description_zh).toMatch(/剧情短片/);
     expect(agent.description_en).toMatch(/short films/);
@@ -379,8 +406,14 @@ describe('the VideoStudio package', () => {
     expect(craft).toContain('(references/short-film.md)');
     // The character method once lived in a Skill this package no longer ships.
     expect(craft).not.toMatch(/consistency skill/i);
-    const generation = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/generation.md'), 'utf8');
-    expect(generation).toContain('(@skill/video-craft/references/short-film.md)');
+    // A generated shot can reach quoting using only the main guide.
+    const material = guide.split('## 2. Material')[1]?.split('## Material fallback')[0] ?? '';
+    const quote = material.indexOf('`video.request_budget`');
+    expect(quote).toBeGreaterThan(0);
+    const preparation = material.slice(0, quote).replace(/\s+/g, ' ');
+    expect(preparation).toMatch(/(?:write|record) [^.]*`cast\.md`[^.]*before checking service availability/);
+    expect(preparation).toMatch(/look line (?:word for word|verbatim) in `prompt`[^.]*matching key image in `reference_image_paths`/);
+    expect(preparation).toContain('(@skill/video-craft/references/short-film.md)');
   });
 
   it('routes a video to recreate to its reference guidance before any script is written', () => {
@@ -462,8 +495,6 @@ describe('the VideoStudio package', () => {
     // shows a shot with the look lines pasted in.
     expect(story).toContain('Write `cast.md` in the production before you check service availability with `video.request_budget`');
     expect(story).toMatch(/hard cut: 30 岁左右的外卖小哥，瘦高，黄色雨衣，黑色头盔/);
-    const consistent = generation.split('## Consistent characters')[1] ?? '';
-    expect(consistent).toContain('write `cast.md` with a look line for each before checking service availability');
   });
 
   it('keeps the old ad recipe from overriding source-aware commercial direction', () => {
@@ -522,7 +553,7 @@ describe('the VideoStudio package', () => {
     const workflow = String(agent.workflow).split('### 5. Check and deliver')[1]?.split('### 6.')[0] ?? '';
     expect(workflow).toContain('For a page timeline, follow the `video-studio` review, then render. A video made only with `edit_video` or ffmpeg has no timeline to check: deliver it with `video.ship`.');
     const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
-    const route = guide.split('## The two tools')[1]?.split('## 1. Brief')[0] ?? '';
+    const route = guide.split('## Production routes')[1]?.split('## 1. Brief')[0] ?? '';
     const direct = route.split(/^- \*\*Page render\*\*/m)[0];
     expect(direct).toMatch(/\bffmpeg\b[^\n]*`video\.ship`/i);
     expect(direct).not.toContain('`video.check`');
@@ -554,7 +585,7 @@ describe('the VideoStudio package', () => {
   // of credits; the opening "work straight through" sentence outweighed the 2-minute exception later on.
   it('ships a representative part first for a video over about 2 minutes, made or edited, and keeps short ones straight through', () => {
     const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
-    const finished = skill.split('## Finished video')[1]?.split('## The two tools')[0] ?? '';
+    const finished = skill.split('## Finished video')[1]?.split('## Production routes')[0] ?? '';
     expect(finished).toContain('Do not present a plan, a preview or a draft for approval on the way: the user reacts to the finished video, and changing a short one is cheap. A finished video over about 2 minutes is the exception, whether you make it or edit the user\'s footage: first finish one representative part of 30 to 60 seconds with everything the whole will have (look, captions, music, inserted pictures, pace), ship it, say in one line how the rest follows, and make the whole once the user agrees. If it must follow a script you write word for word, show that script first instead. A script the user gave is theirs: make it as written, without showing it back.');
     const stop = skill.split('## When to stop and ask')[1]?.split('## Changing a video')[0] ?? '';
     expect(stop).toContain('- A finished video would run over about 2 minutes: ship its representative part first, or the script you wrote for it when it must follow that script word for word (Finished video above). Never stop to show the user a script they gave.');
@@ -565,6 +596,58 @@ describe('the VideoStudio package', () => {
     expect(stop).not.toContain('Rework would be expensive');
     const workflow = JSON.parse(fs.readFileSync(path.join(packageDir, 'agent.json'), 'utf8')).workflow;
     expect(workflow).toContain('A finished video over about 2 minutes first ships a representative 30 to 60 second part for the user to approve, as `video-studio` describes, or the script you wrote for it when it must follow that script word for word; a script the user gave is made as written, not shown back.');
+  });
+
+  it('retains the editable sample and extends its approved direction in the same production', () => {
+    const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    const finished = skill.split('## Finished video')[1]?.split('## Production routes')[0] ?? '';
+    expect(finished).toMatch(/before shipping the representative part[^.]*editable production/i);
+    expect(finished).toMatch(/once the user agrees[^.]*reopen[^.]*same production[^.]*extend/i);
+    expect(finished).toMatch(/preserve[^.]*approved[^.]*unless the user changes/i);
+    expect(finished).toMatch(/check[^.]*completed file[^.]*approved part[^.]*remaining/i);
+    const direct = fs.readFileSync(path.join(packageDir, 'skills/stage-edit/SKILL.md'), 'utf8');
+    const continuation = direct.split('## Long-video sample continuation')[1]?.split('\n## ')[0] ?? '';
+    expect(continuation).toMatch(/before shipping[^.]*`edit-recipe\.md`/i);
+    for (const property of ['source', 'inserted assets', 'time ranges', 'caption', 'mix settings']) {
+      expect(continuation).toContain(property);
+    }
+    expect(continuation).toMatch(/only work already done/i);
+    expect(continuation).toMatch(/read the saved recipe[^.]*verify[^.]*extend/i);
+    expect(continuation).toMatch(/older sample[^.]*no recipe[^.]*recover/i);
+  });
+
+  it('prefers an editable timeline for complex long-video cutaways without changing simple edits or approval', () => {
+    const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    const routes = skill.split('## Production routes')[1]?.split('\n## ')[0] ?? '';
+    expect(routes).toMatch(/long[^.]*multiple[^.]*timed[^.]*pictures[^.]*prefer[^.]*timeline/i);
+    expect(routes).toMatch(/simple[^.]*direct edit/i);
+    const finished = skill.split('## Finished video')[1]?.split('## Production routes')[0] ?? '';
+    expect(finished).toMatch(/before asking for sample approval[^.]*already requested[^.]*effects/i);
+    expect(finished).toMatch(/do not ask[^.]*again/i);
+  });
+
+  it('checks the representative exported sample against spoken cutaways and caption layout before approval, within existing rework limits', () => {
+    const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    const finished = skill.split('## Finished video')[1]?.split('## Production routes')[0] ?? '';
+    expect(finished).toMatch(/before asking for sample approval[^.]*delivered frames/i);
+    expect(finished).toMatch(/cutaways[^.]*spoken[^.]*caption[^.]*safe[^.]*pace/i);
+    expect(finished).toMatch(/if[^.]*frames[^.]*miss[^.]*extract[^.]*only[^.]*missing/i);
+    expect(finished).toMatch(/existing rework limit/i);
+    expect(finished).not.toMatch(/(?:at least|minimum)\s+\d+\s+(?:cutaways|cuts|shots)/i);
+  });
+
+  it('reuses suitable licensed material before requesting a music source or permission on either production route', () => {
+    const audio = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/audio.md'), 'utf8').replace(/\s+/g, ' ');
+    const music = audio.split('## Music')[1]?.split('## Narration')[0] ?? '';
+    expect(music).toMatch(/ordinary[^.]*non-ad[^.]*(?:reuse|start with)[^.]*suitable licensed track/i);
+    expect(music).toMatch(/no suitable track[^.]*ask for a source or permission[^.]*supported configured option/i);
+    expect(music).toMatch(/short ads[^.]*bed[^.]*licensed track the user supplies/i);
+    expect(music).toMatch(/short voice-over[^.]*configured speech service[^.]*user's spending authority/i);
+    expect(music).toMatch(/name its source and license[^.]*assets\.json/i);
+    expect(music).not.toMatch(/stock\.(?:search|import)|music_capabilities|credits_per_second/);
+    const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    const routes = guide.split('## Production routes')[1]?.split('\n## ')[0] ?? '';
+    expect(routes).toMatch(/(?:both|either) route[^.]*audio\.md/i);
   });
 
   // 2026-11-17: a request to cut the user's uploaded footage arrived with a task brief whose

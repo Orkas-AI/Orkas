@@ -83,6 +83,18 @@ describe('Web app authoring package', () => {
   it('provides runnable examples and explicit result contracts for every common data operation',()=>{
     for(const [name,method] of Object.entries(METHODS))if(name.startsWith('data.')){expect(method.input.safeParse(method.example).success,name).toBe(true);expect(method.result,name).not.toBe('Structured data result.');}
   });
+  it.each(['local', 'web'] as const)('keeps selection questions outside the %s application contract', appType => {
+    const catalog = catalogDocument(appType);
+    expect(catalog.unsupported).toContainEqual(expect.objectContaining({
+      capability: 'regionQuestions',
+      reason: expect.stringContaining('Host-only:'),
+    }));
+    expect(catalog.methods.some(method => method.name.startsWith('regionQuestions.'))).toBe(false);
+    const manifest = { sdkVersion: 1, capabilities: ['regionQuestions'] };
+    expect(manifestSchema.safeParse(manifest).success).toBe(false);
+    const { AjvJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/ajv');
+    expect(new AjvJsonSchemaValidator().getValidator(catalog.manifest.schema)(manifest).valid).toBe(false);
+  });
   it('ships a valid self-contained Skill, starter and exact current API reference', () => {
     const report = validateSkillDir(skill);
     expect(report.ok, JSON.stringify(report.violations)).toBe(true);

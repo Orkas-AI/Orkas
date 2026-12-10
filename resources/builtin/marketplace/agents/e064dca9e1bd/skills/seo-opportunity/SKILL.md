@@ -41,7 +41,7 @@ runtime-listed console, never omit a second console, and never probe one from
 memory. Without returned console evidence, rankings and traffic remain
 Estimated.
 
-When `## Connectors` lists a search console, first call `list_connector_tools` once for that connector, then invoke every selected connector operation through the core `call_connector_tool`. For Google Search Console, call `list_sites`, select the verified property that owns the target URL, then call `query_search_analytics` once for the relevant query/page dimensions. Reconcile any user-declared target queries with the actual returned query rows before recommending an opportunity. Store raw connector results with `write_file`; only returned fields become Measured.
+When `## Connectors` lists a search console, first call `list_connector_tools` once for that connector, then invoke every selected connector operation through the core `call_connector_tool`. For Google Search Console, call `list_sites`, select the verified property that owns the target URL, then call `query_search_analytics` once for the relevant query/page dimensions with `rowLimit` 25000, the connector maximum, and state what share of the property's clicks the returned rows cover. Query rows omit anonymized queries, so page or page-group totals come from a page-only pull; split it by week when one pull reaches the cap. Reconcile any user-declared target queries with the actual returned query rows before recommending an opportunity. Store raw connector results with `write_file`; only returned fields become Measured.
 
 ## How to call
 
@@ -49,7 +49,11 @@ When `## Connectors` lists a search console, first call `list_connector_tools` o
 "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" seo-opportunity opportunity -- --crawl <crawl.json> [--gsc <gsc-query.json>] [--gsc-pages <gsc-page.json>] [--bing <bing-query.json>] [--bing-pages <bing-page.json>] [--geo-probe <geo-probe.json>] [--out <opportunities.json>]
 ```
 
-All optional inputs are skipped if missing or unreadable. Results are a snapshot for this run only.
+Within a diagnosis, pass the exports to `seo-report diagnose`, which runs this
+step. Console inputs take connector JSON or a CSV export; a named input that
+cannot be read fails the run. A row without a page column leaves
+`target_page_url` empty: the owner page is unconfirmed. Results are a snapshot
+for this run only.
 
 ## Strategy-map contract
 

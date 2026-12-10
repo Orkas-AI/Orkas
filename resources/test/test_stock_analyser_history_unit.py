@@ -107,6 +107,48 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(result["meta"]["attempts"][1]["status"], "ok")
         self.assertEqual(ak.kwargs["symbol"], "601872")
 
+    def test_auto_falls_back_when_primary_bars_fail_validation(self):
+        class CorruptSina:
+            __version__ = "1.18.94"
+
+            def stock_hk_daily(self, **_kwargs):
+                broken = rows("2026-08-26", "2026-08-27")
+                broken[1]["high"] = 5
+                return Frame(broken)
+
+            def stock_hk_hist(self, **_kwargs):
+                return Frame(rows("2026-08-26", "2026-08-27"))
+
+        result = history.fetch("00700.HK", "2026-08-26", "2026-08-27", ak_module=CorruptSina())
+        self.assertEqual(result["meta"]["source"], "akshare_eastmoney")
+        self.assertEqual(result["meta"]["attempts"][0]["provider"], "akshare-sina")
+        self.assertIn("(2026-08-27) high is below", result["meta"]["attempts"][0]["detail"])
+        self.assertEqual(result["meta"]["attempts"][1]["status"], "ok")
+
+    def test_primary_float_noise_bars_pass_without_fallback(self):
+        class NoisySina:
+            __version__ = "1.18.94"
+
+            def __init__(self):
+                self.calls = []
+
+            def stock_hk_daily(self, **_kwargs):
+                self.calls.append("sina")
+                return Frame([
+                    {"date": "2026-10-20", "open": 410.0, "high": 415.0, "low": 405.0, "close": 412.0, "volume": 1},
+                    {"date": "2026-10-21", "open": 412.0, "high": 413.4, "low": 393.8, "close": 393.79999, "volume": 1},
+                ])
+
+            def stock_hk_hist(self, **_kwargs):
+                self.calls.append("eastmoney")
+                raise AssertionError("fallback must not run for float noise")
+
+        ak = NoisySina()
+        result = history.fetch("00700.HK", "2026-10-20", "2026-10-21", adjust="raw", ak_module=ak)
+        self.assertEqual(ak.calls, ["sina"])
+        self.assertEqual(result["meta"]["source"], "akshare_sina")
+        self.assertNotIn("ohlc_range_widened", result["quality"]["flags"])
+
     def test_eastmoney_fallback_maps_hk_and_us_provider_symbols(self):
         class FallbackAk:
             __version__ = "1.18.94"

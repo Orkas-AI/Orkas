@@ -9,6 +9,13 @@ test('reports a native picker failure, keeps cancellation neutral, and lets the 
   for (const [locale, width, height] of [['en', 1440, 900], ['zh', 800, 600]] as const) {
     await page.setViewportSize({ width, height });
     await page.evaluate(lang => (window as any).setLang(lang), locale);
+    const attach = page.locator('#new-chat-attach-btn');
+    const label = locale === 'en' ? 'Attach files' : '添加附件';
+    await attach.hover();
+    await expect(attach).toHaveAccessibleName(label);
+    await expect(page.locator('.action-tooltip').filter({ visible: true })).toHaveText(label);
+    await page.screenshot({ path: info.outputPath(`attachment-hint-${locale}.png`) });
+    await page.evaluate(() => { (window as any).__attachmentResults = []; });
     await orkas.cancelNextFileDialog();
     await orkas.electronApp!.evaluate(({ dialog }) => {
       const cancel = dialog.showOpenDialog;

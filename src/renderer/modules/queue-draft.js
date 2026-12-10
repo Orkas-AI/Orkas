@@ -13,11 +13,15 @@ const _draftSaveTimers = new Map();
 // edit and resend. In-memory only: a snapshot surviving a restart would be
 // restored onto an unrelated later turn.
 const _sentComposerSnapshots = new Map();
+const _composerSnapshotsBySource = new Map();
 
 // Drop all locally-cached state for a conversation (called on delete).
 function _forgetConvLocal(cid) {
   if (!cid) return;
   _sentComposerSnapshots.delete(cid);
+  for (const [key, entry] of _composerSnapshotsBySource) {
+    if (entry.cid === cid) _composerSnapshotsBySource.delete(key);
+  }
   _draftSaveStamps.delete(cid);
   try { _storeQueueComposerEdit(cid, null); } catch (_) {}
   _cancelDraftSave(cid);
@@ -124,6 +128,17 @@ function _cancelDraftSave(cid) {
   _draftSaveTimers.delete(cid);
 }
 
+function _scheduleDraftSave(cid, save) {
+  _cancelDraftSave(cid);
+  const flush = () => {
+    if (_draftSaveCallbacks.get(cid) !== flush) return;
+    _cancelDraftSave(cid);
+    save();
+  };
+  _draftSaveCallbacks.set(cid, flush);
+  _draftSaveTimers.set(cid, setTimeout(flush, 180));
+}
+
 function _readDraftData(cid) {
   try {
     const raw = cid ? localStorage.getItem(_DRAFT_KEY(cid)) : null;
@@ -132,7 +147,7 @@ function _readDraftData(cid) {
   } catch (_) { return {}; }
 }
 
-function _writeDraftData(cid, text, references) {
+function _writeDraftData(cid, text, references, templatePlaceholders) {
   if (!cid) return;
   const safeText = typeof text === 'string' ? text : '';
   const safeReferences = Array.isArray(references) ? references.slice(0, 20) : [];
@@ -141,6 +156,7 @@ function _writeDraftData(cid, text, references) {
       localStorage.setItem(_DRAFT_KEY(cid), JSON.stringify({
         text: safeText,
         ...(safeReferences.length ? { references: safeReferences } : {}),
+        ...(templatePlaceholders ? { templatePlaceholders } : {}),
       }));
     } else {
       localStorage.removeItem(_DRAFT_KEY(cid));
@@ -174,20 +190,15 @@ function _saveDraft(cid) {
     attachments: typeof _chatAttachList === 'function' ? _composerSafeAttachmentItems(_chatAttachList(cid)) : [],
     recipient: typeof getChatRecipient === 'function' ? getChatRecipient('conversation') : null,
   } : null;
-  _cancelDraftSave(cid);
   _draftSaveStamps.set(cid, snapshot.stamp);
-  const flush = () => {
-    if (_draftSaveCallbacks.get(cid) !== flush) return;
-    _cancelDraftSave(cid);
+  _scheduleDraftSave(cid, () => {
     const text = snapshot.text();
     _writeDraftData(cid, text, references);
     if (edit && _queueComposerEditFor(cid)?.taskId === edit.taskId) {
       edit.draft = { ...draft, text };
       _storeQueueComposerEdit(cid, edit);
     }
-  };
-  _draftSaveCallbacks.set(cid, flush);
-  _draftSaveTimers.set(cid, setTimeout(flush, 180));
+  });
 }
 function _discardSubmittedDraft(cid, snapshot) {
   if (_draftSaveStamps.get(cid) === snapshot.stamp) _clearDraft(cid);
@@ -274,11 +285,39 @@ function _clearSentComposerSnapshot(cid) {
   if (cid) _sentComposerSnapshots.delete(cid);
 }
 
+function _composerStopSourceKeys(cid, source) {
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
+  return [
+    source?.message_id && JSON.stringify([account, cid, 'message', source.message_id]),
+    source?.client_msg_id && JSON.stringify([account, cid, 'submission', source.client_msg_id]),
+  ].filter(Boolean);
+}
+
+function _rememberComposerStopSource(cid, source, authored) {
+  const snapshot = authored ? _sentComposerSnapshotPayload(authored) : _sentComposerSnapshots.get(cid);
+  const [key] = _composerStopSourceKeys(cid, source);
+  if (!key || !snapshot) return;
+  _composerSnapshotsBySource.delete(key);
+  _composerSnapshotsBySource.set(key, { cid, snapshot });
+  // Terminal receipts can arrive after transport cleanup; retain a bounded
+  // set of exact identities in memory and never restore by recency.
+  if (_composerSnapshotsBySource.size > 128) {
+    _composerSnapshotsBySource.delete(_composerSnapshotsBySource.keys().next().value);
+  }
+}
+
+function _forgetComposerStopSource(cid, source) {
+  for (const key of _composerStopSourceKeys(cid, source)) _composerSnapshotsBySource.delete(key);
+}
+
 /** True when the composer already carries input the user has not sent. Restore
  *  must never overwrite it — losing what the user just typed is worse than not
  *  restoring the interrupted message. */
 function _composerHoldsUnsentInput(cid) {
   if (!cid || _isQueueItemEditing(cid)) return true;
+  // Attachment state is owned by the conversation even when its editor is hidden.
+  if (typeof _chatAttachList === 'function' && _chatAttachList(cid).length) return true;
+  if (typeof _chatAttachHasPendingWork === 'function' && _chatAttachHasPendingWork(cid)) return true;
   if (cid !== currentCid) {
     const draft = _readDraftData(cid);
     return !!(String(draft.text || '').trim()
@@ -287,14 +326,16 @@ function _composerHoldsUnsentInput(cid) {
   const input = document.getElementById('chat-input');
   if (input && String(composerText(input) || '').trim()) return true;
   if (typeof _getQuotes === 'function' && _getQuotes(cid).length) return true;
-  if (typeof _chatAttachList === 'function' && _chatAttachList(cid).length) return true;
   return false;
 }
 
-function _restoreSentComposerSnapshot(cid) {
-  const snapshot = cid ? _sentComposerSnapshots.get(cid) : null;
+function _restoreSentComposerSnapshot(cid, source) {
+  const snapshot = source
+    ? _composerStopSourceKeys(cid, source).map(key => _composerSnapshotsBySource.get(key)?.snapshot).find(Boolean)
+    : _sentComposerSnapshots.get(cid);
   if (!snapshot) return false;
-  _sentComposerSnapshots.delete(cid);
+  if (source) _forgetComposerStopSource(cid, source);
+  if (_sentComposerSnapshots.get(cid) === snapshot) _sentComposerSnapshots.delete(cid);
   if (_composerHoldsUnsentInput(cid)) return false;
   if (cid !== currentCid) {
     // No composer is showing this conversation. Text and references survive
@@ -407,8 +448,13 @@ async function _queueEditRequest(cid, action, body) {
   return response.json();
 }
 function _queueEditError(error) {
+  if (error === 'attachment_unavailable') return t('auto.run_attachments_unavailable');
   return t(error === 'edit_conflict' ? 'chat.queue_edit_conflict'
     : error === 'not_queued' || error === 'not_editable' ? 'chat.queue_edit_unavailable' : 'chat.queue_edit_failed');
+}
+function _observeQueuedMessageResend(cid, data) {
+  if (data.msg?.persisted) _renderOrClaimPersistedUserMessage(cid, data.msg);
+  _observeConversationRunFromPlanAction(cid, { attachExisting: true });
 }
 async function _startQueueItemEdit(cid, taskId) {
   if (cid !== currentCid || _isQueueItemEditing(cid) || _queueComposerStarting.has(cid)) return;
@@ -428,6 +474,7 @@ async function _startQueueItemEdit(cid, taskId) {
       text = [...missing.map((selection) => _chatUseTokenFor(selection)), text].filter(Boolean).join(' ');
     }
     const edit = { taskId, original: message.text || '', recipient: data.recipient,
+      ...(data.recovered === true ? { recovered: true } : {}),
       previous: _queueComposerContext(cid),
       draft: { text, references: (message.references || []).map(_composerQuoteFromReference).filter(Boolean),
         attachments: (message.attachments || []).map((name) => ({ name, reused: true, status: 'ready' })) } };
@@ -458,21 +505,28 @@ async function _finishQueueItemEdit(cid, action = 'edit') {
   let releaseAttachments;
   try {
     let resources;
+    let instruction;
     if (action === 'edit') {
       releaseAttachments = _chatAttachTryBeginSend(cid);
       if (!releaseAttachments) { await uiAlert(t('chat.attach_still_uploading')); return false; }
       const snapshot = await _chatAttachSnapshotForSend(cid, { onlySelected: true });
       if (!snapshot.ok) { await uiAlert(t('chat.attach_sync_failed')); return false; }
+      instruction = transformWithChatUse(draft.text);
       resources = { attachments: snapshot.names,
         references: _referenceSnapshotsForQuotes(draft.references),
         use_selections: selections,
         ...(typeof _appEditSendContext === 'function'
-          ? _appEditSendContext(cid, transformWithChatUse(draft.text), snapshot.names) : {}),
+          ? _appEditSendContext(cid, instruction, snapshot.names) : {}),
       };
     }
     const data = await _queueEditRequest(cid, action, { task_id: edit.taskId,
-      ...(action === 'edit' ? { instruction: transformWithChatUse(draft.text), expected_instruction: edit.original, resources } : {}) });
+      ...(action === 'edit' ? { instruction, expected_instruction: edit.original, resources } : {}) });
     if (!data?.ok) { await uiAlert(_queueEditError(data?.error)); return false; }
+    if (action === 'edit') {
+      const messageId = data.task?.source_msg_id || data.msg?.id;
+      _rememberComposerStopSource(cid, { message_id: messageId }, { ...draft, recipient: edit.recipient });
+    }
+    if (edit.recovered && action === 'edit') _observeQueuedMessageResend(cid, data);
     _storeQueueComposerEdit(cid, null);
     _applyQueueComposerContext(cid, edit.previous);
     if (window.TaskBoard) window.TaskBoard.resync(cid);

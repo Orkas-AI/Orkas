@@ -1,7 +1,7 @@
 ---
 name: brand-research
-description_zh: "研究公司、产品或品牌公开资料，交付带来源的 Brand DNA：定位、受众、竞品、语气、定价、社交证明与内容缺口，支持 GTM 准备。"
-description_en: "Research public company, product or brand information for sourced Brand DNA: positioning, audience, competitors, voice, pricing, social proof and content gaps for GTM preparation."
+description_zh: "聚焦特定公司、产品或品牌的 Brand DNA 简报与品牌背景：定位、受众、竞品、语气、定价、社交证明与内容缺口；不负责一般市场比较或用户选型。"
+description_en: "Build sourced Brand DNA briefs or focused brand context: positioning, audience, competitors, voice, pricing, social proof and content gaps. Not general market or buyer-side product comparisons."
 ---
 
 # Brand Research
@@ -11,11 +11,12 @@ Use this skill to research a company, product, or brand from its website and pub
 ## When To Use
 
 - The user provides a company URL, product URL, brand name, or company/product context and asks for brand research.
-- The user wants Brand DNA, positioning, target customers, competitors, brand voice, social proof, pricing, online presence, or content gaps.
-- The user needs source-backed context before GTM, SEO, GEO/AEO, content strategy, sales messaging, or competitor analysis.
+- The user wants a focused brand profile covering fields such as positioning, target customers, competitors, voice, social proof, pricing, online presence, or content gaps.
+- The user needs source-backed brand context before GTM, SEO, GEO/AEO, content strategy, sales messaging, or competitor analysis, or the governing workflow needs it for a decision-changing gap.
 
 Do not use for:
 
+- General buyer-side product selection or market comparisons without a distinct brand-profile objective or a decision-changing brand-context gap.
 - Writing landing pages, ads, articles, or full content plans.
 - Running a full SEO audit, website audit, or social media performance analysis.
 - Investment, legal, financial, or diligence conclusions.
@@ -51,8 +52,9 @@ Do not use for:
    - Be opinionated in content gaps, but label them as analysis rather than fact.
 
 6. Deliver safely.
-   - By default, return the Brand DNA in the conversation.
+   - By default, return the Brand DNA in the conversation for a standalone brand brief.
    - Save `brand_dna.md` only when the user asks for a file or confirms saving.
+   - As a brand-context extension, supply the relevant findings to the governing workflow without replacing its deliverable.
    - Include top findings, evidence caveats, and suggested next uses.
 
 ## Default Output

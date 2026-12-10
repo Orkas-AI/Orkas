@@ -60,6 +60,7 @@ interface PendingDcrFlow {
   callbackStarted?: boolean;
   catalogId: string;
   storeLocally?: boolean;
+  strictEndpoints?: boolean;
   issuer?: string;
   issuerRequired?: boolean;
   attemptId?: string;
@@ -68,6 +69,7 @@ interface PendingDcrFlow {
   redirectUri: string;
   resource: string;         // RFC 8707 canonical resource URI
   requiredScopes: string[];
+  requestedScopes: string[];
   client: DcrClientCredentials;
   resolve: (out: { grant: OAuthGrant; client: DcrClientCredentials }) => void;
   reject: (err: Error) => void;
@@ -548,10 +550,13 @@ export async function startMcpDcrOAuth(
   entry: CatalogEntry,
   opts: { attemptId?: string } = {},
 ): Promise<{ grant: OAuthGrant; client: DcrClientCredentials }> {
-  if (!entry.transport_template || entry.transport_template.kind !== 'streamable-http') {
-    throw new Error('DCR flow only supports streamable-http transports');
-  }
-  return _startDcrOAuth(entry.id, entry.transport_template.url, entry.required_oauth_scopes || [], opts);
+  const template = entry.transport_template;
+  const mcpUrl = template?.kind === 'streamable-http' ? template.url
+    : template?.kind === 'stdio' ? entry.oauth_resource_url : undefined;
+  if (!mcpUrl) throw new Error('DCR flow requires a hosted MCP resource');
+  const optionalScopes = Object.values(entry.tool_policies || {}).flatMap(policy => policy.oauth_scopes || []);
+  return _startDcrOAuth(entry.id, mcpUrl, entry.required_oauth_scopes || [], opts, false,
+    entry.oauth_client_metadata, template?.kind === 'stdio', optionalScopes);
 }
 
 export async function startCustomMcpOAuth(
@@ -568,21 +573,53 @@ async function _startDcrOAuth(
   scopes: string[],
   opts: { attemptId?: string },
   storeLocally = false,
+  requireClientMetadata = false,
+  pinResource = false,
+  optionalScopes: string[] = [],
 ): Promise<{ grant: OAuthGrant; client: DcrClientCredentials }> {
   _cancelPending('superseded by a new DCR start');
   const generation = ++_startGeneration;
   log.info('DCR flow starting', { catalog_id: storeLocally ? 'custom' : id });
 
+  const base = accountApiBase().replace(/\/+$/, '');
+  const redirectUri = `${base}/connectors/oauth/dcr-callback`;
+  const metadataUrl = `${base}/connectors/oauth/client-metadata`;
+  if (requireClientMetadata) {
+    const url = new URL(metadataUrl);
+    if (url.protocol !== 'https:' || url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]') {
+      throw Object.assign(new Error('connector_unsupported'), { code: 'connector_unsupported' });
+    }
+    try {
+      const { response, body } = await _fetchDcrJson('OAuth client metadata', metadataUrl, {
+        headers: { Accept: 'application/json' }, redirect: 'error', cache: 'no-store',
+      });
+      const document = body as { client_id?: unknown; redirect_uris?: unknown; token_endpoint_auth_method?: unknown } | null;
+      if (!response.ok || document?.client_id !== metadataUrl || !Array.isArray(document.redirect_uris)
+        || !document.redirect_uris.includes(redirectUri) || document.token_endpoint_auth_method !== 'none') {
+        throw new Error('OAuth client metadata unavailable or invalid');
+      }
+    } catch (error) {
+      log.warn('OAuth client metadata preflight failed', { catalog_id: id, error: error instanceof Error ? error.name : 'Unknown' });
+      throw Object.assign(new Error('authorization_failed'), { code: 'authorization_failed' });
+    }
+    if (generation !== _startGeneration) throw Object.assign(new Error('Authorization superseded'), { code: 'user_cancelled' });
+  }
+
   // Discover endpoints.
-  const { meta, resource } = await _discoverAuthServer(mcpUrl, storeLocally);
-  if (storeLocally) _validateCustomOAuthEndpoints(mcpUrl, meta, resource);
-  if (storeLocally && meta.authorization_response_iss_parameter_supported && !meta.issuer) {
+  const strictEndpoints = storeLocally || requireClientMetadata || pinResource;
+  const { meta, resource } = await _discoverAuthServer(mcpUrl, strictEndpoints);
+  if (strictEndpoints) _validateCustomOAuthEndpoints(mcpUrl, meta, resource);
+  if (pinResource && (resource !== mcpUrl
+    || [meta.issuer, meta.authorization_endpoint, meta.token_endpoint, meta.registration_endpoint]
+      .some(endpoint => !endpoint || new URL(endpoint).origin !== new URL(mcpUrl).origin))) {
+    throw new Error('OAuth metadata does not match the configured MCP resource');
+  }
+  if (strictEndpoints && meta.authorization_response_iss_parameter_supported && !meta.issuer) {
     throw new Error('OAuth metadata missing issuer');
   }
-  const redirectUri = `${accountApiBase().replace(/\/+$/, '')}/connectors/oauth/dcr-callback`;
-  const metadataUrl = `${accountApiBase().replace(/\/+$/, '')}/connectors/oauth/client-metadata`;
-  const useMetadata = storeLocally && meta.client_id_metadata_document_supported === true
+  const useMetadata = strictEndpoints && meta.client_id_metadata_document_supported === true
     && metadataUrl.startsWith('https://');
+  if (requireClientMetadata && !useMetadata) throw new Error('provider requires a public HTTPS OAuth client metadata document');
   if (!useMetadata && !meta.registration_endpoint) throw new Error('provider does not support client metadata or DCR registration');
   const tokenEndpointAuthMethod = useMetadata ? 'none' : _chooseTokenAuthMethod(meta);
   log.info('DCR endpoints discovered', {
@@ -596,7 +633,7 @@ async function _startDcrOAuth(
   // Source and packaged builds both use the production HTTPS callback bridge.
   const registered = useMetadata
     ? { client_id: metadataUrl, token_endpoint_auth_method: 'none' as const }
-    : await _registerClient(meta.registration_endpoint!, redirectUri, tokenEndpointAuthMethod, storeLocally);
+    : await _registerClient(meta.registration_endpoint!, redirectUri, tokenEndpointAuthMethod, strictEndpoints);
   if (generation !== _startGeneration) throw Object.assign(new Error('Authorization superseded'), { code: 'user_cancelled' });
   log.info('DCR registration done', { catalog_id: storeLocally ? 'custom' : id });
 
@@ -627,7 +664,8 @@ async function _startDcrOAuth(
   authUrl.searchParams.set('code_challenge_method', 'S256');
   authUrl.searchParams.set('resource', resource);
   const requiredScopes = [...new Set(scopes)];
-  if (requiredScopes.length) authUrl.searchParams.set('scope', requiredScopes.join(' '));
+  const requestedScopes = [...new Set([...requiredScopes, ...optionalScopes])];
+  if (requestedScopes.length) authUrl.searchParams.set('scope', requestedScopes.join(' '));
 
   log.info('opening DCR authorize URL', { catalog_id: storeLocally ? 'custom' : id });
 
@@ -640,6 +678,7 @@ async function _startDcrOAuth(
       kind: 'dcr',
       catalogId: id,
       storeLocally,
+      strictEndpoints,
       ...(meta.issuer ? { issuer: meta.issuer } : {}),
       issuerRequired: meta.authorization_response_iss_parameter_supported === true,
       ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
@@ -648,6 +687,7 @@ async function _startDcrOAuth(
       redirectUri,
       resource,
       requiredScopes,
+      requestedScopes,
       client: dcrClient,
       resolve,
       reject,
@@ -760,7 +800,7 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
     });
     const { response: res, body: rawBody } = await _fetchDcrJson('DCR token exchange', pending.client.token_endpoint, {
       method: 'POST',
-      ...(pending.storeLocally ? { redirect: 'error' as const } : {}),
+      ...(pending.strictEndpoints ? { redirect: 'error' as const } : {}),
       headers: tokenReq.headers,
       body: tokenReq.body.toString(),
     });
@@ -777,7 +817,7 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
     if (_pending !== pending) return;
     if (!tokens.access_token) throw new Error('token response missing access_token');
     // RFC 6749 permits omission when the granted scope equals the requested scope.
-    const scopes = tokens.scope === undefined ? pending.requiredScopes : tokens.scope.split(/[\s,]+/).filter(Boolean);
+    const scopes = tokens.scope === undefined ? pending.requestedScopes : tokens.scope.split(/[\s,]+/).filter(Boolean);
     if (pending.requiredScopes.some(scope => !scopes.includes(scope))) {
       _pending = null;
       clearTimeout(pending.timer);

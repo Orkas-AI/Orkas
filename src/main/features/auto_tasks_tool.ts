@@ -6,6 +6,7 @@ import { projectExists } from './projects';
 import { taskSummaryPage } from './task_query';
 import { createLogger } from '../logger';
 import { logErrorSummary } from '../util/log-redact';
+import { limitNameDisplayText, NAME_DISPLAY_MAX_UNITS } from '../util/name-limit';
 
 const log = createLogger('auto-tasks-tool');
 
@@ -64,6 +65,10 @@ export function createAutoTasksTool(opts: {
       if (action !== 'list' && action !== 'create' && !taskId) return fail('task_id is required; list automations to find it');
       if (action === 'create' && (!data.content?.trim() || !data.schedule)) return fail('create requires content and schedule');
       if (action === 'update' && !EDIT_FIELDS.some((key) => data[key] !== undefined)) return fail('update requires at least one changed field');
+      const title = data.title?.trim();
+      if (title && limitNameDisplayText(title) !== title) {
+        return fail(`Shorten the title to at most ${NAME_DISPLAY_MAX_UNITS} display units.`);
+      }
       try {
         if (opts.projectId && !await projectExists(opts.userId, opts.projectId)) return fail('project_not_found');
         if (action === 'list') {

@@ -457,3 +457,227 @@ describe('marketplace install error display', () => {
   });
 
 });
+
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function marketplaceSearchHarness(tab: 'agent' | 'skill' | 'oss') {
+  const ctx = loadMarketplaceRenderer();
+  const body = { innerHTML: '', querySelectorAll: (_selector: string): unknown[] => [], querySelector: () => null };
+  const categories = { innerHTML: '', querySelectorAll: () => [] };
+  const search = { value: '', focus: () => {}, setAttribute: () => {} };
+  const button = { disabled: false };
+  const elements = new Map<string, unknown>([
+    ['[data-mp-body]', body],
+    ['[data-mp-categories]', categories],
+    ['[data-mp-search]', search],
+    ['[data-mp-search-btn]', button],
+  ]);
+  ctx.document.activeElement = search;
+  ctx.document.getElementById = (id: string) => id === 'panel-marketplace' ? {
+    classList: { contains: () => true, toggle: () => {} },
+    querySelector: (selector: string) => elements.get(selector) || null,
+    querySelectorAll: () => [],
+  } : null;
+  ctx.getLang = () => 'en';
+  ctx.escapeHtml = (value: unknown) => String(value ?? '');
+  ctx.pickDesc = () => '';
+  ctx.renderAvatarHtml = () => '';
+  ctx.uiIconHtml = () => '';
+  ctx.loadOssInstalled = async () => new Set();
+  vm.runInContext(`
+    _mpState = {
+      view: 'grid', tab: '${tab}', category: '', status: '', q: '', categories: [],
+      agents: [], skills: [], installing: new Set(),
+      installedAgentIds: new Set(), installedSkillIds: new Set(),
+      installedAgentMeta: new Map(), installedSkillMeta: new Map(),
+      ossProjects: [], ossCategories: [], ossQ: '',
+    };
+  `, ctx);
+  return { ctx, body, search, button };
+}
+
+const emptyListings = { list: [], total: 0 };
+const matchingSkill = { list: [{ id: 'flat-skill', name: 'Flat Skill' }], total: 1 };
+const settleSearch = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+describe('marketplace search results', () => {
+  it.each([
+    { tab: 'agent', listChannel: 'marketplace.listAgents', name: 'Flat Agent' },
+    { tab: 'skill', listChannel: 'marketplace.listSkills', name: 'Flat Skill' },
+  ] as const)('keeps the $tab search loading after an older refresh completes', async ({ tab, listChannel, name }) => {
+    const { ctx, body, search, button } = marketplaceSearchHarness(tab);
+    const background = deferred<typeof emptyListings>();
+    const results = deferred<typeof matchingSkill>();
+    ctx.window.orkas.invoke = async (channel: string, args?: { q: string | null }) => {
+      if (channel !== listChannel) return emptyListings;
+      return args?.q === 'flat' ? results.promise : background.promise;
+    };
+
+    ctx.refreshMarketplaceIfActive();
+    search.value = 'flat';
+    ctx._mpRunSearch();
+    background.resolve(emptyListings);
+    await settleSearch();
+
+    expect(button.disabled).toBe(true);
+    expect(body.innerHTML).toContain('marketplace.list_loading');
+    expect(body.innerHTML).not.toContain('marketplace.empty');
+
+    results.resolve({ list: [{ id: `flat-${tab}`, name }], total: 1 });
+    await settleSearch();
+    expect(body.innerHTML).toContain(name);
+    expect(button.disabled).toBe(false);
+  });
+
+  it('ignores a superseded search after clearing the query and showing the unfiltered list', async () => {
+    const { ctx, body, search, button } = marketplaceSearchHarness('skill');
+    const previous = deferred<typeof emptyListings>();
+    const unfiltered = deferred<typeof matchingSkill>();
+    ctx.window.orkas.invoke = async (channel: string, args?: { q: string | null }) => {
+      if (channel !== 'marketplace.listSkills') return emptyListings;
+      return args?.q ? previous.promise : unfiltered.promise;
+    };
+
+    search.value = 'no matches';
+    ctx._mpRunSearch();
+    ctx._mpClearSearch();
+    unfiltered.resolve(matchingSkill);
+    await settleSearch();
+    expect(search.value).toBe('');
+    expect(body.innerHTML).toContain('Flat Skill');
+    expect(button.disabled).toBe(false);
+
+    previous.resolve(emptyListings);
+    await settleSearch();
+    expect(body.innerHTML).toContain('Flat Skill');
+    expect(body.innerHTML).not.toContain('marketplace.empty');
+  });
+
+  it('keeps cached matches visible and paginates after the refreshed first page', async () => {
+    const { ctx, body, search } = marketplaceSearchHarness('skill');
+    const firstPage = {
+      list: Array.from({ length: 50 }, (_, index) => ({ id: `flat-${index}`, name: `Flat ${index}` })),
+      total: 51,
+    };
+    const refreshed = deferred<typeof firstPage>();
+    const loadSkillPage = async (channel: string, args?: { page: number }) => {
+      if (channel !== 'marketplace.listSkills') return emptyListings;
+      return args?.page === 1 ? refreshed.promise : matchingSkill;
+    };
+    ctx.window.orkas.invoke = async (channel: string) => (
+      channel === 'marketplace.listSkills' ? firstPage : emptyListings
+    );
+    search.value = 'flat';
+    ctx._mpRunSearch();
+    await settleSearch();
+
+    ctx.window.orkas.invoke = loadSkillPage;
+    ctx._mpRunSearch();
+    expect(body.innerHTML).toContain('Flat 49');
+    await ctx._mpLoadMoreCurrentKind();
+    expect(body.innerHTML).not.toContain('Flat Skill');
+
+    refreshed.resolve(firstPage);
+    await settleSearch();
+    await ctx._mpLoadMoreCurrentKind();
+    expect(body.innerHTML).toContain('Flat 49');
+    expect(body.innerHTML).toContain('Flat Skill');
+  });
+
+  it('shows a load failure on the active tab and allows retrying to a confirmed empty result', async () => {
+    const { ctx, body, search, button } = marketplaceSearchHarness('skill');
+    const failedSearch = deferred<typeof emptyListings>();
+    ctx.window.orkas.invoke = async (channel: string) => {
+      if (channel === 'marketplace.listAgents') return matchingSkill;
+      if (channel === 'marketplace.listSkills') return failedSearch.promise;
+      return emptyListings;
+    };
+    search.value = 'flat';
+    ctx._mpRunSearch();
+    await settleSearch();
+    failedSearch.reject(new Error('Fixture unavailable'));
+    await settleSearch();
+    expect(button.disabled).toBe(false);
+    expect(body.innerHTML).toContain('marketplace.load_failed');
+    expect(body.innerHTML).not.toContain('marketplace.empty');
+
+    ctx.window.orkas.invoke = async () => emptyListings;
+    ctx._mpRunSearch();
+    await settleSearch();
+    expect(body.innerHTML).toContain('marketplace.empty');
+    expect(body.innerHTML).not.toContain('marketplace.load_failed');
+  });
+
+  it('shows loading when retrying an empty open-source search, even during a background refresh', async () => {
+    const { ctx, body, search, button } = marketplaceSearchHarness('oss');
+    const empty = { projects: [], categories: [] };
+    ctx.loadOssCatalog = async () => empty;
+    search.value = 'flat';
+    ctx._mpRunSearch();
+    await settleSearch();
+    expect(body.innerHTML).toContain('marketplace.empty');
+
+    const results = deferred<typeof empty>();
+    ctx.loadOssCatalog = ({ force }: { force: boolean }) => force ? results.promise : Promise.resolve(empty);
+    ctx._mpRunSearch();
+    ctx.refreshMarketplaceIfActive();
+    await settleSearch();
+    expect(body.innerHTML).toContain('marketplace.list_loading');
+    expect(body.innerHTML).not.toContain('marketplace.empty');
+    expect(button.disabled).toBe(true);
+
+    results.resolve(empty);
+    await settleSearch();
+    expect(body.innerHTML).toContain('marketplace.empty');
+    expect(button.disabled).toBe(false);
+  });
+
+  it.each(['bundled catalog', 'saved cache'])('waits for open-source search results after filtering an empty %s', async (source) => {
+    const { ctx, body, search } = marketplaceSearchHarness('oss');
+    ctx.createLogger = () => ({ warn() {} });
+    ctx.pickLocalizedName = (category: { name_en: string }) => category.name_en;
+    const ossSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/oss.js'), 'utf8');
+    vm.runInContext(ossSource, ctx, { filename: 'oss.js' });
+
+    const category = { code: 'office', name_en: 'Office' };
+    const project = { id: 'flat-office', name: 'Flat Office', category: 'office', repo: 'example/flat-office' };
+    const match = { source: 'server', list: [project], categories: [category] };
+    const remote = deferred<typeof match>();
+    const key = ctx.ossCatalogCacheKey({ category: 'office', q: 'flat', size: 100 });
+    ctx.window.orkas.invoke = async (channel: string, args?: { local_only?: boolean; category?: string }) => {
+      if (channel === 'marketplace.getListingsCache') {
+        return { entries: source === 'saved cache' ? { [key]: { items: [], categories: [category], ts: Date.now() } } : {} };
+      }
+      if (channel !== 'marketplace.listProjects') return {};
+      if (args?.local_only) return { source: 'bundled', list: [], categories: [category] };
+      return args?.category === 'office' ? remote.promise : match;
+    };
+    let selectOffice!: () => void;
+    body.querySelectorAll = (selector?: string) => selector === '[data-oss-cat]' ? [{
+      dataset: { ossCat: 'office' },
+      addEventListener: (_event: string, listener: () => void) => { selectOffice = listener; },
+    }] : [];
+
+    search.value = 'flat';
+    ctx._mpRunSearch();
+    await settleSearch();
+    expect(body.innerHTML).toContain('Flat Office');
+
+    selectOffice();
+    await settleSearch();
+    expect(body.innerHTML).toContain('marketplace.list_loading');
+    expect(body.innerHTML).not.toContain('marketplace.empty');
+
+    remote.resolve(match);
+    await settleSearch();
+    expect(body.innerHTML).toContain('Flat Office');
+  });
+});

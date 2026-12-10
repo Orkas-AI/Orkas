@@ -62,7 +62,13 @@ test('website permission stays with its tab, grants only its trusted answer, and
     await page.keyboard.press('Escape');
     await expect(prompt).toBeHidden();
     await expect.poll(() => run('window.permissionResult')).toBe('denied');
-    await page.locator('[data-act="permissions"]').click();
+    // 2026-11-28 redesign: the reset lives in More and confirms itself.
+    const resetSite = async () => {
+      await page.locator('.web-assist-shell [data-act="more"]').click();
+      await page.locator('.context-menu-item', { hasText: '重置此网站的权限' }).click();
+      await expect(page.locator('.ui-toast', { hasText: '已重置此网站的权限' }).last()).toBeVisible();
+    };
+    await resetSite();
     await run('window.permissionResult="pending"; void Notification.requestPermission().then(result => window.permissionResult=result); true');
     await expect(prompt).toBeVisible();
     await prompt.locator('[data-act="allow-permission"]').click();
@@ -74,7 +80,7 @@ test('website permission stays with its tab, grants only its trusted answer, and
     }, contentsId)).toBe(true);
     expect(await orkas.electronApp!.evaluate(() => (globalThis as any).nativeConsentCalls)).toBe(0);
     expect((await orkas.invoke<any>('webAssist.state')).state.tabs.some((tab: any) => tab.tab_id === otherId)).toBe(true);
-    await page.locator('[data-act="permissions"]').click();
+    await resetSite();
     await run('void Notification.requestPermission(); true');
     await expect(prompt).toBeVisible();
     const stale = (await orkas.invoke<any>('webAssist.state')).state.tabs.find((tab: any) => tab.tab_id === tabId).permission_request;

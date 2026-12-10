@@ -15,6 +15,8 @@ import { logErrorSummary } from '../../util/log-redact.js';
 import { killProcessTree, LineSplitter, spawnCli, stripAnsi } from './backends/base.js';
 import { CLAUDE_BARE_MIN_VERSION, cliVersionAtLeast } from './version.js';
 import { codexNativeModelMinimum, compatibleCodexModels, compatibleCodexDefault } from './compatibility.js';
+import { hermesProfileArgs, parseHermesProfiles, type HermesProfileList } from './hermes-profile.js';
+import { openclawProfileArgs } from './backends/openclaw-bridge.js';
 import {
   localCliPermissionPolicies,
   type LocalCliEntry,
@@ -93,6 +95,9 @@ export interface LocalCliRuntimeOptions {
   can_select_permission: boolean;
   /** Sole non-inherited policy for adapters that cannot pause for approval. */
   fixed_permission_policy: LocalCliPermissionPolicy | null;
+  hermes_profile?: string;
+  /** Null means the inventory could not be verified. */
+  hermes_profiles?: HermesProfileList | null;
 }
 
 type CaptureResult = { ok: boolean; stdout: string; stderr: string };
@@ -623,6 +628,11 @@ function baseOptions(cli: LocalCliType): LocalCliRuntimeOptions {
 
 async function discover(entry: LocalCliEntry, cwd: string, force: boolean, customArgs: readonly string[]): Promise<LocalCliRuntimeOptions> {
   const out = baseOptions(entry.type);
+  const profileArgs = entry.type === 'hermes' ? hermesProfileArgs(customArgs) : [];
+  if (entry.type === 'hermes') {
+    out.hermes_profile = profileArgs[1] || '';
+    out.hermes_profiles = null;
+  }
   if (!entry.available || !entry.path) return out;
   if (entry.type === 'claude') {
     const help = await cliHelp(entry, cwd, force);
@@ -671,10 +681,11 @@ async function discover(entry: LocalCliEntry, cwd: string, force: boolean, custo
     return out;
   }
   if (entry.type === 'openclaw') {
+    const profile = openclawProfileArgs(customArgs);
     const [status, list, help] = await Promise.all([
-      captureCli(entry, ['models', 'status', '--json'], cwd),
-      captureCli(entry, ['models', 'list', '--json'], cwd),
-      captureCli(entry, ['agent', '--help'], cwd),
+      captureCli(entry, [...profile, 'models', 'status', '--json'], cwd),
+      captureCli(entry, [...profile, 'models', 'list', '--json'], cwd),
+      captureCli(entry, [...profile, 'agent', '--help'], cwd),
     ]);
     const mapped = mapOpenclawModels(status.stdout + status.stderr, list.stdout + list.stderr);
     Object.assign(out, mapped);
@@ -704,8 +715,12 @@ async function discover(entry: LocalCliEntry, cwd: string, force: boolean, custo
     return out;
   }
   if (entry.type !== 'hermes') return { ...out, status: 'partial' };
-  const status = await captureCli(entry, ['status'], cwd);
-  const model = parseHermesDefaultModel(status.stdout + status.stderr);
+  const [status, profiles] = await Promise.all([
+    captureCli(entry, [...profileArgs, 'status'], cwd),
+    captureCli(entry, ['profile', 'list'], cwd),
+  ]);
+  if (profiles.ok) out.hermes_profiles = parseHermesProfiles(profiles.stdout);
+  const model = status.ok ? parseHermesDefaultModel(status.stdout + status.stderr) : null;
   out.status = status.ok ? 'ready' : 'partial';
   out.default_model = model;
   out.models = model ? [{ id: model, label: model, is_default: true }] : [];

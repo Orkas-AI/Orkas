@@ -179,20 +179,37 @@ describe('runner › todo_tasks owner resolution', () => {
 
   it('an unknown owner is rejected with the valid-owner list (fail closed)', async () => {
     const { pid, projectTasks } = await setupHandler();
-
     const r = await captured.handler.create({ title: 'Orphan work', owner: 'Nonexistent' });
     expect(r.ok).toBe(false);
     expect(String(r.error)).toContain('Nonexistent');
     expect(String(r.error)).toContain(BOUND_NAME); // lists the valid owners
+    // A name that is no Agent in this account gets no "add it" path.
+    expect(r.hint).toBeUndefined();
+    expect(String(r.error)).toMatch(/^unknown owner "Nonexistent"/);
     expect(await projectTasks.listTasks(TEST_UID, pid)).toHaveLength(0);
   }, 30_000);
 
   it('an existing but UNBOUND agent is rejected as owner', async () => {
     const { pid, projectTasks } = await setupHandler();
-
     const r = await captured.handler.create({ title: 'Cross-project work', owner: UNBOUND_NAME });
     expect(r.ok).toBe(false);
+    // 2026-11-10 trace: a bare refusal led Commander to ask the user to add the
+    // Agents as project participants (an invitation). Name the real add path.
+    expect(r.hint).toMatch(/^This Agent is not added to this Project\./);
+    // The refusal leads with the fact (a live rerun read "unknown owner" as "no such Agent").
+    expect(String(r.error)).toMatch(/^owner "Reviewer" is an existing Agent that is not added to this Project yet/);
+    expect(String(r.error)).not.toContain('unknown owner');
+    expect(String(r.error)).toContain(BOUND_NAME);
+    expect(r.hint).toContain('project_setup action add_agents');
+    // Live reruns added Agents only after loading the deferred tool; the group comes from the catalog.
+    const { getToolCatalogEntry } = await import('../../../../src/main/model/core-agent/tool-catalog');
+    const group = getToolCatalogEntry('project_setup')?.loadGroups?.[0];
+    expect(group).toBeTruthy();
+    expect(r.hint).toContain(`call tool_load with group "${group}" first`);
     expect(await projectTasks.listTasks(TEST_UID, pid)).toHaveLength(0);
+
+    const byId = await captured.handler.create({ title: 'Cross-project work', owner: UNBOUND_ID });
+    expect(byId).toMatchObject({ ok: false, hint: r.hint });
   }, 30_000);
 
   it('update with an owner name also resolves to the bound id; unknown update owner is rejected', async () => {
@@ -209,6 +226,10 @@ describe('runner › todo_tasks owner resolution', () => {
 
     const rejected = await captured.handler.update(tid, { owner: 'Nobody' });
     expect(rejected.ok).toBe(false);
+    expect(rejected.hint).toBeUndefined();
+    const unbound = await captured.handler.update(tid, { owner: UNBOUND_NAME });
+    expect(unbound.ok).toBe(false);
+    expect(unbound.hint).toContain('project_setup action add_agents');
     // Owner unchanged after the rejected update.
     const after = await projectTasks.listTasks(TEST_UID, pid);
     expect(after[0].owner_agent_id).toBe(BOUND_ID);

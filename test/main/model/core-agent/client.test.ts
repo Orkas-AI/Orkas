@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { getEventListeners } from 'node:events';
+import { promiseHooks } from 'node:v8';
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
@@ -107,17 +109,26 @@ describe('core-agent client skill sandbox env', () => {
   it('stops waiting for a wedged event stream when the abort signal fires', async () => {
     const client = await import('../../../../src/main/model/core-agent/client');
     const controller = new AbortController();
+    let rejectLateRead!: (error: Error) => void;
+    const wedgedRead = new Promise<never>((_resolve, reject) => { rejectLateRead = reject; });
+    const source = {
+      [Symbol.asyncIterator]() { return this; },
+      next: vi.fn()
+        .mockResolvedValueOnce({ value: { type: 'delta', text: 'started' }, done: false })
+        .mockReturnValueOnce(wedgedRead),
+      return: vi.fn().mockResolvedValue({ done: true }),
+    };
 
-    async function* stuckStream() {
-      yield { type: 'delta', text: 'started' };
-      await new Promise(() => { /* never resolves */ });
-    }
-
-    const iterator = client.stopStreamOnAbort(stuckStream(), controller.signal, 'test')[Symbol.asyncIterator]();
+    const iterator = client.stopStreamOnAbort(source, controller.signal, 'test');
     expect(await iterator.next()).toEqual({ value: { type: 'delta', text: 'started' }, done: false });
     const pending = iterator.next();
     controller.abort();
     await expect(pending).resolves.toEqual({ value: undefined, done: true });
+    expect(source.return).toHaveBeenCalledOnce();
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+
+    rejectLateRead(new Error('late upstream disconnect'));
+    await new Promise<void>(resolve => setImmediate(resolve));
   });
 
   it('flushes pending mapped state before stopping an aborted stream', async () => {
@@ -144,6 +155,71 @@ describe('core-agent client skill sandbox env', () => {
     controller.abort();
     await expect(pending).resolves.toEqual({ value: flushed, done: false });
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
+  });
+
+  it('forwards a long stream in order with bounded waiters on unresolved promises', async () => {
+    const client = await import('../../../../src/main/model/core-agent/client');
+    const controller = new AbortController();
+    const expected = Array.from({ length: 2048 }, (_, index) => index);
+    const source = { async *[Symbol.asyncIterator]() { yield* expected; } };
+    const unsettled = new WeakMap<Promise<unknown>, number>();
+    let peakWaiters = 0;
+    const stopTracing = promiseHooks.createHook({
+      init(promise, parent) {
+        if (parent) {
+          const waiters = unsettled.get(parent);
+          if (waiters !== undefined) {
+            unsettled.set(parent, waiters + 1);
+            peakWaiters = Math.max(peakWaiters, waiters + 1);
+          }
+        }
+        unsettled.set(promise, 0);
+      },
+      settled(promise) {
+        unsettled.delete(promise);
+      },
+    });
+    const received: number[] = [];
+    try {
+      for await (const value of client.stopStreamOnAbort(source, controller.signal)) received.push(value);
+    } finally {
+      stopTracing();
+    }
+
+    expect(received).toEqual(expected);
+    expect(peakWaiters).toBeLessThan(32);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it.each([false, true])('does not pull another event after stop (already started: %s)', async started => {
+    const client = await import('../../../../src/main/model/core-agent/client');
+    const controller = new AbortController();
+    const source = {
+      [Symbol.asyncIterator]() { return this; },
+      next: vi.fn().mockResolvedValue({ done: false, value: 'received' }),
+      return: vi.fn().mockResolvedValue({ done: true }),
+    };
+    const iterator = client.stopStreamOnAbort<string>(source, controller.signal, 'test', () => started ? 'buffered' : null);
+    if (started) expect(await iterator.next()).toEqual({ value: 'received', done: false });
+
+    controller.abort();
+    if (started) expect(await iterator.next()).toEqual({ value: 'buffered', done: false });
+    expect(await iterator.next()).toEqual({ value: undefined, done: true });
+    expect(source.next).toHaveBeenCalledTimes(started ? 1 : 0);
+    expect(source.return).toHaveBeenCalledOnce();
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('propagates a live upstream failure and releases the abort listener', async () => {
+    const client = await import('../../../../src/main/model/core-agent/client');
+    const controller = new AbortController();
+    const error = new Error('upstream disconnect');
+    const source = { async *[Symbol.asyncIterator]() { yield 'received'; throw error; } };
+    const iterator = client.stopStreamOnAbort(source, controller.signal);
+
+    expect(await iterator.next()).toEqual({ value: 'received', done: false });
+    await expect(iterator.next()).rejects.toBe(error);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 
   it('keeps a non-overlapping live timing snapshot when a run aborts before done metadata', async () => {
@@ -595,14 +671,25 @@ describe('core-agent client skill sandbox env', () => {
     client.recordModelRawEventForLog(stats, {
       type: 'context_status',
       phase: 'active_process_compaction_failed',
-      data: { disabledReason: 'unsupported_reasoning_parameter', error: 'private provider body' },
+      data: { disabledReason: 'unsupported_reasoning_parameter', error: 'private provider body', failureKind: 'summary_truncated' },
     }, 1020);
+    for (const failureKind of ['idle_timeout', 'summary_truncated', undefined, 'Private /Users/someone path']) {
+      client.recordModelRawEventForLog(stats, {
+        type: 'context_status', phase: 'active_process_compaction_failed', data: { failureKind },
+      }, 1025);
+    }
+    // Other context events carry no compaction failure.
+    client.recordModelRawEventForLog(stats, {
+      type: 'context_status', phase: 'overflow_recovery', data: { result: 'retried', failureKind: 'other' },
+    }, 1026);
     const summary = client.summarizeModelRunForLog(stats, 1030);
     expect(summary).toMatchObject({
       compactionCount: 0,
       compactionAttemptCount: 1,
-      compactionFailureCount: 1,
+      compactionFailureCount: 5,
+      compactionFailureKinds: ['summary_truncated', 'idle_timeout'],
     });
+    expect(JSON.stringify(summary)).not.toContain('someone');
     expect(JSON.stringify(summary)).not.toContain('private provider body');
   });
 

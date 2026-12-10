@@ -53,6 +53,7 @@ vi.mock('../../../../src/main/features/connectors/action_confirm', async (import
 
 const browserHost = vi.hoisted(() => ({
   openModelWebAssist: vi.fn(async (..._args: any[]): Promise<Record<string, unknown>> => ({ ok: true })),
+  setModelWebAssistPageSize: vi.fn((..._args: any[]): Record<string, unknown> => ({ ok: true })),
 }));
 vi.mock('../../../../src/main/features/web_assist', () => browserHost);
 
@@ -144,6 +145,7 @@ afterEach(async () => {
 
 async function startTestBridge(opts: {
   projectId?: string;
+  automaticTodoTarget?: import('../../../../src/main/features/project_task_record').AutomaticTodoTarget;
   workingDir?: string;
   onOutputsPublished?: (paths: string[]) => string[];
   signal?: AbortSignal;
@@ -167,6 +169,7 @@ async function startTestBridge(opts: {
     permissionPolicy: opts.permissionPolicy || 'ask',
     currentMessageId: 'current-message',
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
+    automaticTodoTarget: opts.automaticTodoTarget,
     workingDir: opts.workingDir,
     onOutputsPublished: opts.onOutputsPublished,
     signal: opts.signal,
@@ -221,6 +224,16 @@ async function seedCurrentConversation(): Promise<void> {
       to: ['a1'],
       text: 'PRIVATE_DISPATCH_TEXT',
       dispatch: true,
+    },
+    {
+      id: 'prior-runtime',
+      ts: '2026-07-30T01:01:30.000Z',
+      from: 'commander',
+      to: ['user'],
+      text: 'Earlier completed task',
+      process: [{ type: 'event', event: { stream: 'runtime', data: {
+        phase: 'end', duration_ms: 9000, provider_ms: 7000, tool_ms: 2000, hidden: 'PRIVATE_RUNTIME_DETAIL',
+      } } }],
     },
     {
       id: 'current-message',
@@ -481,26 +494,32 @@ describe('local_agents/bridge › auth + skills', () => {
   it.each(['account-switch', 'stopped-run'] as const)('rejects memory reads and writes after %s without changing either account', async (change) => {
     const memory = await import('../../../../src/main/features/memory');
     const users = await import('../../../../src/main/features/users');
+    const projects = await import('../../../../src/main/features/projects');
+    const created = await projects.createProject(TEST_UID, 'Memory boundary');
+    if (!created.ok) throw new Error('fixture failed');
+    const pid = created.project.project_id;
     memory.addEntry(TEST_UID, 'user', 'Original preference');
     memory.addEntry('other-account', 'user', 'Other preference');
-    memory.addAgentEntry(TEST_UID, 'a1', 'Original lesson');
+    memory.addEntry(TEST_UID, { project: pid }, 'Original decision');
     const controller = new AbortController();
-    const bridge = await startTestBridge({ signal: controller.signal });
+    const bridge = await startTestBridge({ signal: controller.signal, projectId: pid });
     const call = async (params: Record<string, unknown>) => (await rpcOnce(bridge.socketPath, { id: 1, token: bridge.token, method: 'memory.agent', params })).reply as any;
     try {
-      expect((await call({ action: 'list', target: 'user' })).result.entries).toEqual(['Original preference']);
+      expect((await call({ action: 'list', target: 'user' })).result.entries.map((e: any) => e.summary)).toEqual(['Original preference']);
+      const revision = memory.listEntries(TEST_UID, { project: pid }).revision;
       if (change === 'account-switch') users.activateUser('other-account');
       else controller.abort();
-      for (const params of [{ action: 'list', target: 'user' }, { action: 'list', target: 'shared' }, { action: 'add', target: 'agent', content: 'late write' },
-        { action: 'batch', operations: [{ action: 'remove', old_text: 'Original lesson' }], expected_revision: memory.listAgentEntries(TEST_UID, 'a1').revision }]) {
+      for (const params of [{ action: 'list', target: 'user' }, { action: 'search', target: 'user', query: 'preference' },
+        { action: 'add', target: 'project', content: 'late write' },
+        { action: 'batch', target: 'project', operations: [{ action: 'remove', old_text: 'Original decision' }], expected_revision: revision }]) {
         const reply = await call(params);
         expect(reply.ok).toBe(false);
         expect(JSON.stringify(reply)).not.toContain('preference');
       }
       expect(memory.listEntries(TEST_UID, 'user').entries).toEqual(['Original preference']);
       expect(memory.listEntries('other-account', 'user').entries).toEqual(['Other preference']);
-      expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual(['Original lesson']);
-      expect(memory.listAgentEntries('other-account', 'a1').entries).toEqual([]);
+      expect(memory.listEntries(TEST_UID, { project: pid }).entries).toEqual(['Original decision']);
+      expect(memory.listEntries('other-account', { project: pid }).entries).toEqual([]);
     } finally { users.activateUser(TEST_UID); await bridge.close(); }
   });
 
@@ -521,14 +540,19 @@ describe('local_agents/bridge › auth + skills', () => {
     })).reply as any;
     try {
       const receipt = (await publish(['report.txt', 'unknown.txt'])).result;
-      expect(receipt).toMatchObject({ published: 1, requested: 2, outputs: [{ path: output }] });
+      expect(receipt).toMatchObject({ evidence_scope: 'turn_output_selection', selection_complete: false,
+        published: 1, requested: 2, outputs: [{ path: output }] });
       expect(receipt.outputs).toHaveLength(1);
       expect(decodeURIComponent(new URL(receipt.outputs[0].url).pathname).replace(/^\/(?=[A-Za-z]:\/)/, '')).toBe(output.replace(/\\/g, '/'));
       expect((await publish(['../secret'])).ok).toBe(false);
-      expect((await publish([])).result).toEqual({ published: 0, requested: 0, outputs: [] });
+      expect(await publish(['unknown.txt'])).toMatchObject({ ok: true, result: {
+        published: 0, requested: 1, outputs: [], status: 'incomplete', next_action: expect.stringMatching(/check.*paths/i),
+      } });
+      expect((await publish([])).result).toMatchObject({ evidence_scope: 'turn_output_selection',
+        selection_complete: true, published: 0, requested: 0, outputs: [] });
       controller.abort();
       expect((await publish(['report.txt'])).ok).toBe(false);
-      expect(selected).toEqual([[output], []]);
+      expect(selected).toEqual([[output], [], []]);
       expect(fs.readFileSync(output, 'utf8')).toBe('report');
     } finally { await bridge.close(); }
   });
@@ -630,6 +654,36 @@ describe('local_agents/bridge › auth + skills', () => {
       });
       expect((denied.reply as any)).toMatchObject({ ok: true, result: { tasks: [] } });
     } finally { await unbound.close(); }
+  });
+
+  it('allows a CLI auto-advance run to submit its to-do for review without completing it', async () => {
+    const projects = await import('../../../../src/main/features/projects');
+    const tasks = await import('../../../../src/main/features/project_tasks');
+    const project = await projects.createProject(TEST_UID, 'Delivery');
+    if (!project.ok) throw new Error('project fixture failed');
+    const pid = project.project.project_id;
+    const target = await tasks.createTask(TEST_UID, pid, { content: 'Check the delivery', status: 'progress' });
+    const other = await tasks.createTask(TEST_UID, pid, { content: 'Independent work', status: 'review' });
+    if (!target.ok || !other.ok) throw new Error('to-do fixture failed');
+    const taskId = target.task.id;
+    const bridge = await startTestBridge({ projectId: pid, automaticTodoTarget: { project_id: pid, task_id: taskId } });
+    let id = 0;
+    const call = async (params: Record<string, unknown>) => (await rpcOnce(bridge.socketPath, {
+      id: ++id, token: bridge.token, method: 'todo_tasks', params,
+    })).reply;
+    try {
+      expect(await call({ action: 'update', task_id: taskId, status: 'review', note: 'Ready for review' }))
+        .toMatchObject({ ok: true });
+      for (const change of [{ action: 'complete' }, { action: 'update', status: 'done' }]) {
+        expect(await call({ ...change, task_id: taskId, note: 'Overwrite the review note' }))
+          .toMatchObject({ ok: false, error: expect.stringMatching(/submit.*review/i) });
+      }
+      expect(await tasks.getTask(TEST_UID, pid, taskId)).toMatchObject({ status: 'review', note: 'Ready for review' });
+      expect(await call({ action: 'complete', task_id: other.task.id })).toMatchObject({ ok: true });
+      expect(await tasks.getTask(TEST_UID, pid, other.task.id)).toMatchObject({ status: 'done' });
+      expect(await tasks.decideReview(TEST_UID, pid, taskId, 'approved')).toMatchObject({ ok: true });
+      expect(await tasks.getTask(TEST_UID, pid, taskId)).toMatchObject({ status: 'done' });
+    } finally { await bridge.close(); }
   });
 
   it('returns the same host execution facts to native Agents and the CLI without treating progress or a shared conversation as activity', async () => {
@@ -909,16 +963,23 @@ describe('local_agents/bridge › auth + skills', () => {
     fs.writeFileSync(path.join(workingDir, 'report.md'), 'First deliverable');
     const bridge = await startTestBridge({ cli, projectId: pid, workingDir });
     let id = 0;
-    const call = async (method: string, params: Record<string, unknown>) => (await rpcOnce(bridge.socketPath, {
-      id: ++id, token: bridge.token, method, params,
-    })).reply as any;
+    const call = async (method: string, params: Record<string, unknown>) => {
+      const { reply } = await rpcOnce(bridge.socketPath, { id: ++id, token: bridge.token, method, params });
+      return reply as any;
+    };
     try {
       expect(bridge.capabilities).toContain('project.context.write');
-      expect((await call('project_instructions', { instructions: 'New rule.' })).result.ok).toBe(true);
-      expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'New rule.' });
+      expect((await call('project_instructions', { old_text: 'Original rule.', new_text: 'New rule.' })).result.ok).toBe(true);
+      expect((await call('project_instructions', { new_text: 'Added rule.' })).result.ok).toBe(true);
+      expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'New rule.\nAdded rule.' });
       await projects.writeProjectInstructions(TEST_UID, pid, 'User changed it.');
-      expect((await call('project_instructions', { instructions: 'Old overwrite.' })).result)
-        .toMatchObject({ ok: false, error: 'conflict' });
+      expect((await call('project_instructions', { old_text: 'New rule.', new_text: 'Old edit.' })).result)
+        .toMatchObject({ ok: false, error: 'old_text_not_found', current: 'User changed it.' });
+      // The retired whole-file field and an empty append are refused before any write.
+      for (const params of [{ instructions: 'Old overwrite.' }, { new_text: '' }]) {
+        expect((await call('project_instructions', params)).ok).toBe(false);
+      }
+      expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'User changed it.' });
       expect((await call('memory.agent', { action: 'add', target: 'project', content: 'Stable decision.' })).result.ok).toBe(true);
       expect((await call('memory.agent', { action: 'replace', target: 'project', old_text: 'Stable decision.', content: 'Corrected decision.' })).result.ok).toBe(true);
       expect(memory.listEntries(TEST_UID, { project: pid }).entries).toEqual(['Corrected decision.']);
@@ -926,14 +987,14 @@ describe('local_agents/bridge › auth + skills', () => {
       const batch = await call('memory.agent', { action: 'batch', target: 'project', expected_revision: snapshot.revision,
         operations: [{ action: 'replace', old_text: 'Corrected decision.', content: 'Updated decision.' }, { action: 'add', content: 'Second decision.' }] });
       expect(batch.result).toMatchObject({ ok: true, changed: true });
-      expect(memory.listEntries(TEST_UID, { project: pid }).entries).toEqual(['Updated decision.', 'Second decision.']);
+      expect([...memory.listEntries(TEST_UID, { project: pid }).entries].sort()).toEqual(['Second decision.', 'Updated decision.']);
       const staleBatch = await call('memory.agent', { action: 'batch', target: 'project', expected_revision: snapshot.revision,
         operations: [{ action: 'remove', old_text: 'Updated decision.' }] });
       expect(staleBatch.result).toMatchObject({ ok: false, error: expect.stringContaining('conflict') });
       expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual([]);
-      for (const target of ['user', 'shared']) expect((await call('memory.agent', { action: 'add', target, content: 'Wrong scope' })).ok).toBe(false);
+      for (const target of ['user', 'shared', 'agent']) expect((await call('memory.agent', { action: 'add', target, content: 'Wrong scope' })).ok).toBe(false);
       expect((await call('memory.agent', { action: 'add', target: 'project', projectId: 'other', content: 'Wrong scope' })).ok).toBe(false);
-      expect((await call('project_instructions', { instructions: 'Wrong scope', projectId: 'other' })).ok).toBe(false);
+      expect((await call('project_instructions', { new_text: 'Wrong scope', projectId: 'other' })).ok).toBe(false);
       for (const [args, error] of [
         [{ project_id: 'PRIVATE' }, 'unsupported field "project_id"'],
         [{ action: 'overwrite' }, 'action must be "save" or "checkout"'],
@@ -950,7 +1011,7 @@ describe('local_agents/bridge › auth + skills', () => {
       expect((await files.readProjectTextFile(TEST_UID, pid, 'report.md')).ok).toBe(false);
       expect(fs.readFileSync(path.join(workingDir, 'report.md'), 'utf8')).toBe('First deliverable');
       expect((await call('library_save', { source_path: 'report.md' })).result).toMatchObject({ ok: true, path: 'report.md' });
-      expect((await call('library_save', { source_path: 'report.md' })).result).toMatchObject({ ok: false, error: 'target_exists' });
+      expect((await call('library_save', { source_path: 'report.md' })).result).toMatchObject({ ok: true, path: 'report-2.md' });
       const checkout = (await call('library_save', { action: 'checkout', name: 'report.md', source_path: 'edit.md' })).result;
       expect(checkout.ok).toBe(true);
       expect(fs.readFileSync(path.join(workingDir, 'edit.md'), 'utf8')).toBe('First deliverable');
@@ -992,64 +1053,64 @@ describe('local_agents/bridge › auth + skills', () => {
     } finally { await bridge.close(); }
   });
 
-  it('binds memory RPC to the current Agent and rejects broader or forged scopes', async () => {
+  it('reads the user memory outside a project and refuses every write there, including retired and forged scopes', async () => {
+    const memory = await import('../../../../src/main/features/memory');
+    memory.addEntry(TEST_UID, 'user', 'Prefers short replies');
     const bridge = await startTestBridge();
+    const call = async (id: number, params: Record<string, unknown>) => (await rpcOnce(bridge.socketPath, {
+      id, token: bridge.token, method: 'memory.agent', params,
+    })).reply as any;
     try {
       expect(bridge.capabilities).toContain('memory.agent');
-      const added = await rpcOnce(bridge.socketPath, {
-        id: 401,
-        token: bridge.token,
-        method: 'memory.agent',
-        params: { action: 'add', content: 'remember only for a1' },
-      });
-      expect((added.reply as any)).toMatchObject({
-        ok: true,
-        result: { ok: true, entries: ['remember only for a1'] },
-      });
+      expect(bridge.capabilities).not.toContain('project.context.write');
+      const listed = await call(400, { action: 'list' });
+      expect(listed).toMatchObject({ ok: true, result: { ok: true, total: 1 } });
+      const id = listed.result.entries[0].id;
+      expect((await call(401, { action: 'read', id })).result).toEqual({ ok: true, entry: { id, text: 'Prefers short replies' } });
+      expect((await call(402, { action: 'search', query: 'short' })).result).toMatchObject({ ok: true, total: 1 });
 
-      const broader = await rpcOnce(bridge.socketPath, {
-        id: 402,
-        token: bridge.token,
-        method: 'memory.agent',
-        params: { action: 'add', target: 'user', content: 'must not persist' },
-      });
-      expect((broader.reply as any).ok).toBe(false);
-      expect((broader.reply as any).error).toContain('read-only');
+      const defaulted = await call(403, { action: 'add', content: 'must not persist' });
+      expect(defaulted.ok).toBe(false);
+      expect(defaulted.error).toContain('read-only');
+      for (const target of ['agent', 'shared', 'project']) {
+        const retired = await call(404, { action: 'add', target, content: 'must not persist' });
+        expect(retired.ok).toBe(false);
+        expect(retired.error).toBe('target must be "user"');
+      }
+      const forged = await call(405, { action: 'add', target: 'user', agent_id: 'another-agent', content: 'must not persist' });
+      expect(forged.ok).toBe(false);
+      expect(forged.error).toContain('fields not allowed for add: agent_id');
 
-      const forged = await rpcOnce(bridge.socketPath, {
-        id: 403,
-        token: bridge.token,
-        method: 'memory.agent',
-        params: {
-          action: 'add',
-          target: 'agent',
-          agent_id: 'another-agent',
-          content: 'must not persist',
-        },
-      });
-      expect((forged.reply as any).ok).toBe(false);
-      expect((forged.reply as any).error).toContain('fields not allowed for add: agent_id');
-
-      const memory = await import('../../../../src/main/features/memory');
-      expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual(['remember only for a1']);
+      expect(memory.listEntries(TEST_UID, 'user').entries).toEqual(['Prefers short replies']);
+      expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual([]);
       expect(memory.listAgentEntries(TEST_UID, 'another-agent').entries).toEqual([]);
     } finally {
       await bridge.close();
     }
   });
 
-  it('removes only the CLI Agent’s own saved memory and refuses a different scope', async () => {
-    const bridge = await startTestBridge();
+  it('keeps CLI project memory local and leaves user memory read-only', async () => {
+    const memory = await import('../../../../src/main/features/memory');
+    const store = await import('../../../../src/main/features/memory-store');
+    const projects = await import('../../../../src/main/features/projects');
+    const created = await projects.createProject(TEST_UID, 'Memory provenance');
+    if (!created.ok) throw new Error('fixture failed');
+    const projectId = created.project.project_id;
+    const bridge = await startTestBridge({ projectId });
     const call = async (params: Record<string, unknown>) => (await rpcOnce(bridge.socketPath, {
       id: 1, token: bridge.token, method: 'memory.agent', params,
     })).reply as any;
     try {
-      expect((await call({ action: 'add', content: 'Lesson one.' })).result.ok).toBe(true);
-      expect((await call({ action: 'remove', old_text: 'Lesson one.' })).result.ok).toBe(true);
+      expect((await call({ action: 'add', content: 'Lesson one.' })).result).toMatchObject({ ok: true, changed: true });
+      const project = { kind: 'project' as const, projectId };
+      const entries = store.readStore(TEST_UID, project);
+      expect(entries).toMatchObject([{ text: 'Lesson one.' }]);
+      expect(entries[0]).not.toHaveProperty('author');
+      expect((await call({ action: 'remove', old_text: 'Lesson one.' })).result).toMatchObject({ ok: true, changed: true });
       expect((await call({ action: 'remove', old_text: 'Lesson one.' })).result).toMatchObject({ ok: false });
       expect((await call({ action: 'add', target: 'user', content: 'must not persist' })).ok).toBe(false);
-      const observed = await call({ action: 'list' });
-      expect(observed.result.entries).toEqual([]);
+      expect(memory.listEntries(TEST_UID, { project: projectId }).entries).toEqual([]);
+      expect(store.readStore(TEST_UID, { kind: 'user' })).toEqual([]);
     } finally {
       await bridge.close();
     }
@@ -1858,6 +1919,10 @@ describe('local_agents/bridge › current conversation history', () => {
       expect((read.reply as any).ok).toBe(true);
       const text = (read.reply as any).result.text;
       expect(text).toContain('PUBLIC_PRIOR_CONTEXT');
+      expect(text).toContain('runtime_duration_ms="9000"');
+      expect(text).toContain('runtime_model_request_ms="7000"');
+      expect(text).toContain('runtime_phase_timing_quality="partial"');
+      expect(text).not.toContain('PRIVATE_RUNTIME_DETAIL');
       expect(text).not.toContain('PRIVATE_MODEL_TEXT');
       expect(text).not.toContain('PRIVATE_PROCESS_TEXT');
       expect(text).not.toContain('PRIVATE_DISPATCH_TEXT');
@@ -1907,7 +1972,8 @@ describe('uniform CLI bridge permissions', () => {
         params: { action: 'add', content: 'Shared bridge contract' } });
       expect((added.reply as any).ok).toBe(true);
       const memory = await import('../../../../src/main/features/memory');
-      expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual(['Shared bridge contract']);
+      expect(memory.listEntries(TEST_UID, { project: created.project.project_id }).entries).toEqual(['Shared bridge contract']);
+      expect(memory.listAgentEntries(TEST_UID, 'a1').entries).toEqual([]);
       const rejected = await rpcOnce(bridge.socketPath, { id: 2, token: bridge.token, method: 'memory.agent',
         params: { action: 'add', content: 'Forbidden', agentId: 'another-agent' } });
       expect((rejected.reply as any).ok).toBe(false);
@@ -1925,6 +1991,25 @@ describe('CLI browser lifetime and isolation', () => {
       expect(result.reply).toMatchObject({ ok: false, error: 'unknown method: browser' });
     } finally {
       await bridge.close();
+    }
+  });
+
+  // 2026-11-27 (D1): CLI agents reach the same page-size field as native callers.
+  it('applies a CLI caller\'s page size to the tab it opens', async () => {
+    const life = await import('../../../../src/main/features/web_assist_lifecycle');
+    life.beginBrowserTaskRun(TEST_UID, 'c1', 'browser-size');
+    const bridge = await startTestBridge();
+    browserHost.openModelWebAssist.mockReset().mockResolvedValue({ ok: true, active_tab_id: 'abcdefabcdef' });
+    browserHost.setModelWebAssistPageSize.mockClear();
+    try {
+      const result: any = await rpcOnce(bridge.socketPath, { id: 1, token: bridge.token, method: 'browser',
+        params: { operation: 'open', url: 'https://example.com/', viewport: '390x844' } });
+      expect(result.reply.result.isError).toBeUndefined();
+      expect(JSON.parse(result.reply.result.content)).toEqual({ ok: true, active_tab_id: 'abcdefabcdef' });
+      expect(browserHost.setModelWebAssistPageSize).toHaveBeenCalledWith(TEST_UID, 'c1', 'abcdefabcdef', '390x844');
+    } finally {
+      await bridge.close();
+      life.finishBrowserTaskRun(TEST_UID, 'c1', 'browser-size');
     }
   });
 

@@ -1,4 +1,6 @@
 import { t } from '../../i18n';
+import { sanitizeLogTextForUpload } from '../../util/log-sanitize';
+import { redactPaths } from '../../util/redact';
 import { classifyKeyFailure, type KeyFailureKind } from './auth-error';
 import {
   classifyTransientNetworkErrorForDisplay,
@@ -103,4 +105,49 @@ export function formatUserVisibleModelError(
     .replace(/^Error:\s*/i, '')
     .replace(/\s+/g, ' ')
     .trim() || 'unknown error');
+}
+
+/** User-owned routes report transport facts without assigning a billing cause. */
+export function providerHttpErrorLabel(label: string, status: number | undefined): string | undefined {
+  return status !== undefined && Number.isInteger(status) && status >= 400 && status <= 599
+    ? [label, `HTTP ${status}`].filter(Boolean).join(' · ') : undefined;
+}
+
+const NAMESPACED_MODEL_ID_RE = /^(?:[\w][\w.-]*\/)+[\w][\w.:-]*$/;
+
+export function providerModelLabel(providerId: string, modelId: string, profileId: string): string {
+  const profile = providerId === 'custom' && profileId.startsWith('custom:') ? profileId.slice('custom:'.length) : '';
+  const safeModel = sanitizeLogTextForUpload(modelId);
+  const modelLabel = NAMESPACED_MODEL_ID_RE.test(modelId) ? safeModel : redactPaths(safeModel);
+  const profileLabel = profile && profile !== modelId ? redactPaths(sanitizeLogTextForUpload(profile)) : '';
+  return (profileLabel ? `${profileLabel} (${modelLabel})` : modelLabel).slice(0, 240);
+}
+
+const MAX_PROVIDER_DETAIL_CHARS = 240;
+const LEADING_HTTP_STATUS_RE = /^(?:Error:\s*)?(?:(?:HTTP\s*)?[45]\d\d\b|OpenAI API error \([45]\d\d\))[:\s-]*/i;
+
+/** The provider's own explanation of a rejected request, for a provider the
+ * user configured. The generic "rejected (HTTP 400)" copy cannot say which
+ * part was refused; the provider's text usually does (unsupported image
+ * input, unknown parameter, model name). The provider's text is for the
+ * desktop display. The Orkas-managed route keeps its public category copy
+ * because its relay text names internal accounts and upstream ids. */
+export function providerRejectionDetail(error: unknown): string | undefined {
+  let text = rawMessage(error).trim().replace(LEADING_HTTP_STATUS_RE, '');
+  if (!text || /^status code\s*\(\s*no body\s*\)$/i.test(text)) return undefined;
+  if (/^[{[]/.test(text)) {
+    try {
+      const body = JSON.parse(text) as { error?: unknown; message?: unknown; detail?: unknown } | null;
+      const nested = body?.error;
+      const picked = [
+        nested && typeof nested === 'object' ? (nested as { message?: unknown }).message : nested,
+        body?.message,
+        body?.detail,
+      ].find((value): value is string => typeof value === 'string' && !!value.trim());
+      text = picked ?? text;
+    } catch { /* A plain-text provider reply can begin with a bracket. */ }
+  }
+  return text.length > MAX_PROVIDER_DETAIL_CHARS
+    ? `${text.slice(0, MAX_PROVIDER_DETAIL_CHARS).trimEnd()}…`
+    : text;
 }

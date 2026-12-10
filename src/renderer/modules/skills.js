@@ -12,6 +12,20 @@ function _skillManageErrorCode(value, fallback = 'operation_failed') {
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(raw) ? raw : fallback;
 }
 
+// Metadata edits consume only the owning structured failure code, never error text.
+const _SKILL_EDIT_ERROR_CODES = new Set([
+  'missing_dir', 'invalid_path', 'not_applied', 'quality_validation', 'invalid_skill_id',
+  'invalid_skill_name', 'skill_exists', 'builtin_conflict', 'ENOENT', 'ENOTDIR',
+  'EACCES', 'EPERM', 'ENOSPC', 'EIO', 'EBUSY', 'EEXIST', 'EROFS', 'EMFILE',
+  'E_NOT_LOGGED_IN', 'E_STORAGE_FULL', 'E_NETWORK_TIMEOUT', 'E_NETWORK_UNAVAILABLE',
+  'E_SERVER_UNAVAILABLE', 'E_BAD_RESPONSE', 'E_UNKNOWN',
+]);
+
+function _skillEditErrorCode(value, fallback = 'update_failed') {
+  const code = value?.code;
+  return _SKILL_EDIT_ERROR_CODES.has(code) ? code : fallback;
+}
+
 const _SKILL_AUTOSAVE_FAILURE_DEDUPE_MS = 60_000;
 const _SKILL_AUTOSAVE_FAILURE_MAX_PER_SESSION = 20;
 const _skillAutosaveFailureState = {
@@ -280,7 +294,7 @@ function renderSkillsGrid(skills) {
   if (emptyEl) emptyEl.style.display = 'none';
 
   const useTitle = escapeHtml(t('skills.use_tooltip'));
-  const moreTitle = escapeHtml(t('skills.more_actions'));
+  const moreTitle = escapeHtml(t('common.more'));
   const lang = getLang();
   const customChipLabel = t('skills.custom_group');
   const marketplaceGroupLabel = (() => {
@@ -353,7 +367,7 @@ function renderSkillsGrid(skills) {
     const desc = pickDesc(s, lang).trim();
     const descClass = desc ? 'skill-card-desc' : 'skill-card-desc is-empty';
     const descText = desc || t('skills.no_desc');
-    const moreBtn = `<button type="button" class="skill-card-more" data-skill-more title="${moreTitle}" aria-label="${moreTitle}">⋯</button>`;
+    const moreBtn = `<button data-action-tooltip type="button" class="skill-card-more" data-skill-more aria-label="${moreTitle}">⋯</button>`;
     const enabled = s.enabled !== false;
     const cardChips = _skillCardChipsHtml(s);
     return `
@@ -564,11 +578,11 @@ function _openSkillsSectionHtml() {
     const packageMeta = packageMetaBits.length
       ? `<div class="skill-card-meta">${escapeHtml(packageMetaBits.join(' · '))}</div>`
       : '';
-    const moreTitle = escapeHtml(t('skills.more_actions'));
+    const moreTitle = escapeHtml(t('common.more'));
     const useTitle = escapeHtml(t('skills.use_tooltip'));
     const enabled = s.enabled !== false;
     const moreAttr = packageName ? 'data-open-more data-open-package-more' : 'data-open-more';
-    const moreBtn = `<button type="button" class="skill-card-more" ${moreAttr} title="${moreTitle}" aria-label="${moreTitle}">⋯</button>`;
+    const moreBtn = `<button data-action-tooltip type="button" class="skill-card-more" ${moreAttr} aria-label="${moreTitle}">⋯</button>`;
     const packageAttr = packageName ? ` data-open-package-name="${escapeHtml(packageName)}"` : '';
     const sourceAttr = ` data-open-source="${escapeHtml(s.source || '')}"`;
     // "Use" selects the skill in the Commander composer. Disabled when the
@@ -598,12 +612,12 @@ function _openSkillsSectionHtml() {
     const meta = metaBits.length
       ? `<div class="skill-card-meta">${escapeHtml(metaBits.join(' · '))}</div>`
       : '';
-    const moreTitle = escapeHtml(t('skills.more_actions'));
+    const moreTitle = escapeHtml(t('common.more'));
     return `
       <div class="skill-card is-readonly${p.enabled ? '' : ' is-disabled'}" data-open-package-card="1" data-open-package-name="${escapeHtml(packageName)}">
         <div class="skill-card-header">
           <span class="skill-card-name">${escapeHtml(packageDisplayName)}</span>
-          <button type="button" class="skill-card-more" data-open-package-more title="${moreTitle}" aria-label="${moreTitle}">⋯</button>
+          <button data-action-tooltip type="button" class="skill-card-more" data-open-package-more aria-label="${moreTitle}">⋯</button>
         </div>
         ${meta}
       </div>`;
@@ -614,13 +628,13 @@ function _openSkillsSectionHtml() {
     const enabled = (group.rows || []).some((row) => row.enabled !== false);
     const label = expanded ? t('skills.global_group_collapse') : t('skills.global_group_expand');
     const icon = _skillUiIconHtml(expanded ? 'chevron-down' : 'chevron-right', 'skill-card-disclosure-icon');
-    const moreTitle = escapeHtml(t('skills.more_actions'));
+    const moreTitle = escapeHtml(t('common.more'));
     const summary = _globalSkillGroupSummary(group);
     return `
       <div class="skill-card is-readonly${enabled ? '' : ' is-disabled'} skill-card--global-group" data-global-skill-group="${escapeHtml(group.key)}">
         <div class="skill-card-header">
           <span class="skill-card-name">${escapeHtml(name)}</span>
-          <button type="button" class="skill-card-more" data-global-skill-group-more="${escapeHtml(group.key)}" title="${moreTitle}" aria-label="${moreTitle}">⋯</button>
+          <button data-action-tooltip type="button" class="skill-card-more" data-global-skill-group-more="${escapeHtml(group.key)}" aria-label="${moreTitle}">⋯</button>
         </div>
         <div class="skill-card-desc skill-card-desc--global-summary">${escapeHtml(summary)}</div>
         <div class="skill-card-actions">
@@ -2039,13 +2053,15 @@ async function _flushSkillFieldSave({ validate = false } = {}) {
   const currentId = _selectedSkill.id;
   const newName = String(value || '').trim();
   if (_isEditablePlatformSkill(_selectedSkill)) {
+    let failureStage = 'invoke';
     try {
       const data = await window.orkas.invoke('skills.updateForEdit', {
         id: currentId,
         updates: { [field]: value },
       });
+      failureStage = data ? 'mutation' : 'response';
       if (!data || data.ok === false) {
-        throw new Error(data?.error || 'save failed');
+        throw Object.assign(new Error(data?.error || 'save failed'), { code: data?.code });
       }
       if (field === 'name') {
         const nextName = data.skill?.name || newName || currentId;
@@ -2058,6 +2074,7 @@ async function _flushSkillFieldSave({ validate = false } = {}) {
       }
       return true;
     } catch (e) {
+      _skillsLogError('edit', { error_code: _skillEditErrorCode(e), failure_stage: failureStage });
       if (validate && field === 'name') {
         await uiAlert(t('skills.rename_failed', { reason: e.message || e }));
         const nameEl = document.getElementById('skills-detail-name');
@@ -2071,15 +2088,18 @@ async function _flushSkillFieldSave({ validate = false } = {}) {
   // request body holds only field values; `skipRename` rides on the URL
   // query string so it lands as a sibling of `updates` in the IPC payload.
   const url = `/api/skills/${encodeURIComponent(currentId)}/update${skipRename ? '?skipRename=1' : ''}`;
+  let failureStage = 'invoke';
   try {
     const res = await apiFetch(url, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [field]: value }),
     });
+    failureStage = 'response';
     const data = await res.json();
     if (!data.ok) {
-      throw new Error(data.error || 'save failed');
+      failureStage = res.status === 500 ? 'invoke' : res.status === 502 ? 'response' : 'mutation';
+      throw Object.assign(new Error(data.error || 'save failed'), { code: data.code });
     }
     if (validate && field === 'name' && !skipRename) {
       // Directory was renamed — refresh caches + update _selectedSkill.id
@@ -2095,6 +2115,7 @@ async function _flushSkillFieldSave({ validate = false } = {}) {
     }
     return true;
   } catch (e) {
+    _skillsLogError('edit', { error_code: _skillEditErrorCode(e), failure_stage: failureStage });
     if (validate && field === 'name') {
       await uiAlert(t('skills.rename_failed', { reason: e.message || e }));
       const nameEl = document.getElementById('skills-detail-name');
@@ -2726,9 +2747,9 @@ async function _saveSkillFromDirWithQuality({ msgEl, srcDir, force }) {
         const action = await showValidationReport({
           title: _qualityImportRejectedTitle(titleName),
           report: data.report,
-          forceLabel: _qualityForceImportLabel(),
+          forceLabel: data.forceable === false ? undefined : _qualityForceImportLabel(),
         });
-        if (action === 'force') {
+        if (action === 'force' && data.forceable !== false) {
           return await _saveSkillFromDirWithQuality({ msgEl, srcDir, force: true });
         }
         msgEl.textContent = data.error || t('skills.save_failed');

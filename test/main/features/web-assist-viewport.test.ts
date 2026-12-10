@@ -6,6 +6,7 @@ import type { WebContents } from 'electron';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ipcMain } from 'electron';
 import { attachWebAssistViewport, configureWebAssistViewport, setWebAssistViewport } from '../../../src/main/features/web_assist_viewport';
+import { MAX_PAGE_ZOOM } from '../../../src/main/features/web_assist_page_size';
 
 vi.mock('electron', async () => ({ ipcMain: new (await import('node:events')).EventEmitter() }));
 
@@ -64,6 +65,37 @@ describe('task browser temporary viewport zoom', () => {
     p.ready();
     await vi.waitFor(() => expect(p.contents.send).toHaveBeenCalledTimes(2));
     p.ack(2); await updated; p.destroy();
+  });
+
+  // 2026-11-28, real Electron: a fresh observe after a same-URL reload waited
+  // 5 s and failed (browser_viewport_timeout). The resend reached the old
+  // document just before the fast reload committed, its receipt was then
+  // dropped as stale, and nothing re-sent to the replacement.
+  it('re-sends to a replacement that commits after the resend went to the old document', async () => {
+    vi.useFakeTimers();
+    const p = page(); p.ready();
+    let settled: string | undefined;
+    const update = p.set(0.6).then(() => { settled = 'applied'; }, (error: any) => { settled = error?.code || 'failed'; });
+    p.contents.emit('did-start-navigation', {}, 'https://example.com/current', false, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(2);
+    // The reload commits; the old document's late receipt is stale.
+    const old = p.event();
+    p.contents.mainFrame = { frameToken: 'replacement' };
+    p.contents.ipc.emit('web-assist:viewport-applied', old, 2);
+    p.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(3);
+    expect(p.contents.send.mock.calls[2]).toEqual(['web-assist:viewport', 3, 0.6]);
+    p.ack(3);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe('applied');
+    // A repeated handshake from the document already being served does not resend.
+    const again = p.set(0.7);
+    p.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.contents.send).toHaveBeenCalledTimes(4);
+    p.ack(4); await again; await update; p.destroy();
   });
 
   it('serves a resize on the surviving document when a navigation never commits', async () => {
@@ -135,10 +167,26 @@ describe('task browser temporary viewport zoom', () => {
     });
     expect(setZoomFactor).toHaveBeenCalledWith(0.5);
     expect(send).toHaveBeenCalledWith('web-assist:viewport-ready');
-    for (const value of [0, -1, 2, Infinity, '0.5']) listeners.get('web-assist:viewport')!({}, 1, value);
+    for (const value of [0, -1, 2.01, Infinity, '0.5']) listeners.get('web-assist:viewport')!({}, 1, value);
     expect(setZoomFactor).toHaveBeenCalledTimes(1);
     listeners.get('web-assist:viewport')!({}, 2, 0.6);
     expect(setZoomFactor).toHaveBeenLastCalledWith(0.6);
     expect(send).toHaveBeenLastCalledWith('web-assist:viewport-applied', 2);
+    // A phone width filling a wider panel zooms in, up to the shared bound of 2.
+    listeners.get('web-assist:viewport')!({}, 3, 1.5);
+    listeners.get('web-assist:viewport')!({}, 4, 2);
+    expect(setZoomFactor.mock.calls.slice(-2)).toEqual([[1.5], [2]]);
+    expect(send).toHaveBeenLastCalledWith('web-assist:viewport-applied', 4);
+  });
+
+  it('accepts host zoom up to the page size bound and rejects anything larger', async () => {
+    const p = page();
+    p.ready();
+    const pending = p.set(MAX_PAGE_ZOOM);
+    expect(p.contents.send).toHaveBeenLastCalledWith('web-assist:viewport', 1, MAX_PAGE_ZOOM);
+    p.ack(1);
+    await expect(pending).resolves.toBeUndefined();
+    await expect(p.set(MAX_PAGE_ZOOM + 0.01)).rejects.toThrow('browser_viewport_unavailable');
+    expect(p.contents.send).toHaveBeenCalledTimes(1);
   });
 });

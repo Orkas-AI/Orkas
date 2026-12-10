@@ -11,6 +11,10 @@ Detect SEO/GEO regressions over time by snapshotting and diffing. Pure analysis 
 
 MONITOR completion invariant: when an existing baseline is supplied, the run is incomplete until it also reads the prior ACTION-PLAN and reports every TODO as `done`, `open`, or `new` by comparing its Leading indicator with the fresh evidence. A baseline-only drift table is not a complete monitor delivery.
 
+A first snapshot has nothing to compare: tell the user this run cannot show
+drift or regression, and that the next snapshot will be compared with this
+baseline.
+
 ## When to use
 
 - Scheduled monitoring (e.g. an auto-task dispatches the agent in monitor mode daily/weekly).

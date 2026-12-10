@@ -54,6 +54,16 @@ async function mods() {
 
 const APPS_ROOT = () => path.join(tmpDir, UID, 'cloud', 'saved_apps');
 const attachDir = (cid: string) => path.join(tmpDir, UID, 'cloud', 'chat_attachments', cid);
+const saveJournalFile = (appId: string) => path.join(tmpDir, UID, 'local', 'app-saves', appId + '.json');
+
+function convertToLegacySaveJournal(appId: string, cid: string): string {
+  const file = saveJournalFile(appId);
+  const { temporary, before, after, dataCandidate } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const legacy = path.join(tmpDir, UID, 'local', 'app-edits', cid, 'save-journal.json');
+  fs.writeFileSync(legacy, JSON.stringify({ version: 1, appId, temporary, before, after, dataCandidate }));
+  fs.unlinkSync(file);
+  return legacy;
+}
 
 /** Make a chat artifact and return its id. */
 async function makeArtifact(title: string, extra: Array<{ path: string; content: string }> = []) {
@@ -171,6 +181,39 @@ describe('saved_apps › saveFromArtifact', () => {
     expect.soft(await save()).toMatchObject({ok:true,id:saved.id});
   });
 
+  it('rejects an implicit save from a missing legacy edit target and resumes when it returns', async () => {
+    const { savedApps, chatArtifacts } = await mods();
+    const original = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Original plan'));
+    if (!original.ok) throw new Error(original.error);
+    const edit = await savedApps.openForEditing(UID, original.id);
+    if (!edit.ok) throw new Error(edit.error);
+    const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+    const draft = await chatArtifacts.createArtifact(UID, cid, 'helper', {
+      title: 'Updated plan', files: [{ path: 'index.html', content: '<h1>Updated plan</h1>' }],
+    });
+    if (!draft.ok) throw new Error(draft.error);
+    const contextPath = path.join(tmpDir, UID, 'local', 'app-edits', cid, 'context.json');
+    const { appType, ...legacy } = JSON.parse(fs.readFileSync(contextPath, 'utf8'));
+    expect(appType).toBe('local');
+    fs.writeFileSync(contextPath, JSON.stringify(legacy));
+    const originalDir = path.join(APPS_ROOT(), original.id);
+    const parkedDir = path.join(tmpDir, 'temporarily-unavailable-app');
+    const source = { artifactId: draft.artifactId };
+    const save = () => savedApps.saveFromArtifact(UID, cid, draft.artifactId, 'auto');
+
+    fs.renameSync(originalDir, parkedDir);
+    try {
+      expect(await savedApps.getSaveTargetForDisplay(UID, cid, source)).toBeNull();
+      expect.soft(await save()).toEqual({ ok: false, error: 'app_edit_target_missing' });
+      expect.soft(savedApps.listSavedApps(UID)).toEqual([]);
+      expect(fs.readFileSync(path.join(parkedDir, 'index.html'), 'utf8')).toContain('Original plan');
+    } finally { fs.renameSync(parkedDir, originalDir); }
+
+    expect(await save()).toMatchObject({ ok: true, id: original.id });
+    expect(savedApps.listSavedApps(UID).map(app => app.id)).toEqual([original.id]);
+    expect(fs.readFileSync(path.join(originalDir, 'index.html'), 'utf8')).toContain('Updated plan');
+  });
+
   it('preserves the editing destination after a short context refresh write and recovers the next update', async () => {
     const { savedApps, chatArtifacts } = await mods();
     const saved = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Original'));
@@ -209,12 +252,12 @@ describe('saved_apps › saveFromArtifact', () => {
     await expect.soft(savedApps.getEditTarget(UID, cid)).resolves.toMatchObject({ appId: saved.id });
     const entry = path.join(APPS_ROOT(), saved.id, 'index.html');
     expect(fs.readFileSync(entry, 'utf8')).toContain('Committed revision');
-    expect(fs.existsSync(path.join(root, 'save-journal.json'))).toBe(true);
+    expect(fs.existsSync(saveJournalFile(saved.id))).toBe(true);
 
     // Reopening the list performs the normal journal recovery, without replaying the save.
     expect(savedApps.listSavedApps(UID).map(app => app.id)).toEqual([saved.id]);
     await expect.soft(savedApps.getEditTarget(UID, cid)).resolves.toMatchObject({ appId: saved.id });
-    expect(fs.existsSync(path.join(root, 'save-journal.json'))).toBe(false);
+    expect(fs.existsSync(saveJournalFile(saved.id))).toBe(false);
     const next = await chatArtifacts.createArtifact(UID, cid, 'helper', {
       files: [{ path: 'index.html', content: '<h1>Next revision</h1>' }],
     });
@@ -361,15 +404,19 @@ describe('saved_apps › saveFromArtifact', () => {
     const temporary=original.id+'.tmp-12345678';
     fs.writeFileSync(path.join(edits,'save-journal.json'),JSON.stringify({version:1,appId:original.id,temporary,before:context.fingerprint,after:'a'.repeat(64)}));
     fs.renameSync(path.join(APPS_ROOT(),original.id),path.join(APPS_ROOT(),temporary+'.previous'));
-    expect(savedApps.listSavedApps(UID).map(app=>app.id)).toContain(original.id);
+    // The previous client wrote this conversation journal before the restart.
+    vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(UID);
+    const { savedApps: restarted } = await mods();
+    expect(restarted.listSavedApps(UID).map(app=>app.id)).toContain(original.id);
     expect(fs.existsSync(path.join(edits,'save-journal.json'))).toBe(false);
     const revised=await chatArtifacts.createArtifact(UID,cid,'helper',{files:[{path:'index.html',content:'<img src="image.png">'},
       {path:'image.png',encoding:'base64',content:Buffer.from([5,4,3,2]).toString('base64')}]});
     if(!revised.ok)throw new Error(revised.error);
-    expect((await savedApps.saveFromArtifact(UID,cid,revised.artifactId,'update')).ok).toBe(true);
+    expect((await restarted.saveFromArtifact(UID,cid,revised.artifactId,'update')).ok).toBe(true);
     const later=await chatArtifacts.createArtifact(UID,cid,'helper',{files:[{path:'index.html',content:'<h1>Later</h1><img src="image.png">'}]});
     if(!later.ok)throw new Error(later.error);
-    expect((await savedApps.saveFromArtifact(UID,cid,later.artifactId,'update')).ok).toBe(true);
+    expect((await restarted.saveFromArtifact(UID,cid,later.artifactId,'update')).ok).toBe(true);
     expect(fs.readFileSync(path.join(APPS_ROOT(),original.id,'image.png'))).toEqual(Buffer.from([5,4,3,2]));
   });
   it('updates an edited original with its stable ID and retained binary bytes, while save-new stays independent', async () => {
@@ -462,6 +509,60 @@ describe('saved_apps › saveFromArtifact', () => {
     if (recreated.ok) expect(recreated.id).not.toBe(original.id);
     expect(savedApps.listSavedApps(UID)).toHaveLength(1);
   });
+
+  it.each(['artifact', 'directory', 'html-entry'] as const)(
+    'keeps the current app name when the %s from an older draft updates its code',
+    async source => {
+      const { savedApps, chatArtifacts } = await mods();
+      const original = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Equipment checkout'));
+      if (!original.ok) throw new Error(original.error);
+      const edit = await savedApps.openForEditing(UID, original.id);
+      if (!edit.ok) throw new Error(edit.error);
+      const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+      const workspace = path.join(tmpDir, 'edit-workspace');
+      fs.mkdirSync(workspace);
+      const revisedHtml = '<!doctype html><title>Equipment checkout</title><h1>Revised checkout</h1>';
+      let input: { artifact_id: string } | { path: string };
+      let expectedEntry = revisedHtml;
+      if (source === 'artifact') {
+        const revised = await chatArtifacts.createArtifact(UID, cid, 'helper', {
+          title: 'Equipment checkout', files: [{ path: 'index.html', content: revisedHtml }],
+        });
+        if (!revised.ok) throw new Error(revised.error);
+        input = { artifact_id: revised.artifactId };
+        const artifact = chatArtifacts.resolveArtifactDir(UID, cid, revised.artifactId);
+        if (!artifact.ok) throw new Error(artifact.error);
+        expectedEntry = fs.readFileSync(path.join(artifact.dirPath, 'index.html'), 'utf8');
+      } else {
+        const folder = path.join(workspace, 'checkout');
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, 'index.html'), revisedHtml);
+        input = { path: source === 'directory' ? folder : path.join(folder, 'index.html') };
+      }
+
+      expect(savedApps.renameSavedApp(UID, original.id, 'Volunteer equipment'))
+        .toEqual({ ok: true, title: 'Volunteer equipment' });
+      const { saveApplication } = await import('../../../src/main/features/app_save');
+      const scope = { userId: UID, cid, workspace, roots: [workspace], isActive: () => true };
+      const inspection = await saveApplication(scope, { action: 'inspect', ...input });
+      if (!inspection.ok || inspection.status !== 'ready' || !inspection.target) throw new Error('Update target unavailable');
+      expect(inspection.target.title).toBe('Volunteer equipment');
+      const { app_id, revision } = inspection.target;
+      const result = await saveApplication(scope, {
+        ...input, mode: 'update', app_id, expected_revision: revision,
+      });
+      const existing = savedApps.listSavedApps(UID);
+      expect(result).toMatchObject({ ok: true, action: 'updated', app: { id: original.id, title: 'Volunteer equipment' } });
+      expect(existing).toMatchObject([{ id: original.id, title: 'Volunteer equipment' }]);
+      expect(expectedEntry).toContain('<h1>Revised checkout</h1>');
+      expect(fs.readFileSync(path.join(APPS_ROOT(), original.id, 'index.html'), 'utf8')).toBe(expectedEntry);
+
+      const copy = await saveApplication(scope, { ...input, mode: 'new' });
+      expect(copy).toMatchObject({ ok: true, action: 'created', app: { title: 'Equipment checkout' } });
+      if (!copy.ok || copy.status !== 'saved') throw new Error('New copy unavailable');
+      expect(copy.app.id).not.toBe(original.id);
+    },
+  );
 
   it('saves a legacy artifact without host metadata and remembers its destination', async () => {
     const {savedApps}=await mods();
@@ -819,6 +920,265 @@ describe('saved_apps › interrupted code and data replacement', () => {
   grown.tables[0].fields.push({ id: 'tag', name: 'tag', type: 'string', default: 'new' }); grown.tables[0].access.read.push('tag');
   const declaration = (data: any, title: string) => [{ path: 'index.html', content: `<h1>${title}</h1>` }, { path: 'orkas-app.json', content: JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data }) }];
 
+  it.each(['legacy journal', 'missing receipt', 'different receipt'])('preserves both databases from an interrupted migration with a %s', async scenario => {
+    const { chatArtifacts, savedApps } = await mods();
+    const original = await chatArtifacts.createArtifact(UID, CID, 'helper', { files: declaration(notes, 'Original') });
+    if (!original.ok) throw new Error(original.error);
+    const app = await savedApps.saveFromArtifact(UID, CID, original.artifactId);
+    if (!app.ok) throw new Error(app.error);
+    const key = crypto.createHash('sha256').update(JSON.stringify(['saved', app.id])).digest('hex');
+    const localRoot = path.join(tmpDir, UID, 'local');
+    const database = path.join(localRoot, 'web_apps', key, 'data.sqlite');
+    const previous = database + '.previous';
+    const { LocalAppData } = await import('../../../src/main/features/web_apps/data');
+    const originalData = new LocalAppData(database, localRoot, notes);
+    try { await originalData.call('data.insert', { table: 'notes', values: { body: 'Existing note' } }); }
+    finally { await originalData.close(); }
+
+    const edit = await savedApps.openForEditing(UID, app.id);
+    if (!edit.ok) throw new Error(edit.error);
+    const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+    const changed = await chatArtifacts.createArtifact(UID, cid, 'helper', { files: declaration(grown, 'Revised') });
+    if (!changed.ok) throw new Error(changed.error);
+    const nodeFs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { renameSync, rmSync } = nodeFs;
+    const destination = path.join(APPS_ROOT(), app.id);
+    const unavailable = () => Object.assign(new Error('synthetic interrupted save'), { code: 'EIO' });
+    const rename = vi.spyOn(nodeFs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === database) throw unavailable();
+      renameSync(from, to);
+    });
+    const remove = vi.spyOn(nodeFs, 'rmSync').mockImplementation((file, options) => {
+      if (String(file) === destination) throw unavailable();
+      rmSync(file, options);
+    });
+    syncBuiltinESMExports();
+    try { expect(await savedApps.saveFromArtifact(UID, cid, changed.artifactId, 'update')).toMatchObject({ ok: false }); }
+    finally { rename.mockRestore(); remove.mockRestore(); syncBuiltinESMExports(); }
+    expect(fs.existsSync(database)).toBe(false);
+    expect(fs.existsSync(previous)).toBe(true);
+    const backupBytes = fs.readFileSync(previous);
+    expect(fs.readFileSync(path.join(destination, 'index.html'), 'utf8')).toContain('Revised');
+    const staged = fs.readdirSync(path.dirname(database)).filter(name => /^data\.sqlite\.backup-[a-f0-9]{16}$/.test(name));
+    expect(staged).toHaveLength(1);
+    const keyed = saveJournalFile(app.id);
+    const transaction = JSON.parse(fs.readFileSync(keyed, 'utf8'));
+    const journal = scenario === 'legacy journal' ? convertToLegacySaveJournal(app.id, cid) : keyed;
+    const codeBackup = path.join(APPS_ROOT(), transaction.temporary + '.previous', 'index.html');
+    const originalCode = fs.readFileSync(codeBackup);
+    // Match the old failed-save cleanup and the old direct-open data owner,
+    // which opened the target as SQLite before journal recovery ran.
+    fs.unlinkSync(path.join(path.dirname(database), staged[0]));
+    const legacyOpen = new LocalAppData(database, localRoot, grown);
+    try { expect(await legacyOpen.call('data.query', { table: 'notes' })).toEqual({ records: [] }); }
+    finally { await legacyOpen.close(); }
+    if (scenario === 'different receipt') {
+      const other = new LocalAppData(database, localRoot, grown, 200 * 1024 * 1024, true);
+      try {
+        const id = transaction.migrationId === 'a'.repeat(32) ? 'b'.repeat(32) : 'a'.repeat(32);
+        await other.call('internal.sealMigration', { id });
+      } finally { await other.close(); }
+    }
+    expect(fs.readFileSync(previous)).toEqual(backupBytes);
+    const liveBytes = fs.readFileSync(database);
+
+    vi.resetModules();
+    const { activateUser } = await import('../../../src/main/features/users');
+    activateUser(UID);
+    const { openApp, runtime } = await import('../../../src/main/features/web_apps/host');
+    const restarted = await mods();
+    await expect(openApp(UID, 1, { appId: app.id })).rejects.toHaveProperty('code', 'E_BUSY');
+    expect(restarted.savedApps.listSavedApps(UID).map(item => item.id)).toEqual([app.id]);
+    expect(fs.existsSync(journal)).toBe(true);
+    expect(fs.readFileSync(codeBackup)).toEqual(originalCode);
+    expect(fs.readFileSync(database)).toEqual(liveBytes);
+    expect(fs.readFileSync(previous)).toEqual(backupBytes);
+    const originalRecords = new LocalAppData(previous, localRoot, notes);
+    try { expect(await originalRecords.call('data.query', { table: 'notes' })).toEqual({ records: [{ body: 'Existing note' }] }); }
+    finally { await originalRecords.close(); }
+    if (scenario === 'legacy journal') {
+      // An identical app ID in another account has its own recovery inventory.
+      const otherUid = 'u-savedapps-002';
+      activateUser(otherUid);
+      const { savedAppDir } = await import('../../../src/main/paths');
+      fs.cpSync(destination, savedAppDir(otherUid, app.id), { recursive: true });
+      const other = await openApp(otherUid, 1, { appId: app.id });
+      expect(other.url).toMatch(/^chat-app:\/\//);
+      if ('token' in other) runtime.close(otherUid, 1, other.token);
+      activateUser(UID);
+      await expect(openApp(UID, 1, { appId: app.id })).rejects.toHaveProperty('code', 'E_BUSY');
+      expect(fs.readFileSync(previous)).toEqual(backupBytes);
+    }
+  });
+
+  it('indexes 1000 old edit folders asynchronously on first native open and does no history I/O on later opens', async () => {
+    const { savedApps } = await mods();
+    const app = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('History timing fixture'));
+    if (!app.ok) throw new Error(app.error);
+    const root = path.join(tmpDir, UID, 'local', 'app-edits');
+    const nodeFs = (await import('node:fs')).default;
+    const fsp = await import('node:fs/promises');
+    const { syncBuiltinESMExports } = await import('node:module');
+    for (let i = 0; i < 1000; i++) {
+      fs.mkdirSync(path.join(root, 'retained-edit-' + i), { recursive: true });
+    }
+    vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(UID);
+    const { openApp, runtime } = await import('../../../src/main/features/web_apps/host');
+    const inHistory = (file: unknown) => String(file) === root || String(file).startsWith(root + path.sep);
+    const { lstatSync, readdirSync } = nodeFs;
+    const { lstat } = fsp;
+    let synchronous = 0, asynchronous = 0;
+    const probes = [
+      vi.spyOn(nodeFs, 'lstatSync').mockImplementation(((file: any, ...args: any[]) => {
+        if (inHistory(file)) synchronous++;
+        return (lstatSync as any)(file, ...args);
+      }) as typeof lstatSync),
+      vi.spyOn(nodeFs, 'readdirSync').mockImplementation(((file: any, ...args: any[]) => {
+        if (inHistory(file)) synchronous++;
+        return (readdirSync as any)(file, ...args);
+      }) as typeof readdirSync),
+      vi.spyOn(fsp, 'lstat').mockImplementation(((file: any, ...args: any[]) => {
+        if (inHistory(file)) asynchronous++;
+        return (lstat as any)(file, ...args);
+      }) as typeof lstat),
+    ];
+    syncBuiltinESMExports();
+    const open = async () => {
+      const result = await openApp(UID, 1, { appId: app.id });
+      expect(result.url).toMatch(/^chat-app:\/\//);
+      if ('token' in result) runtime.close(UID, 1, result.token);
+    };
+    try {
+      await Promise.all([open(), open()]);
+      expect(synchronous).toBe(0);
+      expect(asynchronous).toBe(1001);
+      for (let i = 0; i < 5; i++) await open();
+      expect(synchronous).toBe(0);
+      expect(asynchronous).toBe(1001);
+    } finally { for (const probe of probes) probe.mockRestore(); syncBuiltinESMExports(); }
+  });
+
+  it.each(['list', 'direct open', 'code rollback blocked'] as const)('keeps original records after an interrupted database save (%s)', async scenario => {
+    const { chatArtifacts, savedApps } = await mods();
+    const create = (cid: string, data: unknown, title: string) =>
+      chatArtifacts.createArtifact(UID, cid, 'helper', { files: declaration(data, title) });
+    const original = await create(CID, notes, 'Original');
+    if (!original.ok) throw new Error(original.error);
+    const kept = await savedApps.saveFromArtifact(UID, CID, original.artifactId);
+    if (!kept.ok) throw new Error(kept.error);
+    const unrelated = scenario === 'direct open'
+      ? await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Unrelated app')) : undefined;
+    if (unrelated?.ok === false) throw new Error(unrelated.error);
+    const key = crypto.createHash('sha256').update(JSON.stringify(['saved', kept.id])).digest('hex');
+    const localRoot = path.join(tmpDir, UID, 'local');
+    const file = path.join(localRoot, 'web_apps', key, 'data.sqlite');
+    const previous = file + '.previous';
+    const { LocalAppData } = await import('../../../src/main/features/web_apps/data');
+    const writer = new LocalAppData(file, localRoot, notes);
+    try { await writer.call('data.insert', { table: 'notes', values: { body: 'Keep this note' } }); }
+    finally { await writer.close(); }
+    const edit = await savedApps.openForEditing(UID, kept.id);
+    if (!edit.ok) throw new Error(edit.error);
+    const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+    let journal = saveJournalFile(kept.id);
+    const revised = await create(cid, grown, 'Revised');
+    if (!revised.ok) throw new Error(revised.error);
+
+    const nodeFs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { renameSync: rename, rmSync: remove } = nodeFs;
+    // The file's final location is temporarily unavailable while the journal and
+    // both source files remain readable. Only the final install and rollback fail.
+    let refused = 0;
+    const fault = vi.spyOn(nodeFs, 'renameSync').mockImplementation((from, to) => {
+      const failedDetach = scenario === 'code rollback blocked' && String(from) === file && String(to) === previous;
+      const failedInstall = String(to) === file && (String(from) === previous || String(from).startsWith(file + '.backup-'));
+      if (failedDetach || failedInstall) {
+        refused++;
+        throw Object.assign(new Error('synthetic database destination unavailable'), { code: 'EIO' });
+      }
+      rename(from, to);
+    });
+    const codeRemoval = vi.spyOn(nodeFs, 'rmSync').mockImplementation((target, options) => {
+      if (scenario === 'code rollback blocked' && String(target) === path.join(APPS_ROOT(), kept.id)) {
+        refused++;
+        throw Object.assign(new Error('synthetic code rollback unavailable'), { code: 'EIO' });
+      }
+      remove(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await savedApps.saveFromArtifact(UID, cid, revised.artifactId, 'update')).toEqual({
+        ok: false, error: 'app_save_failed',
+      });
+    } finally { fault.mockRestore(); codeRemoval.mockRestore(); syncBuiltinESMExports(); }
+    expect(refused).toBe(2);
+    expect(fs.existsSync(file)).toBe(scenario === 'code rollback blocked');
+    expect(fs.existsSync(previous)).toBe(scenario !== 'code rollback blocked');
+    const candidates = fs.readdirSync(path.dirname(file)).filter(name => /^data\.sqlite\.backup-[a-f0-9]{16}$/.test(name));
+    expect(candidates).toHaveLength(1);
+    // Earlier releases discarded the uninstalled candidate before restart.
+    // Keep both legacy on-disk states, and exercise the new path on direct open.
+    if (scenario !== 'direct open') {
+      fs.unlinkSync(path.join(path.dirname(file), candidates[0]));
+      journal = convertToLegacySaveJournal(kept.id, cid);
+    }
+
+    vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(UID);
+    const restarted = await mods();
+    const app = { appId: kept.id };
+    const { openApp, runtime } = await import('../../../src/main/features/web_apps/host');
+    if (scenario !== 'direct open') {
+      expect(restarted.savedApps.listSavedApps(UID).map(app => app.id)).toEqual([kept.id]);
+    } else {
+      const retryFault = vi.spyOn(nodeFs, 'renameSync').mockImplementation((from, to) => {
+        if (String(from) === previous && String(to) === file) {
+          throw Object.assign(new Error('synthetic database destination still unavailable'), { code: 'EIO' });
+        }
+        rename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        await expect(openApp(UID, 1, app)).rejects.toHaveProperty('code', 'E_BUSY');
+        expect(fs.existsSync(file)).toBe(false);
+        expect(fs.existsSync(previous)).toBe(true);
+        expect(fs.existsSync(journal)).toBe(true);
+        expect(fs.existsSync(path.join(path.dirname(file), candidates[0]))).toBe(true);
+        expect(await restarted.savedApps.appDataImpact(UID, cid, revised.artifactId))
+          .toEqual({ ok: false, error: 'app_edit_conflict' });
+        const exportFile = path.join(tmpDir, 'export.sqlite');
+        expect(await restarted.savedApps.exportAppData(UID, cid, revised.artifactId, exportFile, kept.id))
+          .toEqual({ ok: false, error: 'app_edit_data_export_failed' });
+        expect(fs.existsSync(exportFile)).toBe(false);
+        expect(await restarted.savedApps.saveFromArtifact(UID, cid, revised.artifactId, 'update'))
+          .toEqual({ ok: false, error: 'app_edit_conflict' });
+        expect(restarted.savedApps.renameSavedApp(UID, kept.id, 'Renamed')).toEqual({ ok: false, error: 'app_rename_failed' });
+        expect(await restarted.savedApps.deleteSavedApp(UID, kept.id)).toEqual({ ok: false, error: 'app_delete_failed', recoveryPending: true });
+        if (!unrelated?.ok) throw new Error('Unrelated app fixture unavailable');
+        const otherOpen = await openApp(UID, 1, { appId: unrelated.id });
+        expect(otherOpen.url).toMatch(/^chat-app:\/\//);
+        if ('token' in otherOpen) runtime.close(UID, 1, otherOpen.token);
+        expect(fs.existsSync(file)).toBe(false);
+        expect(fs.existsSync(previous)).toBe(true);
+      } finally { retryFault.mockRestore(); syncBuiltinESMExports(); }
+    }
+    const entry = restarted.savedApps.resolveSavedAppIndex(UID, kept.id);
+    expect(entry.ok && fs.readFileSync(entry.absPath, 'utf8')).toContain('Original');
+    expect.soft(fs.existsSync(file) || fs.existsSync(previous), 'Recovery must retain the original database before the app opens').toBe(true);
+    const opened = await openApp(UID, 1, app);
+    if (!('token' in opened)) throw new Error('Saved app has no SDK session');
+    try {
+      expect(await runtime.call(UID, 1, opened.token, 'query-after-reopen', 'data.query', { table: 'notes' }))
+        .toEqual({ records: [{ body: 'Keep this note' }] });
+    } finally { runtime.close(UID, 1, opened.token); await runtime.drainData(); }
+    expect(fs.existsSync(journal)).toBe(false);
+    expect(fs.existsSync(previous)).toBe(false);
+    expect(fs.existsSync(path.join(path.dirname(file), candidates[0]))).toBe(false);
+  });
+
   // Renames 1-4 are: original code -> backup, new code -> original, records ->
   // .previous, migrated candidate -> records. A crash leaves later steps undone.
   it.each([1, 2, 3, 4])('recovers a consistent code and records pair after the process stops at swap rename %i', async crashAt => {
@@ -835,7 +1195,7 @@ describe('saved_apps › interrupted code and data replacement', () => {
     const edit = await savedApps.openForEditing(UID, kept.id);
     if (!edit.ok) throw new Error(edit.error);
     const cid = (edit.conversation as any).conversation_id;
-    const journal = path.join(userRoot, 'local/app-edits', cid, 'save-journal.json');
+    const journal = saveJournalFile(kept.id);
     const revised = await chatArtifacts.createArtifact(UID, cid, 'helper', { files: declaration(grown, 'Revised') });
     if (!revised.ok) throw new Error(revised.error);
 
@@ -851,7 +1211,7 @@ describe('saved_apps › interrupted code and data replacement', () => {
       vi.spyOn(nodeFs, 'renameSync').mockImplementation((from: any, to: any) => {
         if (stopped && owned(from)) throw halt();
         real.renameSync(from, to);
-        if (owned(from) && real.existsSync(journal) && ++renames === crashAt) { stopped = true; throw halt(); }
+        if (owned(from) && String(to) !== journal && real.existsSync(journal) && ++renames === crashAt) { stopped = true; throw halt(); }
       }),
       vi.spyOn(nodeFs, 'rmSync').mockImplementation((target: any, options?: any) => { if (stopped && owned(target)) throw halt(); return real.rmSync(target, options); }),
       vi.spyOn(nodeFs, 'existsSync').mockImplementation((target: any) => { if (stopped && owned(target)) throw halt(); return real.existsSync(target); }),
@@ -863,6 +1223,11 @@ describe('saved_apps › interrupted code and data replacement', () => {
     expect(stopped).toBe(true);
     // The interruption left a pending journal and a mixed on-disk state.
     expect(fs.existsSync(journal)).toBe(true);
+    const receipt = JSON.parse(fs.readFileSync(journal, 'utf8'));
+    expect(receipt).toMatchObject({ version: 2, appId: kept.id, cid, migrationId: expect.stringMatching(/^[a-f0-9]{32}$/) });
+    const stagedOrLive = crashAt === 4 ? file : path.join(dataDir, receipt.dataCandidate);
+    const { readAppDataMigrationId } = await import('../../../src/main/features/web_apps/data');
+    expect(readAppDataMigrationId(stagedOrLive, path.join(userRoot, 'local'))).toBe(receipt.migrationId);
     const entry = path.join(APPS_ROOT(), kept.id, 'index.html');
     expect(fs.existsSync(entry) ? fs.readFileSync(entry, 'utf8') : '').not.toContain('Original');
 
@@ -1424,6 +1789,26 @@ describe('saved_apps › listSavedApps', () => {
     } finally {fault.mockRestore();syncBuiltinESMExports();}
     expect(savedApps.listSavedApps(UID)).toEqual(before);
     expect(await savedApps.getSaveTarget(UID, CID, {artifactId})).toMatchObject({appId:saved.id});
+  });
+
+  it('retains the recorded title for an active edit when the current metadata becomes malformed', async () => {
+    const { savedApps } = await mods();
+    const saved = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Active planner'));
+    if (!saved.ok) throw new Error(saved.error);
+    const edit = await savedApps.openForEditing(UID, saved.id);
+    if (!edit.ok) throw new Error(edit.error);
+
+    const source = { rootDir: path.join(tmpDir, 'workspace', 'planner') };
+    fs.mkdirSync(source.rootDir, { recursive: true });
+    const editCid = edit.conversation.conversation_id;
+    const metadata = path.join(APPS_ROOT(), saved.id, '__orkas-meta.json');
+    const before = await savedApps.getSaveTargetForDisplay(UID, editCid, source);
+    expect(before).toMatchObject({ appId: saved.id, title: 'Active planner' });
+
+    fs.writeFileSync(metadata, '{ malformed JSON');
+    await expect(savedApps.getSaveTargetForDisplay(UID, editCid, source)).resolves.toEqual(before);
+    await expect(savedApps.getSaveTarget(UID, editCid, source)).rejects.toBeInstanceOf(SyntaxError);
+    expect(fs.readFileSync(metadata, 'utf8')).toBe('{ malformed JSON');
   });
 
   it('keeps private malformed metadata excerpts out of diagnostics and retains the recoverable app', async () => {
@@ -2278,9 +2663,15 @@ describe('editing snapshot retention', () => {
     const paths = await import('../../../src/main/paths');
     const orphan = path.join(paths.userAppEditsDir(UID), 'orphan');
     const journal = path.join(paths.userAppEditsDir(UID), 'unfinished');
+    const keyedOwner = path.join(paths.userAppEditsDir(UID), 'keyed-owner');
     const other = path.join(paths.userAppEditsDir('other-user'), 'orphan');
-    for (const dir of [orphan, journal, other]) fs.mkdirSync(dir, { recursive: true });
+    for (const dir of [orphan, journal, keyedOwner, other, paths.userAppSaveJournalsDir(UID)]) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(journal, 'save-journal.json'), '{}');
+    const keyed = saveJournalFile('saved-app');
+    fs.writeFileSync(keyed, JSON.stringify({
+      version: 2, appId: 'saved-app', cid: 'keyed-owner', temporary: 'saved-app.tmp-12345678',
+      before: '0'.repeat(64), after: '1'.repeat(64),
+    }));
     const recycleDir = paths.userRecycleDir(UID);
     fs.mkdirSync(path.join(recycleDir, 'incomplete'), { recursive: true });
     await savedApps.cleanupEditSnapshots(UID);
@@ -2299,7 +2690,11 @@ describe('editing snapshot retention', () => {
     await savedApps.cleanupEditSnapshots(UID);
     expect(fs.existsSync(orphan)).toBe(false);
     expect(fs.existsSync(journal)).toBe(true);
+    expect(fs.existsSync(keyedOwner)).toBe(true);
     expect(fs.existsSync(other)).toBe(true);
+    fs.rmSync(keyed);
+    await savedApps.cleanupEditSnapshots(UID);
+    expect(fs.existsSync(keyedOwner)).toBe(false);
   });
 });
 

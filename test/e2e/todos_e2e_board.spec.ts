@@ -248,6 +248,21 @@ test('keeps todo card appearance and unfinished processing consistent across bot
         await page.locator('[data-project-tab="todo"]').click();
       }
       const host = page.locator(entry === 'account' ? '#todos-content' : '#project-todo-list');
+      await expect(host.locator('.todo-column .todo-status-icon')).toHaveClass([
+        /\bis-todo-pending\b/, /\bis-todo-progress\b/, /\bis-todo-review\b/, /\bis-check-circle\b/,
+      ]);
+      // Requester decision 2026-12-05: Pending is a dashed ring; In progress is
+      // the same solid ring with its right half filled.
+      const pendingRing = await host.locator('.todo-status-icon.is-todo-pending circle')
+        .evaluate(shape => ({ width: getComputedStyle(shape).strokeWidth, dashes: getComputedStyle(shape).strokeDasharray }));
+      const progressShapes = await host.locator('.todo-status-icon.is-todo-progress > *')
+        .evaluateAll(shapes => shapes.map(shape => ({ tag: shape.tagName, width: getComputedStyle(shape).strokeWidth,
+          fill: getComputedStyle(shape).fill, stroke: getComputedStyle(shape).stroke })));
+      expect(pendingRing.dashes).not.toBe('none');
+      expect(progressShapes).toHaveLength(2);
+      expect(progressShapes[0]).toMatchObject({ tag: 'circle', width: pendingRing.width, fill: 'none' });
+      expect(progressShapes[1]).toMatchObject({ tag: 'path', stroke: 'none' });
+      expect(progressShapes[1].fill).toBe(progressShapes[0].stroke);
       await host.locator('.todo-column.is-done .todo-collapse').click();
       for (const [index, task] of tasks.entries()) {
         const card = host.locator(`.project-todo-item[data-tid="${task.id}"]`);
@@ -255,9 +270,9 @@ test('keeps todo card appearance and unfinished processing consistent across bot
         await page.mouse.move(0, 0);
         await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
         await expect(card.locator('.todo-card-meta')).toHaveCount(1);
-        // Both entry points reveal the status control only with the card's hover/focus controls.
-        await expect(statusControl).toHaveCSS('opacity', '0');
-        await expect(statusControl).toHaveCSS('pointer-events', 'none');
+        // Move remains discoverable without hover on both entry points.
+        await expect(statusControl).toHaveCSS('opacity', '1');
+        await expect(statusControl).toHaveCSS('pointer-events', 'auto');
         const layout = () => card.evaluate(element => {
           const bounds = element.getBoundingClientRect();
           const status = element.querySelector('[data-action="todo-status"]')!.getBoundingClientRect();
@@ -267,20 +282,25 @@ test('keeps todo card appearance and unfinished processing consistent across bot
         await card.hover();
         await expect(statusControl).toHaveCSS('opacity', '1');
         await expect(statusControl).toHaveCSS('pointer-events', 'auto');
-        // Narrow boards may scroll horizontally to reveal a hovered card.
+        // Hover must not move or resize controls within a responsive card.
         const hoveredLayout = await layout();
         // Scrolling can change floating-point subtraction without moving a control.
         for (const key of ['width', 'height', 'statusX', 'statusY'] as const) {
           expect(hoveredLayout[key]).toBeCloseTo(restingLayout[key], 2);
         }
         expect(await card.evaluate(element => {
-          const footer = element.querySelector('.todo-card-meta')!.getBoundingClientRect();
+          const title = element.querySelector('.project-todo-title')!.getBoundingClientRect();
           const status = element.querySelector('[data-action="todo-status"]')!.getBoundingClientRect();
-          return Math.abs(footer.right - status.right);
-        })).toBeLessThanOrEqual(1);
+          return status.bottom <= title.top;
+        })).toBe(true);
         if (entry === 'account') appearances[index] = await appearance(card);
         else expect(await appearance(card)).toEqual(appearances[index]);
-        await card.locator('[data-action="todo-menu"]').click();
+        const menu = card.locator('[data-action="todo-menu"]');
+        // Settle the opener's scroll before opening a menu that dismisses on scroll.
+        // Hovering the card alone can leave its top row behind the sticky scope row.
+        await menu.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'nearest' }));
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+        await menu.click();
         await expect(page.locator('.context-menu-item', { hasText: '立即处理' })).toHaveCount(task.status === 'done' ? 0 : 1);
         await page.keyboard.press('Escape');
       }
@@ -291,16 +311,12 @@ test('keeps todo card appearance and unfinished processing consistent across bot
         await page.evaluate(lang => (window as any).setLang(lang), locale);
         await page.mouse.move(0, 0);
         await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
-        await expect(statusControl).toHaveCSS('opacity', '0');
+        await expect(statusControl).toHaveCSS('opacity', '1');
         await expect.poll(() => host.locator('[data-action="todo-status"]').evaluateAll(elements =>
           elements.map(element => getComputedStyle(element).opacity)))
-          .toEqual(tasks.map(() => '0'));
+          .toEqual(tasks.map(() => '1'));
         await host.screenshot({ path: testInfo.outputPath(`todo-resting-${entry}-${width}-${locale}.png`) });
-        await firstCard.locator('.project-todo-title').focus();
-        // Tab through the card's real controls to the status menu.
-        for (let step = 0; step < 5 && !(await statusControl.evaluate(el => el === document.activeElement)); step++) {
-          await page.keyboard.press('Tab');
-        }
+        await statusControl.focus();
         await expect(statusControl).toBeFocused();
         await expect(statusControl).toHaveCSS('opacity', '1');
         await page.keyboard.press('Enter');
@@ -443,13 +459,12 @@ test('hides human responsibility and keeps optional Agent assignment on both boa
   expect(saved.tasks[0].owner_agent_id).toBeUndefined();
 });
 
-test('reads full todo card text with repeatable mouse and keyboard disclosure on both boards', async ({ orkas }, testInfo) => {
+test('reads full to-do details with keyboard recovery and unchanged board geometry', async ({ orkas }, testInfo) => {
   const page = orkas.page!;
   await page.evaluate(() => (window as any).setLang('zh'));
   const project = await orkas.invoke<any>('projects.create', { name: '阅读待办' });
   const pid = project.project.project_id;
-  // An expanded card must exceed the project viewport to exercise the header
-  // and scrolling boundary, rather than only checking text inside the button.
+  // The full content exceeds the viewport but must not enlarge its board card.
   const text = '核对完整说明\n第一段：保留换行，说明详细目标。\n第二段：' + '长文本'.repeat(1000) + '\n最后一行：<literal> & 保留原文';
   const created = await orkas.invoke<any>('projects.tasks.create', { projectId: pid, content: text });
   const global = await orkas.invoke<any>('projects.tasks.create', { content: text });
@@ -459,16 +474,16 @@ test('reads full todo card text with repeatable mouse and keyboard disclosure on
     await page.locator(`#todos-content .todo-scope-chip[data-pid="${scope}"]`).click();
     const card = page.locator(`#todos-content .project-todo-item[data-tid="${tid}"]`);
     const title = card.locator('.project-todo-title');
-    await expect(title).toHaveAttribute('aria-expanded', 'false');
-    const collapsedHeight = await title.evaluate(element => element.clientHeight);
+    await expect(title).toHaveAttribute('aria-haspopup', 'dialog');
+    const collapsedHeight = await card.evaluate(element => element.clientHeight);
     await title.click();
-    await expect(title).toHaveAttribute('aria-expanded', 'true');
-    expect(await title.textContent()).toBe(text);
-    expect(await title.evaluate(element => element.clientHeight >= element.scrollHeight)).toBe(true);
-    expect(await title.evaluate(element => element.clientHeight)).toBeGreaterThan(collapsedHeight);
+    const detail = page.locator('#todo-detail-overlay');
+    await expect(detail.locator('#todo-detail-title')).toHaveText('核对完整说明');
+    await expect(detail.locator('.todo-detail-description')).toContainText('最后一行：<literal> & 保留原文');
+    expect(await card.evaluate(element => element.clientHeight)).toBe(collapsedHeight);
     await expect(page.locator('#todo-editor-modal')).not.toHaveClass(/\bopen\b/);
     // The footer control keeps its original action without closing the content.
-    const status = card.locator('[data-action="todo-status"]');
+    const status = detail.locator('[data-action="todo-status"]');
     await status.scrollIntoViewIfNeeded();
     // Let the scroll event dismiss existing popups before the next gesture,
     // as when a reader scrolls down to the footer and then opens its menu.
@@ -476,17 +491,23 @@ test('reads full todo card text with repeatable mouse and keyboard disclosure on
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await status.click();
     await expect(page.locator('.context-menu-item')).toHaveCount(4);
-    await expect(title).toHaveAttribute('aria-expanded', 'true');
+    await expect(detail).toBeVisible();
     await page.keyboard.press('Escape');
+    await expect(detail).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(detail).toHaveCount(0);
     await title.press('Space');
-    await expect(title).toHaveAttribute('aria-expanded', 'false');
-    await title.press('Enter');
-    await expect(title).toHaveAttribute('aria-expanded', 'true');
+    await expect(detail).toBeVisible();
+    await detail.locator('.todo-detail-scroll').evaluate(e => e.scrollTop = 200);
+    const top = await detail.locator('.todo-detail-scroll').evaluate(e => e.scrollTop);
     await page.evaluate(async () => (window as any)._refreshGlobalTodos(''));
-    await expect(title).toHaveAttribute('aria-expanded', 'true');
-    // Clicking the card padding is also a disclosure gesture.
+    await expect(detail).toBeVisible();
+    expect(await detail.locator('.todo-detail-scroll').evaluate(e => e.scrollTop)).toBe(top);
+    await page.keyboard.press('Escape');
+    // Clicking card padding opens the same reading surface.
     await card.click({ position: { x: 3, y: 3 } });
-    await expect(title).toHaveAttribute('aria-expanded', 'false');
+    await expect(detail).toBeVisible();
+    await page.keyboard.press('Escape');
   }
   await page.evaluate(async (id) => (window as any).setView('project', id), pid);
   await page.locator('[data-project-tab="todo"]').click();
@@ -496,7 +517,8 @@ test('reads full todo card text with repeatable mouse and keyboard disclosure on
   const header = column.locator('.todo-column-head');
   const headerHeight = (await header.boundingBox())!.height;
   await title.click();
-  await expect(title).toHaveAttribute('aria-expanded', 'true');
+  const detail = page.locator('#todo-detail-overlay');
+  await expect(detail).toBeVisible();
   expect((await header.boundingBox())!.height).toBeGreaterThanOrEqual(headerHeight - 1);
   const body = card.locator('..');
   await body.evaluate(element => { element.scrollTop = 0; });
@@ -505,17 +527,14 @@ test('reads full todo card text with repeatable mouse and keyboard disclosure on
   ]);
   expect(bodyStart!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height - 1);
   expect(cardStart!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
-  expect(await title.evaluate(element => element.clientHeight >= element.scrollHeight)).toBe(true);
   await page.evaluate(async (id) => (window as any)._loadProjectTodos(id), pid);
-  await expect(title).toHaveAttribute('aria-expanded', 'true');
-  await page.screenshot({ path: testInfo.outputPath('expanded-todo-card.png') });
-  await body.evaluate(element => { element.scrollTop = element.scrollHeight; });
-  const [titleBox, bodyBox] = await Promise.all([title.boundingBox(), body.boundingBox()]);
-  expect(titleBox!.y + titleBox!.height).toBeLessThanOrEqual(bodyBox!.y + bodyBox!.height + 1);
-  expect(titleBox!.y + titleBox!.height).toBeGreaterThan(bodyBox!.y);
-  await page.screenshot({ path: testInfo.outputPath('expanded-todo-card-end.png') });
-  await title.click();
-  await expect(title).toHaveAttribute('aria-expanded', 'false');
+  await expect(detail).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('todo-reading-detail.png') });
+  await detail.locator('.todo-detail-scroll').evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect(detail.locator('.todo-detail-footer')).toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath('todo-reading-detail-end.png') });
+  await page.keyboard.press('Escape');
+  await expect(detail).toHaveCount(0);
   await card.hover();
   await card.locator('[data-action="todo-menu"]').click();
   await page.locator('.context-menu-item', { hasText: '编辑' }).click();
@@ -563,6 +582,57 @@ test('reads full todo card text with repeatable mouse and keyboard disclosure on
   expect(await orkas.invoke('projects.tasks.list', { projectId: pid })).toEqual(before);
 });
 
+test('reads saved results and blockers in the reading detail on either board', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  await page.evaluate(() => (window as any).setLang('zh'));
+  await page.setViewportSize({ width: 1024, height: 720 });
+  const { project } = await orkas.invoke<any>('projects.create', { name: '发布检查' });
+  const pid = project.project_id;
+  const { task } = await orkas.invoke<any>('projects.tasks.create', { projectId: pid, content: '核对发布清单' });
+  const { task: blocked } = await orkas.invoke<any>('projects.tasks.create', { projectId: pid, content: '上传发布资料' });
+  const result = '已核对 12 项，全部通过。\n核对记录 <v2> & 发布清单已归档。';
+  await orkas.electronApp!.evaluate(async (_electron, { source, pid, tid, blockedId, result }) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid = load(source + '/features/users.ts').getActiveUserId();
+    const { updateTask } = load(source + '/features/project_tasks.ts');
+    const saved = await updateTask(uid, pid, tid, { status: 'review', note: result, note_kind: 'result' });
+    const blocker = await updateTask(uid, pid, blockedId, { note: '等待资料库访问权限', note_kind: 'blocker' });
+    if (!saved.ok || !blocker.ok) throw new Error('Could not save the to-do note fixtures');
+  }, { source: path.resolve(__dirname, '../../src/main'), pid, tid: task.id, blockedId: blocked.id, result });
+  const before = await orkas.invoke('projects.tasks.list', { projectId: pid });
+
+  await openSidebarEntry(page, '#todos-btn');
+  await page.locator(`#todos-content .todo-scope-chip[data-pid="${pid}"]`).click();
+  for (const scope of ['#todos-content', '#project-todo-list']) {
+    if (scope === '#project-todo-list') {
+      await page.evaluate(id => (window as any).setView('project', id), pid);
+      await page.locator('[data-project-tab="todo"]').click();
+    }
+    const card = page.locator(`${scope} .project-todo-item[data-tid="${task.id}"]`);
+    const title = card.getByRole('button', { name: '核对发布清单' });
+    const detail = page.locator('#todo-detail-overlay');
+    const note = detail.locator('.todo-detail-record');
+    await expect(title).toBeVisible();
+    await expect(detail).toHaveCount(0);
+    await title.press('Enter');
+    await expect(note).toBeVisible();
+    await expect(note.locator('summary')).toHaveText('备注');
+    await expect(note).toContainText('已核对 12 项，全部通过。');
+    await expect(note).toContainText('核对记录 <v2> & 发布清单已归档。');
+    await note.locator('summary').click();
+    await expect(note.locator('.markdown-body')).toBeHidden();
+    await page.screenshot({ path: testInfo.outputPath(scope.slice(1) + '-result-zh.png') });
+    await page.keyboard.press('Escape');
+    await expect(detail).toHaveCount(0);
+
+    const blockedCard = page.locator(`${scope} .project-todo-item[data-tid="${blocked.id}"]`);
+    await blockedCard.getByRole('button', { name: '上传发布资料' }).press('Enter');
+    await expect(detail.locator('.todo-detail-record')).toContainText('等待资料库访问权限');
+    await page.keyboard.press('Escape');
+  }
+  expect(await orkas.invoke('projects.tasks.list', { projectId: pid })).toEqual(before);
+});
+
 test('manages the same backlog from global and project boards without a duplicate project disclosure', async ({ orkas }, testInfo) => {
   test.setTimeout(180_000);
   const page = orkas.page!;
@@ -599,7 +669,7 @@ test('manages the same backlog from global and project boards without a duplicat
   await expect(header.locator('.todo-page-description')).toHaveCount(0);
   await expect(page.locator('#todos-project-filter')).toHaveCount(0);
   await expect(page.locator('#todos-add-btn')).toHaveText('+创建');
-  await expect(page.locator('#todos-add-btn')).not.toHaveClass(/btn-primary/);
+  await expect(page.locator('#todos-add-btn')).toHaveClass(/btn-primary/);
   // Every scope with tasks gets a switcher chip; only the picked one paints a board.
   await expect(content.locator('.todo-scope-chip')).toHaveCount(2);
   await expect(content.locator('.todo-scope-chip[aria-pressed="true"]')).toHaveCount(1);
@@ -611,7 +681,8 @@ test('manages the same backlog from global and project boards without a duplicat
   await expect(content.locator('.todo-project-head')).toHaveCount(0);
   await expect(content.locator('.todo-scope-actions .todo-project-add')).toHaveCount(0);
   await expect(content.locator('.todo-scope-actions .todo-scope-driver-toggle')).toHaveCount(1);
-  await expect(content.locator('.todo-column-head .project-todo-menu')).toHaveCount(0);
+  await expect(content.locator('.todo-column-head [data-action="todo-menu"]')).toHaveCount(0);
+  await expect(content.locator('.todo-column-head .todo-lane-add')).toHaveCount(4);
   await expect(content.locator('.project-todo-item [data-action="todo-menu"]')).toHaveCount(4);
   await expect(content.getByText('整理首页文案', { exact: true })).toHaveCount(0);
   await expect(page.locator('#todos-btn')).toHaveText('待办');
@@ -643,7 +714,7 @@ test('manages the same backlog from global and project boards without a duplicat
   await expect(page.locator('#project-todo-project .ai-select-trigger')).toBeEnabled();
   await page.locator('#project-todo-cancel').click();
 
-  // Card controls follow reading order: Agent on the left, status on the right.
+  // Move precedes the Agent metadata; execution remains a separate action.
   const pendingCard = alphaGroup.locator('.project-todo-item', { hasText: '设计项目看板' });
   const [agentBox, statusBox] = await Promise.all([
     pendingCard.locator('.project-todo-assign').boundingBox(),
@@ -651,10 +722,10 @@ test('manages the same backlog from global and project boards without a duplicat
   ]);
   expect(agentBox).not.toBeNull();
   expect(statusBox).not.toBeNull();
-  expect(agentBox!.x).toBeLessThan(statusBox!.x);
+  expect(statusBox!.y + statusBox!.height).toBeLessThanOrEqual(agentBox!.y);
   const pendingCardMenu = pendingCard.locator('[data-action="todo-menu"]');
   await page.locator('#panel-todos .project-detail-title').hover();
-  await expect(pendingCardMenu).toHaveCSS('opacity', '0');
+  await expect(pendingCardMenu).toHaveCSS('opacity', '1');
   await pendingCard.hover();
   await expect(pendingCardMenu).toHaveCSS('opacity', '1');
   await pendingCardMenu.click();
@@ -696,15 +767,12 @@ test('manages the same backlog from global and project boards without a duplicat
   });
   expect(selectedAgentColors.check).toBe(selectedAgentColors.primary);
   await page.keyboard.press('Escape');
-  const processingDotAnimation = await alphaGroup.locator('.todo-column.is-progress .project-todo-item .project-todo-status-dot').evaluate(
-    (element) => getComputedStyle(element).animationName,
-  );
-  expect(processingDotAnimation).toBe('none');
+  await expect(alphaGroup.locator('.todo-column.is-progress .todo-column-head .todo-status-icon')).toHaveCSS('animation-name', 'none');
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.screenshot({ path: testInfo.outputPath('todos-by-project.png') });
-  // Narrow desktop windows keep the fourth column reachable within its group.
+  // Narrow desktop windows reach later status groups with vertical scrolling.
   await page.setViewportSize({ width: 1024, height: 768 });
-  await alphaGroup.locator('.todo-board').evaluate((element) => { element.scrollLeft = element.scrollWidth; });
+  await alphaGroup.getByText('确认视觉规范', { exact: true }).scrollIntoViewIfNeeded();
   await expect(alphaGroup.getByText('确认视觉规范', { exact: true })).toBeInViewport();
   await page.setViewportSize({ width: 1440, height: 900 });
 
@@ -795,10 +863,19 @@ test('manages the same backlog from global and project boards without a duplicat
   const completedCard = content.locator(`.project-todo-item[data-tid="${completedTask.id}"]`);
   const completedTitleColor = await completedCard.locator('.project-todo-title')
     .evaluate((element) => getComputedStyle(element).color);
-  const activeTitleColor = await task.locator('.project-todo-title')
-    .evaluate((element) => getComputedStyle(element).color);
-  expect(completedTitleColor).toBe(activeTitleColor);
-  // Flex wrapping retains the public project, optional Agent and status reading order.
+  // Completed work uses the secondary text tier rather than active-work emphasis.
+  const secondaryTextColor = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--text-2)';
+    document.body.appendChild(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  expect(completedTitleColor).toBe(secondaryTextColor);
+  // Project and Move have their own rows; Agent and responsibility wrap together.
+  await expect(task.locator('.todo-card-project')).toBeVisible();
+  await expect(task.locator('.todo-card-top [data-action="todo-status"]')).toBeVisible();
   const metadata = await task.locator('.todo-card-meta').evaluate((element) => {
     const box = (node: Element) => {
       const rect = node.getBoundingClientRect();
@@ -806,10 +883,10 @@ test('manages the same backlog from global and project boards without a duplicat
     };
     return {
       bounds: box(element),
-      controls: Array.from(element.querySelectorAll('.todo-card-project, .project-todo-assign, .project-todo-status-select')).map(box),
+      controls: Array.from(element.querySelectorAll('.project-todo-assign')).map(box),
     };
   });
-  expect(metadata.controls).toHaveLength(3);
+  expect(metadata.controls).toHaveLength(1);
   for (const control of metadata.controls) {
     expect(control.height).toBeGreaterThan(0);
     expect(control.x).toBeGreaterThanOrEqual(metadata.bounds.x - 1);
@@ -904,16 +981,14 @@ test('manages the same backlog from global and project boards without a duplicat
   expect(boardBox).not.toBeNull();
   expect(boardBox!.x).toBeGreaterThanOrEqual(listBox!.x - 1);
   expect(boardBox!.x + boardBox!.width).toBeLessThanOrEqual(listBox!.x + listBox!.width + 1);
-  // Four lanes in one row; the collapsed Completed lane narrows to a strip
-  // and the open lanes share the rest.
+  // Status groups span the list and remain in workflow order when folded.
   const projectLanes = await projectBoard.evaluate((board) => Array.from(board.children).map((lane) => {
     const box = lane.getBoundingClientRect();
     return { status: (lane as HTMLElement).dataset.status, top: Math.round(box.top), width: Math.round(box.width) };
   }));
   expect(projectLanes.map((lane) => lane.status)).toEqual(['todo', 'progress', 'review', 'done']);
-  expect(new Set(projectLanes.map((lane) => lane.top)).size).toBe(1);
-  expect(projectLanes[3].width).toBe(40);
-  expect(Math.min(...projectLanes.slice(0, 3).map((lane) => lane.width))).toBeGreaterThanOrEqual(190);
+  expect(new Set(projectLanes.map((lane) => lane.top)).size).toBe(4);
+  expect(Math.min(...projectLanes.map((lane) => lane.width))).toBeGreaterThanOrEqual(240);
   const projectCard = projectList.locator(`.project-todo-item[data-tid="${created.id}"]`);
   await expect(projectList.locator('.todo-column.is-progress').getByText('完善价格页', { exact: true })).toBeVisible();
   await expect(projectList.getByText('设计项目看板', { exact: true })).toHaveCount(0);
@@ -942,8 +1017,8 @@ test('manages the same backlog from global and project boards without a duplicat
   });
   expect(narrowGeometry.boardRight).toBeLessThanOrEqual(narrowGeometry.listRight + 1);
   expect(narrowGeometry.lastRight).toBeLessThanOrEqual(narrowGeometry.boardRight + 1);
-  expect(narrowGeometry.rows).toBe(1);
-  expect(narrowGeometry.boardOverflow).toBeGreaterThan(1);
+  expect(narrowGeometry.rows).toBe(4);
+  expect(narrowGeometry.boardOverflow).toBeLessThanOrEqual(1);
   await page.setViewportSize({ width: 1440, height: 900 });
   // Counts include completed/legacy tasks and reconcile external writes even
   // while the user is on a different project tab.
@@ -987,7 +1062,153 @@ test('manages the same backlog from global and project boards without a duplicat
   expect(final.tasks.some((item) => item.id === created.id)).toBe(false);
 });
 
-test('processes an assigned Codex todo from its card with one execution and no Commander panel', async ({ cliOrkas: orkas }) => {
+test('keeps healthy to-dos visible when another project cannot load and retries only that project', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  await page.evaluate(() => (window as any).setLang('en'));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { project: healthy } = await orkas.invoke<any>('projects.create', { name: 'Available project' });
+  const { project: unavailable } = await orkas.invoke<any>('projects.create', { name: 'Temporarily unavailable project' });
+  const { task: first } = await orkas.invoke<any>('projects.tasks.create', { projectId: healthy.project_id, content: 'Review the available draft' });
+  const { task: second } = await orkas.invoke<any>('projects.tasks.create', { projectId: unavailable.project_id, content: 'Check the other draft' });
+  await orkas.electronApp!.evaluate(({ ipcMain }, failedId) => {
+    const channel = 'orkas.invoke';
+    const original = (ipcMain as any)._invokeHandlers.get(channel);
+    if (typeof original !== 'function') throw new Error('Native invoke transport is unavailable');
+    const probe = { fail: true, reads: [] as string[], restore() { ipcMain.removeHandler(channel); ipcMain.handle(channel, original); } };
+    (globalThis as any).todoReadProbe = probe;
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (event, request) => {
+      if (request?.channel === 'projects.tasks.list') {
+        const pid = request.payload?.projectId || '';
+        probe.reads.push(pid);
+        if (pid === failedId && probe.fail) return { ok: false, error: 'load_failed' };
+      }
+      return original(event, request);
+    });
+  }, unavailable.project_id);
+  try {
+    await openSidebarEntry(page, '#todos-btn');
+    const host = page.locator('#todos-content');
+    const error = page.locator('#todos-error');
+    const availableCard = host.locator(`.project-todo-item[data-tid="${first.id}"]`);
+    const unavailableCard = host.locator(`.project-todo-item[data-tid="${second.id}"]`);
+    await expect(error).toBeVisible();
+    await expect(error).toContainText(unavailable.name);
+    await expect(availableCard).toBeVisible();
+    await expect(unavailableCard).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath('partial-backlog-en.png') });
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await expect(error).toContainText(unavailable.name);
+    await expect(page.locator('#todos-retry')).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('partial-backlog-zh.png') });
+    await orkas.electronApp!.evaluate(() => {
+      const probe = (globalThis as any).todoReadProbe;
+      probe.fail = false;
+      probe.reads.length = 0;
+    });
+    await page.locator('#todos-retry').click();
+    await expect(error).toBeHidden();
+    await expect(availableCard).toBeVisible();
+    await host.locator(`.todo-scope-chip[data-pid="${unavailable.project_id}"]`).click();
+    await expect(unavailableCard).toBeVisible();
+    expect(await orkas.electronApp!.evaluate(() => (globalThis as any).todoReadProbe.reads)).toEqual([unavailable.project_id]);
+  } finally {
+    await orkas.electronApp!.evaluate(() => (globalThis as any).todoReadProbe.restore());
+  }
+});
+
+test('starts two independent to-dos and keeps the latest selection after a late start receipt', async ({ modelOrkas: orkas }) => {
+  const page = orkas.page!;
+  await page.evaluate(() => (window as any).setLang('en'));
+  const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+    name: 'BoardAssistant', category: 'general',
+  });
+  const createTodo = async (content: string) => (await orkas.invoke<{ task: { id: string } }>('projects.tasks.create', {
+    content, owner_agent_id: agent.agent_id,
+  })).task.id;
+  const first = await createTodo('Check the release checklist');
+  const second = await createTodo('Summarize customer feedback');
+  await openSidebarEntry(page, '#todos-btn');
+  await expect(page.locator(`#todos-content .project-todo-item[data-tid="${first}"]`)).toBeVisible();
+  await page.evaluate(() => {
+    const w = window as any;
+    const run = w._runTodoTask;
+    w.settledTodoStarts = [];
+    w._runTodoTask = async (id: string, context: unknown) => {
+      try { await run(id, context); }
+      finally { w.settledTodoStarts.push(id); }
+    };
+  });
+  // Hold only A's real reply. Both starts still use production admission and persistence.
+  await orkas.electronApp!.evaluate(({ ipcMain }, firstId) => {
+    const channel = 'orkas.invoke';
+    const original = (ipcMain as any)._invokeHandlers.get(channel);
+    if (typeof original !== 'function') throw new Error('Native invoke transport is unavailable');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const state = { calls: [] as string[], release,
+      restore() { release(); ipcMain.removeHandler(channel); ipcMain.handle(channel, original); },
+    };
+    (globalThis as any).todoStartsProbe = state;
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (event, request) => {
+      if (request?.channel !== 'projects.tasks.run') return original(event, request);
+      state.calls.push(request.payload.taskId);
+      const response = await original(event, request);
+      if (request.payload.taskId === firstId && response?.ok) {
+        await gate;
+      }
+      return response;
+    });
+  }, first);
+  try {
+    const readTodos = async () => (await orkas.invoke<{
+      tasks: Array<{ id: string; status: string; origin_cid: string }>;
+    }>('projects.tasks.list')).tasks;
+    const openAction = async (taskId: string) => {
+      const card = page.locator(`#todos-content .project-todo-item[data-tid="${taskId}"]`);
+      await card.hover();
+      await card.locator('[data-action="todo-menu"]').click();
+      return page.locator('.context-menu-item').filter({ hasText: /^Process now$/ });
+    };
+    await (await openAction(first)).click();
+    await expect.poll(async () => (await readTodos()).find(task => task.id === first)).toMatchObject({
+      status: 'progress', origin_cid: expect.any(String),
+    });
+    const repeated = await openAction(first);
+    const duplicateDisabled = await repeated.isDisabled();
+    await page.keyboard.press('Escape');
+    await (await openAction(second)).click();
+    await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+
+    const tasks = await readTodos();
+    const firstRun = tasks.find(task => task.id === first)!;
+    const secondRun = tasks.find(task => task.id === second)!;
+    expect(firstRun).toMatchObject({ status: 'progress', origin_cid: expect.any(String) });
+    expect(secondRun).toMatchObject({ status: 'progress', origin_cid: expect.any(String) });
+    expect(secondRun.origin_cid).not.toBe(firstRun.origin_cid);
+    expect(duplicateDisabled).toBe(true);
+    const selected = page.locator('#conversation-list .conv-item.active');
+    await expect(selected).toHaveAttribute('data-cid', secondRun.origin_cid);
+    await orkas.electronApp!.evaluate(() => (globalThis as any).todoStartsProbe.release());
+    await expect.poll(() => page.evaluate(() => (window as any).settledTodoStarts)).toEqual([second, first]);
+    await expect(selected).toHaveAttribute('data-cid', secondRun.origin_cid);
+    expect(await orkas.electronApp!.evaluate(() => (globalThis as any).todoStartsProbe.calls)).toEqual([first, second]);
+    const reply = 'Hello from the local E2E model.';
+    await expect.poll(() => Promise.all([firstRun, secondRun].map(async run => {
+      const { history } = await orkas.invoke<{ history: Array<{ from: string; text: string }> }>(
+        'conversations.history', { cid: run.origin_cid, limit: 10 },
+      );
+      return history.some(message => message.from === agent.agent_id && message.text.includes(reply));
+    }))).toEqual([true, true]);
+    await expect(page.locator('#chat-history').getByText(reply, { exact: true })).toBeVisible();
+  } finally {
+    await orkas.electronApp!.evaluate(() => (globalThis as any).todoStartsProbe.restore());
+  }
+});
+
+test('processes an assigned Codex todo from card and detail with one execution and no Commander panel', async ({ cliOrkas: orkas }) => {
   const page = orkas.page!;
   await page.evaluate(() => (window as any).setLang('en'));
   const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
@@ -1007,9 +1228,14 @@ test('processes an assigned Codex todo from its card with one execution and no C
     await openSidebarEntry(page, '#todos-btn');
     const card = page.locator('#todos-content .project-todo-item', { hasText: content });
     await expect(card.locator('[data-action="todo-conversation"]')).toHaveCount(0);
-    await card.hover();
-    await card.locator('[data-action="todo-menu"]').click();
-    await page.locator('.context-menu-item', { hasText: 'Process now' }).click();
+    if (running) {
+      await card.hover();
+      await card.locator('[data-action="todo-menu"]').click();
+      await page.locator('.context-menu-item', { hasText: 'Process now' }).click();
+    } else {
+      await card.locator('.project-todo-title').click();
+      await page.locator('#todo-detail-overlay [data-action="todo-run"]').click();
+    }
     await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
     await expect.poll(() => orkas.readCliState().invocations.filter((item) => item.prompt.includes(content)).length).toBe(1);
     const { tasks } = await orkas.invoke<{ tasks: Array<{ id: string; origin_cid?: string; status: string }> }>('projects.tasks.list', { projectId: pid });
@@ -1040,7 +1266,8 @@ test('processes an assigned Codex todo from its card with one execution and no C
     expect(history.history.find((message) => message.from === 'user')?.to).toEqual([agent.agent_id]);
     expect(history.history.some((message) => message.from === 'commander')).toBe(false);
     await openSidebarEntry(page, '#todos-btn');
-    await card.locator('[data-action="todo-conversation"]').click();
+    await card.locator('.project-todo-title').click();
+    await page.locator('#todo-detail-overlay [data-action="todo-conversation"]').click();
     await expect(page.locator('#chat-history')).toContainText(content);
     expect(orkas.readCliState().invocations.filter((item) => item.prompt.includes(content))).toHaveLength(1);
   }
@@ -1106,6 +1333,39 @@ test('assigns global and project todos in the editor and keeps cards and saved o
       }).toBe(true);
       const finished = await orkas.invoke<{ history: any[] }>('conversations.history', { cid: result.cid, limit: 20 });
       expect(finished.history.some((message) => message.from === 'commander')).toBe(false);
+      await expect.poll(async () => (await orkas.invoke<{ processing: boolean }>(
+        'groupChat.runtimeStatus', { cid: result.cid },
+      )).processing).toBe(false);
+
+      // Clear the designated Agent and process the existing to-do through the
+      // board. The old conversation and reply survive, but the next user turn
+      // goes to Commander rather than the previous Agent.
+      await openSidebarEntry(page, '#todos-btn');
+      await page.locator(`#todos-content .todo-scope-chip[data-pid="${scope}"]`).click();
+      await card.hover();
+      await card.locator('[data-action="todo-menu"]').click();
+      await page.locator('.context-menu-item', { hasText: '编辑' }).click();
+      await chooseAgent('');
+      await page.locator('#project-todo-save').click();
+      await expect(card.locator('.project-todo-assign')).toHaveClass(/is-empty/);
+      orkas.setModelTextReplies(['Commander received the task']);
+      await card.hover();
+      await card.locator('[data-action="todo-menu"]').click();
+      await page.locator('.context-menu-item', { hasText: '立即处理' }).click();
+      await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+      await expect.poll(async () => {
+        const { history } = await orkas.invoke<{ history: any[] }>('conversations.history', { cid: result.cid, limit: 20 });
+        return history.filter(message => message.from === 'user').map(message => message.to);
+      }).toEqual([[agent.agent_id], ['commander']]);
+      await expect(page.locator('#chat-history')).toContainText('Commander received the task');
+      const restored = await orkas.invoke<{ tasks: any[] }>('projects.tasks.list', { projectId: scope });
+      const resumed = restored.tasks.find(item => item.id === task.id);
+      expect(resumed.origin_cid).toBe(result.cid);
+      expect(resumed).not.toHaveProperty('owner_agent_id');
+      const { history: resumedHistory } = await orkas.invoke<{ history: any[] }>('conversations.history', { cid: result.cid, limit: 20 });
+      expect(resumedHistory.some(message => message.from === agent.agent_id && message.text.includes('Assignment received'))).toBe(true);
+      expect(resumedHistory.some(message => message.from === 'commander' && message.text.includes('Commander received the task'))).toBe(true);
+      await openSidebarEntry(page, '#todos-btn');
     }
   }
 });
@@ -1152,6 +1412,8 @@ test('searches grouped todo Agents and limits quick assignment to the project', 
   await agentTrigger.click();
   const search = page.getByRole('combobox', { name: '搜索智能体...', exact: true });
   await expect(search).toBeFocused();
+  await expect(search).toHaveCSS('font-size', '13px');
+  expect(await search.evaluate(el => getComputedStyle(el, '::placeholder').fontSize)).toBe('13px');
   const list = page.getByRole('listbox', { name: '智能体', exact: true });
   const custom = list.getByRole('group', { name: '自定义', exact: true });
   await expect(list.getByRole('group').first()).toHaveAttribute('aria-label', '自定义');
@@ -1183,6 +1445,8 @@ test('searches grouped todo Agents and limits quick assignment to the project', 
   await quick.click();
   const quickSearch = page.getByRole('combobox', { name: 'Search agents...', exact: true });
   await expect(quickSearch).toBeFocused();
+  await expect(quickSearch).toHaveCSS('font-size', '13px');
+  expect(await quickSearch.evaluate(el => getComputedStyle(el, '::placeholder').fontSize)).toBe('13px');
   await quickSearch.fill('report');
   await expect(page.getByRole('listbox').getByRole('option')).toHaveText(['Report']);
   await page.screenshot({ path: testInfo.outputPath('todo-agent-picker-card-en.png') });
@@ -1233,10 +1497,7 @@ test('reaches every to-do and keeps reading positions through background refresh
   const globalBefore = await measure('#todos-content', '#todos-content');
   expect(globalBefore.hiddenInBody).toBeLessThanOrEqual(2);
   expect(globalBefore.cardHeight).toBeGreaterThanOrEqual(globalBefore.referenceHeight - 2);
-  await page.evaluate(() => {
-    const list = document.querySelector('#todos-content') as HTMLElement;
-    list.scrollTop = list.scrollHeight;
-  });
+  await page.locator('#todos-content .is-todo .project-todo-item').last().scrollIntoViewIfNeeded();
   expect((await measure('#todos-content', '#todos-content')).lastVisible).toBe(true);
   const globalList = page.locator('#todos-content');
   const globalTop = await globalList.evaluate(element => element.scrollTop);
@@ -1251,42 +1512,42 @@ test('reaches every to-do and keeps reading positions through background refresh
   await expect(globalList.locator('.todo-column.is-progress .project-todo-title')).toContainText('同步后的对照待办');
   expect(await globalList.evaluate(element => element.scrollTop)).toBeCloseTo(globalTop, 0);
 
-  // The project board gives each column its own scroller instead.
+  // The project entry shares the same single vertical list as the account page.
   await page.locator('#todos-content .project-todo-item').first().locator('.todo-card-project').click();
   await expect(page.locator('#project-detail-title')).toHaveText('滚动验证');
   await page.locator('[data-project-tab="todo"]').click();
   const body = page.locator('#project-todo-list .todo-column.is-todo .todo-column-body');
   await expect(page.locator('#project-todo-list .todo-column.is-todo .project-todo-item')).toHaveCount(15);
-  // Completed starts as a narrow strip and the board fits; with every lane
-  // open the board also scrolls sideways.
+  // Expanding another group must not create sideways navigation or nested scrolling.
   await page.locator('#project-todo-list .todo-column.is-done .todo-collapse').click();
-  const before = await measure('#project-todo-list', '#project-todo-list .todo-column.is-todo');
+  const before = await measure('#project-todo-list', '#project-todo-list');
   expect(before.cards).toBe(15);
   expect(before.cardHeight).toBeGreaterThanOrEqual(before.referenceHeight - 2);
-  expect(before.hiddenInBody).toBeGreaterThan(100);
+  expect(before.hiddenInBody).toBeLessThanOrEqual(2);
   expect(before.lastVisible).toBe(false);
-  const box = (await body.boundingBox())!;
+  const projectList = page.locator('#project-todo-list');
+  await projectList.evaluate(element => { element.scrollTop = 0; });
+  const box = (await projectList.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.wheel(0, 600);
-  await expect.poll(async () => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-  await body.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  const after = await measure('#project-todo-list', '#project-todo-list .todo-column.is-todo');
+  await expect.poll(async () => projectList.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await body.locator('.project-todo-item').last().scrollIntoViewIfNeeded();
+  const after = await measure('#project-todo-list', '#project-todo-list');
   expect(after.lastVisible).toBe(true);
   expect(after.cardHeight).toBeGreaterThanOrEqual(after.referenceHeight - 2);
-  expect(after.headTop).toBe(before.headTop);
-  const projectTop = await body.evaluate(element => element.scrollTop);
+  const projectTop = await projectList.evaluate(element => element.scrollTop);
   const board = page.locator('#project-todo-list .todo-board');
   await board.evaluate(element => { element.scrollLeft = 60; });
   const boardLeft = await board.evaluate(element => element.scrollLeft);
-  expect(boardLeft).toBeGreaterThan(0);
+  expect(boardLeft).toBe(0);
   await orkas.invoke('projects.tasks.update', {
     projectId: pid, taskId: referenceTask.task.id, content: '再次更新的对照待办\n' + detail,
   });
   await expect(page.locator('#project-todo-list .todo-column.is-progress .project-todo-title')).toContainText('再次更新的对照待办');
-  expect(await body.evaluate(element => element.scrollTop)).toBeCloseTo(projectTop, 0);
+  expect(await projectList.evaluate(element => element.scrollTop)).toBeCloseTo(projectTop, 0);
   expect(await board.evaluate(element => element.scrollLeft)).toBeCloseTo(boardLeft, 0);
   await page.evaluate(async id => (window as any)._loadProjectTodos(id), pid);
-  expect(await body.evaluate(element => element.scrollTop)).toBeCloseTo(projectTop, 0);
+  expect(await projectList.evaluate(element => element.scrollTop)).toBeCloseTo(projectTop, 0);
   expect(await board.evaluate(element => element.scrollLeft)).toBeCloseTo(boardLeft, 0);
   await page.screenshot({ path: testInfo.outputPath('todo-column-scroll.png') });
 });
@@ -1333,3 +1594,77 @@ for (const scope of ['global', 'project'] as const) {
     await expect(page.locator(`#todos-content .project-todo-item[data-tid="${taskId}"]`)).toContainText('Authorized revised requirement');
   });
 }
+
+test('keeps the to-do Agent label clear of the remove action on both boards', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const agentName = 'ReleaseReviewAnalyst';
+  const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+    name: agentName, description: 'Review progress', category: 'general',
+  });
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+    name: 'Release checklist',
+  });
+  const pid = project.project_id;
+  await orkas.invoke('projects.bindings.add', { projectId: pid, kind: 'agent', id: agent.agent_id });
+  const { task } = await orkas.invoke<{ task: { id: string } }>('projects.tasks.create', {
+    projectId: pid, content: 'Confirm release ownership', owner_agent_id: agent.agent_id,
+  });
+
+  for (const [scope, lang, width, height] of [
+    ['account', 'en', 1440, 900],
+    ['project', 'zh', 1024, 650],
+    ['project', 'ar', 1024, 650],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(locale => (window as any).setLang(locale), lang);
+    if (lang === 'ar') await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+    if (scope === 'account') {
+      await openSidebarEntry(page, '#todos-btn');
+      await page.locator(`#todos-content .todo-scope-chip[data-pid="${pid}"]`).click();
+    } else {
+      await page.evaluate(async id => (window as any).setView('project', id), pid);
+      await page.locator('[data-project-tab="todo"]').click();
+    }
+    const host = scope === 'account' ? '#todos-content' : '#project-todo-list';
+    const card = page.locator(`${host} [data-tid="${task.id}"]`);
+    const chip = card.locator('.project-todo-assignee');
+    const label = chip.locator('.project-todo-assign-name');
+    const clear = chip.locator('[data-action="todo-unassign"]');
+    await expect(label).toHaveText(agentName);
+    const assign = chip.locator('[data-action="todo-assign"]');
+    await expect(assign).toHaveAttribute('aria-label', new RegExp(agentName));
+    await expect(assign).toHaveAttribute('title', new RegExp(agentName));
+    await chip.hover();
+    await expect(clear).toHaveCSS('opacity', '1');
+    await clear.focus();
+    await expect(clear).toBeFocused();
+    const layout = await chip.evaluate(element => {
+      const name = element.querySelector<HTMLElement>('.project-todo-assign-name')!;
+      const icon = element.querySelector('.project-todo-agent-icon')!.getBoundingClientRect();
+      const remove = element.querySelector('[data-action="todo-unassign"]')!.getBoundingClientRect();
+      const label = name.getBoundingClientRect();
+      const ltr = getComputedStyle(name).direction === 'ltr';
+      return {
+        clipped: name.scrollWidth > name.clientWidth + 1,
+        overlaps: ltr ? label.right > remove.left + 1 : label.left < remove.right - 1,
+        gap: ltr ? label.left - icon.right : icon.left - label.right,
+        visibleLabelWidth: name.clientWidth,
+      };
+    });
+    await card.screenshot({ path: testInfo.outputPath(`todo-assignee-${scope}-${lang}.png`) });
+    expect(layout.overlaps).toBe(false);
+    // Narrow project cards may ellipsize; the complete name stays available on the control.
+    if (width >= 1440) expect(layout.clipped).toBe(false);
+    expect(layout.visibleLabelWidth).toBeGreaterThan(24);
+    expect(layout.gap).toBeGreaterThanOrEqual(0);
+    expect(layout.gap).toBeLessThanOrEqual(8);
+    if (lang === 'ar') {
+      await clear.press('Enter');
+      await expect(chip).not.toHaveClass(/is-assigned/);
+      const { tasks } = await orkas.invoke<{ tasks: Array<{ id: string; owner_agent_id?: string }> }>(
+        'projects.tasks.list', { projectId: pid },
+      );
+      expect(tasks.find(item => item.id === task.id)?.owner_agent_id).toBeFalsy();
+    }
+  }
+});

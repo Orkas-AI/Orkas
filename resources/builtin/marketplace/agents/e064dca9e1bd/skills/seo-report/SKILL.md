@@ -1,8 +1,8 @@
 ---
 ownerAgent: e064dca9e1bd
 name: seo-report
-description_zh: "把技术审计、关键词机会和 GEO 探针结果汇总成可内联渲染的 SEO/GEO 看板及 ACTION-PLAN.md，用于完整诊断交付。"
-description_en: "Combine technical audit, keyword opportunities, and GEO probe results into an inline SEO/GEO dashboard plus ACTION-PLAN.md for complete diagnosis delivery."
+description_zh: "在 seo-crawl 之后一次跑完有界的 SEO/GEO 诊断（页面及最多五个抽样页的技术、内容、结构化数据、GEO 和关键词分析），生成可内联渲染的看板和 ACTION-PLAN.md；也可用已有审计结果生成报告。"
+description_en: "Run the bounded SEO/GEO diagnosis after seo-crawl (technical, content, schema, GEO and keyword analysis of the page plus up to five sample pages) and render the inline dashboard and ACTION-PLAN.md; also builds the report from existing audit results."
 ---
 
 # seo-report
@@ -34,12 +34,17 @@ For a bounded end-to-end diagnosis, first run `seo-crawl --out` so its compact
 summary supplies representative links, then call this orchestrator once:
 
 ```
-"$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" seo-report diagnose -- --crawl .orkas-seo-audit/crawl.json --out-dir .orkas-seo-audit [--sample-url <url> ...] [--include-cwv]
+"$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" seo-report diagnose -- --crawl .orkas-seo-audit/crawl.json --out-dir .orkas-seo-audit [--sample-url <url> ...] [--gsc <export>] [--bing <export>] [--include-cwv]
 ```
 
-It runs root tech/content/schema/GEO/opportunity analysis, audits at most five
-explicit sample URLs once each, writes `multi-summary.json` and `report.json`,
-and returns the dashboard, `action_plan_md`, page matrix, and optional CWV
+It runs root tech/content/schema/GEO/opportunity analysis and audits up to five
+sample pages once each: the `--sample-url` values, or without them the first
+five of the crawl's representative internal links. `--no-samples` is only for
+QUICK, a check the user limited to one page; a site, domain or homepage audit
+omits it. A local-file crawl samples nothing. Pass supplied Search Console or
+Bing exports (CSV or connector JSON) as `--gsc`/`--bing`, or `--gsc-pages`/
+`--bing-pages` for page rows; their rows become Measured opportunities. It writes
+`multi-summary.json` and `report.json`, and returns the dashboard, `action_plan_md`, page matrix, and optional CWV
 failure in one envelope. A failed sample is recorded and not retried. The
 workspace-relative output directory rejects absolute and parent-traversal
 paths. Use `write_file` for the returned `action_plan_md`.
@@ -80,13 +85,17 @@ The `dashboard` object is validated against the directive schema before printing
 :::
 ````
 
-2. Write `action_plan_md` to `ACTION-PLAN.md` (use `write_file`). Preserve every P0/P1 item's Evidence, concrete action, Leading indicator, and Failure criterion exactly enough to remain testable; do not replace the generated plan with a generic checklist. If tools are unavailable, present these four fields as the required executor contract instead of inventing findings.
+2. Use the generated `action_plan_md` as the audit baseline in `ACTION-PLAN.md` (use `write_file`); append strategy rather than reconstructing audit facts. Preserve its audit scope, observed HTTP statuses and findings in the file and inline (translation is fine without changing facts). Preserve every P0/P1 item's Evidence, concrete action, Leading indicator, and Failure criterion exactly enough to remain testable; do not replace the generated plan with a generic checklist. If tools are unavailable, present these four fields as the required executor contract instead of inventing findings.
 
 3. Make a strategy answer usable without opening the artifact. After the
 dashboard, inline:
-   - a compact intent-to-page table for the sampled core pages, with owner URL,
-     primary question, answer-ready passage/block, evidence or trust block, and
-     recommended matching schema;
+   - a compact intent-to-page table for material search-intent clusters, each
+     with representative queries, exactly one primary owner URL, primary
+     question, answer-ready passage/block, evidence or trust block, and matching
+     schema. Prefer a relevant specific existing landing page over a category
+     hub for a distinct intent; group overlapping intents, not unrelated ones.
+     Mark link-only page candidates unverified; discovery is not reachability
+     or audit evidence. Label unmeasured query clusters Estimated;
    - entity-clarity, authoritative-citation, author/reviewer, and visible
      updated-date requirements; and
    - every P0/P1 item's Evidence, action, Leading indicator, and Failure
@@ -101,8 +110,51 @@ polish in P2 and last.
 
 Do not hand-edit the JSON — regenerate via this skill if the audit changes.
 
+A strategy request uses this bounded diagnosis as its baseline, without
+`geo-probe` unless the user asks for it.
+
 For a strategy request, a safety-blocked crawl is an evidence limitation rather
 than a reason to stop. Do not retry, search, or open an execution plan. Write
 the evidence-honest Estimated plan to `ACTION-PLAN.md`, persist the bounded
 `strategy-baseline.json`, and deliver the provisional strategy with the missing
 verification named.
+
+## Competitor teardown (TEARDOWN)
+
+TEARDOWN answers how another site earns search and AI traffic and what the
+user's site should adopt. It is research, not a diagnosis of the competitor: do
+not run `seo-report diagnose` or `geo-probe` on it, and do not run a generic
+citation-ledger research pipeline. Work in this order; stop collecting once
+each step has an answer.
+
+1. **Start from earlier work.** Name the earlier reports, Library documents and
+   recorded decisions found for this competitor or for the user's own search
+   strategy, with their dates. Carry their facts forward as dated evidence,
+   re-check only what may have changed, and say which conclusions this run
+   confirms, updates, or overturns. A fact an earlier report already holds is
+   never presented as unknown.
+2. **Where their traffic comes from.** Before analysing SEO mechanics, establish
+   the channel mix (organic, paid, direct, referral/social) and the brand share
+   of organic, from a connected SEO data provider, the competitor's own
+   statements, or published third-party estimates with source and date, all
+   Estimated. Never scrape the web UI of a paid SEO tool. When organic search is
+   a minor or brand-heavy channel, say so first: page architecture then explains
+   how search converts, not how the company grew.
+3. **Which pages actually rank.** Sitemap counts and templates show what exists,
+   not what works. For each page group you discuss, check 5–10 representative
+   queries in live results with `web_search` and record the winning position and
+   page type. A group with no observed ranking stays a hypothesis.
+4. **What the user's site already has.** For each mechanism worth adopting, find
+   the analogous pages on the user's site and their Measured results across every
+   page group in the console data, root-level landing pages included. "Already
+   tried, little traffic" and "already decided" are findings. Do not recommend
+   reversing a settled decision or a deliberate technical setting without new
+   evidence (see `seo-tech-audit`, Reading findings).
+5. **Deliver conclusion first.** The chat reply is 3–5 lines: the answer and the
+   one or two next steps. The report opens with a one-paragraph conclusion, then
+   the traffic mix, then at most five mechanisms ranked by evidence, each marked
+   adopt, adapt, or skip with the user-site evidence behind it, then the numbered
+   `### Execution sequence` with the four fields for every P0/P1 item. Keep the
+   main body near 1,500 words (about 3,000 Chinese characters); evidence tables,
+   URL lists and method notes go to an appendix. Label evidence tiers once per
+   claim group, not on every sentence.

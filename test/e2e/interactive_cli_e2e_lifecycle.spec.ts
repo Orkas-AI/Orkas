@@ -3,8 +3,11 @@ import { expect, test } from './fixtures/orkas';
 
 const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 
-function interactiveCommand(): string {
+function interactiveCommand(showStartupProgress: boolean): string {
   const script = [
+    showStartupProgress
+      ? "process.stdout.write('Starting migration.\\n'); setTimeout(() => process.stdout.write('Enter password: '), 240);"
+      : "process.stdout.write('Enter password: ');",
     "let input = '';",
     'let settle = null;',
     "process.stdin.on('data', chunk => {",
@@ -28,10 +31,14 @@ function interactiveCommand(): string {
 }
 
 test.describe('interactive CLI lifecycle', () => {
-  for (const invalidStartFirst of [false, true]) {
-    test(invalidStartFirst
+
+  for (const variant of ['valid', 'rejected', 'stale-selector'] as const) {
+    const invalidStartFirst = variant === 'rejected';
+    test(variant === 'rejected'
       ? 'recovers a rejected start through model-visible feedback before one private user-input session'
-      : 'keeps a model-started prompt in its task across navigation, submits once and redacts input', async ({
+      : variant === 'stale-selector'
+        ? 'opens one private user-input session on the first start whose session_id names no running session'
+        : 'keeps a model-started prompt in its task across navigation, submits once and redacts input', async ({
       modelOrkas,
     }) => {
       if (!modelOrkas.page) throw new Error('Orkas renderer is unavailable');
@@ -41,9 +48,9 @@ test.describe('interactive CLI lifecycle', () => {
       });
       await page.evaluate(async () => (window as any).loadConversations());
       modelOrkas.setInteractiveCliScenario(
-        interactiveCommand(),
+        interactiveCommand(variant === 'valid'),
         'Authorize deterministic E2E CLI',
-        { invalidStartFirst },
+        { invalidStartFirst, staleSelector: variant === 'stale-selector' },
       );
 
       await page.locator('#new-chat-input').fill('Start the deterministic interactive CLI.');
@@ -55,6 +62,9 @@ test.describe('interactive CLI lifecycle', () => {
         'Authorize deterministic E2E CLI',
       );
       await expect(card.locator('[data-icl-output]')).toContainText('Enter password:');
+      if (variant === 'valid') {
+        await expect(card.locator('[data-icl-output]')).toContainText('Starting migration.');
+      }
       const sensitive = card.locator('[data-icl-sensitive]');
       const input = card.locator('[data-icl-input]');
       await expect(sensitive).toBeChecked();
@@ -65,16 +75,42 @@ test.describe('interactive CLI lifecycle', () => {
 
       const cid = await page.locator('#conversation-list .conv-item.active').getAttribute('data-cid');
       expect(cid).toBeTruthy();
+      const readPanelState = () => modelOrkas.electronApp!.evaluate(async (_electron, args) => {
+        const load = (process as any).mainModule.require;
+        const users = load(args.users);
+        const uid = users.getActiveUserId();
+        const sessions = load(args.sessions);
+        const [session] = sessions.listInteractiveCliSessions(uid);
+        const tools = load(args.tools);
+        const cli = tools.createLocalTools({ userId: uid, cid: args.cid })
+          .find((tool: { name: string }) => tool.name === 'interactive_cli');
+        const result = await cli.execute({ action: 'read', session_id: session.session_id }, { state: {} });
+        return { state: JSON.parse(result.content).panel_state, waits: result.endTurnReason === 'waiting_input' };
+      }, {
+        cid,
+        users: path.resolve(__dirname, '../../src/main/features/users.ts'),
+        sessions: path.resolve(__dirname, '../../src/main/model/core-agent/interactive-cli-sessions.ts'),
+        tools: path.resolve(__dirname, '../../src/main/model/core-agent/local-tools.ts'),
+      });
+      if (variant === 'valid') {
+        expect(await readPanelState()).toEqual({ state: 'available', waits: true });
+        // Hold the input in the same disabled state as an in-flight submission.
+        await input.evaluate((element: HTMLInputElement) => { element.disabled = true; });
+        expect(await readPanelState()).toEqual({ state: 'input_unavailable', waits: false });
+        await input.evaluate((element: HTMLInputElement) => { element.disabled = false; });
+      }
       await page.locator('#new-chat-btn').click();
       await expect(card).toHaveCount(0);
       await page.locator(`#conversation-list .conv-item[data-cid="${other.conversation.conversation_id}"]`).click();
       await expect(page.locator('#chat-header-title')).toHaveText('Unrelated E2E task');
       await expect(card).toHaveCount(0);
+      if (variant === 'valid') expect(await readPanelState()).toEqual({ state: 'not_displayed', waits: false });
       const waiting = await modelOrkas.invoke<{ sessions: Array<{ status: string }> }>('interactiveCli.list');
       expect(waiting.sessions).toHaveLength(1);
       expect(waiting.sessions[0]).toMatchObject({ status: 'running', prompt_kind: 'secret' });
       await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
       await expect(card).toBeVisible();
+      if (variant === 'valid') expect(await readPanelState()).toEqual({ state: 'available', waits: true });
       await expect(input).toHaveValue('secret-code-42');
       await expect(input).toHaveAttribute('type', 'password');
 
@@ -105,9 +141,12 @@ test.describe('interactive CLI lifecycle', () => {
       if (invalidStartFirst) {
         // The scripted correction is not proof of real-model convergence. Its
         // input must contain the actual tool rejection before the valid start.
-        expect(JSON.stringify(modelOrkas.modelRequests[2])).toContain('E_BAD_INPUT');
-        expect(JSON.stringify(modelOrkas.modelRequests[2])).toContain('interactive_cli(start) does not accept: session_id');
-        expect(JSON.stringify(modelOrkas.modelRequests[2])).toContain('Use read or send to continue an existing session.');
+        const recoveryRequest = JSON.stringify(modelOrkas.modelRequests[2]);
+        expect(recoveryRequest).toContain('E_BAD_INPUT');
+        expect(recoveryRequest).toContain('The command did not run and no session was created.');
+        expect(recoveryRequest).toContain('keep the same command and call interactive_cli(start) once with session_id omitted');
+      } else {
+        expect(JSON.stringify(modelOrkas.modelRequests)).not.toContain('E_BAD_INPUT');
       }
       const interactiveTool = expect.objectContaining({
         function: expect.objectContaining({ name: 'interactive_cli' }),
@@ -131,6 +170,26 @@ test.describe('interactive CLI lifecycle', () => {
       expect(JSON.stringify(modelOrkas.modelRequests)).not.toContain('secret-code-42');
     });
   }
+
+  test('delivers the running command and hidden panel status in the next model request', async ({ modelOrkas }) => {
+    const page = modelOrkas.page!;
+    // Isolate missing visibility from command execution. The renderer, IPC and model loop run normally.
+    await page.addStyleTag({ content: '.interactive-cli-card { display: none !important; }' });
+    modelOrkas.setInteractiveCliScenario(interactiveCommand(false), 'Hidden E2E CLI');
+    await page.locator('#new-chat-input').fill('Start the deterministic interactive CLI.');
+    await page.locator('#new-chat-send-btn').click();
+
+    const card = page.locator('.interactive-cli-card');
+    await expect(card.locator('[data-icl-output]')).toContainText('Enter password:', { timeout: 20_000 });
+    await expect(card).toBeHidden();
+    await expect.poll(() => modelOrkas.modelRequests.length).toBe(3);
+    const followUp = JSON.stringify(modelOrkas.modelRequests[2]);
+    expect(followUp).toContain('panel_state');
+    expect(followUp).toContain('not_displayed');
+    expect(followUp).toContain('Enter password:');
+    const { sessions } = await modelOrkas.invoke<{ sessions: Array<{ status: string }> }>('interactiveCli.list');
+    expect(sessions).toMatchObject([{ status: 'running' }]);
+  });
 
   test('reveals pending prompts and late failures only when their owning task opens', async ({ orkas }) => {
     const page = orkas.page!;

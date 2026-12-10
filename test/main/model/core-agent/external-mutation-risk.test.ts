@@ -68,8 +68,9 @@ describe('external-mutation-risk › wrapped script inspection', () => {
     ['concatenation onto a SQL variable', `head = "ATT"\nconn.execute(head + "ACH DATABASE '/outside.db' AS y")`],
   ])('keeps approval for a write after SQL hidden past its first token: %s', (_label, attach) => {
     const source = `import sqlite3\nconn = sqlite3.connect(":memory:")\n${attach}\nconn.execute("INSERT INTO y.t VALUES (1)")`;
+    // No resource proof; the sqlite3-only locality evidence is separate.
     expect(classifyExternalMutationScript(source, { language: 'python' })).toEqual([
-      { kind: 'database_write', action: 'insert', target: 'y.t' },
+      { kind: 'database_write', action: 'insert', target: 'y.t', local: 'sqlite_script', sqliteTargets: [':memory:'] },
     ]);
   });
 
@@ -130,7 +131,7 @@ describe('external-mutation-risk › wrapped script inspection', () => {
     const source = 'import sqlite3\nc=sqlite3.connect(":memory:")\nsql="DELETE FROM dogs ' + ' '.repeat(1000)
       + '"\nfor value in [1]:\n pass\n' + 'c.execute(sql)\n'.repeat(300);
     expect(classifyExternalMutationScript(source, { language: 'python' })).toEqual([
-      { kind: 'database_write', action: 'delete', target: 'dogs' },
+      { kind: 'database_write', action: 'delete', target: 'dogs', local: 'sqlite_script', sqliteTargets: [':memory:'] },
     ]);
   });
 
@@ -144,7 +145,7 @@ describe('external-mutation-risk › wrapped script inspection', () => {
     const source = 'import sqlite3\nc = sqlite3.connect(":memory:")\nc.execute("DELETE FROM dogs")\nremote.execute("DELETE FROM dogs")';
     const findings = classifyExternalMutationScript(source, { language: 'python' });
     expect(findings).toHaveLength(2);
-    expect(findings.filter(f => !f.resource)).toEqual([{ kind: 'database_write', action: 'delete', target: 'dogs' }]);
+    expect(findings.filter(f => !f.resource)).toEqual([{ kind: 'database_write', action: 'delete', target: 'dogs', local: 'sqlite_script', sqliteTargets: [':memory:'] }]);
   });
 
   it.each([
@@ -160,7 +161,7 @@ describe('external-mutation-risk › wrapped script inspection', () => {
   it('retains approval when source exceeds the bounded provenance analysis', () => {
     const source = '# padding\n'.repeat(7000) + 'import sqlite3\nc = sqlite3.connect(":memory:")\nc.execute("DELETE FROM dogs")';
     expect(classifyExternalMutationScript(source, { language: 'python' })).toEqual([
-      { kind: 'database_write', action: 'delete', target: 'dogs' },
+      { kind: 'database_write', action: 'delete', target: 'dogs', local: 'sqlite_script', sqliteTargets: [':memory:'] },
     ]);
   });
 
@@ -239,19 +240,186 @@ ssh.exec_command("kubectl rollout status deployment/api")
   });
 
   it('recognizes launching an external application as a visible host side effect', () => {
-    expect(classifyExternalMutationCommand('open', ['https://example.com'])).toEqual({
-      kind: 'external_launch', action: 'open', target: 'https://example.com',
-    });
     expect(classifyExternalMutationCommand('xdg-open', ['./report.html'])).toEqual({
-      kind: 'external_launch', action: 'open', target: './report.html',
+      kind: 'external_launch', action: 'open', target: './report.html', local: 'launch',
     });
     expect(classifyExternalMutationCommand('gio', ['open', './report.html'])).toEqual({
-      kind: 'external_launch', action: 'open', target: './report.html',
-    });
-    expect(classifyExternalMutationCommand('Start-Process', ['https://example.com'])).toEqual({
-      kind: 'external_launch', action: 'start', target: 'https://example.com',
+      kind: 'external_launch', action: 'open', target: './report.html', local: 'launch',
     });
     expect(classifyExternalMutationCommand('open', ['--help'])).toBeNull();
+  });
+
+  it.each([
+    ['open', ['https://example.com/a%20b?q=guide#intro']],
+    ['xdg-open', ['http://example.com/']],
+    ['gio', ['open', 'https://example.com/']],
+    ['Start-Process', ['https://example.com/']],
+    ['Start-Process', ['-FilePath', 'https://example.com/']],
+  ] as const)('treats %s %j as plain web navigation', (cmd, args) => {
+    expect(classifyExternalMutationCommand(cmd, args)).toBeNull();
+  });
+
+  it.each([
+    "SELECT 'DROP TABLE fixtures'",
+    "SELECT 'the user''s UPDATE fixtures SET status = 1'",
+    '/* DROP TABLE fixtures */ SELECT 1',
+    'SELECT 1 -- DROP TABLE fixtures',
+    'SELECT $$DROP TABLE fixtures$$',
+    'SELECT "truncate" FROM fixtures',
+    "SELECT count(*), ('DROP TABLE fixtures') FROM fixtures",
+    "SELECT 'DROP TABLE fixtures', label IN ('DELETE FROM fixtures') FROM fixtures",
+  ])('does not report a write for the read-only query %s', (sql) => {
+    expect(classifyExternalMutationCommand('psql', ['-c', sql])).toBeNull();
+  });
+
+  it('still identifies a write after quoted data and comments', () => {
+    const sql = 'SELECT $$DROP TABLE fixtures$$; /* DELETE FROM fixtures */ UPDATE "Order Items" /* note */ SET status = 1';
+    expect(classifyExternalMutationCommand('psql', ['-c', sql])).toEqual({
+      kind: 'database_write', action: 'update', target: 'Order Items',
+    });
+    expect(classifyExternalMutationCommand('mysql', ['-e', '/*!50000 DELETE FROM fixtures */'])).toMatchObject({
+      kind: 'database_write', action: 'delete', target: 'fixtures',
+    });
+    expect(classifyExternalMutationCommand('psql', ['-c', 'DO $$ BEGIN DELETE FROM fixtures; END $$'])).toMatchObject({
+      kind: 'database_write', action: 'delete', target: 'fixtures',
+    });
+    expect(classifyExternalMutationScript(`cursor.execute("SELECT 'DROP TABLE fixtures'")`)).toEqual([]);
+  });
+
+  it.each([
+    "SELECT fixture_function('UPDATE fixtures SET status = 1')",
+    `SELECT fixture_schema."fixture function" /* note */ (('UPDATE fixtures SET status = 1'))`,
+    "SELECT fixture_function($query$UPDATE fixtures SET status = 1$query$)",
+    "SELECT ('DROP TABLE notes'), fixture_function('UPDATE fixtures SET status = 1'), 'DROP TABLE notes'",
+  ])('preserves write evidence in an opaque SQL function argument: %s', (sql) => {
+    expect(classifyExternalMutationCommand('psql', ['-c', sql])).toEqual({
+      kind: 'database_write', action: 'update', target: 'fixtures',
+    });
+  });
+
+  it('preserves opaque function arguments in script and MySQL query inspection', () => {
+    const sql = 'SELECT fixture_function("UPDATE fixtures SET status = 1")';
+    const expected = { kind: 'database_write', action: 'update', target: 'fixtures' };
+    expect(classifyExternalMutationCommand('mysql', ['-e', sql])).toEqual(expected);
+    expect(classifyExternalMutationScript(`cursor.execute("""${sql}""")`)).toEqual([expected]);
+  });
+
+  // Local programs and files retain the existing Trusted-only exception.
+  it.each([
+    ['open', ['report.pdf']],
+    ['open', ['-a', 'Preview', 'plans/floor 1.png']],
+    ['open', ['.']],
+    ['xdg-open', ['/home/me/out/report.html']],
+    ['Start-Process', ['-FilePath', 'C:\\Tools\\viewer.exe', '-ArgumentList', 'C:\\Proje\\plan-bölgesi.dxf']],
+    ['Start-Process', ['notepad.exe', '-ArgumentList', 'notes.txt', '-WindowStyle', 'Normal']],
+  ] as const)('marks %s %j as a local launch', (cmd, args) => {
+    expect(classifyExternalMutationCommand(cmd, args)).toMatchObject({ kind: 'external_launch', local: 'launch' });
+  });
+
+  it.each([
+    ['open', ['-a', 'Google Chrome', 'https://example.com']],
+    ['open', ['-a', 'Safari', '--args', '--url=https://example.com']],
+    ['xdg-open', ['mailto:someone@example.com']],
+    ['open', ['slack://channel?id=1']],
+    ['open', ['-a', 'Terminal', 'build.sh']],
+    ['open', ['run.command']],
+    ['open', ['bookmark.webloc']],
+    ['open', ['$TARGET']],
+    ['open', ['https://example.com/${TARGET}']],
+    ['open', ['https://example.com/%TARGET%']],
+    ['open', ['https://example.com/', 'run.command']],
+    ['Start-Process', ['ms-settings:privacy']],
+    ['Start-Process', ['\\\\server\\share\\tool.exe']],
+    ['Start-Process', ['//server/share/tool.exe']],
+    ['Start-Process', ['powershell', '-ArgumentList', '-Command', 'Remove-Item -Recurse C:\\data']],
+    ['Start-Process', ['cmd.exe', '-ArgumentList', '/c del data']],
+    ['Start-Process', ['python', '-ArgumentList', 'job.py']],
+    ['Start-Process', ['viewer.exe', '-Verb', 'RunAs']],
+    ['Start-Process', ['viewer.exe', '-Credential', 'admin']],
+    ['Start-Process', ['setup.msi']],
+    ['Start-Process', ['%APPDATA%\\tool.exe']],
+  ] as const)('keeps %s %j outside the local launch class', (cmd, args) => {
+    const finding = classifyExternalMutationCommand(cmd, args);
+    expect(finding).toMatchObject({ kind: 'external_launch' });
+    expect(finding).not.toHaveProperty('local');
+  });
+
+  // Requester decision 2026-11-28: a Python script whose only database module
+  // is sqlite3 writes a local file database.
+  it('marks database writes in sqlite3-only Python as local evidence', () => {
+    const source = [
+      'import os, re, json',
+      'import sqlite3',
+      'from pathlib import Path',
+      'import ezdxf',
+      'from .layers import classify  # local helper',
+      '"""Usage notes: import psycopg2 is not used here."""',
+      '# import pymysql',
+      // A module that is not a database driver may follow `:`; text after
+      // `:` inside a string or a comment is not an import.
+      'try: import ujson as json',
+      'except ImportError: json = None',
+      'print("driver: import pymysql")',
+      'LABELS = {"engine": "import psycopg2"}  # note: import pymongo',
+      "PATTERN = re.compile(r'LAMBA-\\d+')",
+      'db = sqlite3.connect(DB_PATH)',
+      "db.execute('CREATE TABLE IF NOT EXISTS fixtures (floor TEXT, count INTEGER)')",
+      "db.executemany('INSERT INTO fixtures VALUES (?, ?)', rows)",
+      'db.commit()',
+    ].join('\n');
+    const findings = classifyExternalMutationScript(source, { language: 'python' });
+    expect(findings.map(f => f.action).sort()).toEqual(['create', 'insert']);
+    expect(findings.every(f => f.kind === 'database_write' && f.local === 'sqlite_script')).toBe(true);
+  });
+
+  it.each([
+    ['a network driver', 'import sqlite3\nimport psycopg2\nc = conn()\nc.execute("DELETE FROM users")'],
+    ['a driver on the same line', 'import os, pymysql, sqlite3\nc.execute("DELETE FROM users")'],
+    ['a driver after a semicolon', 'import sqlite3; import pymongo\nc.execute("DELETE FROM users")'],
+    ['an ORM submodule', 'import sqlite3\nfrom sqlalchemy.orm import Session\nc.execute("DELETE FROM users")'],
+    ['no sqlite3 import', 'import os\nc.execute("DELETE FROM users")'],
+    ['a dynamic import', 'import sqlite3\ndrv = __import__("psycopg2")\nc.execute("DELETE FROM users")'],
+    ['importlib', 'import sqlite3, importlib\ndrv = importlib.import_module("pymysql")\nc.execute("DELETE FROM users")'],
+    ['a SQLite extension', 'import sqlite3\nc = sqlite3.connect("a.db")\nc.load_extension("./vfs")\nc.execute("DELETE FROM users")'],
+    ['URI mode', 'import sqlite3\nc = sqlite3.connect(target, uri=True)\nc.execute("DELETE FROM users")'],
+    ['a file URI', 'import sqlite3\nc = sqlite3.connect("file:a.db?vfs=remote")\nc.execute("DELETE FROM users")'],
+    ['a UNC share', 'import sqlite3\nc = sqlite3.connect(r"\\\\server\\share\\a.db")\nc.execute("DELETE FROM users")'],
+    ['builtin evaluation', 'import sqlite3\nexec(code)\nc.execute("DELETE FROM users")'],
+    ['a continued import line', 'import sqlite3, os, \\\n    psycopg2\nc.execute("DELETE FROM users")'],
+    // 2026-12-03 review (1203-S1-16): a statement after `:` on the same line.
+    ['a driver after try:', 'import sqlite3\ntry: import psycopg2\nexcept ImportError: pass\nc.execute("DELETE FROM users")'],
+    ['a driver in a one-line if', 'import sqlite3\nif True: import pymysql\nc.execute("DELETE FROM users")'],
+    ['an ORM after else:', 'import sqlite3\nif fast: pass\nelse: from sqlalchemy import create_engine\nc.execute("DELETE FROM users")'],
+  ])('does not mark Python with %s as sqlite3-only', (_label, source) => {
+    const findings = classifyExternalMutationScript(source, { language: 'python' });
+    expect(findings.some(f => f.kind === 'database_write')).toBe(true);
+    expect(findings.every(f => !('local' in f))).toBe(true);
+  });
+
+  it('carries literal and assigned connection targets with the sqlite3-only evidence', () => {
+    const source = [
+      'import sqlite3',
+      'DB = r"C:\\Proje\\AYD.db"',
+      'a = sqlite3.connect(DB)',
+      'b = sqlite3.connect("cache.db")',
+      'a.execute("INSERT INTO t VALUES (1)")',
+    ].join('\n');
+    const [finding] = classifyExternalMutationScript(source, { language: 'python' });
+    expect(finding).toMatchObject({ kind: 'database_write', local: 'sqlite_script' });
+    expect(finding.sqliteTargets?.sort()).toEqual(['C:\\Proje\\AYD.db', 'cache.db']);
+    const shared = classifyExternalMutationScript(source.replace('r"C:\\Proje\\AYD.db"', 'r"\\\\srv\\share\\AYD.db"'), { language: 'python' });
+    expect(shared.every(f => !('local' in f) && !('sqliteTargets' in f))).toBe(true);
+  });
+
+  it('keeps non-Python sources and non-database findings outside the sqlite3-only evidence', () => {
+    expect(classifyExternalMutationScript('import sqlite3\nc.execute("DELETE FROM users")')
+      .every(f => !('local' in f))).toBe(true);
+    const mixed = classifyExternalMutationScript(
+      'import sqlite3, requests\nc.execute("DELETE FROM users")\nrequests.post(url, json=row)',
+      { language: 'python' },
+    );
+    expect(mixed).toContainEqual({ kind: 'external_api_write', action: 'POST' });
+    expect(mixed.find(f => f.kind === 'database_write')?.local).toBe('sqlite_script');
   });
 
   it('does not flag read-only DB/SSH calls or mutation words in comments and output', () => {

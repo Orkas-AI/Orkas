@@ -1,6 +1,10 @@
 # Report Structure
 
 Use this structure for the final report unless the user requests a different format.
+Every factual statement in the report, background and market context included,
+rests on text this run received or its evidence ledger holds, and cites the page
+that states it. Label your own synthesis as inference; mark a fact you did not
+read `Not verified` or leave it out.
 
 ## Title
 

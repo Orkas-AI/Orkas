@@ -61,13 +61,19 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { shell } from 'electron';
 import type { CompletionParams, LLMProvider, StreamEvent } from '#core-agent';
+import type { ModelThinkingLevel } from '@earendil-works/pi-ai';
 
 import { userAuthProfilesFile } from '../paths';
+import { retryFileRead } from '../storage';
+import { customThinkingProvider, directDeepSeekThinkingMap, isModelThinkingLevel, modelThinkingLevels, resolveCustomThinkingModel } from '../model/thinking-levels';
+import { customThinkingWasRejected } from '../model/core-agent/custom-thinking-compatibility';
+import { providerUserCacheKey } from '../model/core-agent/provider-cache-scope';
 import * as localSecrets from '../util/local-secret-store';
 import { MIN_NATIVE_MODEL_CONTEXT_WINDOW, modelContextWindowBelowMinimum } from '../util/model-context-window';
 import { isBearerTokenHeaderSafe } from '../util/http-authorization';
 import { safeExternalUserActionUrl } from '../util/window-security';
 import { getActiveUserId, hasActiveUser } from './users';
+import { DEFAULT_CUSTOM_CONTEXT_WINDOW } from '../model/core-agent/custom-model-window';
 import {
   FEATURED_API_PROVIDERS,
   OAUTH_PROVIDERS,
@@ -98,9 +104,11 @@ import {
 import { isCooledDown, getCooldown, clearCooldown } from '../model/core-agent/profile-cooldown';
 import type { KeyFailureKind } from '../model/core-agent/auth-error';
 import { hasServerProviderModelList } from './client_config';
+import { providerHttpErrorLabel, providerRejectionDetail } from '../model/core-agent/user-visible-errors';
+import { providerErrorFacts } from '../../core-agent/src/shared/provider-error-facts';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
-import { logErrorSummary } from '../util/log-redact';
+import { logErrorSummary, sanitizeLogText } from '../util/log-redact';
 import { sanitizeLogTextForUpload } from '../util/log-sanitize';
 import {
   ORKAS_API_BASE_URL,
@@ -185,6 +193,8 @@ interface ApiKeyProfile {
   baseUrl?: string;
   protocol?: 'openai' | 'responses' | 'anthropic';
   contextWindow?: number;
+  contextWindowPinned?: boolean;
+  contextWindowDiscovered?: boolean;
   maxTokens?: number;
   supportsReasoning?: boolean;
   supportsVision?: boolean;
@@ -308,6 +318,7 @@ interface ProfilesFile {
   version: number;
   profiles: Record<string, StoredProfile>;
   entries: Entry[];
+  thinkingByProvider?: Record<string, ModelThinkingLevel>;
   searchProfiles?: SearchProfile[];
   imageProfiles?: ImageProfile[];
   videoProfiles?: VideoProfile[];
@@ -355,15 +366,37 @@ function decryptProfilesPayload(raw: string, localId: string): { json: string; n
   }
 }
 
-function loadProfiles(opts: { throwOnInvalidExisting?: boolean; userId?: string } = {}): ProfilesFile {
+interface LoadProfilesOptions {
+  throwOnInvalidExisting?: boolean;
+  userId?: string;
+  onFailure?: (phase: string) => void;
+}
+
+function emptyProfiles(): ProfilesFile {
+  return {
+    version: PROFILES_FILE_VERSION,
+    profiles: {},
+    entries: [],
+    searchProfiles: [],
+    imageProfiles: [],
+    videoProfiles: [],
+    ttsProfiles: [],
+  };
+}
+
+function loadProfiles(opts: LoadProfilesOptions = {}): ProfilesFile {
   const uid = opts.userId ?? getActiveUserId();
+  let failureCode = 'profiles_read_failed';
   try {
     const raw = fs.readFileSync(userAuthProfilesFile(uid), 'utf-8');
     // Decrypt current Hosted/Open fallback payloads, or the previous crypto-vault whole-file
     // format. Plain JSON is also accepted as a one-shot migration input.
+    failureCode = 'profiles_decrypt_failed';
     const { json, needsRewrite } = decryptProfilesPayload(raw, uid);
     let shouldRewrite = needsRewrite;
+    failureCode = 'profiles_json_invalid';
     const data = JSON.parse(json) as Partial<ProfilesFile>;
+    failureCode = 'profiles_schema_invalid';
     if (data && typeof data === 'object' && !Array.isArray(data) && data.profiles && typeof data.profiles === 'object' && !Array.isArray(data.profiles)) {
       const profiles: Record<string, StoredProfile> = {};
       for (const [id, p] of Object.entries(data.profiles)) {
@@ -388,6 +421,10 @@ function loadProfiles(opts: { throwOnInvalidExisting?: boolean; userId?: string 
         } as StoredProfile;
       }
       const entries: Entry[] = [];
+      const thinkingByProvider: Record<string, ModelThinkingLevel> = Object.create(null);
+      for (const [scope, level] of Object.entries(data.thinkingByProvider ?? {})) {
+        if (isModelThinkingLevel(level)) thinkingByProvider[scope] = level;
+      }
       const seenEntryKeys = new Set<string>();
       if (Array.isArray(data.entries)) {
         for (const e of data.entries as any[]) {
@@ -417,6 +454,13 @@ function loadProfiles(opts: { throwOnInvalidExisting?: boolean; userId?: string 
           }
           seenEntryKeys.add(key);
           entries.push(entry);
+          if (e.thinking !== undefined) {
+            shouldRewrite = true;
+            const scope = entryThinkingScope(entry, profiles);
+            if (scope && e.thinking?.model === String(e.model) && isModelThinkingLevel(e.thinking.level)) {
+              thinkingByProvider[scope] ??= e.thinking.level;
+            }
+          }
         }
       }
       const searchProfiles = parseSearchProfilesArray((data as any).searchProfiles);
@@ -453,6 +497,7 @@ function loadProfiles(opts: { throwOnInvalidExisting?: boolean; userId?: string 
         version: PROFILES_FILE_VERSION,
         profiles,
         entries,
+        ...(Object.keys(thinkingByProvider).length ? { thinkingByProvider } : {}),
         searchProfiles,
         imageProfiles,
         videoProfiles,
@@ -470,12 +515,45 @@ function loadProfiles(opts: { throwOnInvalidExisting?: boolean; userId?: string 
     }
     throw new Error('auth-profiles schema invalid');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      log.warn('failed to load profiles store', { error: logErrorSummary(err) });
+    const missing = failureCode === 'profiles_read_failed' && (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+    if (!missing) {
+      opts.onFailure?.(failureCode);
+      if (!opts.onFailure) log.warn('failed to load profiles store', { error: logErrorSummary(err), phase: failureCode });
       if (opts.throwOnInvalidExisting) throw err;
     }
   }
-  return { version: PROFILES_FILE_VERSION, profiles: {}, entries: [], searchProfiles: [], imageProfiles: [], videoProfiles: [], ttsProfiles: [] };
+  return emptyProfiles();
+}
+
+/**
+ * Async model inventory/selection reads retry only the native read phase.
+ * Each attempt performs the original read/decode/migration in one synchronous
+ * turn, so a rewrite cannot publish a stale snapshot across a retry wait.
+ * Strict mutation keeps its own contract.
+ */
+async function loadProfilesWithRetry(userId?: string): Promise<ProfilesFile> {
+  if (!userId && !hasActiveUser()) return emptyProfiles();
+  const owner = userId ?? getActiveUserId();
+  let failurePhase = '';
+  try {
+    const store = await retryFileRead(() => {
+      failurePhase = '';
+      return loadProfiles({
+        userId: owner,
+        throwOnInvalidExisting: true,
+        onFailure: phase => { failurePhase = phase; },
+      });
+    }, {
+      beforeAttempt: () => assertActiveAuthOwner(owner),
+      isReadFailure: () => failurePhase === 'profiles_read_failed',
+    });
+    assertActiveAuthOwner(owner);
+    return store;
+  } catch (error) {
+    assertActiveAuthOwner(owner);
+    log.warn('model configuration unavailable', { error: logErrorSummary(error), phase: failurePhase });
+    throw Object.assign(new Error(t('errors.model_config_read_failed')), { code: 'MODEL_CONFIG_READ_FAILED' });
+  }
 }
 
 function parseOrkasApiCredential(raw: unknown): OrkasApiCredential | undefined {
@@ -981,8 +1059,9 @@ function sanitizeCustomLabel(input: string): string {
 }
 
 const CUSTOM_MODEL_PROVIDER = 'custom';
-const DEFAULT_CUSTOM_CONTEXT_WINDOW = 131_072;
-const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
+// Matches pi's custom-model default. The previous 32,768 reserved a quarter of
+// the default window and was sent on every request (2026-11-28 review).
+const DEFAULT_CUSTOM_MAX_TOKENS = 16_384;
 const MAX_CUSTOM_TOKEN_LIMIT = 16_777_216;
 
 function customConfigError(code: string, message: string): Error & { code: string } {
@@ -1072,6 +1151,8 @@ function customRuntimeConfigFromProfile(
       protocol,
       baseUrl,
       contextWindow,
+      ...(profile.contextWindowPinned === true || profile.contextWindowDiscovered === true
+        ? { contextWindowPinned: true } : {}),
       maxTokens,
       ...(profile.supportsReasoning === true ? { supportsReasoning: true } : {}),
       ...(typeof profile.supportsVision === 'boolean'
@@ -1101,7 +1182,17 @@ export interface AuthConfig { provider: string; model: string }
  * pending setup" and redirect the user to the settings page.
  */
 export function hasConfiguredModel(): { configured: boolean } {
-  const store = loadProfiles();
+  return configuredModelState(loadProfiles());
+}
+
+export async function hasConfiguredModelAsync(): Promise<{ configured: boolean }> {
+  const owner = hasActiveUser() ? getActiveUserId() : undefined;
+  const store = await loadProfilesWithRetry(owner);
+  if (owner) assertActiveAuthOwner(owner);
+  return configuredModelState(store);
+}
+
+function configuredModelState(store: ProfilesFile): { configured: boolean } {
   if (store.entries.some((e) => isEntryAllowed(store, e))) return { configured: true };
   if (process.env.ANTHROPIC_API_KEY) return { configured: true };
   return { configured: false };
@@ -1112,9 +1203,10 @@ export function getConfiguredModelCooldown(): {
   cooledUntil: number;
   kind: KeyFailureKind;
   reason: string;
+  providerWait?: true;
 } | null {
   const store = loadProfiles();
-  let best: { profileId: string; cooledUntil: number; kind: KeyFailureKind; reason: string } | null = null;
+  let best: { profileId: string; cooledUntil: number; kind: KeyFailureKind; reason: string; providerWait?: true } | null = null;
   for (const entry of store.entries) {
     if (!isEntryAllowed(store, entry)) continue;
     if (!store.profiles[entry.profileId]) continue;
@@ -1160,11 +1252,13 @@ export async function getConfig(): Promise<AuthConfig> {
   // Default (provider, model) pair is `entries[0]` — the top of the priority
   // list. Credentials + model selection share one source of truth
   // (auth-profiles.json); there's no longer a fallback config.json.
-  const store = loadProfiles();
+  const owner = hasActiveUser() ? getActiveUserId() : undefined;
+  const store = await loadProfilesWithRetry(owner);
   const runtimeResolvable = await buildRuntimeModelResolver(store.entries);
   const first = store.entries.find((entry) => (
     isEntryAllowed(store, entry) && runtimeResolvable(entry.provider, entry.model)
   ));
+  if (owner) assertActiveAuthOwner(owner);
   if (first) return { provider: first.provider, model: first.model };
   return { provider: '', model: '' };
 }
@@ -1247,7 +1341,8 @@ export async function listProviders(): Promise<{ providers: ProviderEntry[] }> {
   // discovery similarly remains in `listModels`.
   const oauthIds = new Set(OAUTH_PROVIDERS.filter((p) => p.supportsOAuth !== false).map((p) => p.id));
 
-  const store = loadProfiles();
+  const owner = hasActiveUser() ? getActiveUserId() : undefined;
+  const store = await loadProfilesWithRetry(owner);
   const byProvider = new Map<string, ProfileView[]>();
   for (const [id, prof] of Object.entries(store.profiles)) {
     if (!isStoredProfileAllowed(prof)) continue;
@@ -1324,6 +1419,7 @@ export async function listProviders(): Promise<{ providers: ProviderEntry[] }> {
     };
   });
 
+  if (owner) assertActiveAuthOwner(owner);
   return { providers };
 }
 
@@ -1484,8 +1580,9 @@ export async function addCustomModelEntry(
     throw customConfigError('CUSTOM_MODEL_INVALID', 'Model ID is invalid');
   }
   const baseUrl = normalizeCustomModelBaseUrl(input.baseUrl, protocol);
+  const requestedWindow = typeof input.contextWindow === 'string' ? input.contextWindow.trim() : input.contextWindow;
   const contextWindow = normalizeCustomTokenLimit(
-    input.contextWindow,
+    requestedWindow,
     DEFAULT_CUSTOM_CONTEXT_WINDOW,
     'contextWindow',
   );
@@ -1504,14 +1601,19 @@ export async function addCustomModelEntry(
       'reasoningEffort must be low, medium, or high',
     );
   }
-  if ((maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS) > contextWindow) {
+  // Equal limits leave no input room: every request would fail admission.
+  if ((maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS) >= contextWindow) {
     throw customConfigError(
       'CUSTOM_TOKEN_LIMIT_INVALID',
-      'Maximum output tokens cannot exceed the context window',
+      'Maximum output tokens must be smaller than the context window',
     );
   }
+  // Only the historical default needs a marker to distinguish an override.
+  const pinContextWindow = contextWindow === DEFAULT_CUSTOM_CONTEXT_WINDOW
+    && requestedWindow != null && requestedWindow !== '';
 
-  const store = loadProfiles({ throwOnInvalidExisting: true });
+  const userId = getActiveUserId();
+  const store = loadProfiles({ throwOnInvalidExisting: true, userId });
   const chosenLabel = rawLabel
     ? sanitizeCustomLabel(rawLabel)
     : autoLabel(store, CUSTOM_MODEL_PROVIDER);
@@ -1532,6 +1634,7 @@ export async function addCustomModelEntry(
     baseUrl,
     protocol,
     contextWindow,
+    ...(pinContextWindow ? { contextWindowPinned: true } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(input.supportsReasoning === true ? { supportsReasoning: true } : {}),
     ...(typeof input.supportsVision === 'boolean'
@@ -1552,7 +1655,8 @@ export async function addCustomModelEntry(
     lastUsed: 0,
     createdAt: existingEntry?.createdAt ?? now,
   });
-  saveProfiles(store);
+
+  saveProfiles(store, userId);
   clearCooldown(profileId);
   invalidateCoreAgentRunner();
   return { profileId, entryId };
@@ -1605,6 +1709,7 @@ export interface EntryView {
   modelName: string;
   modelEditable: boolean;
   modelAvailable: boolean;
+  thinkingLevel?: ModelThinkingLevel;
   includedModels: string[];
   selectable?: boolean;
   availability?: 'available' | 'catalog_removed' | 'credential_missing' | 'context_too_small' | 'service_disabled';
@@ -1627,6 +1732,7 @@ function entryToView(
   modelNameLookup: (p: string, m: string) => string,
   runtimeResolvable = true,
   contextTooSmall = false,
+  thinkingLevel?: ModelThinkingLevel,
 ): EntryView {
   const prof = store.profiles[e.profileId];
   const catalogModel = curatedModelsFor(e.provider).find((model) => model.id === e.model);
@@ -1646,6 +1752,7 @@ function entryToView(
     modelName: modelNameLookup(e.provider, e.model),
     modelEditable: e.provider !== ORKAS_API_PROVIDER && !providerUsesCustomOpenAIConfig(e.provider),
     modelAvailable: isSelectableModel(e.provider, e.model) && runtimeResolvable,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     includedModels: catalogModel?.includedModels ? [...catalogModel.includedModels] : [],
     ...(e.provider === ORKAS_API_PROVIDER && catalogModel ? { official: true } : {}),
     ...(catalogModel?.recommended ? { recommended: true } : {}),
@@ -1672,6 +1779,56 @@ async function buildModelNameLookup(_entries?: readonly Entry[]): Promise<(p: st
     return curated?.name || modelId;
   };
 }
+
+/** Model-facing inventory: a deliberately smaller view than Settings' EntryView.
+ * Never return profile ids/labels, masked keys, URL hosts or raw configuration. */
+export async function getModelDiagnosticInventory(userId: string) {
+  assertActiveAuthOwner(userId);
+  const store = await loadProfilesWithRetry(userId);
+  const resolver = await buildRuntimeModelResolver(store.entries);
+  assertActiveAuthOwner(userId);
+
+  const credentials = Object.values(store.profiles).flatMap(profile =>
+    profile.type === 'api_key' ? [profile.key]
+      : profile.type === 'oauth' ? [profile.access, profile.refresh] : []);
+  const safeIdentifier = (value: string, limit: number): string => {
+    // A custom identifier is user-entered. Protect accidentally pasted
+    // credentials, including a credential belonging to a different entry.
+    if (value.length > limit || credentials.some(secret => secret && value.includes(secret))) return '[redacted]';
+    return sanitizeLogText(value).slice(0, limit);
+  };
+  const cap = 50;
+  const first = store.entries.find(entry => isEntryAllowed(store, entry) && resolver(entry.provider, entry.model));
+  const entries = store.entries.slice(0, cap).map((entry, index) => {
+    const profile = store.profiles[entry.profileId];
+    const custom = customRuntimeConfigFromProfile(profile);
+    return {
+      priority: index + 1,
+      provider: safeIdentifier(entry.provider, 80),
+      model: safeIdentifier(entry.model, 160),
+      availability: entryToView(entry, store, (_provider, model) => model, resolver(entry.provider, entry.model),
+        entryContextWindowTooSmall(store, entry, resolver)).availability,
+      credentials_configured: profile?.type === 'api_key' ? !!profile.key
+        : profile?.type === 'oauth' ? !!profile.access : !!profile,
+      ...(profile?.type === 'oauth' ? { oauth_expired: Date.now() >= profile.expires } : {}),
+      ...(custom ? { custom_config: {
+        protocol: custom.protocol || 'openai',
+        endpoint_scheme: new URL(custom.baseUrl).protocol.slice(0, -1),
+        context_window: custom.contextWindow,
+        max_output_tokens: custom.maxTokens,
+      } } : {}),
+    };
+  });
+  return {
+    default_provider: first ? safeIdentifier(first.provider, 80) : null,
+    default_model: first ? safeIdentifier(first.model, 160) : null,
+    entry_count: store.entries.length,
+    entries_truncated: store.entries.length > cap,
+    entries,
+  };
+}
+
+
 
 
 /** Read only the first eligible transport's metadata for idle code preparation.
@@ -1707,26 +1864,106 @@ export async function getChatPreloadApi(): Promise<string | null> {
   return resolveConfiguredPiModel(catalog, entry.provider, entry.model)?.model.api ?? null;
 }
 
+async function entryThinkingLevels(entry: Entry, store: ProfilesFile, userId?: string): Promise<readonly ModelThinkingLevel[]> {
+  if (entry.provider === ORKAS_API_PROVIDER) return [];
+  if (providerUsesCustomOpenAIConfig(entry.provider)) {
+    const profile = store.profiles[entry.profileId];
+    const config = customRuntimeConfigFromProfile(profile);
+    if (!config || profile?.type !== 'api_key') return [];
+    const scope = { ...config, apiKey: profile.key, modelId: entry.model, userCacheKey: providerUserCacheKey(userId) };
+    return (await resolveCustomThinkingModel(entry.model, config)).levels
+      .filter(level => !customThinkingWasRejected(scope, level));
+  }
+  if (isExternalApiProvider(entry.provider)) {
+    const { buildConfiguredOpenAICompatibleModel, buildDeepSeekModel, buildDoubaoModel, buildRuntimeMoonshotModel } = await import('../model/core-agent/external-providers');
+    const model = entry.provider === 'moonshot' ? await buildRuntimeMoonshotModel(entry.model)
+      : entry.provider === 'deepseek' ? buildDeepSeekModel(entry.model)
+      : entry.provider === 'doubao' ? buildDoubaoModel(entry.model)
+      : buildConfiguredOpenAICompatibleModel(entry.provider, entry.model);
+    if (!model) return [];
+    const thinkingLevelMap = entry.provider === 'deepseek' ? directDeepSeekThinkingMap(entry.model) : undefined;
+    return modelThinkingLevels(thinkingLevelMap ? { ...model, thinkingLevelMap } : model);
+  }
+  const model = resolveConfiguredPiModel(await ca(), entry.provider, entry.model)?.model;
+  return model ? modelThinkingLevels(model) : [];
+}
+
+function entryThinkingScope(entry: Entry, profiles: ProfilesFile['profiles']): string | undefined {
+  if (entry.provider === ORKAS_API_PROVIDER) return undefined;
+  if (!providerUsesCustomOpenAIConfig(entry.provider)) return `provider:${entry.provider}`;
+  const config = customRuntimeConfigFromProfile(profiles[entry.profileId]);
+  if (!config) return undefined;
+  const provider = customThinkingProvider(config);
+  if (provider) return `provider:${provider}`;
+  const identity = `${config.protocol}:${config.baseUrl.replace(/\/+$/, '')}`;
+  return `endpoint:${createHash('sha256').update(identity).digest('hex')}`;
+}
+
+function savedEntryThinking(entry: Entry, store: ProfilesFile): ModelThinkingLevel | undefined {
+  if (!store.thinkingByProvider) return undefined;
+  const scope = entryThinkingScope(entry, store.profiles);
+  return scope ? store.thinkingByProvider[scope] : undefined;
+}
+
+async function effectiveEntryThinking(entry: Entry, store: ProfilesFile, userId?: string): Promise<ModelThinkingLevel | undefined> {
+  const saved = savedEntryThinking(entry, store);
+  return saved && (await entryThinkingLevels(entry, store, userId)).includes(saved) ? saved : undefined;
+}
+
+export async function getEntryThinking(userId: string, entryId: string) {
+  assertActiveAuthOwner(userId);
+  const store = await loadProfilesWithRetry(userId);
+  const entry = store.entries.find(item => item.entryId === entryId);
+  if (!entry || !isEntryAllowed(store, entry)) throw modelNotAvailableError();
+  const levels = await entryThinkingLevels(entry, store, userId);
+  assertActiveAuthOwner(userId);
+  const saved = savedEntryThinking(entry, store);
+  return { model: entry.model, levels, level: saved && levels.includes(saved) ? saved : null };
+}
+
+export async function setEntryThinking(userId: string, entryId: string, model: string, level: unknown) {
+  assertActiveAuthOwner(userId);
+  const store = loadProfiles({ userId, throwOnInvalidExisting: true });
+  const snapshot = JSON.stringify(store);
+  const entry = store.entries.find(item => item.entryId === entryId);
+  if (!entry || entry.model !== model || !isEntryAllowed(store, entry)) throw modelNotAvailableError();
+  const scope = entryThinkingScope(entry, store.profiles);
+  if (!scope) throw modelNotAvailableError();
+  if (level !== null && (!isModelThinkingLevel(level) || !(await entryThinkingLevels(entry, store, userId)).includes(level))) {
+    throw modelNotAvailableError();
+  }
+  const next = isModelThinkingLevel(level) ? level : null;
+  store.thinkingByProvider ??= {};
+  if (next) store.thinkingByProvider[scope] = next;
+  else delete store.thinkingByProvider[scope];
+  const updates = await Promise.all(store.entries
+    .filter(item => entryThinkingScope(item, store.profiles) === scope)
+    .map(async item => ({ entryId: item.entryId, model: item.model,
+      level: item === entry ? next : (await effectiveEntryThinking(item, store, userId)) ?? null })));
+  assertAuthStoreUnchanged(userId, snapshot);
+  saveProfiles(store, userId);
+  return { level: next, updates };
+}
+
 export async function listEntries(
   opts: { includeUnavailable?: boolean } = {},
 ): Promise<{ entries: EntryView[] }> {
-  const store = loadProfiles();
+  const owner = hasActiveUser() ? getActiveUserId() : undefined;
+  const store = await loadProfilesWithRetry(owner);
   const runtimeResolvable = await buildRuntimeModelResolver(store.entries);
   const lookup = await buildModelNameLookup();
-  return {
-    entries: store.entries
+  const entries = await Promise.all(store.entries
       .filter((entry) => (
         opts.includeUnavailable === true
         || (isEntryAllowed(store, entry) && runtimeResolvable(entry.provider, entry.model))
       ))
-      .map((entry) => entryToView(
-        entry,
-        store,
-        lookup,
-        runtimeResolvable(entry.provider, entry.model),
+      .map(async (entry) => entryToView(
+        entry, store, lookup, runtimeResolvable(entry.provider, entry.model),
         entryContextWindowTooSmall(store, entry, runtimeResolvable),
-      )),
-  };
+        await effectiveEntryThinking(entry, store, owner),
+      )));
+  if (owner) assertActiveAuthOwner(owner);
+  return { entries };
 }
 
 /** Composer model list for the open-source build. Every visible row is a
@@ -1774,7 +2011,7 @@ export async function addEntry({
   return { entryId };
 }
 
-export async function updateEntryModel(entryId: string, model: string): Promise<{ entryId: string; model: string }> {
+export async function updateEntryModel(entryId: string, model: string): Promise<{ entryId: string; model: string; thinkingLevel?: ModelThinkingLevel }> {
   const userId = getActiveUserId();
   const id = String(entryId || '').trim();
   const rawModel = String(model || '').trim();
@@ -1789,7 +2026,6 @@ export async function updateEntryModel(entryId: string, model: string): Promise<
   }
   assertModelProviderAllowed(target.provider, m);
   await assertRuntimeSelectableModel(target.provider, m);
-  assertAuthStoreUnchanged(userId, snapshot);
   // Deduplicate: if another entry with the same (provider, model, profileId)
   // already exists, removing the target makes the priority list cleaner.
   const collision = store.entries.find(
@@ -1797,9 +2033,11 @@ export async function updateEntryModel(entryId: string, model: string): Promise<
   );
   if (collision) throw new Error('same (provider, model, profile) entry already exists');
   target.model = m;
+  const thinkingLevel = await effectiveEntryThinking(target, store, userId);
+  assertAuthStoreUnchanged(userId, snapshot);
   saveProfiles(store, userId);
   invalidateCoreAgentRunner();
-  return { entryId: id, model: m };
+  return { entryId: id, model: m, ...(thinkingLevel ? { thinkingLevel } : {}) };
 }
 
 export async function removeEntry(entryId: string): Promise<{ removed: boolean }> {
@@ -1845,10 +2083,11 @@ export async function reorderEntries(orderedIds: string[]): Promise<{ entries: E
   invalidateCoreAgentRunner();
   const lookup = await buildModelNameLookup();
   return {
-    entries: store.entries.map(entry => entryToView(
+    entries: await Promise.all(store.entries.map(async entry => entryToView(
       entry, store, lookup, runtimeResolvable(entry.provider, entry.model),
       entryContextWindowTooSmall(store, entry, runtimeResolvable),
-    )),
+      await effectiveEntryThinking(entry, store, userId),
+    ))),
   };
 }
 
@@ -1903,9 +2142,12 @@ export async function selectEntry(
   invalidateCoreAgentRunner();
 
   const lookup = await buildModelNameLookup();
-  return { entries: store.entries.filter((entry) => (
+  const entries = await Promise.all(store.entries.filter((entry) => (
     isEntryAllowed(store, entry) && runtimeResolvable(entry.provider, entry.model)
-  )).map((entry) => entryToView(entry, store, lookup, true)) };
+  )).map(async (entry) => entryToView(entry, store, lookup, true, false,
+    await effectiveEntryThinking(entry, store, userId))));
+  assertActiveAuthOwner(userId);
+  return { entries };
 }
 
 // ── OAuth flow orchestration ─────────────────────────────────────────────
@@ -2227,11 +2469,13 @@ export function cancelOAuthFlow(flowId: string): { ok: boolean } {
 export interface ChatEntryChoice {
   entryId: string;
   profileId: string;
+  cooldownProbe?: true;
   provider: string;
   model: string;
   apiKey: string;
   customConfig?: CustomOpenAICompatibleRuntimeConfig;
   refreshApiKey?: (rejectedApiKey: string) => Promise<string | undefined>;
+  thinkingLevel?: ModelThinkingLevel;
 }
 
 /**
@@ -2342,9 +2586,19 @@ export function bumpEntryLastUsed(entryId: string): void {
  * Does NOT bump `lastUsed` — that's the caller's job (rotating-provider
  * bumps the winning candidate via `onSuccess`).
  */
-export async function pickChatEntryGroup(): Promise<ChatEntryChoice[]> {
+export async function pickChatEntryGroup(options: {
+  retryLocalCooldown?: boolean;
+} = {}): Promise<ChatEntryChoice[]> {
+  if (!hasActiveUser()) return [];
   const userId = getActiveUserId();
-  const store = loadProfiles({ userId });
+  let store: ProfilesFile;
+  try {
+    store = await loadProfilesWithRetry(userId);
+  } catch (error) {
+    if (!isActiveAuthOwner(userId)) return [];
+    throw error;
+  }
+  if (!isActiveAuthOwner(userId)) return [];
   if (store.entries.length === 0) return [];
   const runtimeResolvable = await buildRuntimeModelResolver(store.entries);
   if (!isActiveAuthOwner(userId)) return [];
@@ -2353,33 +2607,30 @@ export async function pickChatEntryGroup(): Promise<ChatEntryChoice[]> {
   const ordered: Entry[] = [...store.entries];
 
   const choices: ChatEntryChoice[] = [];
+  const locallyCooled: Entry[] = [];
+  // One OAuth profile can back several model entries. Resolve it once per
+  // picker pass so an expired profile performs one refresh-token exchange,
+  // not one sequential exchange per configured model.
   const resolvedApiKeys = new Map<string, Promise<string | undefined>>();
-  for (const entry of ordered) {
-    if (!isEntryAllowed(store, entry)) {
-      log.info(`skipping disabled provider/model ${entry.provider}/${entry.model}`);
-      continue;
+  const resolveChoice = async (entry: Entry, cooldownProbe = false): Promise<void> => {
+    let apiKeyPromise = resolvedApiKeys.get(entry.profileId);
+    if (!apiKeyPromise) {
+      apiKeyPromise = resolveEntryApiKey(store, entry, userId);
+      resolvedApiKeys.set(entry.profileId, apiKeyPromise);
     }
-    if (!runtimeResolvable(entry.provider, entry.model)) {
-      log.info(`skipping unresolved provider/model ${entry.provider}/${entry.model}`);
-      continue;
+    const apiKey = await apiKeyPromise;
+    if (!isActiveAuthOwner(userId)) return;
+    if (!apiKey) {
+
+      return;
     }
-    if (isCooledDown(entry.profileId)) {
-      log.info(`skipping cooled-down profile ${entry.profileId}`);
-      continue;
-    }
-    let pendingKey = resolvedApiKeys.get(entry.profileId);
-    if (!pendingKey) {
-      pendingKey = resolveEntryApiKey(store, entry, userId);
-      resolvedApiKeys.set(entry.profileId, pendingKey);
-    }
-    const apiKey = await pendingKey;
-    // Even an immediately available key crosses an await boundary here.
-    if (!isActiveAuthOwner(userId)) return [];
-    if (!apiKey) continue;
     const customConfig = customRuntimeConfigFromProfile(store.profiles[entry.profileId]);
+    const thinkingLevel = await effectiveEntryThinking(entry, store, userId);
+    if (!isActiveAuthOwner(userId)) return;
     choices.push({
       entryId: entry.entryId,
       profileId: entry.profileId,
+      ...(cooldownProbe ? { cooldownProbe: true as const } : {}),
       provider: entry.provider,
       model: entry.model,
       apiKey,
@@ -2387,7 +2638,38 @@ export async function pickChatEntryGroup(): Promise<ChatEntryChoice[]> {
         refreshApiKey: (rejectedApiKey: string) => refreshOAuthProfileAfterAuthFailure(entry.profileId, rejectedApiKey, userId),
       } : {}),
       ...(customConfig ? { customConfig } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
     });
+  };
+  for (const entry of ordered) {
+    if (!isEntryAllowed(store, entry)) {
+      log.info(`skipping disabled provider/model ${entry.provider}/${entry.model}`);
+
+      continue;
+    }
+    if (!runtimeResolvable(entry.provider, entry.model)) {
+      log.info(`skipping unresolved provider/model ${entry.provider}/${entry.model}`);
+
+      continue;
+    }
+    const cooldownId = entry.profileId;
+    const cooldown = getCooldown(cooldownId);
+    if (cooldown) {
+      log.info(`skipping cooled-down model credential ${cooldownId}`);
+      if (options.retryLocalCooldown && !cooldown.providerWait && cooldown.kind !== 'rate_limit') locallyCooled.push(entry);
+
+      continue;
+    }
+    await resolveChoice(entry);
+    if (!isActiveAuthOwner(userId)) return [];
+  }
+  if (!choices.length) {
+    for (const entry of locallyCooled) {
+      const cooldown = getCooldown(entry.profileId);
+      if (cooldown?.providerWait || cooldown?.kind === 'rate_limit') continue;
+      await resolveChoice(entry, true);
+      if (!isActiveAuthOwner(userId)) return [];
+    }
   }
   return choices;
 }
@@ -2563,11 +2845,18 @@ function sanitizeConnectionError(
 }
 
 function userVisibleConnectionError(
-  safeMessage: string,
-  providerId?: string,
+  err: unknown,
+  providerId: string,
+  sensitive: Parameters<typeof sanitizeConnectionError>[1],
 ): string {
-  return formatUserVisibleModelError(safeMessage, {
-    ...(providerId ? { providerLabel: providerLabel(providerId) } : {}),
+  const label = providerLabel(providerId);
+  const heading = providerHttpErrorLabel(label, providerErrorFacts(err).status);
+  if (heading) {
+    const detail = providerRejectionDetail(err);
+    return detail ? `${heading}\n${sanitizeConnectionError(detail, sensitive)}` : heading;
+  }
+  return formatUserVisibleModelError(sanitizeConnectionError(err, sensitive), {
+    providerLabel: label,
   });
 }
 
@@ -2711,16 +3000,15 @@ export async function testConnection(
       if (chosenProfileId && isActiveAuthOwner(userId)) clearCooldown(chosenProfileId);
       return { ok: true, durationMs, model: probeModel, profileId: chosenProfileId };
     } catch (err) {
-      const errMsg = sanitizeConnectionError(err, { apiKey, customConfig });
       log.warn('testConnection failed (external provider)', {
         provider: pid,
         model: modelForTest,
         durationMs: Date.now() - t0,
-        error: errMsg,
+        error: logErrorSummary(err, { closed: true }),
       });
       return {
         ok: false,
-        error: userVisibleConnectionError(errMsg, pid),
+        error: userVisibleConnectionError(err, pid, { apiKey, customConfig }),
         durationMs: Date.now() - t0,
         profileId: chosenProfileId,
       };
@@ -2755,7 +3043,7 @@ export async function testConnection(
   } catch (err) {
     return {
       ok: false,
-      error: userVisibleConnectionError(sanitizeConnectionError(err, { apiKey }), pid),
+      error: userVisibleConnectionError(err, pid, { apiKey }),
       durationMs: Date.now() - t0,
       profileId: chosenProfileId,
     };

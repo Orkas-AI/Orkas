@@ -12,7 +12,7 @@ afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 function context() {
   return { cwd: root, platform: 'linux' as const, env: {},
     canWrite: (file: string) => file.startsWith(root + path.sep),
-    isProduced: () => false, ownsTree: () => false };
+    ownsTree: () => false };
 }
 describe('ordinary task operations require complete evidence', () => {
   it.each([
@@ -48,9 +48,9 @@ describe('ordinary task operations require complete evidence', () => {
   ])('retains approval without sufficient proof: %s', command => {
     expect([...ordinaryBashReasons(command, context())]).toEqual([]);
   });
-  it('does not treat a produced filename as proof of a previewable document', () => {
+  it('previews an existing task file when its contents and filesystem shape match', () => {
     const file = path.join(root, 'report.pdf');
-    const ctx = { ...context(), isProduced: () => true };
+    const ctx = context();
     fs.writeFileSync(file, '%PDF-1.4 fixture');
     expect([...ordinaryBashReasons('open report.pdf', ctx)]).toEqual(['external_mutation']);
     fs.writeFileSync(file, '#!/bin/sh\necho dangerous');
@@ -85,8 +85,9 @@ describe('ordinary task operations require complete evidence', () => {
     }
     fs.writeFileSync(path.join(root, '.env.example'), 'TOKEN=');
     expect([...ordinaryBashReasons('Get-Content -Raw -LiteralPath .env.example', ctx)]).toEqual(['sensitive_path']);
+    // Requester decision 2026-12-05: a template is public by name, whatever it holds.
     fs.writeFileSync(path.join(root, '.env.example'), 'TOKEN=populated');
-    expect([...ordinaryBashReasons('Get-Content -Raw -LiteralPath .env.example', ctx)]).toEqual([]);
+    expect([...ordinaryBashReasons('Get-Content -Raw -LiteralPath .env.example', ctx)]).toEqual(['sensitive_path']);
   });
 });
 

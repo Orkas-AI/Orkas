@@ -28,7 +28,15 @@ type ElectronRuntime = {
 export interface OfficePageRendererDeps {
   loadElectron?: () => Promise<ElectronRuntime>;
   onTextCollisionAudit?: (audit: TextCollisionAudit) => void;
+  /** Internal region evidence mode. Full Word pagination, no early-page shortcut.
+   * No responsive HTML coordinates may be used with this fixed raster. */
+  regionLayout?: {
+    onLayout: (layout: { page: number; pageCount: number; width: number; height: number }) => void;
+    onText?: (spans: OfficeRegionTextSpan[]) => void;
+  };
 }
+
+export interface OfficeRegionTextSpan { text: string; x: number; y: number; width: number; height: number }
 
 class OfficePageRenderError extends Error {
   readonly code?: string;
@@ -98,6 +106,119 @@ const CONTENT_SIZE_SCRIPT = `(() => {
     height: Math.max(1, Math.ceil(target.offsetHeight || 0)),
   };
 })()`;
+
+function wordRegionLayoutScript(page: number): string {
+  return `(async () => {
+    // orkas-word-region-layout:v1
+    if (typeof window._wordPaginate !== 'function') return { missingPage: true };
+    window._requestedPages = null;
+    // The generated viewer already paginated at load. A second pass mutates
+    // inline auto-spacing and no longer matches the document the user selected.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const pages = Array.from(document.querySelectorAll('.page'));
+    if (!pages.length || pages.length > 250) return { missingPage: true };
+    // OfficeCLI adds overflow pages in document order without data-page.
+    // Its original first-page attribute cannot identify generated pages.
+    const target = pages[${page} - 1];
+    if (!target) return { missingPage: true };
+    // Keep the document's shared font/style nodes and page-selector context.
+    // Removing sibling pages can discard embedded fonts or change :nth-child
+    // layout, so the resulting raster no longer matches the original viewer.
+    for (const child of document.body.children) {
+      if (child !== target && !child.contains(target)) child.style.visibility = 'hidden';
+    }
+    for (const sibling of pages) if (sibling !== target) sibling.style.visibility = 'hidden';
+    target.style.visibility = 'visible';
+    target.style.position = 'fixed';
+    target.style.left = '0'; target.style.top = '0';
+    document.body.style.display = 'block';
+    for (const node of [document.documentElement, document.body]) {
+      node.style.margin = '0'; node.style.padding = '0';
+    }
+    target.style.margin = '0';
+    target.style.display = 'block';
+    target.style.boxShadow = 'none';
+    const rect = target.getBoundingClientRect();
+    const width = Math.ceil(rect.width), height = Math.ceil(rect.height);
+    if (rect.left !== 0 || rect.top !== 0 || width < 1 || height < 1 || width > 1920 || height > 1920) return { missingPage: true };
+    // Retain the fractional CSS page height: rounding it to raster pixels
+    // moves bottom-anchored footers. Only the capture dimensions are rounded.
+    target.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    window.scrollTo(0, 0);
+    return { page: ${page}, pageCount: pages.length, width, height };
+  })()`;
+}
+
+function officeRegionLayoutScript(page: number, spreadsheet: boolean): string {
+  return `(() => {
+    const sheets = Array.from(document.querySelectorAll('.sheet-content'));
+    const pages = ${spreadsheet} ? sheets.map(s => s.querySelector('table')) : Array.from(document.querySelectorAll('.main > .slide-container .slide'));
+    if (!pages.length || pages.length > 250 || pages.some(p => !p)) return {missingPage:true};
+    const target = pages[${page}-1];
+    if (!target || target.offsetParent === null) return {missingPage:true};
+    if (${spreadsheet}) {
+      const sheet=sheets[${page}-1];
+      // Grid evidence cannot silently erase a floating chart/picture that may
+      // cover those cells. Reject any visible content outside the grid branch.
+      for(let parent=target.parentElement;parent&&sheet.contains(parent);parent=parent.parentElement) {
+        if(Array.from(parent.children).some(child=>child!==target&&!child.contains(target)&&child.offsetParent!==null))
+          return {missingPage:true};
+      }
+    }
+    const width = Math.ceil(target.offsetWidth), height = Math.ceil(target.offsetHeight);
+    if (width < 1 || height < 1 || width > 1920 || height > 1920) return {missingPage:true};
+    for (const element of document.body.querySelectorAll('*')) {
+      if (element !== target && !element.contains(target) && !target.contains(element)) element.style.visibility='hidden';
+    }
+    for (let parent=target.parentElement;parent;parent=parent.parentElement) {
+      parent.style.transform='none'; parent.style.overflow='visible';
+    }
+    target.style.setProperty('transform','none','important');
+    target.style.position='fixed'; target.style.left='0'; target.style.top='0'; target.style.margin='0';
+    target.style.width=width+'px'; target.style.height=height+'px';
+    target.style.boxShadow='none'; target.style.visibility='visible';
+    target.querySelectorAll('th').forEach(e=>e.style.position='static');
+    document.documentElement.style.overflow='hidden'; document.body.style.overflow='hidden';
+    window.scrollTo(0,0);
+    return {page:${page},pageCount:pages.length,width,height};
+  })()`;
+}
+
+function wordRegionTextScript(width: number, height: number, page: number, kind = 'word'): string {
+  return `(() => {
+    const kind=${JSON.stringify(kind)};
+    const target = kind==='word' ? document.querySelectorAll('.page')[${page} - 1]
+      : kind==='spreadsheet' ? document.querySelectorAll('.sheet-content')[${page}-1]?.querySelector('table')
+      : document.querySelectorAll('.main > .slide-container .slide')[${page}-1];
+    if (!target) return null;
+    const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+    const spans = [];
+    let node, visited = 0, characters = 0;
+    while ((node = walker.nextNode())) {
+      if (++visited > 20000) return null;
+      if (!node.parentElement || node.parentElement.closest('script,style')) continue;
+      if (kind==='spreadsheet' && node.parentElement.closest('th,.sr-only')) continue;
+      const text = node.textContent || '';
+      if ((characters += text.length) > 100000) return null;
+      // Token ranges are a conservative extraction boundary, not a guess about
+      // document meaning. A multiline token keeps its whole bounding rectangle.
+      const tokens = text.matchAll(/\\S+/gu);
+      for (const token of tokens) {
+        const range = document.createRange();
+        range.setStart(node, token.index);
+        range.setEnd(node, token.index + token[0].length);
+        const rect = range.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          spans.push({ text: token[0], x: rect.left / ${width}, y: rect.top / ${height},
+            width: rect.width / ${width}, height: rect.height / ${height} });
+          if (spans.length > 20000) return null;
+        }
+      }
+    }
+    return spans;
+  })()`;
+}
 
 function withTimeout<T>(promise: Promise<T>, code: string, message: string, timeoutMs = OFFICE_RENDER_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -180,6 +301,13 @@ export async function renderOfficePageToPng(
   deps: OfficePageRendererDeps = {},
 ): Promise<Buffer> {
   assertNotAborted(signal);
+  const regionPage = Number(page);
+  const extension = path.extname(file).toLowerCase();
+  const regionKind = extension === '.xlsx' ? 'spreadsheet' : extension === '.pptx' ? 'presentation' : 'word';
+  if (deps.regionLayout && (!['.docx', '.xlsx', '.pptx'].includes(extension)
+    || !Number.isSafeInteger(regionPage) || regionPage < 1 || regionPage > 250)) {
+    throw new OfficePageRenderError('Region preview requires a valid Word page', { code: 'E_OFFICE_RENDER_PAGE_UNAVAILABLE' });
+  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-office-render-'));
   const htmlPath = path.join(tempDir, 'preview.html');
   let win: ElectronBrowserWindow | null = null;
@@ -187,7 +315,9 @@ export async function renderOfficePageToPng(
   let onAbort: (() => void) | null = null;
   try {
     const rendered = await runOfficeCli(
-      ['view', file, 'html', '-o', htmlPath, '--page', page],
+      deps.regionLayout
+        ? ['view', file, 'html', '-o', htmlPath]
+        : ['view', file, 'html', '-o', htmlPath, '--page', page],
       { cwd, timeoutMs: OFFICE_RENDER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
     );
     if (rendered.code !== 0 || !fs.existsSync(htmlPath)) {
@@ -202,7 +332,10 @@ export async function renderOfficePageToPng(
     // file: responses cannot carry a CSP header. Install the policy before
     // Chromium parses any generated script, preserving Office layout assets.
     const html = await fs.promises.readFile(htmlPath, 'utf8');
-    await fs.promises.writeFile(htmlPath, hardenOfficeHtml(html, true));
+    // Region coordinates must not depend on live font CSS responses. Use the
+    // installed font set and inline paginator; keep the existing network-asset
+    // policy unchanged for ordinary Office screenshots.
+    await fs.promises.writeFile(htmlPath, hardenOfficeHtml(html, !deps.regionLayout));
     assertNotAborted(signal);
 
     const electron = await (deps.loadElectron?.() ?? import('electron') as Promise<ElectronRuntime>);
@@ -258,8 +391,14 @@ export async function renderOfficePageToPng(
       }
     }
 
-    const layout = await win.webContents.executeJavaScript(CONTENT_SIZE_SCRIPT, true);
-    if (layout?.missingPage) {
+    const layout = deps.regionLayout
+      ? await withTimeout(win.webContents.executeJavaScript(regionKind === 'word'
+        ? wordRegionLayoutScript(regionPage) : officeRegionLayoutScript(regionPage, regionKind === 'spreadsheet'), true),
+        'E_OFFICE_RENDER_PAGINATION_TIMEOUT', 'region pagination did not settle')
+      : await win.webContents.executeJavaScript(CONTENT_SIZE_SCRIPT, true);
+    if (layout?.missingPage || (deps.regionLayout && (!layout
+      || layout.page !== regionPage || !Number.isSafeInteger(layout.pageCount) || layout.pageCount < regionPage || layout.pageCount > 250
+      || ![layout.width, layout.height].every(n => Number.isSafeInteger(n) && n > 0 && n <= 1920)))) {
       throw new OfficePageRenderError(`page ${page} has no visible Office page or worksheet.`, { code: 'E_OFFICE_RENDER_PAGE_UNAVAILABLE' });
     }
     const size = normalizeContentSize(layout);
@@ -269,6 +408,17 @@ export async function renderOfficePageToPng(
       'E_OFFICE_RENDER_RESIZE_TIMEOUT', 'resized preview did not settle',
     );
     assertNotAborted(signal);
+
+    let regionText: OfficeRegionTextSpan[] | undefined;
+    if (deps.regionLayout?.onText) {
+      const spans = await withTimeout(win.webContents.executeJavaScript(wordRegionTextScript(size.width, size.height, regionPage, regionKind), true),
+        'E_OFFICE_RENDER_TEXT_TIMEOUT', 'region text collection did not settle');
+      if (!Array.isArray(spans) || spans.length > 20_000 || spans.some(span => !span || typeof span.text !== 'string'
+        || ![span.x, span.y, span.width, span.height].every(Number.isFinite) || span.width <= 0 || span.height <= 0)) {
+        throw new OfficePageRenderError('Region text could not be collected reliably', { code: 'E_OFFICE_RENDER_TEXT_UNAVAILABLE' });
+      }
+      regionText = spans;
+    }
 
     if (deps.onTextCollisionAudit) {
       let audit = unassessedTextCollision('collection_failed');
@@ -297,6 +447,8 @@ export async function renderOfficePageToPng(
       : image.resize({ width: size.width, height: size.height, quality: 'best' });
     const png = normalizedImage.toPNG();
     if (!png.length) throw new OfficePageRenderError('preview screenshot was empty', { code: 'E_OFFICE_RENDER_EMPTY' });
+    deps.regionLayout?.onLayout({ page: regionPage, pageCount: layout.pageCount, width: size.width, height: size.height });
+    if (regionText) deps.regionLayout?.onText?.(regionText);
     return png;
   } finally {
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);

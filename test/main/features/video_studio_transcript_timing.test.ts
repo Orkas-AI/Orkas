@@ -493,12 +493,19 @@ inputs.forEach((f,i)=>fs.writeFileSync(f+'.json',JSON.stringify({transcription:[
 // footage from two days of runs) were refused whole for times past the end of the audio:
 // 60 by 2-100 ms, 44 by a last segment running to the recognizer's window while its words
 // ended inside, 17 by the last words, and never more than 5 words starting after the end
-// (5 of 89). An end past the audio now ends with it, words starting after it are left out of
-// the words, and timing is still refused when many words start after the end.
+// (5 of 89). An end past the audio now ends with it, and timing is still refused when many
+// words start after the end. 2026-12-07: words starting after the end were said: the
+// recognizer had stretched the last segment of a 45.4 s cut to 54.1 s, so its last sentence
+// started after the end and was missing from the captions of four talking-head runs.
 describe.skipIf(process.platform === 'win32')('times past the end of the recording', () => {
   // Ten words inside, the last running past the end, and one starting after it: within the 10%.
   const inside = ['One', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'].map((word, index) => seg(index * 200, index * 200 + 200, ` ${word}`));
-  const late = [{ ...seg(0, 3000, 'One to nine last gone.'), tokens: [...inside, seg(1800, 2600, ' last.'), seg(2100, 2600, ' gone')] }];
+  const late = [{ ...seg(0, 3000, 'One to nine last gone.'), tokens: [...inside, seg(1800, 2050, ' last.'), seg(2050, 2600, ' gone')] }];
+  // One token per character, as whisper.cpp reads Chinese, spread evenly over `from`–`to` ms.
+  const characters = (text: string, from: number, to: number) => {
+    const step = (to - from) / [...text].length;
+    return { ...seg(from, to, text), tokens: [...text].map((c, i) => seg(Math.round(from + i * step), Math.round(from + (i + 1) * step), c)) };
+  };
 
   it.each([
     { label: 'a segment past the end', rows: [seg(0, 3000)], segments: [{ text: 'Keep recognized words.', startSec: 0, endSec: 2 }] },
@@ -511,12 +518,38 @@ describe.skipIf(process.platform === 'win32')('times past the end of the recordi
     expect(JSON.parse(await fs.readFile(output, 'utf8')).segments).toEqual(segments);
   });
 
-  it('leaves a word that starts after the end out of the words, and keeps its text', async () => {
-    await recognize(late);
+  it('ends a last word running past the end with the recording and leaves the words before it as recognized', async () => {
+    await recognize([{ ...seg(0, 3000, 'One to nine last.'), tokens: [...inside, seg(1800, 2600, ' last.')] }]);
     const result: any = await transcribeSpeech({ inputAbsPath: source, timestamps: 'word' });
-    expect(result.summary.words.slice(-2).map((word: any) => [word.text.trim(), word.endSec])).toEqual([['nine', 1.8], ['last.', 2]]);
-    expect(result.summary.words.map((word: any) => word.text.trim())).not.toContain('gone');
-    expect(result.summary.text).toBe('One to nine last gone.');
+    expect(result.summary.words.map((word: any) => [word.text.trim(), word.startSec, word.endSec])).toEqual([
+      ...['One', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'].map((word, index) => [word, (index * 200) / 1000, (index * 200 + 200) / 1000]),
+      ['last.', 1.8, 2],
+    ]);
+  });
+
+  it('keeps the words of a segment stretched past the end, moved back with it before the end', async () => {
+    // The first segment as spoken; the last one, said in 1.0–2.0 s, stretched to 2.3 s so that
+    // its last three characters start after the end of the 2 s recording (3 of 44).
+    const opening = '做会员这件事，很多小店老板都踩过坑，今天说最常见的三个。', closing = '记住这三点，你的会员才真的有用。';
+    await recognize([characters(opening, 0, 1000), characters(closing, 1000, 2300)]);
+    const result: any = await transcribeSpeech({ inputAbsPath: source, transcriptAbsPath: output, timestamps: 'word' });
+    expect(result.ok).toBe(true);
+    const saved = JSON.parse(await fs.readFile(output, 'utf8'));
+    const said = (text: string) => text.replace(/[，。]/g, '');
+    expect(saved.words.map((word: any) => said(word.text)).join('')).toBe(said(opening + closing));
+    expect(saved.segments).toEqual([{ text: opening, startSec: 0, endSec: 1 }, { text: closing, startSec: 1, endSec: 2 }]);
+    const first = saved.words.slice(0, [...said(opening)].length), last = saved.words.slice(first.length);
+    // The first segment keeps its recognized times (28 characters in 1 s); the last fills its own second, in order.
+    expect(first[0]).toMatchObject({ text: '做', startSec: 0, endSec: 0.036 });
+    expect(first[1]).toMatchObject({ text: '会', startSec: 0.036, endSec: 0.071 });
+    expect(first.at(-1)).toMatchObject({ text: '个。', endSec: 1 });
+    expect(last[0].startSec).toBe(1);
+    expect(last.at(-1)).toMatchObject({ text: '用。', endSec: 2 });
+    for (const [i, word] of last.entries()) {
+      expect(word.endSec).toBeGreaterThan(word.startSec);
+      if (i > 0) expect(word.startSec).toBeGreaterThanOrEqual(last[i - 1].endSec);
+    }
+    expect(result.summary.words).toEqual(saved.words);
   });
 });
 

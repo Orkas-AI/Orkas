@@ -59,9 +59,29 @@ function backend(calls: CompletionParams[]): LLMProvider {
   };
 }
 
-// A fitting task must survive preparation and public provider forwarding
-// without losing receipts or adding compaction/retry calls. Release-side
-// candidate capacity rejection is not enabled by the public provider policy.
+function measuredRound(calls: CompletionParams[]) {
+  const receipt = 'r'.repeat(14000);
+  const thinking = 't'.repeat(60000);
+  const transport = backend(calls);
+  transport.stream = async function* (params): AsyncIterable<StreamEvent> {
+    calls.push(params);
+    if (calls.length === 1) {
+      yield { type: 'message_end', model: 'fixture', stopReason: 'tool_use',
+        usage: { inputTokens: 50000, outputTokens: 15000, totalTokens: 65000 },
+        content: [{ type: 'thinking', thinking },
+          { type: 'tool_use', id: 'read-once', name: 'inspect', input: {} }] };
+    } else {
+      yield { type: 'text_delta', text: 'Finished' };
+      yield { type: 'message_end', ...done };
+    }
+  };
+  let executions = 0;
+  const tool = defineTool({ name: 'inspect', description: 'Read the next record', inputSchema: { type: 'object' },
+    async execute() { executions++; return { content: receipt }; } });
+  return { ...harness(new Session(), transport, [tool]), receipt, thinking, executions: () => executions };
+}
+
+const measuredInput = 'a'.repeat(280000);
 describe('request capacity consistency', () => {
   it('remeasures changed thinking even when the request and block objects are reused', () => {
     const thinking = { type: 'thinking' as const, thinking: 't'.repeat(80000) };
@@ -74,54 +94,52 @@ describe('request capacity consistency', () => {
   });
 
   it('sends a calibrated fitting request instead of rejecting the same prepared input', async () => {
+    const calls: CompletionParams[] = [];
+    const { runner, prepared, failures } = measuredRound(calls);
+    const events = await drain(runner.runStream({ message: measuredInput }));
+    expect(events.find(event => event.type === 'done')?.result.meta.error).toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(failures).toEqual([]);
+    expect(JSON.stringify(calls[1].messages)).toContain(measuredInput);
+    expect(estimateCompletionRequestInputTokens(calls[1])).toBeGreaterThan(ceiling);
+    expect(events.some(event => event.type === 'retry' || event.type === 'compaction')).toBe(false);
+    const budget = prepared[1].requestMetadata?.contextBudgetDiagnostics;
+    expect(budget).toMatchObject({ emergency_result: 'not_needed', estimate_source: 'anchored' });
+    expect(calls[1].requestMetadata?.contextBudgetDiagnostics).toMatchObject({
+      estimated_input_tokens: budget?.estimated_input_tokens, estimate_source: 'anchored',
+    });
+  });
+
+  it('does not reuse a session calibration before the candidate produces a measurement', async () => {
     const session = new Session();
     session.beginUserTurn([{ type: 'text', text: 'a'.repeat(332000) }]);
     session.setEstimatorCalibration(3, 4);
     const calls: CompletionParams[] = [];
     const { runner, prepared, failures } = harness(session, backend(calls));
     const events = await drain(runner.runStream({ message: 'Resume', resumeActiveTurn: true }));
-    expect(prepared[0].requestMetadata?.contextBudgetDiagnostics).toMatchObject({ emergency_result: 'not_needed' });
-    expect(events.find(event => event.type === 'done')?.result.meta.error).toBeUndefined();
-    expect(calls).toHaveLength(1);
-    expect(failures).toEqual([]);
-    expect(JSON.stringify(calls[0].messages)).toContain('a'.repeat(332000));
-    expect(events.some(event => event.type === 'retry' || event.type === 'compaction')).toBe(false);
-    expect((calls[0].requestMetadata!.contextBudgetDiagnostics as any).estimated_input_tokens)
-      .toBe((prepared[0].requestMetadata!.contextBudgetDiagnostics as any).estimated_input_tokens);
+    expect(prepared[0].requestMetadata?.contextBudgetDiagnostics).toMatchObject({ emergency_result: 'nothing_to_drop' });
+    expect(events.find(event => event.type === 'done')?.result.meta.error?.code).toBe('CONTEXT_CAPACITY_INSUFFICIENT');
+    expect(calls).toHaveLength(0);
+    expect(failures).toHaveLength(1);
+    expect(JSON.stringify(prepared[0].messages)).toContain('a'.repeat(332000));
   });
 
   it('uses reported usage after a tool round while retaining original thinking and the tool receipt', async () => {
     const calls: CompletionParams[] = [];
-    const receipt = 'r'.repeat(14000);
-    const thinking = 't'.repeat(60000);
-    const realBackend = backend(calls);
-    realBackend.stream = async function* (params): AsyncIterable<StreamEvent> {
-      calls.push(params);
-      if (calls.length === 1) {
-        yield { type: 'message_end', model: 'fixture', stopReason: 'tool_use',
-          usage: { inputTokens: 50000, outputTokens: 15000, totalTokens: 65000 },
-          content: [{ type: 'thinking', thinking },
-            { type: 'tool_use', id: 'read-once', name: 'inspect', input: {} }] };
-      } else {
-        yield { type: 'text_delta', text: 'Finished' };
-        yield { type: 'message_end', ...done };
-      }
-    };
-    let executions = 0;
-    const tool = defineTool({ name: 'inspect', description: 'Read the next record', inputSchema: { type: 'object' },
-      async execute() { executions++; return { content: receipt }; } });
-    const { runner, prepared, failures } = harness(new Session(), realBackend, [tool]);
-    const result = await runner.run({ message: 'a'.repeat(280000) });
+    const { runner, prepared, failures, thinking, receipt, executions } = measuredRound(calls);
+    const result = await runner.run({ message: measuredInput });
     expect(result.meta.error).toBeUndefined();
     expect(result.text).toBe('Finished');
     expect(calls).toHaveLength(2);
-    expect(executions).toBe(1);
+    expect(executions()).toBe(1);
     expect(failures).toEqual([]);
     expect(calls[1].messages.some(message => message.content.some(block => block.type === 'thinking' && block.thinking === thinking))).toBe(true);
     expect(JSON.stringify(calls[1].messages)).toContain(receipt);
     const preparedBudget = prepared[1].requestMetadata!.contextBudgetDiagnostics as any;
     const sentBudget = calls[1].requestMetadata!.contextBudgetDiagnostics as any;
+    expect(estimateCompletionRequestInputTokens(calls[1])).toBeGreaterThan(ceiling);
     expect(preparedBudget.estimated_input_tokens).toBeLessThan(ceiling);
+    expect(preparedBudget.emergency_result).toBe('not_needed');
     expect(sentBudget.estimated_input_tokens).toBe(preparedBudget.estimated_input_tokens);
     expect(sentBudget.estimate_source).toBe('anchored');
   });
@@ -191,13 +209,11 @@ describe('request capacity consistency', () => {
   });
 
   it.each(['stream', 'complete'] as const)('preserves unchanged cloned prepared request calibration in %s', async mode => {
-    const session = new Session();
-    session.beginUserTurn([{ type: 'text', text: 'a'.repeat(332000) }]);
-    session.setEstimatorCalibration(3, 4);
     const calls: CompletionParams[] = [];
-    const { runner } = harness(session, backend(calls));
-    expect((await runner.run({ message: 'Resume', resumeActiveTurn: true })).meta.error).toBeUndefined();
-    const request = calls[0];
+    const { runner } = measuredRound(calls);
+    expect((await runner.run({ message: measuredInput })).meta.error).toBeUndefined();
+    const request = calls[1];
+    expect(request.requestMetadata?.contextBudgetDiagnostics).toMatchObject({ estimate_source: 'anchored' });
     // A request snapshot is data, so request-recording providers can clone it.
     // Both public APIs must still forward this unchanged, calibrated request.
     const { signal: _signal, onRequestFailure: _observer, ...cloneable } = request;

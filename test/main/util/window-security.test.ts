@@ -356,4 +356,6 @@ describe('local HTML preview policy', () => {
     expect(route).toHaveBeenCalledOnce();
     expect(event.preventDefault).toHaveBeenCalledTimes(2); // Handoff and the unsupported host.
   });
+
+
 });

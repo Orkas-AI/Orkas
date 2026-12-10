@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileSourceVersion } from "../tools/file-source-version.js";
 
 import type {
   CommandExecutionObservation,
@@ -26,6 +27,10 @@ const WORKSPACE_RECONCILE_TOTAL_MAX_BYTES = 16 * 1024 * 1024;
 const WORKSPACE_COMPACTED_MAX_PATHS = 2_048;
 const WORKSPACE_COMPACTED_MAX_TURNS = 16;
 const WORKSPACE_COMPACTED_MAX_READS = 256;
+const READ_PROGRESS_MAX_FILES = 4;
+const READ_PROGRESS_MAX_RANGES = 8;
+const READ_PROGRESS_MAX_CHARS = 2_048;
+const READ_PROGRESS_HEADER = "[Document read progress — host-observed text ranges]\n";
 
 export type WorkspaceObservationEntry = {
   sequence: number;
@@ -109,6 +114,10 @@ type NetChange = {
   firstSequence: number;
   lastSequence: number;
 };
+
+type WorkspaceContextHash = { version: string; hash: string };
+type WorkspaceContextHashes = Map<string, WorkspaceContextHash>;
+const workspaceContextHashMemos = new WeakMap<WorkspaceObservationState, WorkspaceContextHashes>();
 
 type DiffRow = {
   kind: " " | "+" | "-";
@@ -308,6 +317,86 @@ function mergeReadRanges(ranges: Array<[number, number]>): Array<[number, number
   return merged;
 }
 
+function unreadRange(ranges: Array<[number, number]>, start: number, end: number): [number, number] | undefined {
+  for (const [lo, hi] of ranges) {
+    if (hi <= start) continue;
+    if (lo > start) return [start, Math.min(lo, end)];
+    start = hi;
+    if (start >= end) return undefined;
+  }
+  return start < end ? [start, end] : undefined;
+}
+
+/** Project active-document facts only when this turn has an archived read receipt. */
+export function projectDocumentReadProgress(
+  state: WorkspaceObservationState | undefined,
+  activeTurnId: number,
+  visibleToolResultIds: ReadonlySet<string>,
+  workingDir?: string,
+): string {
+  if (!state) return "";
+  type Progress = NonNullable<FileReadObservation["pagination"]>;
+  const files = new Map<string, {
+    pagination: Progress;
+    lastEnd: number;
+    archived: boolean;
+    ranges: Array<[number, number]>;
+  }>();
+  const entries = [...compactedReadEntries(state), ...state.entries];
+  for (const entry of entries) {
+    if (entry.turnId !== activeTurnId) continue;
+    const archived = !entry.toolCallId || !visibleToolResultIds.has(entry.toolCallId);
+    for (const read of entry.fileReads ?? []) {
+      const pagination = read.pagination;
+      if (!pagination || !read.charRange) continue;
+      const prior = files.get(read.path);
+      const matching = prior?.pagination.sourceVersion === pagination.sourceVersion
+        && prior.pagination.encoding === pagination.encoding
+        && prior.pagination.totalChars === pagination.totalChars;
+      const ranges = matching ? prior.ranges : [];
+      ranges.push(read.charRange);
+      files.delete(read.path);
+      files.set(read.path, {
+        pagination, lastEnd: read.charRange[1], ranges, archived: archived || (matching && prior.archived),
+      });
+    }
+  }
+  const rows: string[] = [];
+  let remainingChars = READ_PROGRESS_MAX_CHARS - READ_PROGRESS_HEADER.length - 2;
+  let checkedFiles = 0;
+  for (const [filePath, file] of [...files].reverse()) {
+    if (!file.archived) continue;
+    const page = file.pagination;
+    if (workingDir !== undefined && path.resolve(workingDir, page.displayPath) !== filePath) continue;
+    const ranges = mergeReadRanges(file.ranges);
+    const pending = file.lastEnd < page.requestedEnd
+      ? unreadRange(ranges, file.lastEnd, page.requestedEnd) : undefined;
+    const next = pending ?? unreadRange(ranges, 0, page.totalChars);
+    if (!next) continue;
+    // The receipt is evidence about a version already read, not about the
+    // contents or permissions of a replacement. Perform only a metadata check.
+    let current = false;
+    try {
+      const stat = fs.statSync(filePath);
+      current = stat.isFile() && fileSourceVersion(stat) === page.sourceVersion;
+    } catch { /* Unverifiable versions also invalidate their old offsets. */ }
+    const row = JSON.stringify(current ? {
+      path: page.displayPath,
+      covered: ranges.slice(0, READ_PROGRESS_MAX_RANGES),
+      ...(ranges.length > READ_PROGRESS_MAX_RANGES ? { omitted_ranges: ranges.length - READ_PROGRESS_MAX_RANGES } : {}),
+      total_chars: page.totalChars,
+      next_range: `char:${next[0]}-${Math.min(next[1], next[0] + page.pageChars)}`,
+      ...(page.encoding ? { encoding: page.encoding } : {}),
+    } : { path: page.displayPath, status: "previous_ranges_invalid" }).replace(/</g, "\\u003c");
+    if (row.length <= remainingChars) {
+      rows.push(row);
+      remainingChars -= row.length + 1;
+    }
+    if (++checkedFiles >= READ_PROGRESS_MAX_FILES) break;
+  }
+  return rows.length ? `${READ_PROGRESS_HEADER}[${rows.join(",")}]` : "";
+}
+
 /** Compare source coverage in retained observations, not model usefulness or
  * monetary waste. Older evicted reads are unavailable. Missing versions/ranges
  * and incomparable coordinates remain unknown rather than identical.
@@ -391,8 +480,8 @@ export function projectWorkspaceContext(
     visibleToolResultIds?: ReadonlySet<string>;
   } = {},
 ): WorkspaceContextProjection {
-  if (!hasWorkspaceState(state)) return { text: "" };
-  const entries = workspaceEntriesForTurn(state!, activeTurnId);
+  if (!state || !hasWorkspaceState(state)) return { text: "" };
+  const entries = workspaceEntriesForTurn(state, activeTurnId);
   const changes = netChanges(entries);
   const changed = changes.filter(hasNetChange);
   if (!changed.length) return { text: "" };
@@ -415,15 +504,19 @@ export function projectWorkspaceContext(
     "These are tool-observed file facts for the current user turn, not a model summary.",
     "Changed:",
   ];
+  // Preview and commit can project the same files repeatedly. Keep only the
+  // verified hashes of the files shown in the latest bounded projection.
+  const hashes = { previous: workspaceContextHashMemos.get(state), current: new Map<string, WorkspaceContextHash>() };
   for (const change of changed.slice(0, WORKSPACE_CONTEXT_MAX_FILES)) {
     lines.push(`- ${changeStatus(change)} ${displayPath(change.currentPath, opts.workingDir)}`
       + (change.originalPath !== change.currentPath
         ? ` (from ${displayPath(change.originalPath, opts.workingDir)})`
         : "")
       + (change.afterHash ? ` ${change.afterHash}` : "")
-      + (changeIsStale(change) ? " stale=true" : "")
+      + (changeIsStale(change, hashes) ? " stale=true" : "")
       + (change.coverage === "partial" ? " coverage=partial" : ""));
   }
+  workspaceContextHashMemos.set(state, hashes.current);
   if (changed.length > WORKSPACE_CONTEXT_MAX_FILES) {
     lines.push(`- ... ${changed.length - WORKSPACE_CONTEXT_MAX_FILES} more changed file(s); use workspace_diff`);
   }
@@ -468,15 +561,13 @@ export function renderWorkspaceDiff(
     return `<workspace-diff scope="${scope}" files_changed="0">No observed workspace changes matched this request.</workspace-diff>`;
   }
 
-  const creates = changes.filter((change) => !change.beforeExists && change.afterExists).length;
-  const deletes = changes.filter((change) => change.beforeExists && !change.afterExists).length;
-  const renames = changes.filter((change) => change.originalPath !== change.currentPath).length;
-  const updates = changes.length - creates - deletes - renames;
+  const counts = { A: 0, M: 0, D: 0, R: 0 };
+  for (const change of changes) counts[changeStatus(change)]++;
   const coverage = changes.some((change) => change.coverage === "partial") ? "partial" : "exact";
-  const stale = changes.filter(changeIsStale).length;
+  const stale = changes.filter(change => changeIsStale(change)).length;
   const header =
-    `<workspace-diff scope="${scope}" files_changed="${changes.length}" creates="${creates}" `
-    + `updates="${updates}" deletes="${deletes}" renames="${renames}" coverage="${coverage}" stale="${stale}">`;
+    `<workspace-diff scope="${scope}" files_changed="${changes.length}" creates="${counts.A}" `
+    + `updates="${counts.M}" deletes="${counts.D}" renames="${counts.R}" coverage="${coverage}" stale="${stale}">`;
   const lines = [header];
   for (const change of changes) {
     lines.push(changeSummary(change, opts.workingDir));
@@ -500,6 +591,7 @@ function normalizeObservations(input: ToolObservations): ToolObservations {
         ...(read.hash ? { hash: read.hash } : {}),
         ...(read.charRange ? { charRange: [...read.charRange] as [number, number] } : {}),
         ...(read.lineRange ? { lineRange: [...read.lineRange] as [number, number] } : {}),
+        ...normalizedPagination(read),
       }))
     : undefined;
   const fileChanges = Array.isArray(input.fileChanges)
@@ -526,6 +618,26 @@ function validRead(input: FileReadObservation): boolean {
   return !!input && typeof input.path === "string" && !!input.path;
 }
 
+function normalizedPagination(read: FileReadObservation): Pick<FileReadObservation, "pagination"> {
+  const page = read.pagination;
+  const range = read.charRange;
+  if (!page || !Array.isArray(range) || range.length !== 2
+    || ![...range, page.totalChars, page.requestedEnd, page.pageChars].every(Number.isSafeInteger)
+    || range[0] < 0 || range[1] <= range[0] || page.requestedEnd < range[1]
+    || page.totalChars < page.requestedEnd || page.pageChars <= 0
+    || typeof page.sourceVersion !== "string" || page.sourceVersion.length > 160
+    || typeof page.displayPath !== "string" || !page.displayPath || page.displayPath.length > 512
+    || (page.encoding !== undefined && (typeof page.encoding !== "string" || page.encoding.length > 64))) return {};
+  return { pagination: {
+    sourceVersion: page.sourceVersion,
+    displayPath: page.displayPath,
+    totalChars: page.totalChars,
+    requestedEnd: page.requestedEnd,
+    pageChars: page.pageChars,
+    ...(page.encoding ? { encoding: page.encoding } : {}),
+  } };
+}
+
 function validChange(input: FileChangeObservation): boolean {
   return !!input
     && typeof input.sourcePath === "string"
@@ -538,11 +650,7 @@ function cloneEntry(entry: WorkspaceObservationEntry): WorkspaceObservationEntry
   return {
     ...entry,
     ...(entry.fileReads ? {
-      fileReads: entry.fileReads.map((read) => ({
-        ...read,
-        ...(read.charRange ? { charRange: [...read.charRange] as [number, number] } : {}),
-        ...(read.lineRange ? { lineRange: [...read.lineRange] as [number, number] } : {}),
-      })),
+      fileReads: entry.fileReads.map(cloneRead),
     } : {}),
     ...(entry.fileChanges ? { fileChanges: entry.fileChanges.map((change) => ({ ...change })) } : {}),
     ...(entry.execution ? { execution: cloneExecution(entry.execution) } : {}),
@@ -558,10 +666,12 @@ function cloneExecution(input: CommandExecutionObservation): CommandExecutionObs
 }
 
 function cloneRead(read: FileReadObservation): FileReadObservation {
+  const { pagination, ...base } = read;
   return {
-    ...read,
+    ...base,
     ...(read.charRange ? { charRange: [...read.charRange] as [number, number] } : {}),
     ...(read.lineRange ? { lineRange: [...read.lineRange] as [number, number] } : {}),
+    ...(pagination ? normalizedPagination(read) : {}),
   };
 }
 
@@ -1100,7 +1210,7 @@ function changeSummary(change: NetChange, workingDir?: string): string {
   const status = changeStatus(change);
   const current = displayPath(change.currentPath, workingDir);
   const from = displayPath(change.originalPath, workingDir);
-  const pathText = status === "R" ? `${from} -> ${current}` : current;
+  const pathText = status === "R" ? `${from} -> ${current}` : status === "D" ? from : current;
   const details = [
     change.binary ? "binary" : "",
     change.beforeBytes !== undefined ? `before=${change.beforeBytes}` : "",
@@ -1262,7 +1372,10 @@ function samePath(a: string, b: string): boolean {
     : path.resolve(a) === path.resolve(b);
 }
 
-function changeIsStale(change: NetChange): boolean {
+function changeIsStale(change: NetChange, hashes?: {
+  previous?: WorkspaceContextHashes;
+  current: WorkspaceContextHashes;
+}): boolean {
   if (!change.afterExists) return fs.existsSync(change.currentPath);
   let stat: fs.Stats;
   try { stat = fs.statSync(change.currentPath); }
@@ -1270,14 +1383,24 @@ function changeIsStale(change: NetChange): boolean {
   if (!stat.isFile()) return true;
   if (change.afterBytes !== undefined && stat.size !== change.afterBytes) return true;
   if (!change.afterHash || stat.size > STALE_HASH_MAX_BYTES) return false;
-  let body: Buffer;
-  try { body = fs.readFileSync(change.currentPath); }
-  catch { return true; }
-  if (change.afterHash) {
-    const hash = `sha256:${createHash("sha256").update(body).digest("hex")}`;
-    return hash !== change.afterHash;
+  // Fall back to a full check when the filesystem cannot identify the file.
+  const version = hashes && stat.ino > 0 && stat.ctimeMs > 0 ? fileSourceVersion(stat) : undefined;
+  if (hashes && version) {
+    const previous = hashes.previous?.get(change.currentPath);
+    if (previous?.version === version) {
+      hashes.current.set(change.currentPath, previous);
+      return previous.hash !== change.afterHash;
+    }
   }
-  return false;
+  try {
+    const hash = `sha256:${createHash("sha256").update(fs.readFileSync(change.currentPath)).digest("hex")}`;
+    if (hashes && version) {
+      // A write or replacement during the read makes the observation stale.
+      if (fileSourceVersion(fs.statSync(change.currentPath)) !== version) return true;
+      hashes.current.set(change.currentPath, { version, hash });
+    }
+    return hash !== change.afterHash;
+  } catch { return true; }
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {

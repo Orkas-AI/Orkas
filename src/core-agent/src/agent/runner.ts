@@ -1,5 +1,5 @@
 import { formatParameterError } from "../../../../bin/tool-parameter-errors.cjs";
-import { providerRetryAfterMs } from "../shared/provider-error-facts.js";
+import { providerErrorFacts, providerRetryAfterMs } from "../shared/provider-error-facts.js";
 import { completedRepeatKey } from "./repeat-evidence.js";
 import { projectToolInput, appendInputReceipt } from "../../../../bin/tool-input-compat.cjs";
 import { fileFailureForLog } from "../tools/file-diagnostics.js";
@@ -21,6 +21,7 @@ import {
   ContextOverflowError,
   ProviderCandidateChangedError,
   classifyRetryableError,
+  classifyTransientNetworkError,
   isProviderRateLimitError,
   isProviderLegalRestrictionError,
   isProviderSafetyError,
@@ -32,6 +33,7 @@ import {
   errorCodeForLog,
   formatError,
 } from "../shared/errors.js";
+import { providerCredentialFailure } from "../shared/provider-error-facts.js";
 import { createLogger } from "../shared/logger.js";
 import type { CoreAgentConfig } from "../config/schema.js";
 import type { EvolutionConfig } from "../evolution/types.js";
@@ -40,6 +42,7 @@ import type {
   CandidateContextRecovery,
   CandidateContextDraft,
   ProviderContextBudget,
+  ProviderContextImageProjection,
   CompletionParams,
   CompletionResult,
   ToolDefinition,
@@ -106,6 +109,7 @@ import {
   mergeUsage,
   type ActiveCheckpointCandidate,
 } from "./session.js";
+import { createToolImageAdmission, type ImageInputPolicy } from "./image-input-budget.js";
 import {
   DEFAULT_CONTEXT_BUDGET,
   MAX_PER_RESULT_INLINE_TOKENS,
@@ -178,14 +182,18 @@ export interface ReflectionFailure {
  * one of these ran. `read`/`list` are excluded: they are how a reflection
  * gathers context before deciding.
  */
-const REFLECTION_WRITE_ACTIONS: Record<string, readonly string[]> = {
-  metacognition: ['write'],
+const REFLECTION_WRITE_ACTIONS: Record<string, readonly string[] | 'every call'> = {
+  // One action: every successful call replaces the experience note.
+  metacognition: 'every call',
+  // Commander's reflection variant offers no remove or batch.
+  cross_session_memory: ['add', 'replace'],
   skill_manage: ['create', 'patch', 'delete'],
 };
 
 function isReflectionDurableWrite(toolName: string, input: unknown): boolean {
   const actions = REFLECTION_WRITE_ACTIONS[toolName];
   if (!actions) return false;
+  if (actions === 'every call') return true;
   const action = (input as { action?: unknown } | null)?.action;
   return typeof action === 'string' && actions.includes(action);
 }
@@ -271,7 +279,7 @@ class ContextCompactionEmptySummaryError extends Error {
 class ContextCompactionIncompleteSummaryError extends Error {
   readonly code = CONTEXT_COMPACTION_INCOMPLETE_SUMMARY_CODE;
 
-  constructor(outcome: "truncated" | "incomplete") {
+  constructor(readonly outcome: "truncated" | "incomplete") {
     super(outcome === "truncated"
       ? "Active checkpoint summary reached the output limit"
       : "Active checkpoint summary did not end normally");
@@ -422,6 +430,28 @@ function compactionCircuitReason(error: unknown): string | undefined {
   return undefined;
 }
 
+/** Content-free kind of a failed summary for diagnostics. Structured facts
+ *  only; it drives no retry, circuit or rotation decision. The telemetry
+ *  boundary keeps the same closed list (`COMPACTION_FAILURE_KINDS`). */
+function compactionFailureKind(error: unknown): string {
+  if (error instanceof ContextCompactionIncompleteSummaryError) {
+    return error.outcome === "truncated" ? "summary_truncated" : "summary_incomplete";
+  }
+  const { status, codes } = providerErrorFacts(error, false);
+  if (codes.includes(CONTEXT_COMPACTION_IDLE_TIMEOUT_CODE)) return "idle_timeout";
+  if (codes.includes(CONTEXT_COMPACTION_TIMEOUT_CODE)) return "total_timeout";
+  if (codes.some((code) => code === CONTEXT_COMPACTION_EMPTY_SUMMARY_CODE || code.startsWith("PROVIDER_EMPTY_"))) {
+    return "summary_empty";
+  }
+  if (codes.includes("PROVIDER_NO_FIRST_EVENT_TIMEOUT")) return "no_first_event";
+  if (codes.includes("CONTEXT_OVERFLOW") || codes.includes("context_length_exceeded")) return "context_overflow";
+  const credential = providerCredentialFailure(error, false);
+  if (credential) return credential === "rate_limit" ? "rate_limited" : "credential";
+  if (codes.includes("PROVIDER_NETWORK_EXHAUSTED") || codes.includes("PROVIDER_RETRIES_EXHAUSTED")
+    || classifyTransientNetworkError(error)) return "provider_unavailable";
+  return status !== undefined && status < 500 ? "request_rejected" : "other";
+}
+
 const TOOL_BOUNDARY_SYNTHESIS_CONTROL =
   "The last tool result reached an authoritative user-input boundary. Write exactly one concise, user-facing reply from that result and then end the turn. "
   + "Do not call or retry any tool, do not expose internal reasoning or protocol fields, and do not claim an artifact, success, charge, or recovery that the result does not explicitly establish. "
@@ -468,34 +498,27 @@ function estimateRequestInputTokens(
   systemPrompt: string,
   toolDefs: unknown[],
   turnEphemeral?: string,
+  workingDir?: string,
+  imagePolicy?: ImageInputPolicy,
+  imageProjection?: ProviderContextImageProjection,
 ): number {
   return estimateCompletionRequestInputTokens({
     model: "",
-    messages: session.getMessagesForModel(turnEphemeral ? { turnContext: turnEphemeral } : undefined),
+    messages: session.getMessagesForModel({ turnContext: turnEphemeral, workingDir }),
     systemPrompt,
     tools: toolDefs as CompletionParams["tools"],
-  });
+  }, imagePolicy, imageProjection);
 }
-
-const requestThinkingTokenCache = new WeakMap<object, { text: string; tokens: number }>();
 
 /** Price the actual request view at preparation and candidate admission, including scoped
  * controls already in messages. Reuse Session's block cache and tool schema
  * cache; never serialize binary media or read/mutate session state. Plaintext
  * thinking is conservatively included even if a foreign adapter omits it. */
-export function estimateCompletionRequestInputTokens(params: CompletionParams): number {
-  let tokens = sumMessageTokens(params.messages)
+export function estimateCompletionRequestInputTokens(
+  params: CompletionParams, imagePolicy?: ImageInputPolicy, imageProjection?: ProviderContextImageProjection,
+): number {
+  return sumMessageTokens(imageProjection?.project(params.messages) ?? params.messages, true, imagePolicy)
     + estimateFixedOverheadTokens(params.systemPrompt || "", params.tools || []);
-  for (const message of params.messages) for (const block of message.content) {
-    if (block.type !== "thinking") continue;
-    let cached = requestThinkingTokenCache.get(block);
-    if (!cached || cached.text !== block.thinking) {
-      cached = { text: block.thinking, tokens: estimateTextTokens(block.thinking) };
-      requestThinkingTokenCache.set(block, cached);
-    }
-    tokens += cached.tokens;
-  }
-  return tokens;
 }
 
 /** Remaining safe request capacity for this tool-use step. Each call retains
@@ -631,6 +654,14 @@ export function errorCodeForMeta(err: unknown): string | undefined {
     break;
   }
   return fallback;
+}
+
+function providerCodeForDisplay(err: unknown): string | undefined {
+  const { status, codes } = providerErrorFacts(err, false);
+  if (status === undefined) return undefined;
+  return codes.find(code => /^[a-z][a-z0-9_.-]{0,63}$/i.test(code)
+    && !GENERIC_WRAPPER_ERROR_CODES.has(code.toUpperCase())
+    && !/^PROVIDER_|^UNKNOWN$/i.test(code));
 }
 
 /** Concurrency cap for an opted-in parallel tool batch (G4). Env-overridable;
@@ -1018,6 +1049,15 @@ const OUTPUT_LIMIT_CONTINUATION_CONTROL = [
   "Continue the current task from the preserved context, using available tools when needed. Continue any unfinished text without repeating it.",
 ].join("\n");
 
+// A normal (untruncated) response may end after reasoning with neither public
+// text nor a tool call. The run gets one request-only continuation that
+// replays that reasoning; see "Reasoning-only response continuation" in
+// docs/architecture/core-agent-runtime-engineering-contract.md.
+const REASONING_ONLY_CONTINUATION_CONTROL = [
+  "The preceding response ended after reasoning, with no answer text and no tool call.",
+  "Continue the current task from the preserved context: give the answer, or call the tool you need.",
+].join("\n");
+
 const MAX_OUTPUT_CONTINUATION_ATTEMPTS = 3;
 const OUTPUT_LIMIT_TOOL_RETRY_CHAR_CEILINGS = [12_000, 6_000] as const;
 
@@ -1225,6 +1265,8 @@ export class AgentRunner {
   private readonly transformToolResult: ToolResultTransformer | null;
   private readonly toolContextState: Record<string, unknown>;
   private readonly programmaticToolPolicy: ProgrammaticToolPolicy | null;
+  /** Description-only views; the registered executors and authorization are unchanged. */
+  private readonly programmaticDefinitionViews = new Map<string, AgentTool>();
   private programmaticToolCallSequence = 0;
   private readonly diagnosticRunnerRef = randomBytes(12).toString("hex");
   private diagnosticBatchSequence = 0;
@@ -1320,7 +1362,21 @@ export class AgentRunner {
       this.tools.set(tool.name, tool);
     }
     if (this.programmaticToolPolicy && !disabledToolNames.has(RUN_PROGRAM_TOOL_NAME)) {
+      const policy = this.programmaticToolPolicy;
+      if (policy.eligibilityMode) {
+        for (const tool of this.tools.values()) {
+          const mode = policy.eligibilityMode(tool.name);
+          if ((mode !== "allow" && mode !== "conditional") || !policy.isEligible(tool.name) || tool.name === RUN_PROGRAM_TOOL_NAME) continue;
+          const tag = mode === "conditional" ? "[run_program: conditional]" : "[run_program]";
+          // The view is used only for serialization, preserving dynamic
+          // descriptions, schema getters and the original executor identity.
+          this.programmaticDefinitionViews.set(tool.name, Object.create(tool, {
+            description: { get: () => `${tool.description} ${tag}`, enumerable: true },
+          }) as AgentTool);
+        }
+      }
       this.tools.set(RUN_PROGRAM_TOOL_NAME, createRunProgramTool({
+        eligibilityMarkers: !!policy.eligibilityMode,
         // Programmatic eligibility and authorization are separate from the
         // provider-visible tool surface. `tool_load` exists to disclose schemas
         // to the model; it must not silently become an execution permission
@@ -1331,6 +1387,10 @@ export class AgentRunner {
             name !== RUN_PROGRAM_TOOL_NAME
             && this.programmaticToolPolicy!.isEligible(name)
           )),
+        directToolAvailability: (name) => {
+          if (!this.tools.has(name)) return undefined;
+          return name !== RUN_PROGRAM_TOOL_NAME && (this.isToolActive?.(name) ?? true);
+        },
         invokeTool: (name, input, parentCtx) => (
           this.invokeProgrammaticTool(name, input, parentCtx)
         ),
@@ -1358,7 +1418,12 @@ export class AgentRunner {
    * Hosts use this read-only snapshot for diagnostics and telemetry instead of
    * reconstructing the surface before late core tools are registered. */
   getActiveToolDefinitions(): ToolDefinition[] {
-    return this.activeTools().map(toToolDefinition);
+    return this.definitionsFor(this.activeTools());
+  }
+
+  private definitionsFor(tools: readonly AgentTool[]): ToolDefinition[] {
+    const mark = this.programmaticDefinitionViews.size > 0 && tools.some(tool => tool.name === RUN_PROGRAM_TOOL_NAME);
+    return tools.map(tool => toToolDefinition(mark ? this.programmaticDefinitionViews.get(tool.name) ?? tool : tool));
   }
 
   private toolUnavailableMessage(name: string): string {
@@ -1724,10 +1789,17 @@ export class AgentRunner {
     // Real-usage anchor for request-level context decisions. Set after each
     // completed main-loop call; summary/reflection calls never touch it —
     // their requests have a different shape and would misprice this one.
-    let requestTokenAnchor: RequestTokenAnchor | null = null;
+    let requestTokenAnchor: (RequestTokenAnchor & { budgetKey?: string; imageLimit?: number }) | null = null;
+    let estimatorBudgetKey: string | undefined;
+    let estimatorImageLimit: number | undefined;
+    const anchorFor = (budget?: ProviderContextBudget, images?: ProviderContextImageProjection) =>
+      requestTokenAnchor?.budgetKey === budget?.key && requestTokenAnchor?.imageLimit === images?.limit
+      ? requestTokenAnchor : null;
     // Carry admission pressure to the next preparation pass, never tool calls
     // or their arguments. The current round still executes exactly once.
     let exhaustedResultCallCount = 0;
+    let pendingReadResultTokens = 0;
+    let readBudgetRecoveryUsed = false;
     // One reactive overflow recovery per overflow EVENT. The pre-call checks
     // can under-measure a request (no anchor before the first call, an
     // invalidated anchor, image bytes); the provider's refusal is then the
@@ -1802,6 +1874,10 @@ export class AgentRunner {
     let outputLimitUnrecovered = false;
     let outputLimitContinuationAttempts = 0;
     let outputRecoveryHasToolCall = false;
+    // At most one reasoning-only continuation per run; `Pending` marks the
+    // draft currently carried by that continuation request.
+    let reasoningOnlyRecoveryUsed = false;
+    let reasoningOnlyRecoveryPending = false;
     const convergenceSignals = (): AgentRunConvergenceSignal[] => {
       const signals: AgentRunConvergenceSignal[] = [];
       if (toolLoopLimitNudgeSent) signals.push("tool_loop_limit_nudge");
@@ -1883,7 +1959,9 @@ export class AgentRunner {
           ? []
           : this.getActiveToolDefinitions();
         const outputRecoveryControl = continuingOutput
-          ? (outputRecoveryHasToolCall
+          ? (reasoningOnlyRecoveryPending
+              ? REASONING_ONLY_CONTINUATION_CONTROL
+              : outputRecoveryHasToolCall
               ? outputLimitToolRetryControl(outputLimitToolRetryChars(
                   outputLimitContinuationAttempts - 1,
                   this.config.models.catalog[servedModelId ?? modelId]?.maxOutputTokens,
@@ -1907,7 +1985,11 @@ export class AgentRunner {
             ...(toolBoundarySynthesisPending ? [toolBoundarySynthesisControl] : []),
           ];
         };
-        const messageOptions = { turnContext: params.turnEphemeral, markStableCacheHistory: params.cacheRetention === "long" };
+        const messageOptions = {
+          turnContext: params.turnEphemeral,
+          markStableCacheHistory: params.cacheRetention === "long",
+          workingDir: params.workingDir ?? ".",
+        };
         const requestMessagesNow = (controls = requestControlsNow(),
           persisted = this.session.getMessagesForModel(messageOptions)): Message[] => {
           const messages: Message[] = outputContinuationDraft?.content.length
@@ -1916,10 +1998,6 @@ export class AgentRunner {
             : persisted;
           return withRequestScopedControls(messages, controls);
         };
-        const estimatePreparedRequest = (): number => estimateCompletionRequestInputTokens({
-          model: modelId, messages: requestMessagesNow(), systemPrompt, tools: toolDefs,
-        });
-
         const reconciledWorkspace = this.session.reconcileWorkspaceObservations();
         if (reconciledWorkspace) {
           log.info("workspace observations reconciled", {
@@ -1933,6 +2011,15 @@ export class AgentRunner {
         // to use a larger fallback once compacts back onto the earlier model
         // instead of staying on the fallback for every later round.
         const candidateBudget = provider.contextBudget?.();
+        const imagePolicy = candidateBudget?.imagePolicy;
+        const imageProjection = provider.contextImageProjection?.("next");
+        const requestAnchor = anchorFor(candidateBudget, imageProjection);
+        if (estimatorBudgetKey !== candidateBudget?.key || estimatorImageLimit !== imageProjection?.limit) {
+          this.session.setEstimatorCalibration(1, 1);
+        }
+        const estimatePreparedRequest = (): number => estimateCompletionRequestInputTokens({
+          model: modelId, messages: requestMessagesNow(), systemPrompt, tools: toolDefs,
+        }, imagePolicy, imageProjection);
         const callBudgetModel = candidateBudget?.model ?? provider.contextBudgetModel?.() ?? servedModelId;
         const historyModel = candidateBudget ?? this.modelCatalogEntry(modelId, callBudgetModel);
         if (historyModel?.contextWindow && Number.isFinite(historyModel.contextWindow)) {
@@ -1963,22 +2050,31 @@ export class AgentRunner {
           input_ceiling_tokens: Math.floor(callUsableInputTokens * CONTEXT_COMPACTION_TRIGGER_RATIO),
           window_source: historyModel?.contextWindow ? 'catalog' : 'fallback',
         };
-        const resultCapacityExhausted = exhaustedResultCallCount > 0 && calculateToolResultInlineBudget({
+        const availableResultTokens = (toolCallCount: number) => calculateToolResultInlineBudget({
           requestTokensBeforeResults: anchoredRequestTokens(
-            requestTokenAnchor,
+            requestAnchor,
             estimatePreparedRequest(),
             this.session.contentEpoch(),
             this.session.getEstimatorCalibration(),
           ).tokens,
           usableInputTokens: callUsableInputTokens,
-          toolCallCount: exhaustedResultCallCount,
-        }) === 0;
+          toolCallCount,
+        });
+        const resultCapacityExhausted = exhaustedResultCallCount > 0 && availableResultTokens(exhaustedResultCallCount) === 0;
+        // An explicit follow-up read can run on its own. Recheck its measured
+        // receipt requirement against the next candidate and one result reserve.
+        const readReceiptMinimum = pendingReadResultTokens;
+        const recoverReadBudget = !resultCapacityExhausted && !callContextBudget.windowTooSmall
+          && !readBudgetRecoveryUsed && readReceiptMinimum > 0
+          && availableResultTokens(1) < readReceiptMinimum;
+        if (recoverReadBudget) readBudgetRecoveryUsed = true;
+        pendingReadResultTokens = 0;
         contextBudgetDiagnostics.result_capacity_exhausted = resultCapacityExhausted ? 1 : 0;
         // Reuse checkpoint selection and its latest-round protection. Under
         // observed admission pressure the optional older tail cannot borrow
         // space needed by results. Tiny windows retain emergency-only policy.
         const preparationBudget = resultCapacityExhausted && !callContextBudget.windowTooSmall
-          ? { ...callContextBudget, activeProcessTrigger: 0, activeRetainTokens: 0 }
+          ? { ...callContextBudget, proactiveCompaction: true, activeProcessTrigger: 0, activeRetainTokens: 0 }
           : callContextBudget;
 
         const prepareContextStartedAt = Date.now();
@@ -1996,8 +2092,10 @@ export class AgentRunner {
             {
               usableInputTokens: callUsableInputTokens,
               fixedOverheadTokens: estimateFixedOverheadTokens(systemPrompt, toolDefs, budgetEphemeral || undefined),
+              imagePolicy,
               diagnostics: contextBudgetDiagnostics,
             },
+            recoverReadBudget,
           );
           // Recheck both request size and exhausted result capacity after the
           // normal summary attempt before using the existing lossy fallback.
@@ -2007,12 +2105,15 @@ export class AgentRunner {
             budgetEphemeral || undefined,
             callUsableInputTokens,
             compactionControl,
-            requestTokenAnchor,
+            requestAnchor,
             contextBudgetDiagnostics,
             exhaustedResultCallCount,
             estimatePreparedRequest,
           );
           exhaustedResultCallCount = 0;
+          if (recoverReadBudget && availableResultTokens(1) < readReceiptMinimum) {
+            pendingRequestControls.push("Context preparation did not free enough room for the file receipt. If the file is needed, ask the user to select a model with a larger context window.");
+          }
         } finally {
           if (this.session.contentEpoch() !== progressContextEpoch) resetProgressEvidence();
           // Cancellation can interrupt a summary before this call returns.
@@ -2071,8 +2172,8 @@ export class AgentRunner {
           ...(params.thinkingLevel !== undefined ? { reasoning: params.thinkingLevel } : {}),
         };
         const preparedTokens = anchoredRequestTokens(
-          requestTokenAnchor,
-          estimateCompletionRequestInputTokens(completionParams),
+          requestAnchor,
+          estimateCompletionRequestInputTokens(completionParams, imagePolicy, imageProjection),
           this.session.contentEpoch(),
           this.session.getEstimatorCalibration(),
         );
@@ -2090,6 +2191,7 @@ export class AgentRunner {
           tools: completionParams.tools,
           ...preparedTokens,
           ...(candidateBudget ? { budget: candidateBudget } : {}),
+          ...(imageProjection ? { imageLimit: imageProjection.limit } : {}),
         };
         if (provider.contextBudget && !candidateCompactionAttempted && !committedRateLimitRecovery) {
           completionParams.recoverCandidateContext = this.candidateContextRecovery({
@@ -2190,7 +2292,7 @@ export class AgentRunner {
             streamingTool = null;
           } else if (ev.type === "retry") {
             visibleRetryAttempt += 1;
-            yield { type: "retry", attempt: visibleRetryAttempt, reason: ev.reason };
+            yield { ...ev, attempt: visibleRetryAttempt };
           } else if (ev.type === "images_omitted") {
             yield { type: "images_omitted", count: ev.count, providerId: ev.providerId };
           } else if (ev.type === "provider_fallback") {
@@ -2204,6 +2306,7 @@ export class AgentRunner {
               ...(ev.candidateCount !== undefined ? { candidateCount: ev.candidateCount } : {}),
               ...(ev.fromModel ? { fromModel: ev.fromModel } : {}),
               ...(ev.toModel ? { toModel: ev.toModel } : {}),
+              ...(ev.httpStatus !== undefined ? { httpStatus: ev.httpStatus } : {}),
               ...(ev.serverFallbackReason ? { serverFallbackReason: ev.serverFallbackReason } : {}),
             };
           } else if (ev.type === "provider_empty") {
@@ -2356,6 +2459,33 @@ export class AgentRunner {
           }
         }
 
+        // A normal response that carries only reasoning is not an answer. Give
+        // it one continuation per run through the shared draft path: the
+        // reasoning is replayed (never persisted twice) and the request-only
+        // control asks for the answer or a tool call. Authoritative user-input
+        // boundaries keep their single synthesis inference.
+        if (
+          !continuingOutput && !truncated && !containsToolCall
+          && !toolBoundarySynthesisPending && !reasoningOnlyRecoveryUsed
+          && partialOutput.content.length > 0 && !partialOutput.text.trim()
+        ) {
+          reasoningOnlyRecoveryUsed = true;
+          reasoningOnlyRecoveryPending = true;
+          // Signed/native response metadata keeps its own message boundary.
+          outputContinuationDraft = partialOutput.content.some(item =>
+            item.googleNativeReplay || (item.type === "text" && item.textSignature))
+            ? { ...partialOutput, replayContents: [partialOutput.content] }
+            : partialOutput;
+          outputRecoveryHasToolCall = false;
+          log.warn("reasoning_only_response_detected", {
+            model: result.model,
+            stopReason: result.stopReason,
+            recoveryPath: "task_continuation_scheduled",
+          });
+          attempt = -1;
+          continue;
+        }
+
         if (truncated || (continuingOutput && !containsToolCall)) {
           const prior = outputContinuationDraft;
           const signedReplay = prior?.replayContents
@@ -2372,7 +2502,18 @@ export class AgentRunner {
         }
 
         const emptyRecovery = continuingOutput && !containsToolCall && !partialOutput.text.trim();
-        if (truncated || emptyRecovery) {
+        // Its single continuation came back without an answer again: end as
+        // the ordinary empty answer the host already reports, not as an
+        // output-limit failure. Truncation inside it joins output-limit recovery.
+        const reasoningOnlyRecoveryExhausted = reasoningOnlyRecoveryPending && emptyRecovery && !truncated;
+        if (reasoningOnlyRecoveryExhausted && !recoveryReplayToCommit) {
+          result = {
+            ...result,
+            content: recoveredDraft.content.filter(item => item.type !== "text" || item.text.trim()),
+          };
+        }
+        if (truncated || (emptyRecovery && !reasoningOnlyRecoveryExhausted)) {
+          reasoningOnlyRecoveryPending = false;
           outputContinuationDraft = recoveredDraft;
           outputRecoveryHasToolCall = containsToolCall;
           if (truncated && outputLimitContinuationAttempts < MAX_OUTPUT_CONTINUATION_ATTEMPTS) {
@@ -2419,15 +2560,25 @@ export class AgentRunner {
           return;
         }
         if (continuingOutput) {
-          log.info("output_limit_recovered", {
-            model: result.model,
-            attempts: outputLimitContinuationAttempts,
-            effectiveMaxTokens: streamEffectiveMaxTokens ?? null,
-            recoveryPath: containsToolCall ? "tool_execution_resumed" : "text_continuation_recovered",
-          });
+          if (reasoningOnlyRecoveryPending) {
+            log.info("reasoning_only_recovery_settled", {
+              model: result.model,
+              recoveryPath: reasoningOnlyRecoveryExhausted
+                ? "empty_answer"
+                : containsToolCall ? "tool_execution_resumed" : "answer_recovered",
+            });
+          } else {
+            log.info("output_limit_recovered", {
+              model: result.model,
+              attempts: outputLimitContinuationAttempts,
+              effectiveMaxTokens: streamEffectiveMaxTokens ?? null,
+              recoveryPath: containsToolCall ? "tool_execution_resumed" : "text_continuation_recovered",
+            });
+          }
           outputContinuationDraft = null;
           outputLimitContinuationAttempts = 0;
           outputRecoveryHasToolCall = false;
+          reasoningOnlyRecoveryPending = false;
         }
 
         // Keep signed responses separate for provider replay; merged prose is
@@ -2448,20 +2599,27 @@ export class AgentRunner {
         // — in the correct direction automatically. A call with no usable
         // prompt accounting clears the anchor instead of keeping a stale one.
         const anchorFootprint = usageRequestFootprintTokens(result.usage);
+        const servedBudget = provider.contextBudget?.("served");
+        const servedImages = provider.contextImageProjection?.("served");
         if (anchorFootprint > 0) {
+          const sentMessages = servedImages?.project(requestMessages) ?? requestMessages;
           const estimatedAtAnchor = estimateCompletionRequestInputTokens({
             ...completionParams,
-            messages: [...requestMessages, { role: "assistant", content: responseContent }],
-          });
+            messages: [...sentMessages, { role: "assistant", content: responseContent }],
+          }, servedBudget?.imagePolicy);
           requestTokenAnchor = {
             realTokens: anchorFootprint,
             estimatedTokens: estimatedAtAnchor,
             contentEpoch: this.session.contentEpoch(),
+            budgetKey: servedBudget?.key,
+            imageLimit: servedImages?.limit,
           };
           // The same scope-matched pair (both include this call's response)
           // also feeds the session-level calibration that de-biases the
           // segment-trigger comparisons — see Session.setEstimatorCalibration.
           this.session.setEstimatorCalibration(anchorFootprint, estimatedAtAnchor);
+          estimatorBudgetKey = servedBudget?.key;
+          estimatorImageLimit = servedImages?.limit;
         } else {
           requestTokenAnchor = null;
         }
@@ -2709,14 +2867,17 @@ export class AgentRunner {
         // The final host transformer claims capacity synchronously, so concurrent
         // results cannot together exhaust the next request's available headroom.
         const contextModelId = streamModel || modelId;
-        const usableInputTokens = this.resolveUsableInputTokens(modelId, streamModel, provider.contextBudget?.("served"));
+        const usableInputTokens = this.resolveUsableInputTokens(modelId, streamModel, servedBudget);
         const requestTokensBeforeToolResults = anchoredRequestTokens(
-          requestTokenAnchor,
+          anchorFor(servedBudget, servedImages),
           estimateRequestInputTokens(
             this.session,
             systemPrompt,
             toolDefs,
             params.turnEphemeral,
+            messageOptions.workingDir,
+            servedBudget?.imagePolicy,
+            servedImages,
           ),
           this.session.contentEpoch(),
           this.session.getEstimatorCalibration(),
@@ -2726,7 +2887,32 @@ export class AgentRunner {
           usableInputTokens,
           toolCallCount: toolCalls.length,
         });
+        const imageBudget = provider.contextBudget?.("image");
+        // Optional history can be folded. Compare the mandatory footprint with
+        // each eligible route's own image cost before deferring the result.
+        const imageBase = imageBudget && (estimateFixedOverheadTokens(systemPrompt, toolDefs, params.turnEphemeral)
+          + sumMessageTokens([{ role: "assistant", content: toolCalls }], true));
+        const toolImageAdmission = imageBudget && imageBase !== undefined
+          ? createToolImageAdmission((imageBudget.imageRoutes ?? [imageBudget]).map(route => ({
+            policy: route.imagePolicy,
+            remainingTokens: calculateToolResultInlineBudget({
+              requestTokensBeforeResults: imageBase + this.session.estimateActiveUserInputTokens(route.imagePolicy),
+              usableInputTokens: route.contextWindow - route.maxOutputTokens,
+              toolCallCount: toolCalls.length,
+            }),
+          }))) : undefined;
         exhaustedResultCallCount = inlineResultTokensThisRound === 0 ? toolCalls.length : 0;
+        let deliveredFileContent = false;
+        const observeReadBudget = (name: string, result: ToolResult): void => {
+          if (name !== "read_files") return;
+          const capacity = result.observations?.readResultCapacity;
+          if (capacity && capacity.availableTokens > 0) {
+            pendingReadResultTokens = Math.max(pendingReadResultTokens, capacity.minimumTokens);
+          }
+          deliveredFileContent ||= readBudgetRecoveryUsed && (result.observations?.fileReads?.some(({ charRange }) => (
+            charRange && charRange[1] > charRange[0]
+          )) ?? false);
+        };
         const toolState: ToolContext["state"] = {
           ...this.toolContextState,
           commandSessionEnabled: this.activeTools().some((tool) => tool.name === "process_session"),
@@ -2745,6 +2931,7 @@ export class AgentRunner {
             remainingTokens: inlineResultTokensThisRound,
             perResultTokens: MAX_PER_RESULT_INLINE_TOKENS,
             verbatimDocumentTokens: MAX_VERBATIM_DOCUMENT_INLINE_TOKENS,
+            ...(toolImageAdmission ? { toolImageAdmission } : {}),
           },
           toolResultReadLedger: {
             epoch: compactionCount,
@@ -2866,6 +3053,7 @@ export class AgentRunner {
             }
             timings.toolMs += Math.max(0, Date.now() - sequentialToolStartedAt);
             const toolResult = outcome.result;
+            observeReadBudget(call.name, toolResult);
             const addedToolNames = this.newlyActiveToolNames(activeToolsBefore);
             const progressReadAfter = inspectProgressRead(call);
             const callProgress = progressEvidence.observe(call.name, outcome, progressReadAfter, progressReadBefore);
@@ -3020,6 +3208,7 @@ export class AgentRunner {
           this.session.withContextMutationBatch(() => {
             for (const call of batch) {
               const c = pResults.get(call.id)!;
+              observeReadBudget(call.name, c.result);
               const progressReadBefore = progressReadsBefore.get(call.id);
               const progressReadAfter = inspectProgressRead(call);
               const callProgress = progressEvidence.observe(call.name, c, progressReadAfter, progressReadBefore);
@@ -3084,6 +3273,8 @@ export class AgentRunner {
           }
         }
 
+        // A clean read makes a later capacity failure a new blockage.
+        if (deliveredFileContent && pendingReadResultTokens === 0) readBudgetRecoveryUsed = false;
         await this.session.flushPending(params.signal);
         if (resultSaveFailure) terminalSkipMessage = "Not executed: a prior tool output could not be saved.";
         if ((resultSaveFailure || endTurnRequested || boundarySynthesisRequested) && terminalBatchIndex >= 0) {
@@ -3170,8 +3361,9 @@ export class AgentRunner {
         // genuinely overflows is recovered by the ContextOverflowError
         // handler below.
         const tokensBeforeResolved = anchoredRequestTokens(
-          requestTokenAnchor,
-          estimateRequestInputTokens(this.session, systemPrompt, toolDefs, params.turnEphemeral),
+          anchorFor(servedBudget, servedImages),
+          estimateRequestInputTokens(this.session, systemPrompt, toolDefs, params.turnEphemeral,
+            messageOptions.workingDir, servedBudget?.imagePolicy, servedImages),
           this.session.contentEpoch(),
           this.session.getEstimatorCalibration(),
         );
@@ -3385,6 +3577,8 @@ export class AgentRunner {
             kind: "auth",
             message: err.message,
             code: errorCodeForMeta(err) || "AUTH_ERROR",
+            statusCode: providerHttpStatusOf(err),
+            providerCode: providerCodeForDisplay(err),
           }, lastUsage, toolLoops, compactionCount, false, [...toolNamesSet], [...skillsLoadedSet], transientToolErrors, permanentToolErrors, finalizedRunTimings(startTime, timings), convergenceSignals());
           yield { type: "done", result: e };
           return;
@@ -3411,11 +3605,16 @@ export class AgentRunner {
           // message is already committed, so the retry rebuilds the request
           // without re-adding it.
           const overflowToolDefs = this.getActiveToolDefinitions();
+          const overflowImagePolicy = provider.contextBudget?.()?.imagePolicy;
+          const overflowImages = provider.contextImageProjection?.("next");
           const overflowEstimateBefore = estimateRequestInputTokens(
             this.session,
             systemPrompt,
             overflowToolDefs,
             params.turnEphemeral,
+            params.workingDir ?? ".",
+            overflowImagePolicy,
+            overflowImages,
           );
           const overflowLog = {
             phase: "context_overflow",
@@ -3433,6 +3632,8 @@ export class AgentRunner {
               kind: "context_overflow",
               message: `${err.message} (a recovery pass already folded this request's droppable context)`,
               code: errorCodeForMeta(err) || "CONTEXT_OVERFLOW",
+              statusCode: providerHttpStatusOf(err),
+              providerCode: providerCodeForDisplay(err),
             }, lastUsage, toolLoops, compactionCount, false, [...toolNamesSet], [...skillsLoadedSet], transientToolErrors, permanentToolErrors, finalizedRunTimings(startTime, timings), convergenceSignals());
             yield { type: "done", result: e };
             return;
@@ -3453,6 +3654,9 @@ export class AgentRunner {
             systemPrompt,
             overflowToolDefs,
             params.turnEphemeral,
+            params.workingDir ?? ".",
+            overflowImagePolicy,
+            overflowImages,
           );
           yield {
             type: "context_status",
@@ -3476,6 +3680,8 @@ export class AgentRunner {
               kind: "context_overflow",
               message: err.message,
               code: errorCodeForMeta(err) || "CONTEXT_OVERFLOW",
+              statusCode: providerHttpStatusOf(err),
+              providerCode: providerCodeForDisplay(err),
             }, lastUsage, toolLoops, compactionCount, false, [...toolNamesSet], [...skillsLoadedSet], transientToolErrors, permanentToolErrors, finalizedRunTimings(startTime, timings), convergenceSignals());
             yield { type: "done", result: e };
             return;
@@ -3522,7 +3728,9 @@ export class AgentRunner {
             waitMs,
           });
           visibleRetryAttempt += 1;
-          yield { type: "retry", attempt: visibleRetryAttempt, reason, waitMs };
+          const httpStatus = providerHttpStatusOf(err);
+          yield { type: "retry", attempt: visibleRetryAttempt, reason, waitMs,
+            ...(httpStatus !== undefined ? { httpStatus, model: modelId, providerId: provider.id } : {}) };
           recoveryWaitMs += waitMs;
           const retryWaitStartedAt = Date.now();
           await sleep(waitMs, params.signal);
@@ -3537,6 +3745,7 @@ export class AgentRunner {
             ? (isProviderRateLimitError(err) ? "PROVIDER_RATE_LIMIT_EXHAUSTED" : "RETRY_EXHAUSTED")
             : errorCodeForMeta(err),
           statusCode: providerHttpStatusOf(err),
+          providerCode: providerCodeForDisplay(err),
         }, lastUsage, toolLoops, compactionCount, false, [...toolNamesSet], [...skillsLoadedSet], transientToolErrors, permanentToolErrors, finalizedRunTimings(startTime, timings), convergenceSignals());
         yield { type: "done", result: e };
         return;
@@ -3580,7 +3789,7 @@ export class AgentRunner {
   }> {
     opts.params.signal?.throwIfAborted();
     await this.session.flushPending(opts.params.signal);
-    const messages = [...this.session.getMessagesForModel()];
+    const messages = [...this.session.getMessagesForModel({ workingDir: opts.params.workingDir ?? "." })];
     let completedResult: CompletionResult | undefined;
     let text = "";
     let complete = false;
@@ -3867,7 +4076,8 @@ export class AgentRunner {
       usableInputTokens,
       requestCeilingTokens: Math.floor(usableInputTokens * CONTEXT_COMPACTION_TRIGGER_RATIO),
       fixedOverheadTokens: estimateFixedOverheadTokens(systemPrompt, toolDefs, turnEphemeral),
-      residentStateTokens: this.session.estimateResidentStateTokens(),
+      residentStateTokens: this.session.estimateResidentStateTokens(candidateBudget?.imagePolicy),
+      retainedImageTokens: this.session.estimateRetainedToolImageTokens(candidateBudget?.imagePolicy),
       historyOccupancyTokens: this.session.estimateCalibratedHistoryTokens(),
     });
     if (budget.windowTooSmall) {
@@ -3895,7 +4105,8 @@ export class AgentRunner {
     signal?: AbortSignal,
     retryContext?: CompletionParams["retryContext"],
     budget: ContextBudget = DEFAULT_CONTEXT_BUDGET,
-    costContext?: { usableInputTokens: number; fixedOverheadTokens: number; diagnostics?: Record<string, number | string> },
+    costContext?: { usableInputTokens: number; fixedOverheadTokens: number; imagePolicy?: ImageInputPolicy; diagnostics?: Record<string, number | string> },
+    recoverReadBudget = false,
   ): AsyncIterable<AgentRunEvent> {
     throwIfAborted(signal);
     const compactionControl = control ?? {
@@ -3909,10 +4120,14 @@ export class AgentRunner {
     const activeCheckpointInputBudget = costContext
       ? calculateActiveCheckpointInputBudget(costContext.usableInputTokens)
       : undefined;
-    const activeSelection = this.session.selectPendingActiveCheckpoint(
-      budget,
-      activeCheckpointInputBudget,
-    );
+    const imagePolicy = costContext?.imagePolicy;
+    const normalSelection = budget.proactiveCompaction
+      ? this.session.selectPendingActiveCheckpoint(budget, activeCheckpointInputBudget, undefined, true, imagePolicy)
+      : { candidate: null };
+    const forceReadCheckpoint = recoverReadBudget && !normalSelection.candidate && !normalSelection.capacityIssue;
+    const activeSelection = forceReadCheckpoint
+      ? this.session.selectPendingActiveCheckpoint({ ...budget, activeProcessTrigger: 0, activeRetainTokens: 0 }, activeCheckpointInputBudget, undefined, true, imagePolicy)
+      : normalSelection;
     if (activeSelection.capacityIssue) {
       const capacityFingerprint = [
         "active-capacity",
@@ -3933,7 +4148,7 @@ export class AgentRunner {
     const activeFingerprint = activeCandidate ? activeCheckpointFingerprint(activeCandidate) : "";
     if (activeCandidate && this.claimCompactionCandidate(compactionControl, activeFingerprint)) {
       const activeCompactionStartedAt = Date.now();
-      const modelViewTokensBefore = this.session.estimateModelTokens();
+      const modelViewTokensBefore = this.session.estimateModelTokens(true, imagePolicy);
       if (costContext?.diagnostics) costContext.diagnostics.compaction_before_tokens = modelViewTokensBefore;
       const activeCostFields = costContext
         ? compactionCostFields(this.session, compactionControl, budget, costContext.usableInputTokens, costContext.fixedOverheadTokens)
@@ -3992,9 +4207,9 @@ export class AgentRunner {
       try {
         let summary = await summarize(activeCandidate);
         const retryGroupCount = Math.floor(activeCandidate.groups.length / 2);
-        if (summary.outcome === "truncated" && retryGroupCount > 0 && Date.now() < compactionDeadlineAt) {
+        if (!forceReadCheckpoint && summary.outcome === "truncated" && retryGroupCount > 0 && Date.now() < compactionDeadlineAt) {
           const retry = this.session.selectPendingActiveCheckpoint(
-            budget, activeCheckpointInputBudget, retryGroupCount,
+            budget, activeCheckpointInputBudget, retryGroupCount, true, imagePolicy,
           ).candidate;
           // Only the exact oldest prefix of the original complete groups is eligible.
           if (retry?.groups.length === retryGroupCount && retry.groups.every((group, index) => {
@@ -4036,6 +4251,7 @@ export class AgentRunner {
           summaryText,
           selectedCandidate.checkpointThroughMessageIndex,
           budget.summaryHardTokens,
+          imagePolicy,
         );
         const savings = modelViewTokensBefore - tokensAfter;
         if (savings <= 0) {
@@ -4090,12 +4306,14 @@ export class AgentRunner {
         compactionControl.consecutiveFailures++;
         compactionControl.disabledReason = compactionCircuitReason(err) ?? compactionControl.disabledReason;
         const errorCode = errorCodeForLog(err);
+        const failureKind = compactionFailureKind(err);
         const providerEmptyFields = compactionProviderEmptyFields(activeProviderEmpty);
         log.warn("context compaction failed", {
           ...activeLog,
           ...checkpointFields(selectedCandidate),
           error: logErrorRef(err),
           errorCode,
+          failureKind,
           ...providerEmptyFields,
         });
         yield {
@@ -4105,6 +4323,7 @@ export class AgentRunner {
             fingerprint: activeFingerprint,
             error: formatError(err),
             errorCode,
+            failureKind,
             durationMs,
             failures: compactionControl.failures,
             disabledReason: compactionControl.disabledReason,
@@ -4160,18 +4379,23 @@ export class AgentRunner {
     const epoch = this.session.contentEpoch();
     const project = (summary: string, through: number) => opts.project(summary, through, budget.summaryHardTokens);
     const runner = this;
-    const before = request.requestTokenEstimate!.tokens;
     let plan: {
       checkpoint: ActiveCheckpointCandidate;
       request: CompletionParams;
       summaryTokens: number;
-      projectedTokens: number;
+      projectedMessages: Message[];
     } | null | undefined;
     let attempted = false;
     let draft: CandidateContextDraft | undefined;
     return async function* (limits, provider) {
       if (runner.session.contentEpoch() !== epoch) return;
-      if (draft) return draft.inputTokens <= limits.main ? draft : undefined;
+      const price = (messages: Message[]) =>
+        estimateCompletionRequestInputTokens({ ...request, messages }, limits.imagePolicy, limits.imageProjection);
+      const before = limits.estimatedInputTokens ?? request.requestTokenEstimate!.tokens;
+      if (draft) {
+        const inputTokens = price(draft.messages);
+        return inputTokens <= limits.main ? { ...draft, inputTokens } : undefined;
+      }
       if (attempted || control.disabledReason || control.consecutiveFailures >= MAX_CONSECUTIVE_COMPACTION_FAILURES) return;
       if (plan === undefined) {
         plan = null;
@@ -4183,19 +4407,18 @@ export class AgentRunner {
           limits.maxSummary - estimateCompletionRequestInputTokens(summaryRequest));
         if (inputBudget <= 0) return;
         const { candidate: checkpoint } = runner.session.selectPendingActiveCheckpoint(
-          { ...budget, activeProcessTrigger: 0, activeRetainTokens: 0 }, inputBudget, undefined, false,
+          { ...budget, activeProcessTrigger: 0, activeRetainTokens: 0 }, inputBudget, undefined, false, limits.imagePolicy,
         );
         if (!checkpoint) return;
         summaryRequest.messages = [...checkpoint.messages, ...summaryRequest.messages];
-        const mandatory = estimateCompletionRequestInputTokens({ ...request,
-          messages: project("Checkpoint", checkpoint.checkpointThroughMessageIndex) });
         plan = { checkpoint, request: summaryRequest,
           summaryTokens: estimateCompletionRequestInputTokens(summaryRequest),
-          projectedTokens: mandatory + budget.summaryTargetTokens };
+          projectedMessages: project("Checkpoint", checkpoint.checkpointThroughMessageIndex) };
       }
-      if (!plan || plan.summaryTokens > limits.summary || plan.projectedTokens > limits.main
-        || plan.projectedTokens >= before) return;
-      const { checkpoint, request: summaryRequest, summaryTokens, projectedTokens } = plan;
+      if (!plan || plan.summaryTokens > limits.summary) return;
+      const projectedTokens = price(plan.projectedMessages) + budget.summaryTargetTokens;
+      if (projectedTokens > limits.main || projectedTokens >= before) return;
+      const { checkpoint, request: summaryRequest, summaryTokens } = plan;
       const fingerprint = `candidate:${activeCheckpointFingerprint(checkpoint)}`;
       if (!runner.claimCompactionCandidate(control, fingerprint)) return;
       attempted = true;
@@ -4221,7 +4444,7 @@ export class AgentRunner {
         control.disabledReason = compactionCircuitReason(err) ?? control.disabledReason;
         log.warn("candidate context compaction failed", { ...data, error: logErrorRef(err) });
         yield { type: "context_status", phase: "active_process_compaction_failed",
-          data: { ...data, errorCode: errorCodeForLog(err) } };
+          data: { ...data, errorCode: errorCodeForLog(err), failureKind: compactionFailureKind(err) } };
         return;
       } finally {
         durationMs = Math.max(0, Date.now() - startedAt);
@@ -4230,10 +4453,10 @@ export class AgentRunner {
       if (runner.session.contentEpoch() !== epoch) return;
       const through = checkpoint.checkpointThroughMessageIndex;
       const messages = project(summary, through);
-      const inputTokens = estimateCompletionRequestInputTokens({ ...request, messages });
+      const inputTokens = price(messages);
       if (inputTokens >= before) {
         yield { type: "context_status", phase: "active_process_compaction_failed",
-          data: { ...data, errorCode: "no_context_savings" } };
+          data: { ...data, errorCode: "no_context_savings", failureKind: "no_savings" } };
         return;
       }
       draft = {
@@ -4360,7 +4583,7 @@ export class AgentRunner {
    * Host catalogs contain the rotation candidates, so use their smallest window.
    */
   getReflectionInputBudget(fixedReviewPrompt: string): number {
-    const tools = this.activeTools().filter((tool) => tool.name !== "manage_execution_plan").map(toToolDefinition);
+    const tools = this.definitionsFor(this.activeTools().filter((tool) => tool.name !== "manage_execution_plan"));
     return Math.max(0, this.reflectionInputCeiling()
       - estimateFixedOverheadTokens(REFLECTION_SYSTEM_PROMPT, tools)
       - estimateTextTokens(fixedReviewPrompt));
@@ -4433,7 +4656,7 @@ export class AgentRunner {
             .filter((tool) => tool.name !== "manage_execution_plan")
             .map((tool) => [tool.name, tool] as const),
         );
-        const toolDefs = [...reflectionTools.values()].map(toToolDefinition);
+        const toolDefs = this.definitionsFor([...reflectionTools.values()]);
         if (estimateRequestInputTokens(reflectSession, REFLECTION_SYSTEM_PROMPT, toolDefs)
           > this.reflectionInputCeiling()) {
           throw new ContextOverflowError("Reflection input exceeds safe model capacity");
@@ -4914,6 +5137,7 @@ async function streamCompletionWithDeadline(
   try {
     iterator = provider.stream({ ...params, signal: controller.signal })[Symbol.asyncIterator]();
     let text = "";
+    let hasSummaryText = false;
     let content: MessageContent[] | undefined;
     let terminal: Pick<Extract<StreamEvent, { type: "message_end" }>, "stopReason" | "providerTermination"> | undefined;
 
@@ -4926,7 +5150,14 @@ async function streamCompletionWithDeadline(
       const event = step.value;
       if (event.type === "text_delta") {
         text += event.text;
-        if (event.text.trim()) refreshIdleTimer();
+        if (event.text.trim()) {
+          hasSummaryText = true;
+          refreshIdleTimer();
+        }
+      } else if (event.type === "thinking_delta" && !hasSummaryText
+        && event.chars > 0 && (event.text === undefined || event.text.trim())) {
+        // Rotation can finish its startup wait on reasoning before any summary text arrives.
+        refreshIdleTimer();
       } else if (event.type === "provider_empty") {
         if (event.usage) onUsage(usageFromStreamPartial(event.usage));
         onProviderEmpty?.(event);

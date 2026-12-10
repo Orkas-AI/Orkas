@@ -148,7 +148,7 @@ const ERROR_SUBTYPES = new Set([
   'not_found', 'failed_precondition', 'confirmation_required',
 ]);
 
-function structuredFailure(result) {
+function structuredFailure(result, includeRetryAdvice = false) {
   let payload;
   for (const stream of [result.stderr, result.stdout]) {
     try { payload = JSON.parse(stream); } catch { continue; }
@@ -156,7 +156,7 @@ function structuredFailure(result) {
     payload = null;
   }
   if (payload?.ok !== false || !Object.hasOwn(ERROR_MESSAGES, payload.error?.type || '')) return null;
-  const { type, subtype, code } = payload.error;
+  const { type, subtype, code, retryable, retry_after_seconds: retryAfter } = payload.error;
   const identity = payload.identity || payload.error.identity;
   const missingScopes = payload.missing_scopes || payload.error.missing_scopes;
   // API visibility/scope denials may use the API envelope instead of the
@@ -169,6 +169,8 @@ function structuredFailure(result) {
       type,
       ...(ERROR_SUBTYPES.has(subtype) ? { subtype } : {}),
       ...(Number.isSafeInteger(code) ? { code } : {}),
+      ...(includeRetryAdvice && retryable === true ? { retryable: true } : {}),
+      ...(includeRetryAdvice && Number.isFinite(retryAfter) && retryAfter >= 0 ? { retry_after_seconds: retryAfter } : {}),
       ...(['user', 'bot'].includes(identity) ? { identity } : {}),
       ...(Array.isArray(missingScopes) ? {
         missing_scopes: missingScopes.filter(isScopeName).slice(0, 50),

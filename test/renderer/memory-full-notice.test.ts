@@ -30,19 +30,18 @@ function memoryContext() {
   return context;
 }
 
-const scope = { key: 'shared', kind: 'shared', title: 'Shared', sub: 'sub', icon: 'sparkles' };
 const usage = (full: boolean) => ({ current: 10, limit: 2500, entries_current: 1, entries_limit: 16, full });
 
 describe('memory page full notice', () => {
   it('shows the full notice as status text only when the store is full', () => {
     const context = memoryContext();
-    context.scope = scope;
     context.full = { entries: ['fact'], usage: usage(true) };
     context.room = { entries: ['fact'], usage: usage(false) };
-    const fullHtml = vm.runInContext('_memRenderSection(scope, full)', context) as string;
-    const roomHtml = vm.runInContext('_memRenderSection(scope, room)', context) as string;
+    const fullHtml = vm.runInContext('_memRenderAbout(full)', context) as string;
+    const roomHtml = vm.runInContext('_memRenderAbout(room)', context) as string;
     expect(fullHtml).toMatch(/role="status"[^>]*>memory\.full_notice</);
-    expect(fullHtml).toContain('memory-usage is-warn');
+    // Entries are no longer capped by characters on this page: no usage bar.
+    expect(fullHtml).not.toContain('memory-usage');
     expect(roomHtml).not.toContain('memory.full_notice');
   });
 

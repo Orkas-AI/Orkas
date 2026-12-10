@@ -23,6 +23,15 @@ it('removes stale prompts on cancellation and leaves normal conversations to the
   clearAppTaskEvents('u1', cid);
 });
 
+it('keeps the renderer auto-approval policy out of app task interactions', () => {
+  const cid = `app_${'a'.repeat(64)}_retain_${'f'.repeat(32)}`;
+  try {
+    const approval = { cid, request_id: 'connector-approval', can_allow_run: false, allow_trusted_auto_approval: false };
+    expect(captureAppTaskEvent('u1', 'connectors:action-confirm', approval)).toBe(true);
+    expect(appTaskInteractions('u1', cid)[0].payload).toEqual({ request_id: 'connector-approval', can_allow_run: false });
+  } finally { clearAppTaskEvents('u1', cid); }
+});
+
 it('does not swallow another conversation cancellation when a batch also contains an app prompt', () => {
   const cid = `app_${'a'.repeat(64)}_once_${'d'.repeat(32)}`;
   captureAppTaskEvent('u1', 'bash:permission', { cid, request_id: 'app-cancel' });

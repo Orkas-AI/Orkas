@@ -69,6 +69,7 @@ const BEHAVIOR_SUITE_BY_TOOL: Record<string, string> = {
   auto_tasks: 'test/main/features/auto_tasks_tool.test.ts',
   dispatch_to: 'test/main/features/group_chat/bus-integration.test.ts',
   hand_off_to: 'test/main/features/group_chat/bus-integration.test.ts',
+  manage_dispatched_task: 'test/main/features/group_chat/bus-integration.test.ts',
   run_worker: 'test/main/features/group_chat/bus-integration.test.ts',
   open_app_view: 'test/main/features/group_chat/bus-integration.test.ts',
   list_apps: 'test/main/features/app-catalog.test.ts',

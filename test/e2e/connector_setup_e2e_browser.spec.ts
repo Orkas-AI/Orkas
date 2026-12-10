@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test as base, OrkasTestApp } from './fixtures/orkas';
 import { analyzeWebAppLogs } from './fixtures/web-app-log-analysis';
+import { elementsOf } from './fixtures/observed-elements';
 
 // Keep every native stream on successful cases too. Unexpected errors or
 // incomplete analysis fail the case; recoverable warnings remain reviewable.
@@ -120,7 +121,7 @@ test('connector setup continues through browser readback, visual navigation and 
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
   try {
     const { cid, setup, browser, initial, tabId } = await prepare(orkas, url);
-    const field = initial.elements.find((element: any) => element.label === 'Application name');
+    const field = elementsOf(initial).find((element: any) => element.label === 'Application name');
     expect(await setup({ operation: 'page_act', page_id: initial.page_id, element_ref: field.ref,
       page_action: 'fill', text: 'Pending application' })).toMatchObject({ ok: true });
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: initial.page_id, element_ref: field.ref }))
@@ -132,7 +133,7 @@ test('connector setup continues through browser readback, visual navigation and 
     const observation = await browser({ operation: 'observe', tab_id: tabId });
     // The site's listener-only div has no DOM control ref; native pixels/input
     // must reach it without a user click or a second configuration page.
-    expect(observation.elements.some((element: any) => element.label === 'Console')).toBe(false);
+    expect(elementsOf(observation).some((element: any) => element.label === 'Console')).toBe(false);
     const screenshot = await browser({ operation: 'screenshot', tab_id: tabId });
     expect(screenshot.ok, JSON.stringify({ ok: screenshot.ok, code: screenshot.code })).toBe(true);
     expect(screenshot.images).toHaveLength(1);
@@ -147,10 +148,10 @@ test('connector setup continues through browser readback, visual navigation and 
     const frameId = main.frames.find((frame: any) => frame.display_url === url + 'application').frame_id;
     const form = await browser({ operation: 'observe', tab_id: tabId, frame_id: frameId });
     expect(await browser({ operation: 'act', tab_id: tabId, page_id: form.page_id,
-      element_ref: form.elements.find((element: any) => element.label === 'Callback').ref,
+      element_ref: elementsOf(form).find((element: any) => element.label === 'Callback').ref,
       page_action: 'fill', text: 'Exact callback draft' })).toMatchObject({ ok: true });
     const submit = { operation: 'page_act', page_id: form.page_id,
-      element_ref: form.elements.find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
+      element_ref: elementsOf(form).find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
     expect(await setup(submit)).toMatchObject({ ok: true });
     await expect.poll(() => saved).toEqual(['Exact callback draft']);
     expect(await setup(submit)).toMatchObject({ ok: false, code: 'stale_page', isError: true });
@@ -205,7 +206,7 @@ test('connector continuity keeps foreign tasks isolated and explicit browser des
     expect(await browser({ operation: 'wait', tab_id: tabId })).toMatchObject({ ok: true });
     expect(await setup({ operation: 'page_observe' })).toMatchObject({ ok: false, code: 'scope_mismatch', isError: true });
     expect(await browser({ operation: 'act', tab_id: tabId, page_id: initial.page_id,
-      element_ref: initial.elements[0].ref, page_action: 'fill', text: 'Stale write' }))
+      element_ref: elementsOf(initial)[0].ref, page_action: 'fill', text: 'Stale write' }))
       .toMatchObject({ ok: false, code: 'stale_page' });
     const other = await orkas.electronApp!.evaluate(async (_electron, args) => (
       (process as any).mainModule.require(args.root + '/src/main/features/web_assist.ts')
@@ -232,7 +233,7 @@ test('setup restart preserves the native draft when another debugger makes page 
   try {
     const { setup, browser, initial, tabId } = await prepare(orkas, url);
     expect(await setup({ operation: 'page_act', page_id: initial.page_id,
-      element_ref: initial.elements[0].ref, page_action: 'fill', text: 'Retained application draft' })).toMatchObject({ ok: true });
+      element_ref: elementsOf(initial)[0].ref, page_action: 'fill', text: 'Retained application draft' })).toMatchObject({ ok: true });
     const loadedBefore = pageLoads;
     await orkas.electronApp!.evaluate(async ({ webContents }, args) => {
       const contents = webContents.getAllWebContents().find(contents => contents.getURL() === args.url)!;
@@ -256,7 +257,7 @@ test('setup restart preserves the native draft when another debugger makes page 
     expect(retained).toEqual({ value: 'Retained application draft', debuggerAttached: true, debuggerOwned: false });
     expect(pageLoads).toBe(loadedBefore);
     expect(await setup({ operation: 'page_act', page_id: initial.page_id,
-      element_ref: initial.elements[0].ref, page_action: 'fill', text: 'Stale replacement' }))
+      element_ref: elementsOf(initial)[0].ref, page_action: 'fill', text: 'Stale replacement' }))
       .toMatchObject({ ok: false, code: 'stale_page' });
     await orkas.electronApp!.evaluate(() => {
       (globalThis as any).__connectorObservationFault.debugger.detach();
@@ -265,7 +266,7 @@ test('setup restart preserves the native draft when another debugger makes page 
     const resumed = await setup({ operation: 'page_observe' });
     expect(resumed).toMatchObject({ ok: true, tab_id: tabId });
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: resumed.page_id,
-      element_ref: resumed.elements[0].ref })).toMatchObject({ ok: true, value: 'Retained application draft' });
+      element_ref: elementsOf(resumed)[0].ref })).toMatchObject({ ok: true, value: 'Retained application draft' });
   } finally {
     await orkas.electronApp!.evaluate(() => {
       const contents = (globalThis as any).__connectorObservationFault;
@@ -373,7 +374,7 @@ test('connector setup resumes after native login and OTP handback without losing
         contents.sendInputEvent({ type: 'mouseUp', ...position, button: 'left', clickCount: 1 });
       }
     }, { url, selector, text });
-    const password = initial.elements.find((element: any) => element.label === 'Shop password');
+    const password = elementsOf(initial).find((element: any) => element.label === 'Shop password');
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: initial.page_id, element_ref: password.ref }))
       .toMatchObject({ ok: false, code: 'value_not_readable' });
     await human('[name=password]', 'shopsecret');
@@ -383,7 +384,7 @@ test('connector setup resumes after native login and OTP handback without losing
     }, { url })).toBe(true);
     await expect.poll(async () => (await browser({ operation: 'tabs' })).tabs[0].user_controlled).toBe(true);
     expect(await setup({ operation: 'page_act', page_id: initial.page_id,
-      element_ref: initial.elements.find((element: any) => element.label === 'Log in').ref, page_action: 'click' }))
+      element_ref: elementsOf(initial).find((element: any) => element.label === 'Log in').ref, page_action: 'click' }))
       .toMatchObject({ ok: false, code: 'user_controlled', isError: true });
     expect(logins).toEqual([]);
     await human('button');
@@ -401,26 +402,26 @@ test('connector setup resumes after native login and OTP handback without losing
     expect(application).toMatchObject({ ok: true, tab_id: tabId });
     expect(await setup({ operation: 'page_act', page_id: initial.page_id, element_ref: password.ref,
       page_action: 'fill', text: 'Stale login input' })).toMatchObject({ ok: false, code: 'stale_page', isError: true });
-    const draft = application.elements.find((element: any) => element.label === 'Application name');
+    const draft = elementsOf(application).find((element: any) => element.label === 'Application name');
     expect(await setup({ operation: 'page_act', page_id: application.page_id, element_ref: draft.ref,
       page_action: 'fill', text: 'Retained merchant application' })).toMatchObject({ ok: true });
     const save = { operation: 'page_act', page_id: application.page_id,
-      element_ref: application.elements.find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
+      element_ref: elementsOf(application).find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
     expect(await setup(save)).toMatchObject({ ok: true });
     expect(saved).toEqual([]);
     const challenge = await setup({ operation: 'page_observe' });
-    const code = challenge.elements.find((element: any) => element.label === 'Verification code');
+    const code = elementsOf(challenge).find((element: any) => element.label === 'Verification code');
     expect(code).toBeTruthy();
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: challenge.page_id, element_ref: code.ref }))
       .toMatchObject({ ok: false, code: 'value_not_readable' });
     await human('#code', '741852');
     await expect.poll(async () => (await browser({ operation: 'tabs' })).tabs[0].user_controlled).toBe(true);
     expect(await setup({ operation: 'page_act', page_id: challenge.page_id,
-      element_ref: challenge.elements.find((element: any) => element.label === 'Verify code').ref, page_action: 'click' }))
+      element_ref: elementsOf(challenge).find((element: any) => element.label === 'Verify code').ref, page_action: 'click' }))
       .toMatchObject({ ok: false, code: 'user_controlled', isError: true });
     const duringInput = await setup({ operation: 'page_observe' });
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: duringInput.page_id,
-      element_ref: duringInput.elements.find((element: any) => element.label === 'Verification code').ref }))
+      element_ref: elementsOf(duringInput).find((element: any) => element.label === 'Verification code').ref }))
       .toMatchObject({ ok: false, code: 'user_controlled' });
     expect(verifications).toEqual([]);
     await human('#verification button');
@@ -434,10 +435,10 @@ test('connector setup resumes after native login and OTP handback without losing
     const resumed = await setup({ operation: 'page_observe' });
     expect(resumed).toMatchObject({ ok: true, tab_id: tabId });
     expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: resumed.page_id,
-      element_ref: resumed.elements.find((element: any) => element.label === 'Application name').ref }))
+      element_ref: elementsOf(resumed).find((element: any) => element.label === 'Application name').ref }))
       .toMatchObject({ ok: true, value: 'Retained merchant application' });
     const submit = { operation: 'page_act', page_id: resumed.page_id,
-      element_ref: resumed.elements.find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
+      element_ref: elementsOf(resumed).find((element: any) => element.label === 'Save application').ref, page_action: 'click' };
     expect(await setup(submit)).toMatchObject({ ok: true });
     await expect.poll(() => saved).toEqual([{ trusted: true, draft: 'Retained merchant application' }]);
     expect(await setup({ operation: 'page_wait', wait_condition: 'text', text: 'Application saved' })).toMatchObject({ ok: true });
@@ -472,7 +473,7 @@ for (const interruption of ['abort', 'new task run'] as const) {
     try {
       const { cid, setup, browser, initial, tabId } = await prepare(orkas, url);
       expect(await setup({ operation: 'page_act', page_id: initial.page_id,
-        element_ref: initial.elements.find((e: any) => e.label === 'Application name').ref,
+        element_ref: elementsOf(initial).find((e: any) => e.label === 'Application name').ref,
         page_action: 'fill', text: 'Retained interrupted draft' })).toMatchObject({ ok: true });
       await orkas.electronApp!.evaluate(({ webContents }, args) => {
         const contents = webContents.getAllWebContents().find(contents => contents.getURL() === args.url)!;
@@ -490,7 +491,7 @@ for (const interruption of ['abort', 'new task run'] as const) {
         (globalThis as any).__connectorCancellation.pending = (globalThis as any).__connectorBrowserTools.setup.execute({
           operation: 'page_act', connector_id: args.connectorId, page_id: args.pageId, element_ref: args.ref, page_action: 'click',
         }, { signal: controller.signal });
-      }, { url, connectorId, pageId: initial.page_id, ref: initial.elements.find((e: any) => e.label === 'Save application').ref });
+      }, { url, connectorId, pageId: initial.page_id, ref: elementsOf(initial).find((e: any) => e.label === 'Save application').ref });
       await expect.poll(() => orkas.electronApp!.evaluate(() => typeof (globalThis as any).__connectorCancellation.release),
         { intervals: [5], timeout: 2000 }).toBe('function');
       const stopped = await orkas.electronApp!.evaluate(async (_electron, args) => {
@@ -517,10 +518,10 @@ for (const interruption of ['abort', 'new task run'] as const) {
       }, { root, cid });
       const resumed = await browser({ operation: 'observe', tab_id: tabId });
       expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: resumed.page_id,
-        element_ref: resumed.elements.find((e: any) => e.label === 'Application name').ref }))
+        element_ref: elementsOf(resumed).find((e: any) => e.label === 'Application name').ref }))
         .toMatchObject({ ok: true, value: 'Retained interrupted draft' });
       expect(await browser({ operation: 'act', tab_id: tabId, page_id: resumed.page_id,
-        element_ref: resumed.elements.find((e: any) => e.label === 'Save application').ref, page_action: 'click' }))
+        element_ref: elementsOf(resumed).find((e: any) => e.label === 'Save application').ref, page_action: 'click' }))
         .toMatchObject({ ok: true });
       await expect.poll(() => saved).toEqual([{ draft: 'Retained interrupted draft', trusted: true }]);
     } finally {
@@ -547,7 +548,7 @@ for (const tool of ['setup', 'browser'] as const) for (const interruption of ['a
     try {
       const { cid, setup, browser, initial, tabId } = await prepare(orkas, url);
       expect(await setup({ operation: 'page_act', page_id: initial.page_id,
-        element_ref: initial.elements.find((element: any) => element.label === 'Application name').ref,
+        element_ref: elementsOf(initial).find((element: any) => element.label === 'Application name').ref,
         page_action: 'fill', text: 'Retained waiting draft' })).toMatchObject({ ok: true });
       await orkas.electronApp!.evaluate((_electron, args) => {
         const req = (process as any).mainModule.require;
@@ -605,7 +606,7 @@ for (const tool of ['setup', 'browser'] as const) for (const interruption of ['a
       expect(await browser({ operation: 'wait', wait_condition: 'text', text: 'Provider ready' })).toMatchObject({ ok: true });
       const resumed = await browser({ operation: 'observe', tab_id: tabId });
       expect(await browser({ operation: 'read_value', tab_id: tabId, page_id: resumed.page_id,
-        element_ref: resumed.elements.find((element: any) => element.label === 'Application name').ref }))
+        element_ref: elementsOf(resumed).find((element: any) => element.label === 'Application name').ref }))
         .toMatchObject({ ok: true, value: 'Retained waiting draft' });
       expect(loads).toBe(1);
     } finally {

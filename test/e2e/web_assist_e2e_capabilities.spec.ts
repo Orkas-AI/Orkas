@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { mkdirSync, truncateSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, OrkasTestApp, test as base } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
 
 // This native directory-enumeration journey needs an activatable owner from
 // creation. Showing a fixture created non-focusable cannot establish it on macOS.
@@ -77,10 +78,10 @@ test('task browser reaches frames, native files, options, keys and popup POST fo
     expect(await call({ operation: 'wait', tab_id: tabId })).toMatchObject({ ok: true });
     const observe = (frame_id?: string) => call({ operation: 'observe', tab_id: tabId, ...(frame_id ? { frame_id } : {}) });
     const act = (observation: any, label: string, page_action: string, extras = {}) => call({ operation: 'act', tab_id: tabId, page_id: observation.page_id,
-      element_ref: observation.elements.find((e: any) => e.label === label).ref, page_action, ...extras });
-    let main = await observe(); expect(main.elements.some((e: any) => e.label === 'Empty editor')).toBe(true);
-    expect(main.elements.some((e: any) => e.label === 'Plain editor')).toBe(true);
-    const many = main.elements.find((e: any) => e.label === 'Many'); expect(many.option_count).toBe(121);
+      element_ref: elementsOf(observation).find((e: any) => e.label === label).ref, page_action, ...extras });
+    let main = await observe(); expect(elementsOf(main).some((e: any) => e.label === 'Empty editor')).toBe(true);
+    expect(elementsOf(main).some((e: any) => e.label === 'Plain editor')).toBe(true);
+    const many = elementsOf(main).find((e: any) => e.label === 'Many'); expect(many.option_count).toBe(121);
     const options = await call({ operation: 'options', tab_id: tabId, page_id: main.page_id, element_ref: many.ref, option_offset: 80 });
     expect(options.options.at(-2)).toMatchObject({ value: 'v119' });
     expect(await act(main, 'Many', 'select', { values: ['v0', 'v119'] })).toMatchObject({ ok: true });
@@ -102,11 +103,11 @@ test('task browser reaches frames, native files, options, keys and popup POST fo
     main = await observe();
     expect(await act(main, 'Many', 'select', { values: ['blocked'] })).toMatchObject({ ok: true });
     expect(await call({ operation: 'read_value', tab_id: tabId, page_id: main.page_id,
-      element_ref: main.elements.find((e: any) => e.label === 'Many').ref })).toMatchObject({ value: 'blocked', selected_options: ['Unavailable choice'] });
+      element_ref: elementsOf(main).find((e: any) => e.label === 'Many').ref })).toMatchObject({ value: 'blocked', selected_options: ['Unavailable choice'] });
     expect(await act(main, 'Many', 'select', { values: ['v0', 'v119'] })).toMatchObject({ ok: true });
     expect(await act(main, 'Scroll', 'scroll', { direction: 'right' })).toMatchObject({ ok: true });
     expect(await act(main, 'OTP', 'fill', { text: '987654' })).toMatchObject({ ok: true });
-    expect(await call({ operation: 'read_value', tab_id: tabId, page_id: main.page_id, element_ref: main.elements.find((e: any) => e.label === 'OTP').ref })).toMatchObject({ ok: false, code: 'value_not_readable' });
+    expect(await call({ operation: 'read_value', tab_id: tabId, page_id: main.page_id, element_ref: elementsOf(main).find((e: any) => e.label === 'OTP').ref })).toMatchObject({ ok: false, code: 'value_not_readable' });
     const screenshot = await call({ operation: 'screenshot', tab_id: tabId }); expect(screenshot.ok, JSON.stringify({ ok: screenshot.ok, code: screenshot.code })).toBe(true); expect(screenshot.images).toHaveLength(1);
     // A screenshot must contain opaque black pixels across the visible OTP box.
     const masked = await orkas.electronApp!.evaluate(async ({ webContents }, args) => {
@@ -126,7 +127,7 @@ test('task browser reaches frames, native files, options, keys and popup POST fo
     expect(await act(child, 'Child', 'fill', { text: 'exact child' })).toMatchObject({ ok: true });
     expect(await act(child, 'Child', 'press', { keys: 'x' })).toMatchObject({ ok: true });
     child = await observe(frame.frame_id);
-    expect(await call({ operation: 'read_value', tab_id: tabId, page_id: child.page_id, element_ref: child.elements.find((e: any) => e.label === 'Child').ref })).toMatchObject({ value: 'exact childx' });
+    expect(await call({ operation: 'read_value', tab_id: tabId, page_id: child.page_id, element_ref: elementsOf(child).find((e: any) => e.label === 'Child').ref })).toMatchObject({ value: 'exact childx' });
     const dir = path.join(orkas.userWorkspaceRoot, 'capability-files'); mkdirSync(dir, { recursive: true });
     const files = Array.from({ length: 25 }, (_, i) => { const file = path.join(dir, `file-${i}.txt`); writeFileSync(file, `exact-${i}`); return file; });
     truncateSync(files[0], 55 * 1024 * 1024);
@@ -149,6 +150,6 @@ test('task browser reaches frames, native files, options, keys and popup POST fo
     await expect.poll(() => postBody).toBe('draft=exact-post');
     let popup: any;
     await expect.poll(async () => { const tabs = await call({ operation: 'tabs' }); popup = tabs.tabs.find((tab: any) => tab.display_url.endsWith('/posted')); return !!popup; }).toBe(true);
-    expect(await call({ operation: 'wait', tab_id: popup.tab_id })).toMatchObject({ ok: true }); expect((await call({ operation: 'observe', tab_id: popup.tab_id })).elements.some((e: any) => e.label === 'Popup input')).toBe(true);
+    expect(await call({ operation: 'wait', tab_id: popup.tab_id })).toMatchObject({ ok: true }); expect(elementsOf(await call({ operation: 'observe', tab_id: popup.tab_id })).some((e: any) => e.label === 'Popup input')).toBe(true);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });

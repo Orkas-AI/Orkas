@@ -17,17 +17,17 @@ afterAll(() => { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: t
 
 describe('native search through the production payload hook and real SDK', () => {
   it.each([
-    ['openai', 'openai-responses', false],
-    ['openai', 'openai-responses', true],
-    ['openai-codex', 'openai-codex-responses', false],
-  ] as const)('preserves loading, replay, and fallback for %s / %s / additional=%s', async (providerId, api, supportsAdditionalTools) => {
+    ['openai', 'openai-responses', 'gpt-5.5', false],
+    ['openai', 'openai-responses', 'gpt-6.2-sol', true],
+    ['openai-codex', 'openai-codex-responses', 'gpt-6-luna', false],
+  ] as const)('preserves loading, replay, and fallback for %s / %s / %s / additional=%s', async (providerId, api, modelId, supportsAdditionalTools) => {
     const { createPiProvider, Session } = await import('#core-agent');
     const { buildNativeSearchOnPayload } = await import('../../../src/main/model/core-agent/runner');
     const injected = vi.fn();
-    const hook = buildNativeSearchOnPayload(providerId, 'gpt-5.5', injected);
+    const hook = buildNativeSearchOnPayload(providerId, modelId, injected);
     let raw: any;
     let sent: any;
-    const capture = async (messages: any[], tools: any[], id = 'gpt-5.5') => {
+    const capture = async (messages: any[], tools: any[], id: string = modelId) => {
       const fakeToken = `test.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture-account' } })).toString('base64url')}.test`;
       const provider = createPiProvider({ provider: providerId, apiKey: fakeToken,
         customModel: { id, name: id, api, provider: providerId, baseUrl: 'https://example.invalid',
@@ -60,16 +60,16 @@ describe('native search through the production payload hook and real SDK', () =>
     expect((initial.tools ?? []).some((tool: any) => tool.type === 'web_search')).toBe(false);
     expect(injected).not.toHaveBeenCalled();
     const activated = await capture(loaded, definitions);
-    expect(activated.tools.filter((tool: any) => tool.type === 'web_search')).toHaveLength(1);
+    expect((activated.tools ?? []).filter((tool: any) => tool.type === 'web_search')).toHaveLength(1);
     expect(activated.input.findLast((item: any) => item.type === insertionType).tools.map((tool: any) => tool.name)).toEqual(['web_fetch']);
     expect(activated.input.slice(0, initial.input.length)).toEqual(initial.input);
-    expect(injected).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'gpt-5.5', tool: 'web_search' }));
+    expect(injected).toHaveBeenLastCalledWith(expect.objectContaining({ model: modelId, tool: 'web_search' }));
     expect(await capture(loaded, definitions)).toEqual(activated);
 
     // Native search does not erase the original function schema. A changed
     // preference or unsupported candidate must reconstruct the ordinary route.
     for (const state of [
-      { configured: true, model: 'gpt-5.5' },
+      { configured: true, model: modelId },
       { configured: false, model: 'unreviewed-model' },
     ]) {
       policy.configured = state.configured;
@@ -165,7 +165,7 @@ describe('Google server tool context through the SDK and durable session', () =>
     });
   }
 
-  it('preserves signed search/function order through reload, retry, and preference changes', async () => {
+  it.each(['gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-neon'])('preserves %s signed search/function order through reload and retry', async (modelId) => {
     const providerId = 'google';
     const { PersistentSession } = await import('#core-agent');
     const originalFetch = globalThis.fetch;
@@ -176,17 +176,18 @@ describe('Google server tool context through the SDK and durable session', () =>
     });
     try {
       policy.enabled = true; policy.configured = false;
-      const provider = await factory(providerId);
-      const sessionFile = path.join(root, `google-replay-${providerId}.jsonl`);
+      const provider = await factory(providerId, modelId);
+      const sessionFile = path.join(root, `google-replay-${providerId}-${modelId}.jsonl`);
       const session = new PersistentSession({ sessionFile });
       session.beginUserTurn([{ type: 'text', text: 'Verify the release and look up its revision.' }]);
       const events: any[] = [];
-      for await (const event of provider.stream({ model: 'gemini-3.8-flash', tools: definitions, messages: session.getMessagesForModel(), reasoning: 'low' })) events.push(event);
+      for await (const event of provider.stream({ model: modelId, tools: definitions, messages: session.getMessagesForModel(), reasoning: 'low' })) events.push(event);
       expect(events.filter(e => e.type === 'error')).toEqual([]);
       const terminals = events.filter(e => e.type === 'message_end');
       expect(terminals).toHaveLength(1);
       expect(terminals[0]).toMatchObject({ stopReason: 'tool_use', usage: { inputTokens: 17, outputTokens: 5, cacheReadTokens: 3, totalTokens: 25 } });
       expect(events.filter(e => e.type === 'tool_use_start').map(e => e.name)).toEqual(['lookup']);
+      expect(terminals[0].content[0]).toHaveProperty('googleNativeReplay.partsJson');
       expect(JSON.parse(terminals[0].content[0].googleNativeReplay.partsJson)).toEqual(nativeParts);
       session.addAssistantMessage(terminals[0].content);
       session.addToolResult('lookup:1', 'Revision v1 exists.');
@@ -196,10 +197,12 @@ describe('Google server tool context through the SDK and durable session', () =>
       expect(restored.estimateTokens()).toBeGreaterThan(100);
       const snapshot = JSON.stringify(messages);
       for (let attempt = 0; attempt < 3; attempt++) {
-        const result = await provider.complete({ model: 'gemini-3.8-flash', tools: definitions, messages });
+        const result = await provider.complete({ model: modelId, tools: definitions, messages });
         expect(result.content).toEqual([{ type: 'text', text: 'Verified.' }]);
       }
       expect(bodies).toHaveLength(4);
+      expect(bodies[0].generationConfig.thinkingConfig).toMatchObject({ thinkingLevel: 'LOW' });
+      expect(bodies[0].generationConfig.thinkingConfig).not.toHaveProperty('thinkingBudget');
       expect(bodies[1]).toEqual(bodies[2]);
       for (const body of bodies.slice(1)) {
         expect(body.contents.find((c: any) => c.role === 'model').parts).toEqual(nativeParts);
@@ -221,7 +224,7 @@ describe('Google server tool context through the SDK and durable session', () =>
       for (const message of projected) {
         message.content = message.content.filter(c => c.type !== 'tool_use' && c.type !== 'tool_result');
       }
-      await provider.complete({ model: 'gemini-3.8-flash', tools: definitions, messages: projected.filter(m => m.content.length) });
+      await provider.complete({ model: modelId, tools: definitions, messages: projected.filter(m => m.content.length) });
       expect(JSON.stringify(bodies.at(-1))).not.toContain('search-1');
       expect(JSON.stringify(bodies.at(-1))).not.toContain('lookup:1');
     } finally { globalThis.fetch = originalFetch; policy.enabled = true; }

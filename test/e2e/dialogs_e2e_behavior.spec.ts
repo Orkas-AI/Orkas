@@ -4,6 +4,73 @@ import { expect, test } from './fixtures/orkas';
 // the deliberately unreachable default endpoint and its retry timers.
 
 test.describe('shared dialog behavior', () => {
+  test('identifies the task and project and shows up to two lines of long names', async ({ orkas: app, appPage }, testInfo) => {
+    const projectName = '品牌升级';
+    const title = '整理第四季度官网改版的用户访谈与竞品资料，汇总移动端关键问题，并为下周产品评审准备优先级清单和排期';
+    const englishTitle = 'Release review: InternationalCustomerOnboardingAndMigrationDocumentation for stakeholders';
+    const { project } = await app.invoke<{ project: { project_id: string } }>('projects.create', { name: projectName });
+    const createTask = (name: string, projectId?: string) => app.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: name, projectId },
+    );
+    const { conversation: scoped } = await createTask(title, project.project_id);
+    const { conversation: personal } = await createTask(englishTitle);
+    await appPage.evaluate(async () => {
+      const root = window as any;
+      await root.setLang('zh');
+      await root.loadProjects(true);
+      await root.loadConversations({ fresh: true });
+    });
+    const openDelete = async (cid: string) => {
+      await appPage.evaluate(cid => (window as any).setView('conversation', cid), cid);
+      await appPage.locator('#chat-header-menu-btn').click();
+      await appPage.getByRole('menuitem', { name: '删除任务', exact: true }).click({ timeout: 4000 });
+    };
+    const dialog = appPage.getByRole('alertdialog', { name: '删除任务' });
+    await appPage.setViewportSize({ width: 640, height: 520 });
+    await openDelete(scoped.conversation_id);
+    const projectNameRow = dialog.getByText(projectName, { exact: true });
+    await expect(projectNameRow).toBeVisible();
+    const taskName = dialog.getByText(title, { exact: true });
+    await expect(taskName).toBeVisible();
+    const nameLayout = (name: Element) => ({
+      lines: Math.round(name.clientHeight / parseFloat(getComputedStyle(name).lineHeight)),
+      clipped: name.scrollHeight > name.clientHeight + 1,
+    });
+    expect(await projectNameRow.evaluate(nameLayout)).toEqual({ lines: 1, clipped: false });
+    await dialog.screenshot({ path: testInfo.outputPath('delete-task-zh.png'), animations: 'disabled' });
+    await appPage.setViewportSize({ width: 360, height: 520 });
+    const cancel = dialog.getByRole('button', { name: '取消' });
+    const remove = dialog.getByRole('button', { name: '删除任务' });
+    await expect(dialog.getByRole('button')).toHaveCount(2, { timeout: 2500 });
+    expect(await taskName.evaluate(nameLayout)).toEqual({ lines: 2, clipped: true });
+    await expect(appPage.locator('#chat-header-title')).toHaveCSS('white-space', 'nowrap');
+    await expect(taskName).toHaveAttribute('title', title);
+    await expect(remove).toBeInViewport();
+    await dialog.screenshot({ path: testInfo.outputPath('delete-task-narrow-zh.png'), animations: 'disabled' });
+
+    await expect(cancel).toBeInViewport();
+    await appPage.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await app.invoke('conversations.get', { cid: scoped.conversation_id });
+
+    await appPage.setViewportSize({ width: 960, height: 680 });
+    await openDelete(personal.conversation_id);
+    await expect(dialog.getByText(englishTitle, { exact: true })).toBeVisible();
+    await expect(dialog.getByText('所属项目', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button')).toHaveCount(2);
+    await appPage.evaluate(() => (window as any).setLang('en'));
+    const englishDialog = appPage.getByRole('alertdialog', { name: 'Delete task' });
+    const englishName = englishDialog.getByText(englishTitle, { exact: true });
+    await expect(englishName).toBeVisible();
+    await expect(englishDialog.getByText('Task', { exact: true })).toBeVisible();
+    await appPage.setViewportSize({ width: 360, height: 520 });
+    expect(await englishName.evaluate(nameLayout)).toEqual({ lines: 2, clipped: true });
+    await expect(englishName).toHaveAttribute('title', englishTitle);
+    await englishDialog.screenshot({ path: testInfo.outputPath('delete-task-en.png'), animations: 'disabled' });
+    await englishDialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(englishDialog).toHaveCount(0);
+  });
+
   test.describe('async actions', () => {
 
 

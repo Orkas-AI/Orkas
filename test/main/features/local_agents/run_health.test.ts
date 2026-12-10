@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedRunHealth, LocalRunHealth } from '../../../../src/main/features/local_agents/run_health';
+import { boundedRunHealth, LocalRunHealth, observedConversationPhases } from '../../../../src/main/features/local_agents/run_health';
 
 describe('read-only active run health', () => {
   it('distinguishes real progress, synthetic pulses, overlapping waits and tool activity without retaining content', () => {
@@ -33,6 +33,24 @@ describe('read-only active run health', () => {
     await expect(health.wait('waiting_input', async () => { throw new Error('declined'); })).rejects.toThrow('declined');
     expect(health.read()).toMatchObject({ phase: 'unknown', wait_elapsed_ms: null, last_activity_age_ms: null });
   });
+  it('counts mixed observed phases once and preserves unknown activity or failed reads', () => {
+    const running = new LocalRunHealth('hermes');
+    running.activity();
+    const approval = new LocalRunHealth('codex');
+    approval.beginWait('waiting_approval');
+    const input = new LocalRunHealth('claude');
+    input.beginWait('waiting_input');
+    expect(observedConversationPhases([running.read, running.read, approval.read, input.read,
+      undefined, () => { throw new Error('private diagnostic'); }]))
+      .toEqual(new Set(['running', 'waiting_approval', 'waiting_input', 'unknown']));
+    expect(observedConversationPhases([])).toEqual(new Set(['unknown']));
+    expect(observedConversationPhases([running.read], true)).toEqual(new Set(['running', 'unknown']));
+    let calls = 0;
+    const readers = Array.from({ length: 21 }, () => () => { calls++; return running.read(); });
+    expect(observedConversationPhases(readers)).toEqual(new Set(['running', 'unknown']));
+    expect(calls).toBe(20);
+  });
+
   it.each([0, 19, 20, 21])('bounds a snapshot of %i runs and reports unavailable phases as unknown', count => {
     let calls = 0;
     const rows = Array.from({ length: count }, () => () => { calls++; return null; });

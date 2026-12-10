@@ -16,10 +16,22 @@ const PROJECT_TASK_RULES = path.join(PROMPTS_DIR, 'chat_project_tasks_rules.md')
 const SHARED_RULES = path.join(PROMPTS_DIR, 'chat_shared_rules.md');
 const USER_INTENT_RULES = path.join(PROMPTS_DIR, 'chat_user_intent_rules.md');
 
-const WHOLE_PROMPT_CEILING = 12_500;
-// Includes the previously uncounted input-confirmation fragment and the
-// resident execution/manual-entry decision approved in October 2026.
-const COMBINED_STATIC_CEILING = 22_000;
+// Historical source measurements, not capacity limits. The uniform assembled
+// prompt + tool estimate lives in agent-initial-overhead.test.ts (test-case
+// policy section 5.1); retain these references without resetting for growth.
+const HISTORICAL_WHOLE_SOURCE_CHARS = 12_500;
+// Includes the previously uncounted input-confirmation fragment, the
+// resident execution/manual-entry decision approved in October 2026, and the
+// project-recall line (check project memory, then chat_history) confirmed on
+// 2026-11-26 (+280 characters), and the review-decision and user-set-status
+// task clauses confirmed on 2026-11-28 (+294 characters), and the
+// pause-writes-nothing clause confirmed later that day (+117 characters), and
+// the delegated app-update clauses merged from the remote branch on
+// 2026-11-29 (b1c79ce4fb, f7e86c3b3d; +105 characters), and the shared
+// reader-expertise and user-decision reply clauses confirmed on 2026-12-02
+// (+921 characters).
+// The earlier local reference was 22,800; retain the remote's newer reference.
+const HISTORICAL_COMBINED_STATIC_CHARS = 23_720;
 // Review alarm, not a semantic limit: raise deliberately when a proven
 // resident decision is added. The ceiling must not force system-level routing
 // or recovery rules into a Skill, tool schema, or lower-priority runtime data.
@@ -41,7 +53,18 @@ function readSurfaces(): { whole: string; routing: string } {
 
 describe('Commander resident prompt surface', () => {
   it('keeps execution versus manual assistance in the resident owner decision', () => {
-    const { routing } = readSurfaces();
+    const { whole, routing } = readSurfaces();
+    const combined = whole
+      + fs.readFileSync(SHARED_RULES, 'utf8')
+      + fs.readFileSync(path.join(PROMPTS_DIR, 'chat_rich_output_rules.md'), 'utf8')
+      + fs.readFileSync(path.join(PROMPTS_DIR, 'chat_input_interaction_rules.md'), 'utf8')
+      + fs.readFileSync(USER_INTENT_RULES, 'utf8');
+    console.info('[commander-source-growth]', {
+      whole_chars: whole.length, whole_reference: HISTORICAL_WHOLE_SOURCE_CHARS,
+      whole_delta: whole.length - HISTORICAL_WHOLE_SOURCE_CHARS,
+      combined_chars: combined.length, combined_reference: HISTORICAL_COMBINED_STATIC_CHARS,
+      combined_delta: combined.length - HISTORICAL_COMBINED_STATIC_CHARS,
+    });
     const decision = routing.slice(routing.indexOf('Otherwise Commander owns the outcome'), routing.indexOf('### Delegate'));
     expect(decision).toMatch(/Commander-owned action requests[\s\S]*available execution capabilities[\s\S]*complete the supported work/i);
     expect(decision).toMatch(/preserving required confirmation and protected input/i);
@@ -64,24 +87,6 @@ describe('Commander resident prompt surface', () => {
     expect(connectorRule).not.toMatch(/connector_setup|inspect|search|guide|browser/i);
   });
 
-  it('keeps the whole source prompt under its post-compaction budget', () => {
-    const { whole } = readSurfaces();
-    expect(
-      whole.length,
-      'audit growth for duplication and conditional procedures; do not move necessary resident decisions merely to satisfy this review ceiling',
-    ).toBeLessThanOrEqual(WHOLE_PROMPT_CEILING);
-  });
-
-  it('budgets the combined static resident surface instead of one template', () => {
-    const { whole } = readSurfaces();
-    const combined = whole
-      + fs.readFileSync(SHARED_RULES, 'utf8')
-      + fs.readFileSync(path.join(PROMPTS_DIR, 'chat_rich_output_rules.md'), 'utf8')
-      + fs.readFileSync(path.join(PROMPTS_DIR, 'chat_input_interaction_rules.md'), 'utf8')
-      + fs.readFileSync(USER_INTENT_RULES, 'utf8');
-    expect(combined.length).toBeLessThanOrEqual(COMBINED_STATIC_CEILING);
-  });
-
   it('keeps routing and delegation in one compact decision kernel', () => {
     const { routing } = readSurfaces();
     expect(routing.length).toBeLessThanOrEqual(ROUTING_SECTION_CEILING);
@@ -102,9 +107,9 @@ describe('Commander resident prompt surface', () => {
     expect(routing).toMatch(/Complete a \*\*light outcome\*\* directly: one low-stakes deliverable/i);
     expect(routing).toMatch(/Prefer a high-confidence enabled Agent match/i);
     expect(routing).toMatch(/Do not read a regular Skill for Agent-owned work/i);
-    expect(routing).toMatch(/one Agent owns the remaining user-visible outcome/i);
+    expect(routing).toMatch(/single Agent-owned direct delivery/i);
     expect(routing).toMatch(/consume the result[\s\S]{0,140}combined deliverable the user asked for/i);
-    expect(routing).toMatch(/listing or restating them is not a next action/i);
+    expect(routing).toMatch(/unrequested repetition is not a next action/i);
     expect(routing).toMatch(/owns input sufficiency and execution/i);
     expect(routing).not.toMatch(/Commander Plan|execution Plan|Use a Plan/i);
     expect(routing).toMatch(/Tool schemas own parameters and lifecycle details/i);

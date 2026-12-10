@@ -2,12 +2,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 
 const runtime = vi.hoisted(() => ({ windows: [] as any[], hook: null as any, nextId: 0, unsubscribe: vi.fn(), bus: null as any }));
+const region = vi.hoisted(() => ({ validate: vi.fn(), open: vi.fn(), reference: vi.fn(), imagePath:vi.fn() }));
 vi.mock('electron', async () => {
   const { EventEmitter } = await import('node:events');
   class Contents extends EventEmitter {
     id = ++runtime.nextId;
     send = vi.fn();
     setWindowOpenHandler = vi.fn();
+    setZoomFactor = vi.fn();
     isDestroyed = () => false;
   }
   class Window extends EventEmitter {
@@ -22,6 +24,8 @@ vi.mock('electron', async () => {
     isFocusable = () => this.options.focusable !== false;
     isDestroyed = () => this.dead;
     getBounds = () => ({ x: 0, y: 0, width: 1200, height: 800 });
+    getSize = () => [this.options.width, this.options.height];
+    setContentSize = vi.fn();
     loadFile = vi.fn(async () => {});
     destroy() { if (!this.dead) { this.dead = true; this.webContents.emit('destroyed'); this.emit('closed'); } }
     constructor(public options: any) { super(); runtime.windows.push(this); }
@@ -32,18 +36,73 @@ vi.mock('electron', async () => {
 vi.mock('../../../src/main/features/user-switch-hooks', () => ({ registerUserSwitchHook: (_name: string, fn: any) => { runtime.hook = fn; } }));
 vi.mock('../../../src/main/features/group_chat', () => ({ subscribeBus: (_uid: string, _cid: string, callback: any) => { runtime.bus = callback; return runtime.unsubscribe; } }));
 vi.mock('../../../src/main/logger', () => ({ createLogger: () => ({ warn: vi.fn() }) }));
+vi.mock('../../../src/main/features/group_chat/region-question-source', () => ({
+  validateRegionSourceConversation: region.validate, openRegionSource: region.open, sourceForRegionReferencePreview: region.reference,
+}));
+
+vi.mock('../../../src/main/features/group_chat/region-question-preview',()=>({previewImageSourcePath:region.imagePath}));
 
 import { BrowserWindow } from 'electron';
 import { openPreview, initializePreview, closePreview, setPreviewDirty, requestPreviewOwner, resolvePreviewOwner, isPreviewContents, readyPreview, replacePreview } from '../../../src/main/features/preview_windows';
+import { notifySavedAppReplaced } from '../../../src/main/features/saved-app-replacements';
 import { chatMediaLocalUrl } from '../../../src/main/util/chat-media-url';
+import { RegionStateError } from '../../../src/main/features/group_chat/region-question-state';
+
+const regionSource = { conversationId: 'original', fileId: 'file-a', contentHash: '1'.repeat(64),
+  layoutHash: '2'.repeat(64), format: 'pdf', rendererVersion: 'region-raster-v1' };
 
 beforeEach(() => {
   for (const win of runtime.windows) win.destroy();
   runtime.windows.length = 0;
   runtime.unsubscribe.mockClear();
+  region.validate.mockReset().mockResolvedValue(undefined);
+  region.open.mockReset().mockResolvedValue(regionSource);
+  region.reference.mockReset();
+  region.imagePath.mockReset().mockResolvedValue(path.resolve('fixture','source.png'));
 });
 
 describe('independent preview ownership and lifecycle', () => {
+  it.each([
+    { name: 'a matching native window', windowSize: { width: 1040, height: 760 }, preserve: process.platform === 'win32' },
+    { name: 'a previous capture without a window size', windowSize: undefined, preserve: false },
+    { name: 'a different window size', windowSize: { width: 1039, height: 760 }, preserve: false },
+  ])('restores a region viewport with $name', async ({ windowSize, preserve }) => {
+    const main = new BrowserWindow({});
+    const viewport = { width: 1026, height: 723, zoom: 1, ...(windowSize ? { windowSize } : {}) };
+    await openPreview('user-a', main.webContents, { kind: 'file', path: path.resolve('fixture', 'source.csv'),
+      title: 'Source', options: { cid: 'original', regionReference: { cid: 'original', batchId: 'batch-a', regionId: 'region-a', viewport } } });
+    const preview = runtime.windows.at(-1);
+    expect(preview.webContents.setZoomFactor).toHaveBeenCalledWith(1);
+    if (preserve) expect(preview.setContentSize).not.toHaveBeenCalled();
+    else expect(preview.setContentSize).toHaveBeenCalledWith(1026, 723);
+  });
+  it.each(['source_unavailable', 'permission_denied'])('returns a typed region %s rejection without dispatching to another owner', async code => {
+    const main = new BrowserWindow({});
+    await openPreview('user-a', main.webContents, { kind: 'file', path: path.resolve('fixture', 'source.pdf'), title: 'Source', options: { cid: 'original' } });
+    const child = runtime.windows.at(-1);
+    if (code === 'source_unavailable') region.validate.mockRejectedValueOnce(new RegionStateError(code));
+    else region.open.mockRejectedValueOnce(new RegionStateError(code));
+    const payload = code === 'source_unavailable' ? { kind: 'region-source' }
+      : { kind: 'region-submit', regionSource, revision: 1 };
+    await expect(requestPreviewOwner('user-a', child.webContents, payload)).resolves.toEqual({ ok: false, code });
+    expect(main.webContents.send).not.toHaveBeenCalledWith('preview-windows:owner-request', expect.anything());
+  });
+  it('rejects a changed region binding before creating an owner request', async () => {
+    const main = new BrowserWindow({});
+    await openPreview('user-a', main.webContents, { kind: 'file', path: path.resolve('fixture', 'source.pdf'), title: 'Source', options: { cid: 'original' } });
+    const child = runtime.windows.at(-1);
+    await expect(requestPreviewOwner('user-a', child.webContents, { kind: 'region-submit', revision: 1,
+      regionSource: { ...regionSource, contentHash: '3'.repeat(64) } })).resolves.toEqual({ ok: false, code: 'source_changed' });
+    expect(main.webContents.send).not.toHaveBeenCalledWith('preview-windows:owner-request', expect.anything());
+  });
+  it('does not disguise an unexpected region I/O failure as an ordinary policy rejection', async () => {
+    const main = new BrowserWindow({});
+    await openPreview('user-a', main.webContents, { kind: 'file', path: path.resolve('fixture', 'source.pdf'), title: 'Source', options: { cid: 'original' } });
+    region.open.mockRejectedValueOnce(new Error('Unexpected fixture I/O failure'));
+    await expect(requestPreviewOwner('user-a', runtime.windows.at(-1).webContents,
+      { kind: 'region-submit', revision: 1, regionSource })).rejects.toThrow('Unexpected fixture I/O failure');
+    expect(main.webContents.send).not.toHaveBeenCalledWith('preview-windows:owner-request', expect.anything());
+  });
   it('ignores nested Markdown navigation and a link superseded by a new file selection', async () => {
     const main = new BrowserWindow({});
     const html = { kind: 'file', path: path.resolve('fixture', 'source.html'), title: 'HTML', options: {} };
@@ -286,12 +345,46 @@ describe('independent preview ownership and lifecycle', () => {
     const b = await openPreview('user-a', main.webContents, { kind: 'app', appId: 'b', title: 'App B' });
     expect(again.windowId).toBe(a.windowId);
     expect(b.windowId).not.toBe(a.windowId);
+    // Only the refocused window is reported as reused; the new window's first
+    // document reports its open once, even if initialized twice.
+    expect([a, again, b].map(value => (value as any).reused === true)).toEqual([false, true, false]);
     const child = runtime.windows[1];
     expect(child.loadFile).toHaveBeenCalledTimes(1);
     expect(child.options.webPreferences).toMatchObject({ contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true });
     expect(child.options).not.toHaveProperty('modal', true);
     main.destroy();
     expect(runtime.windows.every(w => w.dead)).toBe(true);
+  });
+
+  it('coalesces reopen requests for a replaced app and remembers a replacement during its reload', async () => {
+    const main = new BrowserWindow({});
+    const source = { kind: 'app', appId: 'notes', title: 'Notes' };
+    const { windowId } = await openPreview('user-a', main.webContents, source);
+    const child = runtime.windows.at(-1);
+    initializePreview('user-a', child.webContents);
+    readyPreview('user-a', child.webContents);
+
+    notifySavedAppReplaced('user-b', source.appId);
+    notifySavedAppReplaced('user-a', 'different-app');
+    expect(await openPreview('user-a', main.webContents, source)).toEqual({ windowId, reused: true });
+    expect(child.webContents.send).not.toHaveBeenCalled();
+
+    notifySavedAppReplaced('user-a', source.appId);
+    expect(child.webContents.send).not.toHaveBeenCalled();
+    expect(await openPreview('user-a', main.webContents, source)).toEqual({ windowId });
+    expect(await openPreview('user-a', main.webContents, source)).toEqual({ windowId });
+    expect(child.webContents.send).toHaveBeenCalledExactlyOnceWith('preview-windows:replace-request', { appUpdated: true });
+    await replacePreview('user-a', child.webContents, true);
+    initializePreview('user-a', child.webContents);
+
+    notifySavedAppReplaced('user-a', source.appId);
+    await openPreview('user-a', main.webContents, source);
+    expect(child.webContents.send).toHaveBeenCalledTimes(1);
+    expect(child.visible).toBe(false);
+    readyPreview('user-a', child.webContents);
+    expect(child.webContents.send).toHaveBeenCalledTimes(2);
+    expect(child.visible).toBe(true);
+    expect(child.loadFile).toHaveBeenCalledTimes(2);
   });
 
   it('intercepts only dirty native closes and rejects another account or a child opening privileged previews', async () => {
@@ -354,4 +447,98 @@ describe('independent preview ownership and lifecycle', () => {
     expect(child.dead).toBe(true);
     expect(runtime.unsubscribe).toHaveBeenCalledOnce();
   });
+
+  // 2026-11-30: an HTML file previewed from a task moves to that task's
+  // browser in the main window. The request names no path: the owner gets the
+  // file this window was opened for, and the main window comes forward only
+  // once the page is shown there.
+  it('hands an HTML file from a task to the main window and brings it forward only on success', async () => {
+    const main = new BrowserWindow({});
+    const other = new BrowserWindow({});
+    const page = { kind: 'file', path: path.resolve('fixture', 'design', 'index.HTM'), title: 'index.HTM', options: { cid: 'design-task' } };
+    await openPreview('user-a', main.webContents, page);
+    const child = runtime.windows.at(-1);
+    initializePreview('user-a', child.webContents);
+    const failed = requestPreviewOwner('user-a', child.webContents, { kind: 'open-browser', path: '/elsewhere/other.html' });
+    const [, request] = (main.webContents.send as any).mock.calls.at(-1);
+    expect(request).toMatchObject({ kind: 'open-browser', source: page });
+    resolvePreviewOwner(main.webContents, { requestId: request.requestId, result: { ok: false } });
+    expect(await failed).toEqual({ ok: false });
+    expect(main.focus).not.toHaveBeenCalled();
+
+    const opened = requestPreviewOwner('user-a', child.webContents, { kind: 'open-browser' });
+    const [, second] = (main.webContents.send as any).mock.calls.at(-1);
+    resolvePreviewOwner(other.webContents, { requestId: second.requestId, result: { ok: true } });
+    expect(main.focus).not.toHaveBeenCalled();
+    resolvePreviewOwner(main.webContents, { requestId: second.requestId, result: { ok: true } });
+    expect(await opened).toEqual({ ok: true });
+    expect(main.show).toHaveBeenCalled();
+    expect(main.focus).toHaveBeenCalledOnce();
+    expect(other.focus).not.toHaveBeenCalled();
+    // The preview stays open beside it.
+    expect(child.dead).toBe(false);
+  });
+
+  it.each([
+    ['without a task', { kind: 'file', path: '/fixture/site/index.html', title: 'index.html', options: { projectId: 'project-a' } }],
+    ['that is not HTML', { kind: 'file', path: '/fixture/site/notes.md', title: 'notes.md', options: { cid: 'design-task' } }],
+    ['that looks like HTML only by name', { kind: 'file', path: '/fixture/site/index.html.txt', title: 'index.html.txt', options: { cid: 'design-task' } }],
+    ['that is an image', { kind: 'image', src: 'chat-media://local/fixture/a.png', title: 'a.png', options: { cid: 'design-task' } }],
+  ])('refuses to move a preview %s to the browser', async (_name, source) => {
+    const main = new BrowserWindow({});
+    await openPreview('user-a', main.webContents, source);
+    const child = runtime.windows.at(-1);
+    initializePreview('user-a', child.webContents);
+    const sent = (main.webContents.send as any).mock.calls.length;
+    await expect(requestPreviewOwner('user-a', child.webContents, { kind: 'open-browser' })).rejects.toThrow('Browser is unavailable.');
+    expect((main.webContents.send as any).mock.calls.length).toBe(sent);
+  });
+});
+
+it.each(['file', 'image'] as const)('submits a new draft from the saved %s version opened by a history reference', async kind => {
+  const main = new BrowserWindow({});
+  const file = path.resolve('fixture', kind === 'image' ? 'saved.png' : 'saved.xlsx');
+  const reference = { cid: 'original', batchId: 'batch-a', regionId: 'first' };
+  const source = { ...regionSource, format: 'preview' };
+  region.reference.mockResolvedValueOnce(source);
+  const options = { cid: 'original', absPath: file, regionReference: reference };
+  region.imagePath.mockResolvedValue(file);
+  await openPreview('user-a', main.webContents, kind === 'image'
+    ? { kind, src: chatMediaLocalUrl(file), title: 'Saved image', options, gallery: null }
+    : { kind, path: file, title: 'Saved document', options });
+  const child = runtime.windows.at(-1);
+  const result = requestPreviewOwner('user-a', child.webContents, { kind: 'region-submit', regionSource: source, revision: 2 });
+  await vi.waitFor(() => expect(main.webContents.send).toHaveBeenCalledWith(
+    'preview-windows:owner-request', expect.objectContaining({ kind: 'region-submit', regionSource: source, revision: 2 }),
+  ));
+  expect(region.reference).toHaveBeenCalledWith('user-a', 'original', file, reference);
+  expect(region.open).not.toHaveBeenCalled();
+  const [, request] = vi.mocked(main.webContents.send).mock.calls.find(([channel]) => channel === 'preview-windows:owner-request')!;
+  resolvePreviewOwner(main.webContents, { requestId: request.requestId, result: { ok: true } });
+  await expect(result).resolves.toEqual({ ok: true });
+});
+
+it('returns image region submissions to their source task even without an image gallery', async () => {
+  const main=new BrowserWindow({});
+  const image=path.resolve('fixture','source.png');
+  const native={...regionSource,format:'preview'};region.open.mockResolvedValue(native);
+  await openPreview('user-a',main.webContents,{kind:'image',src:chatMediaLocalUrl(image),title:'Image',options:{cid:'original',absPath:image},gallery:null});
+  const child=runtime.windows.at(-1);
+  const pending=requestPreviewOwner('user-a',child.webContents,{kind:'region-submit',regionSource:native,revision:2});
+  await vi.waitFor(()=>expect(main.webContents.send).toHaveBeenCalledWith('preview-windows:owner-request',expect.objectContaining({kind:'region-submit',source:expect.objectContaining({kind:'image',options:expect.objectContaining({cid:'original'})}),regionSource:native,revision:2})));
+  expect(region.open).toHaveBeenCalledWith('user-a','original',image);
+  expect(region.imagePath).toHaveBeenCalledWith('user-a',child.webContents,'original');
+  const call=main.webContents.send.mock.calls.find((c:any)=>c[0]==='preview-windows:owner-request')[1];
+  resolvePreviewOwner(main.webContents,{requestId:call.requestId,result:{ok:true}});
+  await expect(pending).resolves.toEqual({ok:true});
+});
+
+it('does not refocus a stale reference when another region in the same file is requested', async () => {
+  const main=new BrowserWindow({});
+  const first={kind:'file',path:path.resolve('fixture','source.md'),title:'Source',options:{cid:'original',regionReference:{cid:'original',batchId:'batch-a',regionId:'first'}}};
+  await openPreview('user-a',main.webContents,first);const child=runtime.windows.at(-1);readyPreview('user-a',child.webContents);
+  const second={...first,options:{...first.options,regionReference:{...first.options.regionReference,regionId:'second'}}};
+  await openPreview('user-a',main.webContents,second);
+  expect(child.webContents.send).toHaveBeenCalledWith('preview-windows:replace-request',{});
+  expect(await replacePreview('user-a',child.webContents,true)).toEqual({source:second});
 });

@@ -37,7 +37,7 @@ vi.mock('../../../src/main/features/web_assist', () => ({
 vi.mock('../../../src/main/features/chats', () => ({
   createConversation: vi.fn(),
   deleteConversation: vi.fn(),
-  getConversation: vi.fn(async () => null),
+  getBoundTaskConversation: vi.fn(async () => null),
   getProjectConversationCounts: vi.fn(async () => new Map()),
 }));
 vi.mock('../../../src/main/features/group_chat', () => ({
@@ -68,7 +68,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await closeLogWorkers();
   process.env.ORKAS_WORKSPACE_ROOT = prevWs;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 });
 
 // Load real modules (post-reset) and wire the conversation/bus mocks on the same
@@ -110,6 +110,79 @@ async function seedProject(projects: any, name = 'Iterate'): Promise<string> {
 }
 
 describe('project to-do › end-to-end', () => {
+
+  it('restores saved files and keeps staged bytes when the task record cannot be saved', async () => {
+    const { pt } = await load();
+    const files = await import('../../../src/main/paths');
+    const storage = await import('../../../src/main/storage');
+    const created = await pt.createTask(UID, '', { content: 'Original' });
+    if (!created.ok) throw new Error('task creation failed');
+    const id = created.task.id;
+    const draftId = 't_001122334455';
+    for (const name of ['report.txt', 'obsolete.txt', 'keep.txt']) {
+      expect(await pt.uploadTaskAttachment(UID, '', id, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    await pt.stageTaskAttachment(UID, '', id, draftId, 'report.txt', Buffer.from('Revised report'));
+    await pt.stageTaskAttachment(UID, '', id, draftId, 'notes.txt', Buffer.from('New notes'));
+    const original = storage.writeJson;
+    const failWrite = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, data, options) => {
+      if (file === files.userTaskFile(UID, id)) throw new Error('fixture failed to write record');
+      return original(file, data, options);
+    });
+    const edit = { draftId, added: ['report.txt', 'notes.txt'], removed: ['obsolete.txt'] };
+    const save = () => pt.updateTask(UID, '', id, { content: 'Revised', attachment_order: ['notes.txt', 'report.txt'] }, { attachmentEdit: edit });
+    const read = async (name: string, draft?: string) => {
+      const file = await pt.resolveTaskAttachmentPath(UID, '', id, name, draft);
+      return file && fs.readFileSync(file, 'utf8');
+    };
+    try { await expect(save()).rejects.toThrow('fixture failed to write record'); }
+    finally { failWrite.mockRestore(); }
+    expect(await pt.getTask(UID, '', id)).toMatchObject({ content: 'Original', attachments: ['report.txt', 'obsolete.txt', 'keep.txt'] });
+    expect(await read('report.txt')).toBe('report.txt');
+    expect(await read('obsolete.txt')).toBe('obsolete.txt');
+    expect(await read('notes.txt')).toBeNull();
+    expect(await read('notes.txt', draftId)).toBe('New notes');
+
+    expect(await save()).toMatchObject({ ok: true, task: { content: 'Revised', attachments: ['notes.txt', 'report.txt', 'keep.txt'] } });
+    expect(await read('report.txt')).toBe('Revised report');
+    expect(await read('notes.txt')).toBe('New notes');
+    expect(await read('obsolete.txt')).toBeNull();
+    expect(await read('keep.txt')).toBe('keep.txt');
+    expect(await pt.discardTaskAttachmentDraft(UID, '', id, draftId)).toEqual({ ok: true });
+    expect(await read('notes.txt', draftId)).toBeNull();
+    expect(await read('notes.txt')).toBe('New notes');
+  });
+
+  it('preserves a pending CSV attachment when editing, adding, or deleting another attachment', async () => {
+    const { projects, pt } = await load();
+    const pid = await seedProject(projects);
+    const created = await pt.createTask(UID, pid, { content: 'Original' });
+    if (!created.ok) throw new Error('task creation failed');
+    const id = created.task.id;
+    const csv = Buffer.from('\ufeff城市,数量\r\n"北京,朝阳",2\r\n');
+    expect(await pt.uploadTaskAttachment(UID, pid, id, 'records.CSV', csv)).toMatchObject({ ok: true });
+    expect(await pt.uploadTaskAttachment(UID, pid, id, 'ready.txt', Buffer.from('Ready'))).toMatchObject({ ok: true });
+    const { projectTaskAttachmentsDir } = await import('../../../src/main/paths');
+    const dir = projectTaskAttachmentsDir(UID, pid, id);
+    const waiting = path.join(dir, 'records.CSV');
+    // The task arrived on this device before its CSV bytes.
+    fs.unlinkSync(waiting);
+    const saved = await pt.updateTask(UID, pid, id, {
+      content: 'Updated', attachment_order: ['ready.txt', 'records.CSV', 'unknown.csv'],
+    });
+    expect.soft(saved).toMatchObject({ ok: true, task: { attachments: ['ready.txt', 'records.CSV'] } });
+    expect(await pt.uploadTaskAttachment(UID, pid, id, 'added.txt', Buffer.from('Added'))).toMatchObject({ ok: true });
+    expect(await pt.deleteTaskAttachment(UID, pid, id, 'ready.txt')).toEqual({ ok: true });
+    expect.soft((await pt.getTask(UID, pid, id))?.attachments).toEqual(['records.CSV', 'added.txt']);
+    expect(await pt.resolveTaskAttachmentPath(UID, pid, id, 'records.CSV')).toBeNull();
+    fs.writeFileSync(waiting, csv);
+    const resolved = await pt.resolveTaskAttachmentPath(UID, pid, id, 'records.CSV');
+    expect(resolved && fs.readFileSync(resolved)).toEqual(csv);
+    fs.unlinkSync(waiting);
+    expect(await pt.deleteTaskAttachment(UID, pid, id, 'records.CSV')).toEqual({ ok: true });
+    expect((await pt.getTask(UID, pid, id))?.attachments).toEqual(['added.txt']);
+  });
+
   it('saves the due day a model gives a to-do, clears it on an empty string, and refuses a malformed one', async () => {
     await load();
     const { createProjectTasksHandler } = await import('../../../src/main/features/project_tasks_tool_handler');
@@ -258,7 +331,10 @@ describe('project to-do › end-to-end', () => {
     if (pid) await projects.addAgentBinding(UID, pid, owner.agent_id);
     const created = await pt.createTask(UID, pid, { content: 'Assigned work', owner_agent_id: owner.agent_id });
     if (!created.ok) throw new Error('task fixture failed');
-    const run = () => mode === 'manual' ? runner.runTaskNow(UID, pid, created.task.id) : startAutomaticTask(runner, pid, created.task);
+    // A later scheduler tick selects the persisted task again, including its
+    // execution link and definition revision after the previous run.
+    const run = async () => mode === 'manual' ? runner.runTaskNow(UID, pid, created.task.id)
+      : startAutomaticTask(runner, pid, (await pt.getTask(UID, pid, created.task.id))!);
     const result = await run();
     expect(result.ok).toBe(true);
     expect(groupChat.setFloor).toHaveBeenCalledWith(UID, result.cid, owner.agent_id);
@@ -274,10 +350,22 @@ describe('project to-do › end-to-end', () => {
     expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_2', pid || null);
     expect((await pt.getTask(UID, pid, created.task.id))?.status).toBe('todo');
     agents.setAgentEnabledForActiveUser(owner.agent_id, false);
-    expect((await run()).ok).toBe(false);
-    expect(groupChat.send).toHaveBeenCalledTimes(1);
-    expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_3', pid || null);
-    expect((await pt.getTask(UID, pid, created.task.id))?.status).toBe('todo');
+    const disabled = await run();
+    if (mode === 'auto') {
+      expect(disabled.ok).toBe(true);
+      expect(groupChat.setFloor).toHaveBeenCalledWith(UID, disabled.cid, 'commander');
+      expect(groupChat.send).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(groupChat.send).mock.calls[1][0]).toMatchObject({ cid: disabled.cid, text: created.task.content });
+      expect(vi.mocked(groupChat.send).mock.calls[1][0].model_text).toContain(created.task.id);
+      expect(vi.mocked(groupChat.send).mock.calls[1][0].model_text).not.toContain("You are this task's assigned owner");
+      expect(await pt.getTask(UID, pid, created.task.id)).toMatchObject({ status: 'progress', owner_agent_id: owner.agent_id, origin_cid: disabled.cid });
+      expect(chats.deleteConversation).not.toHaveBeenCalledWith(UID, disabled.cid, pid || null);
+    } else {
+      expect(disabled.ok).toBe(false);
+      expect(groupChat.send).toHaveBeenCalledTimes(1);
+      expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_3', pid || null);
+      expect((await pt.getTask(UID, pid, created.task.id))?.status).toBe('todo');
+    }
   });
   it('processes a task again from review while preserving its brief and linking the latest execution', async () => {
     const { pt, runner, projects, groupChat } = await load();
@@ -480,6 +568,132 @@ describe('project to-do › end-to-end', () => {
     const unassigned = await runner.runTaskNow(UID, pid, bare.task.id);
     expect(unassigned.ok).toBe(true);
     expect((await pt.getTask(UID, pid, bare.task.id))?.status).toBe('progress');
+  });
+
+  it.each(['manual', 'automatic'])('keeps a saved reassignment when %s execution is preparing', async (mode) => {
+    const { pt, runner, projects, groupChat, chats } = await load();
+    const agents = await import('../../../src/main/features/agents');
+    const owner = await agents.createCustomAgent({ name: 'NewOwner' });
+    if (!owner) throw new Error('agent fixture failed');
+    const pid = await seedProject(projects);
+    await projects.addAgentBinding(UID, pid, owner.agent_id);
+    const created = await pt.createTask(UID, pid, { content: 'Reassigned work', owner_agent_id: 'commander' });
+    if (!created.ok) throw new Error('task fixture failed');
+    const tid = created.task.id;
+    const start = async () => mode === 'automatic'
+      ? startAutomaticTask(runner, pid, (await pt.getTask(UID, pid, tid))!)
+      : runner.runTaskNow(UID, pid, tid);
+    let resume!: () => void;
+    let entered!: () => void;
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    const selecting = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(groupChat.setFloor).mockImplementationOnce(async () => {
+      entered();
+      await paused;
+      return { ok: true };
+    });
+    const first = start();
+    try {
+      expect(await Promise.race([selecting.then(() => 'selected'), first.then(() => 'finished')])).toBe('selected');
+      expect(await pt.updateTask(UID, pid, tid, { owner_agent_id: owner.agent_id })).toMatchObject({ ok: true });
+    } finally {
+      resume();
+    }
+    expect(await first).toMatchObject({ ok: false });
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_1', pid);
+    expect(await pt.getTask(UID, pid, tid)).toMatchObject({ owner_agent_id: owner.agent_id, status: 'todo' });
+
+    const second = await start();
+    expect(second.ok).toBe(true);
+    expect(groupChat.setFloor).toHaveBeenLastCalledWith(UID, second.cid, owner.agent_id);
+    expect(groupChat.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cid: second.cid }));
+    expect(await pt.getTask(UID, pid, tid)).toMatchObject({ owner_agent_id: owner.agent_id, status: 'progress' });
+  });
+
+  it.each([
+    ['manual', 'content'], ['automatic', 'content'],
+    ['manual', 'attachment'], ['automatic', 'attachment'],
+    ['manual', 'dependency'],
+  ])('does not send a superseded to-do during %s preparation (%s)', async (mode, change) => {
+    const { pt, runner, projects, groupChat, chats } = await load();
+    try {
+      const pid = await seedProject(projects);
+      const created = await pt.createTask(UID, pid, { content: 'Use the original brief', owner_agent_id: 'commander' });
+      if (!created.ok) throw new Error('task fixture failed');
+      const tid = created.task.id;
+      const dependency = change === 'dependency' ? await pt.createTask(UID, pid, { content: 'Prepare prerequisite' }) : undefined;
+      if (dependency && !dependency.ok) throw new Error('dependency fixture failed');
+      expect(await pt.uploadTaskAttachment(UID, pid, tid, 'brief.txt', Buffer.from('Original input'))).toMatchObject({ ok: true });
+      const start = async () => mode === 'automatic'
+        ? startAutomaticTask(runner, pid, (await pt.getTask(UID, pid, tid))!)
+        : runner.runTaskNow(UID, pid, tid);
+      let resume!: () => void;
+      let entered!: () => void;
+      const paused = new Promise<void>(resolve => { resume = resolve; });
+      const selecting = new Promise<void>(resolve => { entered = resolve; });
+      vi.mocked(groupChat.setFloor).mockImplementationOnce(async () => {
+        entered(); await paused; return { ok: true };
+      });
+      const first = start();
+      try {
+        expect(await Promise.race([selecting.then(() => 'selected'), first.then(() => 'finished')])).toBe('selected');
+        if (change === 'content') {
+          expect(await pt.updateTask(UID, pid, tid, { content: 'Use the revised brief' })).toMatchObject({ ok: true });
+        } else if (change === 'attachment') {
+          expect(await pt.uploadTaskAttachment(UID, pid, tid, 'extra.txt', Buffer.from('New input'))).toMatchObject({ ok: true });
+        } else if (change === 'dependency' && dependency?.ok) {
+          expect(await pt.updateTask(UID, pid, tid, { depends_on: [dependency.task.id] })).toMatchObject({ ok: true });
+        }
+      } finally { resume(); }
+      expect(await first).toMatchObject({ ok: false });
+      expect(groupChat.send).not.toHaveBeenCalled();
+      expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_1', pid);
+      expect(await pt.getTask(UID, pid, tid)).toMatchObject({ status: 'todo' });
+      if (dependency?.ok) {
+        expect(await start()).toMatchObject({ ok: false, error: 'dependencies_open' });
+        expect(await pt.completeTask(UID, pid, dependency.task.id)).toMatchObject({ ok: true });
+      }
+      const second = await start();
+      expect(second.ok).toBe(true);
+      const sent = vi.mocked(groupChat.send).mock.calls[0][0];
+      expect(sent.text).toBe(change === 'content' ? 'Use the revised brief' : 'Use the original brief');
+      expect(sent.attachments).toEqual(change === 'attachment' ? ['brief.txt', 'extra.txt'] : ['brief.txt']);
+      const { chatAttachmentDirForConversation } = await import('../../../src/main/util/project-layout');
+      expect(fs.readFileSync(path.join(chatAttachmentDirForConversation(UID, second.cid!, pid), 'brief.txt'), 'utf8'))
+        .toBe('Original input');
+      expect(groupChat.send).toHaveBeenCalledTimes(1);
+      expect(await pt.getTask(UID, pid, tid)).toMatchObject({ status: 'progress' });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([false, true])('preserves an existing conversation attachment when the to-do copy has %s identical content', async (identical) => {
+    const { pt, runner, projects, groupChat, chats } = await load();
+    const pid = await seedProject(projects);
+    const cid = 'c_origin';
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValueOnce({ conversation_id: cid, project_id: pid } as never);
+    const created = await pt.createTask(UID, pid, { content: 'Continue with the brief', origin_cid: cid });
+    if (!created.ok) throw new Error('task fixture failed');
+    const { chatAttachmentDirForConversation } = await import('../../../src/main/util/project-layout');
+    const dir = chatAttachmentDirForConversation(UID, cid, pid);
+    const historical = 'Previous brief';
+    const current = identical ? historical : 'Revised brief';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'brief.txt'), historical);
+    expect(await pt.uploadTaskAttachment(UID, pid, created.task.id, 'brief.txt', Buffer.from(current))).toMatchObject({ ok: true });
+
+    expect(await runner.runTaskNow(UID, pid, created.task.id)).toMatchObject({ ok: true, reused: true, cid });
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).toHaveBeenCalledTimes(1);
+    const names = vi.mocked(groupChat.send).mock.calls[0][0].attachments!;
+    expect(names).toHaveLength(1);
+    expect(fs.readFileSync(path.join(dir, 'brief.txt'), 'utf8')).toBe(historical);
+    expect(fs.readFileSync(path.join(dir, names[0]), 'utf8')).toBe(current);
+    expect(fs.readdirSync(dir).sort()).toEqual([...new Set(['brief.txt', names[0]])].sort());
+    if (identical) expect(names).toEqual(['brief.txt']);
+    else expect(names[0]).not.toBe('brief.txt');
   });
 
   it('carries a task\'s attachments into the conversation it starts (manual run + driver advance)', async () => {

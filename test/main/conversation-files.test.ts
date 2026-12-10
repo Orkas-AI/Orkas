@@ -62,7 +62,30 @@ describe('conversation workspace file listing', () => {
     }
   });
 
-  it('keeps sorted selection and complete membership without synchronous traversal', async () => {
+  it('reports an incomplete workspace when a subfolder is unreadable and still lists readable files', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-conv-files-'));
+    const subfolder = path.join(dir, 'reports');
+    fs.mkdirSync(subfolder);
+    fs.writeFileSync(path.join(subfolder, 'retained.txt'), 'retained');
+    fs.writeFileSync(path.join(dir, 'visible.txt'), 'visible');
+    const readdir = nativeFs.promises.readdir;
+    const fault = vi.spyOn(nativeFs.promises, 'readdir').mockImplementation((async (target, ...args) => {
+      if (target === subfolder) throw Object.assign(new Error('Controlled directory read failure'), { code: 'EIO' });
+      return Reflect.apply(readdir, nativeFs.promises, [target, ...args]);
+    }) as typeof readdir);
+    syncBuiltinESMExports();
+    try {
+      expect(await listWorkspaceFiles(dir)).toMatchObject({
+        rootExists: true, readIncomplete: true, count: 1, items: [{ relPath: 'visible.txt' }],
+      });
+    } finally {
+      fault.mockRestore();
+      syncBuiltinESMExports();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps complete sorted membership and prefers shallower files when limited without synchronous traversal', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-conv-files-'));
     fs.mkdirSync(path.join(dir, 'a'));
     fs.writeFileSync(path.join(dir, 'z.txt'), 'z');
@@ -79,10 +102,49 @@ describe('conversation workspace file listing', () => {
       const limited = await listWorkspaceFiles(dir, { maxFiles: 1 });
       expect(all.items.map(f => f.relPath)).toEqual(['a/first.txt', 'z.txt']);
       expect(all.truncated).toBe(false);
-      expect(limited.items.map(f => f.relPath)).toEqual(['a/first.txt']);
+      expect(limited.items.map(f => f.relPath)).toEqual(['z.txt']);
       expect(limited.truncated).toBe(true);
       expect(blocking).toBe(0);
     } finally { spy.mockRestore(); syncBuiltinESMExports(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps entry, source and result files visible when a dependency subtree exceeds the file budget', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-conv-files-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'));
+      fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"example"}');
+      fs.writeFileSync(path.join(dir, 'src', 'main.ts'), 'export const value = 1;');
+      fs.writeFileSync(path.join(dir, 'result.md'), 'Build completed');
+      const original = ['package.json', 'result.md', 'src/main.ts'];
+      expect((await listWorkspaceFiles(dir)).items.map(row => row.relPath).sort()).toEqual(original);
+
+      const deps = path.join(dir, 'node_modules', 'example', 'lib');
+      fs.mkdirSync(deps, { recursive: true });
+      for (let i = 0; i < 5000; i++) fs.writeFileSync(path.join(deps, `file-${i}.js`), '');
+      const result = await listWorkspaceFiles(dir);
+      expect(result).toMatchObject({ count: 5000, truncated: true, rootExists: true });
+      expect(result.items.filter(row => !row.relPath.startsWith('node_modules/')).map(row => row.relPath).sort()).toEqual(original);
+      expect(result.items.filter(row => row.relPath.startsWith('node_modules/'))).toHaveLength(4997);
+      expect(fs.readFileSync(path.join(dir, 'src', 'main.ts'), 'utf8')).toBe('export const value = 1;');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('honors the existing depth limit without hiding other shallow files or marking an incomplete read', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-conv-files-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'a', 'deep'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'a', 'deep', 'child.txt'), 'deep');
+      fs.writeFileSync(path.join(dir, 'a', 'shallow.txt'), 'shallow');
+      fs.writeFileSync(path.join(dir, 'z.txt'), 'root');
+      const root = await listWorkspaceFiles(dir, { maxDepth: 0 });
+      expect(root.items.map(row => row.relPath)).toEqual(['z.txt']);
+      expect(root.truncated).toBe(true);
+      const shallow = await listWorkspaceFiles(dir, { maxDepth: 1 });
+      expect(shallow.items.map(row => row.relPath).sort()).toEqual(['a/shallow.txt', 'z.txt']);
+      expect(shallow.truncated).toBe(true);
+      expect(shallow.readIncomplete).toBeUndefined();
+      expect((await listWorkspaceFiles(dir, { maxDepth: 2 })).truncated).toBe(false);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('does not hide a visible file behind a new traversal-node cutoff', async () => {

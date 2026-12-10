@@ -5,6 +5,13 @@ import { backlogExecutionSnapshot, type BacklogRunIdentity } from './group_chat/
 import { taskSummaryPage } from './task_query';
 import { getActiveUserId } from './users';
 import { isCommanderTaskOwner } from './project_task_record';
+import { getToolCatalogEntry, isLoadableToolGroup } from '../model/core-agent/tool-catalog';
+
+const PROJECT_SETUP_GROUP = (getToolCatalogEntry('project_setup')?.loadGroups || []).find(isLoadableToolGroup);
+const ADD_AGENT_PATH = 'Commander adds an existing Agent to this Project with project_setup action add_agents'
+  + (PROJECT_SETUP_GROUP ? ` (if project_setup is not active, call tool_load with group "${PROJECT_SETUP_GROUP}" first)` : '')
+  + '.';
+const OWNER_NOT_ADDED_HINT = 'This Agent is not added to this Project. ' + ADD_AGENT_PATH;
 
 export function createProjectTasksHandler(
   uid: string, pid: string, cid: string, agentDisplayNameById: ReadonlyMap<string, string>,
@@ -18,6 +25,13 @@ export function createProjectTasksHandler(
   signal?: AbortSignal,
   scopeGuard?: () => void,
 ): ProjectTasksToolHandler {
+  const requiresReview = (taskId: string) => execution.automaticTodoTarget?.project_id === pid
+    && execution.automaticTodoTarget.task_id === taskId;
+  const reviewRequired = {
+    ok: false as const,
+    error: 'automatic_todo_review_required',
+    hint: 'Submit this to-do for review. A user can mark it complete once the automatic run ends.',
+  };
   const beforeWrite = () => {
     if (signal?.aborted) throw new Error('E_BRIDGE_CALL_CANCELLED: the caller stopped waiting for this task operation');
     scopeGuard?.();
@@ -36,9 +50,18 @@ export function createProjectTasksHandler(
   // first, raw bound agent_id as fallback. Populating `owner_agent_id`
   // keeps ownership stable across agent rename.
   const normalizeOwnerKey = (s: string) => s.toLowerCase().replace(/\s+/g, '');
+  const isAccountAgentOutsideProject = async (key: string): Promise<boolean> => {
+    if (!pid || getActiveUserId() !== uid) return false;
+    try {
+      const { listAgentSummaries } = await import('./agents');
+      const available = (await listAgentSummaries()).filter((agent) => agent.enabled !== false);
+      return getActiveUserId() === uid && available.some((agent) =>
+        normalizeOwnerKey(agent.agent_id) === key || normalizeOwnerKey(agent.name || '') === key);
+    } catch { return false; /* The refusal stands without the hint. */ }
+  };
   const resolveTaskOwner = async (
     ownerRaw: string,
-  ): Promise<{ fields?: { owner_agent: string; owner_agent_id: string }; error?: string }> => {
+  ): Promise<{ fields?: { owner_agent: string; owner_agent_id: string }; error?: string; hint?: string }> => {
     // Commander is a reserved actor, not a roster entry. Use the store's
     // identity rule while retaining the active-account boundary.
     if (isCommanderTaskOwner({ owner_agent: ownerRaw })) {
@@ -80,11 +103,21 @@ export function createProjectTasksHandler(
     });
     if (!match) {
       const validOwners = bound.map((id) => names.get(id) || id);
-      return {
-        error: validOwners.length
-          ? `unknown owner "${ownerRaw}" — available agent display names in this scope: ${validOwners.join(', ')}`
-          : `unknown owner "${ownerRaw}" — this scope has no available agents to own tasks`,
-      };
+      const error = validOwners.length
+        ? `unknown owner "${ownerRaw}" — available agent display names in this scope: ${validOwners.join(', ')}`
+        : `unknown owner "${ownerRaw}" — this scope has no available agents to own tasks`;
+      // Failure path only: one registry read distinguishes "not added here"
+      // from a misspelled name, so only a real Agent gets the add path. The
+      // fact leads: in a live rerun "unknown owner" plus a long list read as
+      // "no such Agent" and the trailing hint was not followed.
+      if (await isAccountAgentOutsideProject(key)) {
+        return {
+          error: `owner "${ownerRaw}" is an existing Agent that is not added to this Project yet. Add it first, then retry: `
+            + ADD_AGENT_PATH + (validOwners.length ? ` Agents available here now: ${validOwners.join(', ')}` : ''),
+          hint: OWNER_NOT_ADDED_HINT,
+        };
+      }
+      return { error };
     }
     return {
       fields: { owner_agent: names.get(match) || ownerRaw, owner_agent_id: match },
@@ -125,12 +158,24 @@ export function createProjectTasksHandler(
       const task = await projectTasks.getTask(uid, pid, taskId);
       return task ? { ok: true, task: toView(task) } : { ok: false, error: 'task_not_found' };
     },
-    create: async (input: projectTasks.TaskContentInput & { owner?: string; status?: projectTasks.TaskStatus; due_at?: string }) => {
+    create: async (input: projectTasks.TaskContentInput & { owner?: string; status?: projectTasks.TaskStatus; due_at?: string; depends_on?: string[] }) => {
       let ownerFields: { owner_agent?: string; owner_agent_id?: string } = {};
       if (input.owner && input.owner.trim()) {
         const resolved = await resolveTaskOwner(input.owner.trim());
-        if (resolved.error) return { ok: false, error: resolved.error };
+        if (resolved.error) {
+
+          return { ok: false, error: resolved.error, ...(resolved.hint ? { hint: resolved.hint } : {}) };
+        }
         ownerFields = resolved.fields;
+      }
+      let dependsOn: string[] | undefined;
+      if (input.depends_on !== undefined) {
+        const deps = await projectTasks.validateDependencies(uid, pid, undefined, input.depends_on);
+        if (deps.ok === false) {
+
+          return { ok: false, error: deps.error };
+        }
+        dependsOn = deps.ids;
       }
       beforeWrite();
       const r = await projectTasks.createTask(uid, pid, {
@@ -140,28 +185,35 @@ export function createProjectTasksHandler(
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...ownerFields,
         ...(input.due_at !== undefined ? { due_at: input.due_at } : {}),
+        ...(dependsOn !== undefined ? { depends_on: dependsOn } : {}),
         created_by: 'agent',
         ...(cid ? { change_cid: cid } : {}),
       }, { beforeWrite });
-      if (!r.ok) return { ok: false, error: (r as { error: string }).error };
+      if (!r.ok) {
+        const error = (r as { error: string }).error;
+        return { ok: false, error, ...(error === 'owner_not_bound' ? { hint: OWNER_NOT_ADDED_HINT } : {}) };
+      }
       return { ok: true, task: savedView(r.task), alreadyExists: r.alreadyExists };
     },
-    update: async (taskId: string, patch: projectTasks.TaskContentInput & ProjectTaskNoteInput & { status?: projectTasks.TaskStatus; owner?: string; due_at?: string }) => {
+    update: async (taskId: string, patch: projectTasks.TaskContentInput & ProjectTaskNoteInput & { status?: projectTasks.TaskStatus; owner?: string; due_at?: string; depends_on?: string[] }) => {
+      if (patch.status === 'done' && requiresReview(taskId)) return reviewRequired;
       const current = await projectTasks.getTask(uid, pid, taskId);
       if (!current) return { ok: false, error: 'task_not_found' };
       let ownerPatch: { owner_agent?: string; owner_agent_id?: string } = {};
       if (patch.owner !== undefined) {
         if (patch.owner.trim()) {
           const resolved = await resolveTaskOwner(patch.owner.trim());
-          if (resolved.error) return { ok: false, error: resolved.error };
+          if (resolved.error) {
+
+            return { ok: false, error: resolved.error, ...(resolved.hint ? { hint: resolved.hint } : {}) };
+          }
           ownerPatch = resolved.fields;
         } else {
           // Empty owner clears both fields (store deletes on empty name).
           ownerPatch = { owner_agent: '' };
         }
       }
-      beforeWrite();
-      const r = await projectTasks.updateTask(uid, pid, taskId, {
+      const r = await projectTasks.updateTaskFromTool(uid, pid, taskId, {
         ...(patch.content !== undefined ? { content: patch.content } : {}),
         ...(patch.title !== undefined ? { title: patch.title } : {}),
         ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
@@ -169,18 +221,21 @@ export function createProjectTasksHandler(
         ...ownerPatch,
         // An empty string clears, like `owner`.
         ...(patch.due_at !== undefined ? { due_at: patch.due_at === '' ? null : patch.due_at } : {}),
+        ...(patch.depends_on !== undefined ? { depends_on: patch.depends_on } : {}),
         ...(patch.note !== undefined ? { note: patch.note } : {}),
         ...(patch.note_kind !== undefined ? { note_kind: patch.note_kind } : {}),
         ...(cid ? { change_cid: cid } : {}),
-      }, { beforeWrite });
+      }, beforeWrite);
       return r.ok === true ? { ok: true, task: savedView(r.task) } : {
         ok: false,
         error: r.error === 'content_required_for_update'
           ? 'This task uses content; title/detail updates are not supported. The content field requires the complete replacement.'
           : r.error,
+        ...(r.error === 'owner_not_bound' ? { hint: OWNER_NOT_ADDED_HINT } : {}),
       };
     },
     complete: async (taskId: string, extras: ProjectTaskNoteInput = {}) => {
+      if (requiresReview(taskId)) return reviewRequired;
       beforeWrite();
       const r = await projectTasks.updateTask(uid, pid, taskId, {
         status: 'done',

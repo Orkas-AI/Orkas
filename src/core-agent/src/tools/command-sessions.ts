@@ -5,6 +5,7 @@ import type { ToolContext, ToolResult, ToolReadContinuation } from "./base.js";
 import { isProgrammaticToolCallContext } from "./run-program.js";
 
 const OUTPUT_CHARS = 1_000_000;
+export const PROCESS_INPUT_MAX_CHARS = 64_000;
 const RETENTION_MS = 60 * 60_000;
 // Main reaches this leaf module through both tsx/cjs and the ESM hook, which gives
 // separate module instances. Every instance must see the same running commands.
@@ -65,9 +66,13 @@ function owner(ctx: ToolContext): string {
   return typeof ctx.state.processSessionOwner === "string" ? ctx.state.processSessionOwner : "";
 }
 
+function fullyDelivered(session: CommandSession): boolean {
+  return session.delivered && session.result?.streamedOutput?.adoption?.persisted !== false;
+}
+
 function release(session: CommandSession): void {
   clearTimeout(session.timer);
-  if (!session.delivered) discardStreamedToolOutput(session.result?.streamedOutput);
+  if (!fullyDelivered(session)) discardStreamedToolOutput(session.result?.streamedOutput);
   sessions.delete(session.id);
 }
 
@@ -148,7 +153,7 @@ export function inspectCommandRead(input: Record<string, unknown>, ctx: ToolCont
   };
 }
 
-function receipt(session: CommandSession, input: Record<string, unknown>): ToolResult {
+function receipt(session: CommandSession, input: Record<string, unknown>, acknowledgeSpoolAdoption = false): ToolResult {
   const { requested, cursor, maxChars } = readRange(session, input);
   const output = readOutput(session, cursor, maxChars);
   const result = session.result;
@@ -156,22 +161,28 @@ function receipt(session: CommandSession, input: Record<string, unknown>): ToolR
   const status = !result ? "running" : execution?.status === "succeeded" ? "exited"
     : execution?.status === "aborted" || execution?.status === "timed_out" ? "stopped" : "error";
   const firstDelivery = !!result && !session.delivered;
+  const streamedOutput = result?.streamedOutput;
+  // The runner records terminal observations even when output persistence
+  // fails. Keep the spool retryable without issuing those observations twice.
+  if (firstDelivery && streamedOutput && acknowledgeSpoolAdoption) streamedOutput.adoption = { persisted: false };
+  const sendSpool = streamedOutput && (firstDelivery || streamedOutput.adoption?.persisted === false);
   // A successful stop is distinct from the command's aborted execution.
   // Reads still report that execution; genuine failures keep their error flag.
   const intentionalStop = input.action === "stop" && session.stoppedByRequest && execution?.status === "aborted";
   if (result) session.delivered = true;
   return {
     content: JSON.stringify({
-      session_id: session.id, status, output, cursor, next_cursor: cursor + output.length,
+      session_id: session.id, status, evidence_scope: "command_session",
+      ...(execution ? { exit_code: execution.exitCode, execution_status: execution.status } : {}),
+      output, cursor, next_cursor: cursor + output.length,
       output_start: session.start, output_end: session.end,
       truncated_before_cursor: requested < session.start, has_more: cursor + output.length < session.end,
       ...(result && !execution ? { error: result.content } : {}),
-      ...(execution ? { exit_code: execution.exitCode, execution_status: execution.status,
-        stdout_bytes: execution.stdout.bytes, stderr_bytes: execution.stderr.bytes } : {}),
+      ...(execution ? { stdout_bytes: execution.stdout.bytes, stderr_bytes: execution.stderr.bytes } : {}),
     }),
     ...(result?.isError && !intentionalStop ? { isError: true } : {}),
     ...(firstDelivery && result?.observations ? { observations: result.observations } : {}),
-    ...(firstDelivery && result?.streamedOutput ? { streamedOutput: result.streamedOutput } : {}),
+    ...(sendSpool ? { streamedOutput } : {}),
   };
 }
 
@@ -225,7 +236,7 @@ export async function startCommandSession(
     const finished = [...sessions.values()].filter((entry) => entry.result);
     const excess = finished.length - 32;
     if (excess > 0) {
-      const evictable = [...finished.filter((entry) => entry.delivered), ...finished.filter((entry) => !entry.delivered)];
+      const evictable = [...finished.filter(fullyDelivered), ...finished.filter((entry) => !fullyDelivered(entry))];
       for (const old of evictable.slice(0, excess)) release(old);
     }
   });
@@ -255,8 +266,8 @@ export async function continueCommandSession(input: Record<string, unknown>, ctx
     else await pending();
   } else if (action === "write") {
     if (session.result || !session.control) return { content: "E_PROCESS_NOT_RUNNING: process session is not running", isError: true };
-    if (typeof input.chars !== "string" || input.chars.length > 64_000) {
-      return { content: "E_BAD_INPUT: chars must be a string of at most 64000 characters", isError: true };
+    if (typeof input.chars !== "string" || input.chars.length > PROCESS_INPUT_MAX_CHARS) {
+      return { content: `E_BAD_INPUT: chars must be a string of at most ${PROCESS_INPUT_MAX_CHARS} UTF-16 code units`, isError: true };
     }
     try { session.control.write(input.chars + (input.add_newline === true ? "\n" : "")); }
     catch { return { content: "E_PROCESS_WRITE: process stdin is closed", isError: true }; }
@@ -267,7 +278,7 @@ export async function continueCommandSession(input: Record<string, unknown>, ctx
       await session.completion;
     }
   }
-  return receipt(session, input);
+  return receipt(session, input, ctx.state.acknowledgeCommandSpoolAdoption === true);
 }
 
 export interface HostExitCommand {

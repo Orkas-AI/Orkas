@@ -127,19 +127,11 @@ export interface StateFile {
    *  the directory or update this field. See `conv_workspace.ts` for the
    *  slug rules and the placeholder fallback. */
   workspace_dir?: string;
-  /** Device-local projection (never written to cloud state). Project directory for coding-agent dispatches in
-   *  this conversation. Initialised on the first coding-agent turn from
-   *  that agent's detail-page project-dir setting; missing setting =
-   *  effective workspace path. Absolute path. Missing / empty → coding
-   *  agents fall back to the conv's workspace root. The field is
-   *  per-conversation, NOT per-agent: one project for the whole
-   *  conversation across however many coding agents it has. */
+  /** Device-local directory selection or last inherited path used for dispatch. */
   coding_project_dir?: string;
-  /** True when the user picked `coding_project_dir` explicitly, either
-   *  via the agent detail page's custom project-dir setting at initial
-   *  conversation setup, or via the `<agent-input-form>` directory
-   *  picker (form-submit hook in `group_chat/index.ts`). Cleared
-   *  whenever `coding_project_dir` is cleared. */
+  /** The Agent whose directory setting this conversation follows. A folder
+   *  chosen for the conversation and ambiguous legacy choices have no owner. */
+  coding_project_dir_agent_id?: string;
   coding_project_dir_explicit?: boolean;
   /** Legacy selection without device provenance; never an execution root. */
   coding_project_dir_pending?: string;
@@ -1129,14 +1121,25 @@ export async function takeOrchestrationLedgerForAgent(
   cid: string,
   agentId: string,
   expectedLedgerId?: string,
+  interruptMessage?: string,
 ): Promise<OrchestrationLedger | null> {
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
     const ledger = s.orchestration_ledger;
     if (!ledger || ledger.owner_agent_id !== agentId || ledger.status !== 'waiting_for_agent'
       || (expectedLedgerId !== undefined && ledger.id !== expectedLedgerId)) return null;
-    delete s.orchestration_ledger;
-    s.last_active_at = nowIso();
+    const now = nowIso();
+    if (interruptMessage !== undefined) {
+      // On a task-wide timeout, keep the exact suspended goal for an
+      // explicit user continuation instead of consuming it for auto-resume.
+      s.orchestration_ledger = {
+        ...ledger, status: 'interrupted', interrupt_message: _cleanLedgerText(interruptMessage),
+        interrupted_at: now, updated_at: now,
+      };
+    } else {
+      delete s.orchestration_ledger;
+    }
+    s.last_active_at = now;
     await writeStateRaw(uid, cid, s);
     return ledger;
   });
@@ -1246,45 +1249,36 @@ export async function setWorkspaceDirOnce(uid: string, cid: string, dir: string)
   });
 }
 
-/** Set / clear the per-conversation coding-agent project directory.
- *  Pass `''` (or missing) to clear; an absolute path otherwise.
- *  Caller is responsible for absolute-path validation — we only do
- *  string handling here. Returns the resulting state.
- *
- *  `opts.explicit` records whether this value came from a user-chosen
- *  custom directory (agent detail setting or `<agent-input-form>`).
- *  Clearing `dir` also clears the flag so the next initialisation
- *  doesn't accidentally inherit a stale `true`. */
+/** Set or clear a conversation's folder choice, or restore it after a failed form commit. */
 export async function setCodingProjectDir(
   uid: string, cid: string, dir: string,
-  opts: { explicit: boolean; needsConfirmation?: boolean },
+  opts: { explicit: boolean; needsConfirmation?: boolean; agentId?: string },
 ): Promise<StateFile> {
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
-    const trimmed = String(dir || '').trim();
-    writeCodingDirectory(uid, cid, trimmed, opts.explicit, opts.needsConfirmation);
-    delete s.coding_project_dir;
-    delete s.coding_project_dir_explicit;
-    delete s.coding_project_dir_pending;
-    Object.assign(s, readCodingDirectory(uid, cid));
-    return s;
+    writeCodingDirectory(uid, cid, String(dir || '').trim(), opts.explicit, opts.needsConfirmation, opts.agentId);
+    return { ...cloudConversationState(s), ...readCodingDirectory(uid, cid) };
   });
 }
 
-/** Initialise the coding-agent project directory only if the conversation has
- *  none yet. The already-set check runs inside the state lock so concurrent
- *  first turns converge on one working directory. */
-export async function setCodingProjectDirOnce(
-  uid: string, cid: string, dir: string,
-  opts: { explicit: boolean },
-): Promise<{ state: StateFile; applied: boolean }> {
+/** Resolve one directory for the conversation. Keep the first coding Agent as
+ *  the source of defaults, and serialize selection with conversation forms. */
+export async function resolveCodingProjectDir(
+  uid: string, cid: string, agentId: string,
+  resolveDefault: (ownerId: string) => { directory: string; explicit: boolean },
+): Promise<StateFile> {
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
-    const trimmed = String(dir || '').trim();
-    if (s.coding_project_dir || s.coding_project_dir_pending || !trimmed) return { state: s, applied: false };
-    writeCodingDirectory(uid, cid, trimmed, opts.explicit);
-    Object.assign(s, readCodingDirectory(uid, cid));
-    return { state: s, applied: true };
+    const inheritedFrom = s.coding_project_dir_agent_id;
+    // A legacy explicit path could come from either settings or a folder
+    // form. Legacy implicit paths always came from the workspace default.
+    if (s.coding_project_dir_pending || (s.coding_project_dir_explicit && !inheritedFrom)) return s;
+    const ownerId = inheritedFrom || agentId;
+    const { directory, explicit } = resolveDefault(ownerId);
+    if (!directory || (inheritedFrom === ownerId && s.coding_project_dir === directory
+      && (s.coding_project_dir_explicit === true) === explicit)) return s;
+    writeCodingDirectory(uid, cid, directory, explicit, false, ownerId);
+    return { ...cloudConversationState(s), ...readCodingDirectory(uid, cid) };
   });
 }
 
@@ -1321,6 +1315,11 @@ export async function addToolExtraRoots(uid: string, cid: string, roots: readonl
 
 /** Drop the whole group dir (called from chats.deleteConversation). */
 export async function purgeGroupDir(uid: string, cid: string): Promise<void> {
+  const { purgeQueuedMessageRecoveries } = await import('./queued-message-recovery');
+  try { await purgeQueuedMessageRecoveries(uid, cid); }
+  catch (error) {
+    log.warn('queued message recovery purge failed', { cid: maskId(cid), error: logErrorSummary(error) });
+  }
   const dir = conversationLayout(uid, cid).groupDir;
   try { await fsp.rm(dir, { recursive: true, force: true }); }
   catch (err) {

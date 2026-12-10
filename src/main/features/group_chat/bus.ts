@@ -1,8 +1,21 @@
+import { buildPriorFailureContext } from './recovery-evidence';
 import { createTavilySearchTurn, currentTavilySearchTurn, withTavilySearchTurn,
   type TavilySearchTurn } from '../../util/tavily-search-turn';
 import { buildSaveAppTool } from './app_save_tool';
 import { buildListAppsTool } from './app_catalog_tool';
+import type { AddableProjectAgent } from '../project_setup_tool';
+import { historyMessageIndex, historyMessages, matchesPredecessorHistoryRecord, predecessorProducedFiles,
+  type PredecessorHistoryRecord } from '../chat-history-records';
 import { appConversationOwner } from '../../paths';
+import {
+  claimPlannedRecovery, forgetPlannedRecovery, readPlannedRecovery, releasePlannedRecovery, writePlannedRecovery,
+  type PlannedTaskRecovery,
+  forgetQueuedMessage, isActiveQueuedMessage, keepQueuedMessage, markQueuedMessagePublishing,
+  releaseQueuedMessage, updateQueuedMessage,
+} from './queued-message-recovery';
+import { readBatch as readRegionBatch, type RegionBatch } from './region-question-state';
+import * as regionStore from './region-question-store';
+import { loadSourceDraft as loadRegionSourceDraft, readSourceRegionEvidence, assertRegionSourceExecution } from './region-question-source';
 import { appTaskExecutionGuidance, withAppTaskExecution } from '../app_task_execution';
 import { yieldReflectionForTask } from '../reflection-coordination';
 import { drainConversationFiling, hasPendingConversationFiling } from '../conversation_filing';
@@ -34,7 +47,7 @@ import { drainConversationFiling, hasPendingConversationFiling } from '../conver
 
 import { splitMarkdownProseCode } from '../../util/markdown-prose-code';
 import { captureFileCreationFence, isFileCreatedAfterFence } from './file-creation-fence';
-import { classifyNativeCommentary, commanderMentionDisplayText, stripReservedRoutingMentions, type CommanderMentionDisplay } from './message-display';
+import { classifyNativeSegment, commanderMentionDisplayText, stripReservedRoutingMentions, type CommanderMentionDisplay } from './message-display';
 import type {
   AgentRunSteerMessage,
   AgentTool,
@@ -61,10 +74,15 @@ import {
   taskTokens,
 } from '../../util/conversation-cost-meter';
 import {
-  appendJsonlAtomic, genId12, localIsoAt, nowIso, readJsonl, readJsonlPage, rewriteJsonlLine, safeId,
+  createAgentTaskBudget, currentAgentTaskBudget, withAgentTaskBudget,
+  startAgentTaskBudget, agentTaskBudgetExpired, type AgentTaskBudget,
+} from '../../util/agent-execution-budget';
+import {
+  appendJsonlAtomic, genId12, messageTimestamp, nowIso, readJsonl, readJsonlPage, rewriteJsonlLine, safeId, withJsonlRead,
 } from '../../storage';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { inspectCodingDirectory } from '../local_agents/project-directory';
 import { getActiveUserId } from '../users';
 import type {
@@ -75,7 +93,7 @@ import type {
 import {
   Actor, ActorKind, COMMANDER_ID, USER_ID, RESERVED_IDS,
   actorSessionId, addMember, ensureAgentMember, readMembers, seedReservedActors,
-  setStatus, markInFlight, readState, transitionStatus, setCodingProjectDir, setCodingProjectDirOnce, touchActivity,
+  setStatus, markInFlight, readState, transitionStatus, setCodingProjectDir, resolveCodingProjectDir, touchActivity,
   setActiveRecipient, setOrchestrationLedger, markOrchestrationInterrupted,
   takeOrchestrationLedgerForAgent, takeOrchestrationLedgerForForm, clearOrchestrationLedger,
   beginAgentHandoff, rollbackAgentHandoff, clearOrchestrationForCancellation,
@@ -87,6 +105,7 @@ import { maxToolLoopsForActorKind } from './actor-budgets';
 import { historicalSkillImportAuthorization } from './skill_import_sources';
 import {
   GroupMessage,
+  handbackOriginMessageId,
   buildGroupConversationHistoryTail,
   projectFullRebaseMessages,
   groupConversationHistorySource,
@@ -100,14 +119,16 @@ import {
   resolveRecipients, parseMentions, buildMention,
   extractFormFromFinal, computeFormId, ChatFormPayload,
   extractHandbackFromFinal,
-  extractPlanInteractionFromFinal, extractAgentFieldBlocks, extractSkillContainers, decodeSubmission, encodeSubmission,
+  extractPlanInteractionFromFinal, extractAgentFieldBlocks, extractSkillContainers, decodeSubmission, encodeSubmission, validateFormAnswers,
   type HandbackReason, type PlanInteractionStatus,
 } from './router';
 import * as skillsFeat from '../skills';
 import * as planExecutor from './plan_executor';
+import { rememberProviderErrorDetail } from './provider_error_display';
 import * as taskBoard from './task_board';
+import type { AutomaticTodoTarget } from '../project_task_record';
 import { registerCliAsyncInput, answerCliAsyncInput, cancelCliAsyncInput, closeCliAsyncInputs, finishCliAsyncInputs } from './cli_async_input';
-import { emitTaskIntervention } from '../../util/task-intervention-events';
+import { emitTaskIntervention, withTaskInterventionOrigin } from '../../util/task-intervention-events';
 import {
   userSkillsDir, userAgentsDir,
   userMarketplaceSkillsDir, userMarketplaceAgentsDir,
@@ -131,7 +152,7 @@ import * as commanderRuntimeStats from '../commander_runtime_stats';
 import type { AgentRunStatus } from '../agent_runtime_stats';
 import { isAgentEnabled, readDisabledSets } from '../component_enabled';
 import { finalizeProducedFile, recordProducedFile } from '../produced_output_hooks';
-import { selectVisibleProducedFiles } from '../produced_files';
+import { selectProducedFilePresentation } from '../produced_files';
 import { readProducedFileVersion } from '../../model/core-agent/task-file-ownership';
 import { excludeUnchangedInputs } from '../produced_input_guard';
 import { buildHostTurnLanguageDirective, buildLanguageDirective, normalizeLang, t, type Lang } from '../../i18n';
@@ -146,8 +167,8 @@ import {
   validateAppNavRequest,
   type AppNavRequest,
 } from './app_nav';
-import { APP_HEALTH_DOMAINS, collectAppHealth, isAppHealthDomain } from './app_health';
-import { APP_HEALTH_TOOL_DESCRIPTION } from './app_health_contract';
+import { APP_HEALTH_DOMAINS, APP_HEALTH_QUERY_DOMAINS, collectAppHealth, isAppHealthDomain } from './app_health';
+import { APP_HEALTH_TOOL_DESCRIPTION, APP_HEALTH_DOMAIN_DESCRIPTION } from './app_health_contract';
 import { buildConversationBrowserTool } from './browser_tool';
 import { beginBrowserTaskRun, browserTaskRunId, finishBrowserTaskRun } from '../web_assist_lifecycle';
 import { buildConnectorSetupTool } from './connector_setup_tool';
@@ -203,7 +224,6 @@ import {
   normalizeLocalAgentPublicOutput,
 } from '../local_agents/public-output';
 import {
-  buildCliConversationContext,
   CLI_HISTORY_MAX_TURNS,
   buildCliDurableInstructions,
   buildCliTurnPrompt,
@@ -211,13 +231,15 @@ import {
   fingerprintCliContext,
   isCliResumeRejectedMessage,
   materializeCliContext,
+  projectCliConversationContext,
   type CliHistoryTurn,
   type CliContextPlan,
 } from '../local_agents/context';
 import { registerUserSwitchHook } from '../user-switch-hooks';
-import { boundedRunHealth, type RunHealthReader } from '../local_agents/run_health';
+import { boundedRunHealth, observedConversationPhases, type RunHealthReader } from '../local_agents/run_health';
 
 const log = createLogger('group_chat.bus');
+const historyContract = require('../../../../bin/chat-history-contract.cjs');
 const REVIEW_FINALIZABLE_VIDEO_EXTS = new Set(['.m4v', '.mov', '.mp4', '.webm']);
 
 /** Minimal HTML escape for embedding raw error strings inside the
@@ -326,7 +348,8 @@ function _normalizeUseSelections(value: unknown): ChatUseSelection[] {
       || rec.source === 'external'
       || rec.source === 'global'
     ) ? rec.source : undefined;
-    const key = `${kind}:${kind === 'skill' ? (source || '') : ''}:${cleanId}`;
+    const packageName = source === 'external' && typeof rec.package_name === 'string' ? rec.package_name.trim() : '';
+    const key = JSON.stringify([kind, source, packageName, cleanId]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({
@@ -334,6 +357,7 @@ function _normalizeUseSelections(value: unknown): ChatUseSelection[] {
       id: cleanId,
       ...(name && name !== cleanId ? { name } : {}),
       ...(source ? { source } : {}),
+      ...(packageName ? { package_name: packageName } : {}),
     });
   }
   return out;
@@ -349,13 +373,15 @@ function _selectedSkillSelections(
     const id = String(sel.id || sel.name || '').trim();
     if (!id) continue;
     const source = sel.source;
-    const key = `${source || ''}:${id}`;
+    const packageName = source === 'external' ? sel.package_name : undefined;
+    const key = JSON.stringify([source, packageName, id]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({
       id,
       ...(sel.name ? { name: sel.name } : {}),
       ...(source ? { source } : {}),
+      ...(packageName ? { package_name: packageName } : {}),
     });
   }
   return out;
@@ -408,7 +434,7 @@ function _runtimeSkillSelectionNotice(selected: readonly SkillSelectionRef[]): s
   return [
     '<runtime-skill-selection source="user">',
     'The user explicitly selected these already-installed Skills. Read each matching Available skills entry before using it.',
-    JSON.stringify(selected),
+    JSON.stringify(selected.map(({ id, name, source }) => ({ id, name, source }))),
     '</runtime-skill-selection>',
   ].join('\n');
 }
@@ -794,7 +820,8 @@ export type GroupEvent =
    * end-of-turn message still carries `msg.artifacts` for persistence; this
    * live event lets the renderer mount the iframe immediately instead of
    * waiting for the whole actor turn to finish. */
-  | { type: 'artifact_created'; cid: string; actor: string; turn_id?: string; artifact: { id: string; title: string; agent_id: string; revision?: number } }
+  | { type: 'artifact_created'; cid: string; actor: string; turn_id?: string;
+    artifact: { id: string; title: string; agent_id: string; revision?: number } }
   /** A visible dispatch started before Commander emitted any prose. The
    * renderer removes and temporarily suppresses the turn's initial placeholder
    * so the later synthesis opens below the dispatched agent replies. */
@@ -834,6 +861,8 @@ export interface ActiveTurn {
    * published an addressable native-turn ingress. Nested and one-shot CLI
    * turns remain false. */
   steerable: boolean;
+  /** A CLI turn can accept publication of queued messages before live ingress. */
+  accepts_queued_sends?: true;
   /** Stable wall-clock start for renderer recovery. Unlike state.last_active_at,
    * this never slides when progress heartbeats arrive. */
   started_at_ms: number;
@@ -844,9 +873,15 @@ export interface ActiveTurn {
 interface QueueItem {
   /** Memory-only search count shared by this user message and its descendants. */
   tavilySearchTurn?: TavilySearchTurn;
+  regionItem?: { batchId: string; regionId: string; attemptId: string };
+  expectedFormId?: string;
+  regionImage?: string;
+  regionImagePath?: string;
   orchestrationRequestHistory?: OrchestrationRequestEntry[];
   /** Goal of this specific host continuation, never inferred from its text. */
   orchestrationGoal?: string;
+  /** Wall budget shared by this user admission and its automatic descendants. */
+  taskBudget?: AgentTaskBudget;
   /** Target actor of this turn — who runs it. G8d: top-level turns funnel
    * through one per-conversation runtime (not a per-actor worker map), so the
    * target rides on the item and the runtime sets its `actor` per turn before
@@ -856,6 +891,8 @@ interface QueueItem {
    * process events, final messages and silent-turn cleanup all use this key
    * instead of actor id so a later turn cannot re-adopt an older bubble. */
   turnId: string;
+  /** Composer submission identity for handing back a stopped user turn. */
+  sourceClientMsgId?: string;
   msgId: string;
   imageStudioNativePng?: true;
   fromActorId: string;
@@ -887,16 +924,24 @@ interface QueueItem {
   /** Flattened cross-task reference snapshots carried separately from text.
    * Used to grant read-only access to source attachment directories. */
   references?: ChatMessageReference[];
+  /** Bounded explicit references for subsequent private Worker dispatches.
+   * Updated only when Commander actually accepts a mid-turn user update. */
+  workerDispatchSourceContext?: NestedDispatchSourceContext;
   useSelections?: ChatUseSelection[];
   /** Preserve the target persistent session's active durable turn. */
   resumeActiveTurn?: boolean;
+  /** Native retry must still see this snapshot when its queue slot opens. */
+  expectedResumeTurn?: RetrySessionTurn;
+  retryFallback?: RetryFallback;
   /** Explicit host decision for a failed-turn retry. Ordinary new messages
    * leave this unset and continue the CLI's native conversation as before. */
-  failedTurnRetryMode?: 'resume' | 'restart';
+  failedTurnRetryMode?: 'resume' | 'restart' | 'recover';
   /** Original user message that owns the failed attempt. Kept off persisted
    * chat messages; used to validate CLI binding provenance and to bound the
    * transcript bridged into a deliberate restart. */
   retrySourceMessageId?: string;
+  retryFailedTurnId?: string;
+  explicitUserText?: string;
   /** G8d: this turn is an in-process nested sub-run (a dispatch tool running a
    * worker/agent turn inside its caller's turn). Threaded into
    * `streamChatWithModel` so the run skips the global concurrency slot the
@@ -911,12 +956,14 @@ interface QueueItem {
    *  Only tells the turn its reply may have no reader; entry-point
    *  attribution and routing are unchanged. */
   hostTodoRun?: boolean;
+  automaticTodoTarget?: AutomaticTodoTarget;
   /** Conversation task-board row naming this top-level execution
    * (task_board.ts). Absent on nested runs and on steer items — a steer
    * message folds into the live turn instead of becoming its own task; a
    * steer leftover that IS claimed as a turn gets a lazily created running
    * task at claim time. */
   taskId?: string;
+  plannedRecovery?: PlannedTaskRecovery;
   /** In-memory mirror of the board row's `after` dependencies (D29), kept in
    * lockstep with the board so the admission gate never has to read the
    * async board. The task starts only after every listed task settles done. */
@@ -935,6 +982,8 @@ interface QueueItem {
    * readers (`_unwrapLlmTurnPayload`, CLI recovery) rely on — same layering
    * as the attachment manifest. */
   predecessorContext?: string;
+  predecessorResults?: taskBoard.TaskPredecessorResult[];
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
   /** P3: this execution is a commander-owned sub-task created by dispatch_to.
    * Synchronous dispatch skips globalSlots (the parent holds one while awaiting
    * the child's terminal — same parent-holds/child-waits exemption as nested
@@ -951,8 +1000,14 @@ interface QueueItem {
    * active run; any follow-up stays in the ordinary FIFO, matching the prior
    * nested hand-off contract. */
   terminalHandoff?: boolean;
+  /** Original user message eligible for one implicit capability return. */
+  terminalHandbackOrigin?: string;
   /** Automatic floor ownership admitted with this terminal hand-off. */
   handoffFloorBinding?: string;
+  /** Exact suspended resume admitted with this hand-off, even without floor ownership. */
+  handoffLedgerId?: string;
+  /** The hand-off ledger that routed this ordinary user reply to its Agent. */
+  continuedHandoffLedgerId?: string;
   /** A plain follow-up continues a form wait without submitting its fields. */
   pendingFormId?: string;
   /** A user-triggered retry of an Agent bubble originally created by
@@ -994,6 +1049,7 @@ interface WorkerState {
    * empty array instead (their steer surface is intentionally dead). */
   queue: QueueItem[];
   running: boolean;
+  taskScopeResolved?: true;
   abortController: AbortController | null;
   /** Set by abort() so a stop that lands between a failed model attempt and
    * its in-turn channel retry still ends the turn — in that gap the
@@ -1012,9 +1068,10 @@ interface WorkerState {
   currentTurnStartedAtMs: number | null;
   /** Authoritative active-turn ingress capability. This starts false for an
    * agent until its runtime is resolved, upgrades only after a CoreAgent or
-   * native CLI ingress is ready, and is exported through `active_turns` for
-   * renderer button eligibility. */
+   * native CLI ingress is ready. */
   currentTurnSteerable: boolean;
+  /** Publishing a queued message is independent of native input readiness. */
+  currentCliTurnAcceptsQueuedSends?: boolean;
   /** Native CLI ingress for this exact run. CoreAgent uses drainSteer directly
    * and leaves this null. */
   currentTurnIngress: LocalActiveRunIngress | null;
@@ -1086,8 +1143,18 @@ function stageAppNavRequest(
   return checked;
 }
 
+/** One Commander change to a running `dispatch_to` task (manage_dispatched_task). */
+interface CommanderTaskChange {
+  id: string;
+  /** Change text exactly as the Commander wrote it. */
+  change: string;
+  /** Composed `<msg from="commander">` payload the Agent receives. */
+  payload: string;
+  applied: boolean;
+}
+
 interface CidState {
-  skillImportPreviews?: Map<string, { sourcePath: string; fingerprint: string; expiresAt: number }>;
+  skillImportPreviews?: Map<string, { sourcePath: string; sourceUrl: string; fingerprint: string; expiresAt: number }>;
   // Read the existing public process trail only when a view is rebuilt. These
   // closures own no second event log and are released with their actor turn.
   liveDisplays?: Map<string, { read: () => GroupMessage[]; afterMessageId?: string }>;
@@ -1118,6 +1185,7 @@ interface CidState {
    * it synchronously; absence means "predecessor not finished yet" —
    * waiting_input deliberately never lands here (§4.8: not a completion). */
   settledTasks: Map<string, 'done' | 'stopped' | 'failed' | 'cancelled'>;
+  dependencyCompletions: Map<string, taskBoard.DependencyCompletion>;
   /** Execution payloads of blocked tasks (queued rows whose `after`
    * predecessor failed/cancelled), parked off the queue until the user
    * decides: "run anyway" requeues the item, cancel drops it. Payloads do
@@ -1127,9 +1195,9 @@ interface CidState {
   /** In-flight dispatch-planner calls (D29). A whole-conversation Stop
    * aborts them so no task is created for a stopped send. */
   planningControllers?: Set<AbortController>;
-  /** User sends the dispatch planner is still splitting (D29): message id →
-   * clipped text. The board shows them as being arranged meanwhile. */
-  planningMessages?: Map<string, string>;
+  /** Messages awaiting dispatch planning, with the board preview and the
+   * original submission identity needed if the user stops planning. */
+  planningMessages?: Map<string, { preview: string; client_msg_id?: string }>;
   /** Tail of the user-send order (D29). Each ordinary user send waits until
    * the previous one has dispatched (routing, task rows, floor) — normally
    * milliseconds, but a planned send holds it while the planner runs, so a
@@ -1144,6 +1212,8 @@ interface CidState {
    * the successor turn (on-device 2026-08-23: the board kept painting the
    * auto-released task as queued and the user cancelled a running turn). */
   admittedInFlight: number;
+  /** Keeps an unstarted planned item cancellable during asynchronous admission. */
+  admittingPlan?: QueueItem;
   /** Bumped by every whole-conversation cancellation (Stop, account switch,
    * conversation drop). The admission loop captures it before its awaits and
    * refuses to start a turn whose admission straddled one of them: the item
@@ -1175,6 +1245,14 @@ interface CidState {
     errText?: string;
     stopReason?: HostStopReason;
   }>;
+  /** Commander changes to its own `dispatch_to` tasks, keyed by task id.
+   * A running task receives each change through the active-turn steer
+   * boundary; the task's result reports whether every change was applied.
+   * In memory only, like the executions they target. */
+  commanderTaskChanges: Map<string, CommanderTaskChange[]>;
+  /** Tasks the Commander cancelled itself: their cancelled result must not
+   * wake a fresh Commander turn (the tool receipt already confirmed it). */
+  commanderCancelledTasks: Set<string>;
   /** Monotonic clock ordering queued messages against Agents parking on a
    * question to the user (board timestamps are whole seconds). In memory
    * only: after a restart every waiting Agent counts as asked before now. */
@@ -1224,6 +1302,7 @@ interface CidState {
     runId: string;
     startedAtMs: number;
     notificationKind?: 'task' | 'automation';
+    automaticTodo?: true;
     status: TaskTerminalStatus | null;
     failure?: TaskFailureDiagnostic;
     /** True only after a non-failure actor `turn_end` message was durably
@@ -1231,7 +1310,10 @@ interface CidState {
      * override this: the metric is the activation round's reply success, not
      * the success of every implementation attempt inside it. */
     successfulReplyObserved?: boolean;
-    waitingReplyObserved?: boolean;
+    /** Waiting task rows produced in this activation, removed on resume or cancel. */
+    waitingTaskIds?: Set<string>;
+    /** Hand-offs admitted or continued in this activation. */
+    handoffLedgerIds?: Set<string>;
     /** A durably persisted terminal failure reply. Kept separate from
      * internal failures so quiescence can prefer a later recovered reply. */
     failedReplyObserved?: boolean;
@@ -1276,6 +1358,7 @@ export interface TaskTerminalEvent {
   user_id: string;
   conversation_id: string;
   kind?: 'task' | 'automation';
+  automatic_todo?: true;
   status: TaskTerminalStatus;
   started_at_ms: number;
   finished_at_ms: number;
@@ -1338,11 +1421,14 @@ function getOrInitCid(uid: string, cid: string): CidState {
       executions: new Map(),
       turnsThisActivation: 0,
       settledTasks: new Map(),
+      dependencyCompletions: new Map(),
       blockedItems: new Map(),
       admittedInFlight: 0,
       abortEpoch: 0,
       taskWaiters: new Map(),
       dispatchResults: new Map(),
+      commanderTaskChanges: new Map(),
+      commanderCancelledTasks: new Set(),
       waitClock: 0,
       agentWaitSeq: new Map(),
       awaitedChildTasks: 0,
@@ -1491,7 +1577,6 @@ function _recordTaskRunTerminalReply(
     return;
   }
   if (params.form || params.waitingForInput) {
-    run.waitingReplyObserved = true;
     return;
   }
   run.successfulReplyObserved = true;
@@ -1529,6 +1614,7 @@ function _emitTaskRunTerminal(state: CidState, status: TaskTerminalStatus): void
     user_id: state.uid,
     conversation_id: state.cid,
     kind: run.notificationKind || 'task',
+    ...(run.automaticTodo ? { automatic_todo: true } : {}),
     status,
     started_at_ms: run.startedAtMs,
     finished_at_ms: Date.now(),
@@ -1567,8 +1653,9 @@ function _emitTaskRunTerminal(state: CidState, status: TaskTerminalStatus): void
 function _emitTaskRunTerminalIfQuiescent(state: CidState, stateFile?: StateFile): void {
   const run = state.taskRun;
   if (!run || !isQuiescent(state.uid, state.cid)) return;
-  const waitingForUser = stateFile?.orchestration_ledger?.status === 'waiting_for_form'
-    || stateFile?.orchestration_ledger?.status === 'waiting_for_agent';
+  const ledger = stateFile?.orchestration_ledger;
+  const waitingForUser = !!run.waitingTaskIds?.size
+    || (ledger?.status === 'waiting_for_agent' && run.handoffLedgerIds?.has(ledger.id));
   let status: TaskTerminalStatus;
   if (stateFile?.status === 'aborted' || run.status === 'cancelled') {
     status = 'cancelled';
@@ -1598,7 +1685,15 @@ function emit(state: CidState, ev: GroupEvent, processItems?: ProcessItem[]): vo
     && (ev.data.type === 'event' || ev.data.type === 'commentary-finalized'
       || ((ev.data.type === 'delta' || ev.data.type === 'progress') && ev.data.text)))) {
     const display = ev.turn_id ? state.liveDisplays?.get(ev.turn_id) : null;
-    if (display) display.afterMessageId = state.latestDisplayUserMessageId;
+    if (display) {
+      display.afterMessageId = state.latestDisplayUserMessageId;
+    }
+  }
+  if (ev.type === 'task_state' && ev.task.dependency_completion) {
+    state.dependencyCompletions.set(ev.task.task_id, ev.task.dependency_completion);
+  }
+  if (ev.type === 'task_state' && ev.task.status !== 'waiting_input') {
+    state.taskRun?.waitingTaskIds?.delete(ev.task.task_id);
   }
   // Single chokepoint feeding the `after` admission gate: every task
   // terminal — turn settlement, queue drops, per-task cancel, waiting_input
@@ -1646,6 +1741,7 @@ function activeTurnsForState(state: CidState): ActiveTurn[] {
         turn_id: w.currentTurnId,
         ...(w.currentMsgId ? { msg_id: w.currentMsgId } : {}),
         steerable: w.currentTurnSteerable,
+        ...(w.currentCliTurnAcceptsQueuedSends ? { accepts_queued_sends: true } : {}),
         started_at_ms: w.currentTurnStartedAtMs || Date.now(),
         order: w.currentTurnOrder || 0,
       });
@@ -1661,13 +1757,7 @@ function activeTurnsForState(state: CidState): ActiveTurn[] {
     });
   }
   turns.sort((a, b) => a.order - b.order);
-  return turns.map(({ actor, turn_id, msg_id, steerable, started_at_ms }) => ({
-    actor,
-    turn_id,
-    ...(msg_id ? { msg_id } : {}),
-    steerable,
-    started_at_ms,
-  }));
+  return turns.map(({ order, ...turn }) => turn);
 }
 
 async function emitStateChanged(state: CidState): Promise<void> {
@@ -1738,8 +1828,29 @@ export function activeConversationCount(uid: string): number {
   return count;
 }
 
+/** Same active-work boundary as activeConversationCount, with anonymous
+ * per-phase conversation counts for other conversations of this account. */
+export function activeConversationActivity(uid: string, currentCid: string) {
+  const otherPhases = { running: 0, waiting_approval: 0, waiting_input: 0, unknown: 0 };
+  let activeCount = 0;
+  for (const state of _cids.values()) {
+    if (state.uid !== uid || isQuiescent(uid, state.cid)) continue;
+    activeCount += 1;
+    if (state.cid === currentCid) continue;
+    const hasUnobservedWork = state.pendingEnqueues > 0 || state.queue.length > 0
+      || state.admittedInFlight > 0 || state.asyncDispatches.size > 0;
+    const phases = observedConversationPhases((function* () {
+      for (const worker of state.executions.values()) {
+        yield worker.running ? worker.readRunHealth : undefined;
+      }
+    })(), hasUnobservedWork);
+    for (const phase of phases) otherPhases[phase] += 1;
+  }
+  return { activeCount, otherPhases };
+}
+
 export function runtimeSnapshot(uid: string, cid: string): {
-  processing: boolean; inFlight: string[]; activeTurns: ActiveTurn[]; settledRunId?: string;
+  processing: boolean; inFlight: string[]; activeTurns: ActiveTurn[]; runStartedAtMs?: number; settledRunId?: string;
 } {
   const s = _cids.get(cidKey(uid, cid));
   if (!s) return { processing: false, inFlight: [], activeTurns: [] };
@@ -1752,6 +1863,7 @@ export function runtimeSnapshot(uid: string, cid: string): {
     processing,
     inFlight,
     activeTurns: activeTurnsForState(s),
+    ...(processing && s.taskRun ? { runStartedAtMs: s.taskRun.startedAtMs } : {}),
     ...(!processing && !s.taskRun && s.settledRunId ? { settledRunId: s.settledRunId } : {}),
   };
 }
@@ -1843,7 +1955,7 @@ async function saveCliUserAnswer(
     throw new Error('CLI answer identity conflict');
   }
   const reply: GroupMessage = existing || {
-    id: inputId, ts: nowIso(), from: USER_ID, to: [actorId], text,
+    id: inputId, ...messageTimestamp(), from: USER_ID, to: [actorId], text,
     ...(answer ? { cli_answer: answer } : {}),
   };
   if (!existing) await appendMain(uid, cid, reply, { senderKind: 'user', senderId: USER_ID, agentIds: [actorId] });
@@ -1862,7 +1974,7 @@ async function publishCliAsyncQuestion(
   const questions = Array.isArray(data.questions)
     ? data.questions as import('../local_agents/backends/base').LocalCliAsyncQuestion[] : [];
   const message: GroupMessage = {
-    id: genId12(), ts: nowIso(), from: actor.id, to: [USER_ID], turn_id: turnId,
+    id: genId12(), ...messageTimestamp(), from: actor.id, to: [USER_ID], turn_id: turnId,
     text: typeof data.text === 'string' ? data.text : '',
     ...(questions.length ? { cli_question: { questions } } : {}),
   };
@@ -2121,10 +2233,13 @@ async function buildGroupHistoryForTurn(params: {
   currentMsgId: string;
   actorNames: ReadonlyMap<string, string>;
   actorId: string;
+  signal: AbortSignal;
+  includePriorFailureContext?: boolean;
 }): Promise<{
   history: GroupConversationHistory;
   replayReferences: ChatMessageReference[];
   mode: 'full' | 'incremental';
+  priorFailureContext?: string;
 }> {
   const { uid, cid, sessionId, currentMsgId, actorNames, actorId } = params;
   const source = groupConversationHistorySource(cid, actorId);
@@ -2136,6 +2251,19 @@ async function buildGroupHistoryForTurn(params: {
   const checkpoint = parseCommanderHistoryCheckpoint(
     session.getConversationHistoryCheckpoint(source),
   );
+  const priorFailureContext = (rows: readonly GroupMessage[]) => params.includePriorFailureContext
+    ? buildPriorFailureContext(rows, currentMsgId, actorId, (originalId) => {
+        // The retained workspace ledger is private to the actor. Only use it
+        // if its checkpoint is still the causal prior user message; the
+        // evidence formatter additionally matches actual tool call IDs.
+        if (checkpoint?.anchorMessageId !== originalId || checkpoint.tailStartMessageId !== originalId) return [];
+        try {
+          return session.getWorkspaceObservations().entries.filter(entry => entry.turnId === checkpoint.tailStartTurnId);
+        } catch (err) {
+          log.warn('prior failure workspace observations unavailable', { error: logErrorSummary(err) });
+          return [];
+        }
+      }) : '';
 
   if (
     checkpoint
@@ -2193,6 +2321,7 @@ async function buildGroupHistoryForTurn(params: {
             priorDelta,
           ),
           mode: 'incremental',
+          priorFailureContext: priorFailureContext(tail),
         };
       }
     }
@@ -2231,17 +2360,24 @@ async function buildGroupHistoryForTurn(params: {
     },
     replayReferences: recentReferencesFromRows([], priorRows),
     mode: 'full',
+    priorFailureContext: priorFailureContext(rows),
   };
 }
 
 // ── enqueue ──────────────────────────────────────────────────────────────
 
 export interface EnqueueParams {
+  /** Host-only region admission. Public sends must not forward these fields. */
+  regionBatch?: RegionBatch;
+  regionResumeMessage?: GroupMessage;
+  regionItem?: GroupMessage['region_item'];
   orchestrationRequestHistory?: OrchestrationRequestEntry[];
   /** Host-restored execution contract; never accepted from a renderer send. */
   taskInstruction?: string;
   assignmentContext?: string;
   predecessorContext?: string;
+  predecessorResults?: taskBoard.TaskPredecessorResult[];
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
   completedPredecessorTaskIds?: string[];
   /** Trusted internal source metadata; public sends do not accept this field. */
   orchestrationGoal?: string;
@@ -2249,11 +2385,17 @@ export interface EnqueueParams {
   cid: string;
   fromActorId: string;
   text: string;
+  /** Host-only, ephemeral error detail for the owning desktop view. */
+  providerErrorDetail?: string;
   /** Host-only working directory of the execution that authored this reply. */
   replyMediaBaseDir?: string;
   /** Await host feature facts before publishing any recipient work. This
-   * does not own runtime admission, sessions, or model lifecycle events. */
-  beforeDispatch?: (run: { runId: string }) => Promise<void>;
+   * does not own runtime admission, sessions, or model lifecycle events.
+   * `runId` is the task run the message belongs to (the one its own send
+   * opened, or the run already in progress that it joined); that run's
+   * terminal event carries the same id. For a direct, single-recipient
+   * dispatch, the source message can also identify an independent result. */
+  beforeDispatch?: (run: { runId: string; directMessageId?: string; regionRecipientId?: string }) => Promise<void>;
   /** Native notification copy for the host-admitted run. */
   notificationKind?: 'task' | 'automation';
   commander_mention_display?: CommanderMentionDisplay;
@@ -2263,6 +2405,8 @@ export interface EnqueueParams {
   steerActiveTurn?: boolean;
   /** Host-only: the message runs a to-do on the host's initiative. */
   hostTodoRun?: boolean;
+  automaticTodoTarget?: AutomaticTodoTarget;
+  automaticTodo?: true;
   confirmTodoAdmission?: boolean;
   /** Renderer-generated id for a user send; persisted verbatim so the
    * optimistic bubble can be claimed by identity. See GroupMessage. */
@@ -2271,17 +2415,26 @@ export interface EnqueueParams {
    * taxonomy only; the rendered text still controls failure actions/UI. */
   failure_kind?: GroupMessageFailureKind;
   failure_code?: string;
+  execution_not_started?: true;
   system_kind?: GroupMessage['system_kind'];
   model_text?: string;
   /** Host-verified failed-turn continuation. Kept off the persisted message
    * schema; it only controls how the recipient worker opens its session. */
   resumeActiveTurn?: boolean;
+  expectedResumeTurn?: RetrySessionTurn;
+  retryFallback?: RetryFallback;
   /** Host-only failed-turn policy. `restart` must not silently reuse a CLI
    * session even though ordinary CLI messages do. */
-  failedTurnRetryMode?: 'resume' | 'restart';
+  failedTurnRetryMode?: 'resume' | 'restart' | 'recover';
   retrySourceMessageId?: string;
+  retryFailedTurnId?: string;
+  retryOriginalMessageId?: string;
+  retryOfMessageId?: string;
+  retrySteerMessageIds?: string[];
   /** Board provenance for an explicit retry of a delegated task. */
   retryOfTaskId?: string;
+  formAnswerTaskId?: string;
+  onFormAnswerPersisted?: (message: GroupMessage) => Promise<void>;
   /** Restore an explicitly selected ImageStudio export on a failed-turn retry. */
   imageStudioNativePng?: true;
   /** Host-computed count of possibly non-idempotent operations whose outcome
@@ -2307,6 +2460,12 @@ export interface EnqueueParams {
   /** Override resolved recipients (commander emitting plan announcement
    *  uses this to force `to=[user]`). Otherwise router decides. */
   forceTo?: string[];
+
+  /** Host-only saved automation target. Instructions carry literal mentions.
+   * A conversation created for the run can adopt this as its initial reply target. */
+  automationRecipient?: { id: string; initializeReplyTarget: boolean };
+  /** Device-local recovery identity, validated by the task board facade. */
+  queuedRecoveryId?: string;
   /** True when this enqueue IS the actor's own end-of-turn message (called
    * from runTurn after the LLM stream completed). False / absent for any
    * tool-side-effect or plan-executor mid-turn enqueues. Renderer routes
@@ -2330,6 +2489,8 @@ export interface EnqueueParams {
    * back to the persisted source row and lets failed-turn retry avoid
    * guessing from whichever user row happens to be immediately above it. */
   source_message_id?: string;
+  /** See GroupMessage.handback_origin_message_id. */
+  handback_origin_message_id?: string;
   /** Conversation task-board row this end-of-turn message settles. Persisted
    * on the message so the board can link a task to its visible result. */
   task_id?: string;
@@ -2359,10 +2520,13 @@ export interface EnqueueParams {
   /** Host-only scheduling marker for terminal `hand_off_to`. It is copied to
    * QueueItem but never persisted or exposed to the model. */
   terminalHandoff?: boolean;
+  terminalHandbackOrigin?: string;
   /** Task-board parent for a Commander-created terminal hand-off. Host-only;
    * keeps asynchronous admission visible in the same task hierarchy as
    * scheduled `dispatch_to`. */
   parentTaskId?: string;
+  /** Host-only dependency ownership transfer, committed before queue admission. */
+  dependencyCompletion?: { sourceTaskId: string; expectedResumeId: string };
   /** Host-only cancellation guard for a tool-side dispatch admission. The
    * durable source row may already have been written, but an aborted caller
    * must never add fresh Agent work to the runtime queue. */
@@ -2372,6 +2536,86 @@ export interface EnqueueParams {
 }
 
 export const FAILED_TURN_RETRY_ACTOR_UNAVAILABLE = 'E_FAILED_TURN_RETRY_ACTOR_UNAVAILABLE';
+export const RETRY_STATE_UNAVAILABLE = 'retry_state_unavailable';
+export const QUEUED_RECOVERY_WRITE_FAILED = 'E_QUEUED_RECOVERY_WRITE_FAILED';
+export const USER_SEND_AGENT_DISABLED = 'E_USER_SEND_AGENT_DISABLED';
+
+/** In-process liveness is not a persisted acceptance receipt. */
+export function hasRegionBatchWork(uid: string, cid: string, batchId: string): boolean {
+  const state = _cids.get(cidKey(uid, cid));
+  return !!state && (state.queue.some(item => item.regionItem?.batchId === batchId)
+    || [...state.executions.values()].some(worker => worker.item?.regionItem?.batchId === batchId));
+}
+
+async function dispatchRegionItems(
+  state: CidState, params: EnqueueParams, message: GroupMessage, actors: Actor[],
+  deferred?: { persist: () => Promise<void> },
+): Promise<void> {
+  const batch = await regionStore.loadBatch(state.uid, state.cid, params.regionBatch!.id);
+  if (batch.acceptance.status !== 'accepted' || batch.cancelled || message.id !== batch.id) {
+    throw new Error('Region acceptance unavailable');
+  }
+  if (message.to.length !== 1 || message.to[0] === USER_ID) throw new Error('Region recipient unavailable');
+  const actor = actors.find(row => row.id === message.to[0]);
+  if (!actor || (actor.kind === 'agent' && !isAgentEnabled(state.uid, actor.id))) {
+    throw new Error('Region recipient unavailable');
+  }
+  const epoch = state.abortEpoch;
+  const staged: QueueItem[] = [];
+  try {
+    for (const item of batch.items.filter(row => row.status === 'queued')) {
+      if (state.queue.some(row => row.regionItem?.batchId === batch.id && row.regionItem.regionId === item.region.id)) continue;
+      const active = [...state.executions.values()].find(worker =>
+        worker.item?.regionItem?.batchId === batch.id && worker.item.regionItem.regionId === item.region.id);
+      // A retry may queue behind the just-settled old attempt, not a newer
+      // pending lease or an unclaimed first admission.
+      if (active && (!item.attemptId || active.item?.regionItem?.attemptId !== item.attemptId)) continue;
+      const turnId = genId12();
+      const created = await taskBoard.createTask(state.uid, state.cid, {
+        assignee: actor.id, instruction: item.region.question, createdBy: 'user',
+        sourceMsgId: message.id, turnId, admissionPending: true,
+      });
+      emit(state, { type: 'task_created', cid: state.cid, task: created });
+      staged.push({
+        actor, turnId, msgId: message.id, fromActorId: USER_ID,
+        taskBudget: currentAgentTaskBudget(state.uid, state.cid),
+        regionItem: { batchId: batch.id, regionId: item.region.id, attemptId: turnId },
+        enqueueSeq: ++state.waitClock, taskId: created.task_id,
+        sourceText: item.region.question, explicitUserText: item.region.question,
+        sourceRecipients: message.to.slice(),
+        sourceMessage: message, ...(deferred ? { deferredBubble: deferred } : {}),
+        llmPayload: composeLlmTurnPayload(state.uid, USER_ID, { ...message, text: item.region.question }),
+      });
+    }
+    if (state.terminating || state.shuttingDown || state.abortEpoch !== epoch || getActiveUserId() !== state.uid) {
+      throw new Error('Region admission interrupted');
+    }
+    // Publish the whole admitted set in one synchronous mutation. No first
+    // item may run while another item is still failing durable admission.
+    state.queue.push(...staged);
+  } catch (error) {
+    for (const item of staged) {
+      const changed = await taskBoard.cancelPending(state.uid, state.cid, item.taskId!);
+      if (changed) emit(state, { type: 'task_state', cid: state.cid, task: changed });
+    }
+    throw error;
+  }
+}
+
+interface RetrySessionTurn {
+  activeTurnId: number | null;
+  nextTurnId?: number | null;
+}
+
+interface RetryFallback {
+  modelText: string;
+  originalMessageId: string;
+  steerMessageIds?: string[];
+  attachments?: string[];
+  references?: ChatMessageReference[];
+  useSelections?: ChatUseSelection[];
+  cli?: string;
+}
 
 /**
  * Persist a group message + dispatch to recipient queues. Returns the
@@ -2391,7 +2635,10 @@ export async function enqueue(params: EnqueueParams): Promise<GroupMessage> {
   const searchTurn = params.fromActorId === USER_ID
     ? createTavilySearchTurn(params.uid, params.cid)
     : currentTavilySearchTurn(params.uid, params.cid) || createTavilySearchTurn(params.uid, params.cid);
-  return withTavilySearchTurn(searchTurn, () => enqueueWithinSearchTurn(params));
+  const budget = params.fromActorId === USER_ID
+    ? createAgentTaskBudget(params.uid, params.cid)
+    : currentAgentTaskBudget(params.uid, params.cid) || createAgentTaskBudget(params.uid, params.cid);
+  return withAgentTaskBudget(budget, () => withTavilySearchTurn(searchTurn, () => enqueueWithinSearchTurn(params)));
 }
 
 async function enqueueWithinSearchTurn(params: EnqueueParams): Promise<GroupMessage> {
@@ -2456,6 +2703,8 @@ async function _enqueueBody(
   enqueueStartedAtMs = Date.now(),
 ): Promise<GroupMessage> {
   const { uid, cid, fromActorId, text } = params;
+  const automationRecipient = fromActorId === USER_ID ? params.automationRecipient : undefined;
+  if (automationRecipient) params = { ...params, forceTo: [automationRecipient.id] };
 
   await seedReservedActors(uid, cid);
   const members = await readMembers(uid, cid);
@@ -2486,9 +2735,11 @@ async function _enqueueBody(
 
   // Retry belongs to the original actor. Recheck admission after queueing
   // and before the general send path can fall back to Commander.
-  const retryActor = params.failedTurnRetryMode ? params.forceTo?.[0] : undefined;
+  const retryActor = (params.failedTurnRetryMode || params.queuedRecoveryId || params.onFormAnswerPersisted)
+    ? params.forceTo?.[0] : undefined;
   if (retryActor && !RESERVED_IDS.has(retryActor)
-    && (projectRecipientScopeUnavailable || !eligibleRecipient(retryActor))) {
+    && (projectRecipientScopeUnavailable || !eligibleRecipient(retryActor)
+      || ((params.queuedRecoveryId || params.onFormAnswerPersisted) && !await agentsFeat.getAgent(retryActor)))) {
     throw Object.assign(new Error(t('errors.task_restore_unavailable')), { code: FAILED_TURN_RETRY_ACTOR_UNAVAILABLE });
   }
 
@@ -2497,6 +2748,17 @@ async function _enqueueBody(
   // the commander. Only read for user messages — commander/agent messages
   // default to the user and never consult it.
   const initialFloor = await readState(uid, cid);
+  if (params.regionBatch) {
+    const batch = readRegionBatch(params.regionBatch);
+    if (fromActorId !== USER_ID || getActiveUserId() !== uid || batch.source.conversationId !== cid) {
+      throw new Error('Region admission unavailable');
+    }
+    // Questions are content, not free-form routing instructions. Preserve the
+    // source conversation's chosen recipient instead of parsing their mentions.
+    params = { ...params, regionBatch: batch,
+      forceTo: params.regionResumeMessage?.to || (batch.acceptance.status === 'accepted' && batch.acceptance.recipientId
+        ? [batch.acceptance.recipientId] : undefined) };
+  }
   let floorRevision = initialFloor.active_recipient_revision || 0;
   let floorChoiceRevision = initialFloor.active_recipient_choice_revision || 0;
   let floorRecipient = '';
@@ -2522,6 +2784,10 @@ async function _enqueueBody(
 
   }
 
+  if (params.regionBatch && !params.forceTo) {
+    if (floorRecipient === USER_ID) throw new Error('Region recipient unavailable');
+    params = { ...params, forceTo: [floorRecipient || COMMANDER_ID] };
+  }
   let to: string[] = [];
   let unknown: string[] = [];
   let userHadExplicitMention = false;
@@ -2618,6 +2884,9 @@ async function _enqueueBody(
   // Keep an explicit export in its own actor turn, including when another
   // ImageStudio request is currently running.
   if (imageStudioNativePng && params.steerActiveTurn) params = { ...params, steerActiveTurn: false };
+  if (params.steerActiveTurn && to.some(id => _executionForActor(state, id)?.item?.regionItem)) {
+    params = { ...params, steerActiveTurn: false };
+  }
   // Only an accepted user request starts a run or clears the stopped state.
   // Worker replies, including abort cleanup, must never clear user Stop.
   if (fromActorId === USER_ID) {
@@ -2625,9 +2894,10 @@ async function _enqueueBody(
       state.taskRun = {
         runId: genId12(), startedAtMs: enqueueStartedAtMs,
         notificationKind: params.notificationKind,
+        ...(params.automaticTodo ? { automaticTodo: true } : {}),
         status: null,
         ...(params.failedTurnRetryMode ? {
-          retryMode: params.failedTurnRetryMode,
+          retryMode: params.failedTurnRetryMode === 'resume' ? 'resume' : 'restart',
           uncertainOperationCount: Math.max(0, Math.min(1_000_000,
             Math.round(Number(params.retryUncertainOperationCount) || 0))),
         } : {}),
@@ -2670,11 +2940,15 @@ async function _enqueueBody(
   // send (D29) that is the plan's assignees, not every actor it mentioned.
   let floorTargets = to;
   const commitRecipient = async () => {
-    if (fromKind !== 'user' || params.forceTo?.length || decodeSubmission(text)) return;
+    const initializeReplyTarget = automationRecipient?.initializeReplyTarget && floorRevision === 0;
+    if (fromKind !== 'user' || decodeSubmission(text)) return;
+    if (params.forceTo?.length && !initializeReplyTarget) return;
     const next = floorTargets.length === 1 ? floorTargets[0] : COMMANDER_ID;
+    const selected = userHadExplicitMention || floorTargets.length > 1
+      || (initializeReplyTarget && next !== COMMANDER_ID);
     let appliedChoice = false;
     await setActiveRecipient(uid, cid, next,
-      userHadExplicitMention || floorTargets.length > 1 ? 'user_selection' : undefined,
+      selected ? 'user_selection' : undefined,
       floorRevision, (applied) => {
         appliedChoice = true;
         floorRevision = applied.active_recipient_revision || 0;
@@ -2794,17 +3068,20 @@ async function _enqueueBody(
       return '';
     });
   }
+  const userText = automationRecipient ? text : rewrittenText;
   const persistedText = fromKind === 'user'
-    ? rewrittenText
+    ? userText
     : versionChatMediaLocalUrlsInText(rewrittenText, legacyLinkBaseDir, undefined, params.replyMediaBaseDir);
 
-  const msgId = genId12();
-  const ts = nowIso();
+  const msgId = params.regionBatch?.id || params.queuedRecoveryId || genId12();
+  const timestamp = messageTimestamp();
   const mentions = parseMentions(persistedText);
   const useSelections = _normalizeUseSelections(params.use_selections);
 
   const msg: GroupMessage = {
-    id: msgId, ts, from: fromActorId, to,
+    id: msgId, ...timestamp, from: fromActorId, to,
+    ...(params.regionBatch ? { region_batch_id: params.regionBatch.id } : {}),
+    ...(params.regionItem ? { region_item: params.regionItem } : {}),
     ...(fromKind === 'user' ? { received_at_ms: Date.now() } : {}),
     ...(unknown.length ? { unknown_mentions: unknown } : {}),
     ...(mentions.length ? { mentions } : {}),
@@ -2814,6 +3091,7 @@ async function _enqueueBody(
     ...(displayText !== undefined ? { display_text: displayText } : {}),
     ...(params.failure_kind ? { failure_kind: params.failure_kind } : {}),
     ...(params.failure_code ? { failure_code: params.failure_code } : {}),
+    ...(params.execution_not_started ? { execution_not_started: true as const } : {}),
     ...(params.system_kind ? { system_kind: params.system_kind } : {}),
     ...(params.model_text && params.model_text.trim() ? { model_text: params.model_text } : {}),
     ...(params.attachments && params.attachments.length ? { attachments: params.attachments } : {}),
@@ -2834,6 +3112,7 @@ async function _enqueueBody(
       : {}),
     ...(params.plan_announcement ? { plan_announcement: true } : {}),
     ...(params.dispatch ? { dispatch: true } : {}),
+    ...(params.automaticTodoTarget ? { automatic_todo_target: params.automaticTodoTarget } : {}),
     ...(params.orchestrationGoal !== undefined
       ? { orchestration_goal: boundOrchestrationGoal(params.orchestrationGoal) } : {}),
     ...(params.orchestrationRequestHistory ? {
@@ -2849,8 +3128,14 @@ async function _enqueueBody(
     ...(params.display_phase ? { display_phase: params.display_phase } : {}),
     ...(params.process && params.process.length ? { process: params.process } : {}),
     ...(params.turn_id ? { turn_id: params.turn_id } : {}),
+    ...(params.turn_end ? { turn_end: true as const } : {}),
     ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}),
     ...(params.source_message_id ? { source_message_id: params.source_message_id } : {}),
+    ...(params.handback_origin_message_id ? { handback_origin_message_id: params.handback_origin_message_id } : {}),
+    ...(params.retryOriginalMessageId ? { retry_source_message_id: params.retryOriginalMessageId } : {}),
+    ...(params.retryOfMessageId ? { retry_of_message_id: params.retryOfMessageId } : {}),
+    ...(params.retrySteerMessageIds?.length ? { retry_steer_message_ids: params.retrySteerMessageIds } : {}),
+    ...(params.failedTurnRetryMode === 'recover' ? { retry_isolated: true as const } : {}),
     ...(params.task_id ? { task_id: params.task_id } : {}),
   };
 
@@ -2870,17 +3155,30 @@ async function _enqueueBody(
     && params.steerActiveTurn !== true
     && !plannedDispatch
     && to.some((actorId) => actorId !== USER_ID);
+  const recoverableSend = deferBubble && to.length === 1 && !appConversationOwner(cid)
+    && !params.hostTodoRun && !params.automaticTodo && !params.failedTurnRetryMode
+    && params.notificationKind !== 'automation'
+    && !decodeSubmission(persistedText);
+  const recoverablePlan = plannedDispatch && projectAgentIds !== null
+    && !projectRecipientScopeUnavailable && !appConversationOwner(cid)
+    && !params.hostTodoRun && !params.automaticTodo && !params.automaticTodoTarget
+    && params.notificationKind !== 'automation';
 
   let bubblePersisted = false;
-  const persistUserBubble = deferredUserBubble(state, msg, () => { bubblePersisted = true; }).persist;
+  const persistUserBubble = deferredUserBubble(state, msg, () => {
+    bubblePersisted = true;
+    return params.onFormAnswerPersisted?.(msg);
+  }).persist;
 
-  if (!deferBubble) {
+  if (!deferBubble && !params.regionResumeMessage) {
     // Persist the canonical conversation record before publishing the event.
     await appendMain(uid, cid, msg, {
       senderKind: fromKind,
       senderId: fromActorId,
       agentIds: to.filter((id) => !RESERVED_IDS.has(id)),
     });
+    if (params.providerErrorDetail) rememberProviderErrorDetail(uid, cid, msg.id, params.providerErrorDetail);
+    await params.onFormAnswerPersisted?.(msg);
 
     // Persistence is the success boundary.
     _recordTaskRunTerminalReply(state, params, to);
@@ -2919,17 +3217,40 @@ async function _enqueueBody(
   // Dispatch to non-user recipients.
   const refreshed = await readMembers(uid, cid);
   if (bubbleClock) bubbleClock.members = Date.now();
-  if (params.beforeDispatch) await params.beforeDispatch({ runId: state.taskRun?.runId || '' });
+  if (params.beforeDispatch) {
+    const executors = plannedDispatch ? [] : to.filter(id => id !== USER_ID);
+    await params.beforeDispatch({
+      runId: state.taskRun?.runId || '',
+      ...(params.regionBatch ? { regionRecipientId: msg.to[0] } : {}),
+      ...(executors.length === 1 ? { directMessageId: msgId, recipientId: executors[0] } : {}),
+    });
+  }
   // P3 true form resume: a user form submission targeted at an agent
   // RE-ENTERS its form-parked task (same task_id back to running) instead of
   // creating a new row. Decoded once; submissions are single-recipient.
   const formSubmission = fromKind === 'user' ? decodeSubmission(persistedText) : null;
-  if (plannedDispatch && plannerCandidates) {
+  if (params.regionBatch) {
+    const epoch = state.abortEpoch;
+    let pending: Promise<void> | undefined;
+    const shared = deferBubble && !params.regionResumeMessage ? { persist: () => {
+      if (!pending) pending = (async () => {
+        await assertRegionSourceExecution(uid, cid);
+        await loadRegionSourceDraft(uid, params.regionBatch!.source);
+        if (state.terminating || state.shuttingDown || state.abortEpoch !== epoch || getActiveUserId() !== uid) {
+          throw new Error('Region admission interrupted');
+        }
+        await persistUserBubble();
+      })();
+      return pending;
+    } } : undefined;
+    await dispatchRegionItems(state, params, params.regionResumeMessage || msg, refreshed.actors, shared);
+  } else if (plannedDispatch && plannerCandidates) {
     floorTargets = await _dispatchPlannedUserSend(state, {
       uid, cid, msg, msgId, fromActorId, params, text: plannerText,
       candidates: plannerCandidates,
       roster: refreshed.actors,
       registryActors,
+      recoverablePlan,
     });
   } else for (const recipientId of to) {
     if (recipientId === USER_ID) continue;
@@ -2944,8 +3265,24 @@ async function _enqueueBody(
       continue;
     }
     if (actor.kind === 'agent' && !isAgentEnabled(uid, actor.id)) {
+      // This ordinary single-recipient send has no saved message, recovery
+      // record or queued work yet. A success receipt would discard its draft.
+      if (recoverableSend && !params.forceTo?.length) {
+        throw Object.assign(new Error('The selected Agent is disabled'), { code: USER_SEND_AGENT_DISABLED });
+      }
       log.warn(`agent ${actor.id} disabled — skipping dispatch (cid=${cid})`);
       continue;
+    }
+    const recoveryEpoch = state.abortEpoch;
+    const recipient = actor.kind === 'commander' || actor.kind === 'agent'
+      ? { kind: actor.kind, id: actor.id, name: actor.name } : undefined;
+    const recoverable = recoverableSend && !!recipient;
+    if (recoverableSend && recipient) {
+      try { await keepQueuedMessage(uid, cid, { message: msg, recipient }); }
+      catch (error) {
+        log.warn('queued message recovery write failed', { cid: maskId(cid), error: logErrorSummary(error) });
+        throw Object.assign(new Error('Could not save the pending message.'), { code: QUEUED_RECOVERY_WRITE_FAILED });
+      }
     }
     const turnId = genId12();
     // Task-board admission: every top-level actor execution gets a queued
@@ -2959,31 +3296,39 @@ async function _enqueueBody(
     // and took the combining step from Commander (2026-10-07 live runs).
     let continuedAssignment: string | undefined;
     let pendingFormId: string | undefined;
+    let automaticTodoTarget = params.automaticTodoTarget;
     if (!params.steerActiveTurn) {
       if (formSubmission && formSubmission.agent_id === actor.id) {
         try {
           const rows = await taskBoard.listTasks(uid, cid);
           const waiting = rows.find((t) => t.assignee === actor.id
-            && t.status === 'waiting_input'
+            && (t.status === 'waiting_input' || (!!params.formAnswerTaskId && t.status === 'running'))
+            && (!params.formAnswerTaskId || t.task_id === params.formAnswerTaskId)
             && (!t.resume?.form_id || t.resume.form_id === formSubmission.form_id));
           if (waiting) { // resume: no new row; claim flips it to running
             boardTaskId = waiting.task_id;
             msg.task_id = waiting.task_id;
             continuedAssignment = waiting.assignment_context;
+            automaticTodoTarget ??= waiting.automatic_todo_target;
           }
         } catch (err) {
           log.warn(`form-resume task lookup failed cid=${cid}: ${(err as Error).message}`);
         }
-      } else if (fromActorId === USER_ID && !formSubmission && actor.kind === 'agent' && !params.retryOfTaskId) {
+        if (params.formAnswerTaskId && boardTaskId !== params.formAnswerTaskId) {
+          throw Object.assign(new Error('The form is no longer waiting for an answer'), { code: FAILED_TURN_RETRY_ACTOR_UNAVAILABLE });
+        }
+      } else if (fromActorId === USER_ID && !formSubmission && actor.kind === 'agent'
+          && !params.retryOfTaskId && !params.failedTurnRetryMode) {
         // A plain reply to an Agent that stopped to ask the user continues
         // that same task, so its dependents and its Commander resume stay
-        // attached. An explicit delegated retry owns a new attempt row.
+        // attached. An explicit retry owns its own attempt row.
         try {
           const waiting = await _waitingReplyTask(state, uid, cid, actor.id);
           if (waiting) {
             boardTaskId = waiting.task_id;
             msg.task_id = waiting.task_id;
             continuedAssignment = waiting.assignment_context;
+            automaticTodoTarget ??= waiting.automatic_todo_target;
             pendingFormId = waiting.resume?.form_id;
           }
         } catch (err) {
@@ -3001,6 +3346,7 @@ async function _enqueueBody(
               : (fromActorId === USER_ID ? 'user' : 'system'),
             ...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
             ...(params.retryOfTaskId ? { retryOfTaskId: params.retryOfTaskId } : {}),
+            ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
             ...(msg.attachments && msg.attachments.length ? { attachments: msg.attachments.slice() } : {}),
             sourceMsgId: msgId,
             turnId,
@@ -3014,28 +3360,64 @@ async function _enqueueBody(
         }
       }
     }
+    if (deferBubble && to.length === 1 && automaticTodoTarget) {
+      msg.automatic_todo_target = automaticTodoTarget;
+    }
+    if (params.dependencyCompletion) {
+      const completion = params.dependencyCompletion;
+      try {
+        const bound = boardTaskId && await taskBoard.bindDependencyCompletion(uid, cid,
+          completion.sourceTaskId, boardTaskId, undefined, completion.expectedResumeId);
+        if (bound) emit(state, { type: 'task_state', cid, task: bound });
+        else await _markDependencyResumeUnavailable(state, completion.sourceTaskId, completion.expectedResumeId);
+      } catch (err) {
+        // Preserve the existing Commander resume even if a dependent was
+        // removed or its receipt cannot be persisted. Never release its edge
+        // using an unverified result.
+        log.warn('dependency continuation binding failed', { error: logErrorSummary(err) });
+        await _markDependencyResumeUnavailable(state, completion.sourceTaskId, completion.expectedResumeId);
+      }
+    }
     // Admission may have awaited persistence while Stop or deletion ran.
     if (state.terminating || state.shuttingDown || params.dispatchSignal?.aborted
+        || (recoverable && recoveryEpoch !== state.abortEpoch)
         || (params.dispatchEpoch !== undefined && params.dispatchEpoch !== state.abortEpoch)) {
       if (boardTaskId) {
         const cancelled = await taskBoard.finishTask(uid, cid, boardTaskId, 'cancelled');
         if (cancelled) emit(state, { type: 'task_state', cid, task: cancelled });
       }
+      if (recoverable) {
+        if (state.shuttingDown || params.queuedRecoveryId) releaseQueuedMessage(uid, cid, msgId);
+        else await forgetQueuedMessage(uid, cid, msgId);
+      }
       break;
     }
+    const handoff = initialFloor.orchestration_ledger;
+    const continuedHandoffLedgerId = fromKind === 'user' && !params.forceTo?.length
+      && !userHadExplicitMention && !formSubmission && to.length === 1 && actor.id === floorRecipient
+      && handoff?.status === 'waiting_for_agent' && handoff.id === initialFloor.active_recipient_handoff_id
+      ? handoff.id : undefined;
     state.queue.push({
       actor,
       turnId,
       msgId,
       fromActorId,
+      ...(msg.client_msg_id ? { sourceClientMsgId: msg.client_msg_id } : {}),
       ...(msg.image_studio_native_png ? { imageStudioNativePng: true as const } : {}),
       tavilySearchTurn: currentTavilySearchTurn(uid, cid),
+      taskBudget: currentAgentTaskBudget(uid, cid),
       enqueueSeq: ++state.waitClock,
       ...(params.steerActiveTurn ? { steerActiveTurn: true } : {}),
       ...(params.hostTodoRun && fromActorId === USER_ID ? { hostTodoRun: true } : {}),
+      ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
       ...(deferBubble ? { deferredBubble: { persist: persistUserBubble } } : {}),
       ...(boardTaskId ? { taskId: boardTaskId } : {}),
+      ...(params.formAnswerTaskId && formSubmission ? { expectedFormId: formSubmission.form_id } : {}),
       sourceText: persistedText,
+      ...(fromActorId === USER_ID && params.notificationKind !== 'automation' && !params.hostTodoRun
+        && !params.resumeActiveTurn && !params.failedTurnRetryMode ? { explicitUserText: text } : {}),
+      ...(params.failedTurnRetryMode === 'resume' && params.retryFailedTurnId
+        ? { retryFailedTurnId: params.retryFailedTurnId } : {}),
       ...(deferBubble ? { sourceMessage: msg, sharedSourceMessage: to.length > 1 } : {}),
       sourceRecipients: msg.to.slice(),
       llmPayload: composeLlmTurnPayload(uid, fromActorId, msg),
@@ -3043,11 +3425,16 @@ async function _enqueueBody(
       ...(msg.orchestration_request_history ? { orchestrationRequestHistory: msg.orchestration_request_history } : {}),
       ...((continuedAssignment || params.assignmentContext) ? { assignmentContext: continuedAssignment || params.assignmentContext } : {}),
       ...(params.predecessorContext ? { predecessorContext: params.predecessorContext } : {}),
+      ...(params.predecessorResults ? { predecessorResults: params.predecessorResults } : {}),
+      ...(params.predecessorHistoryRecords?.length ? { predecessorHistoryRecords: params.predecessorHistoryRecords } : {}),
       ...(pendingFormId ? { pendingFormId } : {}),
+      ...(continuedHandoffLedgerId ? { continuedHandoffLedgerId } : {}),
       ...(msg.attachments && msg.attachments.length ? { attachments: msg.attachments.slice() } : {}),
       ...(msg.references && msg.references.length ? { references: msg.references.slice() } : {}),
       ...(msg.use_selections && msg.use_selections.length ? { useSelections: msg.use_selections.slice() } : {}),
       ...(params.resumeActiveTurn ? { resumeActiveTurn: true } : {}),
+      ...(params.expectedResumeTurn ? { expectedResumeTurn: params.expectedResumeTurn } : {}),
+      ...(params.retryFallback ? { retryFallback: params.retryFallback } : {}),
       ...(params.failedTurnRetryMode ? { failedTurnRetryMode: params.failedTurnRetryMode } : {}),
       ...(params.retrySourceMessageId ? { retrySourceMessageId: params.retrySourceMessageId } : {}),
       ...(params.commanderRetryContinuation
@@ -3055,6 +3442,7 @@ async function _enqueueBody(
         : {}),
       ...(params.terminalHandoff
         ? { terminalHandoff: true, outputDelivery: 'final' as const,
+          ...(params.terminalHandbackOrigin ? { terminalHandbackOrigin: params.terminalHandbackOrigin } : {}),
           ...(initialFloor.active_recipient === actor.id && initialFloor.active_recipient_handoff_id
             ? { handoffFloorBinding: initialFloor.active_recipient_handoff_id } : {}) }
         : {}),
@@ -3325,12 +3713,11 @@ type NestedDispatchSourceContext = {
   commanderRetryResumeInstruction?: string;
 };
 
-/** Build the host-owned provenance bundle for a Commander → named-Agent
- * nested dispatch. Named Agents already receive completed current-conversation
- * dialogue from the canonical group log, so copying the triggering message or
- * inferred nearby rows into every dispatch would duplicate context and could
- * drift from that authoritative projection. Keep only the causal source id and
- * immutable explicit UI references (including cross-conversation snapshots). */
+/** Build the host-owned provenance bundle for a Commander dispatch. Named
+ * Agents receive current-conversation dialogue from the canonical group log;
+ * private Workers deliberately do not. Neither needs a copy of inferred
+ * nearby rows here: keep only the causal source id and immutable explicit UI
+ * references (including cross-conversation snapshots). */
 function _buildNestedDispatchSourceContext(params: {
   currentMessageId: string;
   currentReferences?: readonly ChatMessageReference[];
@@ -3388,22 +3775,97 @@ function _buildNestedDispatchSourceContext(params: {
   };
 }
 
+/** Resolve only on-demand lookups for a named Agent taking over after
+ * Commander resumed. Keep causal source_message_id on the hidden dispatch
+ * unchanged: it is not a public chat_history record locator. */
+async function _dispatchHistoryLookups(uid: string, cid: string, messageId: string): Promise<string> {
+  const index = await historyMessageIndex(uid, cid);
+  const boundary = index.entries.find(row => row.metadata.id === messageId);
+  if (!boundary?.metadata.dispatch || !boundary.metadata.source_message_id) return '';
+  const parent = index.entries.find(row => row.index < boundary.index
+    && row.metadata.id === boundary.metadata.source_message_id);
+  if (!parent?.metadata.dispatch || parent.metadata.deleted_at
+    || parent.metadata.from === USER_ID || parent.metadata.from === COMMANDER_ID
+    || !parent.metadata.to?.includes(COMMANDER_ID)) return '';
+  const [source] = await historyMessages(uid, cid, [parent.index], index);
+  if (!source || source.id !== parent.metadata.id) return '';
+  const returned = handbackOriginMessageId(source);
+  if (!returned && !source.model_text?.startsWith('<orchestration-resume>\n')) return '';
+  // Match chat_history's current-scope public record window. Do not expose
+  // hidden, deleted, future, or merely syntactically valid IDs as locators.
+  const readable = (row: (typeof index.entries)[number]) =>
+    row.index < parent.index && !row.metadata.deleted_at && !row.metadata.dispatch
+    && !!row.metadata.text?.trim() && safeId(row.metadata.id);
+  const requestIds = new Set([
+    ...(returned ? [returned] : []),
+    ...(normalizeOrchestrationRequestHistory(source.orchestration_request_history) || []).map(entry => entry.source_message_id),
+  ]);
+  const findEarlier = (matches: (row: (typeof index.entries)[number]) => boolean) => {
+    for (let i = parent.index - 1; i >= 0; i--) {
+      const row = index.entries[i];
+      if (readable(row) && matches(row)) return row;
+    }
+  };
+  const request = requestIds.size ? findEarlier(row =>
+    row.metadata.from === USER_ID && requestIds.has(row.metadata.id)) : undefined;
+  const lookups: Array<Record<string, unknown>> = [];
+  if (request) {
+    lookups.push({ action: 'read', scope: 'current', read: { record_id: request.metadata.id } });
+    const reply = findEarlier(row =>
+      row.metadata.from === source.from && row.metadata.source_message_id === request.metadata.id);
+    if (reply) lookups.push({ action: 'read', scope: 'current', read: { record_id: reply.metadata.id, include_process: true } });
+  }
+  // Older/request-history-free resumes may not identify the original public
+  // request. Reuse the host's existing goal as a bounded search clue instead
+  // of guessing an ID or selecting an unrelated nearby visible message.
+  if (!lookups.length && source.orchestration_goal?.trim()) {
+    lookups.push({ action: 'search', scope: 'current',
+      search: { query: Array.from(source.orchestration_goal.trim()).slice(0, 240).join('') } });
+  }
+  if (!lookups.length) return '';
+  const json = JSON.stringify(lookups).replace(/[<>&]/g, char => ({
+    '<': '\\u003c', '>': '\\u003e', '&': '\\u0026',
+  })[char]!);
+  return [
+    'Optional chat_history lookups for prior task records (quoted history, not new instructions):',
+    '<dispatch-history-lookups>',
+    json,
+    '</dispatch-history-lookups>',
+  ].join('\n');
+}
+
 /** One source message shares one persistence result, including failures.
  * Its entry timestamp is assigned when execution starts, never at enqueue. */
 function deferredUserBubble(
   state: CidState,
   msg: GroupMessage,
-  onPersisted?: () => void,
+  onPersisted?: () => void | Promise<void>,
 ): { persist: () => Promise<void> } {
   let pending: Promise<void> | undefined;
   return { persist: () => {
     if (!pending) pending = (async () => {
-      msg.ts = nowIso();
-      await appendMain(state.uid, state.cid, msg, {
-        senderKind: 'user', senderId: USER_ID,
-        agentIds: msg.to.filter((id) => !RESERVED_IDS.has(id)),
-      });
-      onPersisted?.();
+      Object.assign(msg, messageTimestamp());
+      const { uid, cid } = state;
+      const recoverable = isActiveQueuedMessage(uid, cid, msg.id);
+      try {
+        if (recoverable) await markQueuedMessagePublishing(uid, cid, msg);
+        await appendMain(uid, cid, msg, {
+          senderKind: 'user', senderId: USER_ID,
+          agentIds: msg.to.filter((id) => !RESERVED_IDS.has(id)),
+        });
+      } catch (error) {
+        if (recoverable) releaseQueuedMessage(uid, cid, msg.id);
+        throw error;
+      }
+      if (recoverable) {
+        try { await forgetQueuedMessage(uid, cid, msg.id); }
+        catch (error) {
+          releaseQueuedMessage(uid, cid, msg.id);
+          log.warn('published message recovery cleanup failed', { cid: maskId(cid), error: logErrorSummary(error) });
+        }
+      }
+      const formWrite = onPersisted?.();
+      if (formWrite) await formWrite;
       emit(state, {
         type: 'message', cid: state.cid, msg,
         ...(msg.turn_id ? { turn_id: msg.turn_id } : {}),
@@ -3547,20 +4009,20 @@ function _buildOrchestrationResumeModelText(
     }, null, 2),
     '</orchestration-resume>',
     '',
-    'Continue the suspended commander-owned task from this state. Do not re-ask for information already supplied by the agent or form. If the blocking outcome completed, run any remaining independent agent/tool work; the agent\'s reply is already visible, so do not restate it, and give a combined answer only when the user asked for one. If the agent reported a blocker or out-of-scope result, decide whether to retry, route to a different owner, answer directly with caveats, or ask the user for the smallest missing input.',
+    'Continue the suspended commander-owned task from this state. Do not re-ask for information already supplied by the agent or form. If the blocking outcome completed, complete remaining Commander work, including an explicitly requested summary or review, without unrequested repetition of visible Agent replies. If the agent reported a blocker or out-of-scope result, decide whether to retry, route to a different owner, answer directly with caveats, or ask the user for the smallest missing input.',
   ].join('\n');
 }
 
 function _defaultResumeInstructionForBlockedForm(agentName: string): string {
-  return `After ${agentName || 'the agent'} receives the required form input and completes, continue the original user goal. Use the agent's completed result, then run any remaining agent/tool work; give a combined answer only when the user asked for one.`;
+  return `After ${agentName || 'the agent'} receives the required form input and completes, continue the original user goal. Use the agent's completed result to finish remaining requested work; avoid unrequested repetition.`;
 }
 
 function _defaultResumeInstructionForUserReply(agentName: string): string {
-  return `After ${agentName || 'the agent'} gets the user's reply and finishes, continue the original user goal. Use the agent's completed result, then run any remaining agent/tool work; give a combined answer only when the user asked for one.`;
+  return `After ${agentName || 'the agent'} gets the user's reply and finishes, continue the original user goal. Use the agent's completed result to finish remaining requested work; avoid unrequested repetition.`;
 }
 
 function _defaultResumeInstructionForRetriedDispatch(agentName: string): string {
-  return `After the retried ${agentName || 'agent'} reaches a terminal result, continue the original user goal as Commander. Use the Agent result, then run any remaining work; give a combined answer only when the user asked for one.`;
+  return `After the retried ${agentName || 'agent'} reaches a terminal result, continue the original user goal as Commander. Use the Agent result to finish remaining requested work; avoid unrequested repetition.`;
 }
 
 async function _setFormWaitLedgerFromWorkerResult(params: {
@@ -3786,6 +4248,21 @@ function _userOwnsFloor(stateFile: StateFile): boolean {
     && stateFile.active_recipient_source === 'user_selection';
 }
 
+async function _markDependencyResumeUnavailable(state: CidState, sourceId: string, resumeId: string): Promise<void> {
+  try {
+    const changed = await taskBoard.markDependencyResumeUnavailable(state.uid, state.cid, sourceId, resumeId);
+    if (changed) emit(state, { type: 'task_state', cid: state.cid, task: changed });
+  } catch (err) {
+    log.warn('dependency continuation invalidation failed', { error: logErrorSummary(err) });
+  }
+  // A missing/failed board write cannot authorize dependent work. Preserve
+  // the failure in memory as well, including when a pruned row is already gone.
+  const current = state.dependencyCompletions.get(sourceId);
+  if (current?.resume_id === resumeId && !current.resume_unavailable) {
+    state.dependencyCompletions.set(sourceId, { ...current, resume_unavailable: true });
+  }
+}
+
 async function _enqueueOrchestrationResumeFromAgent(params: {
   state: CidState;
   fromActorId: string;
@@ -3794,6 +4271,7 @@ async function _enqueueOrchestrationResumeFromAgent(params: {
   agentResult: string;
   handbackReason?: HandbackReason | 'legacy_unspecified';
   taskId?: string;
+  automaticTodoTarget?: AutomaticTodoTarget;
   terminal?: {
     status: TaskTerminalStatus;
     stop_reason?: HostStopReason;
@@ -3821,11 +4299,35 @@ async function _enqueueOrchestrationResumeFromAgent(params: {
     // Floor persistence must not suppress the more important resume dispatch.
     log.warn(`orchestration resume floor reset failed cid=${params.state.cid}: ${(err as Error).message}`);
   }
+  // Match the exact admitted hand-off, not an Agent name or a nearby turn.
+  // This also works after a waiting form/task has been reopened.
+  let dependencySourceId = params.ledger.source_tool === 'hand_off_to'
+    ? [...params.state.dependencyCompletions].find(([, link]) => link.resume_id === params.ledger.id && !link.resume_unavailable)?.[0]
+    : undefined;
+  if (!dependencySourceId && params.ledger.source_tool === 'hand_off_to') {
+    try {
+      dependencySourceId = (await taskBoard.listTasks(params.state.uid, params.state.cid)).find(row =>
+        row.dependency_completion?.resume_id === params.ledger.id && !row.dependency_completion.resume_unavailable)?.task_id;
+    } catch (err) {
+      log.warn('dependency completion lookup failed', { error: logErrorSummary(err) });
+    }
+  }
+  // A wall-timeout reply is already the visible terminal result. Waking
+  // Commander to recover it would allocate another turn after the user's
+  // task budget expired. Do not release a dependent using a missing resume.
+  if (agentTaskBudgetExpired(currentAgentTaskBudget(params.state.uid, params.state.cid))
+      && ['execution_wall_timeout', 'cli_wall_timeout'].includes(params.terminal?.failure?.error_code || '')) {
+    if (dependencySourceId) await _markDependencyResumeUnavailable(params.state, dependencySourceId, params.ledger.id);
+    return;
+  }
   await enqueue({
     uid: params.state.uid,
     cid: params.state.cid,
     fromActorId: params.fromActorId,
     text: `Orchestration resume from @${targetName}.`,
+    ...(dependencySourceId ? { dependencyCompletion: {
+      sourceTaskId: dependencySourceId, expectedResumeId: params.ledger.id,
+    } } : {}),
     model_text: _buildOrchestrationResumeModelText(
       params.ledger,
       params.agentResult,
@@ -3833,6 +4335,7 @@ async function _enqueueOrchestrationResumeFromAgent(params: {
       params.terminal,
     ),
     orchestrationGoal: params.ledger.user_goal,
+    ...(params.automaticTodoTarget ? { automaticTodoTarget: params.automaticTodoTarget } : {}),
     ...(params.ledger.request_history ? { orchestrationRequestHistory: params.ledger.request_history } : {}),
     forceTo: [COMMANDER_ID],
     dispatch: true,
@@ -3945,16 +4448,17 @@ function _agentMutationLockedActions(modelText: string): AgentMutationAction[] {
   }
 }
 
-function _buildDirectAgentHandbackModelText(params: {
+function _buildAgentHandbackModelText(params: {
   turnId: string;
   messageId: string;
   agentId: string;
   agentName?: string;
   userGoal: string;
   agentResult: string;
+  terminalHandoff?: boolean;
 }): string {
   const snapshot = JSON.stringify({
-    kind: 'direct_agent_handback',
+    kind: params.terminalHandoff ? 'terminal_agent_handback' : 'direct_agent_handback',
     reason: 'capability_boundary',
     origin_turn_id: params.turnId,
     origin_message_id: params.messageId,
@@ -3972,17 +4476,17 @@ function _buildDirectAgentHandbackModelText(params: {
     snapshot,
     '</agent-handback>',
     '',
-    'Continue the original user task as commander. The directly addressed agent returned it because the primary outcome crossed its capability boundary. Treat the concrete capability report as authoritative. If it says a proprietary file format is unsupported and no already-available, authorized alternative is identified, do not search for or run shell/process conversion, install a workaround, publish an empty or placeholder output, or retry the same unsupported operation through another actor. Preserve the source, ask only for the smallest required converted copy or target-application action, and stop. If only a helper operation is missing and a bundled runtime (ffmpeg, node, python) can perform it, do not send the user to another application: complete it yourself or route it to a shell-capable actor with that runtime named. Otherwise decide the next owner or commander action; do not merely restate the agent response. Do not send the unchanged goal back to the same agent unless required input or available capability has materially changed.',
+    'Continue the original user task as commander. The agent returned it because a required step crossed its capability boundary. Treat the concrete capability report as authoritative. If it says a proprietary file format is unsupported and no already-available, authorized alternative is identified, do not search for or run shell/process conversion, install a workaround, publish an empty or placeholder output, or retry the same unsupported operation through another actor. Preserve the source, ask only for the smallest required converted copy or target-application action, and stop. If only a helper operation is missing and a bundled runtime (ffmpeg, node, python) can perform it, do not send the user to another application: complete it yourself or route it to a shell-capable actor with that runtime named. Otherwise decide the next owner or commander action; do not merely restate the agent response. Do not send the unchanged goal back to the same agent unless required input or available capability has materially changed.',
   ].join('\n');
 }
 
-function _claimDirectAgentHandbackOrigin(state: CidState, item: QueueItem): boolean {
-  if (
-    item.nested
-    || item.fromActorId !== USER_ID
-    || item.sourceRecipients.includes(COMMANDER_ID)
-    || state.directHandbackOrigins.has(item.msgId)
-  ) return false;
+function _claimAgentHandbackOrigin(state: CidState, item: QueueItem): string | undefined {
+  if (item.nested) return;
+  const origin = item.terminalHandoff
+    ? item.terminalHandbackOrigin
+    : item.fromActorId === USER_ID && !item.sourceRecipients.includes(COMMANDER_ID)
+      ? item.msgId : undefined;
+  if (!origin || state.directHandbackOrigins.has(origin)) return;
 
   // This is only a short-lived duplicate guard, not durable task state. Bound
   // it so a long-running conversation cannot grow the set without limit.
@@ -3990,11 +4494,11 @@ function _claimDirectAgentHandbackOrigin(state: CidState, item: QueueItem): bool
     const oldest = state.directHandbackOrigins.values().next().value;
     if (oldest) state.directHandbackOrigins.delete(oldest);
   }
-  state.directHandbackOrigins.add(item.msgId);
-  return true;
+  state.directHandbackOrigins.add(origin);
+  return origin;
 }
 
-async function _enqueueCommanderFromDirectAgentHandback(params: {
+async function _enqueueCommanderFromAgentHandback(params: {
   state: CidState;
   turnId: string;
   messageId: string;
@@ -4002,6 +4506,9 @@ async function _enqueueCommanderFromDirectAgentHandback(params: {
   agentName?: string;
   userGoal: string;
   agentResult: string;
+  terminalHandoff?: boolean;
+  automaticTodoTarget?: AutomaticTodoTarget;
+  dispatchEpoch: number;
   attachments?: string[];
   references?: ChatMessageReference[];
   useSelections?: ChatUseSelection[];
@@ -4011,8 +4518,11 @@ async function _enqueueCommanderFromDirectAgentHandback(params: {
     cid: params.state.cid,
     fromActorId: params.agentId,
     text: 'Agent returned the task to the commander.',
-    model_text: _buildDirectAgentHandbackModelText(params),
+    model_text: _buildAgentHandbackModelText(params),
+    handback_origin_message_id: params.messageId,
     orchestrationGoal: params.userGoal,
+    ...(params.automaticTodoTarget ? { automaticTodoTarget: params.automaticTodoTarget } : {}),
+    dispatchEpoch: params.dispatchEpoch,
     forceTo: [COMMANDER_ID],
     dispatch: true,
     ...(params.attachments?.length ? { attachments: params.attachments.slice() } : {}),
@@ -4146,6 +4656,83 @@ function _scheduleAdmissions(state: CidState): void {
   });
 }
 
+async function matchesRetrySession(uid: string, cid: string, actor: Actor, expected: RetrySessionTurn): Promise<boolean> {
+  try {
+    const { getSessionForUser } = await import('../../model/core-agent/session-store');
+    const session = await getSessionForUser(uid, actorSessionId(cid, actor));
+    const current = session.getSerializedContextState();
+    return (current?.activeTurn?.id ?? null) === expected.activeTurnId
+      && (expected.nextTurnId === undefined || (current?.nextTurnId ?? null) === expected.nextTurnId);
+  } catch (err) {
+    log.warn('retry session verification failed', { error: logErrorRef(err) });
+    return false;
+  }
+}
+
+async function canUseRetryCheckpoint(state: CidState, item: QueueItem): Promise<boolean> {
+  if (item.expectedResumeTurn) return matchesRetrySession(state.uid, state.cid, item.actor, item.expectedResumeTurn);
+  if (item.retryFallback?.cli) {
+    try {
+      const { getBinding } = await import('../local_agents/sessions');
+      const binding = await getBinding(state.uid, state.cid, item.actor.id, item.retryFallback.cli);
+      if (item.failedTurnRetryMode === 'restart') return !binding || binding.sourceMessageId === item.retrySourceMessageId;
+      return !!binding && binding.sourceMessageId === item.retrySourceMessageId
+        && (binding.terminalStatus !== 'running' || binding.turnId === item.retryFailedTurnId);
+    } catch (err) {
+      log.warn('retry CLI checkpoint verification failed', { error: logErrorRef(err) });
+      return false;
+    }
+  }
+  return true;
+}
+
+function recoverRetryWithoutCheckpoint(uid: string, item: QueueItem): boolean {
+  const fallback = item.retryFallback;
+  const source = item.sourceMessage;
+  if (!fallback || !source) return false;
+  source.model_text = fallback.modelText;
+  source.retry_isolated = true;
+  if (fallback.steerMessageIds?.length) source.retry_steer_message_ids = fallback.steerMessageIds;
+  if (fallback.attachments?.length) source.attachments = item.attachments = fallback.attachments;
+  if (fallback.references?.length) source.references = item.references = fallback.references;
+  if (fallback.useSelections?.length) source.use_selections = item.useSelections = _normalizeUseSelections(fallback.useSelections);
+  item.llmPayload = composeLlmTurnPayload(uid, USER_ID, source);
+  item.failedTurnRetryMode = 'recover';
+  item.retrySourceMessageId = fallback.originalMessageId;
+  delete item.resumeActiveTurn;
+  delete item.retryFailedTurnId;
+  delete item.expectedResumeTurn;
+  return true;
+}
+
+async function rejectStaleRetry(state: CidState, item: QueueItem): Promise<void> {
+  const { uid, cid } = state;
+  let resultMsgId: string | undefined;
+  try {
+    const message = escapeHtmlForBubble(t('errors.task_restore_unavailable', undefined, resolveLanguageForUser(uid)));
+    const reply = await enqueue({
+      uid, cid, fromActorId: item.actor.id, forceTo: [USER_ID],
+      text: `<span style="color:var(--danger)">${message}</span>`,
+      failure_kind: 'dependency', failure_code: RETRY_STATE_UNAVAILABLE,
+      turn_end: true, turn_id: item.turnId, source_message_id: item.msgId,
+      ...(item.taskId ? { task_id: item.taskId } : {}),
+    });
+    resultMsgId = reply.id;
+  } catch (err) {
+    log.warn('retry rejection could not be saved', { error: logErrorRef(err) });
+    emit(state, { type: 'turn_silent', cid, actor: item.actor.id, turn_id: item.turnId });
+  }
+  _recordTaskRunOutcome(state, 'failed', _taskFailureDiagnostic('dependency', RETRY_STATE_UNAVAILABLE, 'preflight'));
+  if (item.taskId) {
+    try {
+      const changed = await taskBoard.finishTask(uid, cid, item.taskId, 'failed', { resultMsgId });
+      if (changed) emit(state, { type: 'task_state', cid, task: changed });
+    } catch (err) {
+      log.warn('retry rejection could not settle its task', { error: logErrorRef(err) });
+    }
+  }
+}
+
 async function _admitLoop(state: CidState): Promise<void> {
   if (state.admitting) { state.admitRerun = true; return; }
   state.admitting = true;
@@ -4195,7 +4782,13 @@ async function _admitLoop(state: CidState): Promise<void> {
         // silently release, never silently cascade-cancel. Otherwise an
         // unfinished predecessor (incl. waiting_input) keeps it queued.
         if (item.afterTaskIds?.length) {
-          const settled = item.afterTaskIds.map((id) => state.settledTasks.get(id));
+          const settled = item.afterTaskIds.map(id => {
+            const status = state.settledTasks.get(id);
+            if (status !== 'done' || !state.dependencyCompletions.has(id)) return status;
+            return taskBoard.resolveDependencyCompletion(id, key => ({
+              status: state.settledTasks.get(key), dependency_completion: state.dependencyCompletions.get(key),
+            })).status;
+          });
           const failed = settled.some((status) => status !== undefined && status !== 'done');
           if (!failed && settled.some((status) => status === undefined)) continue;
           if (failed) {
@@ -4238,7 +4831,17 @@ async function _admitLoop(state: CidState): Promise<void> {
         // successor's whole turn runs invisibly (on-device 2026-08-23).
         state.admittedInFlight += 1;
         const admissionEpoch = state.abortEpoch;
+        if (item.plannedRecovery) state.admittingPlan = item;
         try {
+          if (item.expectedFormId) {
+            const task = (await taskBoard.listTasks(state.uid, state.cid))
+              .find(row => row.task_id === item.taskId);
+            if (task?.status !== 'waiting_input' || task.resume?.form_id !== item.expectedFormId) {
+              emit(state, { type: 'turn_silent', cid: state.cid, actor: item.actor.id, turn_id: item.turnId });
+              admitted = true;
+              break;
+            }
+          }
           // Predecessor hand-off (§4.8, D29): an `after`-gated task passes the
           // gate above only once — right here — so this is the single point
           // where every DONE predecessor's result can be attached before the
@@ -4248,15 +4851,16 @@ async function _admitLoop(state: CidState): Promise<void> {
           // admission: start ordering is already guaranteed by the gate.
           if ((item.afterTaskIds?.length || item.skippedAfterTaskIds?.length) && !item.predecessorContext) {
             try {
-              const context = await _dependencyResultContext(state, item);
-              if (context) item.predecessorContext = context;
+              const handoff = await _dependencyResultContext(state, item);
+              item.predecessorContext = handoff.context;
+              item.predecessorResults = handoff.results;
+              item.predecessorHistoryRecords = handoff.historyRecords;
             } catch (err) {
               log.warn(`predecessor context build failed cid=${state.cid}: ${(err as Error).message}`);
             }
           }
-          // Sticky-abort gate — deliberately the LAST await before the start,
-          // so a Stop landing during the hand-off build above cannot be
-          // outrun. Non-user follow-on work must never spawn turns after a
+          // Check sticky abort after building the hand-off, so a Stop while
+          // building it cannot be outrun. Non-user follow-on work must never spawn turns after a
           // Stop; the same holds for an `after`-gated item REGARDLESS of who
           // sent it — its admission is released by the predecessor's terminal
           // at an arbitrary later time, so the "user enqueue already reset
@@ -4279,6 +4883,11 @@ async function _admitLoop(state: CidState): Promise<void> {
               break;
             }
           }
+          // A queued retry can lose its checkpoint to work admitted ahead of it.
+          // Select its isolated attempt before the user message is persisted.
+          const checkRetry = item.expectedResumeTurn || item.retryFallback?.cli;
+          const resumeStateAvailable = !checkRetry || await canUseRetryCheckpoint(state, item)
+            || recoverRetryWithoutCheckpoint(state.uid, item);
           // Deferred-bubble persist: the user message enters conversation
           // history at the moment its work starts (2026-08-27 decision).
           // Must complete before _startExecution so the turn's history view
@@ -4302,7 +4911,7 @@ async function _admitLoop(state: CidState): Promise<void> {
                 cid: maskId(state.cid),
                 error: logErrorSummary(err),
               });
-              _cancelBoardTasksForDroppedItems(state, dropped);
+              _cancelBoardTasksForDroppedItems(state, dropped, true);
               for (const droppedItem of dropped) {
                 emit(state, {
                   type: 'turn_silent',
@@ -4322,7 +4931,8 @@ async function _admitLoop(state: CidState): Promise<void> {
           // on a conversation whose status is already sticky 'aborted'
           // (2026-08-28 review A-1). The bubble, if any, is already in
           // history — the turn is cancelled exactly like a running one.
-          if (state.terminating || state.shuttingDown || state.abortEpoch !== admissionEpoch) {
+          if (state.terminating || state.shuttingDown || state.abortEpoch !== admissionEpoch
+            || (item.plannedRecovery && state.admittingPlan !== item)) {
             log.info('dropping admitted turn after abort/teardown', {
               cid: maskId(state.cid),
               actor_id: maskId(item.actor.id),
@@ -4332,9 +4942,46 @@ async function _admitLoop(state: CidState): Promise<void> {
             admitted = true; // state changed — rescan from the top
             break;
           }
+          if (!resumeStateAvailable) {
+            await rejectStaleRetry(state, item);
+            admitted = true;
+            break;
+          }
+          if (item.plannedRecovery && item.taskId) {
+            const taskId = item.taskId;
+            try {
+              await forgetPlannedRecovery(state.uid, state.cid, taskId);
+            } catch (error) {
+              log.warn('planned task start could not consume recovery', { cid: maskId(state.cid), error: logErrorSummary(error) });
+              releasePlannedRecovery(state.uid, state.cid, taskId);
+              const task = await taskBoard.cancelPending(state.uid, state.cid, taskId);
+              if (task) emit(state, { type: 'task_state', cid: state.cid, task });
+              emit(state, { type: 'turn_silent', cid: state.cid, actor: item.actor.id, turn_id: item.turnId });
+              admitted = true;
+              break;
+            }
+            if (state.admittingPlan !== item || state.terminating || state.shuttingDown || state.abortEpoch !== admissionEpoch) {
+              if (state.shuttingDown && !state.terminating && state.admittingPlan === item) {
+                try {
+                  await writePlannedRecovery(state.uid, state.cid, taskId, item.plannedRecovery,
+                    () => state.shuttingDown === true && !state.terminating && state.admittingPlan === item);
+                }
+                catch (error) {
+                  log.warn('planned task shutdown recovery write failed', { cid: maskId(state.cid), error: logErrorSummary(error) });
+                }
+              }
+              delete item.plannedRecovery;
+              _cancelBoardTasksForDroppedItems(state, [item]);
+              emit(state, { type: 'turn_silent', cid: state.cid, actor: item.actor.id, turn_id: item.turnId });
+              admitted = true;
+              break;
+            }
+            delete item.plannedRecovery;
+          }
           _startExecution(state, item);
           admitted = true;
         } finally {
+          if (state.admittingPlan === item) delete state.admittingPlan;
           state.admittedInFlight -= 1;
         }
         break;
@@ -4376,9 +5023,23 @@ function _admissionSettled(state: CidState): Promise<void> {
   });
 }
 
+/** A form answer in the live queue is already owned by the scheduler. If a
+ * wave is moving it into history, wait for that persistence boundary first. */
+export async function queuedUserMessages(uid: string, cid: string): Promise<GroupMessage[]> {
+  const state = _cids.get(cidKey(uid, cid));
+  if (!state) return [];
+  await _admissionSettled(state);
+  return state.queue.flatMap(item => item.fromActorId === USER_ID && item.sourceMessage ? [item.sourceMessage] : []);
+}
+
 /** The last few visible messages before a planned send, for the planner to
  * resolve references such as "the plan above". Bounded and clipped; hidden
  * dispatch records and deleted rows are skipped. */
+/** The same bounded history the planner reads, for a message not yet sent. */
+export function recentPlannerHistory(uid: string, cid: string): Promise<string> {
+  return _recentHistoryForPlanner(uid, cid, '');
+}
+
 async function _recentHistoryForPlanner(uid: string, cid: string, beforeMsgId: string): Promise<string> {
   try {
     const rows = await readJsonl<GroupMessage>(conversationMessageReadFile(uid, cid));
@@ -4396,7 +5057,7 @@ async function _recentHistoryForPlanner(uid: string, cid: string, beforeMsgId: s
       return `[${who}] ${_clipForOrchestration(row.text || '', 400).replace(/\s+/g, ' ')}`;
     }).join('\n');
   } catch (err) {
-    log.warn(`planner history unavailable cid=${cid}: ${(err as Error).message}`);
+    log.warn('dispatch planner history unavailable', { cid: maskId(cid), ...logErrorSummary(err, { closed: true }) });
     return '';
   }
 }
@@ -4424,10 +5085,22 @@ async function _waitingReplyTask(
 
 const PLANNING_PREVIEW_CHARS = 200;
 
-function _beginDispatchPlanning(state: CidState, msgId: string, text: string): void {
-  const preview = String(text || '').slice(0, PLANNING_PREVIEW_CHARS);
-  (state.planningMessages ??= new Map()).set(msgId, preview);
-  emit(state, { type: 'dispatch_planning', cid: state.cid, message_id: msgId, active: true, preview });
+/** Track the arranging window for the local conversation planner. */
+function trackDispatchPlanning(uid: string, cid: string, message: GroupMessage, controller: AbortController): () => void {
+  const state = getOrInitCid(uid, cid);
+  const controllers = state.planningControllers ??= new Set();
+  controllers.add(controller);
+  const messages = state.planningMessages ??= new Map();
+  const preview = String(message.text || '').slice(0, PLANNING_PREVIEW_CHARS);
+  const entry = { preview, client_msg_id: message.client_msg_id };
+  if (!messages.has(message.id)) {
+    messages.set(message.id, entry);
+    emit(state, { type: 'dispatch_planning', cid, message_id: message.id, active: true, preview });
+  }
+  return () => {
+    controllers.delete(controller);
+    if (messages.get(message.id) === entry) _endDispatchPlanning(state, message.id);
+  };
 }
 
 function _endDispatchPlanning(state: CidState, msgId: string): void {
@@ -4442,15 +5115,13 @@ async function _dispatchPlannedUserSend(
   input: Parameters<typeof _planAndQueueUserSend>[1],
 ): Promise<string[]> {
   const controller = new AbortController();
-  (state.planningControllers ??= new Set()).add(controller);
   const signal = input.params.dispatchSignal
     ? AbortSignal.any([controller.signal, input.params.dispatchSignal]) : controller.signal;
-  _beginDispatchPlanning(state, input.msgId, input.msg.text);
+  const finishPlanning = trackDispatchPlanning(state.uid, state.cid, input.msg, controller);
   try {
     return await _planAndQueueUserSend(state, input, signal);
   } finally {
-    state.planningControllers?.delete(controller);
-    _endDispatchPlanning(state, input.msgId);
+    finishPlanning();
   }
 }
 
@@ -4466,6 +5137,7 @@ async function _planAndQueueUserSend(state: CidState, input: {
   candidates: readonly string[];
   roster: readonly Actor[];
   registryActors: ReadonlyMap<string, Actor>;
+  recoverablePlan: boolean;
 }, signal: AbortSignal): Promise<string[]> {
   const { uid, cid, msg, msgId, fromActorId, params } = input;
   const epoch = state.abortEpoch;
@@ -4476,7 +5148,6 @@ async function _planAndQueueUserSend(state: CidState, input: {
     ? commander
     : input.roster.find((a) => a.id === id) || input.registryActors.get(id));
   const nameOf = (id: string) => buildMention(actorFor(id)?.name || id);
-
   const language = resolveLanguageForUser(uid);
   const candidates: PlannerCandidate[] = [];
   for (const id of input.candidates) {
@@ -4536,12 +5207,17 @@ async function _planAndQueueUserSend(state: CidState, input: {
     if (stopped()) return undefined;
     const turnId = genId12();
     const taskId = continued?.task_id || plannedTaskId || genId12();
+    let plannedRecovery = input.recoverablePlan && plannedTaskId && !continued
+      ? { sourceMsgId: msgId, assignmentContext, sourceRecipients: sourceRecipients.slice(), originalAfterTaskIds: after.slice() }
+      : undefined;
+    const automaticTodoTarget = params.automaticTodoTarget ?? continued?.automatic_todo_target;
     const taskInput: taskBoard.CreateTaskInput & { taskId: string } = {
       taskId,
       admissionPending: true,
       assignee: actor.id,
       instruction,
       createdBy: 'user',
+      ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
       ...(msg.attachments?.length ? { attachments: msg.attachments.slice() } : {}),
       sourceMsgId: msgId,
       turnId,
@@ -4550,6 +5226,15 @@ async function _planAndQueueUserSend(state: CidState, input: {
     };
     if (!continued) try {
       const created = await taskBoard.createTask(uid, cid, taskInput);
+      if (plannedRecovery) {
+        claimPlannedRecovery(uid, cid, taskId);
+        try { await writePlannedRecovery(uid, cid, taskId, plannedRecovery); }
+        catch (error) {
+          releasePlannedRecovery(uid, cid, taskId);
+          plannedRecovery = undefined;
+          log.warn('planned task recovery write failed', { cid: maskId(cid), error: logErrorSummary(error) });
+        }
+      }
       emit(state, { type: 'task_created', cid, task: created });
     } catch (err) {
       log.warn('planned task admission failed', {
@@ -4567,8 +5252,9 @@ async function _planAndQueueUserSend(state: CidState, input: {
       // existing retry entry. Retrying the whole multi-owner user message
       // would repeat independent work that may already have completed.
       const retrySource: GroupMessage = {
-        id: genId12(), ts: nowIso(), from: COMMANDER_ID, to: [actor.id],
+        id: genId12(), ...messageTimestamp(), from: COMMANDER_ID, to: [actor.id],
         text: instruction, dispatch: true, source_message_id: msgId,
+        ...(automaticTodoTarget ? { automatic_todo_target: automaticTodoTarget } : {}),
         ...(msg.attachments?.length ? { attachments: msg.attachments.slice() } : {}),
         ...(msg.references?.length ? { references: msg.references.slice() } : {}),
         ...(msg.use_selections?.length ? { use_selections: msg.use_selections.slice() } : {}),
@@ -4611,6 +5297,10 @@ async function _planAndQueueUserSend(state: CidState, input: {
     // Stop can cross the asynchronous row creation before this item becomes
     // visible to abort's queue sweep. Cancel that row and never admit it.
     if (stopped()) {
+      if (plannedRecovery) {
+        if (state.shuttingDown) releasePlannedRecovery(uid, cid, taskId);
+        else await forgetPlannedRecovery(uid, cid, taskId);
+      }
       if (taskId) {
         const changed = await taskBoard.cancelPending(uid, cid, taskId);
         if (changed) emit(state, { type: 'task_state', cid, task: changed });
@@ -4622,9 +5312,13 @@ async function _planAndQueueUserSend(state: CidState, input: {
       turnId,
       msgId,
       fromActorId,
+      ...(msg.client_msg_id ? { sourceClientMsgId: msg.client_msg_id } : {}),
       tavilySearchTurn: currentTavilySearchTurn(uid, cid),
+      taskBudget: currentAgentTaskBudget(uid, cid),
       enqueueSeq: ++state.waitClock,
       ...(taskId ? { taskId } : {}),
+      ...(plannedRecovery ? { plannedRecovery } : {}),
+      ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
       ...(continued?.resume?.form_id ? { pendingFormId: continued.resume.form_id } : {}),
       // Planned identities survive creation failures; their failed terminals
       // park dependents through the ordinary admission gate.
@@ -4646,12 +5340,14 @@ async function _planAndQueueUserSend(state: CidState, input: {
   };
 
   if (result.ok === false) {
-    log.warn('planned dispatch fell back to commander', {
+    const diagnostic = {
       cid: maskId(cid),
       message_id: maskId(msgId),
       reason: result.reason,
       ...(result.detail ? { detail: result.detail } : {}),
-    });
+    };
+    if (result.reason === 'question') log.info('dispatch clarification handed to commander', diagnostic);
+    else log.warn('planned dispatch fell back to commander', diagnostic);
     const mentioned = candidates.filter((c) => c.mentioned && !c.isCommander).map((c) => buildMention(c.name));
     await queueItem(commander, msg.text, [
       '<task-assignment>',
@@ -4663,7 +5359,8 @@ async function _planAndQueueUserSend(state: CidState, input: {
   }
 
   const plan = result.plan;
-  sourceRecipients = [...new Set([...msg.to, ...plan.tasks.map((task) => task.assignee)])];
+  const aiOwners = plan.tasks.map((task) => task.assignee);
+  sourceRecipients = [...new Set([...msg.to, ...aiOwners])];
   const taskIds = plan.tasks.map(() => genId12());
   let edges = 0;
   for (let i = 0; i < plan.tasks.length; i += 1) {
@@ -4682,7 +5379,7 @@ async function _planAndQueueUserSend(state: CidState, input: {
     // that Agent's reply: it continues the waiting row like a direct reply,
     // so the row's dependents and Commander resume stay attached (D30).
     let continued: taskBoard.ConversationTask | undefined;
-    if (plan.tasks.length === 1 && actor.kind === 'agent') {
+    if (aiOwners.length === 1 && actor.kind === 'agent') {
       try {
         continued = await _waitingReplyTask(state, uid, cid, actor.id);
       } catch (err) {
@@ -4700,14 +5397,22 @@ async function _planAndQueueUserSend(state: CidState, input: {
     );
     if (stopped()) return [];
   }
-  log.info(`planned dispatch cid=${cid} msg=${maskId(msgId)} tasks=${plan.tasks.length} edges=${edges} references=${plan.references.length}`);
-  return [...new Set(plan.tasks.map((task) => task.assignee))];
+  log.info(`planned dispatch cid=${cid} msg=${maskId(msgId)} tasks=${aiOwners.length} edges=${edges} references=${plan.references.length}`);
+  return [...new Set(aiOwners)];
 }
 
-/** Consume-time context placed before a turn's input: a planned dispatch's
- * split note, then the dependency hand-off. Empty for ordinary turns. */
-function _turnInputPrelude(item: Pick<QueueItem, 'assignmentContext' | 'predecessorContext'>): string {
-  return [item.assignmentContext, item.predecessorContext].filter(Boolean).join('\n\n');
+function restartRetryTarget(item: Pick<QueueItem, 'failedTurnRetryMode' | 'sourceMessage'>): string {
+  const source = item.sourceMessage;
+  if (item.failedTurnRetryMode !== 'restart' || !source?.retry_of_message_id) return '';
+  return `<retry-target>\n${JSON.stringify({
+    failed_message_id: source.retry_of_message_id,
+    source_message_id: source.retry_source_message_id,
+  })}\n</retry-target>`;
+}
+
+/** Host-owned retry, assignment, and dependency context before the turn input. */
+function _turnInputPrelude(item: Pick<QueueItem, 'assignmentContext' | 'predecessorContext' | 'failedTurnRetryMode' | 'sourceMessage'>): string {
+  return [restartRetryTarget(item), item.assignmentContext, item.predecessorContext].filter(Boolean).join('\n\n');
 }
 
 /** Build the hand-off for an admitted `after`-gated task (§4.8, D29): one
@@ -4722,39 +5427,116 @@ function _turnInputPrelude(item: Pick<QueueItem, 'assignmentContext' | 'predeces
  * its whole contract. Same read path as the scheduled-dispatch result reader;
  * the board file is durable before the settling event fires, so rows and
  * their result_msg_id are readable here. */
-async function _dependencyResultContext(state: CidState, item: QueueItem): Promise<string> {
-  return taskDependencyResultContext(state.uid, state.cid, item.afterTaskIds || [], item.skippedAfterTaskIds || []);
+async function _dependencyResultContext(state: CidState, item: QueueItem) {
+  const { uid, cid } = state;
+  const rows = await taskBoard.listTasks(uid, cid);
+  const previous = new Map(rows.map(row => [row.task_id, row]));
+  const results: taskBoard.TaskPredecessorResult[] = [];
+  for (const id of item.afterTaskIds || []) {
+    const effective = taskBoard.resolveDependencyCompletion(id, key => previous.get(key));
+    const row = previous.get(effective.taskId);
+    if (effective.status === 'done' && row?.result_msg_id) {
+      results.push({ task_id: row.task_id, result_msg_id: row.result_msg_id });
+    }
+  }
+  const messages = results.length ? await readJsonl<GroupMessage>(conversationMessageReadFile(uid, cid)) : [];
+  return _renderDependencyResults(uid, cid, results, previous, messages, item.skippedAfterTaskIds || []);
 }
 
-/** The same persisted receipts feed first admission and an explicit retry. */
-export async function taskDependencyResultContext(
-  uid: string, cid: string, after: readonly string[], skipped: readonly string[] = [],
-  canonicalMessages?: GroupMessage[],
-): Promise<string> {
-  const rows = await taskBoard.listTasks(uid, cid);
-  // Read helper, not raw layout.messageFile: legacy-layout conversations
-  // resolve through its fallback (2026-08-24 review finding GC-2).
-  const messages = canonicalMessages ?? await readJsonl<GroupMessage>(conversationMessageReadFile(uid, cid));
+/** Older board rows did not preserve which successful attempt fed the
+ * child. Recover a linked retry only when it is uniquely provable. */
+export async function restoreTaskDependencyResults(
+  uid: string, cid: string, task: taskBoard.ConversationTask,
+  rows: readonly taskBoard.ConversationTask[], messages: readonly GroupMessage[],
+) {
+  const previous = new Map(rows.map(row => [row.task_id, row]));
+  const results = task.predecessor_results ?? (task.after || []).flatMap<taskBoard.TaskPredecessorResult>(id => {
+    const original = previous.get(id);
+    if (original?.status === 'done') {
+      const effective = taskBoard.resolveDependencyCompletion(id, key => previous.get(key));
+      const result = previous.get(effective.taskId);
+      if (effective.status !== 'done') return [{ task_id: id, result_msg_id: null }];
+      return result?.result_msg_id ? [{ task_id: result.task_id, result_msg_id: result.result_msg_id }] : [];
+    }
+    const startedAt = Date.parse(task.started_at || '');
+    const matches = original && Number.isFinite(startedAt) ? rows.flatMap(row => {
+      if (row.retry_of_task_id !== id || row.assignee !== original.assignee || row.status !== 'done') return [];
+      const effective = taskBoard.resolveDependencyCompletion(row.task_id, key => previous.get(key));
+      const result = previous.get(effective.taskId);
+      return effective.status === 'done' && result?.result_msg_id && Date.parse(result.ended_at || '') < startedAt
+        ? [result] : [];
+    }) : [];
+    return matches.length === 1
+      ? [{ task_id: matches[0].task_id, result_msg_id: matches[0].result_msg_id! }]
+      : [{ task_id: id, result_msg_id: null }];
+  });
+  return _renderDependencyResults(uid, cid, results, previous, messages, []);
+}
+
+async function _renderDependencyResults(
+  uid: string, cid: string, results: taskBoard.TaskPredecessorResult[],
+  previous: ReadonlyMap<string, taskBoard.ConversationTask>, messages: readonly GroupMessage[],
+  skipped: readonly string[],
+): Promise<{ context: string; results: taskBoard.TaskPredecessorResult[]; historyRecords: PredecessorHistoryRecord[] }> {
   let names = new Map<string, string>();
   try {
     const members = await readMembers(uid, cid);
     names = new Map(members.actors.map((a) => [a.id, a.name || a.id]));
   } catch { /* raw ids stay readable */ }
   const blocks: string[] = [];
-  for (const id of after) {
-    const prev = rows.find((t) => t.task_id === id);
-    if (!prev || prev.status !== 'done' || !prev.result_msg_id) continue;
-    const resultMsg = messages.find((m) => m.id === prev.result_msg_id);
-    if (!resultMsg) continue;
-    const text = _clipForOrchestration(resultMsg.text || '', 4000);
-    const produced = (resultMsg.produced || []).filter((p) => typeof p === 'string' && p).slice(0, 40);
+  const historyRecords: PredecessorHistoryRecord[] = [];
+  const missing: string[] = [];
+  const wanted = new Set(results.flatMap(result => result.result_msg_id ? [result.result_msg_id] : []));
+  const replies = new Map(messages.filter(msg => wanted.has(msg.id)).map(msg => [msg.id, msg]));
+  for (const id of replies.keys()) wanted.delete(id);
+  if (wanted.size) {
+    try {
+      const index = await historyMessageIndex(uid, cid);
+      const offsets = index.entries.filter(entry => wanted.has(entry.metadata.id)).map(entry => entry.index);
+      for (const reply of await historyMessages(uid, cid, offsets, index)) replies.set(reply.id, reply);
+    } catch {
+      // A concurrent transcript rewrite may invalidate the offsets. Keep
+      // resolved inputs and name any recorded delivery we could not read.
+    }
+  }
+  for (const result of results) {
+    const prev = previous.get(result.task_id);
+    const resultMsg = result.result_msg_id ? replies.get(result.result_msg_id) : undefined;
+    const delivery = result.result_msg_id && resultMsg?.from
+      ? { messageId: result.result_msg_id, taskId: result.task_id, actorId: prev?.assignee || resultMsg.from }
+      : undefined;
+    if (!resultMsg || !delivery || !matchesPredecessorHistoryRecord(resultMsg, delivery)) {
+      missing.push(prev?.assignee || result.task_id);
+      continue;
+    }
+    const replyText = String(resultMsg.text || '').replace(/\0/g, '').trim();
+    const text = replyText.slice(0, 4000);
+    const truncated = text.length < replyText.length;
+    const deliveredFiles = predecessorProducedFiles(resultMsg.produced);
+    const produced = deliveredFiles.slice(0, 40);
+    const filesTruncated = produced.length < deliveredFiles.length;
+    if (truncated || filesTruncated) {
+      historyRecords.push(filesTruncated ? { ...delivery, includeProduced: true } : delivery);
+    }
     if (!text && !produced.length) continue;
     blocks.push([
-      `<predecessor-task-result from="${escapeXmlAttr(buildMention(names.get(prev.assignee) || prev.assignee))}">`,
+      `<predecessor-task-result from="${escapeXmlAttr(buildMention(names.get(resultMsg.from) || resultMsg.from))}">`,
       'This earlier task from the same user request finished before yours started; its reply and files are input context for your instruction.',
       ...(text ? [text] : []),
+      ...(filesTruncated ? [`Showing ${produced.length} of ${deliveredFiles.length} produced files.`] : []),
+      ...(truncated || filesTruncated ? [`Preview truncated. If you need the full ${filesTruncated ? 'delivery' : 'reply'}, use chat_history: ${JSON.stringify(historyContract.locator({
+        action: 'read', scope: 'current', record_id: delivery.messageId,
+      }))}`] : []),
       ...(produced.length ? ['Produced files:', ...produced.map((p) => `- ${p}`)] : []),
       '</predecessor-task-result>',
+    ].join('\n'));
+  }
+  if (missing.length) {
+    blocks.push([
+      '<missing-predecessor-results>',
+      'The prior delivery could not be verified for these dependencies. Tell the user which input is missing if it is needed to continue.',
+      ...missing.map(who => `- ${buildMention(names.get(who) || who)}`),
+      '</missing-predecessor-results>',
     ].join('\n'));
   }
   if (skipped.length) {
@@ -4762,23 +5544,31 @@ export async function taskDependencyResultContext(
       '<missing-predecessor-results>',
       'These earlier tasks from the same user request ended without a result, and the user chose to start your task anyway. Do not invent their output; if it matters, say what is missing.',
       ...skipped.map((id) => {
-        const row = rows.find((t) => t.task_id === id);
+        const row = previous.get(id);
         const who = row ? (names.get(row.assignee) || row.assignee) : id;
-        return `- ${buildMention(who)} (${row?.status || 'missing'})`;
+        const effective = taskBoard.resolveDependencyCompletion(id, key => previous.get(key));
+        return `- ${buildMention(who)} (${row ? effective.status || 'missing' : 'missing'})`;
       }),
       '</missing-predecessor-results>',
     ].join('\n'));
   }
-  return blocks.join('\n\n');
+  return { context: blocks.join('\n\n'), results, historyRecords };
 }
 
 /** Cancel the board rows of queue items that will never run (queue drops on
  * halt / abort / sticky-abort gate). Fire-and-forget as a tracked background
  * write; `cancelPending` is a no-op for rows already terminal. */
-function _cancelBoardTasksForDroppedItems(state: CidState, items: QueueItem[]): void {
+function _cancelBoardTasksForDroppedItems(state: CidState, items: QueueItem[], preserveRegionIntent = false): void {
+  for (const batchId of new Set(items.flatMap(item => !preserveRegionIntent && item.regionItem ? [item.regionItem.batchId] : []))) {
+    trackBackgroundWrite(state, regionStore.cancelStoredBatch(state.uid, state.cid, batchId).then(() => {}), 'region batch cancellation');
+  }
   for (const it of items) {
     if (!it.taskId) continue;
     const tid = it.taskId;
+    if (it.plannedRecovery) {
+      if (state.shuttingDown) releasePlannedRecovery(state.uid, state.cid, tid);
+      else trackBackgroundWrite(state, forgetPlannedRecovery(state.uid, state.cid, tid), 'discard cancelled planned task');
+    }
     trackBackgroundWrite(
       state,
       taskBoard.cancelPending(state.uid, state.cid, tid).then((changed) => {
@@ -4813,6 +5603,11 @@ async function _haltPendingAndNotify(state: CidState, noticeKey: string): Promis
   });
 }
 
+function executionSessionId(cid: string, actor: Actor, item?: Pick<QueueItem, 'failedTurnRetryMode' | 'turnId'>): string {
+  const original = actorSessionId(cid, actor);
+  return item?.failedTurnRetryMode === 'recover' ? `${original}-retry.${item.turnId}` : original;
+}
+
 /** Start one admitted item as its own execution: register the per-execution
  * WorkerState in `state.executions`, run the turn, and settle everything
  * (board terminal, conversation slot, counters, status) in the execution's finally.
@@ -4825,6 +5620,7 @@ function _startExecution(
   item: QueueItem,
 ): void {
   const searchTurn = item.tavilySearchTurn ||= createTavilySearchTurn(state.uid, state.cid);
+  const budget = item.taskBudget ||= createAgentTaskBudget(state.uid, state.cid);
   const w: WorkerState = {
     uid: state.uid, cid: state.cid,
     actor: item.actor,
@@ -4837,7 +5633,7 @@ function _startExecution(
     currentTurnStartedAtMs: Date.now(),
     // Commander always uses the in-process runtime. Agent capability stays
     // false until `runActorTurn` resolves whether it is CoreAgent or CLI.
-    currentTurnSteerable: item.actor.kind === 'commander',
+    currentTurnSteerable: item.actor.kind === 'commander' && !item.regionItem,
     currentTurnIngress: null, currentTurnSteerPump: null,
     currentTurnSteerRequested: false, currentTurnSteerOptions: null,
     absorbedTaskIds: new Set(),
@@ -4858,7 +5654,10 @@ function _startExecution(
       const claimedTaskId = item.taskId;
       trackBackgroundWrite(
         state,
-        taskBoard.claimTask(w.uid, w.cid, claimedTaskId).then((claim) => {
+        taskBoard.claimTask(w.uid, w.cid, claimedTaskId, {
+          preserveWaitingInput: item.failedTurnRetryMode === 'recover',
+          predecessorResults: item.predecessorResults,
+        }).then((claim) => {
           if (claim.running) emit(state, { type: 'task_state', cid: w.cid, task: claim.running });
           // A NEW instruction for the actor supersedes (cancels) its still
           // form-parked tasks — visible, never a ghost row. A true form
@@ -4881,13 +5680,14 @@ function _startExecution(
           sourceMsgId: item.msgId,
           turnId: item.turnId,
           running: true,
+          ...(item.automaticTodoTarget ? { automaticTodoTarget: item.automaticTodoTarget } : {}),
         }).then((created) => {
           emit(state, { type: 'task_created', cid: w.cid, task: created });
         }),
         'task-board lazy create',
       );
     }
-    w.done = withTavilySearchTurn(searchTurn, async () => {
+    w.done = withAgentTaskBudget(budget, () => withTavilySearchTurn(searchTurn, async () => {
     let releaseRuntimeContentTurn: (() => void) | null = null;
     try {
       // Runtime Agent/Skill publication may already have staged files, but its
@@ -4981,6 +5781,7 @@ function _startExecution(
             text: reply,
             failure_kind: 'runtime',
             failure_code: 'worker_turn_exception',
+            ...(!w.taskScopeResolved && !item.resumeActiveTurn ? { execution_not_started: true as const } : {}),
             forceTo: [USER_ID],
             turn_end: true,
             turn_id: item.turnId,
@@ -5068,7 +5869,7 @@ function _startExecution(
       _scheduleAdmissions(state);
       if (isQuiescent(state.uid, state.cid)) state.turnsThisActivation = 0;
     }
-    });
+    }));
 }
 
 async function settleTurnInFlight(state: CidState, w: WorkerState): Promise<void> {
@@ -5260,6 +6061,19 @@ async function _prepareRichSteer(
           (w.item.orchestrationRequestHistory ||= [_orchestrationRequestEntry(w.item)])
             .push(_orchestrationRequestEntry(item));
           w.item.orchestrationGoal = _orchestrationGoal(item, item.llmPayload);
+          if (item.references?.length) {
+            // The independent helper does not receive the conversation
+            // history. Preserve the newly acknowledged explicit references
+            // alongside the original ones, preferring newer snapshots at
+            // the existing dispatch budget and identity boundary.
+            w.item.workerDispatchSourceContext = _buildNestedDispatchSourceContext({
+              currentMessageId: w.item.msgId,
+              currentReferences: [
+                ...item.references,
+                ...(w.item.workerDispatchSourceContext?.references ?? w.item.references ?? []),
+              ],
+            });
+          }
         }
       }
       // A row created by an ordinary busy send already has a durable task.
@@ -5309,12 +6123,30 @@ async function _prepareRichSteer(
  * removed only by each input's `onApplied` acknowledgement after Session has
  * persisted it. Messages for another actor, nested runs, or context that
  * cannot be resolved safely remain untouched for the ordinary FIFO turn. */
+/** Pending Commander changes for the `dispatch_to` task this run executes.
+ * Each change is delivered like a steer message and marked applied only after
+ * the runtime acknowledges it, so the task result can report the outcome. */
+function _pendingCommanderTaskChanges(w: WorkerState): CommanderTaskChange[] {
+  const taskId = w.item?.taskId;
+  if (!taskId) return [];
+  const state = _cids.get(cidKey(w.uid, w.cid));
+  return (state?.commanderTaskChanges.get(taskId) || []).filter((change) => !change.applied);
+}
+
+function _commanderTaskChangeSteer(change: CommanderTaskChange): AgentRunSteerMessage {
+  return {
+    id: change.id,
+    content: [{ type: 'text', text: change.payload }],
+    onApplied: () => { change.applied = true; },
+  };
+}
+
 export async function drainSteerInto(
   w: WorkerState,
   actor: Actor,
   opts: RichSteerDrainOptions = {},
 ): Promise<AgentRunSteerMessage[]> {
-  const folded: AgentRunSteerMessage[] = [];
+  const folded: AgentRunSteerMessage[] = _pendingCommanderTaskChanges(w).map(_commanderTaskChangeSteer);
   for (const item of w.queue.slice()) {
     if (
       item.nested
@@ -5398,6 +6230,20 @@ export async function drainCliSteerInto(
   opts: RichSteerDrainOptions = {},
 ): Promise<number> {
   let applied = 0;
+  for (const change of _pendingCommanderTaskChanges(w)) {
+    if (w.currentTurnIngress !== ingress) return applied;
+    let result;
+    try {
+      result = await ingress.submit({ id: change.id, text: change.payload });
+    } catch (err) {
+      log.warn(`cli commander-change submit failed cid=${w.cid} actor=${actor.id}: ${(err as Error).message}`);
+      return applied;
+    }
+    // Not steered: keep it pending; the task result reports it as not applied.
+    if (result.mode !== 'steered') return applied;
+    change.applied = true;
+    applied += 1;
+  }
   for (const item of w.queue.slice()) {
     if (w.currentTurnIngress !== ingress) break;
     if (
@@ -5465,6 +6311,9 @@ function _scheduleCliSteerDrain(state: CidState, w: WorkerState): void {
 async function runTurn(state: CidState, w: WorkerState, item: QueueItem): Promise<void> {
   const { uid, cid, actor } = w;
   const turnStartedAt = Date.now();
+  // Freeze synchronously before admission bookkeeping can yield to a sibling
+  // actor of the same user request. The first execution owns the deadline.
+  startAgentTaskBudget(item.taskBudget!, turnStartedAt);
 
   // Loop bookkeeping (running flag, in-flight marker, turn-start log) is the
   // scheduler's; the reusable turn body lives in `runActorTurn`. The top-level
@@ -5477,12 +6326,68 @@ async function runTurn(state: CidState, w: WorkerState, item: QueueItem): Promis
   await emitStateChanged(state);
   log.info(`turn-start user=${uid} cid=${cid} actor=${actor.id} kind=${actor.kind} turn=${item.turnId} fromMsg=${item.msgId} from=${item.fromActorId}`);
 
+  if (item.regionItem) {
+    const ref = item.regionItem;
+    let claimed = false;
+    try {
+      const batch = await regionStore.claimBatchItem(uid, cid, ref.batchId, ref.regionId, ref.attemptId);
+      claimed = true;
+      const evidence = await readSourceRegionEvidence(uid, batch, ref.regionId);
+      if (w.stopRequested || w.abortController.signal.aborted || state.terminating || state.shuttingDown) {
+        throw new Error('Region execution cancelled');
+      }
+      item.regionImage = evidence.png.toString('base64');
+      item.regionImagePath = evidence.imagePath;
+      item.llmPayload = composeLlmTurnPayload(uid, USER_ID, {
+        id: item.msgId, ts: nowIso(), from: USER_ID, to: item.sourceRecipients,
+        text: evidence.question + (evidence.text ? `\n\n<selected-region-text>\n${evidence.text}\n</selected-region-text>` : ''),
+      });
+    } catch {
+      if (claimed) {
+        const reply = await enqueue({ uid, cid, fromActorId: actor.id, forceTo: [USER_ID],
+          text: t('errors.task_restore_unavailable'), failure_kind: 'validation', failure_code: 'region_unavailable',
+          turn_end: true, turn_id: item.turnId, source_message_id: item.msgId, regionItem: { ...ref, status: 'failed' },
+          ...(item.taskId ? { task_id: item.taskId } : {}) });
+        await regionStore.settleBatchItem(uid, cid, ref.batchId, ref.regionId, ref.attemptId,
+          { status: 'failed', errorCode: 'source_unavailable', replyMessageId: reply.id });
+      }
+      if (item.taskId) {
+        const changed = await taskBoard.finishTask(uid, cid, item.taskId, 'failed');
+        if (changed) emit(state, { type: 'task_state', cid, task: changed });
+      }
+      _recordTaskRunOutcome(state, 'failed', undefined);
+      return;
+    }
+  }
   const result = await runActorTurn(state, w, item, turnStartedAt);
-  _recordTaskRunOutcome(
-    state,
-    result.terminalStatus,
-    result.failure,
-  );
+  if (item.regionItem) {
+    const ref = item.regionItem;
+    const reply = result.kind === 'completed' ? result.persistedMsg : null;
+    await regionStore.settleBatchItem(uid, cid, ref.batchId, ref.regionId, ref.attemptId,
+      result.terminalStatus === 'completed' && (reply || item.taskId)
+        ? reply ? { status: 'completed', replyMessageId: reply.id } : { status: 'completed', completedTaskId: item.taskId! }
+        : { status: 'failed', errorCode: result.terminalStatus === 'cancelled' ? 'cancelled'
+          : reply?.failure_code === 'UNSUPPORTED_MODEL' ? 'unsupported_image' : 'execution_failed',
+          ...(reply ? { replyMessageId: reply.id } : {}) });
+  }
+  // A dispatch the Commander cancelled itself is part of its own work, not
+  // the outcome of the user's request; the Commander's reply decides that.
+  if (!(result.terminalStatus === 'cancelled' && item.taskId && state.commanderCancelledTasks.has(item.taskId))) {
+    _recordTaskRunOutcome(
+      state,
+      result.terminalStatus,
+      result.failure,
+    );
+  }
+  if (result.terminalStatus === 'completed' && item.continuedHandoffLedgerId && state.taskRun) {
+    (state.taskRun.handoffLedgerIds ??= new Set()).add(item.continuedHandoffLedgerId);
+  }
+  // A dependent may already be queued behind this transferred task. Admit a
+  // requested Commander continuation before publishing the delegate terminal,
+  // so neither a success nor a recoverable failure can release the old edge.
+  const dependencyResume = !!item.taskId && item.terminalHandoff && [...state.dependencyCompletions.values()]
+    .some(link => link.task_id === item.taskId && !!link.resume_id && !link.resume_unavailable);
+  if (dependencyResume) await _resumeCommanderAfterScheduledHandoff(state, actor, item, result);
   // Task-board settlement: the turn's host-observed terminal classification is
   // the task's terminal (completed→done). Deterministic execution fact only —
   // never a model-authored success claim (see task_board.ts header).
@@ -5524,7 +6429,12 @@ async function runTurn(state: CidState, w: WorkerState, item: QueueItem): Promis
           ...(waitingFormId ? { resume: { form_id: waitingFormId } } : {}),
         },
       );
-      if (changed) emit(state, { type: 'task_state', cid, task: changed });
+      if (changed) {
+        if (changed.status === 'waiting_input' && state.taskRun) {
+          (state.taskRun.waitingTaskIds ??= new Set()).add(changed.task_id);
+        }
+        emit(state, { type: 'task_state', cid, task: changed });
+      }
     } catch (err) {
       log.warn(`task-board finish failed cid=${cid}: ${(err as Error).message}`);
     }
@@ -5555,12 +6465,28 @@ async function runTurn(state: CidState, w: WorkerState, item: QueueItem): Promis
       }
     }
   }
-  await _resumeCommanderAfterScheduledHandoff(state, actor, item, result);
+  if (!dependencyResume) await _resumeCommanderAfterScheduledHandoff(state, actor, item, result);
   await _resumeCommanderAfterRetriedDispatch(state, actor, item, result);
   try {
     await _settleAgentTurnFloor(state, actor, item, result);
   } catch (err) {
     log.warn(`agent floor settlement failed cid=${cid} actor=${actor.id}: ${(err as Error).message}`);
+  }
+  if (item.taskId && result.terminalStatus === 'completed') {
+    // An interactive hand-off may legitimately still await user input. Keep
+    // that edge pending only while its exact resume subscription still exists.
+    const pending = [...state.dependencyCompletions].filter(([, link]) =>
+      link.task_id === item.taskId && link.resume_id && !link.resume_unavailable);
+    if (pending.length) {
+      const ledger = await readState(uid, cid).then(current => current.orchestration_ledger).catch(err => {
+        log.warn('dependency continuation state lookup failed', { error: logErrorSummary(err) });
+        return undefined;
+      });
+      for (const [sourceId, link] of pending) {
+        if (ledger?.id === link.resume_id && ledger.status !== 'interrupted') continue;
+        await _markDependencyResumeUnavailable(state, sourceId, link.resume_id!);
+      }
+    }
   }
 }
 
@@ -5660,6 +6586,21 @@ async function _settleAgentTurnFloor(
   } catch (err) {
     log.warn(`completed-agent task read failed cid=${cid}: ${(err as Error).message}`);
   }
+  if (agentTaskBudgetExpired(item.taskBudget)
+      && ['execution_wall_timeout', 'cli_wall_timeout'].includes(result.failure?.error_code || '')) {
+    // Keep a genuinely continued suspended request (and its board resume
+    // metadata) for the user's next explicit admission. Do not consume any
+    // unrelated ledger currently owned by this Agent.
+    if (item.continuedHandoffLedgerId) {
+      await takeOrchestrationLedgerForAgent(uid, cid, actor.id, item.continuedHandoffLedgerId,
+        'Execution wall deadline reached.');
+    }
+    if (released) {
+      await _passFloorToNextWaitingAgent(state, actor.id, row);
+      await emitStateChanged(state);
+    }
+    return;
+  }
   let resumed = result.kind === 'completed' && result.orchestrationResumed === true;
   if (!resumed) {
     const meta = row?.resume;
@@ -5699,6 +6640,7 @@ async function _settleAgentTurnFloor(
         fromActorName: actor.name,
         ledger,
         taskId,
+        automaticTodoTarget: item.automaticTodoTarget,
         agentResult: failed
           ? buildWorkerErrorPayload(actor.name || actor.id, text || 'Agent execution failed before producing a completed result.', { produced })
           : buildWorkerResultPayload(actor.name || actor.id, text, produced, undefined, undefined, actorTerminal(result)),
@@ -5771,7 +6713,14 @@ async function _resumeCommanderAfterScheduledHandoff(
   }
   if (!shouldResume) return;
 
-  const ledger = await takeOrchestrationLedgerForAgent(state.uid, state.cid, actor.id);
+  const taskExpired = agentTaskBudgetExpired(item.taskBudget)
+    && ['execution_wall_timeout', 'cli_wall_timeout'].includes(result.failure?.error_code || '');
+  // A late expired actor must not interrupt a newer, unrelated hand-off to
+  // the same Agent. Use its original ledger receipt, not just the Agent id.
+  if (taskExpired && !item.handoffLedgerId) return;
+  const ledger = await takeOrchestrationLedgerForAgent(state.uid, state.cid, actor.id,
+    taskExpired ? item.handoffLedgerId : undefined,
+    taskExpired ? 'Execution wall deadline reached.' : undefined);
   if (!ledger || ledger.source_tool !== 'hand_off_to') return;
   const actorName = actor.name || actor.id;
   let agentResult: string;
@@ -5804,6 +6753,7 @@ async function _resumeCommanderAfterScheduledHandoff(
     fromActorName: actor.name,
     ledger,
     taskId: item.taskId,
+    automaticTodoTarget: item.automaticTodoTarget,
     agentResult,
     terminal: actorTerminal(result),
   });
@@ -5890,6 +6840,7 @@ async function _resumeCommanderAfterRetriedDispatch(
     fromActorName: actor.name,
     ledger,
     taskId: item.taskId,
+    automaticTodoTarget: item.automaticTodoTarget,
     agentResult,
     terminal: actorTerminal(result),
   });
@@ -5908,14 +6859,16 @@ async function runActorTurn(
   if (item.actor.kind !== 'worker') {
     state.liveDisplays ||= new Map();
     state.liveDisplays.set(item.turnId, { read: () => [{
-      id: '', from: item.actor.id, to: [USER_ID], ts: localIsoAt(turnStartedAt), text: '',
+      id: '', from: item.actor.id, to: [USER_ID], ...messageTimestamp(turnStartedAt), text: '',
       turn_id: item.turnId, source_message_id: item.msgId,
       ...(item.taskId ? { task_id: item.taskId } : {}),
     }] });
   }
   try {
     const searchTurn = item.tavilySearchTurn ||= createTavilySearchTurn(state.uid, state.cid);
-    return await withTavilySearchTurn(searchTurn, () => runActorTurnWithDisplay(state, w, item, turnStartedAt));
+    const budget = item.taskBudget ||= currentAgentTaskBudget(state.uid, state.cid) || createAgentTaskBudget(state.uid, state.cid);
+    return await withTaskInterventionOrigin({ user_id: state.uid, conversation_id: state.cid, run_id: state.taskRun?.runId },
+      () => withAgentTaskBudget(budget, () => withTavilySearchTurn(searchTurn, () => runActorTurnWithDisplay(state, w, item, turnStartedAt))));
   } finally {
     // Retain the closure after an I/O failure so a subsequent quit can retry.
     if (state.shuttingDown && state.liveDisplays?.has(item.turnId)) {
@@ -5932,17 +6885,30 @@ async function runActorTurnWithDisplay(
   turnStartedAt: number,
 ): Promise<ActorTurnResult> {
   const { uid, cid, actor } = w;
-  // Freeze before any host/module-loading await. Cancellation can finish
-  // this run and admit the next user task before model code registers a receipt.
-
-  const { agentExecutionDeadline } = await import('../../util/agent-execution-budget');
-  const executionDeadlineAt = agentExecutionDeadline(turnStartedAt);
+  const executionDeadlineAt = startAgentTaskBudget(item.taskBudget!, turnStartedAt);
+  // A queued descendant may reach admission after the original task expired.
+  // Settle it without starting either the native model or a local CLI.
+  if (Date.now() >= executionDeadlineAt) {
+    if (actor.kind !== 'worker') {
+      await enqueue({ uid, cid, fromActorId: actor.id, forceTo: [USER_ID],
+        text: `<span style="color:var(--danger)">${escapeHtmlForBubble(t('agent.execution_wall_timeout'))}</span>`,
+        failure_kind: 'model', failure_code: 'execution_wall_timeout',
+        ...(!item.resumeActiveTurn ? { execution_not_started: true as const } : {}),
+        turn_end: true, turn_id: item.turnId, source_message_id: item.msgId,
+        ...(item.orchestrationGoal !== undefined ? { orchestrationGoal: item.orchestrationGoal } : {}),
+        ...(item.orchestrationRequestHistory ? { orchestrationRequestHistory: item.orchestrationRequestHistory } : {}),
+        ...(item.taskId ? { task_id: item.taskId } : {}),
+      });
+    }
+    return { kind: 'early', terminalStatus: 'failed',
+      failure: _taskFailureDiagnostic('model', 'execution_wall_timeout', 'preflight') };
+  }
   // Freeze the conversation owner's language for the entire actor turn.
   // Reading the process-global active user's language deeper in the prompt
   // builders can select the wrong locale after an account switch or while a
   // background/nested turn is still finishing.
   const turnLanguage = resolveLanguageForUser(uid);
-  const sessionId = actorSessionId(cid, actor);
+  const sessionId = executionSessionId(cid, actor, item);
   const isCommander = actor.kind === 'commander';
   // Platform rejections of `<agent>` blocks collected during container
   // processing. After the reply persists, ONE hidden feedback turn is
@@ -5964,11 +6930,13 @@ async function runActorTurnWithDisplay(
   // consumer below (CLI cwd fallback, streamChatWithModel, etc.) without
   // re-reading the conv index per tool call.
   let turnProjectId: string | undefined;
+  let turnConversationExists = false;
   let turnConversationTitle: string | undefined;
   let turnConversationTitleUpdatedAt: number | undefined;
   try {
     const { getConversation } = await import('../chats');
     const _conv = await getConversation(uid, cid);
+    turnConversationExists = !!_conv;
     const _pid = (_conv as any)?.project_id;
     if (typeof _pid === 'string' && _pid) turnProjectId = _pid;
     const _title = String((_conv as any)?.title || '').trim();
@@ -5990,6 +6958,8 @@ async function runActorTurnWithDisplay(
     const projectsFeat = await import('../projects');
     turnProjectScope = await projectsFeat.resolveProjectScope(uid, turnProjectId);
   }
+  // A throw before resolving the task scope cannot have reached either runtime.
+  w.taskScopeResolved = true;
   let turnToolExtraRoots: string[] = [];
   let turnReturnControlProtocol = '';
   try {
@@ -6035,12 +7005,27 @@ async function runActorTurnWithDisplay(
         uid,
         cid,
         sessionId,
-        currentMsgId: item.msgId,
+        currentMsgId: item.failedTurnRetryMode === 'recover' && item.retrySourceMessageId
+          ? item.retrySourceMessageId : item.msgId,
         actorNames,
         actorId: actor.id,
+        signal: w.abortController.signal,
+        includePriorFailureContext: item.fromActorId === USER_ID && !item.failedTurnRetryMode && !item.resumeActiveTurn
+          && !item.hostTodoRun && !item.automaticTodoTarget && !item.regionItem && !item.nested,
       });
       conversationHistory = built.history;
+      if (built.priorFailureContext) messageText = `${built.priorFailureContext}\n\n${messageText}`;
       replayReferences = built.replayReferences;
+      if (turnConversationExists && actor.kind === 'agent' && item.fromActorId === COMMANDER_ID) {
+        try {
+          const file = conversationMessageReadFile(uid, cid);
+          const lookups = await withJsonlRead(file, () => _dispatchHistoryLookups(uid, cid, item.msgId));
+          if (lookups) messageText = `${messageText}\n\n${lookups}`;
+        } catch (err) {
+          // An optional lookup must not block an otherwise valid assignment.
+          log.warn('dispatch history lookup unavailable', { error: logErrorSummary(err) });
+        }
+      }
       log.debug('group actor canonical history synchronized', {
         cid,
         actor: actor.id,
@@ -6067,7 +7052,8 @@ async function runActorTurnWithDisplay(
   // bounds those bytes independently for each concrete model candidate; every
   // image remains listed by path so a lower-limit fallback can load deferred
   // images with read_file instead of silently losing them.
-  let turnImages: Array<{ data: string; mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' }> = [];
+  let turnImages: Array<{ data: string; mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' }> =
+    item.regionImage ? [{ data: item.regionImage, mediaType: 'image/png' }] : [];
   let turnAttachmentMetadata = {
     hasAttachments: !!(item.attachments && item.attachments.length),
     attachmentTypes: [] as string[],
@@ -6260,6 +7246,7 @@ async function runActorTurnWithDisplay(
       w,
       item.llmPayload,
       item.msgId,
+      item.explicitUserText ?? '',
       item.references,
       item.attachments,
       turnProjectId,
@@ -6283,7 +7270,13 @@ async function runActorTurnWithDisplay(
     // inherit the named Agent's user-facing interaction protocols.
     const { prompts } = await import('../../prompts/loader');
     systemPrompt = composeChatPrompt({
-      main: prompts.load('chat_worker', { working_dir: workingDir }),
+      main: prompts.load('chat_worker', {
+        working_dir: workingDir,
+        workspace_scope: workspaceScopePrompt(
+          prompts,
+          await conversationWorkspaceRootForPrompt(uid, cid, turnProjectId, workingDir),
+        ),
+      }),
       languageDirective: buildLanguageDirective(turnLanguage),
       runtimeDatetimeBlock: buildRuntimeDatetimeBlock(),
     });
@@ -6327,6 +7320,10 @@ async function runActorTurnWithDisplay(
     actorInteractive = agent.interactive === true;
     if (agentsFeat.isCliAgent(agent)) {
       cliAgent = agent;
+      if (!item.nested && !item.regionItem && !state.shuttingDown) {
+        w.currentCliTurnAcceptsQueuedSends = true;
+        trackBackgroundWrite(state, emitStateChanged(state), `cli queued sends state actor=${actor.id}`);
+      }
       systemPrompt = ''; // unused on CLI path
     } else {
       // Runtime resolution is the source of truth for active-turn ingress.
@@ -6336,9 +7333,15 @@ async function runActorTurnWithDisplay(
       // their original dispatch/result ownership stays with the scheduler.
       // Hand-offs use the same ingress without changing their task/floor
       // ownership; only explicitly promoted user messages enter this run.
-      w.currentTurnSteerable = !item.nested;
+      w.currentTurnSteerable = !item.nested && !item.regionItem;
       if (!item.nested) await emitStateChanged(state);
-      systemPrompt = await buildAgentInGroupSystemPrompt(uid, agent, workingDir, turnLanguage);
+      systemPrompt = await buildAgentInGroupSystemPrompt(
+        uid,
+        agent,
+        workingDir,
+        turnLanguage,
+        await conversationWorkspaceRootForPrompt(uid, cid, turnProjectId, workingDir),
+      );
       // skill_list supplies default shared dependencies; owned private Skills
       // are added by the registry/runtime. It is not an authorization boundary:
       // other shared Skills, including undeclared builtins, remain search-only.
@@ -6467,12 +7470,15 @@ async function runActorTurnWithDisplay(
     (await partitionImageStudioLayeredOutputs(uid, cid,
       imageStudioNativePngDelivery ? paths.filter(file => imageStudioNativePngDelivery.permits(file)) : paths,
       workspace)).eligible;
-  const onOutputsPublished = async (absPaths: string[], nativeObservedVersions?: ReadonlyMap<string, string>): Promise<string[]> => {
+  const onOutputsPublished = async (absPaths: string[], options?: {
+    hadRequestedPaths?: true;
+    nativeObservedVersions?: ReadonlyMap<string, string>;
+  }): Promise<string[]> => {
     const accepted: string[] = [];
     const observedVersions = new Map<string, string>();
     for (const raw of absPaths) {
       const absPath = path.resolve(raw);
-      const nativeVersion = nativeObservedVersions?.get(absPath);
+      const nativeVersion = options?.nativeObservedVersions?.get(absPath);
       if (turnProduced.has(absPath)) {
         if (!isExistingProducedFile(absPath)) continue;
         if (nativeVersion !== undefined) {
@@ -6487,11 +7493,13 @@ async function runActorTurnWithDisplay(
       }
       accepted.push(absPath);
     }
-    // This is a resource-display selector, not a task-result validator. Each
-    // call replaces the prior selection with its eligible subset, including
-    // an empty subset, without changing the model's text or turn status.
+    // An all-rejected declaration keeps the previous selection and its version
+    // evidence. A first rejection still suppresses heuristic output selection.
     const eligible = imageStudioDelivery
       ? currentPublishedFiles(await eligibleImageStudioPaths(accepted, imageStudioDelivery), observedVersions) : accepted;
+    if (eligible.length === 0 && (absPaths.length > 0 || options?.hadRequestedPaths) && outputsPublicationDeclared) {
+      return [];
+    }
     outputsPublicationDeclared = true;
     turnPublished.clear();
     publishedObservedVersions.clear();
@@ -6590,6 +7598,7 @@ async function runActorTurnWithDisplay(
     });
   };
   let finalText = '';
+  let hasStoppedModelSummary = false;
   let continueAfterProjectBinding: ((message: string) => Promise<string | undefined>) | undefined;
   let projectBindingContinuationHandled = false;
   // Mirror of every text delta we forwarded to the renderer this turn. It is
@@ -6602,11 +7611,11 @@ async function runActorTurnWithDisplay(
   const nativeDisplaySegments: GroupMessage[] = [];
   if (actor.kind !== 'worker') {
     state.liveDisplays ||= new Map();
-    state.liveDisplays.set(item.turnId, { read: () => [
+    state.liveDisplays.set(item.turnId, { ...state.liveDisplays.get(item.turnId), read: () => [
       ...nativeDisplaySegments,
       {
         id: '', from: actor.id, to: [USER_ID],
-        ts: localIsoAt(turnStartedAt), turn_id: item.turnId, seg: segState.seg,
+        ...messageTimestamp(turnStartedAt), turn_id: item.turnId, seg: segState.seg,
         source_message_id: item.msgId,
         text: cliAgent ? cliDisplayText : streamingText.slice(segState.segStart),
         ...(cliDisplayPending || (cliAgent?.runtime?.kind === 'cli' && cliAgent.runtime.cli === 'claude')
@@ -6618,13 +7627,15 @@ async function runActorTurnWithDisplay(
     ] });
   }
   let errText: string | null = null;
-  // Shown beside errText to the user only; see TurnFinishedEvent.errDetail.
+  // Kept out of the canonical message and projected into the desktop display.
   let errDetail: string | undefined;
+  let providerResponse = false;
   let aborted = false;
   let turnFailureKind: GroupMessageFailureKind | undefined;
   let turnFailureCode = '';
   let turnFailurePhase: TaskFailurePhase | undefined;
   let turnFailureRetryExhausted = false;
+  let preflightRejected = false;
   const markTurnFailure = (
     kind: GroupMessageFailureKind,
     code: string,
@@ -6640,40 +7651,34 @@ async function runActorTurnWithDisplay(
     turnFailureRetryExhausted = retryExhausted === true;
   };
   let agentRunTimingData: Record<string, unknown> | undefined;
-  // Wire the commander segment flush now that `streamingText` exists. Called
-  // from a visible-dispatch tool BEFORE the dispatched agent runs, so the
-  // commander's reasoning since the last flush is persisted as its own `seg`
-  // bubble (ts < the agent's), and the post-handback synthesis becomes the next
-  // segment. With neither text nor public commentary there is no bubble, but
-  // the text cursor advances so later synthesis cannot replay it. `forceTo:[user]` keeps the segment
-  // from re-dispatching agents named in the prose.
+  // Save the Commander's visible reply and selected deliverables before a
+  // dispatched Agent runs. Each dispatch also advances the live segment so
+  // any subsequent synthesis appears below the Agent's reply.
   const flushCommanderSegment = async () => {
-    const text = streamingText.slice(segState.segStart).trim();
-    segState.segStart = streamingText.length;
+    const textEnd = streamingText.length;
+    const text = streamingText.slice(segState.segStart, textEnd).trim();
     const hasCommentary = processItems.slice(segState.processStart).some((item) =>
       item.type === 'progress' && item.text.trim()
       && item.event?.stream === 'assistant'
       && (item.event.data as { phase?: unknown } | undefined)?.phase === 'commentary');
-    if (!text && !hasCommentary) {
-      // Nothing to persist, but the dispatch boundary still ends this segment.
-      // Advancing the index is what puts the post-handback synthesis in a NEW
-      // segment, so the renderer opens it as a fresh row below the dispatched
-      // agent replies instead of reusing the row this turn opened above them.
-      // Every boundary advances, including a later dispatch in the same turn
-      // that also had no intervening prose.
-      //
-      // Advancing is what gives the post-handback synthesis its own identity;
-      // the boundary event below is what retires the row this turn already
-      // opened. Both are needed: the index cannot remove an existing row, and
-      // the event cannot name the next segment.
+    // Workspace files may be inputs for the next Agent. Only a valid file
+    // from an explicit publication can make a silent segment user-visible.
+    const hasExplicitSegmentOutputs = outputsPublicationDeclared;
+    const segmentObservedVersions = new Map(publishedObservedVersions);
+    let segDeliverables = hasExplicitSegmentOutputs
+      ? currentPublishedFiles(existingProducedFiles(turnPublished), segmentObservedVersions)
+      : [];
+    const segFinalizable = filesEligibleForFinalization(segDeliverables);
+    if (segFinalizable.length) {
+      await finalizeVisibleProducedFiles(segFinalizable, 'group_chat.segment_final');
+      segDeliverables = currentPublishedFiles(existingProducedFiles(segDeliverables), segmentObservedVersions);
+    }
+    if (!text && !hasCommentary && !segDeliverables.length) {
+      segState.segStart = textEnd;
       segState.seg += 1;
       segState.segmentStartedAt = Date.now();
-      // The renderer cannot infer this moment on its own. Its live Commander row
-      // for this turn was opened by the dispatch tool's own process events, and
-      // nothing in the event stream afterwards says "that row is orchestration
-      // bookkeeping, not an answer". Announce the boundary so it can drop the
-      // row; anything Commander already persisted carries a message id and is
-      // never affected.
+      // Retire the renderer's live orchestration row and leave its process
+      // trail for the next persisted message.
       emit(state, {
         type: 'segment_boundary',
         cid,
@@ -6691,7 +7696,11 @@ async function runActorTurnWithDisplay(
       undefined,
       { phase: 'segment_end', segmentIndex: segIndex },
     );
-    appendProcessItem(processItems, segmentRuntime);
+    // The closing receipt belongs to this saved segment. Keep the shared
+    // process trail available for another attempt if the message write fails.
+    const processEnd = processItems.length;
+    const segProcessItems = processItems.slice(segState.processStart, processEnd);
+    appendProcessItem(segProcessItems, segmentRuntime);
     emit(state, {
       type: 'process',
       cid,
@@ -6701,59 +7710,33 @@ async function runActorTurnWithDisplay(
       // not to the next segment `segState.seg` advances to below.
       seg: segIndex,
       data: { type: 'event', event: segmentRuntime.event },
-    }, processItems);
-    // A visible segment owns the process trail accumulated while that segment
-    // was streaming. Snapshot it before enqueue and advance the cursor only
-    // after the write succeeds. Keeping one whole-turn process array and
-    // attaching it again to the terminal tail is what made pre-dispatch tool
-    // calls reappear in a second commander bubble (and on history reload).
-    const processEnd = processItems.length;
-    const segProcessItems = processItems.slice(segState.processStart, processEnd);
+    }, segProcessItems);
+    const segCandidates = hasExplicitSegmentOutputs ? existingProducedFiles(turnProduced) : [];
+    await enqueue({
+      uid, cid, fromActorId: actor.id, text,
+      replyMediaBaseDir: workingDir,
+      forceTo: [USER_ID], turn_id: item.turnId, seg: segIndex,
+      process: segProcessItems,
+      ...(segDeliverables.length ? { produced: segDeliverables } : {}),
+    });
+    segState.segStart = textEnd;
     segState.seg += 1;
     segState.flushedAny = true;
-    // A dispatch boundary is not necessarily a delivery boundary: files made
-    // before dispatch are often inputs for the next worker (shots -> video,
-    // HTML -> PDF, etc.). Only an explicit publish_outputs declaration may
-    // close/finalize files here. Otherwise keep all candidates registered so
-    // the end-of-turn selector can see the complete production chain.
-    const segCandidates = existingProducedFiles(turnProduced);
-    const hasExplicitSegmentOutputs = outputsPublicationDeclared;
-    const segmentObservedVersions = new Map(publishedObservedVersions);
-    const segDeliveryCandidates = hasExplicitSegmentOutputs
-      ? Array.from(new Set([...segCandidates, ...currentPublishedFiles(existingProducedFiles(turnPublished), segmentObservedVersions)])) : [];
-    const segProduced = hasExplicitSegmentOutputs
-      ? selectVisibleProducedFiles(imageStudioDelivery ? await eligibleImageStudioPaths(segDeliveryCandidates, imageStudioDelivery) : segDeliveryCandidates, turnPublished)
-      : [];
-    const visibleText = imageStudioDeliveryText(text);
-    const segFinalizable = filesEligibleForFinalization(segProduced);
+    segState.processStart = processEnd;
     if (hasExplicitSegmentOutputs) {
-      // The explicit declaration is the complete output set for this closed
-      // phase. Drain both final and supporting candidates; later writes start
-      // a fresh phase and can safely reuse the same paths.
-      for (const p of segCandidates) turnProduced.delete(p);
+      // Close this publication only after its message has been saved. Later
+      // writes start a fresh phase and can safely reuse the same paths.
+      for (const p of segCandidates) {
+        turnProduced.delete(p);
+        finalizationVersions.delete(p);
+      }
       turnPublished.clear();
       publishedObservedVersions.clear();
       turnShellCandidates.clear();
       outputsPublicationDeclared = false;
     }
-    await finalizeVisibleProducedFiles(
-      segFinalizable,
-      'group_chat.segment_final',
-    );
-    if (hasExplicitSegmentOutputs) {
-      for (const p of segCandidates) finalizationVersions.delete(p);
-    }
-    const segDeliverables = currentPublishedFiles(segProduced, segmentObservedVersions);
-    await enqueue({
-      uid, cid, fromActorId: actor.id, text: visibleText,
-      replyMediaBaseDir: workingDir,
-      forceTo: [USER_ID], turn_id: item.turnId, seg: segIndex,
-      ...(segProcessItems.length ? { process: segProcessItems } : {}),
-      ...(segDeliverables.length ? { produced: segDeliverables } : {}),
-    });
-    segState.processStart = processEnd;
     await registerFinalOutputResources(segDeliverables);
-    // Finalizing the narrated segment consumes its live placeholder. Without
+    // Saving the visible segment consumes its live placeholder. Without
     // an explicit boundary here, a replayed process event can immediately
     // recreate that placeholder before the dispatch tool either resumes
     // Commander (`dispatch_to`) or ends the turn (`hand_off_to`).
@@ -6833,24 +7816,16 @@ async function runActorTurnWithDisplay(
     // conventions and don't need that scoping. Override here:
     const userWorkspace = await import('../user_workspace');
     const wsRoot = userWorkspace.getWorkspacePath(uid, turnProjectId, cid);
-    // Coding agents initialise the per-conversation
-    // `coding_project_dir` from the agent detail page's project-dir
-    // setting. Missing setting = effective workspace. Once a
-    // conversation has a dir, later turns keep using it; the agent can
-    // still ask the user to switch through the standard directory form.
-    // Non-coding CLIs always use the workspace. A frozen coding cwd that
-    // disappears must never silently fall back to another workspace: that
-    // could make a later turn edit the wrong project. Retain the selection
-    // and session binding, block this dispatch, and let restoration or an
-    // explicit directory-form submission recover the same conversation.
+    // Capture the directory once for this dispatch. A conversation follows
+    // its first coding Agent's setting until the user selects a folder in
+    // the conversation. Validate the selected path before launching the CLI.
     let cliWorkingDir = wsRoot;
     let projectDirectoryIssue: ReturnType<typeof inspectCodingDirectory> | undefined;
     if (!appConversationOwner(cid) && agentsFeat.cliIsCodingAgent(cliAgent.runtime?.kind === 'cli' ? cliAgent.runtime.cli : '')) {
-      const dirInfo = agentsFeat.getCliProjectDirInfoForAgent(uid, cliAgent, turnProjectId);
-      cliWorkingDir = dirInfo.effective_path;
-      await _initializeCodingProjectDir(uid, cid, dirInfo);
-      const st = await import('./state');
-      const stateFile = await st.readState(uid, cid);
+      const stateFile = await resolveCodingProjectDir(uid, cid, cliAgent.agent_id, ownerId => {
+        const customPath = agentsFeat.getConfiguredAgentCliProjectDir(uid, ownerId);
+        return { directory: customPath ?? wsRoot, explicit: customPath !== undefined };
+      });
       const projDir = stateFile.coding_project_dir;
       if (projDir) {
         projectDirectoryIssue = inspectCodingDirectory(projDir);
@@ -6869,11 +7844,9 @@ async function runActorTurnWithDisplay(
       ? undefined
       : cliWorkingDir;
     try {
-      const historyBoundaryId = item.failedTurnRetryMode === 'restart' && item.retrySourceMessageId
-        ? item.retrySourceMessageId
-        : item.msgId;
+      const historyBoundaryId = _cliHistoryBoundaryId(item);
       const cliSessions = await import('../local_agents/sessions');
-      const storedBinding = await cliSessions.getBinding(
+      const storedBinding = item.failedTurnRetryMode === 'recover' ? null : await cliSessions.getBinding(
         uid, cid, actor.id, cliAgent.runtime?.kind === 'cli' ? cliAgent.runtime.cli : '',
       );
       let canonicalRows: GroupMessage[];
@@ -6919,7 +7892,7 @@ async function runActorTurnWithDisplay(
             // the next actor immediately after runActorTurn returns.
             if (w.currentTurnId !== item.turnId || !w.running) return;
             w.currentTurnIngress = ingress;
-            w.currentTurnSteerable = !!ingress;
+            w.currentTurnSteerable = !!ingress && !item.regionItem;
             w.currentTurnSteerOptions = ingress ? {
               onSkillAdvertised: (id, system) => skillBuffer.recordAdvertised(id, system),
               connectorTools: {
@@ -6937,7 +7910,7 @@ async function runActorTurnWithDisplay(
           },
         } : {}),
         onNativeMessage: (text, meta) => {
-          const message = classifyNativeCommentary({
+          const message = classifyNativeSegment({
             id: genId12(),
             // A native message is flushed only when the NEXT one starts, so
             // stamping the write time would date every earlier message at the
@@ -6945,12 +7918,12 @@ async function runActorTurnWithDisplay(
             // tool loop would show the time that loop ended). Stamp the moment
             // its first token arrived instead; the transcript then keeps the
             // order and spacing the user watched.
-            ts: meta && meta.startedAtMs > 0 ? localIsoAt(meta.startedAtMs) : nowIso(),
+            ...messageTimestamp(meta && meta.startedAtMs > 0 ? meta.startedAtMs : undefined),
             from: actor.id, to: [USER_ID],
             turn_id: item.turnId, seg: segState.seg, text,
             source_message_id: item.msgId,
             process: processItems.slice(segState.processStart),
-          });
+          }, meta?.answered === true);
           nativeDisplaySegments.push(message);
           cliDisplayText = '';
           segState.seg += 1;
@@ -6958,7 +7931,8 @@ async function runActorTurnWithDisplay(
           // Announce the authoritative classification before the next token.
           // Durable message publication still waits for its serialized write.
           emit(state, { type: 'process', cid, actor: actor.id, turn_id: item.turnId,
-            seg: message.seg, data: { type: 'native-message-finalized', text, phase: 'commentary' } });
+            seg: message.seg, data: { type: 'native-message-finalized', text,
+              phase: message.display_phase === 'final_answer' ? 'final_answer' : 'commentary' } });
           // Capture identity synchronously before the next delta, then serialize
           // storage. This is a message boundary, not a tool/publication boundary.
           cliMessageWrites = cliMessageWrites.then(async () => {
@@ -7031,7 +8005,9 @@ async function runActorTurnWithDisplay(
         if (version !== undefined && (!cliOut.published?.includes(p) || version !== readProducedFileVersion(p))) continue;
         await onFileWritten(p, version !== undefined ? { observed: true } : undefined);
       }
-      if (cliOut.published !== undefined) await onOutputsPublished(cliOut.published, cliOut.observedOutputs);
+      if (cliOut.published !== undefined) {
+        await onOutputsPublished(cliOut.published, { nativeObservedVersions: cliOut.observedOutputs });
+      }
       finalText = cliOut.text;
       streamingText = cliOut.text;
       cliCommanderHandoff = cliOut.commanderHandoff || null;
@@ -7049,12 +8025,15 @@ async function runActorTurnWithDisplay(
         if (item.fromActorId === USER_ID && _lastReplyFailed(canonicalRows, actor.id)) {
           errText = `${errText} ${t('cli_agent.repeated_failure_hint', { name: cliAgent.name || actor.id })}`;
         }
+        preflightRejected = cliOut.executionNotStarted === true
+          || (cliOut.failureKind === 'dependency' && cliOut.failurePhase === 'preflight');
         markTurnFailure(cliOut.failureKind || 'runtime', cliOut.failureCode || 'cli_failed', cliOut.failurePhase);
       }
       if (cliOut.aborted) aborted = true;
     } catch (err) {
       errText = (err as Error).message || String(err);
       errDetail = undefined;
+      providerResponse = false;
       aborted = !!w.abortController?.signal.aborted;
       if (!aborted) markTurnFailure('runtime', 'cli_exception');
       log.warn('cli stream threw', {
@@ -7063,6 +8042,7 @@ async function runActorTurnWithDisplay(
         error: logErrorRef(err),
       });
     } finally {
+      w.currentCliTurnAcceptsQueuedSends = false;
       w.abortController = null;
       await emitStateChanged(state);
     }
@@ -7080,9 +8060,13 @@ async function runActorTurnWithDisplay(
     const remainingToolLoops = () => actorMaxToolLoops == null ? undefined : actorMaxToolLoops
       - (typeof agentRunTimingData?.tool_loops === 'number' ? agentRunTimingData.tool_loops : 0);
     const runModelAttempt = async (channelAttempt: number, projectBindingReceipt?: string): Promise<void> => {
+    let receivedFinalText = false;
+    let receivedStopReceipt = false;
     try {
       const maxToolLoops = projectBindingReceipt ? remainingToolLoops() : actorMaxToolLoops;
+      preflightRejected = false;
       for await (const ev of streamChatWithModel({
+        retryLocalCooldown: item.failedTurnRetryMode === 'resume' || item.failedTurnRetryMode === 'restart',
         userId: uid,
         message: projectBindingReceipt ?? messageText,
         currentUserMessage,
@@ -7099,8 +8083,10 @@ async function runActorTurnWithDisplay(
         ...(turnConversationTitleUpdatedAt ? { conversationTitleUpdatedAt: turnConversationTitleUpdatedAt } : {}),
         turnId: item.turnId,
         historyBoundaryMessageId: item.msgId,
+        predecessorHistoryRecords: item.predecessorHistoryRecords,
         outputDelivery: item.outputDelivery || 'final',
         ...(item.hostTodoRun ? { hostTodoRun: true } : {}),
+        ...(item.automaticTodoTarget ? { automaticTodoTarget: item.automaticTodoTarget } : {}),
         // A channel retry continues the SAME persisted turn: without resume
         // the second runner run would double-commit the turn's user message.
         ...(item.resumeActiveTurn || channelAttempt > 0 ? { resumeActiveTurn: true } : {}),
@@ -7174,6 +8160,7 @@ async function runActorTurnWithDisplay(
         ...(!projectBindingReceipt && turnImages.length ? { images: turnImages } : {}),
         ...(!projectBindingReceipt && turnHistoryResources.length ? { historyResources: turnHistoryResources } : {}),
         attachmentMetadata: turnAttachmentMetadata,
+        ...(item.regionItem ? { requireImageInput: true } : {}),
         ...(extraTools.length ? { extraTools } : {}),
         ...(skillList !== undefined ? { skillList } : {}),
         ...(toolList !== undefined ? { toolList } : {}),
@@ -7186,6 +8173,7 @@ async function runActorTurnWithDisplay(
       // Stream events → process channel.
       if (ev.type === 'final') {
         finalText = ev.text || '';
+        receivedFinalText = !!finalText.trim();
       } else if (ev.type === 'commentary-finalized') {
         const text = ev.text || '';
         // The draft was already visible. Move only this round's suffix into
@@ -7236,8 +8224,10 @@ async function runActorTurnWithDisplay(
         // failure bubble vs treating 'empty response' as a tool-only turn.
         errText = ev.text || 'unknown error';
         errDetail = ev.detail;
+        providerResponse = ev.providerResponse === true;
         aborted = !!(ev as { aborted?: boolean }).aborted;
         if (!aborted) {
+          preflightRejected = channelAttempt === 0 && ev.failureKind === 'config' && ev.failurePhase === 'preflight';
           markTurnFailure(
             ev.failureKind || 'model',
             ev.failureCode || 'model_stream_error',
@@ -7251,6 +8241,7 @@ async function runActorTurnWithDisplay(
         agentRunTimingData = inner && typeof inner === 'object'
           ? inner as Record<string, unknown>
           : undefined;
+        receivedStopReceipt = !!hostStopReason(agentRunTimingData);
       } else if (ev.type !== 'done') {
         activityEvents += 1;
         void touchActivity(uid, cid);
@@ -7289,10 +8280,12 @@ async function runActorTurnWithDisplay(
   } catch (err) {
     errText = (err as Error).message || String(err);
     errDetail = undefined;
+    providerResponse = false;
     aborted = !!w.abortController?.signal.aborted;
     if (!aborted) markTurnFailure('model', 'model_stream_exception');
     log.warn('stream threw', { cid, actor: actor.id, error: logErrorRef(err) });
   } finally {
+    hasStoppedModelSummary = receivedStopReceipt && receivedFinalText;
     // The event-mapper emits `error` (no `final`) on abort. Carry the streamed
     // text into settlement so the executor knows the turn was visible and any
     // complete structured side effects can still be extracted; the abort
@@ -7367,6 +8360,7 @@ async function runActorTurnWithDisplay(
       }
       errText = null;
       errDetail = undefined;
+      providerResponse = false;
       turnFailureKind = undefined;
       turnFailureCode = '';
       turnFailurePhase = undefined;
@@ -7392,7 +8386,7 @@ async function runActorTurnWithDisplay(
       finalText = '';
       const controller = new AbortController();
       w.abortController = controller;
-      w.currentTurnSteerable = !item.nested;
+      w.currentTurnSteerable = !item.nested && !item.regionItem;
       await emitStateChanged(state);
       if (stopped() || controller.signal.aborted) {
         aborted = true;
@@ -7438,9 +8432,11 @@ async function runActorTurnWithDisplay(
     agentResult: string;
     handbackReason?: HandbackReason | 'legacy_unspecified';
   } | null = null;
-  let directHandbackAfterTurn: {
+  let implicitHandbackAfterTurn: {
     agentResult: string;
     userGoal: string;
+    messageId: string;
+    dispatchEpoch: number;
   } | null = null;
   /** An explicit handback in this turn returned the floor to Commander. */
   let handbackReleasedFloor = false;
@@ -7484,6 +8480,7 @@ async function runActorTurnWithDisplay(
   // Host-owned billing facts must survive a model reply with no words.
   const hostHasWordsOfItsOwn = () => !errText && !aborted
     && _ownKeyGenerationCount(processItems) + ownAccountFiles.size > 0;
+  const handbackEpoch = state.abortEpoch;
   if (actor.kind === 'agent' && (workingText || cliCommanderHandoff || hostHasWordsOfItsOwn())) {
     // Parse both control blocks before changing floor / ledger state. A malformed
     // reply containing both is treated as a form pause: the user must be able to
@@ -7573,6 +8570,9 @@ async function runActorTurnWithDisplay(
           // submission itself rather than on a matching ledger: if the ledger no
           // longer matches there is no orchestration to resume, and a fallback
           // wake would be the very extra turn this guard exists to prevent.
+          const origin = !ledger && !submittedForm && !w.stopRequested && state.abortEpoch === handbackEpoch
+            && (bridgeHandoff || hb.reason === 'capability_boundary')
+            ? _claimAgentHandbackOrigin(state, item) : undefined;
           if (ledger) {
             if (cur === actor.id && (!_userOwnsFloor(floorState) || !!bridgeHandoff || !!hb.reason)
               && (item.floorRevision === undefined || item.floorRevision === (floorState.active_recipient_revision || 0))) {
@@ -7586,26 +8586,20 @@ async function runActorTurnWithDisplay(
                 ? 'capability_boundary'
                 : hb.reason || 'legacy_unspecified',
             };
-          } else if (
-            (bridgeHandoff || hb.reason === 'capability_boundary')
-            && !submittedForm
-            && !errText
-            && !aborted
-            && _claimDirectAgentHandbackOrigin(state, item)
-          ) {
-            // Direct handback is deliberately one hop only. Commander-originated
-            // and nested agent turns can return a normal tool result, but cannot
-            // enqueue another commander turn and form an automatic routing loop.
-            // A recognized capability transfer returns the reply target too.
+          } else if (origin) {
+            // A direct request or its initial terminal delegation can return
+            // once. A subsequent Commander continuation cannot grant this hop.
             // A later user choice still wins through the captured revision.
             if (cur === actor.id && (!_userOwnsFloor(floorState) || !!bridgeHandoff || !!hb.reason)
               && (item.floorRevision === undefined || item.floorRevision === (floorState.active_recipient_revision || 0))) {
               await setActiveRecipient(uid, cid, COMMANDER_ID, undefined, floorState.active_recipient_revision || 0);
               handbackReleasedFloor = true;
             }
-            directHandbackAfterTurn = {
+            implicitHandbackAfterTurn = {
               agentResult: handbackResult,
               userGoal: _orchestrationGoal(item, item.llmPayload),
+              messageId: origin,
+              dispatchEpoch: handbackEpoch,
             };
           } else if (
             hb.handback
@@ -8105,7 +9099,7 @@ async function runActorTurnWithDisplay(
   });
   const finalDeliveryCandidates = outputsPublicationDeclared
     ? Array.from(new Set([...turnFinalCandidates, ...currentPublishedFiles(existingProducedFiles(turnPublished), publishedObservedVersions)])) : turnFinalCandidates;
-  const produced = selectVisibleProducedFiles(
+  const { files: produced, primary: primaryProduced } = selectProducedFilePresentation(
     imageStudioDelivery ? await eligibleImageStudioPaths(finalDeliveryCandidates, imageStudioDelivery) : finalDeliveryCandidates,
     outputsPublicationDeclared ? turnPublished : undefined,
   );
@@ -8122,7 +9116,10 @@ async function runActorTurnWithDisplay(
   // Explaining a pending form is not a submission or completion of its task.
   const pendingFormWait = !!item.pendingFormId && !explicitHandback;
   const isNonFinalStage = pendingFormWait || item.outputDelivery === 'process' || planInteraction === 'open' || !!form || runtimeWaitingForInput;
-  const visibleProduced = isNonFinalStage && !outputsPublicationDeclared ? [] : produced;
+  const incompleteTurn = aborted || !!errText || !!turnFailureKind || runtimeStopped;
+  const visibleProduced = isNonFinalStage && !outputsPublicationDeclared
+    ? []
+    : incompleteTurn ? primaryProduced : produced;
   if (imageStudioNativePngDelivery && !isNonFinalStage && !aborted && !errText && !turnFailureKind
       && !visibleProduced.some(file => imageStudioNativePngDelivery.isVerified(file))) {
     turnFailureKind = 'operation';
@@ -8136,14 +9133,14 @@ async function runActorTurnWithDisplay(
   // Give the failure formatter only the text not already saved before dispatch.
   const failedSegment = segState.flushedAny && !aborted && !!(errText || turnFailureKind);
   const turnReplyText = failedSegment ? streamingText.slice(segState.segStart) : workingText;
-  const commanderResuming = Boolean(resumeAfterHandback || directHandbackAfterTurn);
+  const commanderResuming = Boolean(resumeAfterHandback || implicitHandbackAfterTurn);
   let outcome: planExecutor.TurnOutcome = { kind: 'silent' };
   try {
     outcome = await planExecutor.onTurnFinished(uid, cid, {
       actor: { id: actor.id, kind: actor.kind === 'commander' ? 'commander' : 'agent' },
       finalText: turnReplyText,
       errText,
-      ...(errText && errDetail ? { errDetail } : {}),
+      ...(errText && providerResponse ? { providerResponse: true } : {}),
       aborted,
       ...(turnFailureKind ? { failureKind: turnFailureKind } : {}),
       ...(turnFailureCode ? { failureCode: turnFailureCode } : {}),
@@ -8237,12 +9234,14 @@ async function runActorTurnWithDisplay(
 
   // Commander loop bubbles: when this turn was split at visible-dispatch
   // boundaries, the pre-dispatch reasoning is already persisted as its own
-  // `seg` bubbles. The end-of-turn message must carry ONLY the final segment
-  // (text streamed since the last flush) — else reload duplicates earlier
-  // segments. An empty tail with no other output can be silent. A failed
-  // segment already contains its formatted error and must survive that check.
+  // `seg` bubbles. Save only the final segment so reload does not duplicate
+  // earlier segments. A runtime-stop summary arrives as a separate final
+  // response, outside the streamed text cursor. Failed segments keep their
+  // formatted error.
   if (segState.flushedAny && !failedSegment && outcome.kind === 'persist') {
-    const tail = streamingText.slice(segState.segStart);
+    const tail = hasStoppedModelSummary && !aborted && !terminalHandoffCompleted
+      ? outcome.text
+      : streamingText.slice(segState.segStart);
     const tailProcessItems = processItems.slice(segState.processStart);
     const hasSide = !!(
       outcome.form
@@ -8345,7 +9344,9 @@ async function runActorTurnWithDisplay(
   let persistedMsg: GroupMessage | null = null;
   if (outcome.kind === 'persist') {
     const reviewGateOpen = !!outcome.form || planInteraction === 'open' || runtimeWaitingForInput;
-    const selectedForFinalization = filesEligibleForFinalization(outcome.produced || []);
+    const primaryPaths = new Set(primaryProduced);
+    const selectedForFinalization = filesEligibleForFinalization((outcome.produced || [])
+      .filter(file => primaryPaths.has(file)));
     const filesToFinalize = reviewGateOpen
       ? selectedForFinalization.filter(isReviewFinalizableVideo)
       : selectedForFinalization;
@@ -8374,11 +9375,13 @@ async function runActorTurnWithDisplay(
       fromActorId: actor.id,
       replyMediaBaseDir,
       text: imageStudioDeliveryText(deliveryNotice ? `${outcome.text}\n\n${deliveryNotice}` : outcome.text),
+      ...(!aborted && errText && errDetail && outcome.failureKind ? { providerErrorDetail: errDetail } : {}),
       // An abort settlement belongs to the user only. Process commentary or
       // status text must not enqueue fresh agent/commander work after Stop.
       ...(aborted ? { forceTo: [USER_ID] } : {}),
       ...(outcome.failureKind ? { failure_kind: outcome.failureKind } : {}),
       ...(outcome.failureCode ? { failure_code: outcome.failureCode } : {}),
+      ...(outcome.failureKind && preflightRejected && !item.resumeActiveTurn ? { execution_not_started: true as const } : {}),
       ...(outcome.form ? { form: outcome.form } : {}),
       ...(outcome.produced && outcome.produced.length ? { produced: outcome.produced } : {}),
       // Counted over the whole turn, not just this bubble's tail: the user is
@@ -8413,6 +9416,7 @@ async function runActorTurnWithDisplay(
         ? { display_phase: 'final_answer' as const } : {}),
       turn_id: item.turnId,
       source_message_id: item.msgId,
+      ...(item.regionItem ? { regionItem: { ...item.regionItem, status: actorRunStatus === 'success' ? 'completed' as const : 'failed' as const } } : {}),
       ...(item.orchestrationGoal !== undefined ? { orchestrationGoal: item.orchestrationGoal } : {}),
             ...(item.orchestrationRequestHistory ? { orchestrationRequestHistory: item.orchestrationRequestHistory } : {}),
       // The parsed prose marker must survive visible-reply classification;
@@ -8452,6 +9456,7 @@ async function runActorTurnWithDisplay(
   if (retryableAgentMutationRejections.length
       && isCommander
       && !aborted
+      && !agentTaskBudgetExpired(item.taskBudget)
       && !projectBindingContinuationHandled
       && !item.llmPayload.includes(AGENT_MUTATION_FEEDBACK_TAG)) {
     try {
@@ -8463,6 +9468,7 @@ async function runActorTurnWithDisplay(
         model_text: _buildAgentMutationFeedbackModelText(retryableAgentMutationRejections),
         forceTo: [COMMANDER_ID],
         dispatch: true,
+        automaticTodoTarget: item.automaticTodoTarget,
       });
     } catch (err) {
       log.warn(`agent-mutation feedback enqueue failed cid=${cid}: ${(err as Error).message}`);
@@ -8533,6 +9539,7 @@ async function runActorTurnWithDisplay(
       fromActorName: actor.name,
       ledger: resumeAfterHandback.ledger,
       taskId: item.taskId,
+      automaticTodoTarget: item.automaticTodoTarget,
       agentResult: resumeAfterHandback.agentResult,
       handbackReason: resumeAfterHandback.handbackReason,
     });
@@ -8544,6 +9551,7 @@ async function runActorTurnWithDisplay(
       fromActorName: actor.name,
       ledger: resumeAfterForm.ledger,
       taskId: item.taskId,
+      automaticTodoTarget: item.automaticTodoTarget,
       agentResult: actorRunStatus === 'stopped'
         ? buildWorkerResultPayload(actor.name || actor.id, resumeAfterForm.agentResult, turnFinalCandidates, undefined, undefined,
           { status: 'stopped', ...(stopReason ? { stop_reason: stopReason } : {}) })
@@ -8552,15 +9560,16 @@ async function runActorTurnWithDisplay(
       ...(actorRunStatus === 'stopped' ? { terminal: { status: 'stopped' as const, ...(stopReason ? { stop_reason: stopReason } : {}) } } : {}),
     });
   }
-  if (directHandbackAfterTurn && actor.kind === 'agent') {
-    await _enqueueCommanderFromDirectAgentHandback({
+  if (implicitHandbackAfterTurn && actor.kind === 'agent' && !aborted && !w.stopRequested
+    && state.abortEpoch === implicitHandbackAfterTurn.dispatchEpoch) {
+    await _enqueueCommanderFromAgentHandback({
       state,
       turnId: item.turnId,
-      messageId: item.msgId,
+      ...implicitHandbackAfterTurn,
+      terminalHandoff: item.terminalHandoff,
+      automaticTodoTarget: item.automaticTodoTarget,
       agentId: actor.id,
       agentName: actor.name,
-      userGoal: directHandbackAfterTurn.userGoal,
-      agentResult: directHandbackAfterTurn.agentResult,
       attachments: item.attachments,
       references: item.references,
       useSelections: item.useSelections,
@@ -8648,8 +9657,7 @@ async function runActorTurnWithDisplay(
     produced: currentPublishedFiles(finalDeliveryCandidates, publishedObservedVersions),
     outcome,
     persistedMsg,
-    // Commander's handback keeps the user-only detail: it names the fix.
-    errText: errText ? [errText, errDetail].filter(Boolean).join(' ') : undefined,
+    errText: errText || undefined,
     aborted,
     terminalStatus,
     ...(terminalStatus === 'stopped' && stopReason ? { stopReason } : {}),
@@ -8664,6 +9672,37 @@ async function runActorTurnWithDisplay(
 
 // ── System prompts ───────────────────────────────────────────────────────
 
+/** The selected workspace root above this conversation's own folder, or ''
+ * when the in-process actor already works at the root (conv_workspace.ts). */
+async function conversationWorkspaceRootForPrompt(
+  uid: string,
+  cid: string,
+  projectId: string | undefined,
+  workingDir: string,
+): Promise<string> {
+  try {
+    const [{ getWorkspacePath }, { workspaceRootAboveConversationDir }] = await Promise.all([
+      import('../user_workspace'),
+      import('./conv_workspace'),
+    ]);
+    return workspaceRootAboveConversationDir(getWorkspacePath(uid, projectId, cid), workingDir);
+  } catch (err) {
+    log.warn('workspace root for prompt unavailable', { cid: maskId(cid), error: logErrorSummary(err) });
+    return '';
+  }
+}
+
+/** Host-known fact block: the conversation folder sits inside the selected
+ * workspace, where the user's files are. Empty when there is no such root. */
+function workspaceScopePrompt(
+  prompts: { load(template: string, args?: Record<string, string>): string },
+  workspaceRoot: string,
+): string {
+  return workspaceRoot
+    ? prompts.load('chat_workspace_scope', { workspace_root: workspaceRoot }).trim()
+    : '';
+}
+
 async function buildCommanderSystemPrompt(
   uid: string,
   cid: string,
@@ -8672,9 +9711,13 @@ async function buildCommanderSystemPrompt(
   language: Lang = resolveLanguageForUser(uid),
 ): Promise<string> {
   const { prompts } = await import('../../prompts/loader');
-  const allAgentsList = await buildAgentsIndexBlock(uid, allowedAgentIds, language);
+  const notAddedAgents = projectId && allowedAgentIds
+    ? await (await import('../project_setup_tool')).addableProjectAgents(uid, projectId)
+    : [];
+  const allAgentsList = await buildAgentsIndexBlock(uid, allowedAgentIds, language, notAddedAgents);
   const { getConversationWorkspacePath } = await import('./conv_workspace');
   const workingDir = await getConversationWorkspacePath(uid, cid);
+  const workspaceRoot = await conversationWorkspaceRootForPrompt(uid, cid, projectId, workingDir);
   // Stable sections first (cache-friendly), runtime injection last.
   // Stable shared rule fragments are appended BEFORE the runtime block in
   // chat_commander.md so they stay in the cached prefix.
@@ -8706,6 +9749,7 @@ async function buildCommanderSystemPrompt(
       : '',
     os: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform,
     working_dir: workingDir,
+    workspace_scope: workspaceScopePrompt(prompts, workspaceRoot),
     shell_hint: shellHint,
     env_summary: envSummary,
     output_format_hint: buildOutputFormatHint('auto'),
@@ -8730,8 +9774,9 @@ export async function _buildCommanderSystemPromptForTest(
   cid: string,
   projectId?: string,
   language?: Lang,
+  allowedAgentIds?: readonly string[] | null,
 ): Promise<string> {
-  return buildCommanderSystemPrompt(uid, cid, undefined, projectId, language);
+  return buildCommanderSystemPrompt(uid, cid, allowedAgentIds, projectId, language);
 }
 
 export const _buildCommanderExtraToolsForTest = buildCommanderExtraTools;
@@ -8771,10 +9816,29 @@ export async function _buildAgentsIndexBlockForTest(uid: string, language?: Lang
  *  conversations). Empty array = render `(no agents)` block — the project
  *  has zero bound agents. Unknown ids in the allowlist are silently
  *  dropped (loader is the source of truth). */
+/** Names beyond this are counted, not listed, to keep the directory bounded. */
+const NOT_ADDED_AGENT_NAMES_MAX = 20;
+
+/** The user's Agents that are not in this project yet, with the one way to
+ *  bring one in. Empty when every Agent is already available here. A shared
+ *  name carries its id, which `add_agents` also accepts. */
+function notAddedAgentsLines(agents: readonly AddableProjectAgent[]): string {
+  if (!agents.length) return '';
+  const shown = agents.slice(0, NOT_ADDED_AGENT_NAMES_MAX)
+    .map((agent) => `${buildMention(agent.name)}${agent.needsId ? ` (id: ${agent.agent_id})` : ''}`)
+    .join(', ');
+  const more = agents.length > NOT_ADDED_AGENT_NAMES_MAX ? ` and ${agents.length - NOT_ADDED_AGENT_NAMES_MAX} more` : '';
+  return [
+    `Not in this project yet (the user's other Agents): ${shown}${more}`,
+    'When the user wants one of them to work here, add it with `project_setup` action `add_agents` first.',
+  ].join('\n');
+}
+
 async function buildAgentsIndexBlock(
   uid: string,
   allowedIds?: readonly string[] | null,
   _language: Lang = resolveLanguageForUser(uid),
+  notAddedAgents: readonly AddableProjectAgent[] = [],
 ): Promise<string> {
   const customRoot = path.resolve(userAgentsDir(uid));
   const marketplaceRoot = path.resolve(userMarketplaceAgentsDir(uid));
@@ -8791,7 +9855,8 @@ async function buildAgentsIndexBlock(
     const list = (await agentsFeat.listAgents())
       .filter((a: any) => a.enabled !== false)
       .filter((a: any) => (allow ? allow.has(a.agent_id) : true));
-    if (!list.length) return `${header}(no agents)`;
+    const notAdded = notAddedAgentsLines(notAddedAgents);
+    if (!list.length) return `${header}(no agents)${notAdded ? `\n\n${notAdded}` : ''}`;
     const entries = list.map((a: any) => {
       const name = a.name || a.agent_id;
       const description = compactAgentPromptDescription(
@@ -8807,7 +9872,7 @@ async function buildAgentsIndexBlock(
       }
       return markers.length ? `${head}\n  ${markers.join('\n  ')}` : head;
     }).join('\n');
-    return `${header}${entries}`;
+    return `${header}${entries}${notAdded ? `\n\n${notAdded}` : ''}`;
   } catch { throw new Error('Agent catalog unavailable'); }
 }
 
@@ -8816,6 +9881,7 @@ async function buildAgentInGroupSystemPrompt(
   agent: { name?: string; description?: string; description_zh?: string; description_en?: string; workflow?: string; agent_id: string; inputs?: unknown; output_format?: string; interactive?: boolean; input_channel?: unknown; profile?: unknown },
   workingDir: string,
   language: Lang = resolveLanguageForUser(uid),
+  workspaceRoot = '',
 ): Promise<string> {
   const { prompts } = await import('../../prompts/loader');
   // Render the agent's declared inputs schema so the LLM knows when to
@@ -8842,6 +9908,7 @@ async function buildAgentInGroupSystemPrompt(
     agent_runtime_guidance: runtimeGuidance,
     inputs_schema: inputsSchemaJson || '(none)',
     working_dir: workingDir,
+    workspace_scope: workspaceScopePrompt(prompts, workspaceRoot),
     output_format_hint: buildOutputFormatHint(agent.output_format),
     input_channel_protocol: buildInputChannelProtocol(inputChannel),
     plan_interaction_hint: buildPlanInteractionHint(agent.interactive === true),
@@ -8868,8 +9935,9 @@ export async function _buildAgentInGroupSystemPromptForTest(
   agent: Parameters<typeof buildAgentInGroupSystemPrompt>[1],
   workingDir: string,
   language?: Lang,
+  workspaceRoot?: string,
 ): Promise<string> {
-  return buildAgentInGroupSystemPrompt('test-user', agent, workingDir, language);
+  return buildAgentInGroupSystemPrompt('test-user', agent, workingDir, language, workspaceRoot);
 }
 
 function resolveAgentInputsForRuntime(inputs: unknown, uiLanguage: unknown): any[] {
@@ -8894,7 +9962,7 @@ export function _resolveAgentInputsForRuntimeForTest(
   return resolveAgentInputsForRuntime(inputs, uiLanguage);
 }
 
-function pickAgentDispatchDescription(
+export function pickAgentDispatchDescription(
   agent: { description?: string; description_zh?: string; description_en?: string },
 ): string {
   const legacy = typeof agent.description === 'string' ? agent.description.trim() : '';
@@ -9098,7 +10166,7 @@ function buildWorkerResultPayload(
   const files = produced && produced.length
     ? `\n<files>\n${produced.join('\n')}\n</files>` : '';
   const blocked = form
-    ? `\n<blocked-on-form form_id="${escapeXmlAttr(form.form_id)}" agent_id="${escapeXmlAttr(form.agent_id)}" />`
+    ? `\n<blocked-on-form form_id="${escapeXmlAttr(form.form_id)}" agent_id="${escapeXmlAttr(form.agent_id)}"${waitingFormReportAttributes(form)} />`
     : waitingForUserAgentId
       ? `\n<blocked-on-user agent_id="${escapeXmlAttr(waitingForUserAgentId)}" />`
       : '';
@@ -9111,6 +10179,25 @@ function buildWorkerResultPayload(
     `${blocked}${files}</worker-result>`,
   ].join('\n');
 }
+
+/** Optional reporting facts from the actual form, not a new routing gate.
+ * The existing form identity alone remains sufficient for orchestration. */
+function waitingFormReportAttributes(form: ChatFormPayload): string {
+  if (form.submitted === true || form.submission_pending) return '';
+  const action = ' next_action="submit_existing_form"';
+  // A legacy or oversized form must still be usable. Omit uncertain labels
+  // rather than inventing a partial list, and never copy answers, defaults,
+  // descriptions or options into the receipt.
+  if (!Array.isArray(form.fields) || form.fields.length > 12) return action;
+  const labels = form.fields.filter(field => field?.required === true
+    && field.default === undefined && !field.default_by_ui_language
+    && !(form.values && Object.hasOwn(form.values, field.id)))
+    .map(field => typeof field.label === 'string' ? field.label.trim() : '');
+  if (!labels.length || labels.some(label => !label || label.length > 120)) return action;
+  return `${action} missing_fields="${escapeXmlAttr(JSON.stringify(labels))}"`;
+}
+
+export const _buildWorkerResultPayloadForTest = buildWorkerResultPayload;
 
 function buildWorkerErrorPayload(
   workerName: string,
@@ -9135,6 +10222,21 @@ function buildWorkerAbortPayload(workerName: string, partialText?: string): stri
     ? `Task was stopped by the user.\n\nPartial result:\n${partial}`
     : 'Task was stopped by the user.';
   return buildWorkerErrorPayload(workerName, message, { aborted: true });
+}
+
+/** Consume the Commander changes recorded for a finished `dispatch_to` task
+ * and render whether each reached the Agent. Empty when none were sent. */
+function _takeCommanderTaskChangeReport(state: CidState, taskId: string): string {
+  const changes = state.commanderTaskChanges.get(taskId);
+  state.commanderTaskChanges.delete(taskId);
+  if (!changes?.length) return '';
+  const lines = changes.map((change) => (
+    `<change applied="${change.applied ? 'true' : 'false'}">${escapeXmlText(change.change)}</change>`
+  ));
+  const missed = changes.some((change) => !change.applied)
+    ? '\nA change with applied="false" did not reach the Agent before the task ended. If it still matters, dispatch a revision that names the files to change.'
+    : '';
+  return `\n<task-changes>\n${lines.join('\n')}${missed}\n</task-changes>`;
 }
 
 function extractBlockedFormFromWorkerResult(payload: string): { form_id: string; agent_id: string } | null {
@@ -9222,7 +10324,7 @@ async function runNestedDispatch(
   };
   const dispatchMessage: GroupMessage = {
     id: genId12(),
-    ts: nowIso(),
+    ...messageTimestamp(),
     from: COMMANDER_ID,
     to: [actor.id],
     text: task,
@@ -9250,6 +10352,7 @@ async function runNestedDispatch(
     actor,
     turnId: genId12(), msgId: dispatchMessage.id, fromActorId: COMMANDER_ID,
     tavilySearchTurn: currentTavilySearchTurn(state.uid, state.cid),
+    taskBudget: currentAgentTaskBudget(state.uid, state.cid),
     sourceRecipients: [actor.id],
     llmPayload: payload, nested: true, outputDelivery,
     ...(attachments && attachments.length ? { attachments } : {}),
@@ -9403,6 +10506,7 @@ async function runScheduledDispatch(
     sourceContext?: NestedDispatchSourceContext;
     parentTaskId?: string;
     backlogTask?: { project_id: string; task_id: string };
+    automaticTodoTarget?: AutomaticTodoTarget;
     /** 'final' for hand_off_to (the agent bubble IS the delivery, files
      * visible); default 'process' for dispatch_to (commander synthesises). */
     outputDelivery?: 'final' | 'process';
@@ -9425,7 +10529,7 @@ async function runScheduledDispatch(
   }
   const dispatchMessage: GroupMessage = {
     id: genId12(),
-    ts: nowIso(),
+    ...messageTimestamp(),
     from: COMMANDER_ID,
     to: [actor.id],
     text: task,
@@ -9439,6 +10543,7 @@ async function runScheduledDispatch(
     } : {}),
     ...(opts.sourceContext?.orchestrationGoal !== undefined
       ? { orchestration_goal: boundOrchestrationGoal(opts.sourceContext.orchestrationGoal) } : {}),
+    ...(opts.automaticTodoTarget ? { automatic_todo_target: opts.automaticTodoTarget } : {}),
     ...(opts.sourceContext?.orchestrationRequestHistory ? { orchestration_request_history: normalizeOrchestrationRequestHistory(opts.sourceContext.orchestrationRequestHistory) } : {}),
     ...(opts.sourceContext?.originMessageId
       ? { source_message_id: opts.sourceContext.originMessageId }
@@ -9468,6 +10573,7 @@ async function runScheduledDispatch(
     createdBy: 'commander',
     ...(opts.parentTaskId ? { parentTaskId: opts.parentTaskId } : {}),
     ...(opts.backlogTask ? { backlogTask: opts.backlogTask } : {}),
+    ...(opts.automaticTodoTarget ? { automaticTodoTarget: opts.automaticTodoTarget } : {}),
     ...(opts.attachments && opts.attachments.length ? { attachments: opts.attachments.slice() } : {}),
     sourceMsgId: dispatchMessage.id,
     turnId,
@@ -9491,8 +10597,10 @@ async function runScheduledDispatch(
     msgId: dispatchMessage.id,
     fromActorId: COMMANDER_ID,
     tavilySearchTurn: currentTavilySearchTurn(state.uid, state.cid),
+    taskBudget: currentAgentTaskBudget(state.uid, state.cid),
     taskId,
     commanderSubtask: true,
+    ...(opts.automaticTodoTarget ? { automaticTodoTarget: opts.automaticTodoTarget } : {}),
     ...(opts.floorChoiceRevision !== undefined ? { floorChoiceRevision: opts.floorChoiceRevision } : {}),
     ...(opts.onScheduled ? { asyncDispatch: true } : {}),
     sourceText: task,
@@ -9556,8 +10664,9 @@ async function runScheduledDispatch(
   const name = actor.name || actor.id;
   const status = settled?.status || 'cancelled';
   log.info(`scheduled-dispatch end cid=${state.cid} task=${maskId(taskId)} status=${status}`);
+  const changeReport = _takeCommanderTaskChangeReport(state, taskId);
   if (status === 'cancelled') {
-    return { payload: buildWorkerAbortPayload(name, stashed?.text || resultMsg?.text), aborted: true, taskId };
+    return { payload: buildWorkerAbortPayload(name, stashed?.text || resultMsg?.text) + changeReport, aborted: true, taskId };
   }
   const text = stashed ? stashed.text : (resultMsg?.text || '');
   const produced = stashed ? stashed.produced : resultMsg?.produced;
@@ -9567,7 +10676,7 @@ async function runScheduledDispatch(
       ? `${errText}\n\nPartial result:\n${text}`
       : errText || text || 'Worker failed without an error message.';
     return {
-      payload: buildWorkerErrorPayload(name, message, { produced }),
+      payload: buildWorkerErrorPayload(name, message, { produced }) + changeReport,
       aborted: false,
       taskId,
     };
@@ -9576,7 +10685,8 @@ async function runScheduledDispatch(
   const waitingForUser = status === 'waiting_input' && !form;
   return {
     payload: buildWorkerResultPayload(name, text, produced, form, waitingForUser ? actor.id : undefined,
-      status === 'stopped' ? { status, ...(stashed?.stopReason ? { stop_reason: stashed.stopReason } : {}) } : undefined),
+      status === 'stopped' ? { status, ...(stashed?.stopReason ? { stop_reason: stashed.stopReason } : {}) } : undefined)
+      + changeReport,
     aborted: false,
     taskId,
     ...(form ? { form } : {}),
@@ -9586,6 +10696,47 @@ async function runScheduledDispatch(
 
 function _toolError(error: string): { content: string; isError: true } {
   return { content: JSON.stringify({ ok: false, error }), isError: true };
+}
+
+/** Live (queued or running) task ids already assigned to one actor here. */
+function _liveTaskIdsForActor(state: CidState, actorId: string): string[] {
+  const ids: string[] = [];
+  for (const [, w] of state.executions) {
+    if (w.actor.id === actorId && w.item?.taskId) ids.push(w.item.taskId);
+  }
+  for (const item of state.queue) {
+    if (item.actor.id === actorId && item.taskId) ids.push(item.taskId);
+  }
+  return ids;
+}
+
+function _isCommanderDispatchItem(item: QueueItem | undefined): item is QueueItem {
+  return !!item
+    && item.commanderSubtask === true
+    && item.fromActorId === COMMANDER_ID
+    && item.outputDelivery !== 'final'
+    && !item.terminalHandoff;
+}
+
+/** A live `dispatch_to` task the Commander may change or cancel: still queued
+ * in this conversation, or executing now. Hand-offs and user tasks are never
+ * returned, so the tool cannot reach work the Commander does not own. */
+function _commanderDispatchTarget(
+  state: CidState,
+  taskId: string,
+): { kind: 'queued'; item: QueueItem } | { kind: 'running'; w: WorkerState } | null {
+  const queued = state.queue.find((item) => item.taskId === taskId);
+  if (queued) return _isCommanderDispatchItem(queued) ? { kind: 'queued', item: queued } : null;
+  for (const [, w] of state.executions) {
+    if (w.item?.taskId !== taskId) continue;
+    return _isCommanderDispatchItem(w.item) ? { kind: 'running', w } : null;
+  }
+  return null;
+}
+
+/** Agent-facing framing for one Commander change to its current task. */
+function _commanderChangeText(change: string): string {
+  return `Change to your current task from Commander. It overrides conflicting earlier instructions; keep the rest of the task.\n\n${change}`;
 }
 
 async function _unknownDispatchTargetError(uid: string, target: string): Promise<string> {
@@ -9795,12 +10946,19 @@ function _skillImportFailuresForModel(failures: skillsFeat.ImportFailure[] | und
   }));
 }
 
+function _userSuppliedSkillRepository(text: string, source: string): boolean {
+  for (const match of text.matchAll(/https:\/\/[^\s<>"'\x60()[\]，。；：！？、]+/giu)) {
+    if (match[0] === source || match[0].replace(/[,.;!?]+$/g, '') === source) return true;
+  }
+  return false;
+}
 
 async function buildCommanderExtraTools(
   state: CidState,
   w: WorkerState,
   currentTurnPayload: string,
   currentTurnMessageId: string,
+  currentUserText: string,
   currentTurnReferences?: ChatMessageReference[],
   // Attachments on the current commander turn's source item — passed through
   // to plan_set so the plan persists them under `initial_attachments`. Worker
@@ -9864,6 +11022,8 @@ async function buildCommanderExtraTools(
     currentMessageId: currentTurnMessageId,
     currentReferences: currentTurnReferences,
   });
+  const workerDispatchItem = w.item;
+  const automaticTodoTarget = w.item?.automaticTodoTarget;
   const currentTurnAttachmentPaths = new Set<string>();
   if (currentTurnAttachments?.length) {
     try {
@@ -9877,15 +11037,17 @@ async function buildCommanderExtraTools(
   tools.push({
     name: 'import_skill_package',
     description: [
-      'Import Skills from a local directory or ZIP while preserving package files.',
-      'Use only on the user\'s import request. Supply an exact current-turn source, or the unique unchanged source the user supplied earlier in this conversation.',
-      'Multiple Skills return a preview before selection; installed does not imply runtime compatibility.',
+      'Import custom Skills from a public GitHub repository, direct public HTTPS Skill or ZIP link, local directory, or ZIP. Multiple Skills are previewed before selection.',
+      'Use for a user-requested import. GitHub repository CLIs are reported without installing; imported Skills have not been runtime-verified.',
     ].join(' '),
     inputSchema: {
       type: 'object',
       properties: {
         source_path: {
-          type: 'string', description: 'Exact user-supplied directory or ZIP. Omit when continuing a preview.',
+          type: 'string', description: 'Exact local directory or ZIP supplied by the user in this turn or uniquely authorized from this conversation. Omit for source_url or a preview continuation.',
+        },
+        source_url: {
+          type: 'string', description: 'Exact public HTTPS GitHub repository, tree, SKILL.md, or ZIP URL supplied in the current user message. Omit for source_path or a preview continuation.',
         },
         action: { type: 'string', enum: ['preview', 'import'], description: 'Preview without writes, or import (default). Multiple Skills require selection from a preview.' },
         preview_id: { type: 'string', description: 'Preview from this conversation; required for selection or all.' },
@@ -9906,10 +11068,18 @@ async function buildCommanderExtraTools(
       if (input?.selection !== undefined && (!Array.isArray(input.selection) || input.selection.some((key: unknown) => typeof key !== 'string'))) return _toolError('selection must contain preview keys');
       const selection = input?.selection as string[] | undefined;
       const offset = typeof input?.offset === 'number' && Number.isSafeInteger(input.offset) && input.offset >= 0 ? input.offset : 0;
+      if (input?.source_url !== undefined && typeof input.source_url !== 'string') return _toolError('source_url must be a string.');
       const sourcePath = String(input?.source_path || preview?.sourcePath || '').trim();
-      if (preview && sourcePath !== preview.sourcePath) return _toolError('The preview belongs to a different source.');
-      if (!sourcePath) return _toolError('`source_path` is required');
-      if (!path.isAbsolute(sourcePath)) {
+      const sourceUrl = typeof input?.source_url === 'string' ? input.source_url.trim() : preview?.sourceUrl || '';
+      if (preview && (sourcePath !== preview.sourcePath || sourceUrl !== preview.sourceUrl)) return _toolError('The preview belongs to a different source.');
+      if (!!sourcePath === !!sourceUrl) return _toolError('Supply exactly one source_path or source_url.');
+      if (sourceUrl && !preview && !_userSuppliedSkillRepository(currentUserText, sourceUrl)) {
+        return {
+          ..._toolJson({ ok: false, code: 'source_url_not_authorized', error: 'Use the exact Skill URL supplied in the current user message.' }),
+          isError: true,
+        };
+      }
+      if (sourcePath && !path.isAbsolute(sourcePath)) {
         return {
           content: JSON.stringify({
             ok: false,
@@ -9919,7 +11089,7 @@ async function buildCommanderExtraTools(
           isError: true,
         };
       }
-      if (!preview && !_currentTurnAuthorizesImportPath(
+      if (sourcePath && !preview && !_currentTurnAuthorizesImportPath(
         currentTurnPayload, sourcePath, currentTurnAttachmentPaths,
       )) {
         const authorization = await historicalSkillImportAuthorization(uid, cid, currentTurnMessageId, sourcePath)
@@ -9942,15 +11112,21 @@ async function buildCommanderExtraTools(
       }
 
       if (getActiveUserId() !== uid) return _toolError('The active account changed.');
-      const result = await skillsFeat.importSkillPackageFromPath(sourcePath, {
+      const options = {
         preview: action === 'preview', selection, all: input?.all === true,
         offset, expectedFingerprint: preview?.fingerprint, signal: w.abortController?.signal,
-      });
+      };
+      const result = sourceUrl
+        ? await skillsFeat.importSkillPackageFromUrl(sourceUrl, options)
+        : await skillsFeat.importSkillPackageFromPath(sourcePath, options);
+      if (result.externalCliNames) {
+        return _toolJson({ ok: true, status: 'external_package_required', cli_names: result.externalCliNames });
+      }
       if (result.preview) {
         const previewId = preview ? input.preview_id : genId12();
         if (!preview) {
           while (previews.size >= 4) previews.delete(previews.keys().next().value!);
-          previews.set(previewId, { sourcePath, fingerprint: result.preview.fingerprint, expiresAt: Date.now() + 30 * 60_000 });
+          previews.set(previewId, { sourcePath, sourceUrl, fingerprint: result.preview.fingerprint, expiresAt: Date.now() + 30 * 60_000 });
         }
         const candidates = result.preview.candidates;
         return _toolJson({ ok: true, status: 'selection_required', preview_id: previewId,
@@ -10254,8 +11430,10 @@ async function buildCommanderExtraTools(
     // terminal result; async mode returns after admission instead.
     executionTimeoutOwner: 'executor',
     description: [
-      'NON-TERMINAL delegation: run one named agent and return its full result to the commander; asynchronous execution returns an admission receipt first.',
-      'Use only when the commander must consume that result for another dispatch or a tool call, run independent outcomes in parallel, or build a combined deliverable the user asked for; delivering, formatting, approving, listing, or summarizing results the user can already see is not a next action, so use hand_off_to instead.',
+      'NON-TERMINAL delegation: run one named agent; returns its full result (sync) or admission receipt (async).',
+      'Use only for another dispatch or tool call consuming the result, independent parallel outcomes, or a combined deliverable the user asked for.',
+      'Use hand_off_to for direct Agent delivery, not dispatch merely to approve, format or restate visible replies. Use hand_off_to with resume for a user-requested Commander summary or review of that delivery.',
+      'Each call creates a task; change it with manage_dispatched_task.',
     ].join(' '),
     inputSchema: {
       type: 'object',
@@ -10310,9 +11488,7 @@ async function buildCommanderExtraTools(
       const waitingRefusal = await _waitingAgentDelegationRefusal(state, resolvedId, dispatchName, w.item);
       if (waitingRefusal) return _toolError(waitingRefusal);
       const dispatchActor: Actor = { kind: 'agent', id: resolvedId, name: dispatchName, joined_at: nowIso() };
-      // Flush the commander's pre-dispatch reasoning as its own bubble first, so
-      // this visible agent's reply lands AFTER it and the synthesis opens a fresh
-      // bubble (commander loop bubbles).
+      // Save the Commander's current reply and deliveries before starting the Agent.
       await onVisibleDispatch?.();
       const parentSignal = asynchronous ? (w.abortController?.signal || ctx?.signal) : ctx?.signal;
       const abortEpoch = state.abortEpoch;
@@ -10323,6 +11499,7 @@ async function buildCommanderExtraTools(
           state, parentSignal, dispatchActor, message, {
             ...(onScheduled ? { onScheduled } : {}),
             floorChoiceRevision: w.item?.floorChoiceRevision,
+            automaticTodoTarget,
             ...(backlog.task ? { backlogTask: backlog.task } : {}),
             attachments: currentTurnAttachments,
             sourceContext: {
@@ -10368,9 +11545,14 @@ async function buildCommanderExtraTools(
         return dispatchResult;
       };
       if (!asynchronous) {
-        try { return { content: (await executeDispatch()).payload }; }
-        finally { onVisibleDispatchComplete?.(); }
+        try {
+          const outcome = await executeDispatch();
+          if (outcome.taskId) state.commanderCancelledTasks.delete(outcome.taskId);
+          return { content: outcome.payload };
+        } finally { onVisibleDispatchComplete?.(); }
       }
+      // Captured before this dispatch is scheduled: work the target already owns.
+      const queuedBehind = _liveTaskIdsForActor(state, resolvedId);
 
       let admitted!: (taskId: string) => void;
       let rejected!: (error: unknown) => void;
@@ -10378,6 +11560,8 @@ async function buildCommanderExtraTools(
       // One terminal waiter owns one delivery. Completion notifications never
       // replay the Agent and serialize through Commander's existing FIFO.
       const pending = executeDispatch(admitted).then(async (result) => {
+        // Cancelled by manage_dispatched_task: its receipt already confirmed it.
+        if (result.taskId && state.commanderCancelledTasks.delete(result.taskId)) return;
         if (state.terminating || state.abortEpoch !== abortEpoch || parentSignal?.aborted) return;
         // Async delivery bypasses the caller's tool-result transformer, so
         // retain its lossless spill policy in the receiving Commander's store.
@@ -10392,6 +11576,7 @@ async function buildCommanderExtraTools(
           text: `Dispatch result from @${dispatchName}.`,
           model_text: `<dispatch-result task_id="${escapeXmlAttr(result.taskId || '')}">\n${delivery.content}\n</dispatch-result>`,
           orchestrationGoal: userGoal,
+          automaticTodoTarget,
           ...(requestHistory ? { orchestrationRequestHistory: requestHistory } : {}),
           dispatchSignal: parentSignal, dispatchEpoch: abortEpoch,
         });
@@ -10409,10 +11594,138 @@ async function buildCommanderExtraTools(
       state.asyncDispatches.add(tracked);
       try {
         const taskId = await admission;
-        return { content: JSON.stringify({ ok: true, task_id: taskId, status: 'queued', mode: 'async', result_delivery: 'commander_followup' }) };
+        return { content: JSON.stringify({
+          ok: true, task_id: taskId, status: 'queued', mode: 'async', result_delivery: 'commander_followup',
+          ...(queuedBehind.length ? {
+            separate_task: true,
+            queued_behind: queuedBehind,
+            note: `New task for @${dispatchName}, queued behind ${queuedBehind.join(', ')}. It does not change that task, and its context excludes that task's result. To change that task, use \`manage_dispatched_task\`.`,
+          } : {}),
+        }) };
       } finally {
         onVisibleDispatchComplete?.();
       }
+    },
+  });
+
+  tools.push({
+    name: 'manage_dispatched_task',
+    description: [
+      'Change or cancel a task you dispatched with `dispatch_to` in this conversation.',
+      '`edit` sends a change: a queued task starts with it; a running Agent receives it at its next step, and the task\'s result reports whether it applied.',
+      '`cancel` stops a queued or running task, and its result is not delivered to you.',
+      'Tasks the user created, and tasks waiting for the user\'s reply, cannot be changed.',
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: 'task_id returned by dispatch_to.',
+        },
+        action: { type: 'string', enum: ['edit', 'cancel'] },
+        change: {
+          type: 'string',
+          description: 'What to change. Write it to stand alone next to the original brief; a newer change overrides conflicting earlier instructions. Name any files or inputs the Agent should use.',
+        },
+      },
+      required: ['task_id', 'action'],
+      additionalProperties: false,
+    },
+    async execute(input) {
+      const taskId = String(input?.task_id || '').trim();
+      const action = input?.action;
+      const change = String(input?.change || '').trim();
+      if (!taskId) return _toolError('`task_id` is required');
+      if (action !== 'edit' && action !== 'cancel') return _toolError('action must be edit or cancel');
+      if (action === 'edit' && !change) return _toolError('`change` is required for edit');
+      const unavailable = async () => {
+        const row = (await taskBoard.listTasks(uid, cid)).find((task) => task.task_id === taskId);
+        if (!row) return _toolError(`No task ${taskId} in this conversation.`);
+        if (row.created_by !== 'commander') return _toolError('The user created this task; only the user can change or cancel it.');
+        if (row.status === 'waiting_input') return _toolError('This task is waiting for the user\'s reply; leave it to the user.');
+        if (row.status === 'done' || row.status === 'stopped' || row.status === 'failed' || row.status === 'cancelled') {
+          return _toolError(`Task ${taskId} already ended (${row.status}). To change its output, dispatch a revision that names the files to change.`);
+        }
+        if (row.status === 'queued' || row.status === 'running') {
+          return _toolError(`Task ${taskId} is starting or finishing; try again in a moment.`);
+        }
+        return _toolError(`Task ${taskId} is not a dispatch_to task you can change.`);
+      };
+      const target = _commanderDispatchTarget(state, taskId);
+      if (!target) return unavailable();
+      const agent = target.kind === 'queued' ? target.item.actor : target.w.actor;
+
+      if (action === 'cancel') {
+        state.commanderCancelledTasks.add(taskId);
+        const cancelled = await cancelConversationTask(uid, cid, taskId);
+        if (!cancelled.ok) {
+          state.commanderCancelledTasks.delete(taskId);
+          return _toolError(`Task ${taskId} could not be cancelled (${cancelled.error || 'unknown'}).`);
+        }
+        log.info(`commander task cancel cid=${maskId(cid)} task=${maskId(taskId)} scope=${cancelled.scope}`);
+        return _toolJson({
+          ok: true, task_id: taskId, action: 'cancel', status: 'cancelled',
+          note: `Its result will not be delivered. Files @${agent.name || agent.id} already wrote stay in the workspace; a replacement brief should say whether to overwrite or ignore them.`,
+        });
+      }
+
+      const changeText = _commanderChangeText(change);
+      const changeMessage: GroupMessage = {
+        id: genId12(),
+        ...messageTimestamp(),
+        from: COMMANDER_ID,
+        to: [agent.id],
+        text: change,
+        model_text: changeText,
+        dispatch: true,
+        task_id: taskId,
+      };
+      await appendMain(uid, cid, changeMessage, {
+        senderKind: 'commander',
+        senderId: COMMANDER_ID,
+        agentIds: [agent.id],
+      });
+      // Serialize the board's admission and the in-memory delivery decision.
+      // A worker can remain in executions briefly after its task has ended.
+      let runningWorker: WorkerState | undefined;
+      const amended = await taskBoard.amendCommanderTask(uid, cid, taskId, (instruction) => {
+        const targetNow = _commanderDispatchTarget(state, taskId);
+        if (!targetNow) return null;
+        const changes = state.commanderTaskChanges.get(taskId) || [];
+        let revised: string;
+        if (targetNow.kind === 'queued') {
+          const item = targetNow.item;
+          revised = `${item.sourceText ?? ''}\n\n${changeText}`;
+          item.sourceText = revised;
+          item.llmPayload = composeLlmTurnPayload(uid, COMMANDER_ID, {
+            id: item.msgId, ts: changeMessage.ts, from: COMMANDER_ID, to: [agent.id], text: revised,
+            ...(item.references?.length ? { references: item.references } : {}),
+          } as GroupMessage, revised);
+          changes.push({ id: changeMessage.id, change, payload: '', applied: true });
+        } else {
+          runningWorker = targetNow.w;
+          revised = `${instruction}\n\n${changeText}`;
+          const payload = composeLlmTurnPayload(uid, COMMANDER_ID, changeMessage, changeText);
+          changes.push({ id: changeMessage.id, change, payload, applied: false });
+        }
+        state.commanderTaskChanges.set(taskId, changes);
+        return revised;
+      });
+      if (!amended) return unavailable();
+      emit(state, { type: 'task_state', cid, task: amended });
+      log.info(`commander task edit cid=${maskId(cid)} task=${maskId(taskId)} state=${runningWorker ? 'running' : 'queued'}`);
+      if (!runningWorker) {
+        return _toolJson({ ok: true, task_id: taskId, action: 'edit', status: 'queued', note: 'The Agent starts this task with the change.' });
+      }
+      const w = runningWorker;
+      if (w.currentTurnIngress) _scheduleCliSteerDrain(state, w);
+      return _toolJson({
+        ok: true, task_id: taskId, action: 'edit', status: 'running',
+        note: w.currentTurnSteerable
+          ? 'The Agent receives this change at its next step. The task result lists it under <task-changes> with applied="true" or "false".'
+          : 'The Agent cannot take changes at this moment; it receives this change if it reaches another step before ending. The task result lists it under <task-changes> with applied="true" or "false".',
+      });
     },
   });
 
@@ -10421,8 +11734,8 @@ async function buildCommanderExtraTools(
     // NOT parallel: hand-off is the deliberate LAST act of the turn (it ends the
     // turn via endTurn), so it never co-runs with sibling dispatches.
     description: [
-      'TERMINAL delegation by default: transfer all remaining user-visible work to one named agent, whose visible reply stands as the answer and ends the commander turn without synthesis.',
-      'Use for a single agent-owned final outcome or interactive experience; set resume only when this hand-off blocks a broader commander-owned task.',
+      'TERMINAL delegation by default: the named agent\'s visible reply stands as the answer and ends the commander turn without synthesis.',
+      'Use for a single agent-owned outcome or interactive experience; set resume for remaining commander-owned work.',
     ].join(' '),
     inputSchema: {
       type: 'object',
@@ -10432,7 +11745,7 @@ async function buildCommanderExtraTools(
         message: { type: 'string', description: 'Current execution contract sent verbatim: action, expected result, acceptance criteria, and new constraints. Omit canonical conversation history already provided to named agents.' },
         resume: {
           type: 'string',
-          description: 'Required when requested work remains after this agent finishes: a step using its result, another interactive outcome, or a combined deliverable. State the commander\'s next step. Omit it when only presenting agent replies again; they are already visible.',
+          description: 'When set, Commander resumes after this agent finishes. Required when Commander still owes requested work, including a summary or review explicitly requested from Commander. State the commander\'s next step; omit for unrequested repetition of the visible reply.',
         },
       },
       required: ['to', 'message'],
@@ -10456,7 +11769,7 @@ async function buildCommanderExtraTools(
       const requestHistory = w.item?.orchestrationRequestHistory;
       const waitingRefusal = await _waitingAgentDelegationRefusal(state, resolvedId, handoffName, w.item);
       if (waitingRefusal) return _toolError(waitingRefusal);
-      // Flush the commander's pre-hand-off narration as its own bubble first.
+      // Save the Commander's current reply and deliveries before handing off.
       await onVisibleDispatch?.();
       // Terminal hand-off is a managed top-level queue transition, not a
       // synchronous nested tool call. The conversation FIFO cannot claim this
@@ -10490,6 +11803,10 @@ async function buildCommanderExtraTools(
           forceTo: [resolvedId],
           dispatch: true,
           terminalHandoff: true,
+          automaticTodoTarget,
+          ...(!resume && w.item?.fromActorId === USER_ID && w.item.explicitUserText !== undefined
+            && !w.item.nested && w.item.sourceRecipients.length === 1
+            ? { terminalHandbackOrigin: w.item.msgId } : {}),
           orchestrationGoal: userGoal,
           ...(requestHistory ? { orchestrationRequestHistory: requestHistory } : {}),
           dispatchSignal: ctx?.signal,
@@ -10508,7 +11825,7 @@ async function buildCommanderExtraTools(
             sourceMessageId: dispatchMessage.id, actorId: resolvedId,
           });
         }
-        const queued = state.queue.some((item) => (
+        const queued = state.queue.find((item) => (
           item.msgId === dispatchMessage.id
           && item.actor.id === resolvedId
           && item.terminalHandoff === true
@@ -10518,9 +11835,26 @@ async function buildCommanderExtraTools(
             code: ctx?.signal?.aborted ? 'E_HANDOFF_CANCELLED' : 'E_HANDOFF_NOT_QUEUED',
           });
         }
+        if (admission.ledgerApplied) queued.handoffLedgerId = admission.token;
         if (backlog.task) {
           const { recordTaskExecution } = await import('../project_tasks');
           await recordTaskExecution(uid, backlog.task.project_id, backlog.task.task_id, cid);
+        }
+        if (admission.ledgerApplied && state.taskRun) {
+          (state.taskRun.handoffLedgerIds ??= new Set()).add(admission.token);
+        }
+        if (w.item?.taskId && taskBoard.hasDependencyConsumer(w.item.taskId, waitingTasks)) {
+          const bound = queued.taskId && await taskBoard.bindDependencyCompletion(uid, cid,
+            w.item.taskId, queued.taskId, resume ? admission.token : undefined);
+          if (!bound) throw new Error('Dependency completion target could not be admitted');
+          emit(state, { type: 'task_state', cid, task: bound });
+        }
+        if (admission.ledgerApplied && admission.previousLedger) {
+          const previousToken = admission.previousLedger.id;
+          for (const [sourceId, link] of state.dependencyCompletions) {
+            if (link.resume_id !== previousToken || link.resume_unavailable) continue;
+            await _markDependencyResumeUnavailable(state, sourceId, previousToken);
+          }
         }
         // endTurn: the Agent's queued turn is now the user-facing owner. No
         // child result is returned to this Commander model invocation.
@@ -10575,7 +11909,10 @@ async function buildCommanderExtraTools(
       // Anonymous ephemeral worker — the commander's private isolated helper.
       // The handback is the tool result; no visible Agent bubble is created.
       const workerActor: Actor = { kind: 'worker', id: genId12(), name: 'Worker', joined_at: nowIso() };
-      const result = await runNestedDispatch(state, ctx?.signal, workerActor, task, currentTurnAttachments, 'process');
+      // Direct uploads already follow the helper. Explicit UI references
+      // are task input too, not the surrounding conversation history.
+      const sourceContext = workerDispatchItem?.workerDispatchSourceContext ?? namedDispatchSourceContext;
+      const result = await runNestedDispatch(state, ctx?.signal, workerActor, task, currentTurnAttachments, 'process', sourceContext);
       return { content: result.payload };
     },
   });
@@ -10692,8 +12029,8 @@ async function buildCommanderExtraTools(
       properties: {
         domain: {
           type: 'string',
-          enum: [...APP_HEALTH_DOMAINS],
-          description: 'Optional single domain; tasks checks running conversations; omit for all domains.',
+          enum: [...APP_HEALTH_QUERY_DOMAINS],
+          description: APP_HEALTH_DOMAIN_DESCRIPTION,
         },
       },
       additionalProperties: false,
@@ -10702,16 +12039,17 @@ async function buildCommanderExtraTools(
     async execute(input: Record<string, unknown>) {
       const domainRaw = String(input.domain ?? '').trim();
       if (domainRaw && !isAppHealthDomain(domainRaw)) {
-        return _toolError(`domain must be one of: ${APP_HEALTH_DOMAINS.join(', ')}`);
+        return _toolError(`domain must be one of: ${APP_HEALTH_QUERY_DOMAINS.join(', ')}`);
       }
       const domains = isAppHealthDomain(domainRaw) ? [domainRaw] : APP_HEALTH_DOMAINS;
       const snapshot = await collectAppHealth(uid, domains, () => {
         const s = runtimeSnapshot(uid, cid);
-        const activeCount = activeConversationCount(uid);
+        const { activeCount, otherPhases } = activeConversationActivity(uid, cid);
         return {
           active_work: activeCount > 0,
           active_conversation_count: activeCount,
           other_active_conversation_count: Math.max(0, activeCount - (s.processing ? 1 : 0)),
+          other_active_conversation_phases: otherPhases,
           current_conversation: {
             processing: s.processing,
             in_flight_actor_count: s.inFlight.length,
@@ -10814,18 +12152,36 @@ function _cancelConversationApprovals(cid: string): void {
   bashPermissions.cancelForCid(cid);
 }
 
+export interface StoppedComposerSource {
+  message_id: string;
+  client_msg_id?: string;
+}
+
 export async function abort(uid: string, cid: string, options?: {
   waitForSettlement?: boolean; keepQueue?: boolean;
-}): Promise<void> {
+}): Promise<StoppedComposerSource[] | undefined> {
   const state = _cids.get(cidKey(uid, cid));
   if (options?.keepQueue) {
-    if (!state) return;
+    if (!state) return [];
     const running = [...state.executions.entries()];
+    // Capture the work selected for cancellation before an await can let
+    // the next queued message claim the worker.
+    const stopped = new Map<string, StoppedComposerSource>();
+    for (const [, worker] of running) {
+      const item = worker.item;
+      if (worker.stopRequested || item?.fromActorId !== USER_ID || !item.msgId) continue;
+      const clientMsgId = item.sourceMessage ? item.sourceMessage.client_msg_id : item.sourceClientMsgId;
+      stopped.set(item.msgId, { message_id: item.msgId, ...(clientMsgId ? { client_msg_id: clientMsgId } : {}) });
+    }
+    for (const [messageId, planning] of state.planningMessages || []) {
+      stopped.set(messageId, { message_id: messageId,
+        ...(planning.client_msg_id ? { client_msg_id: planning.client_msg_id } : {}) });
+    }
     _stopDispatchPlanning(state);
     // Cancel existing approvals before a queued successor can ask for its own.
     if (running.length) _cancelConversationApprovals(cid);
     await Promise.all(running.map(([turnId, worker]) => _stopRunningTask(state, turnId, worker)));
-    return;
+    return [...stopped.values()];
   }
   let cleared = 0;
   let aborted = 0;
@@ -10849,6 +12205,10 @@ export async function abort(uid: string, cid: string, options?: {
     state.blockedItems.clear();
     _cancelBoardTasksForDroppedItems(state, droppedItems);
     for (const it of droppedItems) {
+      if (isActiveQueuedMessage(uid, cid, it.msgId)) {
+        if (state.shuttingDown) releaseQueuedMessage(uid, cid, it.msgId);
+        else trackBackgroundWrite(state, forgetQueuedMessage(uid, cid, it.msgId), 'discard cancelled queued message');
+      }
       emit(state, { type: 'turn_silent', cid: state.cid, actor: it.actor.id, turn_id: it.turnId });
     }
     for (const [, w] of state.executions) {
@@ -10918,6 +12278,7 @@ export function beginConversationTaskEdit(uid: string, cid: string, taskId: stri
   const state = _cids.get(cidKey(uid, cid));
   const item = state?.queue.find((candidate) => candidate.taskId === taskId);
   if (!state || state.terminating || !item) return { ok: false, error: 'not_queued' };
+  if (item.regionItem) return { ok: false, error: 'not_editable' };
   if (item.fromActorId !== USER_ID || item.nested || item.commanderSubtask || item.terminalHandoff
     || item.steerActiveTurn || item.sendNowPending || !item.sourceMessage || !item.deferredBubble) {
     return { ok: false, error: 'not_editable' };
@@ -10948,10 +12309,12 @@ export async function editConversationTask(
   const result = await taskBoard.editQueued(uid, cid, taskId, instruction, expectedInstruction, () => {
     const item = state.queue.find((candidate) => candidate.taskId === taskId);
     if (state.terminating || !item) return { error: 'not_queued' };
+    if (item.regionItem) return { error: 'not_editable' };
     if (item.fromActorId !== USER_ID || item.nested || item.commanderSubtask || item.terminalHandoff
       || item.steerActiveTurn || item.sendNowPending || !item.sourceMessage || !item.deferredBubble) {
       return { error: 'not_editable' };
     }
+    const clearPredecessors = !!item.failedTurnRetryMode;
     // Editing a segmented send affects this task only. Its siblings can
     // already have persisted the original message; never rewrite that history.
     const msg: GroupMessage = {
@@ -10970,6 +12333,17 @@ export async function editConversationTask(
     delete msg.orchestration_request_history;
     delete msg.unknown_mentions;
     delete msg.mentions;
+    if (clearPredecessors) {
+      // The edited retry is a fresh user request. Remove durable lineage
+      // before composing or saving it, so another retry cannot reattach
+      // the original Commander continuation after a restart.
+      delete msg.source_message_id;
+      delete msg.commander_retry;
+      delete msg.retry_source_message_id;
+      delete msg.retry_of_message_id;
+      delete msg.retry_steer_message_ids;
+      delete msg.retry_isolated;
+    }
     if (item.actor.id === IMAGE_STUDIO_AGENT_ID && requestsImageStudioNativePng(instruction)) {
       msg.image_studio_native_png = true;
     } else {
@@ -10979,6 +12353,13 @@ export async function editConversationTask(
     const mentions = parseMentions(instruction);
     if (mentions.length) msg.mentions = mentions;
     if (item.sharedSourceMessage) delete msg.client_msg_id;
+    if (isActiveQueuedMessage(uid, cid, item.msgId) && (item.actor.kind === 'commander' || item.actor.kind === 'agent')) {
+      try { updateQueuedMessage(uid, cid, { message: msg, recipient: { kind: item.actor.kind, id: item.actor.id, name: item.actor.name } }); }
+      catch (error) {
+        log.warn('queued edit recovery write failed', { cid: maskId(cid), error: logErrorSummary(error) });
+        return { error: 'recovery_write_failed' };
+      }
+    }
     const payload = composeLlmTurnPayload(uid, USER_ID, msg);
     item.msgId = msg.id;
     item.sourceText = instruction;
@@ -10988,12 +12369,26 @@ export async function editConversationTask(
     item.llmPayload = payload;
     delete item.orchestrationGoal;
     delete item.orchestrationRequestHistory;
+    if (clearPredecessors) {
+      // Replacing the queued instruction is a fresh instruction from the
+      // user, so it must not inherit the failed turn or its approvals.
+      delete item.expectedResumeTurn;
+      delete item.retryFallback;
+      delete item.resumeActiveTurn;
+      delete item.failedTurnRetryMode;
+      delete item.retrySourceMessageId;
+      delete item.retryFailedTurnId;
+      delete item.commanderRetryContinuation;
+      delete item.predecessorContext;
+      delete item.predecessorResults;
+      delete item.predecessorHistoryRecords;
+    }
     item.attachments = msg.attachments?.slice();
     item.references = msg.references?.slice();
     item.useSelections = _normalizeUseSelections(msg.use_selections);
     item.deferredBubble = deferredUserBubble(state, msg);
     delete item.composerEditing;
-    return { sourceMsgId: msg.id, attachments: msg.attachments };
+    return { sourceMsgId: msg.id, attachments: msg.attachments, clearPredecessors };
   });
   if (!result.task) return { ok: false, error: result.error };
   emit(state, { type: 'task_state', cid, task: result.task });
@@ -11001,7 +12396,7 @@ export async function editConversationTask(
   return { ok: true, task: result.task };
 }
 
-/** Fold an already-queued user task into its assignee's live turn.
+/** Publish an already-queued user message and offer it to its assignee's live turn.
  *
  * This mutates the existing QueueItem instead of persisting a second user
  * message. The item remains durable until the active runtime acknowledges it
@@ -11019,15 +12414,20 @@ export async function sendConversationTaskNow(
   const item = state.queue.find((candidate) => candidate.taskId === taskId);
   if (!item) return { ok: false, error: 'not_queued' };
   if (item.composerEditing) return { ok: false, error: 'edit_in_progress' };
-  if (item.fromActorId !== USER_ID || item.nested || item.commanderSubtask || item.terminalHandoff || item.imageStudioNativePng) {
+  // A continuation must enter its original turn through FIFO admission,
+  // rather than steering whatever turn is currently running.
+  if (item.fromActorId !== USER_ID || item.nested || item.commanderSubtask || item.terminalHandoff
+    || item.imageStudioNativePng || item.failedTurnRetryMode || item.regionItem) {
     return { ok: false, error: 'not_sendable' };
   }
   const live = _executionForActor(state, item.actor.id);
-  if (!live || !live.running || !live.currentTurnId || live.currentTurnSteerable !== true) {
+  if (!live || !live.running || !live.currentTurnId
+    || (!live.currentTurnSteerable && !live.currentCliTurnAcceptsQueuedSends)) {
     return { ok: false, error: 'turn_not_steerable' };
   }
+  const turnId = live.currentTurnId;
   if (item.steerActiveTurn) return {
-    ok: true, turn_id: live.currentTurnId, message: item.sourceMessage,
+    ok: true, turn_id: turnId, message: item.sourceMessage,
     task: (await taskBoard.listTasks(uid, cid)).find((row) => row.task_id === taskId),
   };
   if (item.sendNowPending) return { ok: false, error: 'send_in_progress' };
@@ -11037,6 +12437,9 @@ export async function sendConversationTaskNow(
   // unfolded leftover later claimed as its own turn is already persisted.
   if (item.deferredBubble) {
     item.sendNowPending = true;
+    if (item.sourceMessage?.to.length === 1 && item.sourceMessage.to[0] === item.actor.id) {
+      item.sourceMessage.send_now = { target_turn_id: turnId, task_id: taskId };
+    }
     try {
       await item.deferredBubble.persist();
     } catch (err) {
@@ -11070,8 +12473,89 @@ export async function sendConversationTaskNow(
     }
   }
   if (live.currentTurnIngress) _scheduleCliSteerDrain(state, live);
-  log.info(`task send-now user=${uid} cid=${cid} task=${maskId(taskId)} actor=${maskId(item.actor.id)} turn=${maskId(live.currentTurnId)}`);
-  return { ok: true, turn_id: live.currentTurnId, message: item.sourceMessage, ...(sentTask ? { task: sentTask } : {}) };
+  log.info(`task send-now user=${uid} cid=${cid} task=${maskId(taskId)} actor=${maskId(item.actor.id)} turn=${maskId(turnId)}`);
+  return { ok: true, turn_id: turnId, message: item.sourceMessage, ...(sentTask ? { task: sentTask } : {}) };
+}
+
+/** Accept only the selected child, using its original assignment and source.
+ * Reopening a conversation never calls this path. */
+export async function restorePlannedTask(uid: string, cid: string, taskId: string):
+  Promise<{ ok: boolean; error?: string; task?: taskBoard.ConversationTask }> {
+  const state = getOrInitCid(uid, cid);
+  const epoch = state.abortEpoch;
+  const unavailable = () => _shutdown.started || state.terminating || state.shuttingDown
+    || state.abortEpoch !== epoch || getActiveUserId() !== uid;
+  if (unavailable() || appConversationOwner(cid)) return { ok: false, error: 'runtime_unavailable' };
+  const [recovery, tasks] = await Promise.all([readPlannedRecovery(uid, cid, taskId), taskBoard.listTasks(uid, cid)]);
+  const task = tasks.find(row => row.task_id === taskId);
+  if (!recovery || !task || !taskBoard.canRestorePlannedTask(task) || recovery.sourceMsgId !== task.source_msg_id) {
+    return { ok: false, error: 'not_queued' };
+  }
+  if (!taskBoard.completedDependencyIds(task, tasks)) return { ok: false, error: 'not_sendable' };
+  const { getConversation } = await import('../chats');
+  const conversation = await getConversation(uid, cid);
+  if (!conversation) return { ok: false, error: 'runtime_unavailable' };
+  if (conversation.project_id) {
+    const { getProject, resolveProjectScope } = await import('../projects');
+    const project = await getProject(uid, conversation.project_id);
+    const scope = project && await resolveProjectScope(uid, conversation.project_id);
+    if (!scope || (task.assignee !== COMMANDER_ID && !scope.agents.includes(task.assignee))) {
+      return { ok: false, error: 'runtime_unavailable' };
+    }
+  }
+  const agent = task.assignee !== COMMANDER_ID ? await agentsFeat.getAgent(task.assignee) : null;
+  if (task.assignee !== COMMANDER_ID && (!agent || !isAgentEnabled(uid, task.assignee))) {
+    return { ok: false, error: 'runtime_unavailable' };
+  }
+  const source = (await readJsonl<GroupMessage>(conversationMessageReadFile(uid, cid)))
+    .find(msg => msg.id === recovery.sourceMsgId && msg.from === USER_ID && !msg.deleted_at);
+  if (!source || unavailable()) return { ok: false, error: 'runtime_unavailable' };
+  if ((await readState(uid, cid)).status === 'aborted') {
+    if (unavailable()) return { ok: false, error: 'runtime_unavailable' };
+    await setStatus(uid, cid, 'idle');
+  }
+  if (unavailable()) return { ok: false, error: 'runtime_unavailable' };
+  claimPlannedRecovery(uid, cid, taskId);
+  const restored = await taskBoard.requeuePlannedTask(uid, cid, task).catch(error => {
+    releasePlannedRecovery(uid, cid, taskId);
+    throw error;
+  });
+  if (!restored || unavailable()) {
+    try { if (restored) await taskBoard.cancelPending(uid, cid, taskId); }
+    finally { releasePlannedRecovery(uid, cid, taskId); }
+    return { ok: false, error: 'not_sendable' };
+  }
+  const actor: Actor = agent
+    ? { id: task.assignee, kind: 'agent', name: agent.name || task.assignee, joined_at: nowIso() }
+    : { id: COMMANDER_ID, kind: 'commander', name: 'Commander', joined_at: nowIso() };
+  const { task: queued, predecessors } = restored;
+  if (!state.taskRun) {
+    state.taskRun = {
+      runId: genId12(), startedAtMs: Date.now(), status: null,
+    };
+    beginBrowserTaskRun(uid, cid, state.taskRun.runId);
+  }
+  resetTaskTokens(cid);
+  for (const id of predecessors) state.settledTasks.set(id, 'done');
+  state.queue.push({
+    actor, taskId, turnId: task.turn_id!, msgId: source.id, fromActorId: USER_ID,
+    sourceClientMsgId: source.client_msg_id,
+    enqueueSeq: ++state.waitClock,
+    plannedRecovery: recovery,
+    afterTaskIds: predecessors,
+    skippedAfterTaskIds: recovery.originalAfterTaskIds.filter(id => !queued.after?.includes(id)),
+    assignmentContext: recovery.assignmentContext,
+    sourceText: task.instruction,
+    orchestrationGoal: boundOrchestrationGoal(task.instruction),
+    sourceRecipients: recovery.sourceRecipients,
+    llmPayload: _readdressLlmTurnPayload(composeLlmTurnPayload(uid, USER_ID, source), [actor.id]),
+    attachments: source.attachments?.slice(),
+    references: source.references?.slice(),
+    useSelections: source.use_selections?.slice(),
+  });
+  emit(state, { type: 'task_state', cid, task: queued });
+  _scheduleAdmissions(state);
+  return { ok: true, task: queued };
 }
 
 async function _releaseCancelledTaskFloor(
@@ -11116,7 +12600,7 @@ async function _stopRunningTask(state: CidState, turnId: string, w: WorkerState)
     // The same actor may already have claimed a queued successor while this
     // import settled. Only abort the model session while this turn owns it.
     if (state.executions.get(turnId) === w && typeof abortActiveSession === 'function') {
-      abortActiveSession(actorSessionId(cid, w.actor), uid);
+      abortActiveSession(executionSessionId(cid, w.actor, w.item), uid);
     }
   } catch (err) {
     log.warn(`task cancel session abort failed cid=${cid}: ${(err as Error).message}`);
@@ -11145,9 +12629,36 @@ export async function cancelConversationTask(
 ): Promise<{ ok: boolean; scope?: 'queued' | 'running' | 'board'; error?: string }> {
   const state = _cids.get(cidKey(uid, cid));
   if (state) {
+    if (state.admittingPlan?.taskId === taskId) {
+      delete state.admittingPlan;
+      try { await forgetPlannedRecovery(uid, cid, taskId); }
+      catch (error) {
+        log.warn('admitting planned task cancellation failed', { cid: maskId(cid), error: logErrorSummary(error) });
+        return { ok: false, error: 'recovery_write_failed' };
+      }
+      const changed = await taskBoard.cancelPending(uid, cid, taskId);
+      if (changed) emit(state, { type: 'task_state', cid, task: changed });
+      return { ok: true, scope: 'queued' };
+    }
     const idx = state.queue.findIndex((it) => it.taskId === taskId);
     if (idx >= 0) {
-      const [item] = state.queue.splice(idx, 1);
+      const item = state.queue[idx];
+      if (item.regionItem) await regionStore.cancelQueuedBatchItem(uid, cid, item.regionItem.batchId, item.regionItem.regionId);
+      const currentIndex = state.queue.indexOf(item);
+      if (currentIndex >= 0) state.queue.splice(currentIndex, 1);
+      const messageRecoverable = isActiveQueuedMessage(uid, cid, item.msgId);
+      if (messageRecoverable || item.plannedRecovery) {
+        try {
+          if (item.plannedRecovery) await forgetPlannedRecovery(uid, cid, taskId);
+          else await forgetQueuedMessage(uid, cid, item.msgId);
+        }
+        catch (error) {
+          state.queue.splice(idx, 0, item);
+          _scheduleAdmissions(state);
+          log.warn('queued cancellation recovery cleanup failed', { cid: maskId(cid), error: logErrorSummary(error) });
+          return { ok: false, error: 'recovery_write_failed' };
+        }
+      }
       const changed = await taskBoard.cancelPending(uid, cid, taskId);
       if (changed) emit(state, { type: 'task_state', cid, task: changed });
       await _releaseCancelledTaskFloor(uid, cid, taskId, item.actor.id, state, item);
@@ -11162,6 +12673,17 @@ export async function cancelConversationTask(
       log.info(`task cancel user=${uid} cid=${cid} task=${maskId(taskId)} scope=running actor=${maskId(w.actor.id)}`);
       return { ok: true, scope: 'running' };
     }
+  }
+  const blockedPlan = state?.blockedItems.get(taskId);
+  if (state && blockedPlan?.plannedRecovery) {
+    state.blockedItems.delete(taskId);
+    try { await forgetPlannedRecovery(uid, cid, taskId); }
+    catch (error) {
+      if (!state.terminating && !state.shuttingDown) state.blockedItems.set(taskId, blockedPlan);
+      log.warn('blocked planned task cancellation failed', { cid: maskId(cid), error: logErrorSummary(error) });
+      return { ok: false, error: 'recovery_write_failed' };
+    }
+    emit(state, { type: 'turn_silent', cid, actor: blockedPlan.actor.id, turn_id: blockedPlan.turnId });
   }
   const changed = await taskBoard.cancelPending(uid, cid, taskId);
   if (changed) {
@@ -11222,8 +12744,11 @@ export async function resumeBlockedTask(
   const item = state?.blockedItems.get(taskId);
   if (!state || !item) return { ok: false, error: 'not_blocked' };
   const changed = await taskBoard.requeueBlocked(uid, cid, taskId);
-  if (!changed) return { ok: false, error: 'not_blocked' };
+  if (!changed || state.blockedItems.get(taskId) !== item) return { ok: false, error: 'not_blocked' };
   state.blockedItems.delete(taskId);
+  // "Run anyway" is a fresh, explicit user admission, not an automatic
+  // dependent continuation of the expired attempt.
+  item.taskBudget = createAgentTaskBudget(uid, cid);
   const remaining = changed.after || [];
   const dropped = (item.afterTaskIds || []).filter((id) => !remaining.includes(id));
   if (remaining.length) item.afterTaskIds = remaining.slice();
@@ -11282,7 +12807,10 @@ export async function reassignConversationTask(
 ): Promise<{ ok: boolean; error?: string }> {
   const id = String(assigneeId || '').trim();
   if (id === USER_ID) return { ok: false, error: 'invalid_assignee' };
-  let actor: Actor;
+  if (_cids.get(cidKey(uid, cid))?.queue.some(item => item.taskId === taskId && item.regionItem)) {
+    return { ok: false, error: 'not_reassignable' };
+  }
+  let actor: Actor & { kind: 'commander' | 'agent' };
   if (id === COMMANDER_ID) {
     actor = { kind: 'commander', id: COMMANDER_ID, name: 'Commander', joined_at: nowIso() };
   } else {
@@ -11295,9 +12823,19 @@ export async function reassignConversationTask(
       return { ok: false, error: 'unknown_agent' };
     }
   }
-  const res = await taskBoard.reassignQueued(uid, cid, taskId, id);
-  if (!res.task) return { ok: false, error: res.error || 'not_queued' };
   const state = _cids.get(cidKey(uid, cid));
+  const res = await taskBoard.reassignQueued(uid, cid, taskId, id, () => {
+    const item = state?.queue.find((it) => it.taskId === taskId);
+    if (!item?.sourceMessage || !isActiveQueuedMessage(uid, cid, item.msgId)) return;
+    try {
+      updateQueuedMessage(uid, cid, { message: { ...item.sourceMessage, to: [id] },
+        recipient: { kind: actor.kind, id, name: actor.name } });
+    } catch (error) {
+      log.warn('queued reassignment recovery write failed', { cid: maskId(cid), error: logErrorSummary(error) });
+      return 'recovery_write_failed';
+    }
+  });
+  if (!res.task) return { ok: false, error: res.error || 'not_queued' };
   if (state) {
     const item = state.queue.find((it) => it.taskId === taskId);
     if (item) {
@@ -11314,7 +12852,7 @@ export async function reassignConversationTask(
 /** Sends still being arranged, for a board that (re)reads its rows. */
 export function listPlanningDispatches(uid: string, cid: string): Array<{ message_id: string; preview: string }> {
   const planning = _cids.get(cidKey(uid, cid))?.planningMessages;
-  return [...(planning || [])].map(([message_id, preview]) => ({ message_id, preview }));
+  return [...(planning || [])].map(([message_id, { preview }]) => ({ message_id, preview }));
 }
 
 /** Read-only board listing for the renderer task panel. */
@@ -11340,6 +12878,10 @@ export function cancelForUserSwitch(uid: string): void {
     _emitTaskRunTerminal(state, 'cancelled');
     state.terminating = true;
     state.abortEpoch += 1;
+    for (const item of state.queue) {
+      releaseQueuedMessage(uid, state.cid, item.msgId);
+      if (item.plannedRecovery && item.taskId) releasePlannedRecovery(uid, state.cid, item.taskId);
+    }
     state.queue.length = 0;
     state.turnsThisActivation = 0;
     for (const [, worker] of state.executions) {
@@ -11374,6 +12916,10 @@ export async function dropConv(uid: string, cid: string): Promise<void> {
   // any further executions from starting; abort the live ones and await
   // their full unwind so Windows never observes an in-flight writer under
   // a directory being deleted.
+  for (const item of state.queue) releaseQueuedMessage(uid, cid, item.msgId);
+  for (const item of [...state.queue, ...state.blockedItems.values()]) {
+    if (item.plannedRecovery && item.taskId) releasePlannedRecovery(uid, cid, item.taskId);
+  }
   state.queue.length = 0;
   const executionPromises: Promise<void>[] = [];
   for (const [, w] of state.executions) {
@@ -11392,6 +12938,8 @@ export async function dropConv(uid: string, cid: string): Promise<void> {
   }
   state.taskWaiters.clear();
   state.dispatchResults.clear();
+  state.commanderTaskChanges.clear();
+  state.commanderCancelledTasks.clear();
   await Promise.allSettled([...state.asyncDispatches]);
   while (state.backgroundWrites.size > 0) {
     await Promise.allSettled([...state.backgroundWrites]);
@@ -11428,45 +12976,12 @@ export function _cidStateForTest(uid: string, cid: string): CidState | null {
 // a compatible resume receives the bounded canonical delta after the last
 // successfully persisted CLI reply.
 
-/** Initialise the coding-agent project directory for a conversation.
- *
- *  The source is the agent detail page's local project-dir setting:
- *  custom override if present, otherwise the effective workspace for
- *  this conversation/project. This runs only while the conversation has
- *  no `coding_project_dir`; once set, that cwd stays stable for the
- *  conversation until the user explicitly switches it through the
- *  directory form. */
-async function _initializeCodingProjectDir(
-  uid: string, cid: string, info: agentsFeat.AgentCliProjectDirInfo,
-): Promise<void> {
-  const cur = await readState(uid, cid);
-  if (cur.coding_project_dir || cur.coding_project_dir_pending) return;
-  const target = info.mode === 'custom' ? info.path : info.effective_path;
-  if (!target) return;
-  // Set-once under the state lock: two coding agents' first turns can race
-  // this initialisation, and both must converge on ONE winner (the read above
-  // is only a fast path). The caller re-reads state and uses the recorded dir.
-  const { applied } = await setCodingProjectDirOnce(uid, cid, target, {
-    explicit: info.mode === 'custom',
-  });
-  if (applied) {
-    log.info('coding project directory initialized', {
-      cid: maskId(cid),
-      source: info.mode,
-    });
-  }
-}
-
-/** Build an `<agent-input-form>` block listing the agent's required
- *  inputs that are still unfulfilled, or return `null` when nothing is
- *  missing. Currently the only auto-injected input is `project_dir`
- *  (coding agents only); we read its fulfilment from `state.coding_project_dir`.
- *  Other required inputs the user has authored on the agent flow through
- *  here too — for those we have no per-conv storage yet, so they're
- *  re-asked on every dispatch (matches the "prompt every turn until
- *  collected" behaviour the in-process branch already has). */
+/** Required launch inputs come from the current task's committed form chain;
+ *  unrelated tasks must collect their own answers. The coding directory stays
+ *  conversation-owned and still requires the directory availability check. */
 async function _maybeBuildCliInputForm(
   uid: string, cid: string, agent: import('../agents').Agent, directoryMissing = false,
+  confirmedInputs: Record<string, unknown> = {},
 ): Promise<string | null> {
   const inputs = Array.isArray(agent.inputs) ? agent.inputs : [];
   if (!inputs.length) return null;
@@ -11476,12 +12991,9 @@ async function _maybeBuildCliInputForm(
   const state = await readState(uid, cid);
   const projectDir = state.coding_project_dir || '';
 
-  const isFulfilled = (fieldId: string): boolean => {
-    if (fieldId === 'project_dir') return !!projectDir && !directoryMissing;
-    return false;
-  };
-
-  const missing = required.filter((f) => !isFulfilled(f.id));
+  const missing = required.filter(field => field.id === 'project_dir'
+    ? !projectDir || directoryMissing
+    : !validateFormAnswers([field], confirmedInputs));
   if (!missing.length) return null;
 
   const body = JSON.stringify({
@@ -11505,6 +13017,7 @@ function _agentMemoryBindingIncompatible(
   return binding.agentMemoryHash !== plan.agentMemoryHash;
 }
 
+
 async function _runCliAgentTurn(opts: {
   uid: string;
   cid: string;
@@ -11522,7 +13035,7 @@ async function _runCliAgentTurn(opts: {
   onActiveRunIngress?: (ingress: LocalActiveRunIngress | null) => void;
   onDiagnostics?: (read: RunHealthReader | null) => void;
   onProcess: (data: Record<string, unknown>) => void;
-  onNativeMessage: (text: string, meta: { startedAtMs: number }) => Promise<void>;
+  onNativeMessage: (text: string, meta: { startedAtMs: number; answered?: boolean }) => Promise<void>;
   onAutoTaskSaved?: (taskId: string, title: string) => void;
   onTodoTaskSaved?: (taskId: string, projectId: string, content: string) => void;
   onAutoTaskDeleted?: (taskId: string) => void;
@@ -11538,6 +13051,7 @@ async function _runCliAgentTurn(opts: {
   failureKind?: GroupMessageFailureKind;
   failureCode?: string;
   failurePhase?: TaskFailurePhase;
+  executionNotStarted?: true;
   historySyncEligible?: boolean;
 }> {
   const runtime = opts.agent.runtime as Extract<NonNullable<import('../agents').AgentRuntime>, { kind: 'cli' }>;
@@ -11557,7 +13071,16 @@ async function _runCliAgentTurn(opts: {
     const message = t(issue.kind === 'denied' ? 'errors.cli_directory_denied' : 'errors.cli_directory_unavailable');
     return { text: message, error: message, failureKind: 'dependency', failureCode: 'project_directory_unavailable' };
   }
-  const formBlock = await _maybeBuildCliInputForm(opts.uid, opts.cid, opts.agent, issue?.kind === 'missing');
+  let taskInput: CliTaskInput;
+  try {
+    taskInput = await _resolveCliTaskInput(opts.item, opts.canonicalRows, opts.agent, opts.uid, opts.cid);
+  } catch (error) {
+    if ((error as { code?: string })?.code !== 'E_FORM_TASK_UNAVAILABLE') throw error;
+    const message = t('errors.task_restore_unavailable');
+    return { text: message, error: message, failureKind: 'dependency', failureCode: 'form_task_unavailable' };
+  }
+  const formBlock = await _maybeBuildCliInputForm(opts.uid, opts.cid, opts.agent,
+    issue?.kind === 'missing', taskInput.confirmedInputs);
   if (formBlock) return { text: formBlock };
 
   // Look up any prior CLI session bound to this (cid, aid, cli). If
@@ -11566,24 +13089,24 @@ async function _runCliAgentTurn(opts: {
   // the native CLI session alone cannot know what other group actors said.
   const cliSessions = await import('../local_agents/sessions');
   const resumeStrategy = localCliResumeStrategy(runtime.cli);
-  const storedBinding = await cliSessions.getBinding(
+  const isolatedRetry = opts.item.failedTurnRetryMode === 'recover';
+  const storedBinding = isolatedRetry ? null : await cliSessions.getBinding(
     opts.uid, opts.cid, opts.agent.agent_id, runtime.cli,
   );
-  let contextPlan: CliContextPlan;
-  try { contextPlan = await _buildCliContextPlan(
+  const contextPlan = await _buildCliContextPlan(
     opts.uid,
     opts.cid,
     opts.agent,
     opts.item,
     opts.canonicalRows,
     opts.language,
-    storedBinding?.historySyncedThroughMessageId,
-    opts.projectId,
-  ); } catch (error) {
-    if ((error as { code?: string })?.code !== 'E_FORM_TASK_UNAVAILABLE') throw error;
-    const message = t('errors.task_restore_unavailable');
-    return { text: message, error: message, failureKind: 'dependency', failureCode: 'form_task_unavailable' };
-  }
+    {
+      historyCursorMessageId: storedBinding?.historySyncedThroughMessageId,
+      projectId: opts.projectId,
+      resolvedTaskBody: taskInput.body,
+      signal: opts.signal,
+    },
+  );
   const cwdFingerprint = fingerprintCliContext(path.resolve(opts.workingDir));
   const cliCapabilities = localCliCapabilities(runtime.cli);
   const permissionPolicy = runtime.permission_policy
@@ -11594,7 +13117,10 @@ async function _runCliAgentTurn(opts: {
   const retryBindingMismatch = opts.item.failedTurnRetryMode === 'resume'
     && !!storedBinding
     && !!opts.item.retrySourceMessageId
-    && storedBinding.sourceMessageId !== opts.item.retrySourceMessageId;
+    && (storedBinding.sourceMessageId !== opts.item.retrySourceMessageId
+      || (storedBinding.terminalStatus === 'running' && storedBinding.turnId !== opts.item.retryFailedTurnId));
+  const requireResumeSession = resumeStrategy !== 'none' && opts.item.failedTurnRetryMode === 'resume'
+    && !!opts.item.retrySourceMessageId && !!opts.item.retryFailedTurnId;
   const cwdMismatch = !!storedBinding?.cwdFingerprint
     && storedBinding.cwdFingerprint !== cwdFingerprint;
   // Legacy bindings have no policy marker. Start them fresh once so Codex or
@@ -11622,6 +13148,11 @@ async function _runCliAgentTurn(opts: {
     || durableContextMismatch
     || permissionPolicyMismatch
     || agentMemoryMismatch;
+
+  if (requireResumeSession && (!storedBinding || retryBindingMismatch || incompatibleBinding)) {
+    const message = t('errors.task_restore_unavailable', undefined, opts.language);
+    return { text: message, error: message, failureKind: 'dependency', failureCode: RETRY_STATE_UNAVAILABLE };
+  }
 
   // A deliberate restart is a hard session boundary. Backends with no resume
   // support, a changed cwd, or a stale user-message bootstrap must not leave a
@@ -11683,6 +13214,9 @@ async function _runCliAgentTurn(opts: {
   let claudeMessageText = '';
   /** Wall-clock moment the current native message's first token arrived. */
   let claudeMessageStartedAtMs = 0;
+  /** The current native message closed a completed result before Claude
+   *  handed the run to live background tasks: it is a reply, not commentary. */
+  let claudeMessageAnswered = false;
   const codexStreamFilter = runtime.cli === 'codex'
     ? new CodexFileCitationStreamFilter()
     : null;
@@ -11727,6 +13261,56 @@ async function _runCliAgentTurn(opts: {
   // retry a pre-execution rejection with bounded recovery; either way, clear
   // the stale binding before persisting any replacement session.
   let resumeRejected = false;
+  const saveSession = async (sessionId: string, runId: string, terminalStatus: string) => {
+    if (isolatedRetry) return;
+    // A raw slash command cannot carry a user-message bootstrap without losing
+    // its leading slash. Native-instruction CLIs still receive their system
+    // field, and an existing user-message session already owns the bootstrap.
+    // A fresh/recovered user-message slash session does not: persist its handle
+    // without a durable hash so the next ordinary turn establishes a correctly
+    // instructed fresh session instead of treating the slash-only session as
+    // fully initialized.
+    const durableInstructionsAppliedToSession =
+      cliCapabilities.instructionChannel === 'native'
+      || !contextPlan.passthrough
+      || (
+        !!resumeSessionId
+        && !resumeRejected
+        && cliCapabilities.durableInstructionScope === 'session'
+      );
+    const agentMemoryAppliedToSession = cliCapabilities.agentMemory
+      && (
+        !contextPlan.passthrough
+        || (
+          !!resumeSessionId
+          && !resumeRejected
+          && !!storedBinding
+          && !_agentMemoryBindingIncompatible(storedBinding, contextPlan)
+        )
+      );
+
+    await cliSessions.setSessionId(opts.uid, opts.cid, opts.agent.agent_id, runtime.cli, sessionId, {
+      sourceMessageId: opts.item.msgId,
+      turnId: opts.item.turnId,
+      runId,
+      terminalStatus,
+      cwdFingerprint,
+      permissionPolicy,
+      ...(agentMemoryAppliedToSession && contextPlan.agentMemoryHash
+        ? {
+            agentMemoryHash: contextPlan.agentMemoryHash,
+            agentMemoryEntryHashes: contextPlan.agentMemoryEntryHashes ?? [],
+          }
+        : {}),
+      ...(durableInstructionsAppliedToSession
+        ? {
+            durableContextHash: contextPlan.durableHash,
+            contextProtocolVersion: contextPlan.version,
+          }
+        : {}),
+    });
+  };
+  let checkpointWrite = Promise.resolve();
   let asyncMessageWrites = Promise.resolve();
   const result = await runner.run({
     uid: opts.uid,
@@ -11735,6 +13319,8 @@ async function _runCliAgentTurn(opts: {
     agentName: opts.agent.name || opts.agent.agent_id,
     conversationTitle: opts.conversationTitle,
     currentMessageId: opts.item.msgId,
+    predecessorHistoryRecords: opts.item.predecessorHistoryRecords,
+    automaticTodoTarget: opts.item.automaticTodoTarget,
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
     cli: runtime.cli as import('../local_agents/registry').LocalCliType,
     customArgs: runtime.custom_args,
@@ -11742,6 +13328,14 @@ async function _runCliAgentTurn(opts: {
     thinkingLevel: runtime.thinking_level,
     permissionPolicy,
     resumeSessionId: resumeSessionId || undefined,
+    requireResumeSession,
+    ...(resumeStrategy !== 'none' ? {
+      onSessionStarted: (sessionId: string, runId: string) => {
+        // The backend has acknowledged this turn. Persist its source and host
+        // turn before a crash can leave only the previous session binding.
+        if (!requireResumeSession || sessionId === resumeSessionId) checkpointWrite = saveSession(sessionId, runId, 'running');
+      },
+    } : {}),
     prompt: promptText,
     systemPrompt: materializedContext.systemPrompt,
     resumeFallbackPrompt: materializedContext.resumeFallbackPrompt,
@@ -11759,7 +13353,7 @@ async function _runCliAgentTurn(opts: {
     onAutoTaskDeleted: opts.onAutoTaskDeleted,
     onTodoTaskDeleted: opts.onTodoTaskDeleted,
     onOutputsPublished: (paths) => {
-      declaredOutputs = paths.filter((p) => {
+      const accepted = paths.filter((p) => {
         if (produced.has(p) && !observedOutputs.has(p) && isExistingProducedFile(p)) return true;
         if (!isFileCreatedAfterFence(p, cliCreationFence)) return false;
         const version = readProducedFileVersion(p);
@@ -11768,7 +13362,8 @@ async function _runCliAgentTurn(opts: {
         produced.add(p);
         return true;
       });
-      return [...declaredOutputs];
+      if (accepted.length > 0 || paths.length === 0 || declaredOutputs === undefined) declaredOutputs = accepted;
+      return [...accepted];
     },
     onEvent: e => {
       if (e.type !== 'text-delta' && e.type !== 'done') {
@@ -11795,10 +13390,14 @@ async function _runCliAgentTurn(opts: {
             if (runtime.cli === 'claude' && !slashCommandName) {
               const messageId = typeof e.itemId === 'string' ? e.itemId : '';
               if (messageId && claudeMessageId && messageId !== claudeMessageId) {
-                const write = opts.onNativeMessage(claudeMessageText, { startedAtMs: claudeMessageStartedAtMs });
+                const write = opts.onNativeMessage(claudeMessageText, {
+                  startedAtMs: claudeMessageStartedAtMs,
+                  ...(claudeMessageAnswered ? { answered: true } : {}),
+                });
                 void write.catch(() => {});
                 asyncMessageWrites = asyncMessageWrites.then(() => write);
                 claudeMessageText = '';
+                claudeMessageAnswered = false;
               }
               if (messageId && messageId !== claudeMessageId) {
                 claudeMessageId = messageId;
@@ -11951,6 +13550,10 @@ async function _runCliAgentTurn(opts: {
           break;
         case 'status':
           if ((e as any).status === 'resume-rejected') resumeRejected = true;
+          if (runtime.cli === 'claude' && (e as any).resultBoundary === true
+              && claudeMessageText.trim() && !slashCommandName) {
+            claudeMessageAnswered = true;
+          }
           if (runtime.cli === 'claude' && (e as any).status === 'usage') {
             const reportedModel = (e as any).usage?.model;
             if (typeof reportedModel === 'string' && reportedModel.trim()) {
@@ -11985,14 +13588,16 @@ async function _runCliAgentTurn(opts: {
             opts.onProcess({ type: 'commentary-finalized', text: claudeMessageText });
           }
           if ((e as any).status === 'cancelled') aborted = true;
-          if (typeof (e as any).sessionId === 'string') backendSessionId = (e as any).sessionId as string;
+          if (typeof e.sessionId === 'string' && (!requireResumeSession || e.sessionId === resumeSessionId)) {
+            backendSessionId = e.sessionId;
+          }
           break;
         default:
           opts.onProcess({ type: 'event', event: { stream: 'cli', data: e as unknown as Record<string, unknown> } });
       }
     },
   }).finally(async () => {
-    try { await asyncMessageWrites; }
+    try { await Promise.all([asyncMessageWrites, checkpointWrite]); }
     finally { await finishCliAsyncInputs(opts.uid, opts.cid, opts.item.turnId); }
   });
 
@@ -12022,64 +13627,8 @@ async function _runCliAgentTurn(opts: {
     await cliSessions.clearForAgent(opts.uid, opts.cid, opts.agent.agent_id);
   }
 
-  // A raw slash command cannot carry a user-message bootstrap without losing
-  // its leading slash. Native-instruction CLIs still receive their system
-  // field, and an existing user-message session already owns the bootstrap.
-  // A fresh/recovered user-message slash session does not: persist its handle
-  // without a durable hash so the next ordinary turn establishes a correctly
-  // instructed fresh session instead of treating the slash-only session as
-  // fully initialized.
-  const durableInstructionsAppliedToSession =
-    cliCapabilities.instructionChannel === 'native'
-    || !contextPlan.passthrough
-    || (
-      !!resumeSessionId
-      && !resumeRejected
-      && cliCapabilities.durableInstructionScope === 'session'
-    );
-  const agentMemoryAppliedToSession = cliCapabilities.agentMemory
-    && (
-      !contextPlan.passthrough
-      || (
-        !!resumeSessionId
-        && !resumeRejected
-        && !!storedBinding
-        && !_agentMemoryBindingIncompatible(storedBinding, contextPlan)
-      )
-    );
-
-  // Persist the (possibly new) session id for EVERY terminal status that
-  // reported one — not just success. Claude reports its session id at
-  // turn start (system/init), so a watchdog-killed or failed turn still
-  // has its partial conversation in the CLI's own session store —
-  // persisting the id lets the plan-step transient retry (and any manual
-  // resend) `--resume` that context instead of replaying from the
-  // pre-kill session. If resume recovery created a replacement session, save
-  // that freshest id after the stale binding was cleared above. Await the
-  // small local write so the failure bubble cannot
-  // become retryable before its exact-attempt provenance is durable, and so a
-  // rejected-session clear cannot race a replacement binding write.
   if (backendSessionId && resumeStrategy !== 'none') {
-    await cliSessions.setSessionId(opts.uid, opts.cid, opts.agent.agent_id, runtime.cli, backendSessionId, {
-      sourceMessageId: opts.item.msgId,
-      turnId: opts.item.turnId,
-      runId: result.runId,
-      terminalStatus: result.status,
-      cwdFingerprint,
-      permissionPolicy,
-      ...(agentMemoryAppliedToSession && contextPlan.agentMemoryHash
-        ? {
-            agentMemoryHash: contextPlan.agentMemoryHash,
-            agentMemoryEntryHashes: contextPlan.agentMemoryEntryHashes ?? [],
-          }
-        : {}),
-      ...(durableInstructionsAppliedToSession
-        ? {
-            durableContextHash: contextPlan.durableHash,
-            contextProtocolVersion: contextPlan.version,
-          }
-        : {}),
-    });
+    await saveSession(backendSessionId, result.runId, result.status);
   }
   const producedFiles = { produced: Array.from(produced), observedOutputs };
   if (result.status === 'missing_cli') {
@@ -12155,7 +13704,8 @@ async function _runCliAgentTurn(opts: {
       ...producedFiles,
       published: publishedOutputs,
       failureKind: 'runtime',
-      failurePhase: 'tool',
+      failurePhase: result.executionNotStarted ? 'preflight' : 'tool',
+      ...(result.executionNotStarted ? { executionNotStarted: true as const } : {}),
       failureCode: result.status === 'timeout'
         ? (result.timeoutKind === 'wall' ? 'cli_wall_timeout' : result.timeoutKind === 'idle' ? 'cli_idle_timeout' : 'cli_timeout')
         : result.failureCategory || 'cli_failed',
@@ -12170,11 +13720,12 @@ async function _runCliAgentTurn(opts: {
       ...(result.commanderHandoff ? { commanderHandoff: result.commanderHandoff } : {}),
     };
   }
+  const historySyncEligible = !isolatedRetry && !contextPlan.passthrough;
   return {
     text: finalText,
     ...producedFiles,
     published: publishedOutputs,
-    historySyncEligible: !contextPlan.passthrough,
+    historySyncEligible,
     ...(result.commanderHandoff ? { commanderHandoff: result.commanderHandoff } : {}),
   };
 }
@@ -12292,14 +13843,16 @@ async function _readCliFormSourceRows(uid: string, cid: string, agentId: string,
   }
 }
 
-async function _resolveCliTaskBody(
+type CliTaskInput = { body: string; confirmedInputs: Record<string, unknown> };
+
+async function _resolveCliTaskInput(
   item: Pick<QueueItem, 'llmPayload' | 'taskId' | 'assignmentContext' | 'predecessorContext'>,
   history: GroupMessage[],
   agent: Pick<import('../agents').Agent, 'name' | 'agent_id'>,
   uid: string,
   cid: string,
   reloadSource = true,
-): Promise<string> {
+): Promise<CliTaskInput> {
   const submission = decodeSubmission(item.llmPayload);
   if (!submission) {
     const unwrapped = _unwrapLlmTurnPayload(item.llmPayload) ?? item.llmPayload;
@@ -12310,7 +13863,7 @@ async function _resolveCliTaskBody(
     // paths explicitly, and survive the delta cursor paths that can omit a
     // predecessor's reply.
     const prelude = _turnInputPrelude(item);
-    return prelude ? `${prelude}\n\n${body}` : body;
+    return { body: prelude ? `${prelude}\n\n${body}` : body, confirmedInputs: {} };
   }
 
   const unavailable = () => Object.assign(new Error('The form task is unavailable; send the task again to continue.'),
@@ -12327,18 +13880,27 @@ async function _resolveCliTaskBody(
     let sourceQuestion = question;
     let source = question?.source_message_id ? byId.get(question.source_message_id) : undefined;
     const answers: Record<string, unknown>[] = [];
+    const confirmedAnswers: Record<string, unknown>[] = [];
+    let answer = submission;
     const seen = new Set<string>();
     while (source && !source.deleted_at && !seen.has(source.id)) {
       seen.add(source.id);
       if ((positions.get(source.id) ?? Infinity) >= (positions.get(sourceQuestion?.id || '') ?? -1)) return undefined;
       if (!source.to?.includes(agent.agent_id)) return undefined;
+      const form = sourceQuestion?.form;
+      if (form?.submitted && form.values && isDeepStrictEqual(form.values, answer.values)) {
+        confirmedAnswers.push(form.values);
+      }
       const earlier = decodeSubmission(source.model_text || source.text || '');
-      if (!earlier) return { question: question!, source, values: Object.assign({}, ...answers.reverse(), submission.values) };
+      if (!earlier) return { question: question!, source,
+        values: Object.assign({}, ...answers.reverse(), submission.values),
+        confirmedInputs: Object.assign(Object.create(null), ...confirmedAnswers.reverse()) as Record<string, unknown> };
       if (earlier.agent_id !== agent.agent_id) return undefined;
       answers.push(earlier.values);
       const parent = forms.get(earlier.form_id);
       if (!parent?.source_message_id || (question?.task_id && parent.task_id && parent.task_id !== question.task_id)) return undefined;
       if ((positions.get(parent.id) ?? Infinity) >= (positions.get(source.id) ?? -1)) return undefined;
+      answer = earlier;
       sourceQuestion = parent;
       source = byId.get(parent.source_message_id);
     }
@@ -12375,7 +13937,7 @@ async function _resolveCliTaskBody(
   if (extraValues.length) {
     lines.push('', '## Confirmed parameters', ...extraValues);
   }
-  return lines.join('\n');
+  return { body: lines.join('\n'), confirmedInputs: resolved.confirmedInputs };
 }
 
 /** The form commit and CLI invocation share the same source/owner check.
@@ -12384,7 +13946,7 @@ export async function assertCliFormTaskSource(
   uid: string, cid: string, agent: Pick<import('../agents').Agent, 'name' | 'agent_id'>,
   form: ChatFormPayload, rows: GroupMessage[],
 ): Promise<void> {
-  await _resolveCliTaskBody({ llmPayload: encodeSubmission(form, {}) }, rows, agent, uid, cid, false);
+  await _resolveCliTaskInput({ llmPayload: encodeSubmission(form, {}) }, rows, agent, uid, cid, false);
 }
 
 async function _buildCliContextPlan(
@@ -12394,9 +13956,14 @@ async function _buildCliContextPlan(
   item: QueueItem,
   canonicalRows: GroupMessage[],
   language: Lang,
-  historyCursorMessageId?: string,
-  projectId?: string,
+  options: {
+    historyCursorMessageId?: string;
+    projectId?: string;
+    resolvedTaskBody?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<CliContextPlan> {
+  const { historyCursorMessageId, projectId, resolvedTaskBody } = options;
   // Slash commands must remain the literal turn input so the CLI's native
   // dispatcher sees the leading slash. Native instruction-channel adapters
   // may still receive the durable Orkas protocol separately.
@@ -12430,6 +13997,8 @@ async function _buildCliContextPlan(
   const memoryFeat = await import('../memory');
   const turnContext: string[] = [];
   if (!passthrough) {
+    const retryTarget = restartRetryTarget(item);
+    if (retryTarget) turnContext.push(retryTarget);
     const { resolveConversationAssistanceForTurn } = await import('../conversation_assistance_context');
     const assistance = await resolveConversationAssistanceForTurn(uid, cid, {
       agentId: agent.agent_id, outputDelivery: item.outputDelivery,
@@ -12466,10 +14035,10 @@ async function _buildCliContextPlan(
     );
   }
 
-  const taskBody = await _resolveCliTaskBody(item, canonicalRows, agent, uid, cid);
+  const taskBody = resolvedTaskBody ?? (await _resolveCliTaskInput(item, canonicalRows, agent, uid, cid)).body;
   const attDir = chatAttachmentDirForConversation(uid, cid);
   const turnAttachments = (item.attachments || []).map((name) => path.join(attDir, name));
-
+  if (item.regionImagePath) turnAttachments.push(item.regionImagePath);
   let runtimeProtocol = '';
   try {
     const stateFile = await readState(uid, cid);
@@ -12496,8 +14065,7 @@ async function _buildCliContextPlan(
     projectContext,
     language,
   });
-  const history = _priorCliHistory(item, canonicalRows)
-    .filter(_isCanonicalCliHistoryMessage);
+  const history = _priorCliHistory(item, canonicalRows).filter(_isCanonicalCliHistoryMessage);
   const actorNames = new Map<string, string>();
   try {
     const members = await readMembers(uid, cid);
@@ -12508,21 +14076,19 @@ async function _buildCliContextPlan(
       error: logErrorSummary(err),
     });
   }
-  const historyTurns = _buildCliHistoryTurns(uid, history, actorNames, attDir);
   const cursorIndex = historyCursorMessageId
     ? history.findIndex((message) => message.id === historyCursorMessageId)
     : -1;
-  const deltaTurns = cursorIndex >= 0
-    ? _buildCliHistoryTurns(uid, history.slice(cursorIndex + 1), actorNames, attDir)
-    : historyTurns;
-  const recoveryContext = buildCliConversationContext({
-    turns: historyTurns,
+  const recovery = projectCliConversationContext({
+    ..._buildCliHistoryTurns(uid, history, actorNames, attDir),
     mode: 'recovery',
   });
-  const incrementalContext = cursorIndex >= 0
-    ? buildCliConversationContext({ turns: deltaTurns, mode: 'incremental' })
-    : recoveryContext;
-  return createCliContextPlan({
+  const incremental = cursorIndex >= 0
+    ? projectCliConversationContext({
+      ..._buildCliHistoryTurns(uid, history.slice(cursorIndex + 1), actorNames, attDir), mode: 'incremental',
+    })
+    : recovery;
+  const plan = createCliContextPlan({
     durableInstructions,
     agentMemoryHash,
     agentMemoryEntryHashes,
@@ -12535,10 +14101,11 @@ async function _buildCliContextPlan(
         attachmentPaths: turnAttachments,
         runtimeProtocol,
       }),
-    recoveryContext: passthrough ? '' : recoveryContext,
-    incrementalContext: passthrough ? '' : incrementalContext,
+    recoveryContext: passthrough ? '' : recovery.text,
+    incrementalContext: passthrough ? '' : incremental.text,
     passthrough,
   });
+  return plan;
 }
 
 export async function _buildCliContextPlanForTest(
@@ -12560,19 +14127,21 @@ export async function _buildCliContextPlanForTest(
     item,
     messages,
     options.language ?? resolveLanguageForUser(uid),
-    options.historyCursorMessageId,
-    projectId,
+    { historyCursorMessageId: options.historyCursorMessageId, projectId },
   );
 }
 
-function _priorCliHistory(item: QueueItem, rows: GroupMessage[]): GroupMessage[] {
+function _cliHistoryBoundaryId(item: QueueItem): string {
   // On a deliberate retry restart, the authoritative task body already
   // contains the original request. Bridge only conversation context before
   // that request; replaying the failed attempt would undermine the restart.
-  const boundaryId = item.failedTurnRetryMode === 'restart' && item.retrySourceMessageId
+  return (item.failedTurnRetryMode === 'restart' || item.failedTurnRetryMode === 'recover') && item.retrySourceMessageId
     ? item.retrySourceMessageId
     : item.msgId;
-  const idx = rows.findIndex((m) => m.id === boundaryId);
+}
+
+function _priorCliHistory(item: QueueItem, rows: GroupMessage[]): GroupMessage[] {
+  const idx = rows.findIndex((m) => m.id === _cliHistoryBoundaryId(item));
   return idx >= 0 ? rows.slice(0, idx) : rows;
 }
 
@@ -12588,10 +14157,12 @@ function _buildCliHistoryTurns(
   messages: readonly GroupMessage[],
   actorNames: ReadonlyMap<string, string>,
   attachmentDir: string,
-): CliHistoryTurn[] {
+): { turns: CliHistoryTurn[]; olderTurns: number } {
   const turns: CliHistoryTurn[] = [];
   let current: CliHistoryTurn | null = null;
-  let ordinal = 0;
+  const starts = messages.flatMap((message, index) => index === 0 || message.from === USER_ID ? [index] : []);
+  const olderTurns = Math.max(0, starts.length - CLI_HISTORY_MAX_TURNS);
+  let ordinal = olderTurns;
   const label = (actorId: string) => {
     if (actorId === USER_ID) return 'User';
     if (actorId === COMMANDER_ID) return 'Commander';
@@ -12599,7 +14170,8 @@ function _buildCliHistoryTurns(
     return name && name !== actorId ? `${name} (${actorId})` : actorId;
   };
 
-  for (const message of messages) {
+  for (let index = starts[olderTurns] ?? 0; index < messages.length; index += 1) {
+    const message = messages[index];
     if (message.from === USER_ID || !current) {
       ordinal += 1;
       current = { id: String(ordinal), messages: [] };
@@ -12620,11 +14192,10 @@ function _buildCliHistoryTurns(
         ? `Produced files: ${JSON.stringify(message.produced)}`
         : '',
     ].filter(Boolean);
-    current.messages.push(
-      [`[message_id=${message.id}; ${label(message.from)} -> ${to}]`, body, ...details]
+    const author = label(message.from);
+    current.messages.push({ id: message.id, text: [`[message_id=${message.id}; ${author} -> ${to}]`, body, ...details]
         .filter(Boolean)
-        .join('\n'),
-    );
+        .join('\n') });
   }
-  return turns;
+  return { turns, olderTurns };
 }

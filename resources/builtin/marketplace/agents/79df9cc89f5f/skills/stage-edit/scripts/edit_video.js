@@ -3,8 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const OPS = new Set(['probe', 'trim', 'concat', 'burnsubs', 'overlay', 'extract_frame', 'loudness', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
-const OUTPUT_OPS = new Set(['trim', 'concat', 'burnsubs', 'overlay', 'extract_frame', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
+const OPS = new Set(['probe', 'trim', 'concat', 'burnsubs', 'captions', 'overlay', 'extract_frame', 'loudness', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
+const OUTPUT_OPS = new Set(['trim', 'concat', 'burnsubs', 'captions', 'overlay', 'extract_frame', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
 // The ops that read --start and --duration; every other op works on the whole input.
 const START_OPS = new Set(['trim', 'extract_frame', 'mix']);
 const DURATION_OPS = new Set(['trim']);
@@ -159,6 +159,12 @@ function parseArgs(args) {
     else if (a.startsWith('--pad-sec=')) out.padSec = parseNumber(a.slice('--pad-sec='.length), '--pad-sec');
     else if (a === '--min-keep-sec') { out.minKeepSec = parseNumber(nextValue(args, i, a), a); i += 1; }
     else if (a.startsWith('--min-keep-sec=')) out.minKeepSec = parseNumber(a.slice('--min-keep-sec='.length), '--min-keep-sec');
+    else if (a === '--fixes') { out.fixes = parseJsonOrFile(nextValue(args, i, a), a); i += 1; }
+    else if (a.startsWith('--fixes=')) out.fixes = parseJsonOrFile(a.slice('--fixes='.length), '--fixes');
+    else if (a === '--headings') { out.headings = parseJsonOrFile(nextValue(args, i, a), a); i += 1; }
+    else if (a.startsWith('--headings=')) out.headings = parseJsonOrFile(a.slice('--headings='.length), '--headings');
+    else if (a === '--emphasis') { out.emphasis = parseList(nextValue(args, i, a), a); i += 1; }
+    else if (a.startsWith('--emphasis=')) out.emphasis = parseList(a.slice('--emphasis='.length), '--emphasis');
     else if (a === '--fillers') { out.fillers.push(...parseList(nextValue(args, i, a), a)); i += 1; }
     else if (a.startsWith('--fillers=')) out.fillers.push(...parseList(a.slice('--fillers='.length), '--fillers'));
     else if (a === '--aspect') { out.aspect = nextValue(args, i, a); i += 1; }
@@ -275,6 +281,18 @@ module.exports = async function editVideoScript({ args }) {
     if (START_OPS.has(opts.op)) fail('E_ARGS', `${opts.op} takes --start but not --duration.`);
     fail('E_ARGS', `${opts.op} does not take ${ignoredRange.join(' or ')}: it works on the whole input. Cut the part you want with --op trim first, then run ${opts.op} on that file.`);
   }
+  // 2026-12-07: a run passed its emphasis, fixes and headings to burnsubs, which ignored them, and
+  // shipped captions with none of them.
+  const captionOptions = [
+    ...(opts.emphasis !== undefined ? ['--emphasis'] : []),
+    ...(opts.fixes !== undefined ? ['--fixes'] : []),
+    ...(opts.headings !== undefined ? ['--headings'] : []),
+  ];
+  if (captionOptions.length && opts.op !== 'captions') {
+    const many = captionOptions.length > 1;
+    const named = many ? `${captionOptions.slice(0, -1).join(', ')} and ${captionOptions[captionOptions.length - 1]}` : captionOptions[0];
+    fail('E_ARGS', `${named} ${many ? 'are options' : 'is an option'} of --op captions; --op ${opts.op} would ignore ${many ? 'them' : 'it'}. Pass ${many ? 'them' : 'it'} to the captions call, then burn the .srt it writes.`);
+  }
 
   const params = { op: opts.op };
 
@@ -297,6 +315,28 @@ module.exports = async function editVideoScript({ args }) {
   if (opts.op === 'overlay') {
     if (!opts.overlayPath) fail('E_ARGS', 'overlay requires --overlay');
     params.overlayAbsPath = inputFile(opts.overlayPath, 'overlay');
+  }
+  if (opts.op === 'captions') {
+    if (!opts.transcriptPath) fail('E_ARGS', 'captions requires --transcript: the video_studio speech.transcribe JSON of this --input, made with timestamps "word". Transcribe the finished video and run it again.');
+    params.transcriptAbsPath = inputFile(opts.transcriptPath, 'transcript');
+    if (!/\.srt$/i.test(String(opts.outputPath || ''))) fail('E_ARGS', 'captions writes an .srt file: give --output a path ending in .srt, such as subs/captions.srt.');
+    if (opts.fixes !== undefined) {
+      const fixes = opts.fixes;
+      if (!fixes || typeof fixes !== 'object' || Array.isArray(fixes) || Object.values(fixes).some((v) => typeof v !== 'string')) {
+        fail('E_ARGS', `--fixes takes a JSON object from what the transcript heard to what was said, for example '{"康":"坑"}'.`);
+      }
+      params.fixes = fixes;
+    }
+    if (opts.headings !== undefined) {
+      const headings = opts.headings;
+      if (!headings || typeof headings !== 'object' || Array.isArray(headings) || Object.values(headings).some((v) => typeof v !== 'string')) {
+        fail('E_ARGS', `--headings takes a JSON object from the words said to the heading shown from then on, for example '{"第一个坑":"坑一：规则太复杂"}'.`);
+      }
+      params.headings = headings;
+    }
+    // A Chinese list is often written with full-width commas or 、.
+    const emphasis = (opts.emphasis || []).flatMap((term) => term.split(/[，、]/)).map((term) => term.trim()).filter(Boolean);
+    if (emphasis.length) params.emphasis = emphasis;
   }
   if (opts.op === 'remove_fillers') {
     if (!opts.transcriptPath) fail('E_ARGS', 'remove_fillers requires --transcript: the video_studio speech.transcribe JSON for this input, made with timestamps "word". Pass its transcript_path and run it again.');
@@ -368,6 +408,12 @@ module.exports = async function editVideoScript({ args }) {
   else if (opts.op === 'normalize_loudness') {
     if (result.path) payload.media = `chat-media://local/${result.path}`;
     payload.text = `normalize_loudness wrote ${result.path}; measured loudness is available in loudness.`;
+  }
+  else if (opts.op === 'captions') {
+    payload.text = `captions wrote ${result.captions} captions to ${result.path}${outputRenamed ? ` (renamed from ${requestedOutputAbsPath})` : ''}.`
+      + (result.unmatched_emphasis ? ` Not in the transcript, so not highlighted: ${result.unmatched_emphasis.join(', ')}; use the words as the captions write them.` : '')
+      + (result.unmatched_fixes ? ` Not in the transcript, so not corrected: ${result.unmatched_fixes.join(', ')}.` : '')
+      + (result.unmatched_headings ? ` Not in the transcript, so not shown: ${result.unmatched_headings.join(', ')}.` : '');
   }
   else if (result.path) {
     payload.media = `chat-media://local/${result.path}`;

@@ -44,6 +44,7 @@ const DEFAULT_BUDGET_ROOM_TOKENS = 36_000;
  *  emergency layer alone (triggers parked at the window, see
  *  `windowTooSmall`) instead of thrashing summarization calls. */
 const MIN_LAYERED_ROOM_TOKENS = CONTEXT_COMPACTION_SUMMARY_PREFERRED_MAX_TOKENS * 8;
+const MIN_PROACTIVE_ACTIVE_SHARE_TOKENS = CONTEXT_COMPACTION_SUMMARY_PREFERRED_MAX_TOKENS * 4;
 
 /** Leave growth room between compaction checks without capping a batch at
  * this share. Small-window reserve floors reduce compaction planning room. */
@@ -67,6 +68,8 @@ export const MAX_PER_RESULT_INLINE_TOKENS = 10_000;
 export const MAX_VERBATIM_DOCUMENT_INLINE_TOKENS = 25_000;
 
 export type ContextBudget = {
+  /** Whether the post-reserve active share can support proactive summaries. */
+  proactiveCompaction: boolean;
   /** Effective active-turn trigger: the fixed share plus the room the history
    *  layer is not occupying (`activeBorrowedTokens`). */
   activeProcessTrigger: number;
@@ -96,8 +99,9 @@ function deriveContextBudget(
   usable: number,
   residentState: number,
   historyOccupancy?: number,
+  roomBeforeRetainedImages = room,
 ): ContextBudget {
-  const windowTooSmall = room < MIN_LAYERED_ROOM_TOKENS;
+  const windowTooSmall = roomBeforeRetainedImages < MIN_LAYERED_ROOM_TOKENS;
   const inlineFloor = Math.min(TOOL_RESULT_RESERVE_FLOOR_TOKENS, Math.floor(usable * 0.1));
   const toolResultReserveTokens = Math.max(inlineFloor, windowTooSmall ? 0 : Math.round(room * INLINE_ROOM_SHARE));
   const rest = Math.max(0, room - toolResultReserveTokens);
@@ -117,6 +121,7 @@ function deriveContextBudget(
     Math.max(CONTEXT_COMPACTION_SUMMARY_PREFERRED_MAX_TOKENS, Math.round(activeShare * SUMMARY_TARGET_SHARE_OF_ACTIVE)),
   );
   return {
+    proactiveCompaction: !windowTooSmall && activeShare >= MIN_PROACTIVE_ACTIVE_SHARE_TOKENS,
     activeProcessTrigger,
     activeBorrowedTokens,
     activeRetainTokens,
@@ -154,6 +159,8 @@ export function contextBudget(input: {
   /** Measured non-foldable state already in the request: the active user
    *  message, injected ledgers, plan anchor and existing summaries. */
   residentStateTokens?: number;
+  /** Tool images carried through checkpoints, including ones already archived. */
+  retainedImageTokens?: number;
   /** Completed history occupancy in calibrated estimated tokens. Used only
    *  to derive active-process borrowing, never to trigger history compression. */
   historyOccupancyTokens?: number;
@@ -163,7 +170,9 @@ export function contextBudget(input: {
   const ceiling = Math.max(0, Math.trunc(input.requestCeilingTokens) || 0);
   const overhead = Math.max(0, Math.trunc(input.fixedOverheadTokens) || 0);
   const resident = Math.max(0, Math.trunc(input.residentStateTokens ?? 0) || 0);
-  const room = Math.max(0, ceiling - overhead - resident);
+  const retainedImages = Math.max(0, Math.trunc(input.retainedImageTokens ?? 0) || 0);
+  const roomBeforeRetainedImages = Math.max(0, ceiling - overhead - resident);
+  const room = Math.max(0, roomBeforeRetainedImages - retainedImages);
   const occupancy = Number.isFinite(input.historyOccupancyTokens as number) ? (input.historyOccupancyTokens as number) : undefined;
-  return deriveContextBudget(room, usable, resident, occupancy);
+  return deriveContextBudget(room, usable, resident + retainedImages, occupancy, roomBeforeRetainedImages);
 }

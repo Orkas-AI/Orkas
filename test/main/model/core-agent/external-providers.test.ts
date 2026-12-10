@@ -1,5 +1,6 @@
 import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all';
 import type { Message } from '#core-agent';
+import { modelCatalogFixtureFile } from '../../../helpers/model-catalog-fixture';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 const coreAgentMocks = vi.hoisted(() => ({createPiProvider:vi.fn(({provider}: {provider:string}) => ({id:provider,name:provider,complete:vi.fn(),stream:vi.fn(),validateAuth:vi.fn()}))}));
@@ -103,6 +104,29 @@ describe('external-providers › Orkas API model', () => {
       baseUrl: 'https://orkas.ai/v1',
       input: ['text', 'image'],
     });
+  });
+});
+
+describe('external-providers › custom model window from the catalog', () => {
+  it('applies the looked-up window in all three custom protocols and keeps unknown ids at the default', async () => {
+    const windows = await import('../../../../src/main/model/core-agent/custom-model-window');
+    const { buildCustomResponsesModel } = await import('../../../../src/main/model/core-agent/external-providers');
+    windows._resetCustomModelWindowsForTest();
+    windows.primeCustomModelWindows({ listPiProviders: () => ['fixture'],
+      listPiModels: () => [{ id: 'catalog-known', contextWindow: 1_050_000 }] });
+    try {
+      const config = { baseUrl: 'https://gateway.example.test/v1', contextWindow: 131_072, maxTokens: 16_384 };
+      expect(buildCustomOpenAICompatibleModel('catalog-known', config).contextWindow).toBe(1_000_000);
+      expect(buildCustomResponsesModel('vendor/catalog-known', config).contextWindow).toBe(1_000_000);
+      expect(buildCustomAnthropicModel('Catalog-Known', config).contextWindow).toBe(1_000_000);
+      expect(buildCustomOpenAICompatibleModel('unlisted-alias', config).contextWindow).toBe(131_072);
+      expect(buildCustomOpenAICompatibleModel('catalog-known', { ...config, contextWindow: 96_000 }).contextWindow)
+        .toBe(96_000);
+      const pinned = { ...config, contextWindowPinned: true };
+      expect(buildCustomOpenAICompatibleModel('catalog-known', pinned).contextWindow).toBe(131_072);
+      expect(buildCustomResponsesModel('catalog-known', pinned).contextWindow).toBe(131_072);
+      expect(buildCustomAnthropicModel('catalog-known', pinned).contextWindow).toBe(131_072);
+    } finally { windows._resetCustomModelWindowsForTest(); }
   });
 });
 
@@ -757,11 +781,10 @@ describe('external-providers › Server-configured OpenAI-compatible provider', 
 describe('public discovered catalog contracts',()=>{
   it('applies Server limits to direct external providers before local fallbacks', async () => {
     const users = await import('../../../../src/main/features/users');
-    const paths = await import('../../../../src/main/paths');
     const storage = await import('../../../../src/main/storage');
     const uid = 'externalproviderlimits';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -833,11 +856,10 @@ describe('public discovered catalog contracts',()=>{
 
   it('applies explicit Server vision declarations across direct provider adapters', async () => {
     const users = await import('../../../../src/main/features/users');
-    const paths = await import('../../../../src/main/paths');
     const storage = await import('../../../../src/main/storage');
     const uid = 'externalprovidervision';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {

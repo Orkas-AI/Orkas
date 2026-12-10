@@ -5,6 +5,28 @@ import {
   contextBudget,
   type ContextBudget,
 } from "../src/agent/context-budget.js";
+import { estimateImageInputTokens } from "../src/agent/image-input-budget.js";
+
+describe("vision input budget", () => {
+  // Each header describes the 1024×1024 example from OpenAI's input calculator.
+  it.each([
+    ["image/png", "89504e470d0a1a0a0000000d4948445200000400000004000806000000"],
+    ["image/jpeg", "ffd8ffc00011080400040003011100021100031100"],
+    ["image/gif", "47494638396100040004"],
+    ["image/webp", "524946461600000057454250565038580a00000000000000ff0300ff0300"],
+    ["image/webp", "5249464616000000574542505650384c0a0000002fffc3ff000000000000"],
+    ["image/webp", "524946461600000057454250565038200a0000000000009d012a00040004"],
+  ])("prices equivalent %s dimensions under the same provider policy", (mediaType, header) => {
+    const image = { mediaType, data: Buffer.from(header, "hex").toString("base64") };
+    expect(estimateImageInputTokens(image, "openai-auto-original")).toBe(1229);
+    expect(estimateImageInputTokens(image)).toBe(1600);
+  });
+
+  it("uses the existing estimate when the header does not establish the dimensions", () => {
+    const image = { mediaType: "image/jpeg", data: Buffer.from("ffd8ffc0001108040004", "hex").toString("base64") };
+    expect(estimateImageInputTokens(image, "openai-auto-original")).toBe(1600);
+  });
+});
 
 /** Windows spanning the models the catalog actually carries, plus the extremes
  *  on either side of them. */
@@ -26,6 +48,17 @@ function budgetFor(window: number, overhead: number, residentState = 0): { budge
 }
 
 describe("contextBudget", () => {
+  it("keeps fixed images out of planning room and disables proactive compaction after the reserve consumes it", () => {
+    const input = { usableInputTokens: 98_304, requestCeilingTokens: 80_609, fixedOverheadTokens: 68_009 };
+    const plain = contextBudget(input);
+    const withFrames = contextBudget({ ...input, retainedImageTokens: 3_200 });
+    expect(withFrames.layeredRoomTokens).toBe(plain.layeredRoomTokens - 3_200);
+    expect(withFrames.residentStateTokens).toBe(3_200);
+    expect(withFrames.activeProcessTrigger).toBe(0);
+    expect(withFrames.proactiveCompaction).toBe(false);
+    expect(withFrames.windowTooSmall).toBe(false);
+    expect(contextBudget({ ...input, fixedOverheadTokens: 59_000, retainedImageTokens: 3_200 }).proactiveCompaction).toBe(true);
+  });
   // These are what keep compaction from either thrashing or arriving too late.
   // A ratio change that breaks any of them is a silent regression: the
   // thresholds still look reasonable in isolation.

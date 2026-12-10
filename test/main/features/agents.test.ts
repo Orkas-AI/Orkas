@@ -647,6 +647,55 @@ describe('agents › CLI project directory settings', () => {
     await expect(a.setAgentCliProjectDir(TEST_UID, 'general-cli', customDir))
       .rejects.toMatchObject({ code: 'E_AGENT_NOT_CODING_CLI' });
   });
+
+  it('serves the saved project directory without repeated disk reads and keeps it after a failed save', async () => {
+    writeCustomAgent('code-agent', { name: 'Code Agent', runtime: { kind: 'cli', cli: 'codex' } } as any);
+    const agents = await loadAgents();
+    const paths = await import('../../../src/main/paths');
+    const savedDir = path.join(tmpDir, 'saved');
+    const nextDir = path.join(tmpDir, 'next');
+    fs.mkdirSync(savedDir);
+    fs.mkdirSync(nextDir);
+    await agents.setAgentCliProjectDir(TEST_UID, 'code-agent', savedDir);
+
+    const configFile = paths.userAgentRuntimeConfigFile(TEST_UID);
+    const nativeFs = (await import('node:fs')).default;
+    const diskRead = vi.spyOn(nativeFs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      for (let turn = 0; turn < 3; turn++) {
+        expect((await agents.getAgentCliProjectDirInfo(TEST_UID, 'code-agent'))?.path).toBe(savedDir);
+      }
+      expect(diskRead.mock.calls.filter(([file]) => file === configFile)).toHaveLength(0);
+    } finally {
+      diskRead.mockRestore();
+      syncBuiltinESMExports();
+    }
+
+    // Occupy the temporary path so the save fails before the atomic rename.
+    fs.mkdirSync(`${configFile}.tmp`);
+    await expect(agents.setAgentCliProjectDir(TEST_UID, 'code-agent', nextDir)).rejects.toThrow();
+    expect((await agents.getAgentCliProjectDirInfo(TEST_UID, 'code-agent'))?.path).toBe(savedDir);
+    expect(JSON.parse(fs.readFileSync(configFile, 'utf8')).project_dirs['code-agent'].path).toBe(savedDir);
+  });
+
+  it('keeps an unreadable settings file recoverable without selecting another workspace', async () => {
+    writeCustomAgent('code-agent', { name: 'Code Agent', runtime: { kind: 'cli', cli: 'codex' } } as any);
+    const agents = await loadAgents();
+    const paths = await import('../../../src/main/paths');
+    const directory = path.join(tmpDir, 'repo');
+    fs.mkdirSync(directory);
+    const configFile = paths.userAgentRuntimeConfigFile(TEST_UID);
+    fs.mkdirSync(path.dirname(configFile), { recursive: true });
+    fs.writeFileSync(configFile, '{interrupted');
+
+    await expect(agents.getAgentCliProjectDirInfo(TEST_UID, 'code-agent')).rejects.toThrow();
+    await expect(agents.setAgentCliProjectDir(TEST_UID, 'code-agent', directory)).rejects.toThrow();
+    expect(fs.readFileSync(configFile, 'utf8')).toBe('{interrupted');
+
+    fs.writeFileSync(configFile, JSON.stringify({ version: 2, project_dirs: { 'code-agent': { path: directory } } }));
+    expect((await agents.getAgentCliProjectDirInfo(TEST_UID, 'code-agent'))?.path).toBe(directory);
+  });
 });
 
 describe('agents › CLI resolved model observations', () => {
@@ -3389,7 +3438,7 @@ describe('agents › list cache invalidation', () => {
     expect(repaired?.inputs?.find((input) => input.id === 'project_dir')).toMatchObject({
       type: 'directory', required: true, default: '',
     });
-    expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version).toBe(4);
+    expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version).toBeGreaterThan(version);
   });
 
   it.each(['EACCES', 'EIO', 'malformed'])('serves the healthy Agents without publishing a partial catalog after %s and recovers without manual invalidation', async (fault) => {

@@ -132,11 +132,44 @@ function validateRootContract(packagedRoot, sourcePackage, lock) {
   if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
     fail('source package.json overrides must be an object');
   }
-  for (const [packageName, spec] of Object.entries(overrides)) {
-    if (typeof spec !== 'string' || !spec.trim()) {
-      fail(`unsupported override for ${packageName}; dependency gate currently requires a non-empty string version/range`);
+}
+
+function compileOverrides(value, sourcePackage, name = '', parent = null) {
+  const rules = typeof value === 'string' && parent ? { '.': value } : value;
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+    fail(`unsupported override for ${name || '(app root)'}`);
+  }
+
+  let spec = rules['.'];
+  if (Object.hasOwn(rules, '.')) {
+    if (!parent || typeof spec !== 'string' || !spec.trim()) fail(`unsupported override for ${name || '(app root)'}`);
+    if (spec.startsWith('$')) {
+      const ref = spec.slice(1);
+      spec = sourcePackage.devDependencies?.[ref]
+        || sourcePackage.optionalDependencies?.[ref]
+        || sourcePackage.dependencies?.[ref]
+        || sourcePackage.peerDependencies?.[ref];
+      if (typeof spec !== 'string' || !spec.trim()) fail(`unresolved override reference $${ref} for ${name}`);
     }
   }
+
+  const scope = { name, spec, parent, children: new Map(), visited: new Set() };
+  for (const [key, rule] of Object.entries(rules)) {
+    if (key === '.') continue;
+    if (!/^(?:@[^/@]+\/)?[^/@]+$/.test(key)) fail(`unsupported override selector ${key}`);
+    scope.children.set(key, compileOverrides(rule, sourcePackage, key, scope));
+  }
+  return scope;
+}
+
+function findOverride(scope, dependencyName) {
+  // npm tries the nearest descendant rule before inherited and global rules.
+  for (let rule = scope; rule; rule = rule.parent) {
+    const child = rule.children.get(dependencyName);
+    if (child) return child;
+    if (rule.name === dependencyName) return rule;
+  }
+  return null;
 }
 
 function listMatchesTarget(values, target) {
@@ -243,10 +276,8 @@ function isExternallyResolvedSpec(spec) {
   return /^(?:file:|link:|https?:|git(?:\+|:)|github:|gitlab:|bitbucket:)/.test(spec);
 }
 
-function validateResolvedVersion(edge, resolved, overrides) {
-  const override = Object.prototype.hasOwnProperty.call(overrides, edge.name)
-    ? String(overrides[edge.name])
-    : '';
+function validateResolvedVersion(edge, resolved, rule) {
+  const override = rule?.spec === '*' ? '' : rule?.spec;
   const effectiveSpec = override || edge.spec;
   const alias = npmAlias(effectiveSpec);
   if (alias && resolved.name !== alias.packageName) {
@@ -256,7 +287,8 @@ function validateResolvedVersion(edge, resolved, overrides) {
   const range = semver.validRange(rangeText);
   if (range) {
     if (!semver.satisfies(resolved.version, range)) {
-      const overrideDetail = override ? ` (root override ${edge.name}@${override})` : '';
+      const scope = rule?.parent?.parent ? 'scoped' : 'root';
+      const overrideDetail = override ? ` (${scope} override ${edge.name}@${override})` : '';
       fail(`${edge.kind} ${edge.name}@${edge.spec}${overrideDetail} resolved to ${resolved.name}@${resolved.version} at ${resolved.root}`);
     }
   } else if (!isExternallyResolvedSpec(rangeText)) {
@@ -278,25 +310,33 @@ function verifyDirectDependencies(sourcePackage, lock, records) {
 }
 
 function verifyResolvedGraph(sourcePackage, rootManifest, records, allowUnreachable = false) {
-  const overrides = sourcePackage.overrides || {};
+  const rootScope = compileOverrides(sourcePackage.overrides || {}, sourcePackage);
   const reachable = new Set();
-  const queue = [{ root: '', name: sourcePackage.name, version: sourcePackage.version, manifest: rootManifest }];
+  const queue = [{
+    record: { root: '', name: sourcePackage.name, version: sourcePackage.version, manifest: rootManifest },
+    scope: rootScope,
+  }];
   let edgeCount = 0;
   let overrideEdgeCount = 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
+  for (let index = 0; index < queue.length; index += 1) {
+    const { record: current, scope } = queue[index];
     for (const edge of dependencySpecs(current.manifest)) {
       const resolved = resolveDependency(records, current.root, edge.name);
       if (!resolved) {
         if (!edge.required) continue;
         fail(`${current.name}@${current.version} at ${current.root || '(app root)'} is missing ${edge.kind} ${edge.name}@${edge.spec}`);
       }
-      overrideEdgeCount += validateResolvedVersion(edge, resolved, overrides);
+      const rule = findOverride(scope, edge.name);
+      overrideEdgeCount += validateResolvedVersion(edge, resolved, rule);
       edgeCount += 1;
-      if (!reachable.has(resolved.root)) {
-        reachable.add(resolved.root);
-        queue.push(resolved);
+      reachable.add(resolved.root);
+
+      // A hoisted package can be reached through different override scopes.
+      const nextScope = rule || scope;
+      if (!nextScope.visited.has(resolved.root)) {
+        nextScope.visited.add(resolved.root);
+        queue.push({ record: resolved, scope: nextScope });
       }
     }
   }

@@ -18,12 +18,14 @@ function timeBucket(iso, now) {
   if (!Number.isFinite(t)) return 'older';
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
-  const todayMs = today.getTime();
-  const dayMs = 24 * 60 * 60 * 1000;
-  if (t >= todayMs) return 'today';
-  if (t >= todayMs - dayMs) return 'yesterday';
-  if (t >= todayMs - 7 * dayMs) return 'last7';
-  if (t >= todayMs - 30 * dayMs) return 'last30';
+  if (t >= today.getTime()) return 'today';
+  const date = today.getDate();
+  for (const [days, bucket] of [[1, 'yesterday'], [7, 'last7'], [30, 'last30']]) {
+    const boundary = new Date(today);
+    boundary.setDate(date - days);
+    boundary.setHours(0, 0, 0, 0);
+    if (t >= boundary.getTime()) return bucket;
+  }
   return 'older';
 }
 

@@ -3,10 +3,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
 
-function loadSkillRendererHelpers() {
+function loadSkillRendererHelpers(warn: (...args: any[]) => void = () => {}) {
   const context: any = {
     console,
-    createLogger: () => ({ warn: () => {}, info: () => {}, error: () => {} }),
+    createLogger: () => ({ warn, info: () => {}, error: () => {} }),
     t: (key: string) => ({
       'skills.import_seed_display': '整理已导入的技能',
     } as Record<string, string>)[key] || key,
@@ -211,6 +211,70 @@ describe('skills renderer frontmatter parsing', () => {
     expect(msgEl.className).toBe('form-msg err');
     expect(msgEl.textContent).toBe('Import failed');
     expect(busy[busy.length - 1]).toBe(false);
+  });
+
+  it('renders the local directory import error without emitting a telemetry event', async () => {
+    const context = loadSkillRendererHelpers();
+    const monitorCalls: any[] = [];
+    let now = 100;
+    context.performance = { now: () => { now += 25; return now; } };
+    context.window.Monitor = {
+      click: (action: string, payload: any) => monitorCalls.push(['click', action, payload]),
+      event: (action: string, payload: any) => monitorCalls.push(['event', action, payload]),
+      error: (action: string, payload: any) => monitorCalls.push(['error', action, payload]),
+    };
+    context.apiFetch = async () => ({
+      json: async () => ({ ok: false, code: 'import_source_unavailable', error: 'private-user/private-skill' }),
+    });
+    vm.runInContext(`
+      _setSkillModalBusy = () => {};
+      _waitForSkillModalBusyPaint = async () => {};
+    `, context);
+    const msgEl = { textContent: '', className: '' };
+    await context._saveSkillFromDirWithQuality({ msgEl, srcDir: '/private-user/private-skill', force: false });
+    expect(msgEl.textContent).toBe('private-user/private-skill');
+    expect(monitorCalls).toEqual([]);
+    expect(JSON.stringify(monitorCalls)).not.toContain('private-user');
+  });
+
+  it.each([
+    ['custom', { ok: false, code: 'ENOSPC', error: 'private path' }, 'ENOSPC'],
+    ['custom', { ok: false, code: 'private_identifier', error: 'private path' }, 'update_failed'],
+    ['marketplace', { ok: false, code: 'missing_dir', error: 'private path' }, 'missing_dir'],
+    ['marketplace', { ok: false, code: 'quality_validation', error: 'private path' }, 'quality_validation'],
+  ])('retains bounded Skill edit diagnostics for %s mutations', async (source, result, expected) => {
+    const events: any[] = [];
+    const context = loadSkillRendererHelpers((...entry) => events.push(entry));
+    context.window.orkas = { invoke: async () => result };
+    context.apiFetch = async () => ({ status: 400, json: async () => result });
+    context.clearTimeout = () => {};
+    vm.runInContext(`
+      _selectedSkill = { id: 'private_skill', source: '${source}' };
+      _isEditablePlatformSkill = () => '${source}' === 'marketplace';
+      _pendingSkillField = { field: 'description', value: 'private value' };
+    `, context);
+    await expect(context._flushSkillFieldSave()).resolves.toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0][1]).toMatchObject({ action: 'edit',
+      error_code: expected, failure_stage: 'mutation' });
+    expect(JSON.stringify(events)).not.toContain('private');
+  });
+
+  it('distinguishes a failed Skill edit invocation from a rejected mutation', async () => {
+    const events: any[] = [];
+    const context = loadSkillRendererHelpers((...entry) => events.push(entry));
+    context.window.orkas = { invoke: async () => { throw Object.assign(new Error('private path'), { code: 'EACCES' }); } };
+    context.clearTimeout = () => {};
+    vm.runInContext(`
+      _selectedSkill = { id: 'private_skill', source: 'marketplace' };
+      _isEditablePlatformSkill = () => true;
+      _pendingSkillField = { field: 'description', value: 'private value' };
+    `, context);
+    await expect(context._flushSkillFieldSave()).resolves.toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0][1]).toMatchObject({ action: 'edit',
+      error_code: 'EACCES', failure_stage: 'invoke' });
+    expect(JSON.stringify(events)).not.toContain('private');
   });
 
   it('keeps Skill toggle and package mutation success authoritative across refresh failures', async () => {

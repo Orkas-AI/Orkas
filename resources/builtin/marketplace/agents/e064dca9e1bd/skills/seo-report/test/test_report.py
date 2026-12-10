@@ -306,6 +306,14 @@ class OpportunityAndProbeTest(unittest.TestCase):
         self.assertIn("## GEO Share-of-Voice Snapshot", md)
         self.assertIn("Mention SoV: 50%", md)
 
+    def test_action_plan_names_an_unconfirmed_owner_page(self):
+        # A property-level console row has no page dimension (seo-opportunity
+        # leaves target_page_url empty); the plan must not print "None".
+        opp = dict(OPPORTUNITIES["data"]["opportunities"][0], target_page_url=None)
+        md = build_action_plan(AUDIT, opportunities_obj={"ok": True, "data": {"opportunities": [opp]}})
+        self.assertIn("- Target page: unconfirmed (needs query+page rows)", md)
+        self.assertNotIn("Target page: None", md)
+
 
 class HelperFunctionTest(unittest.TestCase):
     def test_tone_for_percent_thresholds(self):
@@ -595,6 +603,10 @@ class LocalFileDisclosureTest(unittest.TestCase):
         self.assertNotIn("Security", plotted)
         self.assertNotIn("Index", plotted)
         self.assertIn("Meta", plotted)
+        # 2026-12-03: the footnote named a live fetch for a local-file run.
+        notes = " ".join(n["props"]["text"] for n in nodes if n["type"] == "Markdown")
+        self.assertIn("local file parsed under this URL", notes)
+        self.assertNotIn("live fetch", notes)
 
     def test_action_plan_states_the_evidence_and_the_gap(self):
         plan = build_action_plan(self.AUDIT)
@@ -652,9 +664,21 @@ class LocalFileDisclosureTest(unittest.TestCase):
                    for p in n["props"]["data"]}
         self.assertIn("Security", plotted)
         plan = build_action_plan(live)
+        notes = " ".join(n["props"]["text"] for n in spec["root"]["children"] if n["type"] == "Markdown")
+        self.assertIn("crawl/audit signals come from this live fetch", notes)
+        self.assertNotIn("local file", notes)
         self.assertIn("- Evidence: live fetch", plan)
         self.assertNotIn("Not assessed:", plan)
         self.assertNotIn("covers assessed checks only", plan)
+
+    def test_root_observed_status_is_not_inferred_from_the_health_score(self):
+        live = {"data": {**self.AUDIT["data"], "meta": {
+            **self.AUDIT["data"]["meta"], "source": "fetch"}}}
+        crawl = {"data": {"pages": [{"url": "https://orkas.ai/", "status_code": 404}]}}
+        self.assertIn("HTTP status: 404", build_action_plan(live, crawl))
+        self.assertNotIn("HTTP status: 404", build_action_plan(self.AUDIT, crawl))
+        crawl["data"]["pages"][0]["url"] = "https://another.example/"
+        self.assertNotIn("HTTP status: 404", build_action_plan(live, crawl))
 
 
 

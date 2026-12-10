@@ -37,6 +37,15 @@ test('project navigation restores separate drafts before detail loading and cann
     await page.locator('#new-chat-btn').click();
     await page.evaluate(id => (window as any).setView('project', id), ids[1]);
     await expect.poll(() => page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('B draft');
+    const reopened = await app.relaunch();
+    for (const [id, title, draft] of [
+      [ids[0], 'Draft project A', '中文 A\nunsent draft'],
+      [ids[1], 'Draft project B', 'B draft'],
+    ]) {
+      await reopened.evaluate(pid => (window as any).setView('project', pid), id);
+      await expect(reopened.locator('#project-detail-title')).toHaveText(title);
+      expect(await reopened.evaluate(() => (window as any).composerText('project-chat-input'))).toBe(draft);
+    }
   } finally { await app.dispose(); }
 });
 
@@ -75,6 +84,13 @@ test('a delayed project send consumes its own draft and preserves another projec
     const sent = listed.conversations.filter((item: any) => item.title === 'Request for project A');
     expect(sent).toHaveLength(1);
     expect(sent[0].project_id).toBe(ids[0]);
+    const reopened = await app.relaunch();
+    await reopened.evaluate(id => (window as any).setView('project', id), ids[0]);
+    await expect(reopened.locator('#project-detail-title')).toHaveText('Send project A');
+    await expect(reopened.locator('#project-chat-input')).toHaveText('');
+    await reopened.evaluate(id => (window as any).setView('project', id), ids[1]);
+    await expect(reopened.locator('#project-detail-title')).toHaveText('Send project B');
+    await expect(reopened.locator('#project-chat-input')).toHaveText('B remains unsent');
   } finally { await app.dispose(); }
 });
 
@@ -497,6 +513,110 @@ test('an accepted delayed send preserves a newer identical draft and a switched 
   } finally { await app.dispose(); }
 });
 
+test('a rejected background send does not mix its text with a newer attachment-only draft', async ({}, info) => {
+  const app = new OrkasTestApp(info, { modelStub: true });
+  try {
+    await app.launch();
+    const first = await app.invoke<any>('conversations.create', { title: 'Draft attachment A' });
+    const other = await app.invoke<any>('conversations.create', { title: 'Draft attachment B' });
+    const cid = first.conversation.conversation_id;
+    const page = app.page!;
+    await page.evaluate(async target => {
+      const w = window as any;
+      await w.loadConversations();
+      w.setView('conversation', target);
+      const apiFetch = w.apiFetch;
+      w.apiFetch = async (endpoint: string, options: unknown) => {
+        if (endpoint !== `/api/conversations/${target}/send/stream`) return apiFetch(endpoint, options);
+        await new Promise<void>(resolve => { w.releaseRejectedSend = resolve; });
+        return new Response('data: {"type":"error","admission_rejected":true}\n\n');
+      };
+    }, cid);
+    const input = page.locator('#chat-input');
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment A');
+    await input.fill('Summarize the January report');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.rejectedSend = w.handleChatSubmit();
+    });
+    await page.waitForFunction(() => !!(window as any).releaseRejectedSend);
+    await expect(input).toBeEmpty();
+
+    const fileName = 'february-report.txt';
+    const attachment = page.locator('#chat-attachments .chat-attach-chip', { hasText: fileName });
+    await app.selectFilesOnNextDialog([app.createFixtureFile(fileName, 'New February draft')]);
+    await page.locator('#chat-attach-btn').click();
+    await expect(attachment).toBeVisible();
+    await expect(attachment).not.toHaveClass(/\bis-uploading\b/);
+
+    await page.evaluate(target => (window as any).setView('conversation', target), other.conversation.conversation_id);
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment B');
+    await input.fill('Independent draft in B');
+    const rejected = await page.evaluate(() => {
+      const w = window as any;
+      w.releaseRejectedSend();
+      return w.rejectedSend;
+    });
+    expect(rejected).toMatchObject({ sendStatus: 'rejected' });
+    await expect(input).toHaveText('Independent draft in B');
+
+    await page.evaluate(target => (window as any).setView('conversation', target), cid);
+    await expect(page.locator('#chat-header-title')).toHaveText('Draft attachment A');
+    await expect(attachment).toBeVisible();
+    await expect(input).toHaveText('');
+    expect(app.modelRequests).toHaveLength(0);
+  } finally { await app.dispose(); }
+});
+
+test('reopening New Task restores the unsent text and attachment for the active local profile', async ({}, info) => {
+  // The scenario relaunches the native fixture to verify durable recovery.
+  test.setTimeout(150_000);
+  const app = new OrkasTestApp(info, { modelStub: true });
+  try {
+    await app.launch();
+    let page = app.page!;
+    const draft = '请整理附件\nKeep the original wording.';
+    const name = 'notes-for-next-task.txt';
+    await app.selectFilesOnNextDialog([app.createFixtureFile(name, 'Notes to organize')]);
+    await page.locator('#new-chat-attach-btn').click();
+    await expect(page.locator('#new-chat-attachments .chat-attach-label')).toHaveText([name]);
+    await page.locator('#new-chat-input').fill(draft);
+    page = await app.relaunch();
+    await expect(page.locator('#new-chat-attachments .chat-attach-label')).toHaveText([name]);
+    expect(await page.evaluate(() => (window as any).composerText('new-chat-input'))).toBe(draft);
+
+    await page.locator('#new-chat-send-btn').click();
+    await expect(page.locator('#chat-history .chat-message.user')).toContainText('Keep the original wording.');
+    await expect(page.locator('#chat-history .chat-message.user').getByRole('button', { name, exact: true })).toBeVisible();
+    page = await app.relaunch();
+    await page.locator('#new-chat-btn').click();
+    await expect(page.locator('#new-chat-input')).toHaveText('');
+    await expect(page.locator('#new-chat-attachments .chat-attach-label')).toHaveCount(0);
+  } finally { await app.dispose(); }
+});
+
+test('a restored task template still requires completing its placeholder', async ({}, info) => {
+  const app = new OrkasTestApp(info, { modelStub: true });
+  try {
+    await app.launch();
+    const template = 'Summarize [your subject] in five points.';
+    await app.page!.evaluate(text => (window as any).prefillCommander(text), template);
+    const page = await app.relaunch();
+    const input = page.locator('#new-chat-input');
+    await expect(input).toHaveText(template);
+    await page.locator('#new-chat-send-btn').click();
+    const alert = page.locator('.ui-dialog-overlay:visible');
+    await expect(alert).toContainText(await page.evaluate(() => (window as any).t('oss.task_required')));
+    await alert.locator('[data-act="ok"]').click();
+    await expect(page.locator('#panel-new-chat')).toHaveClass(/\bactive\b/);
+    await expect(input).toHaveText(template);
+
+    await input.fill('');
+    const reopened = await app.relaunch();
+    await expect(reopened.locator('#new-chat-input')).toHaveText('');
+  } finally { await app.dispose(); }
+});
+
 test('new-chat preflight failure keeps the draft; successful retry leaves later input intact', async ({}, info) => {
   test.setTimeout(120_000);
   const app = new OrkasTestApp(info, { modelStub: true });
@@ -526,6 +646,8 @@ test('new-chat preflight failure keeps the draft; successful retry leaves later 
     await expect.poll(() => page.evaluate(() => (window as any).composerText('new-chat-input'))).toBe('later request remains here');
     const listed = await app.invoke<any>('conversations.list');
     expect(listed.conversations.filter((item: any) => item.title === 'first request')).toHaveLength(1);
+    const reopened = await app.relaunch();
+    await expect(reopened.locator('#new-chat-input')).toHaveText('later request remains here');
   } finally { await app.dispose(); }
 });
 

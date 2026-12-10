@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { expect, test, OrkasTestApp } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
 
 async function withInputPage(orkas: OrkasTestApp, run: (browser: Awaited<ReturnType<typeof openInputPage>>) => Promise<void>) {
   const server = createServer((_req, res) => {
@@ -72,7 +73,7 @@ async function openInputPage(orkas: OrkasTestApp, origin: string) {
   const act = async (label: string, page_action: string, extras: Record<string, unknown> = {}) => {
     const observed = await call({ operation: 'observe', tab_id: tabId });
     expect(observed.ok, JSON.stringify(observed)).toBe(true);
-    const element = observed.elements.find((e: any) => e.label === label);
+    const element = elementsOf(observed).find((e: any) => e.label === label);
     expect(element).toBeTruthy();
     return call({ operation: 'act', tab_id: tabId, page_id: observed.page_id, element_ref: element.ref, page_action, ...extras });
   };
@@ -91,7 +92,25 @@ test('a first physical click survives the human-control banner reflow', async ({
         (window as any).ConversationInfo.openAndSetTab('browser');
       }, cid);
       await expect(orkas.page!.locator('.web-assist-shell')).toBeVisible();
-      const target = await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView, webContents }, url) => {
+      // The banner reflows the page only in a narrow panel. The Browser tab now
+      // opens at half the chat area, so drag it to the 400px minimum a user can
+      // still choose, and wait for the page to follow.
+      const grip = (await orkas.page!.locator('#conversation-info-resize').boundingBox())!;
+      await orkas.page!.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+      await orkas.page!.mouse.down();
+      await orkas.page!.mouse.move(grip.x + 600, grip.y + 100);
+      await orkas.page!.mouse.up();
+      await expect.poll(async () => (await orkas.page!.locator('#conversation-info-panel').boundingBox())!.width).toBe(400);
+      await expect.poll(async () => {
+        const host = (await orkas.page!.locator('.web-assist-native-host').boundingBox())!;
+        const view = await orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView, webContents }, url) => {
+          const wc = webContents.getAllWebContents().find(wc => wc.getURL() === url)!;
+          return BrowserWindow.getAllWindows()[0].contentView.children
+            .find(v => v instanceof WebContentsView && v.webContents === wc)!.getBounds();
+        }, origin);
+        return Math.abs(view.width - host.width) <= 1 && Math.abs(view.y - host.y) <= 1;
+      }).toBe(true);
+      const measure = () => orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView, webContents }, url) => {
         const wc = webContents.getAllWebContents().find(wc => wc.getURL() === url)!;
         const win = BrowserWindow.getAllWindows()[0];
         const view = win.contentView.children.find(v => v instanceof WebContentsView && v.webContents === wc)!;
@@ -100,22 +119,45 @@ test('a first physical click survives the human-control banner reflow', async ({
         const zoom = wc.getZoomFactor();
         return { bounds: view.getBounds(), point: { x: Math.round(point.x * zoom), y: Math.round(point.y * zoom) } };
       }, origin);
-      const send = (type: 'mouseDown' | 'mouseUp') => orkas.electronApp!.evaluate(({ webContents }, args) => {
+      const send = (point: { x: number; y: number }, type: 'mouseDown' | 'mouseUp') => orkas.electronApp!.evaluate(({ webContents }, args) => {
         webContents.getAllWebContents().find(wc => wc.getURL() === args.url)!
           .sendInputEvent({ type: args.type, ...args.point, button: 'left', clickCount: 1 });
-      }, { url: origin, point: target.point, type });
+      }, { url: origin, point, type });
       const bounds = () => orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView, webContents }, url) => {
         const wc = webContents.getAllWebContents().find(wc => wc.getURL() === url)!;
         return BrowserWindow.getAllWindows()[0].contentView.children
           .find(v => v instanceof WebContentsView && v.webContents === wc)!.getBounds();
       }, origin);
-      await send('mouseDown');
+      const hostY = async () => (await orkas.page!.locator('.web-assist-native-host').boundingBox())!.y;
+      // 2026-11-28 redesign: on a page the AI can operate, the status strip is
+      // already there, so taking over changes its text, not the page position.
+      const strip = orkas.page!.locator('.web-assist-info');
+      await expect(strip).toBeVisible();
+      const ai = await measure();
+      const aiHost = await hostY();
+      await send(ai.point, 'mouseDown');
+      await expect(orkas.page!.locator('[data-act="handback"]')).toBeVisible();
+      await expect(strip).toHaveAttribute('data-kind', 'user');
+      expect(await hostY()).toBe(aiHost);
+      await send(ai.point, 'mouseUp');
+      await expect.poll(() => inspect('evidence')).toMatchObject({ clicks: 1, trusted: true });
+      expect(await bounds()).toEqual(ai.bounds);
+      await orkas.page!.locator('[data-act="handback"]').click();
+      await expect(orkas.page!.locator('[data-act="handback"]')).toBeHidden();
+      // A page the user opened has no strip until something happens there, so
+      // the first press adds it: the held view must not move under the pointer.
+      const tabId = await orkas.page!.locator('.web-assist-tab.is-active').getAttribute('data-tab-id');
+      expect(await orkas.invoke('webAssist.navigateTo', { tabId, url: origin })).toMatchObject({ ok: true });
+      await expect(strip).toBeHidden();
+      await expect.poll(() => inspect('document.readyState')).toBe('complete');
+      await expect.poll(async () => (await bounds()).y).toBeLessThan(ai.bounds.y);
+      const target = await measure();
+      await send(target.point, 'mouseDown');
       await expect(orkas.page!.locator('[data-act="handback"]')).toBeVisible();
       // Let the actual renderer's ResizeObserver and layout IPC run while held.
-      await expect.poll(async () => (await orkas.page!.locator('.web-assist-native-host').boundingBox())!.y)
-        .toBeGreaterThan(target.bounds.y);
+      await expect.poll(hostY).toBeGreaterThan(target.bounds.y);
       expect(await bounds()).toEqual(target.bounds);
-      await send('mouseUp');
+      await send(target.point, 'mouseUp');
       await expect.poll(() => inspect('evidence')).toMatchObject({ clicks: 1, trusted: true });
       await expect.poll(async () => (await bounds()).y).toBeGreaterThan(target.bounds.y);
     });
@@ -181,7 +223,7 @@ test('scaled task pages click cross-origin controls repeatedly without taking hu
       await orkas.invoke('webAssist.layout', { x: 0, y: 0, width, height: 500 });
       const child = await call({ operation: 'observe', tab_id: tabId, frame_id: frame.frame_id });
       const acted = await call({ operation: 'act', tab_id: tabId, page_id: child.page_id,
-        element_ref: child.elements.find((e: any) => e.label === 'Frame control').ref, page_action: 'click' });
+        element_ref: elementsOf(child).find((e: any) => e.label === 'Frame control').ref, page_action: 'click' });
       expect(acted, JSON.stringify({ width, acted })).toMatchObject({ ok: true });
       expect(await readFrame()).toEqual({ clicks: ++clicks, trusted: true });
       expect((await call({ operation: 'tabs' })).tabs.find((t: any) => t.tab_id === tabId).user_controlled).toBeFalsy();
@@ -262,7 +304,7 @@ test('background page input preserves the user workspace, scaled coordinates and
     await expect(orkas.page!.locator('.web-assist-shell')).toBeHidden();
     // A covered control must not click the overlay or report success.
     await inspect("document.body.insertAdjacentHTML('beforeend','<div id=cover></div>')");
-    expect(await act('Save', 'click')).toMatchObject({ ok: false, code: 'element_not_ready' });
+    expect(await act('Save', 'click')).toMatchObject({ ok: false, code: 'element_obscured', covered_by: 'overlay' });
     expect(await inspect('evidence.clicks')).toBe(1);
     await inspect('cover.remove()');
     expect(await act('Save', 'click')).toMatchObject({ ok: true });
@@ -402,7 +444,7 @@ test('IME candidate selection stays human controlled and automatically resumes w
     await ime(false);
     await expect.poll(async () => (await call({ operation: 'tabs' })).tabs.find((t: any) => t.tab_id === tabId).user_controlled).toBe(true);
     // A candidate can remain open beyond the idle threshold with no held key.
-    expect(await call({ operation: 'wait', tab_id: tabId, timeout_ms: 10500 })).toMatchObject({ ok: false, code: 'wait_timeout' });
+    expect(await call({ operation: 'wait', tab_id: tabId, timeout_ms: 10500 })).toMatchObject({ ok: false, code: 'user_controlled', condition: 'loaded', timeout_ms: 10500 });
     expect(await act('Draft', 'fill', { text: 'Must wait' })).toMatchObject({ ok: false, code: 'user_controlled' });
     await ime(true);
     const resumed = await call({ operation: 'wait', tab_id: tabId, timeout_ms: 15000 });
@@ -423,14 +465,14 @@ test('concurrent task pages stay isolated and competing input cannot overwrite a
     expect(await second.act('Draft', 'fill', { text: 'Second task' })).toMatchObject({ ok: true });
     const foreign = await first.call({ operation: 'observe', tab_id: second.tabId });
     expect(foreign.ok).toBe(false);
-    expect(foreign.elements).toBeUndefined();
+    expect(foreign).not.toHaveProperty('text');
     const observed = await first.call({ operation: 'observe', tab_id: first.tabId });
     const drag = first.call({ operation: 'act', tab_id: first.tabId, page_id: observed.page_id,
-      element_ref: observed.elements.find((e: any) => e.label === 'Position').ref,
+      element_ref: elementsOf(observed).find((e: any) => e.label === 'Position').ref,
       page_action: 'drag', drag_delta_x: 240, drag_delta_y: 0 });
     await expect.poll(() => first.inspect('evidence.down'), { intervals: [5] }).toBe(true);
     const competing = await first.call({ operation: 'act', tab_id: first.tabId, page_id: observed.page_id,
-      element_ref: observed.elements.find((e: any) => e.label === 'Draft').ref, page_action: 'fill', text: 'Overwrite' });
+      element_ref: elementsOf(observed).find((e: any) => e.label === 'Draft').ref, page_action: 'fill', text: 'Overwrite' });
     expect(competing).toMatchObject({ ok: false, code: 'action_in_progress' });
     expect(await first.call({ operation: 'navigate', tab_id: first.tabId, navigation: 'reload' })).toMatchObject({ ok: false, code: 'action_in_progress' });
     // Another task can complete an operation while the first task holds its pointer.
