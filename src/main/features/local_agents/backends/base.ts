@@ -86,10 +86,13 @@ export interface LocalEvent {
    *                        // private adapter payload; runner materializes or sanitizes it;
    *                        // normalized remote items retain uri and may name a stable background cache target
    *    stderr-line:        { line, nativeLog?: { level, source, timestamp } } // runner-validated metadata; no raw message
-   *    status:             { status, usage?, resultBoundary? }
+   *    status:             { status, usage?, resultBoundary?, toolUseId? }
  *                        // usage carried for status:'usage' running counters;
  *                        // resultBoundary marks Claude's completed reply that
- *                        // hands the run to live background tasks
+ *                        // hands the run to live background tasks; it is
+ *                        // omitted while a task the main thread launched is
+ *                        // still live (that text is a waiting note).
+ *                        // toolUseId names the call that started a task run
    *    file-change:        { paths: string[], scope?: 'conversation-media', source?: string }
    *                        // CLI-native file metadata, or host-materialized media output
    *    log:                { level: 'debug'|'info'|'warn'|'error', message, source? }

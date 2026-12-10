@@ -180,6 +180,14 @@ export const claudeBackend: LocalBackend = {
     // delete is naturally idempotent.
     const liveTasks = new Set<string>();
     const liveTaskDetails = new Map<string, { taskType?: string; message?: string }>();
+    // Tool calls the main thread made, and the live task runs one of them
+    // started. Claude tags each task run with the call that launched it; a
+    // run that woke itself up (a subagent resuming after its own background
+    // work) carries no call, because nothing is waiting for it. While an
+    // awaited run is live, the main thread has not received what it asked
+    // for, so the text it wrote at a result is a progress note.
+    const mainToolUseIds = new Set<string>();
+    const awaitedTasks = new Set<string>();
     const trackTask = (event: LocalEvent): void => {
       if (event.type !== 'status') return;
       const status = String(event.status || '');
@@ -187,6 +195,13 @@ export const claudeBackend: LocalBackend = {
       // A record with no id could never be retired and would wait forever.
       if (!taskId || !status.startsWith('background-')) return;
       if (status === 'background-started' || status === 'background-running') {
+        if (status === 'background-started') {
+          // Each start is a new run; it is awaited only if a main-thread
+          // call launched it. Progress records leave this unchanged.
+          const toolUseId = String(event.toolUseId || '').trim();
+          if (toolUseId && mainToolUseIds.has(toolUseId)) awaitedTasks.add(taskId);
+          else awaitedTasks.delete(taskId);
+        }
         liveTasks.add(taskId);
         const previous = liveTaskDetails.get(taskId) || {};
         const taskType = String(event.taskType || '').trim();
@@ -198,6 +213,7 @@ export const claudeBackend: LocalBackend = {
       } else {
         liveTasks.delete(taskId);
         liveTaskDetails.delete(taskId);
+        awaitedTasks.delete(taskId);
       }
     };
     let backgroundTimer: NodeJS.Timeout | null = null;
@@ -585,6 +601,13 @@ export const claudeBackend: LocalBackend = {
           emit({ type: 'status', status: 'usage', usage: accUsage });
         }
       }
+      // Record main-thread calls before their task records arrive. Subagent
+      // calls carry parent_tool_use_id; the main thread does not wait on those.
+      if (obj?.type === 'assistant' && !obj.parent_tool_use_id && Array.isArray(obj.message?.content)) {
+        for (const part of obj.message.content) {
+          if (part?.type === 'tool_use' && typeof part.id === 'string' && part.id) mainToolUseIds.add(part.id);
+        }
+      }
       const ev = mapClaudeEvent(obj, sessionId, partialState);
       if (streamDiagnostics && obj?.type === 'assistant' && !obj.parent_tool_use_id
           && (ev?.events || (ev?.event ? [ev.event] : [])).some(event => event.type === 'text-delta')) {
@@ -637,14 +660,17 @@ export const claudeBackend: LocalBackend = {
           // `result` would otherwise be the latest activity row. Reassert the
           // phase after it so the always-visible label tells the user why the
           // reply remains loading even when Claude emits no task_progress.
-          const activeTaskId = liveTasks.values().next().value as string | undefined;
+          const awaiting = [...liveTasks].filter(id => awaitedTasks.has(id));
+          const activeTaskId = (awaiting[0] ?? liveTasks.values().next().value) as string | undefined;
           const activeTask = activeTaskId ? liveTaskDetails.get(activeTaskId) : undefined;
           emit({
             type: 'status',
             status: 'background-running',
-            // Task-progress records reuse this status; only this one marks a
-            // completed reply. The host keeps that reply in the turn's body.
-            resultBoundary: true,
+            // Task-progress records reuse this status; only a result marks a
+            // completed reply, which the host keeps in the turn's body. While
+            // a run the main thread launched is still live, what Claude wrote
+            // is a note about waiting for it, so no boundary is marked.
+            ...(awaiting.length === 0 ? { resultBoundary: true } : {}),
             taskId: activeTaskId,
             ...(activeTask?.taskType ? { taskType: activeTask.taskType } : {}),
             ...(activeTask?.message ? { message: activeTask.message } : {}),
@@ -965,6 +991,8 @@ export function mapClaudeEvent(
           taskId: String(obj.task_id || ''),
           taskType: String(obj.task_type || ''),
           message: String(obj.description || ''),
+          // The call that launched this run; absent when the run woke itself.
+          ...(typeof obj.tool_use_id === 'string' && obj.tool_use_id ? { toolUseId: obj.tool_use_id } : {}),
         },
       };
     }

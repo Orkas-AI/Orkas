@@ -423,13 +423,18 @@ describe('local_agents/backends/claude › mapClaudeEvent', () => {
       task_id: 'task-2',
       task_type: 'shell',
       description: 'watching files',
+      tool_use_id: 'watch-start',
     }, 'sess')?.event).toMatchObject({
       type: 'status',
       status: 'background-started',
       taskId: 'task-2',
       taskType: 'shell',
       message: 'watching files',
+      toolUseId: 'watch-start',
     });
+    expect(mapClaudeEvent({
+      type: 'system', subtype: 'task_started', task_id: 'resumed',
+    }, 'sess')?.event).not.toHaveProperty('toolUseId');
     expect(mapClaudeEvent({
       type: 'system',
       subtype: 'task_notification',
