@@ -267,7 +267,7 @@ Orkas 是開源（MIT）、本地優先的多智能體桌面應用。指揮官�
 Claude Code 和 Codex 本身不支援兩個人操作同一個工作階段：它們的分享連結是唯讀的，每個人只能執行自己的工作階段。在 Orkas 安裝版裡，把同事加進共享專案中的某個任務，你們就能在同一個對話裡發訊息、附上檔案、@智能體。每個人的智能體（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人電腦上執行，使用本人的登入、Key 或積分；開始工作前會先讀這個任務最近的對話，所以能接上同事和同事的智能體已經做過的事。任務預設為私人，加人之後才會共享。[如何與團隊共享 Claude Code 工作階段 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh-tw&source=gh-orkas)
 
 **如何把 AI 對話分享給同事，又不用共用帳號？**
-不要共用帳號密碼。每個人用自己的免費 Orkas 帳號登入安裝版；你把對方邀請進共享專案，再把對方加進任務。對方能看到完整對話和共享的檔案，並用自己的智能體接著做。免費帳號最多可以共享 5 個專案，每個專案最多 5 人。
+不要共用帳號密碼。每個人用自己的免費 Orkas 帳號登入安裝版；你把對方邀請進共享專案，再把對方加進任務。對方能看到完整對話和共享的檔案，並用自己的智能體接著做。免費帳號最多可以共享 5 個專案，每個專案最多 5 人。 [ChatGPT、Claude 怎麼兩個人一起用，又不共用帳號 →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?lang=zh-tw&source=gh-orkas)
 
 **OpenClaw、Hermes-Agent 可以多人一起用嗎？**
 兩者都能加進 Telegram、Discord 或 Slack 群組，接受多位被允許的人的請求；但所有被允許的人都共用這個智能體的工具、Key 和記憶，兩個專案的官方建議都是：需要彼此隔開時，一人一個智能體。在 Orkas 裡，每個人在自己電腦上執行自己的 OpenClaw 或 Hermes-Agent，共享任務就是大家和各自智能體會合的地方。誰都不能執行其他成員的智能體、使用他們的 Key；共享的只有發到任務裡的訊息和檔案。[OpenClaw 和 Hermes 多人使用設定 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh-tw&source=gh-orkas)
