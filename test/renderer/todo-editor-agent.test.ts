@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -22,7 +23,7 @@ function harness(load?: (channel: string, args: any) => Promise<any>) {
     };
   }
   const context = vm.createContext({
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, crypto: webcrypto,
     createLogger: () => ({ warn() {}, info() {}, error() {} }),
     document: { readyState: 'loading', addEventListener() {}, getElementById: (id: string) => elements[id] || null },
     window: { addEventListener() {}, orkas: { async invoke(channel: string, args: any) {
@@ -78,7 +79,12 @@ describe('todo editor assignment', () => {
     h.elements['project-todo-input'].value = 'New';
     await h.context._saveProjectTodoEditor();
     const patch = h.calls.find((c) => c.channel === 'projects.tasks.update').args;
-    expect(patch).toEqual({ projectId: '', taskId: 't_aabbccddeeff', content: 'New', attachment_order: [] });
+    expect(patch).toEqual({
+      projectId: '',
+      taskId: 't_aabbccddeeff',
+      editorBase: { content: 'Old' },
+      content: 'New',
+    });
   });
 
   it('offers built-in Agents as project to-do owners even when the project never added them', async () => {
@@ -146,6 +152,9 @@ describe('todo editor assignment', () => {
     fail = false;
     await h.context._saveProjectTodoEditor();
     expect(h.elements['project-todo-add'].hidden).toBe(true);
-    expect(h.calls.filter((c) => c.channel === 'projects.tasks.create').map((c) => c.args.owner_agent_id)).toEqual(['a', 'a']);
+    const submissions = h.calls.filter(call => call.channel === 'projects.tasks.create').map(call => call.args);
+    expect(submissions.map(args => args.owner_agent_id)).toEqual(['a', 'a']);
+    expect(submissions[0].taskId).toMatch(/^t_[0-9a-f]{12}$/);
+    expect(submissions[1].taskId).toBe(submissions[0].taskId);
   });
 });

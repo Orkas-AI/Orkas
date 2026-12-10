@@ -13,7 +13,7 @@ const call = async (name: string, input: unknown, context = ctx()) => {
   return { raw, body: JSON.parse(raw.content) };
 };
 const setup = async (todos: string[] = []) => {
-  const result = await call('project_setup', { action: 'create', name: 'Release work', todos });
+  const result = await call('project_setup', { action: 'create', archive_current_task: true, name: 'Release work', todos });
   expect(result.body.ok).toBe(true);
   return result.body.project_id as string;
 };
@@ -245,7 +245,12 @@ it.each(['update', 'complete', 'delete', 'add_attachment'])('keeps task bytes wh
   let pending: ReturnType<typeof call>;
   try {
   await expect.poll(() => holding, { timeout: 3000 }).toBe(true);
-  const method = action === 'add_attachment' ? 'uploadTaskAttachment' : action === 'delete' ? 'deleteTask' : 'updateTask';
+  const method = {
+    add_attachment: 'uploadTaskAttachment',
+    delete: 'deleteTask',
+    update: 'updateTaskFromTool',
+    complete: 'updateTask',
+  }[action] as 'uploadTaskAttachment' | 'deleteTask' | 'updateTaskFromTool' | 'updateTask';
   let didQueue = false;
   const originalWrite = tasks[method];
   vi.spyOn(tasks, method as any).mockImplementation((...args: any[]) => {

@@ -18,6 +18,8 @@ import type { AgentTool, ToolContext, ToolResult } from "./base.js";
 import { isTaskNoteWithinLimit, TASK_NOTE_MAX } from '../shared/task-note-limit.js';
 
 const TASK_STATUSES = ['todo', 'progress', 'review', 'done'] as const;
+/** Bounds one to-do's dependency list for the model-facing schema. */
+export const TASK_DEPENDENCIES_MAX = 20;
 export type ProjectTaskStatus = typeof TASK_STATUSES[number];
 const TASK_NOTE_KINDS = ['result', 'blocker'] as const;
 export type ProjectTaskNoteKind = typeof TASK_NOTE_KINDS[number];
@@ -41,6 +43,8 @@ export interface ProjectTaskView {
   due_at?: string;
   note?: string;
   note_kind?: ProjectTaskNoteKind;
+  /** The user set the current status in the app, as their own decision. */
+  status_changed_by?: 'user';
 }
 
 export interface ProjectTasksProgress { total: number; done: number; open: number; }
@@ -50,6 +54,10 @@ export interface ProjectTasksQuery { offset?: number; limit?: number; status?: P
 export interface ProjectTaskMutationReceipt {
   ok: boolean;
   error?: string;
+  /** On a refusal: the host-known way to comply (e.g. how an Agent is added). */
+  hint?: string;
+  /** On an assignee refusal: the shared Project's members, the legal values. */
+  members?: Array<{ uid: string; nickname: string }>;
   task?: ProjectTaskView;
   ignored_fields?: string[];
 }
@@ -61,9 +69,11 @@ export interface ProjectTasksToolHandler {
   get(taskId: string): Promise<{ ok: boolean; error?: string; task?: ProjectTaskView }>;
   create(input: {
     content?: string; title?: string; detail?: string; owner?: string; status?: ProjectTaskStatus; due_at?: string;
+    depends_on?: string[];
   }): Promise<ProjectTaskMutationReceipt & { alreadyExists?: boolean }>;
   update(taskId: string, patch: {
     content?: string; title?: string; detail?: string; status?: ProjectTaskStatus; owner?: string; due_at?: string;
+    depends_on?: string[];
   } & ProjectTaskNoteInput): Promise<ProjectTaskMutationReceipt>;
   complete(taskId: string, extras?: ProjectTaskNoteInput): Promise<ProjectTaskMutationReceipt>;
 }
@@ -111,10 +121,10 @@ export interface CreateProjectTasksToolOptions {
 
 const READONLY_NOTE = `\n\nNOTE: this backlog is READ-ONLY for you; report your result to the dispatching agent for a status update.`;
 
-const NOTE_DESCRIPTION = "Update/complete: one line the user reads when they return, in the user's language: "
-  + 'for review or done, what was delivered and where it is; while stuck, what the user must provide. '
-  + 'Replaces the previous note; empty clears it.';
-const NOTE_KIND_DESCRIPTION = 'With note: result (default) or blocker.';
+const NOTE_DESCRIPTION = `Update/complete: one line in user's language, max ${TASK_NOTE_MAX} characters. `
+  + 'Review/done: what was delivered and where. Blocker: ask the user for a specific action, e.g. give X view access to Y. Explain the obstacle. '
+  + 'Not for a pause or a plan. Replaces note; empty clears.';
+const NOTE_KIND_DESCRIPTION = 'With note: result (default). Use blocker only for a confirmed obstacle requiring user action. In note, ask for the fix or a specific check if the fix is unknown.';
 
 type ProjectTaskAction = 'list_projects' | 'list' | 'get' | 'create' | 'update' | 'complete' | 'add_attachment' | 'delete';
 
@@ -122,8 +132,8 @@ const PROJECT_TASK_ACTION_FIELDS: Readonly<Record<ProjectTaskAction, ReadonlySet
   list_projects: new Set(['action']),
   list: new Set(['action', 'offset', 'limit', 'status']),
   get: new Set(['action', 'task_id']),
-  create: new Set(['action', 'content', 'status', 'owner', 'due_at']),
-  update: new Set(['action', 'task_id', 'content', 'status', 'owner', 'due_at', 'note', 'note_kind']),
+  create: new Set(['action', 'content', 'status', 'owner', 'due_at', 'depends_on']),
+  update: new Set(['action', 'task_id', 'content', 'status', 'owner', 'due_at', 'depends_on', 'note', 'note_kind']),
   complete: new Set(['action', 'task_id', 'note', 'note_kind']),
   add_attachment: new Set(['action', 'task_id', 'source_path']),
   delete: new Set(['action', 'task_id']),
@@ -175,7 +185,8 @@ export function createProjectTasksTool(source: ProjectTasksToolHandler | Project
         content: { type: 'string', minLength: 1, maxLength: 4000, description: 'Complete work to be done, including requirements. Required for create; replaces the entire content on update.' },
         owner: { type: 'string', description: "Agent DISPLAY NAME, not an id. Empty clears on update." },
         due_at: { type: 'string', description: 'Local calendar date YYYY-MM-DD the user wants the task done by, when they gave one. Empty clears on update.' },
-        status: { type: 'string', enum: [...TASK_STATUSES], description: "List: filter by state; omitted includes all. Create/update: follow the run's target status. done requires verified delivery; review awaits required human approval. Keep failed or unverified work open. Describe statuses in the response language; keep enum values unchanged in tool arguments." },
+        depends_on: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: TASK_DEPENDENCIES_MAX, description: "Create/update: ids of to-dos in this scope that must be done first; auto-advance and Process now wait for them. Update replaces the list; [] clears it." },
+        status: { type: 'string', enum: [...TASK_STATUSES], description: 'List filter; omit for all. Create/update: use run target status, else todo if unstarted (only todo auto-advances). done needs verified delivery; review awaits human approval. Keep failed/unverified work open. Status prose: response language; tool enum values unchanged.' },
         ...(resultNotes ? {
           note: { type: 'string', maxLength: TASK_NOTE_MAX, description: NOTE_DESCRIPTION },
           note_kind: { type: 'string', enum: [...TASK_NOTE_KINDS], description: NOTE_KIND_DESCRIPTION },
@@ -231,13 +242,18 @@ export function createProjectTasksTool(source: ProjectTasksToolHandler | Project
         ...(input.note_kind !== undefined ? { note_kind: input.note_kind as ProjectTaskNoteKind } : {}),
       };
       const dueAt = typeof input.due_at === 'string' ? input.due_at.trim() : undefined;
+      if (input.depends_on !== undefined && (!Array.isArray(input.depends_on) || input.depends_on.length > TASK_DEPENDENCIES_MAX
+          || input.depends_on.some((id) => typeof id !== 'string' || !id.trim()))) {
+        return fail(`depends_on must be a list of at most ${TASK_DEPENDENCIES_MAX} to-do ids`);
+      }
+      const dependsOn = Array.isArray(input.depends_on) ? (input.depends_on as string[]).map((id) => id.trim()) : undefined;
       if (input.status !== undefined && !TASK_STATUSES.includes(input.status as ProjectTaskStatus)) {
         return fail(`invalid task status; allowed: ${TASK_STATUSES.join(', ')}`);
       }
       if (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || (input.offset as number) < 0)) return fail('offset must be a nonnegative safe integer');
       input.limit = defaultNumericRange(input.limit, 20, 1, 50);
       if (input.limit !== undefined && !Number.isSafeInteger(input.limit)) return fail('limit must be an integer from 1 to 50');
-      if (action === 'update' && !['content', 'owner', 'status', 'due_at', 'note'].some((field) => input[field] !== undefined)) return fail('update requires changes');
+      if (action === 'update' && !['content', 'owner', 'status', 'due_at', 'depends_on', 'note'].some((field) => input[field] !== undefined)) return fail('update requires changes');
 
       try {
         if ((selector || readsProjects) && action === 'list_projects') {
@@ -291,7 +307,8 @@ export function createProjectTasksTool(source: ProjectTasksToolHandler | Project
           case 'get': return result(await handler.get(taskId));
           case 'create': {
             const r = await handler.create({ content, owner,
-              ...(dueAt !== undefined ? { due_at: dueAt } : {}), status });
+              ...(dueAt !== undefined ? { due_at: dueAt } : {}),
+              ...(dependsOn !== undefined ? { depends_on: dependsOn } : {}), status });
             const receipt = r.ok
               ? {
                 ...r,
@@ -302,7 +319,8 @@ export function createProjectTasksTool(source: ProjectTasksToolHandler | Project
           }
           case 'update': {
             const r = await handler.update(taskId, { ...(content !== undefined ? { content } : {}), status, owner,
-              ...(dueAt !== undefined ? { due_at: dueAt } : {}), ...noteInput });
+              ...(dueAt !== undefined ? { due_at: dueAt } : {}),
+              ...(dependsOn !== undefined ? { depends_on: dependsOn } : {}), ...noteInput });
             return result(r);
           }
           case 'complete': {

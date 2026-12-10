@@ -330,7 +330,6 @@ describe('CLI context › durable project instructions', () => {
   });
 
   it('gives a CLI Agent the project goal facts right after the instructions, without how Commander uses them', async () => {
-    vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', '1');
     const pid = await makeProject(`- ${REPO_LINE}`);
     const goals = await import('../../../../src/main/features/project_goal');
     expect((await goals.saveProjectGoal(TEST_UID, pid, { goal: '把 Orkas 的项目推进做完', success_criteria: ['指挥官回来会交代变化'] }, 'ui')).ok).toBe(true);
@@ -340,19 +339,22 @@ describe('CLI context › durable project instructions', () => {
     expect(goalIdx).toBeGreaterThan(projectIdx);
     expect(goalIdx).toBeLessThan(durable.indexOf('## User language'));
     expect(durable).toContain('Goal: 把 Orkas 的项目推进做完\nSuccess criteria: 1) 指挥官回来会交代变化\nStatus: active');
-    expect(durable).not.toContain('propose marking it achieved');
+    expect(durable).not.toContain('Mark the goal achieved with `project_setup` `set_goal`');
+    expect(durable + (await buildPlan(pid)).turnPrompt).not.toContain('## Closing the project goal');
     expect(durable.match(/## Project goal/g)).toHaveLength(1);
     expect((await buildPlan(pid)).turnPrompt).not.toContain('## Project goal');
   });
 
-  it('withholds the saved goal from CLI instructions while the Goal tab is off', async () => {
+  // 2026-12-07: a goal saved in the Goal tab never reached chat because a
+  // launch-time environment opt-in stayed off; the saved goal alone decides.
+  it('gives a CLI Agent a saved goal without any launch opt-in', async () => {
     vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', undefined);
     const pid = await makeProject(`- ${REPO_LINE}`);
     const goals = await import('../../../../src/main/features/project_goal');
     expect((await goals.saveProjectGoal(TEST_UID, pid, { goal: 'Previously saved CLI objective' }, 'ui')).ok).toBe(true);
     const plan = await buildPlan(pid);
     expect(plan.durableInstructions).toContain(REPO_LINE);
-    expect(plan.durableInstructions + plan.turnPrompt).not.toContain('Previously saved CLI objective');
+    expect(plan.durableInstructions).toContain('Goal: Previously saved CLI objective');
   });
 
   it('keeps workflow, XML directory switching, project policy, project instructions, and language in the durable layer', async () => {
@@ -371,8 +373,8 @@ describe('CLI context › durable project instructions', () => {
     expect(projectIdx).toBeGreaterThan(policyIdx);
     expect(projectIdx).toBeLessThan(languageIdx);
     expect(durable.match(/## Project context policy/g)).toHaveLength(1);
-    expect(durable).not.toContain('Shared memory is below project memory');
-    expect(durable).not.toContain('agent-private notes');
+    expect(durable).not.toContain('rank below project memory');
+    expect(durable).not.toContain('your earlier notes');
     expect(durable).toContain('<agent-input-form>');
     expect(durable).toContain(`"agent_id":"${AGENT.agent_id}"`);
     expect(durable).toContain('"id":"project_dir"');

@@ -19,6 +19,7 @@ function loadProjectsRenderer(options: {
     console,
     setTimeout,
     clearTimeout,
+    AbortController,
     performance: { now: () => 1000 },
     currentView: 'project',
     currentCid: null,
@@ -263,6 +264,7 @@ describe('project create navigation', () => {
     const content = {
       classList: { add: (name: string) => classes.add(name) },
       setAttribute: (name: string, value: string) => attributes.set(name, value),
+      querySelector: () => null,
     };
     context.document.getElementById = (id: string) => id === 'project-detail-title'
       ? title : id === 'project-detail-content' ? content : null;

@@ -129,7 +129,7 @@ test('uses the same auto-advance switch and help in both account backlog views w
     await page.mouse.move(0, 0);
     await page.evaluate(() => (window as any)._refreshGlobalTodos(''));
     await expect(tooltip).toBeHidden();
-    await expect(page.locator('.project-driver-tooltip')).toHaveCount(1);
+    await expect(page.locator('#project-driver-tooltip')).toHaveCount(1);
   }
   await page.evaluate(() => (window as any).setLang('zh'));
   await page.locator('#todos-add-btn').click();

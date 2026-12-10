@@ -15,15 +15,16 @@
  * loop's cadence and cost stay under the guardrails, not the model's discretion.
  */
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-
 import { buildHostTurnLanguageDirective, t as translate } from '../i18n';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { resolveLanguageForUser } from './config';
 import { createLogger } from '../logger';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
-import { projectTaskAttachmentsDir, userTaskAttachmentsDir } from '../paths';
+import { projectTaskAttachmentsDir, userTaskAttachmentsDir, userCloudRoot } from '../paths';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
+import { copyConversationAttachment, copyConversationAttachments } from '../util/copy-conversation-attachment';
+import { isPathAllowed } from '../util/path-sandbox';
 import { getActiveUserId, hasActiveUser } from './users';
 import * as chats from './chats';
 import * as groupChat from './group_chat';
@@ -32,7 +33,7 @@ import * as projects from './projects';
 import * as agents from './agents';
 import * as projectTasks from './project_tasks';
 import type { ProjectTask } from './project_tasks';
-import { isCommanderTaskOwner } from './project_task_record';
+import { isCommanderTaskOwner, sanitiseTaskAttachmentName, type TaskRunExpectation } from './project_task_record';
 import * as driver from './project_driver';
 
 const log = createLogger('project-driver-runner');
@@ -46,11 +47,21 @@ const DRIVER_TICK_MS = 60 * 1000;
 // identical. Share a dispatch guard across manual starts and auto-advance until
 // enqueue/rollback finishes; a later explicit retry remains allowed.
 const _dispatchingTasks = new Set<string>();
+// Two manual starts can share an original conversation. Reserve its floor
+// through enqueue so a second start cannot change the first one's recipient.
+const _preparingTodoConversations = new Set<string>();
 
-async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid: string): Promise<boolean> {
+async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid: string, reused = false,
+  automatic = false): Promise<boolean | 'commander_fallback'> {
   const ownerName = String(task.owner_agent || '').trim();
   try {
-    if (!task.owner_agent_id && !ownerName) return true;
+    if (!task.owner_agent_id && !ownerName) {
+      // A new conversation defaults to Commander. An existing conversation
+      // may still target the Agent that executed the to-do before it was edited.
+      if (!reused) return true;
+      if (getActiveUserId() !== uid) return false;
+      return (await groupChat.setFloor(uid, cid, 'commander')).ok;
+    }
     if (getActiveUserId() !== uid) return false;
     if (isCommanderTaskOwner(task)) {
       if (getActiveUserId() !== uid) return false;
@@ -58,15 +69,19 @@ async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid
     }
     const available = pid ? new Set(await projects.availableProjectAgentIds(uid, pid)) : null;
     const summaries = await agents.listAgentSummaries();
-    const candidates = summaries.filter((a) => (
-      a.enabled !== false
-      && (!available || available.has(a.agent_id))
+    const scoped = summaries.filter((a) => (
+      (!available || available.has(a.agent_id))
       && (task.owner_agent_id ? a.agent_id === task.owner_agent_id : !!pid && a.name === ownerName)
     ));
-    // Legacy project tasks may have only a display name. Resolve it only when
-    // exactly one available project member matches; never choose a substitute.
+    const candidates = scoped.filter(a => a.enabled !== false);
+    // Legacy project tasks may have only a display name. Resolve an enabled
+    // owner as before; only a unique disabled match permits the automatic fallback.
     const agent = candidates.length === 1 ? candidates[0] : undefined;
-    if (!agent || getActiveUserId() !== uid) return false;
+    if (getActiveUserId() !== uid) return false;
+    if (automatic && candidates.length === 0 && scoped.length === 1 && scoped[0].enabled === false) {
+      return (await groupChat.setFloor(uid, cid, 'commander')).ok ? 'commander_fallback' : false;
+    }
+    if (!agent) return false;
     return (await groupChat.setFloor(uid, cid, agent.agent_id)).ok;
   } catch {
     // Selection precedes the status write. A lookup failure must not roll back
@@ -77,12 +92,17 @@ async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid
 }
 
 async function _prepareRunStatus(
-  uid: string, pid: string, tid: string, expected: ProjectTask['status'],
+  uid: string, pid: string, task: ProjectTask, expectedRun: TaskRunExpectation,
 ): Promise<boolean> {
-  const updated = await projectTasks.updateTask(uid, pid, tid,
+  // Claim the prepared start only if the selected owner and inputs are current.
+  const updated = await projectTasks.updateTask(uid, pid, task.id,
     // Review work remains at its current stage until the executor starts work
     // and updates it. The host checks the snapshot without deciding progress.
-    expected === 'review' ? {} : { status: 'progress' }, { expectedStatus: expected });
+    task.status === 'review' ? {} : { status: 'progress' }, {
+      expectedStatus: task.status,
+      expectedOwner: { owner_agent_id: task.owner_agent_id, owner_agent: task.owner_agent },
+      expectedRun,
+    });
   return updated.ok;
 }
 
@@ -126,7 +146,14 @@ async function _associateTaskConversation(uid: string, pid: string, tid: string,
 // it holds todo_tasks itself, so it reconciles the status and hears that in the
 // project's language. An unassigned project task keeps Commander orchestration;
 // a global task has no Commander at all.
-function _advanceSeedText(task: ProjectTask, pid: string): string {
+function _advanceSeedText(task: ProjectTask, pid: string, commanderFallback = false): string {
+  if (commanderFallback) {
+    // Use the existing Commander workflow for this run only. Keep the saved
+    // assignment intact, including the original owner used by the claim guard.
+    return _runSeedText({ ...task, owner_agent: undefined, owner_agent_id: undefined }, pid)
+      + ' The designated Agent is disabled; Commander is handling this run instead.'
+      + ' This run was started by auto-advance; after updating the status, stop so the next backlog item can be selected.';
+  }
   const owned = !!task.owner_agent_id || !!String(task.owner_agent || '').trim();
   if (!pid || owned) {
     const ownerKey = 'project.driver.advance_seed_owner';
@@ -169,38 +196,81 @@ async function _bindTaskBrowserWindow(uid: string, cid: string, taskId: string, 
   }
 }
 
-/** Copy a task's attachments into the new conversation's chat_attachments dir
- *  BEFORE dispatch, so the run starts with them exactly like a human who attached
- *  files to the first message. Mirrors auto_tasks._copyAttachmentsForFire; the
- *  originals stay under the task so a re-run reuses them. Returns the copied
- *  filenames to hand to groupChat.send (which references files already staged
- *  under the cid). Best-effort per file — a missing/failed copy is skipped. */
-function _copyTaskAttachments(uid: string, pid: string, task: ProjectTask, cid: string): string[] {
-  const want = Array.isArray(task.attachments) ? task.attachments.filter((n) => typeof n === 'string' && n) : [];
-  if (!want.length) return [];
-  const srcDir = pid
-    ? projectTaskAttachmentsDir(uid, pid, task.id)
-    : userTaskAttachmentsDir(uid, task.id);
-  if (!fs.existsSync(srcDir)) return [];
-  const destDir = chatAttachmentDirForConversation(uid, cid, pid || null);
-  try { fs.mkdirSync(destDir, { recursive: true }); } catch { /* ignore */ }
-  const copied: string[] = [];
-  for (const name of want) {
-    if (path.basename(name) !== name) continue; // plain filename only — never a path
-    const src = path.join(srcDir, name);
-    if (!fs.existsSync(src)) continue;
-    try { fs.copyFileSync(src, path.join(destDir, name)); copied.push(name); }
-    catch (err) { log.warn('attachment copy', { uid: maskId(uid), pid: maskId(pid), task: maskId(task.id), cid: maskId(cid), attachment: logPathRef(name), error: logErrorSummary(err) }); }
-  }
-  return copied;
+function _taskAttachmentSource(uid: string, pid: string, tid: string): string {
+  return pid ? projectTaskAttachmentsDir(uid, pid, tid) : userTaskAttachmentsDir(uid, tid);
 }
+
+/** Same-name replacements need not advance task metadata. Check the
+ * exact referenced files, not a directory scan or a second content hash. */
+async function _captureRunExpectation(uid: string, pid: string, task: ProjectTask): Promise<TaskRunExpectation> {
+  const selected = { ...task, attachments: task.attachments?.slice(), depends_on: task.depends_on?.slice() };
+  const names = (selected.attachments || []).filter(name => name && sanitiseTaskAttachmentName(name) === name);
+  if (!names.length) return { task: selected };
+  const dir = _taskAttachmentSource(uid, pid, task.id);
+  const cloudRoot = userCloudRoot(uid);
+  if (!isPathAllowed(dir, [cloudRoot])) {
+    return { task: selected, verifyAttachments: async () => !isPathAllowed(dir, [cloudRoot]) };
+  }
+  const readVersion = async (name: string) => {
+    try {
+      const stat = await fs.lstat(path.join(dir, name));
+      return stat.isFile() ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs].join(':') : null;
+    } catch { return null; } // Manual processing may use the existing unavailable-file path.
+  };
+  const versions = new Map<string, string | null>();
+  for (const name of names) versions.set(name, await readVersion(name));
+  return { task: selected, verifyAttachments: async () => {
+    if (!isPathAllowed(dir, [cloudRoot])) return false;
+    for (const [name, version] of versions) if (await readVersion(name) !== version) return false;
+    return true;
+  } };
+}
+
+async function _hasLocalTaskAttachments(uid: string, pid: string, task: ProjectTask): Promise<boolean> {
+  try {
+    for (const name of task.attachments || []) {
+      if (!await projectTasks.resolveTaskAttachmentPath(uid, pid, task.id, name)) return false;
+    }
+    return true;
+  } catch (err) {
+    log.warn('automatic to-do attachment check failed', { error: logErrorSummary(err) });
+    return false;
+  }
+}
+
+/** Manual starts carry available files and report the remainder for this run. */
+async function _copyTaskAttachments(uid: string, pid: string, task: ProjectTask, cid: string) {
+  const want = (task.attachments || []).filter(name => name && sanitiseTaskAttachmentName(name) === name);
+  const unavailable: string[] = [];
+  const copied: string[] = [];
+  if (!want.length) return { copied, unavailable };
+  const srcDir = _taskAttachmentSource(uid, pid, task.id);
+  const cloudRoot = userCloudRoot(uid);
+  if (!isPathAllowed(srcDir, [cloudRoot])) return { copied, unavailable: want };
+  const destDir = chatAttachmentDirForConversation(uid, cid, pid || null);
+  for (const name of want) {
+    try {
+      const savedName = await copyConversationAttachment(srcDir, destDir, cloudRoot, name);
+      if (savedName) {
+        copied.push(savedName);
+        continue;
+      }
+    }
+    catch (err) { log.warn(`attachment copy uid=${maskId(uid)} pid=${maskId(pid)} task=${maskId(task.id)} cid=${maskId(cid)}`, { file: logPathRef(name), error: logErrorSummary(err) }); }
+    unavailable.push(name);
+  }
+  return { copied, unavailable };
+}
+
+type AdvanceResult = { ok: boolean; cid?: string; conversation?: unknown; error?: 'attachments_unavailable' };
 
 /** Fire one advance: a fresh project conversation seeded to advance a single
  *  backlog task. Mirrors auto_tasks `_fireTask` (createConversation → send;
  *  roll back the empty conversation on send failure). Returns the new cid so the
  *  caller can lease it; ok:false on any failure. */
-export async function advance(uid: string, pid: string, task: ProjectTask): Promise<{ ok: boolean; cid?: string; conversation?: unknown }> {
+export async function advance(uid: string, pid: string, task: ProjectTask): Promise<AdvanceResult> {
   if (!driver.runsOnCurrentDevice(await driver.readConfig(uid, pid))) return { ok: false };
+  if (!await _hasLocalTaskAttachments(uid, pid, task)) return { ok: false, error: 'attachments_unavailable' };
   const dispatchKey = `${uid}\u0000${pid}\u0000${task.id}`;
   const ownsDispatch = !_dispatchingTasks.has(dispatchKey);
   if (ownsDispatch) _dispatchingTasks.add(dispatchKey);
@@ -227,19 +297,26 @@ export async function advance(uid: string, pid: string, task: ProjectTask): Prom
     await rollback();
     return { ok: false };
   }
+  let prepared = false;
   try {
-    if (!(await _selectTaskOwner(uid, pid, task, cid))) {
+    const expectedRun = await _captureRunExpectation(uid, pid, task);
+    const selection = await _selectTaskOwner(uid, pid, task, cid, false, true);
+    if (!selection) {
       await rollback();
       return { ok: false };
     }
-    if (!(await _prepareRunStatus(uid, pid, task.id, task.status))) {
-      log.warn('advance status update rejected', { uid: maskId(uid), pid: maskId(pid), task: maskId(task.id) });
-      await rollback();
-      return { ok: false };
-    }
-    const attachments = _copyTaskAttachments(uid, pid, task, cid);
+    const attachments = task.attachments?.length
+      ? await copyConversationAttachments(_taskAttachmentSource(uid, pid, task.id),
+        chatAttachmentDirForConversation(uid, cid, pid || null), userCloudRoot(uid), task.attachments)
+      : [];
     await _bindTaskBrowserWindow(uid, cid, task.id, 'advance');
-    // Owner selection and browser preparation yield. A synced disable or device
+    prepared = await _prepareRunStatus(uid, pid, task, expectedRun);
+    if (!prepared) {
+      log.warn(`advance status update rejected uid=${maskId(uid)} pid=${maskId(pid)} task=${maskId(task.id)}`);
+      await rollback();
+      return { ok: false };
+    }
+    // Preparation and the status write yield. A synced disable or device
     // change during those awaits must stop this unsent automatic run.
     if (!driver.runsOnCurrentDevice(await driver.readConfig(uid, pid))) {
       await _restoreUnsentStatus(uid, pid, task.id, task.status);
@@ -251,11 +328,13 @@ export async function advance(uid: string, pid: string, task: ProjectTask): Prom
       cid,
       text: task.content,
       title_text: task.content,
-      model_text: _advanceSeedText(task, pid) + '\n\n' + buildHostTurnLanguageDirective(resolveLanguageForUser(uid)),
+      model_text: _advanceSeedText(task, pid, selection === 'commander_fallback') + '\n\n' + buildHostTurnLanguageDirective(resolveLanguageForUser(uid)),
       ...(attachments.length ? { attachments } : {}),
       // Its reply may have no reader: the turn neither reports the project's
       // news nor counts as the user having seen it. Attribution is unchanged.
       host_todo_run: true,
+      automatic_todo: true,
+      automaticTodoTarget: { project_id: pid, task_id: task.id },
       ...(!task.origin_cid ? { confirm_todo_admission: true } : {}),
     });
     if (!res.ok) {
@@ -268,9 +347,12 @@ export async function advance(uid: string, pid: string, task: ProjectTask): Prom
     log.info('advanced', { uid: maskId(uid), pid: maskId(pid), cid: maskId(cid), task: maskId(task.id) });
     return { ok: true, cid, conversation };
   } catch (err) {
-    log.error('advance send threw', { uid: maskId(uid), pid: maskId(pid), cid: maskId(cid), error: logErrorSummary(err) });
-    await _restoreUnsentStatus(uid, pid, task.id, task.status);
+    if (prepared) await _restoreUnsentStatus(uid, pid, task.id, task.status);
     await rollback();
+    if (!prepared && !await _hasLocalTaskAttachments(uid, pid, task)) {
+      return { ok: false, error: 'attachments_unavailable' };
+    }
+    log.error(`advance send threw uid=${maskId(uid)} pid=${maskId(pid)} cid=${maskId(cid)}`, { error: logErrorSummary(err) });
     return { ok: false };
   } finally {
     _dispatchingTasks.delete(dispatchKey);
@@ -322,6 +404,12 @@ export async function runTaskNow(
   if (task.status !== 'todo' && task.status !== 'progress' && task.status !== 'review') {
     return { ok: false, error: 'not_runnable' };
   }
+  // Requester decision 2026-11-30: like auto-advance, Process now waits until
+  // the to-dos this one depends on are done.
+  if (task.depends_on?.length
+      && !await projectTasks.createTaskDependencyCheck(uid, pid, await projectTasks.listTasks(uid, pid))(task)) {
+    return { ok: false, error: 'dependencies_open' };
+  }
 
   // A to-do that already belongs to a conversation (saved from it, or run
   // before) runs there, so the work continues with that conversation's plan and
@@ -331,10 +419,12 @@ export async function runTaskNow(
   const originCid = typeof task.origin_cid === 'string' ? task.origin_cid.trim() : '';
   let origin: unknown = null;
   if (originCid) {
-    try { origin = await chats.getConversation(uid, originCid); }
+    try { origin = await chats.getBoundTaskConversation(uid, originCid, pid || null); }
     catch (err) {
-      origin = null;
       log.warn(`runTaskNow origin lookup failed uid=${maskId(uid)} pid=${maskId(pid)} tid=${maskId(tid)}`, { error: logErrorSummary(err) });
+      // Unavailable history is not proof of deletion. Leave its link and status
+      // untouched so the user can retry without forking the conversation.
+      return { ok: false, error: 'origin_unavailable' };
     }
   }
   // Only a conversation in the to-do's own scope can update it with
@@ -342,7 +432,8 @@ export async function runTaskNow(
   // that moved into a project after a global to-do was saved from it, gets a
   // fresh conversation instead.
   if (origin && ((origin as chats.Conversation).project_id || '') !== pid) origin = null;
-  if (origin && !busIsQuiescent(uid, originCid)) {
+  const originKey = origin ? `${uid}\u0000${originCid}` : '';
+  if (originKey && (_preparingTodoConversations.has(originKey) || !busIsQuiescent(uid, originCid))) {
     return { ok: false, error: 'conversation_busy', cid: originCid, conversation: origin, reused: true };
   }
   const reused = !!origin;
@@ -381,18 +472,27 @@ export async function runTaskNow(
     await rollback();
     return { ok: false, error: 'status_update_failed' };
   }
+  if (originKey) _preparingTodoConversations.add(originKey);
+  let prepared = false;
   try {
-    if (!(await _selectTaskOwner(uid, pid, task, cid))) {
+    const expectedRun = await _captureRunExpectation(uid, pid, task);
+    if (!(await _selectTaskOwner(uid, pid, task, cid, reused))) {
       await rollback();
       return { ok: false, error: 'owner_not_bound' };
     }
-    if (!(await _prepareRunStatus(uid, pid, tid, task.status))) {
-      log.warn('runTaskNow status update rejected', { uid: maskId(uid), pid: maskId(pid), tid: maskId(tid) });
+    const { copied: attachments, unavailable } = await _copyTaskAttachments(uid, pid, task, cid);
+    // This is a launch-time fact in user-turn context. Encode filenames as
+    // data and prevent them from opening markup in the surrounding turn.
+    const attachmentFact = unavailable.length
+      ? `\n\nTo-do attachments unavailable at the start of this run (filenames): ${JSON.stringify(unavailable).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}`
+      : '';
+    await _bindTaskBrowserWindow(uid, cid, tid, 'runTaskNow');
+    prepared = await _prepareRunStatus(uid, pid, task, expectedRun);
+    if (!prepared) {
+      log.warn(`runTaskNow status update rejected uid=${maskId(uid)} pid=${maskId(pid)} tid=${maskId(tid)}`);
       await rollback();
       return { ok: false, error: 'status_update_failed' };
     }
-    const attachments = _copyTaskAttachments(uid, pid, task, cid);
-    await _bindTaskBrowserWindow(uid, cid, tid, 'runTaskNow');
     // The selected owner holds the conversation floor. Keep the complete task
     // visible while carrying its execution/status contract in model_text.
     const res = await groupChat.send({
@@ -400,7 +500,7 @@ export async function runTaskNow(
       cid,
       text: task.content,
       title_text: task.content,
-      model_text: _runSeedText(task, pid) + '\n\n' + buildHostTurnLanguageDirective(resolveLanguageForUser(uid)),
+      model_text: _runSeedText(task, pid) + attachmentFact + '\n\n' + buildHostTurnLanguageDirective(resolveLanguageForUser(uid)),
       ...(attachments.length ? { attachments } : {}),
       host_todo_run: true,
       ...(!task.origin_cid ? { confirm_todo_admission: true } : {}),
@@ -413,11 +513,12 @@ export async function runTaskNow(
     }
     if (!res.todo_admission_unverified) await _associateTaskConversation(uid, pid, tid, cid, res.msg?.id);
   } catch (err) {
-    log.error('runTaskNow send threw', { uid: maskId(uid), pid: maskId(pid), cid: maskId(cid), error: logErrorSummary(err) });
-    await _restoreUnsentStatus(uid, pid, tid, task.status);
+    log.error(`runTaskNow send threw uid=${maskId(uid)} pid=${maskId(pid)} cid=${maskId(cid)}`, { error: logErrorSummary(err) });
+    if (prepared) await _restoreUnsentStatus(uid, pid, tid, task.status);
     await rollback();
     return { ok: false, error: 'send_failed' };
   } finally {
+    if (originKey) _preparingTodoConversations.delete(originKey);
     _dispatchingTasks.delete(dispatchKey);
   }
   log.info(`ran task uid=${maskId(uid)} pid=${maskId(pid)} cid=${maskId(cid)} task=${maskId(tid)} reused=${reused}`);
@@ -446,7 +547,7 @@ export interface RunnerDeps {
   now: () => number;
   listTasks: (uid: string, pid: string) => Promise<ProjectTask[]>;
   isQuiescent: (uid: string, cid: string) => boolean;
-  advance: (uid: string, pid: string, task: ProjectTask) => Promise<{ ok: boolean; cid?: string; conversation?: unknown }>;
+  advance: (uid: string, pid: string, task: ProjectTask) => Promise<AdvanceResult>;
 }
 
 const defaultDeps: RunnerDeps = {
@@ -499,27 +600,45 @@ async function _advanceProjectIfDueLocked(
   }
   const now = deps.now();
   const { decision, nextState } = driver.decideAdvance(cfg, state, now, tasks, leaseRunning);
-  if (decision.advance) {
-    // Read `task` before the await — TS resets the union narrowing across it.
-    const task = decision.task;
+  if (decision.advance === false) {
+    await driver.writeState(uid, pid, nextState);
+    return decision.reason;
+  }
+  const first = decision.task;
+  function* candidates(): Iterable<ProjectTask> {
+    yield first;
+    // Rank the rest only if the first task cannot be started.
+    for (const task of [...driver.actionableTasks(tasks)].sort(projectTasks.compareDueFirst)) {
+      if (task.id !== first.id) yield task;
+    }
+  }
+  let failedFire = false;
+  const dependenciesReady = projectTasks.createTaskDependencyCheck(uid, pid, tasks);
+  for (const task of candidates()) {
+    if (task.depends_on?.length && !await dependenciesReady(task)) continue;
     const current = await driver.readConfig(uid, pid);
     if (!current.enabled) return 'disabled';
     if (!driver.runsOnCurrentDevice(current)) return 'other_device';
     const res = await deps.advance(uid, pid, task);
-    await driver.writeState(uid, pid, res.ok && res.cid
+    if (!res.ok) {
+      if (res.error !== 'attachments_unavailable') failedFire = true;
+      continue;
+    }
+    await driver.writeState(uid, pid, res.cid
       ? { ...nextState, lease_cid: res.cid, lease_at: new Date(now).toISOString(), lease_task_id: task.id }
       : nextState);
-    if (res.ok && res.cid) {
+    if (res.cid) {
       _emitAdvance({ uid, pid, cid: res.cid, conversation: res.conversation });
     }
     return 'advanced';
   }
-  // decision is the non-advance variant here (the advance variant returned
-  // above); cast rather than rely on union narrowing, which this repo's TS does
-  // not do across the boolean discriminant.
-  const reason = (decision as { reason: driver.AdvanceReason }).reason;
-  await driver.writeState(uid, pid, nextState);
-  return reason;
+  // Skips consume no daily quota. Retain the previous cooldown for failed
+  // starts so an entirely unavailable backlog is not hammered every poll.
+  const skippedState = driver.decideAdvance(cfg, state, now, [], leaseRunning).nextState;
+  await driver.writeState(uid, pid, failedFire
+    ? { ...skippedState, last_advance_at: new Date(now).toISOString() }
+    : skippedState);
+  return 'no_actionable_task';
 }
 
 /** One tick: gate every project through the guardrails. A per-project failure is

@@ -44,6 +44,26 @@ const run = async (tool: ReturnType<typeof createTool>, args: Record<string, unk
 };
 
 describe('auto_tasks shared tool', () => {
+  it('refuses titles that would be shortened before creating or updating the automation', async () => {
+    const tool = createTool({ userId: uid, projectId: null });
+    expect((tool.inputSchema.properties as any).title.description).toMatch(/60 display units/);
+    const title = '核'.repeat(30);
+    const overLimit = `${title}验`;
+    expect((await run(tool, { ...draft, action: 'create', title: overLimit }))).toMatchObject({
+      ok: false, error: expect.stringContaining('60'),
+    });
+    expect((await run(tool, { action: 'list' })).total).toBe(0);
+
+    const created = await run(tool, { ...draft, action: 'create', title });
+    expect(created.ok).toBe(true);
+    expect((await run(tool, { action: 'update', task_id: created.taskId, title: overLimit, content: 'changed' }))).toMatchObject({ ok: false });
+    expect(await tasks.getTask(uid, created.taskId)).toMatchObject({ title, content: draft.content });
+
+    const asciiTitle = 'A'.repeat(60);
+    expect((await run(tool, { action: 'update', task_id: created.taskId, title: asciiTitle })).ok).toBe(true);
+    expect(await tasks.getTask(uid, created.taskId)).toMatchObject({ title: asciiTitle });
+  });
+
   it('exposes union-free definitions for each scope while retaining types, bounds and nullable clears', () => {
     const validator = new AjvJsonSchemaValidator();
     for (const projectId of [undefined, null, pid]) {

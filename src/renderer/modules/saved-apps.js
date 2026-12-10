@@ -100,7 +100,7 @@
       <div class="saved-app-viewer-stage">
         <div class="saved-app-viewer-header">
           <span class="saved-app-viewer-title"></span>
-          <button type="button" class="modal-close-btn saved-app-viewer-close" aria-label="${_esc(closeLabel)}" title="${_esc(closeLabel)}">${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('x', 'modal-close-icon') : '×'}</button>
+          <button data-action-tooltip type="button" class="modal-close-btn saved-app-viewer-close" aria-label="${_esc(closeLabel)}">${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('x', 'modal-close-icon') : '×'}</button>
         </div>
         <iframe class="saved-app-viewer-frame" sandbox="${artifactSecurity.SANDBOX}" referrerpolicy="no-referrer" title=""></iframe>
       </div>
@@ -114,7 +114,7 @@
       if (!_appViewerEl) return;
       const btn = _appViewerEl.querySelector('.saved-app-viewer-close');
       const label = _t('chat.preview_close_title', 'Close');
-      if (btn) { btn.setAttribute('aria-label', label); btn.setAttribute('title', label); }
+      if (btn) btn.setAttribute('aria-label', label);
     });
     window.addEventListener('message', (ev) => {
       if (!_appViewerFrame || !artifactSecurity.trustedArtifactMessage(ev, _appViewerFrame)) return;
@@ -840,8 +840,9 @@
       more.className = 'app-card-more';
       more.dataset.appMore = '1';
       more.innerHTML = moreSvg || '<span aria-hidden="true">...</span>';
-      more.title = _t('apps.more', 'More');
-      more.setAttribute('aria-label', _t('apps.more', 'More'));
+      more.setAttribute('data-action-tooltip', '');
+      more.setAttribute('data-i18n-aria-label', 'common.more');
+      more.setAttribute('aria-label', _t('common.more', 'More'));
       more.setAttribute('aria-haspopup', 'menu');
       more.setAttribute('aria-expanded', 'false');
 

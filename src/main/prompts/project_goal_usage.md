@@ -1,2 +1,2 @@
 - Plan, prioritize and report the project's work against this goal.
-- When the evidence shows the goal is reached (every success criterion met, if any are set), propose marking it achieved and cite the evidence; mark it achieved only after the user agrees.
+- Mark the goal achieved with `project_setup` `set_goal` when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient. Your own assessment alone is not enough. The goal is not part of the project rules.

@@ -12,7 +12,7 @@ exports.shape = (z, bound) => {
     action: z.enum(['list', 'get', 'create', 'update', 'delete', 'enable', 'disable']).describe('list: summaries, total matching count, next_offset; get: full detail by task_id. create: new schedule; list first to find existing tasks. enable/disable resumes/pauses scheduling. delete only when requested.'),
     task_id: z.string().regex(/^at_[0-9a-f]{8}$/).optional().describe('Required for get/update/delete/enable/disable; use an id from list.'),
     ...(!bound ? { project_id: z.string().min(1).nullable().optional().describe('Existing project id; null selects global. Omit on list for all, on create for global, on update to preserve scope.') } : {}),
-    title: z.string().max(200).optional(),
+    title: z.string().max(200).optional().describe('Short title. Max 60 display units, for example 60 ASCII letters or 30 common Chinese characters.'),
     content: z.string().min(1).max(8000).optional().describe('Required for create. Instruction to execute at the scheduled time.'),
     schedule: z.discriminatedUnion('type', [
       z.object({ type: z.literal('one_time'), at: z.string().datetime({ offset: true }) }).strict(),

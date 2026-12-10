@@ -70,6 +70,8 @@ these scenarios is not a current pass. Main-process cases own concurrent unique
 names, invalid UTF-8 directory rollback, symlink rejection and late indexing after
 delete. Private benchmark and cloud collaboration fixtures are excluded.
 
+Commander project setup creates independently by default. Explicitly opting in to filing preserves the current task and binds it at turn end. The tool and sidebar owners verify both paths.
+
 ## Refresh and failure recovery portfolio
 
 1. Type an unfinished project name, then force a list refresh that replaces the

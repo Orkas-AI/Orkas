@@ -1,6 +1,6 @@
 // Conversation task board — agent groups and queued-message controls.
 //
-// Mirrors the main-process conversation task board (group_chat/task_board.ts)
+// Mirrors the current account's conversation task board (group_chat/task_board.ts)
 // through `task_created` / `task_state` bus events plus a one-shot `/tasks`
 // list fetch per conversation. The bar normally surfaces only while a SECOND
 // live task exists; lone queued/blocked rows remain visible because they own
@@ -32,7 +32,7 @@ function _taskBoardMapFor(cid) {
 // order. Terminal rows do not count as live; the current batch may add them
 // back while the board is visible. Pure function (renderer tests extract it).
 function _taskBoardLiveRows(tasks) {
-  const rank = { running: 0, waiting_input: 1, blocked: 2, queued: 3 };
+  const rank = { running: 0, waiting_input: 1, blocked: 2, queued: 3, recovered: 4 };
   return (Array.isArray(tasks) ? tasks : [])
     .filter((t) => t
       && !t.absorbed_into_turn_id
@@ -89,7 +89,7 @@ function _taskBoardVisibility(liveRows) {
     task && !(task.status === 'queued' && task.admission_pending === true)
   ));
   const hasStandaloneControl = rows.some((task) => (
-    task.status === 'blocked' || task.status === 'queued'
+    task.status === 'blocked' || task.status === 'queued' || task.status === 'recovered'
   ));
   return { visible: rows.length >= 2 || hasStandaloneControl };
 }
@@ -224,11 +224,11 @@ function _taskBoardDisplayRows(tasks, batchIds) {
   return [...outcomes, ...live];
 }
 
-// Seed/resync merge rule (pure — renderer tests extract it): a task that is
-// TERMINAL on disk always overwrites the in-memory snapshot. Terminal states
-// are absorbing (nothing transitions out of done/stopped/failed/cancelled; the board
-// persists before the event fires), so the disk row can never be staler than
-// a live-looking cached one. Initial admission also settles only once, so
+// Seed/resync merge rule (pure — renderer tests extract it): a terminal
+// row on disk normally overwrites the in-memory snapshot. Terminal states
+// are absorbing except for explicit recovery of an unstarted plan. The
+// board's revision distinguishes that new admission from an older snapshot.
+// Initial admission normally settles only once, so
 // a confirmed queue/start can replace that initial snapshot after a missed
 // event. Other non-terminal rows only fill gaps: a concurrent bus event may
 // already have written a fresher running/waiting snapshot.
@@ -237,6 +237,8 @@ function _taskBoardMergeSeedRows(map, rows) {
   for (const task of (Array.isArray(rows) ? rows : [])) {
     if (!task || !task.task_id) continue;
     const cached = map.get(task.task_id);
+    if ((task.assignment_context || cached?.dependency_completion)
+      && (task._sync_rev || 0) < (cached?._sync_rev || 0)) continue;
     const admissionSettled = cached?.status === 'queued'
       && cached.admission_pending === true && task.admission_pending !== true;
     const edited = (task.instruction_revision || 0) > (cached?.instruction_revision || 0);
@@ -276,11 +278,12 @@ function _taskBoardOnEvent(cid, evData) {
   // Otherwise a stale row can briefly invent concurrent or waiting work.
   if (cached && (
     (_TASK_BOARD_TERMINAL.has(cached.status) && !_TASK_BOARD_TERMINAL.has(task.status))
-    || (task.admission_pending === true && cached.admission_pending !== true)
+    || (task.admission_pending === true && cached.admission_pending !== true && !cached.planned_recovery)
     || ((task.status === 'queued' || task.status === 'blocked')
       && (cached.status === 'running' || cached.status === 'waiting_input'))
   )) return;
   if (cached && (task.instruction_revision || 0) < (cached.instruction_revision || 0)) return;
+  if (cached?.dependency_completion && (task._sync_rev || 0) < (cached._sync_rev || 0)) return;
   // A task id this board has never seen starts (or joins) the current batch;
   // if everything tracked is already terminal, the new task opens a FRESH
   // batch and the previous run's terminal rows leave the active board view.
@@ -311,7 +314,12 @@ async function _taskBoardSync(cid) {
       const tasksData = await tasksRes.json();
       if (tasksData && tasksData.ok && Array.isArray(tasksData.tasks)) {
         const m = _taskBoardMapFor(cid);
+        for (const [id, task] of m) if (task.status === 'recovered') m.delete(id);
         _taskBoardMergeSeedRows(m, tasksData.tasks);
+        for (const task of tasksData.recovered || []) {
+          if (task.planned_recovery && (m.get(task.task_id)?._sync_rev || 0) > (task._sync_rev || 0)) continue;
+          m.set(task.task_id, task);
+        }
         // Batch after seed/resync: keep whatever this session already tracks
         // (so a mid-batch resync doesn't drop its finished rows) and add every
         // live disk row; historical terminals stay off the active board view.
@@ -369,6 +377,7 @@ function _taskBoardStatusLabel(status) {
     case 'stopped': return t('chat.task_status_stopped');
     case 'failed': return t('chat.task_status_failed');
     case 'cancelled': return t('chat.task_status_cancelled');
+    case 'recovered': return t('chat.task_status_recovered');
     default: return String(status || '');
   }
 }
@@ -383,6 +392,26 @@ function _taskBoardDeps(task) {
     .filter((id) => typeof id === 'string' && id);
 }
 
+// Read-only projection of the host's dependency-completion receipt. The
+// original plan edge remains unchanged; an accepted transfer is not a result.
+function _taskBoardDependencyCompletion(id, rows) {
+  const seen = new Set();
+  let pendingResume = false;
+  while (!seen.has(id)) {
+    seen.add(id);
+    const row = rows.get(id);
+    if (!row) return { id, status: 'failed' };
+    const completion = row.dependency_completion;
+    if (row.status !== 'done' || !completion) {
+      return { id, status: pendingResume && row.status === 'done' ? 'queued' : row.status };
+    }
+    if (completion.resume_unavailable) return { id, status: 'failed' };
+    pendingResume ||= !!completion.resume_id;
+    id = completion.task_id;
+  }
+  return { id, status: 'failed' };
+}
+
 // Locale-aware "A, B and C" for the waiting chip.
 function _taskBoardJoinNames(names) {
   try {
@@ -393,10 +422,8 @@ function _taskBoardJoinNames(names) {
   }
 }
 
-// Send now is meaningful only for a user-authored queued task whose exact
-// assignee currently exposes a live-turn ingress. Commander-created queued
-// contracts remain cancel-only; the user's queued update
-// can also guide a Commander-dispatched Agent's steerable live turn.
+// A live turn can accept a queued user message for its exact assignee.
+// CLI turns can publish it before the runtime is ready to process it.
 function _taskBoardCanSendNow(cid, task) {
   if (!cid || !task || task.status !== 'queued' || task.created_by !== 'user' || task.message_sent_at) return false;
   if (_taskBoardDeps(task).length) return false; // dependent starts stay ordered (§4.8)
@@ -404,7 +431,7 @@ function _taskBoardCanSendNow(cid, task) {
   const turns = _latestActiveTurns.get(cid);
   return Array.isArray(turns) && turns.some((turn) => (
     turn
-    && turn.steerable === true
+    && (turn.steerable === true || turn.accepts_queued_sends === true)
     && String(turn.actor || '') === String(task.assignee || '')
   ));
 }
@@ -494,11 +521,13 @@ function _taskBoardRender(cid) {
   if (!panel || !list) return;
   _taskBoardWireHeader(panel);
   _taskBoardWireDrag(list);
-  // Keep the native drag source attached while runtime events update the
-  // snapshots. A source that starts/sends meanwhile cancels the gesture.
-  if (_taskBoardDragging) {
-    if (_taskBoardDragging.cid === cid && _taskBoardCanDrag(cid, _taskBoardDragging.taskId)) return;
+  // Keep the source attached from the mouse press through the native drag.
+  // A source that starts/sends meanwhile cancels the gesture.
+  const drag = _taskBoardDragging || _taskBoardDragPress;
+  if (drag) {
+    if (drag.cid === cid && _taskBoardCanDrag(cid, drag.taskId)) return;
     _taskBoardDragging = null;
+    _taskBoardDragPress = null;
   }
   const tasksById = cid ? _taskBoardMapFor(cid) : new Map();
   const all = [...tasksById.values()];
@@ -525,8 +554,19 @@ function _taskBoardRender(cid) {
   const chevron = document.getElementById('chat-task-board-chevron');
   if (chevron) chevron.style.transform = collapsed ? 'rotate(-90deg)' : '';
   const displayRows = cid ? _taskBoardDisplayRows(all, _taskBoardBatchIds.get(cid)) : [];
+  const recoveredDependencies = new Set();
+  if (rows.some(task => task.planned_recovery)) {
+    for (const task of all) {
+      const original = tasksById.get(task.retry_of_task_id);
+      if (original && original.assignee === task.assignee
+        && _taskBoardDependencyCompletion(task.task_id, tasksById).status === 'done') {
+        recoveredDependencies.add(original.task_id);
+      }
+    }
+  }
   if (countEl) countEl.textContent = String(displayRows.length + planning.rows.length);
-  if (hintEl) hintEl.textContent = t('chat.task_board_counts', { running, queued });
+  if (hintEl) hintEl.textContent = rows.every(row => row.status === 'recovered') && !planning.holding
+    ? '' : t('chat.task_board_counts', { running, queued });
   if (collapsed) { list.innerHTML = ''; return; }
   const groups = _taskBoardAgentGroups(displayRows);
   // A commander row with a live dispatched child is ORCHESTRATING — its own
@@ -570,10 +610,11 @@ function _taskBoardRender(cid) {
         // A predecessor may already be terminal (snapshot still in the map)
         // during the moments before this row flips running.
         let depChip = '';
-        const waitingOn = task.status === 'queued'
+        const waitingOn = task.status === 'queued' || task.planned_recovery
           ? _taskBoardDeps(task).filter((id) => {
-            const prev = _taskBoardMapFor(cid).get(id);
-            return !prev || prev.status !== 'done';
+            const completion = _taskBoardDependencyCompletion(id, tasksById);
+            return completion.status !== 'done'
+              && (!task.planned_recovery || !recoveredDependencies.has(completion.id));
           })
           : [];
         if (waitingOn.length) {
@@ -595,10 +636,16 @@ function _taskBoardRender(cid) {
         const sendNowBtn = (canSendNow || sendingNow)
           ? `<button class="chat-queue-btn" data-act="task-send-now"${sendingNow ? ' disabled' : ''}${showShortcut ? ' aria-keyshortcuts="Shift+Enter"' : ''}>${escapeHtml(t(sendingNow ? 'chat.queue_sending_now' : 'chat.queue_send_now'))}${shortcutHint}</button>`
           : '';
-        const editBtn = task.status === 'queued' && task.created_by === 'user'
+        const recovered = task.status === 'recovered';
+        const resendBtn = recovered
+          ? `<button class="chat-queue-btn" data-act="task-resend"${sendingNow || editing || waitingOn.length ? ' disabled' : ''}>${escapeHtml(t(sendingNow ? 'chat.queue_sending_now' : 'chat.send_title'))}</button>`
+          : '';
+        const editBtn = (task.status === 'queued' || (recovered && !task.planned_recovery)) && task.created_by === 'user'
           ? `<button class="chat-queue-btn" data-act="task-edit"${sendingNow || editing || _taskBoardEditing.has(sendNowKey) ? ' disabled' : ''}>${escapeHtml(t('chat.queue_edit'))}</button>`
           : '';
-        const cancelBtn = task.status === 'queued' || task.status === 'blocked'
+        const cancelBtn = recovered
+          ? `<button class="chat-queue-btn danger" data-act="task-cancel"${sendingNow ? ' disabled' : ''}>${escapeHtml(t('common.delete'))}</button>`
+          : task.status === 'queued' || task.status === 'blocked'
           ? `<button class="chat-queue-btn danger" data-act="task-cancel"${sendingNow ? ' disabled' : ''}>${escapeHtml(t('chat.task_cancel'))}</button>`
           : task.status === 'running'
             ? `<button class="chat-queue-btn danger" data-act="task-cancel">${escapeHtml(t('chat.task_stop'))}</button>`
@@ -611,7 +658,7 @@ function _taskBoardRender(cid) {
           <div class="chat-queue-item" draggable="${draggable}"${draggable ? ` title="${escapeHtml(t('chat.queue_drag_title'))}"` : ''} data-task-id="${escapeHtml(task.task_id)}">
             ${draggable ? `<span class="chat-queue-drag" title="${escapeHtml(t('chat.queue_drag_title'))}">${uiIconHtml('grip-vertical', 'ui-icon')}</span>` : ''}
             <div class="chat-queue-text">${statusChip}${dispatchedChip}${depChip}${preview}</div>
-            <div class="chat-queue-actions">${sendNowBtn}${editBtn}${runAnywayBtn}${cancelBtn}</div>
+            <div class="chat-queue-actions">${sendNowBtn}${resendBtn}${editBtn}${runAnywayBtn}${cancelBtn}</div>
           </div>
         `;
       }).join('')}</div>
@@ -663,6 +710,13 @@ function _taskBoardRender(cid) {
       if (taskId) void _taskBoardEdit(cid, taskId);
     });
   });
+  list.querySelectorAll('.chat-queue-btn[data-act="task-resend"]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const taskId = btn.closest('.chat-queue-item')?.dataset.taskId;
+      if (taskId) void _taskBoardResend(cid, taskId);
+    });
+  });
   list.querySelectorAll('.chat-queue-btn[data-act="task-cancel"]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -680,6 +734,7 @@ function _taskBoardRender(cid) {
 }
 
 let _taskBoardDragging = null; // { cid, taskId }; never accepted from external drag data
+let _taskBoardDragPress = null; // { cid, taskId, pointerId } before native dragstart
 
 function _taskBoardCanDrag(cid, taskId) {
   const task = _taskBoardMapFor(cid).get(taskId);
@@ -693,6 +748,29 @@ function _taskBoardCanDrag(cid, taskId) {
 function _taskBoardWireDrag(list) {
   if (list.dataset.taskBoardDragWired === '1') return;
   list.dataset.taskBoardDragWired = '1';
+  const sourceRow = (event) => {
+    const row = event.target.closest('.chat-queue-item[data-task-id]');
+    if (!row || event.target.closest('button') || !_taskBoardCanDrag(currentCid, row.dataset.taskId)) return null;
+    return row;
+  };
+  const releasePress = (event) => {
+    const press = _taskBoardDragPress;
+    if (!press || (event && event.pointerId !== press.pointerId)) return;
+    _taskBoardDragPress = null;
+    _taskBoardRender(press.cid);
+  };
+  list.addEventListener('pointerdown', (event) => {
+    if (event.pointerType !== 'mouse' || !event.isPrimary || event.button !== 0) return;
+    const row = sourceRow(event);
+    if (row) _taskBoardDragPress = { cid: currentCid, taskId: row.dataset.taskId, pointerId: event.pointerId };
+  });
+  document.addEventListener('pointerup', releasePress, true);
+  document.addEventListener('pointercancel', releasePress, true);
+  document.addEventListener('pointerout', (event) => {
+    if (!event.relatedTarget) releasePress(event);
+  }, true);
+  document.defaultView?.addEventListener('blur', () => releasePress());
+
   const clearTargets = () => {
     list.querySelectorAll('.drop-target').forEach((row) => {
       row.classList.remove('drop-target');
@@ -717,13 +795,13 @@ function _taskBoardWireDrag(list) {
     return order ? { row, order, after } : null;
   };
   list.addEventListener('dragstart', (event) => {
-    const row = event.target.closest('.chat-queue-item[data-task-id]');
-    const cid = currentCid;
-    if (!row || event.target.closest('button') || !_taskBoardCanDrag(cid, row.dataset.taskId)) {
+    const row = sourceRow(event);
+    if (!row) {
       event.preventDefault();
       return;
     }
-    _taskBoardDragging = { cid, taskId: row.dataset.taskId };
+    _taskBoardDragPress = null;
+    _taskBoardDragging = { cid: currentCid, taskId: row.dataset.taskId };
     row.classList.add('dragging');
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('application/x-orkas-task', row.dataset.taskId);
@@ -789,7 +867,7 @@ async function _taskBoardResumeBlocked(cid, taskId) {
       if (task && task.status === 'blocked') {
         const keep = _taskBoardDeps(task).filter((id) => {
           const dep = m.get(id);
-          return !!dep && (dep.status === 'done' || !_TASK_BOARD_ENDED_WITHOUT_DONE.has(dep.status));
+          return !!dep && !_TASK_BOARD_ENDED_WITHOUT_DONE.has(_taskBoardDependencyCompletion(id, m).status);
         });
         m.set(taskId, { ...task, status: 'queued', after: keep.length ? keep : undefined });
       }
@@ -879,7 +957,7 @@ async function _taskBoardCancel(cid, taskId) {
 async function _taskBoardEdit(cid, taskId) {
   const key = `${cid}:${taskId}`;
   const task = _taskBoardMapFor(cid).get(taskId);
-  if (!task || task.status !== 'queued' || task.created_by !== 'user'
+  if (!task || (task.status !== 'queued' && task.status !== 'recovered') || task.created_by !== 'user'
     || _taskBoardSendingNow.has(key) || _taskBoardEditing.has(key)) return;
   _taskBoardEditing.add(key);
   try {
@@ -890,10 +968,61 @@ async function _taskBoardEdit(cid, taskId) {
   }
 }
 
+async function _taskBoardResend(cid, taskId) {
+  const task = _taskBoardMapFor(cid).get(taskId);
+  const key = `${cid}:${taskId}`;
+  if (task?.status !== 'recovered' || _taskBoardSendingNow.has(key)) return;
+  _taskBoardSendingNow.add(key);
+  _taskBoardRender(cid);
+  try {
+    const data = task.planned_recovery
+      ? await _queueEditRequest(cid, 'send-now', { task_id: taskId, restore_plan: true })
+      : await _queueEditRequest(cid, 'edit', {
+        task_id: taskId, instruction: task.instruction, expected_instruction: task.instruction,
+      });
+    if (!data?.ok) { await uiAlert(_queueEditError(data?.error)); return; }
+    _observeQueuedMessageResend(cid, data);
+    const map = _taskBoardMapFor(cid);
+    if (!task.planned_recovery) map.delete(taskId);
+    else if (map.get(taskId)?.status === 'recovered' && data.task) map.set(taskId, data.task);
+    _taskBoardResync(cid);
+  } catch (_) { await uiAlert(t('chat.queue_edit_failed')); }
+  finally {
+    _taskBoardSendingNow.delete(key);
+    _taskBoardRender(cid);
+  }
+}
+
+// Queued rows currently known for a conversation. Telemetry-facing (the
+// task_stop click reports how much work was waiting behind the stopped
+// execution); 0 for a conversation whose board was never observed.
+function _taskBoardQueuedCount(cid) {
+  const m = cid ? _taskBoardTasks.get(cid) : null;
+  if (!m) return 0;
+  let n = 0;
+  for (const t of m.values()) { if (t && t.status === 'queued') n += 1; }
+  return n;
+}
+
+async function _taskBoardReveal(cid, taskId) {
+  _taskBoardCollapsedCids.delete(cid);
+  _taskBoardCollapsedAgents.delete(cid);
+  await _taskBoardSync(cid);
+  if (currentCid !== cid) return;
+  document.querySelector('#chat-task-board [data-task-id="' + CSS.escape(taskId) + '"]')
+    ?.scrollIntoView({ block: 'nearest' });
+}
+
+window.addEventListener('i18n-change', () => {
+  if (typeof currentCid !== 'undefined' && currentCid) _taskBoardRender(currentCid);
+});
+
 window.TaskBoard = {
   sendNowShortcut: _taskBoardSendNowShortcut,
   onEvent: _taskBoardOnEvent,
   sync: _taskBoardSync,
+  reveal: _taskBoardReveal,
   resync: _taskBoardResync,
   render: _taskBoardRender,
+  queuedCount: _taskBoardQueuedCount,
 };

@@ -15,6 +15,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 
 vi.mock('../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -53,6 +54,7 @@ describe('project goal store', () => {
   it('saves a goal with or without criteria, reads it back, and treats a project without the file as having no goal', async () => {
     const { goals, pid, file } = await setup();
     expect(await goals.readProjectGoal(UID, pid)).toBeNull();
+    expect(await goals.readProjectGoal(UID, pid, { strict: true })).toBeNull();
     expect(fs.existsSync(file)).toBe(false);
     const saved = await goals.saveProjectGoal(UID, pid, { goal: '  把店铺月销做到 10 万  ' }, 'ui');
     expect(saved).toMatchObject({ ok: true, action: 'set', goal: { goal: '把店铺月销做到 10 万', success_criteria: [], status: 'active', achieved_at: null } });
@@ -138,6 +140,76 @@ describe('project goal store', () => {
     expect(clipped?.success_criteria).toEqual(['c'.repeat(200), '2', '3', '4', '5']);
     expect(clipped).toMatchObject({ status: 'achieved', achieved_at: '2026-11-01T08:00:00' });
   });
+
+  it('recovers a transient goal read before displaying or editing it, preserving omitted and newer fields', async () => {
+    const { goals, pid, file } = await setup();
+    expect((await goals.saveProjectGoal(UID, pid, {
+      goal: 'Original goal', success_criteria: ['Keep this criterion'], status: 'achieved',
+    }, 'ui')).ok).toBe(true);
+    const original = { ...JSON.parse(fs.readFileSync(file, 'utf8')), newer_field: { evidence: 'retained' } };
+    fs.writeFileSync(file, JSON.stringify(original));
+    const read = fs.promises.readFile.bind(fs.promises);
+    let failNext = true;
+    const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation((...args: any[]) => {
+      if (args[0] === file && failNext) {
+        failNext = false;
+        return Promise.reject(Object.assign(new Error('Controlled goal read failure'), { code: 'EIO' }));
+      }
+      return (read as any)(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await goals.readProjectGoal(UID, pid, { strict: true })).toMatchObject({
+        goal: original.goal, success_criteria: original.success_criteria, status: 'achieved',
+      });
+      failNext = true;
+      expect(await goals.saveProjectGoal(UID, pid, { goal: 'Updated goal' }, 'agent'))
+        .toMatchObject({ ok: true, action: 'edit', goal: { success_criteria: original.success_criteria,
+          status: 'achieved', achieved_at: original.achieved_at } });
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({
+        goal: 'Updated goal', success_criteria: original.success_criteria, status: 'achieved',
+        achieved_at: original.achieved_at, newer_field: original.newer_field,
+      });
+    } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  });
+
+  it('does not erase existing goal data on a sustained read failure and allows a later retry', async () => {
+    const { goals, pid, file } = await setup();
+    expect((await goals.saveProjectGoal(UID, pid, { goal: 'Original goal', success_criteria: ['Original criterion'] }, 'ui')).ok).toBe(true);
+    const before = fs.readFileSync(file, 'utf8');
+    const changed = vi.fn();
+    goals.onProjectGoalChanged(changed);
+    const read = fs.promises.readFile.bind(fs.promises);
+    const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation((...args: any[]) =>
+      args[0] === file ? Promise.reject(Object.assign(new Error('Controlled goal read failure'), { code: 'EIO' }))
+        : (read as any)(...args));
+    syncBuiltinESMExports();
+    try {
+      // Background guidance remains best-effort; admission to edit does not.
+      expect(await goals.readProjectGoal(UID, pid)).toBeNull();
+      await expect(goals.readProjectGoal(UID, pid, { strict: true })).rejects.toThrow('goal_read_failed');
+      expect(await goals.saveProjectGoal(UID, pid, { goal: 'New goal' }, 'ui'))
+        .toEqual({ ok: false, error: 'goal_read_failed' });
+      expect(fs.readFileSync(file, 'utf8')).toBe(before);
+      expect(changed).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+    expect(await goals.saveProjectGoal(UID, pid, { goal: 'New goal' }, 'ui'))
+      .toMatchObject({ ok: true, action: 'edit', goal: { goal: 'New goal', success_criteria: ['Original criterion'] } });
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it.each(['{"goal":"torn', '{"goal":"   ","success_criteria":["preserve"]}', '[]'])(
+    'preserves an existing invalid goal file rather than treating it as absent (%s)', async bytes => {
+      const { goals, pid, file } = await setup();
+      fs.writeFileSync(file, bytes);
+      expect(await goals.readProjectGoal(UID, pid)).toBeNull();
+      await expect(goals.readProjectGoal(UID, pid, { strict: true })).rejects.toThrow('goal_read_failed');
+      expect(await goals.saveProjectGoal(UID, pid, { goal: 'New goal' }, 'agent'))
+        .toEqual({ ok: false, error: 'goal_read_failed' });
+      expect(await goals.saveProjectGoal(UID, pid, { goal: '' }, 'ui'))
+        .toEqual({ ok: false, error: 'goal_read_failed' });
+      expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+    });
 
   it('refuses a missing project without writing a goal', async () => {
     const { goals, file } = await setup();
