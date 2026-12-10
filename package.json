@@ -1,6 +1,6 @@
 {
   "name": "orkas",
-  "version": "2026.11.26",
+  "version": "2026.12.10",
   "private": true,
   "description": "Orkas desktop — Electron + Node one-piece app",
   "main": "bootstrap.cjs",
