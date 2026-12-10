@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
 import * as path from 'node:path';
 import { expect, OrkasTestApp, test as base } from './fixtures/orkas';
+import { settleTaskBrowserPages } from './fixtures/web-assist-settle';
+import { elementsOf } from './fixtures/observed-elements';
 
 // This journey checks navigation and tool status; GPU overlay rendering has
 // separate visual coverage and can emit mailbox errors in hidden fixtures.
@@ -77,6 +79,8 @@ test('replacing an in-flight navigation does not show failure, while real failur
     const evidence = () => orkas.electronApp!.evaluate(({ webContents }, id) => (webContents.fromId(id) as any).__navigationEvidence, nativeId);
     const address = orkas.page!.locator('.web-assist-address-input');
     const status = orkas.page!.locator('.web-assist-status');
+    // 2026-11-28 redesign: a failed page explains itself in the page area.
+    const failurePanel = orkas.page!.locator('.web-assist-error');
     const navigate = async (pathname: string) => {
       await address.fill(origin + pathname);
       await address.press('Enter');
@@ -86,6 +90,7 @@ test('replacing an in-flight navigation does not show failure, while real failur
       await expect.poll(async () => (await state()).loading).toBe(false);
       expect((await state()).error_code).toBeUndefined();
       await expect(status).toHaveText('');
+      await expect(failurePanel).toBeHidden();
     };
     await ready();
     expect(await wait('loaded')).toMatchObject({ ok: true, isError: false });
@@ -100,7 +105,10 @@ test('replacing an in-flight navigation does not show failure, while real failur
     await expect.poll(async () => (await evidence()).failures).toContain(-324); // ERR_EMPTY_RESPONSE
     await expect.poll(async () => (await state()).error_code).toBe('page_load_failed');
     await expect.poll(async () => (await state()).loading).toBe(false);
-    await expect(status).not.toHaveText('');
+    await expect(failurePanel).toBeVisible();
+    await expect(failurePanel.locator('.web-assist-error-title')).not.toHaveText('');
+    await expect(failurePanel.locator('.web-assist-error-url')).toHaveText(origin + '/failure');
+    await expect(failurePanel.locator('[data-act="error-reload"]')).toBeVisible();
     for (const result of [await wait('loaded'), await wait('text')]) {
       expect(result).toMatchObject({ ok: false, code: 'page_load_failed', isError: true });
     }
@@ -116,6 +124,7 @@ test('replacing an in-flight navigation does not show failure, while real failur
     }, { root: browserRoot, cid });
     await orkas.acknowledgeNavigationFailure(origin + '/failure', 'ERR_EMPTY_RESPONSE', failureDiagnostics);
   } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
     await orkas.invoke('webAssist.close', {});
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -197,7 +206,9 @@ for (const transition of ['navigation', 'same-url-reload'] as const) {
       const rejected = await releaseAfterNavigation(origin + (transition === 'navigation' ? '/new' : '/old'));
       expect(rejected.oldMatched).toBe(true);
       expect(rejected.currentMatched).toBe(false);
-      expect(rejected.result).toMatchObject({ ok: false, code: 'wait_timeout', timeout_ms: 5000, isError: true });
+      // The old document's match is discarded. The new document never shows the
+      // text and is still (no DOM changes, no requests), so the wait ends early.
+      expect(rejected.result).toMatchObject({ ok: false, code: 'wait_page_still', condition: 'text', isError: true });
       await orkas.electronApp!.evaluate(() => (globalThis as any).__waitFreshnessEvidence.start());
       await expect.poll(captured).toBe(true);
       missingStatus = false;
@@ -283,7 +294,7 @@ test('observe discards old DOM after same URL reload and permits fresh observati
         // Hold a result computed by real Chromium; do not inject DOM evidence.
         debuggerSession.sendCommand = async (method: string, params: any, ...rest: any[]) => {
           const result = await original(method, params, ...rest);
-          if (evidence.gate && method === 'Runtime.evaluate' && params?.expression?.includes('elements_truncated:')) {
+          if (evidence.gate && method === 'Runtime.evaluate' && params?.expression?.includes('ref_end:')) {
             evidence.gate = false;
             evidence.oldText = result.result?.value?.text;
             evidence.captured = true;
@@ -315,6 +326,7 @@ test('observe discards old DOM after same URL reload and permits fresh observati
       expect(result).toMatchObject({ currentText: 'After the page transition', oldCaptured: true,
         oldReturned: false, ok: false, code: 'page_changed', freshOk: true, freshAfter: true });
       if (scope === 'browser') expect(result.toolIsError).toBe(true);
+      await settleTaskBrowserPages(orkas);
       await orkas.electronApp!.evaluate(async (_electron, args) => {
         const require = (process as any).mainModule.require;
         require(args.root + '/src/main/features/web_assist_lifecycle.ts')
@@ -394,10 +406,143 @@ test('reports loading until the first browser document is available on the same 
       ok: true, tab_id: tabId, text: expect.stringContaining('First document is ready'),
     });
   } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
     if (cid) await orkas.electronApp!.evaluate(async (_electron, args) => {
       (process as any).mainModule.require(args.root + '/src/main/features/web_assist_lifecycle.ts')
         .finishBrowserTaskRun('account-e2e', args.cid, 'first-document');
     }, { root, cid });
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-27 (requester-approved, browser review item 6): frames that change
+// their own address (ads, chat widgets, embedded modules) used to void every
+// read of the page, so the AI could not act between their ticks.
+test('another frame changing its own address keeps the main page read, but not its screenshot or a main-page address change', async ({ modelOrkas: orkas }) => {
+  const server = createServer((request, response) => {
+    const port = (server.address() as { port: number }).port;
+    response.setHeader('Content-Type', 'text/html');
+    response.setHeader('Cache-Control', 'no-store');
+    if (String(request.url).startsWith('/ad')) {
+      response.end('<p>ad</p><script>let n=0;setInterval(()=>{location.hash="t"+(++n)},150)</script>');
+      return;
+    }
+    response.end(`<title>Orders</title><button onclick="document.title='shipped'">Ship order</button>
+      <iframe src="/ad" width="120" height="40"></iframe><iframe src="http://localhost:${port}/ad" width="120" height="40"></iframe>
+      <script>window.route=()=>history.replaceState(null,'','/orders?tab=settings')</script>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const root = path.resolve(__dirname, '../..');
+  const cid = (await orkas.invoke<any>('conversations.create', { title: 'Frame ticks' })).conversation.conversation_id;
+  try {
+    await orkas.page!.evaluate(async id => {
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', id);
+      (window as any).ConversationInfo.openAndSetTab('browser');
+    }, cid);
+    await orkas.electronApp!.evaluate(async ({ BrowserWindow }, args) => {
+      const req = (process as any).mainModule.require;
+      req(args.root + '/src/main/features/web_assist.ts').bindWebAssistConversation('account-e2e', args.cid, BrowserWindow.getAllWindows()[0].webContents);
+      req(args.root + '/src/main/features/web_assist_lifecycle.ts').beginBrowserTaskRun('account-e2e', args.cid, 'frame-ticks');
+      (globalThis as any).__frameTickTool = req(args.root + '/src/main/features/group_chat/browser_tool.ts').buildConversationBrowserTool('account-e2e', args.cid);
+    }, { root, cid });
+    const call = async (input: Record<string, unknown>) => JSON.parse((await orkas.electronApp!.evaluate(async (_e, args) => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return (globalThis as any).__frameTickTool.execute(args, {});
+    }, input)).content);
+    const ticks = () => new Promise(resolve => setTimeout(resolve, 700));
+    const pageTitle = () => orkas.electronApp!.evaluate(({ webContents }, url) =>
+      webContents.getAllWebContents().find(wc => wc.getURL().startsWith(url + '/orders'))?.getTitle(), origin);
+    const tabId = (await call({ operation: 'open', url: origin + '/orders' })).active_tab_id;
+    expect(await call({ operation: 'wait', tab_id: tabId })).toMatchObject({ ok: true });
+
+    const read = await call({ operation: 'observe', tab_id: tabId });
+    const button = elementsOf(read).find((e: any) => e.label === 'Ship order');
+    await ticks();
+    expect(await call({ operation: 'act', tab_id: tabId, page_id: read.page_id, element_ref: button.ref, page_action: 'click' }))
+      .toMatchObject({ ok: true });
+    await expect.poll(pageTitle).toBe('shipped');
+
+    const again = await call({ operation: 'observe', tab_id: tabId });
+    const shot = await call({ operation: 'screenshot', tab_id: tabId });
+    expect(shot.ok).toBe(true);
+    await ticks();
+    // The screenshot's pixels include the frames, so point input needs a new one.
+    expect(await call({ operation: 'act', tab_id: tabId, page_id: shot.page_id, page_action: 'click', point: [10, 10] }))
+      .toMatchObject({ ok: false, code: 'stale_page' });
+    expect(await call({ operation: 'act', tab_id: tabId, page_id: again.page_id, element_ref: button.ref, page_action: 'hover' }))
+      .toMatchObject({ ok: true });
+
+    const last = await call({ operation: 'observe', tab_id: tabId });
+    await orkas.electronApp!.evaluate(({ webContents }, url) =>
+      webContents.getAllWebContents().find(wc => wc.getURL().startsWith(url + '/orders'))!.executeJavaScript('window.route()'), origin);
+    expect(await call({ operation: 'act', tab_id: tabId, page_id: last.page_id, element_ref: button.ref, page_action: 'click' }))
+      .toMatchObject({ ok: false, code: 'stale_page' });
+  } finally {
+    await orkas.electronApp!.evaluate(({}, args) => {
+      (process as any).mainModule.require(args.root + '/src/main/features/web_assist_lifecycle.ts').finishBrowserTaskRun('account-e2e', args.cid, 'frame-ticks');
+    }, { root, cid }).catch(() => {});
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-28 (browser review item 11; the requester delegated the design): a
+// page-changing act returns the page read after it settles, so the AI need not
+// observe again. Content an action renders a moment later, and a new document
+// the action opens, are both in that read.
+test('a click returns the settled page, including late-rendered results and a new document', async ({ modelOrkas: orkas }) => {
+  const server = createServer((request, response) => {
+    response.setHeader('Content-Type', 'text/html');
+    response.setHeader('Cache-Control', 'no-store');
+    if (String(request.url).startsWith('/next')) { response.end('<title>Next</title><h1>Next page</h1>'); return; }
+    response.end(`<title>Orders</title>
+      <button onclick="setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<p>Result: 3 orders</p>'), 600)">Search</button>
+      <button onclick="location.href='/next'">Open next</button>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const root = path.resolve(__dirname, '../..');
+  const cid = (await orkas.invoke<any>('conversations.create', { title: 'Act then read' })).conversation.conversation_id;
+  try {
+    await orkas.page!.evaluate(async id => {
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', id);
+      (window as any).ConversationInfo.openAndSetTab('browser');
+    }, cid);
+    await orkas.electronApp!.evaluate(async ({ BrowserWindow }, args) => {
+      const req = (process as any).mainModule.require;
+      req(args.root + '/src/main/features/web_assist.ts').bindWebAssistConversation('account-e2e', args.cid, BrowserWindow.getAllWindows()[0].webContents);
+      req(args.root + '/src/main/features/web_assist_lifecycle.ts').beginBrowserTaskRun('account-e2e', args.cid, 'act-read');
+      (globalThis as any).__actReadTool = req(args.root + '/src/main/features/group_chat/browser_tool.ts').buildConversationBrowserTool('account-e2e', args.cid);
+    }, { root, cid });
+    const call = async (input: Record<string, unknown>) => JSON.parse((await orkas.electronApp!.evaluate(async (_e, args) => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return (globalThis as any).__actReadTool.execute(args, {});
+    }, input)).content);
+    const tabId = (await call({ operation: 'open', url: origin + '/orders' })).active_tab_id;
+    expect(await call({ operation: 'wait', tab_id: tabId })).toMatchObject({ ok: true });
+    const read = await call({ operation: 'observe', tab_id: tabId });
+    const ref = (label: string, page: any) => elementsOf(page).find((e: any) => e.label === label).ref;
+
+    const searched = await call({ operation: 'act', tab_id: tabId, page_id: read.page_id, element_ref: ref('Search', read), page_action: 'click' });
+    expect(searched).toMatchObject({ ok: true, outcome: 'acted', observed: { page_id: expect.any(String) } });
+    expect(searched).not.toHaveProperty('page_id_expired');
+    expect(searched.observed.text).toContain('Result: 3 orders');
+
+    // The returned page_id is current: no observe between the two clicks.
+    const opened = await call({ operation: 'act', tab_id: tabId, page_id: searched.observed.page_id,
+      element_ref: ref('Open next', searched.observed), page_action: 'click' });
+    expect(opened).toMatchObject({ ok: true, observed: { display_url: `${origin}/next` } });
+    expect(opened.observed.text).toContain('Next page');
+  } finally {
+    await orkas.electronApp!.evaluate(({}, args) => {
+      (process as any).mainModule.require(args.root + '/src/main/features/web_assist_lifecycle.ts').finishBrowserTaskRun('account-e2e', args.cid, 'act-read');
+    }, { root, cid }).catch(() => {});
     await orkas.invoke('webAssist.close', {});
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

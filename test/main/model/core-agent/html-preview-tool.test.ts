@@ -221,6 +221,9 @@ function nextModelImages(result: Awaited<ReturnType<typeof runProgramWithTools>>
 describe('programmatic html_preview', () => {
   it.each([
     [{ path: 'index.html' }, [{ name: 'desktop', width: 1440, height: 900 }], 0, { fileViewer: true }],
+    [{ path: 'index.html', artifact_id: null, steps: [{ action: 'read_text', selector: 'button', expected: 'Review' }] },
+      [{ name: 'desktop', width: 1440, height: 900 }], 0,
+      { fileViewer: true, steps: [{ action: 'read_text', selector: 'button', expected: 'Review' }] }],
     [{ path: 'index.html', target: 'mobile', screenshots: true, interactions: false,
       mobile: { width: 360, height: 780 } }, [{ name: 'mobile', width: 360, height: 780 }], 1,
     { fileViewer: true, interactions: false }],
@@ -249,6 +252,41 @@ describe('programmatic html_preview', () => {
     expect(fs.readFileSync(path.join(workspace, 'index.html'), 'utf8')).toBe(source);
   });
 
+  it('labels and attaches the requested after-steps screenshot after the initial mobile image', async () => {
+    const { tool, workspace, render, screenshots } = await buildTool();
+    const entry = path.join(workspace, 'index.html');
+    fs.writeFileSync(entry, '<!doctype html><button>Expand navigation</button>');
+    const steps = [{ action: 'click', selector: 'button' }];
+    const renderInitial = render.getMockImplementation()!;
+    render.mockImplementation(async (...args) => {
+      const initial = await renderInitial(...args);
+      return {
+        ...initial,
+        evidence: {
+          ...initial.evidence,
+          afterSteps: { status: 'captured', viewport: { ...initial.evidence.viewports[0], width: 360 } },
+        },
+        afterStepsScreenshot: screenshots[0],
+      };
+    });
+    const input = { path: 'index.html', target: 'mobile', mobile: { width: 360 }, steps,
+      capture_after_steps: true, screenshots: true };
+    const result = await runProgramWithTools([tool], `
+      const preview = await tools.html_preview(${JSON.stringify(input)});
+      if (!preview.ok) throw Error(preview.content);
+      if ('images' in preview) throw Error('Image bytes entered the guest');
+      text(preview.content);
+    `, workspace, UID);
+    expect(result.isError, result.content).not.toBe(true);
+    expect(render).toHaveBeenCalledExactlyOnceWith(entry, [{ name: 'mobile', width: 360, height: 844 }],
+      {}, { fileViewer: true, steps, captureAfterSteps: true });
+    expect(result.content).toContain('"after_steps":{"image_number":2,"viewport":"mobile"}');
+    const images = nextModelImages(result);
+    expect(images).toHaveLength(2);
+    await expectLosslessImageMatch(images[0], screenshots[1]);
+    await expectLosslessImageMatch(images[1], screenshots[0]);
+  });
+
   it('previews the ID returned by native creation in the same program and delivers one app', async () => {
     const { workspace, render, screenshots } = await buildTool();
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
@@ -261,7 +299,7 @@ describe('programmatic html_preview', () => {
       ] });
       if (!app.ok) throw Error(app.content);
       const id = app.content.split('(id ')[1].split(')')[0];
-      const preview = await tools.html_preview({ artifact_id: id, screenshots: true });
+      const preview = await tools.html_preview({ artifact_id: id, path: '', screenshots: true });
       if (!preview.ok) throw Error(preview.content);
       text(preview.content);
     `, workspace, UID);
@@ -285,7 +323,7 @@ describe('programmatic html_preview', () => {
     [{ path: 'index.html', interactions: 'false' }, 'E_BAD_INPUT'],
     [{ path: 'index.html', target: 'mobile', mobile: { width: 360.5 } }, 'E_BAD_INPUT'],
     [{ path: 'missing.html' }, 'E_HTML_PREVIEW_NOT_FOUND'],
-    [{ path: '../outside.html' }, 'E_PATH_OUT_OF_SCOPE'],
+    [{ path: '../outside.html', artifact_id: null }, 'E_PATH_OUT_OF_SCOPE'],
   ])('returns a recoverable child failure without rendering an invalid request: %j', async (input, code) => {
     const { tool, workspace, render } = await buildTool();
     fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button>Review</button>');
@@ -384,9 +422,16 @@ describe('html_preview tool', () => {
     expect(fs.existsSync(path.join(path.dirname((entry as { absPath: string }).absPath), '__orkas', 'bridge.js'))).toBe(false);
     expect(result.content).not.toContain(root);
     await expectLosslessImageMatch(result.images![0], screenshots[0]);
+    render.mockClear();
+    const explicit = await preview.execute({
+      artifact_id: artifactId, steps: [{ action: 'click', selector: 'button' }],
+    }, context);
+    expect(explicit.isError).toBe(true);
+    expect(explicit.content).toContain('E_BAD_INPUT');
+    expect(render).not.toHaveBeenCalled();
   });
 
-  it.each(['', 'index.html'])('recovers an ambiguous source without recreating or changing the app (%j)', async alternate => {
+  it.each(['', ' \t ', null])('previews the same app with an empty local path placeholder (%j)', async alternate => {
     const { tool, render, context } = await buildTool();
     const artifacts = await import('../../../../src/main/features/chat_artifacts');
     const created = await artifacts.createArtifact(UID, CID, '', {
@@ -396,32 +441,41 @@ describe('html_preview tool', () => {
     const entry = artifacts.resolveArtifactFilePath(UID, CID, created.artifactId, 'index.html');
     if (!entry.ok) throw new Error('fixture resolution failed');
     const bytes = fs.readFileSync(entry.absPath);
-    const rejected = await tool.execute({ artifact_id: created.artifactId, path: alternate }, context);
-    expect(rejected.isError).toBe(true);
-    expect(rejected.content).toContain('exactly one');
-    expect(render).not.toHaveBeenCalled();
-    const recovered = await tool.execute({ artifact_id: created.artifactId, screenshots: true }, context);
-    expect(recovered.isError).toBeUndefined();
-    expect(JSON.parse(recovered.content)).toMatchObject({ ok: true, artifact_id: created.artifactId });
-    expect(render).toHaveBeenCalledTimes(1);
-    expect(recovered.images).toHaveLength(1);
+    const result = await tool.execute({ artifact_id: created.artifactId, path: alternate, screenshots: true }, context);
+    expect(result.isError, result.content).toBeUndefined();
+    expect(JSON.parse(result.content)).toMatchObject({ ok: true, artifact_id: created.artifactId });
+    expect(render).toHaveBeenCalledExactlyOnceWith(entry.absPath, [
+      { name: 'desktop', width: 1440, height: 900 },
+    ], {}, { bridgeJavaScript: expect.any(String) });
+    expect(result.images).toHaveLength(1);
     expect(fs.readFileSync(entry.absPath)).toEqual(bytes);
   });
 
   it.each([
     [{}, 'missing_source'],
-    [{ artifact_id: '' }], [{ artifact_id: 123 }], [{ artifact_id: null }],
+    [{ artifact_id: '' }, 'missing_source'],
+    [{ path: '  ', artifact_id: null }, 'missing_source'],
     [{ artifact_id: 'app', path: 'index.html' }, 'conflicting_sources'],
-    [{ artifact_id: 'app', path: '' }, 'conflicting_sources'],
-    [{ artifact_id: 'app', path: null }, 'conflicting_sources'],
-  ] as Array<[Record<string, unknown>, string?]>)('rejects missing or ambiguous preview sources before rendering: %j', async (input, reason) => {
+  ] as Array<[Record<string, unknown>, string]>)('rejects missing or ambiguous preview sources before rendering: %j', async (input, reason) => {
     const { tool, render, context } = await buildTool();
     const result = await tool.execute(input, context);
     expect(result.isError).toBe(true);
     expect(result.content).toContain('E_BAD_INPUT');
-    if (reason) expect(JSON.parse(result.content)).toMatchObject({ issues: [
+    expect(JSON.parse(result.content)).toMatchObject({ issues: [
       { field: 'path', reason }, { field: 'artifact_id', reason },
     ] });
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ path: ['index.html'], artifact_id: null }, 'path'],
+    [{ path: 'index.html', artifact_id: false }, 'artifact_id'],
+  ] as const)('rejects non-string preview sources without choosing another target: %j', async (input, field) => {
+    const { tool, workspace, render, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button>Review</button>');
+    const result = await tool.execute(input, context);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content)).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field, reason: 'invalid_type' }] });
     expect(render).not.toHaveBeenCalled();
   });
 
@@ -448,7 +502,7 @@ describe('html_preview tool', () => {
         fs.symlinkSync(scenario === 'symlink-entry' ? path.join(outside, 'index.html') : outside, target);
       }
       const artifactId = scenario === 'missing' ? 'unknown-app' : scenario === '../index.html' ? scenario : created.artifactId;
-      const result = await tool.execute({ artifact_id: artifactId }, context);
+      const result = await tool.execute({ artifact_id: artifactId, path: null }, context);
       expect(result.isError).toBe(true);
       expect(result.content).not.toContain(root);
       expect(render).not.toHaveBeenCalled();
@@ -577,6 +631,86 @@ describe('html_preview tool', () => {
       {},
       { interactions: false, fileViewer: true },
     );
+  });
+
+  it('passes explicit offline steps without running generic playback and returns a failed assertion as evidence', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><output>Wrong</output>');
+    const steps = [{ action: 'read_text', selector: 'output', expected: 'Correct' }];
+    const original = render.getMockImplementation()!;
+    render.mockImplementation(async (...args) => {
+      const result = await original(...args);
+      result.evidence.ok = false;
+      result.evidence.blockers = ['Explicit preview steps did not pass'];
+      result.evidence.stepEvidence = { status: 'failed', viewport: 'desktop', requested: 1,
+        results: [{ index: 1, action: 'read_text', status: 'failed', actual: 'Wrong', reason: 'expected_mismatch' }] };
+      return result;
+    });
+    const result = await tool.execute({ path: 'index.html', steps }, context);
+    expect(result.isError).toBeFalsy();
+    expect(render).toHaveBeenCalledWith(path.join(workspace, 'index.html'), [
+      { name: 'desktop', width: 1440, height: 900 },
+    ], {}, { fileViewer: true, steps });
+    expect(JSON.parse(result.content)).toMatchObject({ ok: false, stepEvidence: {
+      status: 'failed', results: [{ actual: 'Wrong', reason: 'expected_mismatch' }],
+    } });
+  });
+
+  it('forwards new explicit read actions without changing the existing call contract', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><a href="mailto:sample@example.com">Contact</a>');
+    const steps = [
+      { action: 'read_attribute', selector: 'a', attribute: 'href', expected: 'mailto:sample@example.com' },
+      { action: 'read_inline_download', selector: '#resume', contains: 'example.com' },
+    ];
+    const result = await tool.execute({ path: 'index.html', steps }, context);
+    expect(result.isError).toBeFalsy();
+    expect(render).toHaveBeenCalledWith(path.join(workspace, 'index.html'), [
+      { name: 'desktop', width: 1440, height: 900 },
+    ], {}, { fileViewer: true, steps });
+  });
+
+  it('forwards opt-in actual download assertions in ordinary preview', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><a href="data:text/plain,Sample" download="resume.txt">Download</a>');
+    const download_check = { filename: 'resume.txt', mime_type: 'text/plain', text_contains: 'Sample' };
+    const result = await tool.execute({ path: 'index.html', download_check }, context);
+    expect(result.isError).toBeFalsy();
+    expect(render).toHaveBeenCalledWith(path.join(workspace, 'index.html'), [
+      { name: 'desktop', width: 1440, height: 900 },
+    ], {}, { fileViewer: true, downloadCheck: download_check });
+  });
+
+  it.each([
+    { steps: [] },
+    { capture_after_steps: 'true', steps: [{ action: 'click', selector: 'button' }] },
+    { capture_after_steps: true },
+    { capture_after_steps: true, download_check: { filename: 'resume.txt' } },
+    { download_check: {} },
+    { download_check: { filename: 'resume.txt', text_contains: '' } },
+    { download_check: { filename: 'resume.txt', url: 'https://example.invalid' } },
+    { interactions: false, download_check: { filename: 'resume.txt' } },
+    { steps: [{ action: 'read_text', selector: 'body' }], download_check: { filename: 'resume.txt' } },
+    { steps: [{ action: 'evaluate', selector: 'body', value: 'anything' }] },
+    { steps: [{ action: 'fill', selector: '#name' }] },
+    { steps: [{ action: 'read_text', selector: 'output', value: 'unexpected' }] },
+    { steps: [{ action: 'click', selector: 'button', expected: 'wrong field' }] },
+    { steps: [{ action: 'click', selector: 'button', script: 'anything' }] },
+    { steps: [{ action: 'read_attribute', selector: 'a' }] },
+    { steps: [{ action: 'read_attribute', selector: 'a', attribute: 'onclick' }] },
+    { steps: [{ action: 'read_text', selector: 'a', attribute: 'href' }] },
+    { steps: [{ action: 'read_inline_download', selector: 'a', contains: '' }] },
+    { steps: [{ action: 'read_inline_download', selector: 'a', contains: 'x', expected: 'x' }] },
+    { steps: [{ action: 'read_text', selector: 'a'.repeat(257) }] },
+    { steps: Array.from({length:13}, () => ({action:'click', selector:'button'})) },
+    { interactions: false, steps: [{ action: 'click', selector: 'button' }] },
+  ])('rejects invalid or conflicting explicit preview steps before rendering (%j)', async (args) => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button>Go</button>');
+    const result = await tool.execute({ path: 'index.html', ...args }, context);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('E_BAD_INPUT');
+    expect(render).not.toHaveBeenCalled();
   });
 
   it('renders both viewports only for an explicitly responsive deliverable and returns both inline screenshots', async () => {

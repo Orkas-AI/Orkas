@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import sharp from 'sharp';
 import { expect, test } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
 
 test('floating geometry controls native presentation while model input and screenshots remain live', async ({ modelOrkas: orkas }, testInfo) => {
   const server = createServer((req, res) => {
@@ -90,7 +91,7 @@ test('floating geometry controls native presentation while model input and scree
       return web.observeModelWebAssist('account-e2e', args.cid, args.tabId);
     }, scope);
     expect(observed).toMatchObject({ ok: true });
-    const fill = observed.elements.find((element: any) => element.label === 'Draft');
+    const fill = elementsOf(observed).find((element: any) => element.label === 'Draft');
     expect(fill).toBeTruthy();
     const act = (elementRef: string, action: string, text?: string) => orkas.electronApp!.evaluate(async (_electron, args) => (
       (process as any).mainModule.require(args.modulePath).actOnModelWebAssist('account-e2e', args.cid, {
@@ -106,7 +107,7 @@ test('floating geometry controls native presentation while model input and scree
       (process as any).mainModule.require(args.modulePath).actOnModelWebAssist('account-e2e', args.cid, {
         tabId: args.tabId, pageId: args.pageId, elementRef: args.ref, action: 'click',
       })
-    ), { ...scope, pageId: nextObserved.page_id, ref: nextObserved.elements.find((element: any) => element.label === 'Continue').ref });
+    ), { ...scope, pageId: nextObserved.page_id, ref: elementsOf(nextObserved).find((element: any) => element.label === 'Continue').ref });
     expect(clicked).toMatchObject({ ok: true, outcome: 'acted' });
     const keyboardObserved = await orkas.electronApp!.evaluate(async (_electron, args) => (
       (process as any).mainModule.require(args.modulePath).observeModelWebAssist('account-e2e', args.cid, args.tabId)
@@ -115,7 +116,7 @@ test('floating geometry controls native presentation while model input and scree
       (process as any).mainModule.require(args.modulePath).actOnModelWebAssist('account-e2e', args.cid, {
         tabId: args.tabId, pageId: args.pageId, elementRef: args.ref, action: 'press', keys: 'End',
       })
-    ), { ...scope, pageId: keyboardObserved.page_id, ref: keyboardObserved.elements.find((element: any) => element.label === 'Draft').ref });
+    ), { ...scope, pageId: keyboardObserved.page_id, ref: elementsOf(keyboardObserved).find((element: any) => element.label === 'Draft').ref });
     expect(keyed).toMatchObject({ ok: true, outcome: 'acted' });
     expect((await documentState()).keys).toEqual([['End', true]]);
     expect(await documentState()).toMatchObject({ draft: 'Written by model while hidden', clicks: 1, trusted: true, timeOrigin: before.timeOrigin });

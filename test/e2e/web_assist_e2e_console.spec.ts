@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { expect, test } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
 
 // A console exposes its report in ordinary cells and commits component state,
 // not the DOM input value. HTTP receipts and a reload independently establish
@@ -88,19 +89,19 @@ test('task browser reads a console report and submits the accepted field value',
     for (const text of ['104 pages', '/blog/cloud-sync/', 'Not indexed', 'Shadow report ready', 'paragraph-tail']) {
       expect.soft(observed.text).toContain(text);
     }
-    expect.soft(observed.elements.some((entry: any) => entry.role === 'treeitem' && entry.label === 'blog')).toBe(true);
+    expect.soft(elementsOf(observed).some((entry: any) => entry.role === 'treeitem' && entry.label === 'blog')).toBe(true);
     expect.soft(observed.text).toContain('code-private-value');
     for (const excluded of ['hidden-private-text', 'nested-private-text', 'password-private-value', 'draft-private-value', 'editor-private-value']) {
       expect.soft(JSON.stringify(observed)).not.toContain(excluded);
     }
     const fill = async (text: string, label = 'Inspect address') => {
       observed = await call({ operation: 'observe' });
-      const entry = observed.elements.find((entry: any) => entry.label === label);
+      const entry = elementsOf(observed).find((entry: any) => entry.label === label);
       return call({ operation: 'act', page_id: observed.page_id, element_ref: entry.ref, page_action: 'fill', text });
     };
     const readAddress = async () => {
       const page = await call({ operation: 'observe' });
-      const field = page.elements.find((entry: any) => entry.label === 'Inspect address');
+      const field = elementsOf(page).find((entry: any) => entry.label === 'Inspect address');
       return call({ operation: 'read_value', page_id: page.page_id, element_ref: field.ref });
     };
     expect(await fill('Unsubmitted first draft')).toMatchObject({ ok: true });
@@ -113,7 +114,7 @@ test('task browser reads a console report and submits the accepted field value',
     for (const text of ['https://orkas.ai/blog/cloud-sync/', '日本語 & second', '']) {
       expect(await fill(text)).toMatchObject({ ok: true });
       observed = await call({ operation: 'observe' });
-      const button = observed.elements.find((entry: any) => entry.label === 'Inspect');
+      const button = elementsOf(observed).find((entry: any) => entry.label === 'Inspect');
       expect(await call({ operation: 'act', page_id: observed.page_id, element_ref: button.ref, page_action: 'click' })).toMatchObject({ ok: true });
       await expect.poll(() => submissions.at(-1)).toBe(text);
     }
@@ -126,7 +127,7 @@ test('task browser reads a console report and submits the accepted field value',
     expect(await readAddress()).toMatchObject({ ok: true, value: '' });
     expect(submissions).toEqual(['https://orkas.ai/blog/cloud-sync/', '日本語 & second', '']);
     observed = await call({ operation: 'observe' });
-    const download = observed.elements.find((entry: any) => entry.label === 'Download report');
+    const download = elementsOf(observed).find((entry: any) => entry.label === 'Download report');
     expect(await call({ operation: 'act', page_id: observed.page_id, element_ref: download.ref, page_action: 'click' })).toMatchObject({ ok: true });
     await expect.poll(async () => (await call({ operation: 'tabs' })).downloads.at(-1)?.state).toBe('downloading');
     expect((await call({ operation: 'tabs' })).downloads.at(-1)).not.toHaveProperty('path');

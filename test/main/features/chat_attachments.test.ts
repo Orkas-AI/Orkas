@@ -81,6 +81,95 @@ async function loadMod() {
   return import('../../../src/main/features/chat_attachments');
 }
 
+it('keeps a sent attachment out of the composer when a local task is reopened', async () => {
+  const attachments = await loadMod();
+  await attachments.uploadAttachment(UID, CID, 'sent.png', PNG_1X1);
+  await attachments.uploadAttachment(UID, CID, 'draft.txt', Buffer.from('Still editing'));
+  const chats = path.join(tmpDir, UID, 'cloud', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, `${CID}.jsonl`), JSON.stringify({
+    from: 'user', attachments: ['sent.png'],
+  }) + '\n');
+
+  expect((await attachments.readComposerAttachmentInventory(UID, CID)).items.map(item => item.name))
+    .toEqual(['draft.txt']);
+  expect(attachments.resolveAttachmentAbsPath(UID, CID, 'sent.png')).toMatchObject({ ok: true });
+  const selectedAgain = await attachments.uploadAttachment(UID, CID, 'sent.png', PNG_1X1);
+  expect(selectedAgain).toMatchObject({ ok: true });
+  expect(selectedAgain.ok && selectedAgain.info.name).not.toBe('sent.png');
+});
+
+describe('historical attachment identity', () => {
+  it.each(['upload', 'import', 'adopt'] as const)('preserves the old reference when %s adds a replacement at its former name', async action => {
+    const m = await loadMod();
+    const name = 'report.txt';
+    const original = await m.uploadAttachment(UID, CID, name, Buffer.from('historical report'));
+    expect(original).toMatchObject({ ok: true, info: { name } });
+    const history = path.join(tmpDir, UID, 'cloud', 'chats', `${CID}.jsonl`);
+    fs.mkdirSync(path.dirname(history), { recursive: true });
+    fs.writeFileSync(history, JSON.stringify({ from: 'user', attachments: [name] }) + '\n');
+    fs.unlinkSync(path.join(attDir(), name));
+    if (action === 'adopt') {
+      await m.uploadAttachment(UID, 'main_chat', name, Buffer.from('replacement report'));
+      expect(await m.adoptDraftAttachments(UID, 'main_chat', CID)).toMatchObject({ ok: true, count: 1 });
+    } else if (action === 'import') {
+      const source = path.join(tmpDir, name);
+      fs.writeFileSync(source, 'replacement report');
+      expect(await m.importAttachmentFromPath(UID, CID, source)).toMatchObject({ ok: true });
+    } else {
+      expect(await m.uploadAttachment(UID, CID, name, Buffer.from('replacement report'))).toMatchObject({ ok: true });
+    }
+    expect(m.resolveAttachmentAbsPath(UID, CID, name)).toMatchObject({ ok: false, code: 'not_found' });
+    const pending = m.listPendingAttachments(UID, CID);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].name).not.toBe(name);
+    expect(fs.readFileSync(path.join(attDir(), pending[0].name), 'utf8')).toBe('replacement report');
+    expect(await m.uploadAttachment(UID, 'other-task', name, Buffer.from('independent report')))
+      .toMatchObject({ ok: true, info: { name } });
+  });
+
+  it('reserves a missing filename referenced by an existing quote in its source task', async () => {
+    const m = await loadMod();
+    const name = 'quoted.txt';
+    const history = path.join(tmpDir, UID, 'cloud', 'chats', `${CID}.jsonl`);
+    fs.mkdirSync(path.dirname(history), { recursive: true });
+    fs.writeFileSync(history, JSON.stringify({ references: [
+      { source_cid: CID, attachments: [{ name }] },
+      { source_cid: 'another-task', attachments: [{ name: 'unrelated.txt' }] },
+    ] }) + '\n');
+    expect(await m.uploadAttachment(UID, CID, name, Buffer.from('new content'))).toMatchObject({ ok: true });
+    expect(m.resolveAttachmentAbsPath(UID, CID, name)).toMatchObject({ ok: false, code: 'not_found' });
+    expect(await m.uploadAttachment(UID, CID, 'unrelated.txt', Buffer.from('independent content')))
+      .toMatchObject({ ok: true, info: { name: 'unrelated.txt' } });
+  });
+});
+
+describe('attachment inventory status', () => {
+  it('distinguishes a missing directory, a temporary read failure and a partial inventory', async () => {
+    const m = await loadMod();
+    expect(m.readAttachmentInventory(UID, CID)).toEqual({ items: [] });
+    await m.uploadAttachment(UID, CID, 'readable.txt', Buffer.from('first file'));
+    await m.uploadAttachment(UID, CID, 'busy.txt', Buffer.from('second file'));
+    const directoryRead = mutableFs.readdirSync;
+    const failDirectory = vi.spyOn(mutableFs, 'readdirSync').mockImplementation(((target, ...args) => {
+      if (target === attDir()) throw Object.assign(new Error('Temporary directory failure'), { code: 'EIO' });
+      return Reflect.apply(directoryRead, mutableFs, [target, ...args]);
+    }) as typeof fs.readdirSync);
+    syncBuiltinESMExports();
+    expect(m.readAttachmentInventory(UID, CID)).toEqual({ items: [], readIncomplete: true });
+    expect(await m.readComposerAttachmentInventory(UID, CID)).toEqual({ items: [], readIncomplete: true });
+    failDirectory.mockRestore();
+
+    const stat = mutableFs.statSync;
+    vi.spyOn(mutableFs, 'statSync').mockImplementation(((target, ...args) => {
+      if (target === path.join(attDir(), 'busy.txt')) throw Object.assign(new Error('Temporary file failure'), { code: 'EIO' });
+      return Reflect.apply(stat, mutableFs, [target, ...args]);
+    }) as typeof fs.statSync);
+    syncBuiltinESMExports();
+    expect(m.readAttachmentInventory(UID, CID)).toMatchObject({ items: [{ name: 'readable.txt' }], readIncomplete: true });
+  });
+});
+
 async function makePng(color = 0xAACCEEFF): Promise<Buffer> {
   const { Jimp } = await import('jimp' as any);
   const img: any = new Jimp({ width: 200, height: 200, color });
@@ -1543,6 +1632,48 @@ describe('chat_attachments › purgeByCid', () => {
 
 describe('chat_attachments › adoptDraftAttachments', () => {
   const DRAFT = 'main_chat';
+
+  it.each(['new conversation', 'existing attachment pool'])(
+    'keeps a draft PDF retryable when its inventory cannot be read before adoption (%s)',
+    async (destination) => {
+      const m = await loadMod();
+      const pdf = makeMinimalPdf(['Draft attachment']);
+      expect((await m.uploadAttachment(UID, DRAFT, 'brief.pdf', pdf)).ok).toBe(true);
+      if (destination === 'existing attachment pool') {
+        expect((await m.uploadAttachment(UID, CID, 'kept.txt', Buffer.from('existing file'))).ok).toBe(true);
+      }
+
+      const original = mutableFs.readdirSync;
+      let failedRead = false;
+      const fault = vi.spyOn(mutableFs, 'readdirSync').mockImplementation(((target: fs.PathLike, options?: unknown) => {
+        if (!failedRead && String(target) === draftAttDir(DRAFT)) {
+          failedRead = true;
+          throw Object.assign(new Error('Controlled draft inventory failure'), { code: 'EIO' });
+        }
+        return (original as (target: fs.PathLike, options?: unknown) => unknown)(target, options);
+      }) as typeof fs.readdirSync);
+      syncBuiltinESMExports();
+      try {
+        expect(await m.adoptDraftAttachments(UID, DRAFT, CID)).toMatchObject({ ok: false });
+      } finally {
+        fault.mockRestore();
+        syncBuiltinESMExports();
+      }
+
+      expect(failedRead).toBe(true);
+      expect(m.listPendingAttachments(UID, DRAFT).map((item) => item.name)).toEqual(['brief.pdf']);
+      expect(fs.readFileSync(path.join(draftAttDir(DRAFT), 'brief.pdf'))).toEqual(pdf);
+      expect(fs.existsSync(path.join(cloudAttDir(CID), 'brief.pdf'))).toBe(false);
+      expect(await m.adoptDraftAttachments(UID, DRAFT, CID)).toEqual({
+        ok: true, count: 1, items: [{ sourceName: 'brief.pdf', targetName: 'brief.pdf' }],
+      });
+      expect(fs.readFileSync(path.join(cloudAttDir(CID), 'brief.pdf'))).toEqual(pdf);
+      expect(fs.existsSync(draftAttDir(DRAFT))).toBe(false);
+      if (destination === 'existing attachment pool') {
+        expect(fs.readFileSync(path.join(cloudAttDir(CID), 'kept.txt'), 'utf8')).toBe('existing file');
+      }
+    },
+  );
 
   it('keeps both drafts retryable when selection publication fails after files were moved', async () => {
     const m = await loadMod();

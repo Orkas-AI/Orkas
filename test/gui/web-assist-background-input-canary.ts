@@ -18,6 +18,7 @@
  */
 import * as http from 'node:http';
 import { BrowserWindow, WebContentsView, type WebContents } from 'electron';
+import { observedFixtureControl } from '../fixtures/web-assist-controls.mts';
 
 type WebAssist = typeof import('../../src/main/features/web_assist');
 type Result = Record<string, any>;
@@ -27,7 +28,6 @@ const CANARY_EXIT_FAILED = 1;
 const CANARY_EXIT_NO_WINDOW = 2;
 const USER = 'canary-user';
 const TASK = 'canary-background-task';
-
 const PAGE = `<!doctype html><title>Report</title><h1>Report</h1>
 <label>Draft<input id="draft"></label>
 <button id="continue" type="button">Continue</button><p id="state">idle</p>
@@ -110,15 +110,14 @@ export async function main(): Promise<number> {
     const ownerState = { visible: owner.isVisible(), minimized: owner.isMinimized(), focused: owner.isFocused() };
     const pageFocused = contents.isFocused();
     const observed = await web.observeModelWebAssist(USER, TASK, tabId) as Result;
-    const ref = (observed.elements as Array<{ ref: string; label: string }> | undefined)
-      ?.find(element => element.label === 'Continue')?.ref;
-    if (observed.ok !== true || !ref) return [...failures, `observe failed: ${String(observed.code)}`];
+    const control = observedFixtureControl(observed, 'Continue');
+    if (!control) return [...failures, `Continue was not observed: ${String(observed.code || 'missing reference')}`];
     // Observation may own a persistent frame-controller session. Input must
     // preserve that session and release only a session it attached itself.
     const debuggerAttachedBeforeInput = contents.debugger.isAttached();
     const before = clicks.length;
     const acted = await web.actOnModelWebAssist(USER, TASK, {
-      tabId, pageId: observed.page_id, elementRef: ref, action: 'click',
+      tabId, ...control, action: 'click',
     }) as Result;
     if (acted.ok !== true) failures.push(`expected the click to act, got ${String(acted.code)}: ${String(acted.error)}`);
     await until(() => clicks.length, count => count > before, 5000);
@@ -158,11 +157,11 @@ export async function main(): Promise<number> {
       name: 'a closed task page fills Unicode input and submits it once without waking its owner',
       run: async () => {
         const observed = await web.observeModelWebAssist(USER, TASK, tabId) as Result;
-        const ref = observed.elements?.find((element: any) => element.label === 'Draft')?.ref;
-        if (!ref) return ['draft input was not observed'];
+        const control = observedFixtureControl(observed, 'Draft');
+        if (!control) return ['draft input was not observed'];
         const draft = '后台报告 / background report';
         const filled = await web.actOnModelWebAssist(USER, TASK, {
-          tabId, pageId: observed.page_id, elementRef: ref, action: 'fill', text: draft,
+          tabId, ...control, action: 'fill', text: draft,
         }) as Result;
         if (!filled.ok) return [`fill failed: ${String(filled.code)}`];
         if (await view()?.webContents.executeJavaScript("document.querySelector('#draft').value") !== draft) return ['page did not retain the complete draft'];
@@ -178,13 +177,13 @@ export async function main(): Promise<number> {
       name: 'navigation while closed rejects a stale click and permits one fresh cold-page click',
       run: async () => {
         const observed = await web.observeModelWebAssist(USER, TASK, tabId) as Result;
-        const ref = observed.elements?.find((element: any) => element.label === 'Continue')?.ref;
-        if (!ref) return ['continue button was not observed'];
+        const control = observedFixtureControl(observed, 'Continue');
+        if (!control) return ['continue button was not observed'];
         const loading = await navigate('/closed-second');
         if (loading.length) return loading;
         const before = clicks.length;
         const stale = await web.actOnModelWebAssist(USER, TASK, {
-          tabId, pageId: observed.page_id, elementRef: ref, action: 'click',
+          tabId, ...control, action: 'click',
         }) as Result;
         if (stale.ok !== false || clicks.length !== before) return ['stale click was not rejected without a website write'];
         const failures = await clickHiddenPage('/closed-second');

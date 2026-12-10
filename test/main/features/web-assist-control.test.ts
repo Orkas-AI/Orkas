@@ -1,6 +1,7 @@
 import * as vm from 'node:vm';
 import * as path from 'node:path';
 import { EventEmitter } from 'node:events';
+import sharp from 'sharp';
 import { dialog, session } from 'electron';
 import { prepareWebAssistCache } from '../../../src/main/features/web_assist_cache';
 import { registerUserSwitchHook } from '../../../src/main/features/user-switch-hooks';
@@ -12,12 +13,25 @@ import { recordGeneratedAttachment, deleteAttachment } from '../../../src/main/f
 
 // The native lifecycle suite controls publication faults. Real attachment
 // ownership, restart recovery and sending are exercised by download E2E.
-vi.mock('../../../src/main/features/chat_attachments', () => ({
-  recordGeneratedAttachment: vi.fn(),
-  deleteAttachment: vi.fn(() => ({ ok: false })),
-}));
+const uploadAttachmentMock = vi.hoisted(() => vi.fn(async (_uid: string, _cid: string, name: string, raw: Buffer) => ({
+  ok: true as const, info: { name, bytes: raw.length, kind: 'image', mtime: 1 },
+})));
+vi.mock('../../../src/main/features/chat_attachments', async (importOriginal) => {
+  // Local pages reuse the preview's real content types.
+  const { localMediaMimeFor, localPreviewAssetMimeFor } = await importOriginal<typeof import('../../../src/main/features/chat_attachments')>();
+  return {
+    recordGeneratedAttachment: vi.fn(),
+    deleteAttachment: vi.fn(() => ({ ok: false })),
+    uploadAttachment: uploadAttachmentMock,
+    localMediaMimeFor,
+    localPreviewAssetMimeFor,
+  };
+});
 
 vi.mock('../../../src/main/features/web_assist_diagnostics', () => ({ logWebAssistFailure: vi.fn() }));
+// The chat-link preference's storage is covered by config.test.ts.
+const chatLinkBrowser = vi.hoisted(() => ({ value: 'orkas' as 'orkas' | 'default' }));
+vi.mock('../../../src/main/features/config', () => ({ getChatLinkBrowser: () => chatLinkBrowser.value }));
 
 const DOWNLOAD_ROOT = vi.hoisted(() => {
   const fs = require('node:fs') as typeof import('node:fs');
@@ -27,6 +41,9 @@ const DOWNLOAD_ROOT = vi.hoisted(() => {
 afterAll(() => require('node:fs').rmSync(DOWNLOAD_ROOT, { recursive: true, force: true }));
 
 const electronMock = vi.hoisted(() => ({
+  // Native page menu (item 10): the last template built and the clipboard.
+  menuTemplate: null as null | Array<Record<string, any>>,
+  clipboardText: '',
   renderer: null as any,
   owner: null as any,
   page: null as any,
@@ -37,6 +54,8 @@ const electronMock = vi.hoisted(() => ({
   windowsOpen: true,
   observeHref: '',
   sessionHandlers: {} as Record<string, (...args: any[]) => void>,
+  /** Scheme handlers the browser session registered (local pages). */
+  protocolHandlers: {} as Record<string, (request: Request) => Response | Promise<Response>>,
   viewPreferences: null as null | Record<string, unknown>,
   // Page corpora for the observe fixture. Defaults keep every existing test
   // on the single short page they were written against.
@@ -46,7 +65,9 @@ const electronMock = vi.hoisted(() => ({
   renderHost: null as any,
 }));
 
-vi.mock('../../../src/main/paths', () => ({
+vi.mock('../../../src/main/paths', async (importOriginal) => ({
+  // The bundled image runtime (chat captures) resolves through the real paths.
+  ...await importOriginal<typeof import('../../../src/main/paths')>(),
   userWebAssistProfileDir: (uid: string) => `/tmp/orkas-web-assist-control-test/${uid}`,
 }));
 
@@ -70,14 +91,17 @@ vi.mock('../../../src/main/features/web_assist_viewport', () => ({
   configureWebAssistViewport: () => {},
   attachWebAssistViewport: () => {},
   setWebAssistViewport: async (contents: any, factor: number) => {
+    contents.zoomFactor = factor;
     contents.emulation = factor < 1 ? { width: 1280, scale: factor, mobile: false } : null;
     contents.emulationCalls += 1;
   },
 }));
 
 // Login persistence has its own real-storage and Electron restart coverage.
+const sessionCheckpoint = vi.hoisted(() => ({ forget: vi.fn(async () => {}) }));
 vi.mock('../../../src/main/features/web_assist_session', () => ({
   prepareWebAssistSession: vi.fn(async () => {}),
+  forgetWebAssistSessionCookies: sessionCheckpoint.forget,
 }));
 
 vi.mock('electron', () => {
@@ -146,6 +170,11 @@ vi.mock('electron', () => {
     getURL(): string { return this.url; }
     getTitle(): string { return this.title; }
     capturePage = vi.fn();
+    findInPage = vi.fn(() => 1);
+    stopFindInPage = vi.fn();
+    copyImageAt = vi.fn();
+    downloadURL = vi.fn();
+    undo = vi.fn(); redo = vi.fn(); cut = vi.fn(); copy = vi.fn(); paste = vi.fn(); selectAll = vi.fn();
     getZoomFactor(): number { return this.emulation?.scale || 1; }
     setUserAgent(): void {}
     emulation: null | Record<string, any> = null;
@@ -154,6 +183,8 @@ vi.mock('electron', () => {
       this.windowOpenHandler = handler;
     }
     reload(): void {}
+    stop = vi.fn();
+    setAudioMuted = vi.fn();
     close(options?: { waitForBeforeUnload?: boolean }): void {
       if (options?.waitForBeforeUnload && this.vetoUnload) { this.emit('will-prevent-unload', {}); return; }
       this.destroyed = true;
@@ -181,54 +212,48 @@ vi.mock('electron', () => {
       expect(worldId).toBeGreaterThanOrEqual(1000);
       const script = scripts[0]?.code || '';
       if (script.includes('const safeDocument')) return this.idleSafe;
-      if (script.includes('elements_truncated:')) {
-        // Window the corpus the way the real script does, so a paging test
-        // exercises the offset actually reaching the page rather than a
-        // hand-made reply.
-        const readOffset = (name: string) => Number(
-          new RegExp(`const ${name} = (\\d+);`).exec(script)?.[1] || 0,
+      if (script.includes('ref_end:')) {
+        // Window the page the way the real script does: element markers in
+        // reading order, then the corpus text, so a paging test exercises the
+        // offset actually reaching the page rather than a hand-made reply.
+        const readNumber = (name: string) => Number(
+          new RegExp(`const ${name} = (?:VIEWPORT \\? 0 : )?(\\d+);`).exec(script)?.[1] || 0,
         );
-        const textFrom = Math.min(readOffset('TEXT_FROM'), electronMock.pageText.length);
-        const text = electronMock.pageText.slice(textFrom, textFrom + 6000);
-        const textEnd = textFrom + text.length;
+        const refBase = readNumber('REF_BASE');
         const total = electronMock.pageElementCount;
-        const elementFrom = Math.min(readOffset('ELEMENT_FROM'), total);
-        const shown = Math.min(80, total - elementFrom);
-        const elementEnd = elementFrom + shown;
         const template = {
             path: [0, 1],
             signature: { tag: 'input', type: 'text', role: '', label: 'Application name' },
-            tag: 'input',
-            role: '',
-            label: 'Application name',
-            input_type: 'text',
-            placeholder: 'Name',
             href: electronMock.observeHref,
-            disabled: false,
-            checked: null,
-            sensitive: false,
-            fillable: true,
-            options: [],
             value: 'must-not-escape',
         };
+        const markers: Array<{ start: number; end: number }> = [];
+        let stream = '';
+        for (let index = 0; index < total; index += 1) {
+          // Only number labels when a test asked for a corpus; the default page
+          // stays exactly what every existing assertion was written against.
+          const label = total > 1 ? `${template.signature.label} ${index + 1}` : template.signature.label;
+          const marker = `[e${refBase + index + 1} input ${JSON.stringify(label)} placeholder="Name"]`;
+          markers.push({ start: stream.length, end: stream.length + marker.length });
+          stream += `${marker}\n`;
+        }
+        stream += electronMock.pageText;
+        let from = Math.min(readNumber('TEXT_FROM'), stream.length);
+        for (const marker of markers) if (marker.start < from && from < marker.end) { from = marker.start; break; }
+        let end = Math.min(stream.length, from + (readNumber('MAX_TEXT') || 12_000));
+        for (const marker of markers) if (marker.start < end && end < marker.end) { end = marker.start > from ? marker.start : marker.end; break; }
         return {
           ok: true,
           title: this.title,
-          text,
-          text_offset: textFrom,
-          text_total: electronMock.pageText.length,
-          text_next_offset: textEnd < electronMock.pageText.length ? textEnd : null,
-          text_truncated: textEnd < electronMock.pageText.length,
-          elements: Array.from({ length: shown }, (_, index) => ({
-            ...template,
-            // Only number them when a test asked for a corpus; the default page
-            // stays exactly what every existing assertion was written against.
-            ...(total > 1 ? { label: `${template.label} ${elementFrom + index + 1}` } : {}),
-          })),
-          element_offset: elementFrom,
-          element_count: total,
-          element_next_offset: elementEnd < total ? elementEnd : null,
-          elements_truncated: elementEnd < total,
+          text: stream.slice(from, end),
+          text_offset: from,
+          text_total: stream.length,
+          text_next_offset: end < stream.length ? end : null,
+          text_truncated: end < stream.length,
+          elements: markers.flatMap((marker, index) => marker.start >= from && marker.end <= end
+            ? [{ ...template, ref: `e${refBase + index + 1}` }] : []),
+          frames: [],
+          ref_end: refBase + total,
         };
       }
       if (script.includes("outcome: 'acted'")) {
@@ -292,11 +317,17 @@ vi.mock('electron', () => {
 
   const fakeSession = {
     registerPreloadScript: vi.fn(),
-    webRequest: { onBeforeRequest: (handler: any) => { electronMock.beforeRequest = handler; }, onBeforeSendHeaders: vi.fn() },
+    protocol: { handle: vi.fn((scheme: string, handler: (request: Request) => Response) => { electronMock.protocolHandlers[scheme] = handler; }) },
+    webRequest: { onBeforeRequest: (handler: any) => { electronMock.beforeRequest = handler; }, onBeforeSendHeaders: vi.fn(),
+      onErrorOccurred: (_filter: unknown, handler: any) => { electronMock.requestError = handler; },
+      onCompleted: (_filter: unknown, handler: any) => { electronMock.requestCompleted = handler; } },
     setPermissionCheckHandler: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
     setDevicePermissionHandler: vi.fn(),
     setDisplayMediaRequestHandler: vi.fn(),
+    clearStorageData: vi.fn(async () => {}),
+    clearAuthCache: vi.fn(async () => {}),
+    clearCache: vi.fn(async () => {}),
     on: vi.fn((event: string, handler: (...args: any[]) => void) => {
       electronMock.sessionHandlers[event] = handler;
     }),
@@ -316,7 +347,12 @@ vi.mock('electron', () => {
       ],
     },
     session: { fromPath: vi.fn(() => fakeSession) },
-    shell: { openExternal: vi.fn() },
+    shell: { openExternal: vi.fn(async () => {}), openPath: vi.fn(async () => '') },
+    clipboard: { writeText: (text: string) => { electronMock.clipboardText = text; } },
+    Menu: { buildFromTemplate: (template: Array<Record<string, any>>) => {
+      electronMock.menuTemplate = template;
+      return { popup: vi.fn(), closePopup: vi.fn() };
+    } },
     WebContentsView: FakeWebContentsView,
   };
 });
@@ -350,6 +386,23 @@ import {
   navigateWebAssistTo,
   navigateWebAssist,
   setActiveWebAssistConversation,
+  setWebAssistPageSize,
+  setModelWebAssistPageSize,
+  suggestWebAssistAddresses,
+  listWebAssistBrowsingHistory,
+  deleteWebAssistBrowsingHistory,
+  clearWebAssistBrowsingData,
+  listWebAssistSitePermissions,
+  resetWebAssistSitePermissionsFor,
+  findInWebAssistPage,
+  stopFindInWebAssistPage,
+  reopenWebAssistTab,
+  annotateWebAssistPage,
+  cancelWebAssistAnnotation,
+  addWebAssistPageToChat,
+  openWebAssistChatLink,
+  openWebAssistLocalPage,
+  handBackWebAssist,
   waitForModelWebAssist,
   waitForControlledWebAssist,
   reclaimIdleWebAssistPages,
@@ -365,6 +418,7 @@ import {
   forgetWebAssistNavigations,
   webAssistFrameInventory,
   fitWebAssistObservation,
+  actBatchOnModelWebAssist,
 } from '../../../src/main/features/web_assist';
 import { estimateToolResultTokens } from '../../../src/main/util/tool-result-cap';
 import { installWindowPresentationEvents } from '../../../src/main/util/window-presentation';
@@ -391,12 +445,17 @@ afterAll(() => {
   }
 });
 
+async function expectNativePageReleased(page: { isDestroyed(): boolean }): Promise<void> {
+  await vi.waitFor(() => expect(page.isDestroyed()).toBe(true), { timeout: 1000, interval: 10 });
+}
+
 describe('Web Assist controlled connector lifecycle', () => {
   beforeEach(() => {
     electronMock.createWindow?.();
     vi.mocked(prepareWebAssistCache).mockReset().mockResolvedValue(undefined);
     vi.mocked(logWebAssistFailure).mockClear();
   });
+  afterEach(() => { electronMock.owner.emit('closed'); });
 
   it('returns path-based recovery without opening a native picker or extending upload grants', async () => {
     const cid = 'c-picker-free';
@@ -450,12 +509,15 @@ describe('Web Assist controlled connector lifecycle', () => {
         const completedWait = await pendingWait;
         expect(JSON.parse(completedWait.content)).toMatchObject({ ok: true });
         expect(completedWait.observations?.browserObservation).toBe('reset');
-        expect((await observe(1)).observations?.browserObservation).toBe('reset');
+        // A window that starts past the beginning is a partial read. (An offset
+        // inside the first element marker starts at that marker instead.)
+        const partialFrom = String(JSON.parse(first.content).text).indexOf('Create') + 1;
+        expect((await observe(partialFrom)).observations?.browserObservation).toBe('reset');
         electronMock.pageText = 'New result is ready';
         const changed = (await observe()).observations?.browserObservation;
         expect(changed).toMatchObject({ target: (evidence as { target: string }).target });
         expect(changed).not.toEqual(evidence);
-        electronMock.pageText = 'Long page '.repeat(700);
+        electronMock.pageText = 'Long page '.repeat(1300);
         expect((await observe()).observations?.browserObservation).toBe('reset');
         electronMock.pageText = 'Create an app';
         await page.loadURL('https://example.com/another-page');
@@ -510,7 +572,7 @@ describe('Web Assist controlled connector lifecycle', () => {
             read.release();
             const result = await read.pending;
             if (['steady', 'subframe-navigation', 'parser-ready'].includes(change)) {
-              expect(result).toMatchObject({ ok: true, text: 'Before the page transition' });
+              expect(result).toMatchObject({ ok: true, text: expect.stringContaining('Before the page transition') });
             } else {
               expect(result).toMatchObject({ ok: false, code: 'page_changed' });
               expect(result).not.toHaveProperty('page_id');
@@ -519,7 +581,7 @@ describe('Web Assist controlled connector lifecycle', () => {
                   pageId: read.before.page_id, elementRef: 'e1', action: 'fill', text: 'Must not act on old evidence',
                 });
                 expect(action).toMatchObject({ ok: false, code: 'stale_page' });
-                expect(await read.observe()).toMatchObject({ ok: true, text: 'After the page transition' });
+                expect(await read.observe()).toMatchObject({ ok: true, text: expect.stringContaining('After the page transition') });
               }
             }
           } finally { read.release(); await read.pending; }
@@ -553,7 +615,7 @@ describe('Web Assist controlled connector lifecycle', () => {
         electronMock.pageText = 'After the page transition';
         await read.page.loadURL(read.page.getURL());
         const fresh = await read.observe();
-        expect(fresh).toMatchObject({ ok: true, text: 'After the page transition' });
+        expect(fresh).toMatchObject({ ok: true, text: expect.stringContaining('After the page transition') });
         read.release();
         expect(await read.pending).toMatchObject({ ok: false, code: 'page_changed' });
         expect(await actOnModelWebAssist('u1', read.cid, {
@@ -707,7 +769,8 @@ describe('Web Assist controlled connector lifecycle', () => {
         await vi.advanceTimersByTimeAsync(500);
         expect(await pending).toMatchObject({ ok: false });
         if (change !== 'tab-close' && change !== 'tab-replaced') {
-          expect(await pending).toMatchObject({ code: 'wait_timeout', timeout_ms: 500 });
+          // A person still holding the page is why it did not settle.
+          expect(await pending).toMatchObject({ code: change === 'user-takeover' ? 'user_controlled' : 'wait_timeout', timeout_ms: 500 });
         }
         if (change === 'tab-replaced') {
           expect(listModelWebAssistTabs('u1', 'c-wait-deadline')).toMatchObject({ tabs: [{ display_url: 'https://example.com/replacement' }] });
@@ -735,6 +798,36 @@ describe('Web Assist controlled connector lifecycle', () => {
       if (change === 'subframe-in-page-navigation') electronMock.page.emit('did-navigate-in-page', {}, 'https://example.com/frame#next', false);
       read.release();
       expect(await pending).toMatchObject({ ok: true, condition: 'text' });
+    });
+
+    it('outlasts a person\'s brief hold by default, and names a hold it cannot outlast', async () => {
+      await openWait();
+      const page = electronMock.page;
+      const loaded = (timeoutMs?: number) => {
+        const input = { condition: 'loaded', ...(timeoutMs ? { timeoutMs } : {}) };
+        return scope === 'browser' ? waitForModelWebAssist('u1', 'c-wait-deadline', input)
+          : waitForControlledWebAssist('u1', 'c-wait-deadline', 'shop', input);
+      };
+      const key = (type: 'keyDown' | 'keyUp') => page.emit('before-input-event', {}, { type, code: 'KeyA', isComposing: false });
+      // A keystroke after the wait began: the default 8 s would end inside its 10 s lease.
+      const brief = loaded();
+      key('keyDown'); key('keyUp');
+      await vi.advanceTimersByTimeAsync(10_400);
+      expect(await brief).toMatchObject({ ok: true, condition: 'loaded' });
+      // A held key lasts past the longest wait.
+      key('keyDown');
+      const held = loaded();
+      await vi.advanceTimersByTimeAsync(15_000);
+      // Reading needs no control: a refusal that only says wait made models sleep.
+      expect(await held).toMatchObject({ ok: false, code: 'user_controlled', condition: 'loaded', timeout_ms: 15_000, retry_after_ms: 10_000,
+        error: expect.stringContaining('You can observe it now') });
+      // A caller's own timeout is kept.
+      const explicit = loaded(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await explicit).toMatchObject({ ok: false, code: 'user_controlled', timeout_ms: 1_000 });
+      key('keyUp');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await loaded(1_000)).toMatchObject({ ok: true });
     });
 
     it('discards pre-takeover text even when the user has released control before it settles', async () => {
@@ -1016,6 +1109,554 @@ describe('Web Assist controlled connector lifecycle', () => {
     });
   });
 
+  // A caller checking its own web app needs the page's failures where it reads the page.
+  describe('task browser page errors', () => {
+    afterEach(() => { closeWebAssist(electronMock.renderer); });
+    it('adds new own-site errors to the next observation only', async () => {
+      const cid = 'c-errors';
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openWebAssist('u1', electronMock.renderer, { conversationId: cid, url: 'https://example.com/app' });
+      if (!opened.ok) throw new Error('Page error fixture setup failed');
+      const tabId = opened.state.active_tab_id!;
+      const page = electronMock.page;
+      expect(await observeModelWebAssist('u1', cid, tabId)).not.toHaveProperty('page_errors');
+      page.emit('console-message', { level: 'error', message: 'Uncaught ReferenceError: total is not defined', sourceId: 'https://example.com/app.js', lineNumber: 12 });
+      page.emit('console-message', { level: 'warning', message: 'deprecated API', sourceId: 'https://example.com/app.js', lineNumber: 3 });
+      electronMock.requestCompleted({ webContentsId: page.id, url: 'https://api.example.com/orders', method: 'POST', resourceType: 'xhr', statusCode: 500 });
+      electronMock.requestCompleted({ webContentsId: page.id, url: 'https://ads.other.net/pixel', method: 'GET', resourceType: 'image', statusCode: 404 });
+      const full = await observeModelWebAssist('u1', cid, tabId);
+      expect(full).toMatchObject({ ok: true, untrusted_content: true, page_errors: [
+        { type: 'request', status: 500, method: 'POST', url: 'https://api.example.com/orders', resource: 'xhr' },
+        { type: 'console', message: 'Uncaught ReferenceError: total is not defined', source: 'https://example.com/app.js:12' },
+      ] });
+      expect((full as any).page_errors).toHaveLength(2);
+      expect(await observeModelWebAssist('u1', cid, tabId, 'meta')).not.toHaveProperty('page_errors');
+      page.emit('console-message', { level: 'error', message: 'Second failure', sourceId: '', lineNumber: 0 });
+      expect(await observeModelWebAssist('u1', cid, tabId, 'meta')).toMatchObject({ scope: 'meta', page_errors: [{ type: 'console', message: 'Second failure' }] });
+    });
+  });
+
+  // 2026-11-30 (requester-confirmed boundary): a local HTML page the user
+  // opens from its preview becomes the user's tab in that task. It shows as
+  // its file, stays inside its folder, and the Agent can read it like any tab
+  // without being able to open local addresses itself.
+  describe('local pages', () => {
+    const fs = require('node:fs') as typeof import('node:fs');
+    const os = require('node:os') as typeof import('node:os');
+    let root: string;
+    let site: string;
+    beforeAll(() => {
+      root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-web-assist-local-')));
+      site = path.join(root, 'site');
+      fs.mkdirSync(site);
+      fs.writeFileSync(path.join(site, 'index.html'), '<h1>Home</h1>');
+      fs.writeFileSync(path.join(site, 'pricing.html'), '<h1>Pricing</h1>');
+      fs.writeFileSync(path.join(root, 'outside.html'), '<h1>Outside</h1>');
+    });
+    afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+    afterEach(() => { closeWebAssist(electronMock.renderer); });
+    const tabsOf = (cid: string) => webAssistState(electronMock.renderer).state.tabs.filter(tab => tab.conversation_id === cid);
+    const open = async (cid: string, file = path.join(site, 'index.html')) => {
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      return openWebAssistLocalPage('u1', electronMock.renderer, { path: file, conversationId: cid });
+    };
+
+    it('opens the page as the user\'s tab showing its file, and reloads that tab when opened again', async () => {
+      const cid = 'c-local-page';
+      const opened = await open(cid);
+      expect(opened).toMatchObject({ ok: true });
+      const index = path.join(site, 'index.html');
+      expect(tabsOf(cid)).toEqual([expect.objectContaining({ created_by: 'user', display_url: index, address_url: index })]);
+      const page = electronMock.page;
+      expect(page.getURL()).toMatch(/^orkas-page:\/\/[0-9a-f]{32}\/index\.html$/);
+      // The account's browser session serves the page; nothing else registered it.
+      const served = await electronMock.protocolHandlers['orkas-page'](new Request(page.getURL()));
+      expect(served.status).toBe(200);
+      expect(await served.text()).toBe('<h1>Home</h1>');
+      const reload = vi.spyOn(page, 'reload');
+      const tabId = tabsOf(cid)[0].tab_id;
+      expect(await open(cid)).toMatchObject({ ok: true, tab_id: tabId, state: { active_tab_id: tabId } });
+      expect(tabsOf(cid)).toHaveLength(1);
+      expect(reload).toHaveBeenCalledOnce();
+      // Another task's browser gets its own tab of the page.
+      expect(await open('c-local-page-other')).toMatchObject({ ok: true });
+      expect(tabsOf('c-local-page-other')).toHaveLength(1);
+      expect(await open(cid, path.join(site, 'missing.html'))).toMatchObject({ ok: false, code: 'not_found' });
+      expect(await open(cid, path.join(site, 'notes.txt'))).toMatchObject({ ok: false, code: 'bad_input' });
+      expect(await openWebAssistLocalPage('u1', electronMock.renderer, { path: index, conversationId: '../x' }))
+        .toMatchObject({ ok: false, code: 'invalid_conversation' });
+    });
+
+    it('lets the page move within its folder and to the Web, and nowhere else local', async () => {
+      await open('c-local-nav');
+      const page = electronMock.page;
+      const url = page.getURL();
+      const allowed = (target: string) => {
+        const preventDefault = vi.fn();
+        page.emit('will-navigate', { preventDefault }, target);
+        page.emit('will-redirect', { preventDefault }, target);
+        return preventDefault.mock.calls.length === 0;
+      };
+      expect(allowed(new URL('pricing.html', url).href)).toBe(true);
+      expect(allowed('https://example.com/docs')).toBe(true);
+      for (const target of ['file:///etc/hosts', `chat-media://local${path.join(root, 'outside.html')}`,
+        `orkas-page://${'0'.repeat(32)}/index.html`, new URL('..%2Foutside.html', url).href,
+        'javascript:alert(1)', 'data:text/html,x']) {
+        expect(allowed(target), target).toBe(false);
+      }
+      expect(page.windowOpenHandler!({ url: new URL('pricing.html', url).href, disposition: 'foreground-tab' }).action).toBe('allow');
+      expect(page.windowOpenHandler!({ url: 'file:///etc/hosts', disposition: 'foreground-tab' }).action).toBe('deny');
+    });
+
+    it('gives the Agent the page as its file, but no way to open local addresses itself', async () => {
+      const cid = 'c-local-agent';
+      await open(cid);
+      const index = path.join(site, 'index.html');
+      const page = electronMock.page;
+      const listed = listModelWebAssistTabs('u1', cid) as any;
+      expect(listed.tabs).toEqual([expect.objectContaining({ display_url: index, created_by: 'user' })]);
+      const tabId = listed.tabs[0].tab_id;
+      expect(await observeModelWebAssist('u1', cid, tabId)).toMatchObject({ ok: true, display_url: index });
+      for (const url of [page.getURL(), new URL('pricing.html', page.getURL()).href, index, `file://${index}`]) {
+        expect(await navigateModelWebAssist('u1', cid, { tabId, action: 'goto', url }), url).toMatchObject({ ok: false, code: 'invalid_url' });
+        expect(await openModelWebAssist('u1', cid, { url }), url).toMatchObject({ ok: false, code: 'invalid_url' });
+      }
+      expect(page.getURL()).toMatch(/\/index\.html$/);
+      // After editing the file the Agent can reload the page to check it.
+      expect(await navigateModelWebAssist('u1', cid, { tabId, action: 'reload' })).toMatchObject({ ok: true });
+    });
+
+    it('keeps the address bar inside the folder and opens the file in the system app from More', async () => {
+      const cid = 'c-local-address';
+      await open(cid);
+      const page = electronMock.page;
+      const tabId = tabsOf(cid)[0].tab_id;
+      const pricing = path.join(site, 'pricing.html');
+      expect(await navigateWebAssistTo(electronMock.renderer, { tabId, url: `  ${pricing} ` })).toMatchObject({ ok: true });
+      expect(page.getURL()).toBe(new URL('pricing.html', page.getURL()).href);
+      expect(tabsOf(cid)[0]).toMatchObject({ display_url: pricing, address_url: pricing });
+      // A path outside the folder is refused, never sent to web search.
+      const before = page.getURL();
+      for (const url of [path.join(root, 'outside.html'), path.join(site, '..', 'outside.html')]) {
+        expect(await navigateWebAssistTo(electronMock.renderer, { tabId, url }), url).toMatchObject({ ok: false, code: 'invalid_url' });
+      }
+      expect(page.getURL()).toBe(before);
+      const { shell } = await import('electron');
+      vi.mocked(shell.openPath).mockClear();
+      vi.mocked(shell.openExternal).mockClear();
+      expect(await openWebAssistInDefaultBrowser(electronMock.renderer)).toEqual({ ok: true, opened: true });
+      expect(shell.openPath).toHaveBeenCalledWith(pricing);
+      expect(shell.openExternal).not.toHaveBeenCalled();
+      vi.mocked(shell.openPath).mockResolvedValueOnce('No application');
+      expect(await openWebAssistInDefaultBrowser(electronMock.renderer)).toMatchObject({ ok: false, code: 'browser_open_failed' });
+      // A web address typed here still opens as usual.
+      expect(await navigateWebAssistTo(electronMock.renderer, { tabId, url: 'example.com' })).toMatchObject({ ok: true });
+      expect(page.getURL()).toBe('https://example.com/');
+    });
+  });
+
+  // The user picks how the page is laid out; callers must read that layout.
+  // 2026-11-27 (browser proposal D4): a user's plain click on a web link in a
+  // task's messages. The oracle is where the user ends up: a tab of this task,
+  // or the default browser (`external`, opened by the renderer's own route).
+  describe('chat links', () => {
+    afterEach(() => {
+      closeWebAssist(electronMock.renderer);
+      chatLinkBrowser.value = 'orkas';
+    });
+    const tabsOf = (cid: string) => webAssistState(electronMock.renderer).state.tabs.filter(tab => tab.conversation_id === cid);
+
+    it('opens a link as the user\'s tab in this task and shows the tab already at that address instead of a copy', async () => {
+      const cid = 'c-chat-link';
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const first = await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/docs', conversationId: cid });
+      expect(first).toMatchObject({ ok: true, target: 'browser' });
+      expect(tabsOf(cid)).toEqual([expect.objectContaining({ created_by: 'user', display_url: 'https://example.com/docs' })]);
+      const docs = tabsOf(cid)[0].tab_id;
+      const other = await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/pricing', conversationId: cid });
+      expect(other).toMatchObject({ ok: true, target: 'browser' });
+      expect(tabsOf(cid)).toHaveLength(2);
+      expect(webAssistState(electronMock.renderer).state.active_tab_id).not.toBe(docs);
+      const again = await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/docs', conversationId: cid });
+      expect(again).toMatchObject({ ok: true, target: 'browser', state: { active_tab_id: docs } });
+      expect(tabsOf(cid)).toHaveLength(2);
+      // Another task's tab at the same address is not this task's page.
+      const elsewhere = 'c-chat-link-other';
+      setActiveWebAssistConversation(electronMock.renderer, elsewhere);
+      bindWebAssistConversation('u1', elsewhere, electronMock.renderer);
+      expect(await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/docs', conversationId: elsewhere }))
+        .toMatchObject({ ok: true, target: 'browser' });
+      expect(tabsOf(elsewhere)).toHaveLength(1);
+      expect(tabsOf(elsewhere)[0].tab_id).not.toBe(docs);
+    });
+
+    it('leaves the link to the default browser when the user chose it or the task browser cannot open the address', async () => {
+      const cid = 'c-chat-link-external';
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      for (const url of ['https://user:secret@example.com/', 'mailto:alice@example.com', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', 'example.com']) {
+        expect(await openWebAssistChatLink('u1', electronMock.renderer, { url, conversationId: cid }), url).toEqual({ ok: true, target: 'external' });
+      }
+      chatLinkBrowser.value = 'default';
+      expect(await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/docs', conversationId: cid }))
+        .toEqual({ ok: true, target: 'external' });
+      expect(webAssistState(electronMock.renderer).state.tabs).toEqual([]);
+      chatLinkBrowser.value = 'orkas';
+      expect(await openWebAssistChatLink('u1', electronMock.renderer, { url: 'https://example.com/docs', conversationId: '../x' }))
+        .toMatchObject({ ok: false, code: 'invalid_conversation' });
+      expect(webAssistState(electronMock.renderer).state.tabs).toEqual([]);
+    });
+  });
+
+  // 2026-11-28 (requester-approved, browser review item 9): the user points at
+  // the selected page of a task and it lands in that task's chat input as a
+  // masked screenshot attachment. Nothing reaches the model from here.
+  describe('bringing a page into the chat', () => {
+    afterEach(() => { closeWebAssist(electronMock.renderer); uploadAttachmentMock.mockClear(); });
+    async function setup(cid: string, poll: () => unknown = () => ({ status: 'picking', result: null }),
+      secrets: Array<Record<string, number>> = []) {
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openWebAssist('u1', electronMock.renderer, { conversationId: cid, url: 'https://shop.example.com/orders?token=abc' });
+      if (!opened.ok) throw new Error('Chat capture fixture setup failed');
+      const page = electronMock.page;
+      page.title = 'Orders';
+      const image = await sharp({ create: { width: 400, height: 300, channels: 3, background: '#ffffff' } }).png().toBuffer();
+      page.capturePage.mockResolvedValue({ isEmpty: () => false, toPNG: () => image });
+      const scripts: string[] = [];
+      const original = page.executeJavaScriptInIsolatedWorld.bind(page);
+      vi.spyOn(page, 'executeJavaScriptInIsolatedWorld').mockImplementation(async (world: number, list: Array<{ code: string }>) => {
+        const code = list[0]?.code || '';
+        scripts.push(code);
+        if (code.includes('__orkasVisualDocument')) return { token: 't', width: 400, height: 300, scrollX: 0, scrollY: 0, pixelRatio: 1 };
+        if (code.includes('one-time-code') && code.includes('getBoundingClientRect')) return secrets;
+        if (code.includes('globalThis.__orkasPick = state')) return true;
+        if (code.includes("status: 'gone'")) return poll();
+        return original(world, list);
+      });
+      return { tabId: opened.state.active_tab_id!, scripts, stopped: () => scripts.some(code => code.includes('globalThis.__orkasPick = undefined')) };
+    }
+    const pixel = async (png: Buffer, x: number, y: number) => {
+      const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      const i = (y * info.width + x) * info.channels;
+      return Array.from(data.subarray(i, i + 3));
+    };
+
+    it('adds the visible page with sensitive fields masked and the address redacted', async () => {
+      const cid = 'c-chat-page';
+      await setup(cid, undefined, [{ x: 10, y: 10, width: 50, height: 20 }]);
+      const added = await addWebAssistPageToChat('u1', electronMock.renderer, { conversationId: cid });
+      expect(added).toMatchObject({ ok: true, kind: 'page', title: 'Orders', info: { name: 'page-screenshot.png', kind: 'image' } });
+      expect((added as any).display_url).not.toContain('abc');
+      expect(uploadAttachmentMock).toHaveBeenCalledExactlyOnceWith('u1', cid, 'page-screenshot.png', expect.any(Buffer));
+      const png = uploadAttachmentMock.mock.calls[0][3] as Buffer;
+      expect(await pixel(png, 30, 20)).toEqual([0, 0, 0]);
+      expect(await pixel(png, 200, 200)).toEqual([255, 255, 255]);
+    });
+
+    it('saves an element pick with its outline and number, and stops picking', async () => {
+      const cid = 'c-chat-annotate';
+      const fixture = await setup(cid, () => ({ status: 'picked', result: {
+        kind: 'element', rect: { x: 100, y: 50, width: 80, height: 30 }, target: { type: 'button', label: 'Ship order' },
+      } }));
+      const result = await annotateWebAssistPage('u1', electronMock.renderer, { conversationId: cid, number: 3 });
+      expect(result).toMatchObject({ ok: true, kind: 'element', target: { type: 'button', label: 'Ship order' },
+        title: 'Orders', info: { name: 'page-annotation-3.png' } });
+      expect(fixture.stopped()).toBe(true);
+      const png = uploadAttachmentMock.mock.calls[0][3] as Buffer;
+      const [r, g, b] = await pixel(png, 100, 65);
+      expect(Math.abs(r - 0x5b) + Math.abs(g - 0x57) + Math.abs(b - 0xd6)).toBeLessThan(60);
+      expect(await pixel(png, 140, 65)).toEqual([255, 255, 255]);
+    });
+
+    it.each([
+      ['Esc', { status: 'cancelled', result: null }],
+      ['a new document', { status: 'gone' }],
+    ])('saves nothing when the user leaves with %s', async (_name, state) => {
+      const cid = 'c-chat-leave';
+      const fixture = await setup(cid, () => state);
+      expect(await annotateWebAssistPage('u1', electronMock.renderer, { conversationId: cid, number: 1 })).toEqual({ ok: true, cancelled: true });
+      expect(uploadAttachmentMock).not.toHaveBeenCalled();
+      expect(fixture.stopped()).toBe(true);
+    });
+
+    it('lets the user cancel, allows one pick per page at a time, and keeps to the task\'s own tab', async () => {
+      const cid = 'c-chat-cancel';
+      const fixture = await setup(cid);
+      const pending = annotateWebAssistPage('u1', electronMock.renderer, { conversationId: cid, number: 1 });
+      await vi.waitFor(() => expect(fixture.scripts.some(code => code.includes("status: 'gone'"))).toBe(true));
+      expect(await annotateWebAssistPage('u1', electronMock.renderer, { conversationId: cid })).toMatchObject({ ok: false, code: 'annotation_in_progress' });
+      expect(await addWebAssistPageToChat('u1', electronMock.renderer, { conversationId: cid })).toMatchObject({ ok: false, code: 'annotation_in_progress' });
+      expect(cancelWebAssistAnnotation(electronMock.renderer)).toEqual({ ok: true, cancelled: true });
+      expect(await pending).toEqual({ ok: true, cancelled: true });
+      expect(fixture.stopped()).toBe(true);
+      expect(cancelWebAssistAnnotation(electronMock.renderer)).toEqual({ ok: true, cancelled: false });
+      expect(await addWebAssistPageToChat('u1', electronMock.renderer, { conversationId: 'c-other-task' })).toMatchObject({ ok: false, code: 'unknown_tab' });
+      expect(await annotateWebAssistPage('u1', electronMock.renderer, { conversationId: '../x' })).toMatchObject({ ok: false, code: 'invalid_conversation' });
+      expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('reports a full attachment pool without dropping the reason', async () => {
+      const cid = 'c-chat-full';
+      await setup(cid);
+      uploadAttachmentMock.mockResolvedValueOnce({ ok: false, error: 'At most 20 attachments per message.', error_code: 'too_many_attachments' } as any);
+      expect(await addWebAssistPageToChat('u1', electronMock.renderer, { conversationId: cid }))
+        .toEqual({ ok: false, code: 'too_many_attachments', error: 'At most 20 attachments per message.' });
+    });
+  });
+
+  // 2026-11-28 (browser review item 10; the requester delegated the design):
+  // ordinary browser controls for the user. Shortcuts typed in the page go
+  // to the browser chrome, never the page; the page menu acts on what is
+  // under the pointer; find runs in Chromium; Reopen restores this task's tab.
+  describe('browser controls for the user', () => {
+    afterEach(() => { closeWebAssist(electronMock.renderer); electronMock.menuTemplate = null; });
+    async function setup(cid: string, url = 'https://shop.example.com/orders') {
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openWebAssist('u1', electronMock.renderer, { conversationId: cid, url });
+      if (!opened.ok) throw new Error('Browser control fixture setup failed');
+      return { tabId: opened.state.active_tab_id!, page: electronMock.page };
+    }
+    const primary = process.platform === 'darwin' ? { meta: true } : { control: true };
+    const sent = (channel: string) => electronMock.renderer.send.mock.calls.filter(([name]: any[]) => name === channel).map(([, payload]: any[]) => payload);
+
+    it('sends browser shortcuts typed in the page to the browser chrome, never the page', async () => {
+      const { tabId, page } = await setup('c-shortcuts');
+      const press = (input: Record<string, unknown>) => {
+        const event = { preventDefault: vi.fn() };
+        page.emit('before-input-event', event, { type: 'keyDown', isComposing: false, ...input });
+        return event.preventDefault;
+      };
+      expect(press({ key: 'w', code: 'KeyW', ...primary })).toHaveBeenCalled();
+      expect(press({ key: 'f', code: 'KeyF', ...primary })).toHaveBeenCalled();
+      expect(sent('web-assist:shortcut')).toEqual([{ tab_id: tabId, action: 'close_tab' }, { tab_id: tabId, action: 'find' }]);
+      // A held key repeats are swallowed without repeating the action.
+      expect(press({ key: 'w', code: 'KeyW', isAutoRepeat: true, ...primary })).toHaveBeenCalled();
+      expect(sent('web-assist:shortcut')).toHaveLength(2);
+      // Ordinary typing and look-alikes stay with the page.
+      expect(press({ key: 'w', code: 'KeyW' })).not.toHaveBeenCalled();
+      expect(press({ key: 'a', code: 'KeyA', ...primary })).not.toHaveBeenCalled();
+      expect(sent('web-assist:shortcut')).toHaveLength(2);
+    });
+
+    it('acts on the link under the pointer from the page menu', async () => {
+      const cid = 'c-page-menu';
+      const { page } = await setup(cid);
+      page.emit('context-menu', {}, { x: 10, y: 20, linkURL: 'https://shop.example.com/orders/42', mediaType: 'none', selectionText: '', isEditable: false, editFlags: {} });
+      const template = electronMock.menuTemplate!;
+      expect(template.map(item => item.type === 'separator' ? '-' : item.label)).toHaveLength(3);
+      template[2].click();
+      expect(electronMock.clipboardText).toBe('https://shop.example.com/orders/42');
+      template[0].click();
+      await vi.waitFor(() => expect(webAssistState(electronMock.renderer).state.tabs
+        .filter(tab => tab.conversation_id === cid).map(tab => tab.created_by)).toEqual(['user', 'user']));
+      template[1].click();
+      const { shell } = await import('electron');
+      expect(shell.openExternal).toHaveBeenLastCalledWith('https://shop.example.com/orders/42');
+      // A selection searches Bing in a new tab of this task.
+      page.emit('context-menu', {}, { x: 1, y: 1, linkURL: '', mediaType: 'none', selectionText: 'order 42', isEditable: false, editFlags: {} });
+      electronMock.menuTemplate![1].click();
+      await vi.waitFor(() => expect(webAssistState(electronMock.renderer).state.tabs.filter(tab => tab.conversation_id === cid)).toHaveLength(3));
+    });
+
+    it('finds in the selected page and reports Chromium\'s counts to the browser chrome', async () => {
+      const { tabId, page } = await setup('c-find');
+      expect(findInWebAssistPage(electronMock.renderer, { tabId, text: 'order', newSearch: true })).toEqual({ ok: true });
+      expect(page.findInPage).toHaveBeenLastCalledWith('order', { forward: true, findNext: true });
+      findInWebAssistPage(electronMock.renderer, { tabId, text: 'order', forward: false });
+      expect(page.findInPage).toHaveBeenLastCalledWith('order', { forward: false, findNext: false });
+      page.emit('found-in-page', {}, { requestId: 1, activeMatchOrdinal: 2, matches: 5, finalUpdate: true });
+      expect(sent('web-assist:find-result')).toEqual([{ tab_id: tabId, active: 2, matches: 5, final: true }]);
+      expect(findInWebAssistPage(electronMock.renderer, { tabId, text: '' })).toEqual({ ok: true });
+      expect(stopFindInWebAssistPage(electronMock.renderer, { tabId })).toEqual({ ok: true });
+      expect(page.stopFindInPage).toHaveBeenCalledWith('clearSelection');
+      expect(findInWebAssistPage(electronMock.renderer, { tabId: 'ffffffffffff', text: 'x' })).toMatchObject({ ok: false, code: 'unknown_tab' });
+    });
+
+    it('reopens the page the user last closed in this task only', async () => {
+      const cid = 'c-reopen';
+      const { tabId } = await setup(cid, 'https://shop.example.com/orders?page=2');
+      expect(await reopenWebAssistTab('u1', electronMock.renderer, { conversationId: cid })).toEqual({ ok: true, reopened: false });
+      closeWebAssistTab(electronMock.renderer, tabId);
+      expect(await reopenWebAssistTab('u1', electronMock.renderer, { conversationId: 'c-reopen-other' })).toEqual({ ok: true, reopened: false });
+      const reopened: any = await reopenWebAssistTab('u1', electronMock.renderer, { conversationId: cid });
+      expect(reopened).toMatchObject({ ok: true, reopened: true });
+      expect(reopened.state.tabs.filter((tab: any) => tab.conversation_id === cid).map((tab: any) => tab.address_url))
+        .toEqual(['https://shop.example.com/orders?page=2']);
+      expect(await reopenWebAssistTab('u1', electronMock.renderer, { conversationId: cid })).toEqual({ ok: true, reopened: false });
+    });
+  });
+
+  // 2026-11-28 (browser review item 12; the requester delegated the design):
+  // the browser remembers committed pages locally for suggestions and
+  // Settings, and Clear browsing data signs the user out for good.
+  describe('browser settings data', () => {
+    afterEach(() => { closeWebAssist(electronMock.renderer); sessionCheckpoint.forget.mockClear(); });
+
+    it('remembers committed pages with their titles for suggestions and Settings', async () => {
+      const cid = 'c-history';
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u-history', cid, electronMock.renderer);
+      const opened = await openWebAssist('u-history', electronMock.renderer, { conversationId: cid, url: 'https://shop.example.com/orders' });
+      if (!opened.ok) throw new Error('History fixture setup failed');
+      const page = electronMock.page;
+      page.title = 'Orders';
+      page.emit('did-navigate', {}, page.getURL());
+      page.emit('page-title-updated', {}, 'Orders · Shop');
+      expect(suggestWebAssistAddresses('u-history', 'shop orders')).toEqual({ ok: true,
+        suggestions: [{ url: 'https://shop.example.com/orders', title: 'Orders · Shop' }] });
+      const listed = listWebAssistBrowsingHistory('u-history', {});
+      expect(listed).toMatchObject({ ok: true, total: 1, entries: [{ url: 'https://shop.example.com/orders', title: 'Orders · Shop' }] });
+      expect(deleteWebAssistBrowsingHistory('u-history', { ids: [listed.entries[0].id] })).toEqual({ ok: true, removed: 1 });
+      expect(suggestWebAssistAddresses('u-history', 'shop')).toEqual({ ok: true, suggestions: [] });
+      expect(suggestWebAssistAddresses('../bad', 'shop')).toEqual({ ok: true, suggestions: [] });
+    });
+
+    it('clears only what the user chose, and cookies include the login checkpoint', async () => {
+      const { session } = await import('electron');
+      const ses = (session.fromPath as any)();
+      for (const fn of [ses.clearStorageData, ses.clearAuthCache, ses.clearCache]) fn.mockClear();
+      expect(await clearWebAssistBrowsingData('u-clear', { cache: true })).toEqual({ ok: true, cleared: ['cache'] });
+      expect(ses.clearCache).toHaveBeenCalledOnce();
+      expect(ses.clearStorageData).not.toHaveBeenCalled();
+      expect(sessionCheckpoint.forget).not.toHaveBeenCalled();
+      expect(await clearWebAssistBrowsingData('u-clear', { history: true, cookies: true })).toEqual({ ok: true, cleared: ['history', 'cookies'] });
+      expect(ses.clearStorageData).toHaveBeenCalledWith({ storages: expect.arrayContaining(['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage']) });
+      expect(ses.clearAuthCache).toHaveBeenCalledOnce();
+      expect(sessionCheckpoint.forget).toHaveBeenCalledWith('u-clear', ses);
+      ses.clearStorageData.mockRejectedValueOnce(new Error('busy'));
+      expect(await clearWebAssistBrowsingData('u-clear', { cookies: true })).toMatchObject({ ok: false, code: 'clear_failed' });
+      expect(await clearWebAssistBrowsingData('../bad', { cookies: true })).toMatchObject({ ok: false, code: 'invalid_user' });
+      // The fixture shares one session, so earlier cases may have left choices.
+      const sites = listWebAssistSitePermissions('u-clear').sites;
+      expect(resetWebAssistSitePermissionsFor('u-clear', {})).toEqual({ ok: true, reset: new Set(sites.map(site => site.origin)).size });
+      expect(listWebAssistSitePermissions('u-clear')).toEqual({ ok: true, sites: [] });
+      expect(listWebAssistSitePermissions('../bad')).toEqual({ ok: true, sites: [] });
+    });
+  });
+
+  describe('task browser page size', () => {
+    afterEach(() => { closeWebAssist(electronMock.renderer); });
+    async function setup(cid: string) {
+      setActiveWebAssistConversation(electronMock.renderer, cid);
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openWebAssist('u1', electronMock.renderer, { conversationId: cid, url: 'https://example.com/app' });
+      if (!opened.ok) throw new Error('Page size fixture setup failed');
+      layoutWebAssist(electronMock.renderer, { x: 400, y: 100, width: 600, height: 500 });
+      const view = electronMock.owner.contentView.addChildView.mock.calls.find(([candidate]: any[]) => candidate.webContents === electronMock.page)[0];
+      return { tabId: opened.state.active_tab_id!, page: electronMock.page, view };
+    }
+    const tabState = (tabId: string) => webAssistState(electronMock.renderer).state.tabs.find(tab => tab.tab_id === tabId);
+
+    it('lays out an exact size, letterboxes it, reports it to callers and retires the old observation', async () => {
+      const cid = 'c-size';
+      const { tabId, page, view } = await setup(cid);
+      const before = await observeModelWebAssist('u1', cid, tabId);
+      expect(before).toMatchObject({ ok: true });
+      expect(before).not.toHaveProperty('viewport');
+
+      expect(setWebAssistPageSize(electronMock.renderer, { tabId, size: '1920x1080' })).toMatchObject({ ok: true });
+      expect(tabState(tabId)).toMatchObject({ page_size: '1920x1080', page_zoom: 31, page_viewport: [1920, 1080] });
+      // 599 × 337 is the widest integral view here that gives both CSS breakpoints.
+      expect(view.getBounds()).toEqual({ x: 400, y: 100, width: 599, height: 337 });
+      expect(page.zoomFactor).toBeCloseTo(599 / 1920, 6);
+      expect(await actOnModelWebAssist('u1', cid, { tabId, pageId: before.page_id, elementRef: 'e1', action: 'fill', text: 'x' }))
+        .toMatchObject({ ok: false, code: 'stale_page' });
+      expect(await observeModelWebAssist('u1', cid, tabId)).toMatchObject({ ok: true, viewport: [1920, 1080] });
+
+      // A later panel layout keeps the exact size inside the new panel.
+      layoutWebAssist(electronMock.renderer, { x: 300, y: 100, width: 900, height: 600 });
+      expect(view.getBounds()).toEqual({ x: 300, y: 100, width: 899, height: 506 });
+      // A phone in that panel zooms in and is centred.
+      setWebAssistPageSize(electronMock.renderer, { tabId, size: '390x844' });
+      expect(page.zoomFactor).toBeCloseTo(277 / 390, 6);
+      expect(view.getBounds()).toEqual({ x: 300 + Math.floor((900 - 277) / 2), y: 100, width: 277, height: 600 });
+
+      // Auto restores the fitted desktop layout across the whole panel.
+      setWebAssistPageSize(electronMock.renderer, { tabId, size: 'auto' });
+      expect(view.getBounds()).toEqual({ x: 300, y: 100, width: 900, height: 600 });
+      expect(page.zoomFactor).toBeCloseTo(900 / 1280, 6);
+      expect(tabState(tabId)).not.toHaveProperty('page_size');
+      expect(await observeModelWebAssist('u1', cid, tabId)).not.toHaveProperty('viewport');
+    });
+
+    it('steps the user zoom from the current layout and only for its own task tab', async () => {
+      const cid = 'c-zoom';
+      const { tabId, page } = await setup(cid);
+      // Auto in a 600px panel is 0.47; the next step is 0.5.
+      setWebAssistPageSize(electronMock.renderer, { tabId, size: 'zoom_in' });
+      expect(page.zoomFactor).toBe(0.5);
+      expect(tabState(tabId)).toMatchObject({ page_size: 'scale', page_zoom: 50 });
+      expect(await observeModelWebAssist('u1', cid, tabId)).toMatchObject({ viewport: [1200, 1000] });
+      setWebAssistPageSize(electronMock.renderer, { tabId, size: 'zoom_out' });
+      expect(page.zoomFactor).toBe(0.33);
+      for (const size of ['1920x1081', 'large', '', null]) {
+        expect(setWebAssistPageSize(electronMock.renderer, { tabId, size })).toMatchObject({ ok: false, code: 'invalid_page_size' });
+      }
+      expect(page.zoomFactor).toBe(0.33);
+      expect(setWebAssistPageSize(electronMock.renderer, { tabId: 'ffffffffffff', size: 'auto' })).toMatchObject({ ok: false, code: 'unknown_tab' });
+      setActiveWebAssistConversation(electronMock.renderer, 'c-another-task');
+      expect(setWebAssistPageSize(electronMock.renderer, { tabId, size: 'auto' })).toMatchObject({ ok: false, code: 'unknown_tab' });
+      expect(page.zoomFactor).toBe(0.33);
+    });
+
+    it('lets the AI set the size it reads at, but never over the user\'s input or another task\'s tab', async () => {
+      const cid = 'c-model-size';
+      const { tabId, page, view } = await setup(cid);
+      expect(setModelWebAssistPageSize('u1', cid, tabId, '768x1024')).toEqual({ ok: true });
+      expect(tabState(tabId)).toMatchObject({ page_size: '768x1024', page_viewport: [768, 1024] });
+      expect(await observeModelWebAssist('u1', cid, tabId)).toMatchObject({ ok: true, viewport: [768, 1024] });
+      expect(view.getBounds().height).toBe(500);
+      expect(setModelWebAssistPageSize('u1', cid, tabId, '1280x720')).toMatchObject({ ok: false, code: 'invalid_page_size' });
+      expect(setModelWebAssistPageSize('u1', 'c-foreign', tabId, 'fit')).toMatchObject({ ok: false });
+      expect(tabState(tabId)).toMatchObject({ page_size: '768x1024' });
+      // While the user has the page, the AI cannot resize it.
+      page.emit('before-input-event', {}, { type: 'keyDown', code: 'KeyA', isComposing: false });
+      page.emit('before-input-event', {}, { type: 'keyUp', code: 'KeyA', isComposing: false });
+      expect(setModelWebAssistPageSize('u1', cid, tabId, 'fit')).toMatchObject({ ok: false, code: 'user_controlled' });
+      expect(tabState(tabId)).toMatchObject({ page_size: '768x1024' });
+      // Reading at the size the page already has changes nothing of theirs.
+      expect(setModelWebAssistPageSize('u1', cid, tabId, '768x1024')).toEqual({ ok: true });
+      const read: any = await observeModelWebAssist('u1', cid, tabId);
+      expect(read).toMatchObject({ ok: true, viewport: [768, 1024] });
+      expect(handBackWebAssist(electronMock.renderer, tabId)).toMatchObject({ ok: true });
+      // Nor does it retire the read the model already has.
+      const kept: any = await observeModelWebAssist('u1', cid, tabId);
+      expect(setModelWebAssistPageSize('u1', cid, tabId, '768x1024')).toEqual({ ok: true });
+      expect(await actOnModelWebAssist('u1', cid, { tabId, pageId: kept.page_id, action: 'scroll', direction: 'down' })).not.toMatchObject({ code: 'stale_page' });
+      expect(setModelWebAssistPageSize('u1', cid, tabId, 'fit')).toEqual({ ok: true });
+      expect(setModelWebAssistPageSize('u1', cid, tabId, 'fit')).toEqual({ ok: true });
+      expect(tabState(tabId)).not.toHaveProperty('page_size');
+      expect(page.zoomFactor).toBeCloseTo(600 / 1280, 6);
+    });
+
+    it('takes Chrome zoom shortcuts from the page without delivering them', async () => {
+      const { tabId, page } = await setup('c-keys');
+      const modifier = process.platform === 'darwin' ? { meta: true } : { control: true };
+      const key = (input: Record<string, unknown>) => {
+        const event = { preventDefault: vi.fn() };
+        page.emit('before-input-event', event, { type: 'keyDown', ...input });
+        return event.preventDefault;
+      };
+      expect(key({ ...modifier, key: '=' })).toHaveBeenCalledOnce();
+      expect(page.zoomFactor).toBe(0.5);
+      expect(key({ ...modifier, key: '-' })).toHaveBeenCalledOnce();
+      expect(page.zoomFactor).toBe(0.33);
+      expect(key({ ...modifier, key: '0' })).toHaveBeenCalledOnce();
+      expect(page.zoomFactor).toBeCloseTo(600 / 1280, 6);
+      expect(tabState(tabId)).not.toHaveProperty('page_size');
+      // Typing, composition and other chords reach the page untouched.
+      for (const input of [{ key: '=' }, { ...modifier, key: '=', isComposing: true }, { ...modifier, alt: true, key: '=' }, { ...modifier, key: 'a' }]) {
+        expect(key(input)).not.toHaveBeenCalled();
+      }
+      expect(page.zoomFactor).toBeCloseTo(600 / 1280, 6);
+    });
+  });
+
   describe('browser presentation behind application layers', () => {
     afterEach(() => { closeWebAssist(electronMock.renderer); vi.useRealTimers(); });
     const layerState = (sender: any, input: any) => setWebAssistOverlayState(sender, { ...input, epoch: webAssistState(electronMock.renderer).state.overlay_epoch });
@@ -1039,7 +1680,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       expect(page.isDestroyed()).toBe(false);
       expect(page.id).toBe(id);
       expect(page.capturePage).not.toHaveBeenCalled();
-      expect(await actOnModelWebAssist('u1', 'c-layers', { tabId, pageId: observed.page_id, elementRef: observed.elements[0].ref, action: 'fill', text: 'Updated while hidden' }))
+      expect(await actOnModelWebAssist('u1', 'c-layers', { tabId, pageId: observed.page_id, elementRef: 'e1', action: 'fill', text: 'Updated while hidden' }))
         .toMatchObject({ ok: true, outcome: 'acted' });
       expect(view.getVisible()).toBe(false);
       expect(page.id).toBe(id);
@@ -1102,12 +1743,94 @@ describe('Web Assist controlled connector lifecycle', () => {
       expect(() => owner.emit('closed')).not.toThrow();
       expect(page.isDestroyed()).toBe(true);
     });
+    it.skipIf(process.platform !== 'darwin')('retires the closed page immediately, then releases its native view after the rendering grace', async () => {
+      const { tabId, page, view } = await setup();
+      const { renderer, owner } = electronMock;
+      bindWebAssistConversation('u1', 'c-layers', renderer);
+      vi.useFakeTimers();
+      expect(closeWebAssistTab(renderer, tabId)).toMatchObject({ ok: true });
+      expect(webAssistState(renderer).state.tabs).toEqual([]);
+      expect(listModelWebAssistTabs('u1', 'c-layers')).toMatchObject({ tabs: [] });
+      expect(view.getVisible()).toBe(false);
+      expect(owner.contentView.removeChildView).toHaveBeenCalledWith(view);
+      expect(page.isDestroyed()).toBe(false);
+      expect(page.stop).toHaveBeenCalledOnce();
+      expect(page.setAudioMuted).toHaveBeenCalledWith(true);
+      const reply = vi.fn();
+      page.emit('-run-dialog', { dialogType: 'confirm', messageText: 'Continue?', defaultPromptText: '' }, reply);
+      expect(reply).toHaveBeenCalledExactlyOnceWith(false, '');
+      expect(page.nativeDialogs).not.toHaveBeenCalled();
+      const request = vi.fn();
+      electronMock.beforeRequest({ webContentsId: page.id, resourceType: 'mainFrame', method: 'GET' }, request);
+      expect(request).toHaveBeenCalledExactlyOnceWith({ cancel: true });
+      const replacement = await setup();
+      expect(replacement.tabId).not.toBe(tabId);
+      renderer.send.mockClear();
+      page.emit('did-navigate');
+      expect(renderer.send).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(page.isDestroyed()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(page.isDestroyed()).toBe(true);
+      expect(replacement.page.isDestroyed()).toBe(false);
+      expect(webAssistState(renderer).state.tabs).toMatchObject([{ tab_id: replacement.tabId }]);
+    });
+
+    it('immediately disposes a page with a pending native decision', async () => {
+      const { tabId, page } = await setup();
+      vi.useFakeTimers();
+      const reply = vi.fn();
+      page.emit('-run-dialog', { dialogType: 'confirm', messageText: 'Continue?', defaultPromptText: '' }, reply);
+      expect(reply).not.toHaveBeenCalled();
+      closeWebAssistTab(electronMock.renderer, tabId);
+      expect(webAssistState(electronMock.renderer).state.tabs).toEqual([]);
+      expect(page.isDestroyed()).toBe(true);
+      expect(reply).toHaveBeenCalledExactlyOnceWith(false, '');
+    });
+
+    it.skipIf(process.platform !== 'darwin')('shares one native owner cleanup listener across a batch of retired tabs', async () => {
+      const { renderer, owner } = electronMock;
+      const pages = [];
+      for (let index = 0; index < 12; index++) {
+        const opened = await addWebAssistTab('u1', renderer, { conversationId: 'c-layers' });
+        expect(opened.ok).toBe(true);
+        pages.push(electronMock.page);
+      }
+      vi.useFakeTimers();
+      const originalListeners = owner.listeners('closed').length;
+      closeWebAssist(renderer);
+      expect(webAssistState(renderer).state.tabs).toEqual([]);
+      expect(pages.every(page => !page.isDestroyed())).toBe(true);
+      // The fake emitter retains the original once-wrapper until emit; at
+      // most one additional listener may own all retired views.
+      expect(owner.listeners('closed').length).toBeLessThanOrEqual(originalListeners + 1);
+      owner.emit('closed');
+      expect(pages.every(page => page.isDestroyed())).toBe(true);
+      expect(owner.listeners('closed')).toHaveLength(0);
+    });
+
+    it.skipIf(process.platform !== 'darwin')('drains retired pages immediately on account switch and native owner close', async () => {
+      const first = await setup();
+      vi.useFakeTimers();
+      closeWebAssistTab(electronMock.renderer, first.tabId);
+      expect(first.page.isDestroyed()).toBe(false);
+      const hook = vi.mocked(registerUserSwitchHook).mock.calls.find(([name]) => name === 'web-assist')![1];
+      hook('u1', 'u2');
+      expect(first.page.isDestroyed()).toBe(true);
+      const second = await setup();
+      closeWebAssistTab(electronMock.renderer, second.tabId);
+      expect(second.page.isDestroyed()).toBe(false);
+      electronMock.owner.emit('closed');
+      expect(second.page.isDestroyed()).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
     it('broadcasts closure before disposal so trusted chrome can cancel pending layout', async () => {
       const { page } = await setup();
       electronMock.renderer.send.mockClear();
       expect(closeWebAssist(electronMock.renderer)).toMatchObject({ ok: true, closed: true });
       expect(electronMock.renderer.send).toHaveBeenCalledWith('web-assist:state', expect.objectContaining({ open: false, tabs: [] }));
-      expect(page.isDestroyed()).toBe(true);
+      await expectNativePageReleased(page);
     });
   });
 
@@ -1258,13 +1981,13 @@ describe('Web Assist controlled connector lifecycle', () => {
       const tabId = String(opened.active_tab_id);
 
       const full = await observeModelWebAssist('u1', cid, tabId);
-      expect(full).toMatchObject({ ok: true, text: 'Create an app', element_count: 1 });
-      expect((full as any).elements).toHaveLength(1);
+      expect(full).toMatchObject({ ok: true, text: '[e1 input "Application name" placeholder="Name"]\nCreate an app' });
+      expect(full).not.toHaveProperty('elements');
       expect(full).toMatchObject({ frame_count: 1, frames: [{ frame_id: 'main', display_url: 'https://example.com/work' }] });
 
       const meta = await observeModelWebAssist('u1', cid, tabId, 'meta');
       expect(meta).toMatchObject({
-        ok: true, scope: 'meta', element_count: 1, text_length: 'Create an app'.length,
+        ok: true, scope: 'meta', text_length: String((full as any).text).length,
       });
       // The point of meta is a fresh page_id without paying for the page.
       expect(meta).not.toHaveProperty('text');
@@ -1278,6 +2001,41 @@ describe('Web Assist controlled connector lifecycle', () => {
         tabId, pageId: (meta as any).page_id, elementRef: 'e1', action: 'fill', text: 'Orkas',
       });
       expect(acted).toMatchObject({ ok: true });
+    });
+
+    // 2026-12-02: production samples had 43 act calls fail only for a missing
+    // page_id. An omitted page_id means the tab's current read and nothing else.
+    it('resolves an omitted page_id to the current read only, and refuses when there is none', async () => {
+      const cid = 'c-default-page';
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openModelWebAssist('u1', cid, { url: 'https://example.com/work' });
+      const tabId = String(opened.active_tab_id);
+      const fill = (extra: Record<string, unknown> = {}) => actOnModelWebAssist('u1', cid, {
+        tabId, elementRef: 'e1', action: 'fill', text: 'Orkas', ...extra,
+      });
+
+      // No read yet: nothing to default to, and nothing reaches the page.
+      const execute = vi.spyOn(electronMock.page, 'executeJavaScriptInIsolatedWorld');
+      expect(await fill()).toMatchObject({ ok: false, code: 'observe_required' });
+      expect(await actOnModelWebAssist('u1', cid, { tabId, point: [10, 10], action: 'click' }))
+        .toMatchObject({ ok: false, code: 'screenshot_required' });
+      expect(await readModelWebAssistValue('u1', cid, { tabId, elementRef: 'e1' })).toMatchObject({ ok: false, code: 'observe_required' });
+      expect(execute).not.toHaveBeenCalled();
+      execute.mockRestore();
+
+      const first = await observeModelWebAssist('u1', cid, tabId) as any;
+      expect(await fill()).toMatchObject({ ok: true, outcome: 'acted' });
+      expect(await readModelWebAssistValue('u1', cid, { tabId, elementRef: 'e1' })).not.toMatchObject({ code: 'observe_required' });
+      // An explicit id is still checked as given; the default never replaces it.
+      const second = await observeModelWebAssist('u1', cid, tabId) as any;
+      expect(await fill({ pageId: first.page_id })).toMatchObject({ ok: false, code: 'stale_page' });
+      expect(await fill({ pageId: second.page_id })).toMatchObject({ ok: true });
+
+      // Navigation retires the read; the default goes with it.
+      await electronMock.page.loadURL('https://example.com/next');
+      expect(await fill()).toMatchObject({ ok: false, code: 'observe_required' });
+      await observeModelWebAssist('u1', cid, tabId);
+      expect(await fill()).toMatchObject({ ok: true });
     });
 
     it('retains a real main-page failure on stop, ignores subframe errors, and clears it only on successful recovery', async () => {
@@ -1354,8 +2112,57 @@ describe('Web Assist controlled connector lifecycle', () => {
         expect.soft(stale).toMatchObject({ ok: false, code: 'unknown_frame' });
         expect.soft(stale.error).toContain('without frame_id');
         await expect(observeModelWebAssist('u1', cid, tabId)).resolves.toMatchObject({
-          ok: true, tab_id: tabId, frame_id: frame.id, text: 'Create an app',
+          ok: true, tab_id: tabId, frame_id: frame.id, text: expect.stringContaining('Create an app'),
         });
+      } finally {
+        closeWebAssist(electronMock.renderer);
+      }
+    });
+
+    // 2026-11-27 (requester-approved, browser review item 6): ads, chat
+    // widgets and embedded modules change their own address all the time. That
+    // cannot change the main document the AI read, so it must not void that
+    // read; the main document's own address change and a read frame's still do.
+    it('keeps a main-document read across another frame\'s in-page navigation, but not across its own or the read frame\'s', async () => {
+      const cid = 'c-frame-in-page-navigation';
+      const url = 'https://example.invalid/orders';
+      bindWebAssistConversation('u1', cid, electronMock.renderer);
+      const opened = await openModelWebAssist('u1', cid, { url });
+      const tabId = opened.active_tab_id;
+      const page = electronMock.page;
+      let attached = false;
+      const debuggerSession = Object.assign(new EventEmitter(), {
+        isAttached: () => attached,
+        attach: () => { attached = true; },
+        detach: () => { attached = false; debuggerSession.emit('detach'); },
+        sendCommand: vi.fn(async (method: string, params: Record<string, unknown>) => {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'MAIN', url },
+            childFrames: [{ frame: { id: 'AD', parentId: 'MAIN', url: 'https://ads.example.net/slot' } }] } };
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+          if (method === 'Runtime.evaluate') {
+            const value = await page.executeJavaScriptInIsolatedWorld(1001, [{ code: params.expression }]);
+            return { result: { value } };
+          }
+          return {};
+        }),
+      });
+      Object.assign(page, { mainFrame: {}, debugger: debuggerSession });
+      const fill = (pageId: unknown) => actOnModelWebAssist('u1', cid, { tabId, pageId, elementRef: 'e1', action: 'fill', text: 'Ship today' });
+      try {
+        const main = await observeModelWebAssist('u1', cid, tabId);
+        expect(main).toMatchObject({ ok: true, frame_id: 'MAIN' });
+        page.emit('did-navigate-in-page', {}, 'https://ads.example.net/slot#tick-1', false);
+        page.emit('did-navigate-in-page', {}, 'https://ads.example.net/slot#tick-2', false);
+        expect(await fill(main.page_id)).toMatchObject({ ok: true, outcome: 'acted' });
+
+        const again = await observeModelWebAssist('u1', cid, tabId);
+        page.emit('did-navigate-in-page', {}, `${url}#settings`, true);
+        expect(await fill(again.page_id)).toMatchObject({ ok: false, code: 'stale_page' });
+
+        const frame = await observeModelWebAssist('u1', cid, tabId, 'full', { frameId: 'AD' });
+        expect(frame).toMatchObject({ ok: true, frame_id: 'AD' });
+        page.emit('did-navigate-in-page', {}, 'https://ads.example.net/slot#tick-3', false);
+        expect(await fill(frame.page_id)).toMatchObject({ ok: false, code: 'stale_page' });
       } finally {
         closeWebAssist(electronMock.renderer);
       }
@@ -1923,9 +2730,10 @@ describe('Web Assist controlled connector lifecycle', () => {
         else expect(tab).not.toHaveProperty('retention');
       }
       finishBrowserTaskRun('u1', cid, 'open-policy-run');
-      expect(native.isDestroyed()).toBe(retention === 'temporary');
       expect(listModelWebAssistTabs('u1', cid).tabs).toHaveLength(retention === 'temporary' ? 0 : 1);
       expect(owner.contentView.removeChildView).toHaveBeenCalledTimes(retention === 'temporary' ? 1 : 0);
+      if (retention === 'temporary') await expectNativePageReleased(native);
+      else expect(native.isDestroyed()).toBe(false);
     } finally { closeWebAssist(renderer); }
   });
 
@@ -2040,10 +2848,11 @@ describe('Web Assist controlled connector lifecycle', () => {
     const pages = owner.contentView.addChildView.mock.calls.map(([view]: any[]) => view.webContents);
 
     finishBrowserTaskRun('u1', cid, 'first');
-    expect(pages.map((page: any) => page.isDestroyed())).toEqual([false, true, false, false]);
     expect(listModelWebAssistTabs('u1', cid)).toMatchObject({
       tabs: [{ tab_id: manualId, created_by: 'user' }, { tab_id: resultId, retention: 'deliverable' }, { tab_id: handoffId }],
     });
+    await expectNativePageReleased(pages[1]);
+    expect(pages.map((page: any) => page.isDestroyed())).toEqual([false, true, false, false]);
     beginBrowserTaskRun('u1', cid, 'second');
     // The user completed login in the retained page. A later turn must see
     // that page, not reopen the login URL or reuse pre-login element refs.
@@ -2072,7 +2881,7 @@ describe('Web Assist controlled connector lifecycle', () => {
     expect(pages[3].isDestroyed()).toBe(false);
     expect(closeModelWebAssistTab('u1', cid, handoffId)).toMatchObject({ ok: true });
     expect(listModelWebAssistTabs('u1', cid)).toMatchObject({ tabs: [{ tab_id: manualId }] });
-    expect(pages[2].isDestroyed()).toBe(true);
+    await expectNativePageReleased(pages[2]);
   });
 
   it('cleans a finished task in the background without closing another task or allowing forged retention', async () => {
@@ -2093,14 +2902,15 @@ describe('Web Assist controlled connector lifecycle', () => {
     finishBrowserTaskRun('another-user', 'c-cleanup', 'run-cleanup');
     expect(firstPage.isDestroyed()).toBe(false);
     finishBrowserTaskRun('u1', 'c-cleanup', 'run-cleanup');
-    expect(firstPage.isDestroyed()).toBe(true);
-    expect(secondPage.isDestroyed()).toBe(false);
+    expect(listModelWebAssistTabs('u1', 'c-cleanup')).toMatchObject({ tabs: [] });
     expect(listModelWebAssistTabs('u1', 'c-active')).toMatchObject({ active_tab_id: second.active_tab_id });
+    await expectNativePageReleased(firstPage);
+    expect(secondPage.isDestroyed()).toBe(false);
     finishBrowserTaskRun('u1', 'c-active', 'run-active');
     expect(secondPage.isDestroyed()).toBe(false);
     expect(closeModelWebAssistTab('u1', 'c-active', second.active_tab_id)).toMatchObject({ ok: true });
-    expect(secondPage.isDestroyed()).toBe(true);
     expect(listModelWebAssistTabs('u1', 'c-active')).toMatchObject({ tabs: [] });
+    await expectNativePageReleased(secondPage);
   });
 
   it('binds control to the conversation, connector, and latest page snapshot', async () => {
@@ -2128,8 +2938,9 @@ describe('Web Assist controlled connector lifecycle', () => {
     expect(observation).toMatchObject({
       ok: true,
       untrusted_content: true,
-      elements: [{ ref: 'e1', label: 'Application name', fillable: true }],
+      text: expect.stringContaining('[e1 input "Application name" placeholder="Name"]'),
     });
+    expect(observation).not.toHaveProperty('elements');
     expect(JSON.stringify(observation)).not.toContain('must-not-escape');
     expect(JSON.stringify(observation)).not.toContain('"path"');
 
@@ -2533,6 +3344,8 @@ describe('Web Assist controlled connector lifecycle', () => {
     });
     if (!opened.ok) throw new Error('controlled page setup failed');
     class PageElement {
+      nodeType = 1;
+      childNodes: unknown[] = [];
       children: PageElement[] = [];
       parentNode: unknown;
       isConnected = true;
@@ -2554,6 +3367,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       title: 'Provider setup',
       elementFromPoint: () => submit,
       children: [submit, field],
+      body: Object.assign(new PageElement('BODY', '', ''), { childNodes: [submit, field] }),
       querySelectorAll: (selector: string) => selector.startsWith('a[href]') ? [submit, field] : [],
     };
     electronMock.page.debugger = { isAttached: () => false, attach() {}, detach() {}, sendCommand: async (_method: string, params: any) => { if (params.type === 'mouseReleased') submit.click(); } };
@@ -2567,8 +3381,8 @@ describe('Web Assist controlled connector lifecycle', () => {
       async (_worldId: unknown, scripts: Array<{ code: string }>) => vm.runInContext(scripts[0].code, realm),
     );
     const ordinary = await observeControlledWebAssist('u1', cid, 'shop');
-    expect(ordinary).toMatchObject({ ok: true, elements: [{ label: 'Save' }, {}] });
-    expect((ordinary as any).elements[0]).not.toHaveProperty('requires_user_action');
+    expect(ordinary).toMatchObject({ ok: true, text: '[e1 button "Save"]\n[e2 input]' });
+    expect(JSON.stringify(ordinary)).not.toContain('requires_user_action');
     await expect(actOnControlledWebAssist('u1', cid, 'shop', {
       pageId: ordinary.page_id, elementRef: 'e1', action: 'click',
     })).resolves.toMatchObject({ ok: true, outcome: 'acted' });
@@ -2576,8 +3390,8 @@ describe('Web Assist controlled connector lifecycle', () => {
 
     field.type = 'password';
     const sensitive = await observeControlledWebAssist('u1', cid, 'shop');
-    expect(sensitive).toMatchObject({ ok: true, elements: [{}, {}] });
-    expect((sensitive as any).elements[0]).not.toHaveProperty('requires_user_action');
+    expect(sensitive).toMatchObject({ ok: true, text: '[e1 button "Save"]\n[e2 input:password sensitive]' });
+    expect(JSON.stringify(sensitive)).not.toContain('requires_user_action');
     await expect(actOnControlledWebAssist('u1', cid, 'shop', {
       pageId: sensitive.page_id, elementRef: 'e1', action: 'click',
     })).resolves.toMatchObject({ ok: true });
@@ -2585,8 +3399,8 @@ describe('Web Assist controlled connector lifecycle', () => {
 
     field.type = 'text';
     const browser = await observeModelWebAssist('u1', cid, opened.state.active_tab_id);
-    expect(browser).toMatchObject({ ok: true, elements: [{}, {}] });
-    expect((browser as any).elements[0]).not.toHaveProperty('requires_user_action');
+    expect(browser).toMatchObject({ ok: true, text: '[e1 button "Save"]\n[e2 input]' });
+    expect(JSON.stringify(browser)).not.toContain('requires_user_action');
     await expect(actOnModelWebAssist('u1', cid, {
       tabId: opened.state.active_tab_id, pageId: browser.page_id, elementRef: 'e1', action: 'click',
     })).resolves.toMatchObject({ ok: true, outcome: 'acted' });
@@ -2623,6 +3437,8 @@ describe('Web Assist controlled connector lifecycle', () => {
     const tabId = (opened as any).active_tab_id;
     if (onScreen) layoutWebAssist(renderer, { x: 0, y: 0, width: 600, height: 400 });
     class PageElement {
+      nodeType = 1;
+      childNodes: unknown[] = [];
       form: { elements: PageElement[] } | null = null;
       parentNode: any = null;
       disabled = false;
@@ -2639,6 +3455,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       title: 'Report',
       elementFromPoint: () => button,
       children: [button],
+      body: Object.assign(new PageElement('BODY', '', ''), { childNodes: [button] }),
       querySelectorAll: (selector: string) => (selector.startsWith('a[href]') ? [button] : []),
     };
     button.parentNode = document;
@@ -2706,6 +3523,8 @@ describe('Web Assist controlled connector lifecycle', () => {
     const tabId = (opened as any).active_tab_id;
 
     class PageElement {
+      nodeType = 1;
+      childNodes: unknown[] = [];
       form: { elements: PageElement[] } | null = null;
       parentNode: any = null;
       disabled = false;
@@ -2723,6 +3542,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       title: 'ChatGPT',
       elementFromPoint: () => send,
       children: [send, remove],
+      body: Object.assign(new PageElement('BODY', '', ''), { childNodes: [send, remove] }),
       querySelectorAll: (selector: string) => (selector.startsWith('a[href]') ? [send, remove] : []),
     };
     electronMock.page.debugger = { isAttached: () => false, attach() {}, detach() {}, sendCommand: async (_method: string, params: any) => { if (params.type === 'mouseReleased') send.click(); } };
@@ -2736,13 +3556,227 @@ describe('Web Assist controlled connector lifecycle', () => {
       async (_worldId: unknown, scripts: Array<{ code: string }>) => vm.runInContext(scripts[0].code, realm),
     );
     const first = await observeModelWebAssist('u1', 'c-approve', tabId);
-    expect(first).toMatchObject({ ok: true, elements: [{ label: 'Authorize app' }, {}] });
-    expect((first as any).elements[0]).not.toHaveProperty('requires_user_action');
+    expect(first).toMatchObject({ ok: true, text: '[e1 button "Authorize app"]\n[e2 button "Delete chat"]' });
+    expect(JSON.stringify(first)).not.toContain('requires_user_action');
     const input = { tabId, pageId: first.page_id, elementRef: 'e1', action: 'click' };
-    await expect(actOnModelWebAssist('u1', 'c-approve', input)).resolves.toMatchObject({ ok: true, outcome: 'acted' });
+    // The success receipt states that the click retired this page_id, so the
+    // caller need not discover it through a refused second action.
+    await expect(actOnModelWebAssist('u1', 'c-approve', input)).resolves.toMatchObject({ ok: true, outcome: 'acted', page_id_expired: true });
     await expect(actOnModelWebAssist('u1', 'c-approve', input)).resolves.toMatchObject({ ok: false, code: 'stale_page' });
     expect(send.clicks).toBe(1);
     expect(remove.clicks).toBe(0);
+    const fresh = await observeModelWebAssist('u1', 'c-approve', tabId);
+    expect(fresh.page_id).not.toBe(first.page_id);
+    expect(fresh).not.toHaveProperty('page_id_expired');
+  });
+
+  // 2026-11-28 (browser review item 11; the requester delegated the design):
+  // clicks and observes ran about 1:1, so with room in its result a
+  // page-changing act returns the page read after it settles.
+  it('returns the page read after a click when the result has room, and leaves it to the caller otherwise', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-act-observe';
+    bindWebAssistConversation('u1', cid, renderer);
+    const opened = await openModelWebAssist('u1', cid, { url: 'https://example.com/orders' });
+    const tabId = (opened as any).active_tab_id;
+    class PageElement {
+      nodeType = 1;
+      childNodes: unknown[] = [];
+      form: { elements: PageElement[] } | null = null;
+      parentNode: any = null;
+      disabled = false;
+      clicks = 0;
+      constructor(public tagName: string, public type: string, public innerText: string) {}
+      getAttribute(name: string): string | null { return name === 'type' ? this.type : null; }
+      getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }; }
+      scrollIntoView(): void {}
+      focus(): void {}
+      click(): void { this.clicks += 1; onClick(); }
+    }
+    let onClick = () => {};
+    const ship = new PageElement('BUTTON', 'button', 'Ship order');
+    const document = { title: 'Orders', elementFromPoint: () => ship, children: [ship],
+      body: Object.assign(new PageElement('BODY', '', ''), { childNodes: [ship] }),
+      querySelectorAll: (selector: string) => (selector.startsWith('a[href]') ? [ship] : []) };
+    ship.parentNode = document;
+    electronMock.page.debugger = { isAttached: () => false, attach() {}, detach() {},
+      sendCommand: async (_method: string, params: any) => { if (params.type === 'mouseReleased') ship.click(); } };
+    const realm = vm.createContext({ crypto: require('node:crypto').webcrypto,
+      document, window: { innerWidth: 1280, innerHeight: 800 }, Element: PageElement, ShadowRoot: class {},
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) });
+    vi.spyOn(electronMock.page, 'executeJavaScriptInIsolatedWorld').mockImplementation(
+      async (_worldId: unknown, scripts: Array<{ code: string }>) => vm.runInContext(scripts[0].code, realm));
+    const click = (pageId: unknown, observeBudget?: number) => actOnModelWebAssist('u1', cid,
+      { tabId, pageId, elementRef: 'e1', action: 'click', ...(observeBudget === undefined ? {} : { observeBudget }) });
+
+    const first = await observeModelWebAssist('u1', cid, tabId);
+    const clicked: any = await click(first.page_id, 5000);
+    expect(clicked).toMatchObject({ ok: true, outcome: 'acted', observed: { page_id: expect.any(String), text: '[e1 button "Ship order"]' } });
+    expect(clicked).not.toHaveProperty('page_id_expired');
+    expect(clicked.observed.page_id).not.toBe(first.page_id);
+    expect(clicked.observed).not.toHaveProperty('ok');
+    // The returned page_id is current: the next click needs no observe.
+    expect(await click(clicked.observed.page_id)).toMatchObject({ ok: true, outcome: 'acted', page_id_expired: true });
+    expect(ship.clicks).toBe(2);
+
+    // No room in the result: the caller observes itself, as before.
+    const second = await observeModelWebAssist('u1', cid, tabId);
+    expect(await click(second.page_id, 0)).toMatchObject({ ok: true, page_id_expired: true });
+
+    // The user takes the page while it settles: the host does not read past them.
+    const third = await observeModelWebAssist('u1', cid, tabId);
+    onClick = () => {
+      electronMock.page.emit('before-input-event', {}, { type: 'keyDown', code: 'KeyA', isComposing: false });
+      electronMock.page.emit('before-input-event', {}, { type: 'keyUp', code: 'KeyA', isComposing: false });
+    };
+    const taken: any = await click(third.page_id, 5000);
+    expect(taken).toMatchObject({ ok: true, page_id_expired: true });
+    expect(taken).not.toHaveProperty('observed');
+    expect(ship.clicks).toBe(4);
+  });
+
+  it('gives a closed tab\'s place to the next tab, or the previous one when it was last', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-close-neighbor';
+    bindWebAssistConversation('u1', cid, renderer);
+    const ids: string[] = [];
+    for (const name of ['a', 'b', 'c', 'd', 'e']) {
+      const opened: any = await openModelWebAssist('u1', cid, { url: `https://example.com/${name}` });
+      ids.push(opened.active_tab_id);
+    }
+    const active = () => ids.indexOf(webAssistState(renderer).state.active_tab_id);
+    expect(active()).toBe(4);
+    expect(closeModelWebAssistTab('u1', cid, ids[4])).toMatchObject({ ok: true });
+    expect(active()).toBe(3);
+    await activateWebAssistTab(renderer, ids[1]);
+    closeWebAssistTab(renderer, ids[1]);
+    expect(active()).toBe(2);
+    // Closing another tab keeps the current one.
+    closeModelWebAssistTab('u1', cid, ids[0]);
+    expect(active()).toBe(2);
+    closeWebAssistTab(renderer, ids[2]);
+    expect(active()).toBe(3);
+  });
+
+  it('runs an act batch on one read, stops at the first refusal or page change, and reads once', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-act-batch';
+    bindWebAssistConversation('u1', cid, renderer);
+    const opened = await openModelWebAssist('u1', cid, { url: 'https://example.com/cart' });
+    const tabId = (opened as any).active_tab_id;
+    const clicked: string[] = [];
+    class PageElement {
+      nodeType = 1;
+      childNodes: unknown[] = [];
+      form: { elements: PageElement[] } | null = null;
+      parentNode: any = null;
+      disabled = false;
+      onClick = () => {};
+      constructor(public tagName: string, public type: string, public innerText: string, public top: number) {}
+      getAttribute(name: string): string | null { return name === 'type' ? this.type : null; }
+      getBoundingClientRect() { return { left: 0, top: this.top, right: 100, bottom: this.top + 30, width: 100, height: 30 }; }
+      scrollIntoView(): void {}
+      focus(): void {}
+      click(): void { clicked.push(this.innerText); this.onClick(); }
+    }
+    const plus = new PageElement('BUTTON', 'button', 'Add one', 0);
+    const minus = new PageElement('BUTTON', 'button', 'Remove one', 40);
+    const pay = new PageElement('BUTTON', 'button', 'Pay now', 80);
+    const buttons = [plus, minus, pay];
+    const at = (y: number) => buttons.find(button => y >= button.top && y < button.top + 30) || null;
+    const document = { title: 'Cart', elementFromPoint: (_x: number, y: number) => at(y), children: buttons,
+      body: Object.assign(new PageElement('BODY', '', '', 0), { childNodes: buttons }),
+      querySelectorAll: (selector: string) => (selector.startsWith('a[href]') ? buttons : []) };
+    for (const button of buttons) button.parentNode = document;
+    electronMock.page.debugger = { isAttached: () => false, attach() {}, detach() {},
+      sendCommand: async (_method: string, params: any) => { if (params.type === 'mouseReleased') at(params.y)?.click(); } };
+    const realm = vm.createContext({ crypto: require('node:crypto').webcrypto,
+      document, window: { innerWidth: 1280, innerHeight: 800 }, Element: PageElement, ShadowRoot: class {},
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) });
+    vi.spyOn(electronMock.page, 'executeJavaScriptInIsolatedWorld').mockImplementation(
+      async (_worldId: unknown, scripts: Array<{ code: string }>) => vm.runInContext(scripts[0].code, realm));
+    const batch = (pageId: unknown, refs: string[]) => actBatchOnModelWebAssist('u1', cid,
+      { tabId, pageId, steps: refs.map(elementRef => ({ elementRef, action: 'click' })), observeBudget: 5000 });
+
+    // Every step is checked against the read before any runs.
+    const read = await observeModelWebAssist('u1', cid, tabId);
+    expect(await batch(read.page_id, ['e1', 'e9'])).toMatchObject({ ok: false, code: 'unknown_element', failed_step: 2, steps_done: 0, steps_total: 2 });
+    expect(clicked).toEqual([]);
+
+    // Clicks retire a read; inside the batch the next step still uses it, and
+    // one page read follows the whole batch.
+    const done: any = await batch(read.page_id, ['e1', 'e2', 'e1']);
+    expect(done).toMatchObject({ ok: true, outcome: 'acted', steps_done: 3, steps_total: 3, observed: { page_id: expect.any(String) } });
+    expect(done.observed.text).toContain('[e3 button "Pay now"]');
+    expect(clicked).toEqual(['Add one', 'Remove one', 'Add one']);
+    expect(await actOnModelWebAssist('u1', cid, { tabId, pageId: read.page_id, elementRef: 'e3', action: 'click' }))
+      .toMatchObject({ ok: false, code: 'stale_page' });
+
+    // After a page change a step's element must keep the label it was read with.
+    clicked.length = 0;
+    plus.onClick = () => { minus.innerText = 'Remove all'; };
+    const relabeled: any = await batch(done.observed.page_id, ['e1', 'e2', 'e3']);
+    expect(relabeled).toMatchObject({ ok: false, code: 'stale_element', failed_step: 2, steps_done: 1, steps_total: 3,
+      observed: { page_id: expect.any(String) } });
+    expect(relabeled.observed.text).toContain('Remove all');
+    expect(clicked).toEqual(['Add one']);
+
+    // A step that moves the page to another address ends the batch.
+    clicked.length = 0;
+    plus.onClick = () => { electronMock.page.url = 'https://example.com/cart?step=2'; };
+    const moved: any = await batch(relabeled.observed.page_id, ['e1', 'e3']);
+    expect(moved).toMatchObject({ ok: false, code: 'page_changed', failed_step: 2, steps_done: 1, steps_total: 2 });
+    expect(clicked).toEqual(['Add one']);
+
+    // Anything that retires the read between steps ends the batch, even when
+    // the address and the next element are unchanged: here a person's click.
+    clicked.length = 0;
+    plus.onClick = () => {};
+    const handed = await observeModelWebAssist('u1', cid, tabId);
+    const taken = batch(handed.page_id, ['e1', 'e3']);
+    setTimeout(() => {
+      electronMock.page.emit('before-input-event', {}, { type: 'keyDown', code: 'KeyA', isComposing: false });
+      electronMock.page.emit('before-input-event', {}, { type: 'keyUp', code: 'KeyA', isComposing: false });
+    }, 150);
+    expect(await taken).toMatchObject({ ok: false, code: 'user_controlled', failed_step: 2, steps_done: 1, steps_total: 2, page_id_expired: true });
+    expect(clicked).toEqual(['Add one']);
+    expect(handBackWebAssist(renderer, tabId)).toMatchObject({ ok: true });
+
+    // One status covers the whole batch, its pauses and the read after it.
+    clicked.length = 0;
+    const seen: Array<string | undefined> = [];
+    const status = () => webAssistState(renderer).state.tabs.find((item: any) => item.tab_id === tabId)?.assistant_action;
+    const shown = await observeModelWebAssist('u1', cid, tabId);
+    const timer = setInterval(() => seen.push(status()), 20);
+    expect(await batch(shown.page_id, ['e1', 'e1'])).toMatchObject({ ok: true, steps_done: 2 });
+    clearInterval(timer);
+    expect(seen.length).toBeGreaterThan(20);
+    expect(seen.filter(item => !item)).toEqual([]);
+    expect(status()).toBeUndefined();
+
+    // Other model input waits for a running batch.
+    clicked.length = 0;
+    plus.onClick = () => {};
+    const fresh = await observeModelWebAssist('u1', cid, tabId);
+    const running = batch(fresh.page_id, ['e1', 'e1']);
+    expect(await actOnModelWebAssist('u1', cid, { tabId, pageId: fresh.page_id, elementRef: 'e3', action: 'click' }))
+      .toMatchObject({ ok: false, code: 'action_in_progress' });
+    expect(await running).toMatchObject({ ok: true, steps_done: 2 });
+    expect(clicked).toEqual(['Add one', 'Add one']);
+  });
+
+  it('keeps a field edit page_id current and unmarked', async () => {
+    const cid = 'c-edit-current';
+    bindWebAssistConversation('u1', cid, electronMock.renderer);
+    const opened = await openModelWebAssist('u1', cid, { url: 'https://example.com/form' });
+    const tabId = opened.active_tab_id as string;
+    const observation = await observeModelWebAssist('u1', cid, tabId);
+    const fill = { tabId, pageId: observation.page_id, elementRef: 'e1', action: 'fill', text: 'Orkas' };
+    const first = await actOnModelWebAssist('u1', cid, fill);
+    expect(first).toMatchObject({ ok: true, outcome: 'acted' });
+    expect(first).not.toHaveProperty('page_id_expired');
+    // The unmarked page_id really is still current.
+    await expect(actOnModelWebAssist('u1', cid, { ...fill, text: 'Orkas AI' })).resolves.toMatchObject({ ok: true, outcome: 'acted' });
   });
 
   it.each(['navigation', 'tab close', 'new observation', 'task end', 'abort'])(
@@ -2917,7 +3951,7 @@ describe('Web Assist controlled connector lifecycle', () => {
     expect(taskTabs).toHaveLength(1);
     expect(taskTabs[0].tab_id).not.toBe(firstId);
     expect(taskTabs[0].address_url).toBe('');
-    expect(firstPage.isDestroyed()).toBe(true);
+    await expectNativePageReleased(firstPage);
   });
 
   it('adds, navigates, activates, and closes independent tabs for one task', async () => {
@@ -3008,11 +4042,12 @@ describe('Web Assist controlled connector lifecycle', () => {
         : await addWebAssistTab('u1', renderer, { conversationId: cid });
     expect(opened.ok).toBe(true);
     if (origin === 'model') expect(opened).toMatchObject({ tab_limit: TAB_LIMIT, closed_tab_ids: [ids[1]] });
-    expect(pages.map(page => page.isDestroyed()))
-      .toEqual(Array.from({ length: TAB_LIMIT }, (_, index) => index === 1));
     const remaining = listModelWebAssistTabs('u1', cid).tabs as Array<{ tab_id: string }>;
     expect(remaining).toHaveLength(TAB_LIMIT);
     expect(remaining.map(tab => tab.tab_id)).not.toContain(ids[1]);
+    await expectNativePageReleased(pages[1]);
+    expect(pages.map(page => page.isDestroyed()))
+      .toEqual(Array.from({ length: TAB_LIMIT }, (_, index) => index === 1));
     expect(otherPage.isDestroyed()).toBe(false);
     expect(await observeModelWebAssist('u1', cid, ids[1])).toMatchObject({ ok: false, code: 'unknown_tab' });
     // State pushes must never flash an eleventh tab in this task's strip.
@@ -3044,8 +4079,9 @@ describe('Web Assist controlled connector lifecycle', () => {
         : await addWebAssistTab('u1', renderer, { conversationId: cid });
     expect(await open()).toMatchObject({ ok: true });
     expect(pages[0].isDestroyed()).toBe(false);
-    expect(pages[1].isDestroyed()).toBe(true);
     expect(listModelWebAssistTabs('u1', cid).tabs).toHaveLength(TAB_LIMIT);
+    expect((listModelWebAssistTabs('u1', cid).tabs as Array<{ tab_id: string }>).map(tab => tab.tab_id)).not.toContain(ids[1]);
+    await expectNativePageReleased(pages[1]);
     // With every inactive page edited, opening must fail without losing work.
     for (const page of pages.filter(page => !page.isDestroyed())) {
       page.emit('before-input-event', {}, { type: 'keyDown', key: 'b' });
@@ -3222,54 +4258,64 @@ describe('host-started task browser binding', () => {
     expect(electronMock.owner.contentView.addChildView).toHaveBeenCalled();
   });
 
-  it('reaches page text and elements past the first window, and numbers refs from the offset', async () => {
+  // The fake page writes its element markers before the corpus text, as one
+  // stream, and windows it the way the real script does.
+  const fakeStream = (count: number, text: string) => {
+    let stream = '';
+    for (let index = 0; index < count; index += 1) {
+      stream += `[e${index + 1} input ${JSON.stringify(`Application name ${index + 1}`)} placeholder="Name"]\n`;
+    }
+    return stream + text;
+  };
+  const markerCount = (text: string) => (text.match(/\[e\d+ input "[^"]*" placeholder="Name"\]/g) || []).length;
+
+  it('pages one stream of text and element markers, never splitting a marker, with document-wide refs', async () => {
     // 2026-09-18: the page script capped the joined text at 12000 characters
-    // before slicing 6000 out of it, so nothing past that existed at any price.
+    // before slicing, so nothing past that existed at any price.
     const corpus = `${'A'.repeat(6000)}${'B'.repeat(6000)}${'C'.repeat(1000)}`;
     electronMock.pageText = corpus;
-    electronMock.pageElementCount = 130;
+    electronMock.pageElementCount = 400;
+    const stream = fakeStream(400, corpus);
     try {
       bindWebAssistConversation('u1', 'c-paging', electronMock.renderer);
       const opened = await openModelWebAssist('u1', 'c-paging', { url: 'https://example.com/long' });
       const tabId = String(opened.active_tab_id);
 
       const first = await observeModelWebAssist('u1', 'c-paging', tabId) as any;
-      expect(first.text).toBe('A'.repeat(6000));
-      expect(first).toMatchObject({
-        text_offset: 0, text_total: corpus.length, text_next_offset: 6000, text_truncated: true,
-        element_offset: 0, element_count: 130, element_next_offset: 80, elements_truncated: true,
-      });
-      expect(first.elements).toHaveLength(80);
+      expect(first).toMatchObject({ text_offset: 0, text_total: stream.length, text_truncated: true });
+      expect(first).not.toHaveProperty('elements');
+      expect(first.text.startsWith('[e1 input "Application name 1" placeholder="Name"]\n')).toBe(true);
+      // The window ends before a marker it cannot hold, never inside one.
+      expect(first.text_next_offset).toBe(first.text.length);
+      expect(first.text.length).toBeLessThanOrEqual(12_000);
+      expect((first.text.match(/\[e/g) || []).length).toBe(markerCount(first.text));
 
-      const second = await observeModelWebAssist('u1', 'c-paging', tabId, 'full', { textOffset: 6000 }) as any;
-      expect(second.text).toBe('B'.repeat(6000));
-      expect(second).toMatchObject({ text_offset: 6000, text_next_offset: 12000 });
+      let read = first.text;
+      let offset = first.text_next_offset;
+      let later: any;
+      while (offset != null) {
+        const page = await observeModelWebAssist('u1', 'c-paging', tabId, 'full', { textOffset: offset }) as any;
+        expect(page.text_offset).toBe(offset);
+        expect((page.text.match(/\[e/g) || []).length).toBe(markerCount(page.text));
+        later ||= page;
+        read += page.text;
+        offset = page.text_next_offset;
+      }
+      expect(read).toBe(stream);
+      expect(markerCount(read)).toBe(400);
 
-      const last = await observeModelWebAssist('u1', 'c-paging', tabId, 'full', { textOffset: 12000 }) as any;
-      expect(last.text).toBe('C'.repeat(1000));
-      expect(last.text_truncated).toBe(false);
-      expect(last).not.toHaveProperty('text_next_offset');
-
-      expect(first.elements[0].ref).toBe('e1');
-
-      // Second element page. Refs carry the offset because the stored map is
-      // what `act` resolves against, and page two must not reuse page one's
-      // names for different controls.
-      const tail = await observeModelWebAssist('u1', 'c-paging', tabId, 'full', { elementOffset: 80 }) as any;
-      expect(tail.elements).toHaveLength(50);
-      expect(tail.elements[0].ref).toBe('e81');
-      expect(tail.elements.at(-1).ref).toBe('e130');
-      expect(tail).toMatchObject({ element_offset: 80, element_count: 130, elements_truncated: false });
-      expect(tail).not.toHaveProperty('element_next_offset');
-
-      // A ref only the second page names drives an act.
+      // Refs are numbered across the document, so a ref only a later window
+      // names is that element, and it drives an act with that window's page_id.
+      const laterRef = /\[(e\d+) input/.exec(later.text)![1];
+      expect(Number(laterRef.slice(1))).toBeGreaterThan(markerCount(first.text));
+      const current = await observeModelWebAssist('u1', 'c-paging', tabId, 'full', { textOffset: later.text_offset }) as any;
       expect(await actOnModelWebAssist('u1', 'c-paging', {
-        tabId, pageId: tail.page_id, elementRef: 'e81', action: 'fill', text: 'Orkas',
+        tabId, pageId: current.page_id, elementRef: laterRef, action: 'fill', text: 'Orkas',
       })).toMatchObject({ ok: true });
 
-      // meta reports the sizes without paying for either payload.
+      // meta reports the size without paying for the payload.
       const meta = await observeModelWebAssist('u1', 'c-paging', tabId, 'meta') as any;
-      expect(meta).toMatchObject({ scope: 'meta', text_total: corpus.length, element_count: 130 });
+      expect(meta).toMatchObject({ scope: 'meta', text_total: stream.length });
       expect(meta).not.toHaveProperty('text');
       expect(meta).not.toHaveProperty('elements');
     } finally {
@@ -3278,14 +4324,15 @@ describe('host-started task browser binding', () => {
     }
   });
 
-  // A Chinese page's 6000-character window is about 9K estimated tokens on its
-  // own, so a full observation spilled and the model lost its element refs.
-  it('pages a long Chinese page within the inline limit, keeping the elements and every character', async () => {
+  // A Chinese window costs far more estimated tokens than an English one, so
+  // the budget, not the 12,000-character window, ends most reads.
+  it('pages a long Chinese page within the inline limit, keeping every marker and every character', async () => {
     const words = ['订单', '发货', '退款', '商品', '库存', '价格', '优惠券', '店铺'];
     let corpus = '';
     for (let i = 0; corpus.length < 15_000; i++) corpus += words[i % words.length] + (i % 9 === 0 ? '。' : '，');
     electronMock.pageText = corpus;
     electronMock.pageElementCount = 130;
+    const stream = fakeStream(130, corpus);
     try {
       bindWebAssistConversation('u1', 'c-cjk-paging', electronMock.renderer);
       const opened = await openModelWebAssist('u1', 'c-cjk-paging', { url: 'https://example.com/orders' });
@@ -3296,16 +4343,17 @@ describe('host-started task browser binding', () => {
       while (offset !== undefined) {
         const page = await observeModelWebAssist('u1', 'c-cjk-paging', tabId, 'full', { textOffset: offset }) as any;
         expect(estimateToolResultTokens(JSON.stringify(page))).toBeLessThanOrEqual(10_000);
-        expect(page.elements).toHaveLength(80);
         expect(page.text_offset).toBe(offset);
         expect(page.text.length).toBeGreaterThan(0);
+        expect((page.text.match(/\[e/g) || []).length).toBe(markerCount(page.text));
         read += page.text;
         offset = page.text_next_offset;
         pages += 1;
         expect(pages).toBeLessThan(40);
       }
-      expect(read).toBe(corpus);
-      expect(pages).toBeGreaterThan(Math.ceil(corpus.length / 6000));
+      expect(read).toBe(stream);
+      expect(markerCount(read)).toBe(130);
+      expect(pages).toBeGreaterThan(Math.ceil(stream.length / 12_000));
     } finally {
       electronMock.pageText = 'Create an app';
       electronMock.pageElementCount = 1;
@@ -3754,47 +4802,59 @@ describe('task browser frame inventory', () => {
 // allowance with its element refs instead of spilling to a short preview.
 describe('task browser observation budget', () => {
   const cost = (value: unknown) => estimateToolResultTokens(JSON.stringify(value));
-  const observation = (text: string, elements: Array<Record<string, unknown>>) => ({
+  const observation = (text: string, _unused: unknown[] = []) => ({
     ok: true, tab_id: 'tab', page_id: 'page', title: 'Orders', display_url: 'https://shop.example/orders',
     text, text_offset: 1200, text_total: 50_000, text_truncated: true, text_next_offset: 1200 + text.length,
-    elements, element_offset: 80, element_count: 400, elements_truncated: true, element_next_offset: 80 + elements.length,
     untrusted_content: true, frame_id: 'MAIN', frame_count: 1,
     frames: [{ frame_id: 'MAIN', name: '', display_url: 'https://shop.example/orders' }],
   });
-  const link = (i: number) => ({
-    ref: `e${81 + i}`, tag: 'a', label: `商品 ${i} 新款夏季纯棉短袖`,
-    href: `https://shop.example/item/${i}?spm=${'x'.repeat(120)}`,
-  });
+  const markerFor = (i: number) => `[e${81 + i} link ${JSON.stringify(`商品 ${i} [新款] 夏季纯棉短袖`)} href=https://shop.example/item/${i}?spm=${'x'.repeat(120)}]`;
 
   it('returns an observation that already fits unchanged', () => {
-    const fits = observation('Short page', [link(0)]);
+    const fits = observation(`Short page ${markerFor(0)}`, []);
     expect(fitWebAssistObservation(fits, 10_000)).toBe(fits);
   });
 
-  it('cuts the page text before any element and continues where the text stopped', () => {
-    const text = '订单发货退款商品库存价格'.repeat(500);
-    const full = observation(text, Array.from({ length: 20 }, (_, i) => link(i)));
+  it('cuts the page text at the largest point that fits and continues where it stopped', () => {
+    const text = Array.from({ length: 400 }, (_, i) => `订单发货退款商品库存价格 ${markerFor(i)}`).join('\n');
+    const full = observation(text, []);
     expect(cost(full)).toBeGreaterThan(10_000);
     const fitted = fitWebAssistObservation(full, 10_000) as any;
     expect(cost(fitted)).toBeLessThanOrEqual(10_000);
-    expect(fitted.elements).toEqual(full.elements);
     expect(fitted.text.length).toBeGreaterThan(0);
     expect(text.startsWith(fitted.text)).toBe(true);
     expect(fitted).toMatchObject({ text_offset: 1200, text_truncated: true, text_next_offset: 1200 + fitted.text.length });
   });
 
-  it('cuts elements from the end only when they alone exceed the budget', () => {
-    const full = observation('订单'.repeat(100), Array.from({ length: 80 }, (_, i) => link(i)));
-    const fitted = fitWebAssistObservation(full, 3_000) as any;
-    expect(cost(fitted)).toBeLessThanOrEqual(3_000);
-    expect(fitted.elements.length).toBeGreaterThan(0);
-    expect(fitted.elements.length).toBeLessThan(80);
-    expect(fitted.elements).toEqual(full.elements.slice(0, fitted.elements.length));
-    expect(fitted).toMatchObject({
-      element_offset: 80, elements_truncated: true, element_next_offset: 80 + fitted.elements.length,
-      text_truncated: true, text_next_offset: 1200 + fitted.text.length,
-    });
-    expect(full.text.startsWith(fitted.text)).toBe(true);
+  it('never ends a window inside an element marker, even one holding a bracket', () => {
+    const text = Array.from({ length: 120 }, (_, i) => markerFor(i)).join(' ');
+    for (let budget = 400; budget < 3_000; budget += 37) {
+      const fitted = fitWebAssistObservation(observation(text, []), budget) as any;
+      expect(cost(fitted)).toBeLessThanOrEqual(budget);
+      // Every marker that starts in the window also ends in it.
+      expect((fitted.text.match(/\[e\d/g) || []).length).toBe((fitted.text.match(/\[e\d+ link "[^"]*" href=\S+\]/g) || []).length);
+      expect(text.slice(fitted.text.length).startsWith('[e') || text.slice(fitted.text.length).startsWith(' [e')).toBe(true);
+    }
+  });
+
+  it('moves an inlined frame whole to the next window, counting it as one document character', () => {
+    const block = `\n[frame https://pay.example/checkout frame_id=PAY]\n${'Card details '.repeat(150)}[e900 input "Card number" sensitive]\n[/frame]\n`;
+    const before = 'Checkout summary '.repeat(80);
+    const text = `${before}${block}After the payment form`;
+    const fitted = fitWebAssistObservation(observation(text, []), cost(observation(before + block.slice(0, 200), [])) - 40) as any;
+    expect(fitted.text.endsWith(block)).toBe(false);
+    expect(before.startsWith(fitted.text) || fitted.text === before).toBe(true);
+    expect(fitted.text_next_offset).toBe(1200 + fitted.text.length);
+    // A window that opens with the frame keeps what fits of it and skips the
+    // frame's one document character, so paging always moves on.
+    const opening = fitWebAssistObservation({ ...observation(`${block}After the payment form`, []), text_offset: 1200 + before.length }, 400) as any;
+    expect(opening.text.startsWith('\n[frame https://pay.example/checkout frame_id=PAY]\n')).toBe(true);
+    expect(opening.text).toContain('(frame truncated: observe frame_id=PAY for the rest)\n[/frame]\n');
+    expect(opening.text_next_offset).toBe(1200 + before.length + 1);
+    // After a whole frame the document offset discounts the frame's length.
+    const whole = fitWebAssistObservation(observation(`${block}${'tail '.repeat(4000)}`, []), 2_000) as any;
+    expect(whole.text.startsWith(block)).toBe(true);
+    expect(whole.text_next_offset).toBe(1200 + 1 + (whole.text.length - block.length));
   });
 
   it('never ends a text window inside a surrogate pair', () => {
@@ -3831,7 +4891,8 @@ describe('AI task browser native dialogs', () => {
   };
   const observe = () => observeModelWebAssist('u1', cid);
   const click = (snapshot: any, label: string) => actOnModelWebAssist('u1', cid, {
-    pageId: snapshot.page_id, action: 'click', elementRef: snapshot.elements.find((e: any) => e.label === label)?.ref,
+    pageId: snapshot.page_id, action: 'click',
+    elementRef: new RegExp(`\\[(e\\d+) [^"\\]]*${JSON.stringify(label).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).exec(String(snapshot.text))?.[1],
   });
 
   const requestPermission = (permission = 'screen-wake-lock') => {
@@ -3925,7 +4986,7 @@ describe('AI task browser native dialogs', () => {
       expect(JSON.parse((await screenshotModelWebAssist('u1', cid, {})).content)).toMatchObject(expected);
       const snapshot: any = await observe();
       expect(snapshot).toMatchObject(expected);
-      expect(snapshot.elements.map((e: any) => e.label)).toEqual(['Cancel']);
+      expect(snapshot.text).toBe('[e1 button "Cancel"]');
       expect(await actOnModelWebAssist('u1', cid, { pageId: snapshot.page_id, action: 'press', keys: 'Enter' }))
         .toMatchObject({ ok: false, code: 'user_action_required' });
       expect(cancel).not.toHaveBeenCalled();
@@ -3949,7 +5010,7 @@ describe('AI task browser native dialogs', () => {
     const callback = show('confirm');
     expect(callback).not.toHaveBeenCalled();
     const snapshot = await observe();
-    expect(snapshot).toMatchObject({ ok: true, dialog_type: 'confirm', text: 'Continue?' });
+    expect(snapshot).toMatchObject({ ok: true, dialog_type: 'confirm', text: '[e1 button "OK"]\n[e2 button "Cancel"]\nContinue?' });
     expect(await click(before, 'Application name')).toMatchObject({ ok: false, code: 'stale_page' });
     expect(await click(snapshot, accept ? 'OK' : 'Cancel')).toMatchObject({ ok: true });
     expect(callback).toHaveBeenCalledExactlyOnceWith(accept, '');
@@ -3962,11 +5023,12 @@ describe('AI task browser native dialogs', () => {
     const snapshot: any = await observe();
     expect(snapshot.dialog_type).toBe('prompt');
     expect(JSON.stringify(snapshot)).not.toContain('private-default');
-    const field = snapshot.elements.find((e: any) => e.fillable);
+    const field = /\[(e\d+) input "Prompt" sensitive\]/.exec(snapshot.text)![1];
+    expect(field).toBe('e3');
     const text = '  张三\n😀  ';
-    expect(await actOnModelWebAssist('u1', cid, { pageId: snapshot.page_id, elementRef: field.ref, action: 'fill', text })).toMatchObject({ ok: true });
+    expect(await actOnModelWebAssist('u1', cid, { pageId: snapshot.page_id, elementRef: field, action: 'fill', text })).toMatchObject({ ok: true });
     expect(callback).not.toHaveBeenCalled();
-    expect(await readModelWebAssistValue('u1', cid, { pageId: snapshot.page_id, elementRef: field.ref })).toMatchObject({ ok: false, code: 'sensitive_field' });
+    expect(await readModelWebAssistValue('u1', cid, { pageId: snapshot.page_id, elementRef: field })).toMatchObject({ ok: false, code: 'sensitive_field' });
     expect(await click(snapshot, 'OK')).toMatchObject({ ok: true });
     expect(callback).toHaveBeenCalledExactlyOnceWith(true, text);
   });
@@ -4033,7 +5095,7 @@ describe('AI task browser native dialogs', () => {
     await started;
     const callback = show('confirm', 'Timer confirmation');
     const result: any = await reading;
-    expect(result).toMatchObject({ ok: true, dialog_type: 'confirm', text: 'Timer confirmation' });
+    expect(result).toMatchObject({ ok: true, dialog_type: 'confirm', text: '[e1 button "OK"]\n[e2 button "Cancel"]\nTimer confirmation' });
     release({ ok: true, text: 'Stale underlying page', elements: [] });
     await Promise.resolve();
     expect(callback).not.toHaveBeenCalled();
@@ -4086,10 +5148,110 @@ describe('AI task browser native dialogs', () => {
     beginBrowserTaskRun('u1', cid, 'replacement');
     const fresh: any = await observe();
     expect(fresh).toMatchObject({ dialog_type: 'alert', untrusted_content: true });
-    expect(fresh.elements.map((e: any) => e.label)).toEqual(['OK']);
+    expect(fresh.text).toBe('[e1 button "OK"]\nSomething went wrong. Please try again.');
     expect(await click(fresh, 'OK')).toMatchObject({ ok: true });
     expect(callback).toHaveBeenCalledExactlyOnceWith(true, '');
     finishBrowserTaskRun('u1', cid, 'replacement');
+  });
+
+  const answerDialog = (accepted: boolean, value?: string) => {
+    const state = webAssistState(electronMock.renderer).state;
+    const tab = state.tabs.find(item => item.page_dialog)!;
+    return answerWebAssistDialog(electronMock.renderer, { tabId: tab.tab_id, requestId: tab.page_dialog!.id, accepted, ...(value === undefined ? {} : { value }) });
+  };
+  const handBack = () => expect(handBackWebAssist(electronMock.renderer, webAssistState(electronMock.renderer).state.active_tab_id)).toMatchObject({ ok: true });
+
+  it('tells the model that a person cancelled its confirmation, in the refusal and in the next read only', async () => {
+    setActiveWebAssistConversation(electronMock.renderer, cid);
+    const reply = show('confirm', 'Delete [e9 button "Campaign"]?');
+    const snapshot = await observe();
+    expect(answerDialog(false)).toEqual({ handled: true });
+    expect(reply).toHaveBeenCalledExactlyOnceWith(false, '');
+    const told = { user_answers: [{ dialog_type: 'confirm', answer: 'cancel', message: expect.stringContaining('Campaign') }],
+      untrusted_content: true, user_answers_note: expect.stringContaining('Do not repeat what they cancelled') };
+    const refused: any = await click(snapshot, 'OK');
+    expect(refused).toMatchObject({ ok: false, code: 'user_controlled', ...told });
+    expect(refused.error).toContain('You can observe it now');
+    // Page text cannot pass as a control marker.
+    expect(refused.user_answers[0].message).not.toContain('[e9 button');
+    expect(await waitForModelWebAssist('u1', cid, { condition: 'loaded', timeoutMs: 250 })).toMatchObject({ code: 'user_controlled', ...told });
+    expect(await observe()).toMatchObject({ ok: true, ...told });
+    const later: any = await observe();
+    expect(later.ok).toBe(true);
+    expect(later).not.toHaveProperty('user_answers');
+    expect(later).not.toHaveProperty('user_answers_note');
+    expect(await click(snapshot, 'OK')).not.toHaveProperty('user_answers');
+  });
+
+  it('reports accepted, entered and permission answers without what the person typed, and bounds them', async () => {
+    setActiveWebAssistConversation(electronMock.renderer, cid);
+    show('prompt', 'Coupon code? ' + 'x'.repeat(600), 'private-default');
+    expect(answerDialog(true, 'private-typed')).toEqual({ handled: true });
+    show('confirm', 'Pay now?');
+    expect(answerDialog(true)).toEqual({ handled: true });
+    const read: any = await observe();
+    expect(read.user_answers).toEqual([
+      { dialog_type: 'prompt', answer: 'ok', message: expect.stringMatching(/^Coupon code\? x+$/), message_truncated: true },
+      { dialog_type: 'confirm', answer: 'ok', message: 'Pay now?' },
+    ]);
+    expect(read.user_answers[0].message).toHaveLength(500);
+    // Nothing was declined, so nothing is said against repeating it.
+    expect(read).not.toHaveProperty('user_answers_note');
+    expect(JSON.stringify(read)).not.toContain('private-');
+    handBack();
+    requestPermission('notifications');
+    const tab = webAssistState(electronMock.renderer).state.tabs[0];
+    expect(answerWebAssistPermission(electronMock.renderer, { tabId: tab.tab_id, requestId: tab.permission_request!.id, allowed: false })).toEqual({ handled: true });
+    expect(await observeModelWebAssist('u1', cid, undefined, 'meta')).toMatchObject({ ok: true, user_answers_note: expect.any(String),
+      user_answers: [{ dialog_type: 'permission', answer: 'deny', permission: 'notifications', origin: 'https://example.com' }] });
+    for (let index = 0; index < 6; index += 1) { show('confirm', `Step ${index}?`); answerDialog(index > 0); }
+    const bounded: any = await observe();
+    expect(bounded.user_answers.map((answer: any) => answer.message)).toEqual(['Step 2?', 'Step 3?', 'Step 4?', 'Step 5?']);
+  });
+
+  it('keeps a person\'s answer inside its task turn and never reports the model\'s own', async () => {
+    setActiveWebAssistConversation(electronMock.renderer, cid);
+    // A cancel from an earlier turn must not hold back what they ask for next.
+    show('confirm', 'Delete it?');
+    expect(answerDialog(false)).toEqual({ handled: true });
+    finishBrowserTaskRun('u1', cid, 'dialog-run');
+    show('confirm', 'Between turns?');
+    expect(answerDialog(false)).toEqual({ handled: true });
+    handBack();
+    expect(await observe()).not.toHaveProperty('user_answers');
+    show('confirm', 'Still between turns?');
+    expect(answerDialog(false)).toEqual({ handled: true });
+    beginBrowserTaskRun('u1', cid, 'replacement');
+    handBack();
+    expect(await observe()).not.toHaveProperty('user_answers');
+    show('confirm', 'By the model?');
+    expect(await click(await observe(), 'Cancel')).toMatchObject({ ok: true });
+    expect(await observe()).not.toHaveProperty('user_answers');
+    // The next prompt the page opens carries what they answered to the last.
+    show('confirm', 'First?');
+    expect(answerDialog(false)).toEqual({ handled: true });
+    handBack();
+    show('confirm', 'Second?');
+    const second: any = await observe();
+    expect(second).toMatchObject({ dialog_type: 'confirm', user_answers: [{ answer: 'cancel', message: 'First?' }], user_answers_note: expect.any(String) });
+    expect(await click(second, 'Cancel')).toMatchObject({ ok: true });
+    expect(await observe()).not.toHaveProperty('user_answers');
+    finishBrowserTaskRun('u1', cid, 'replacement');
+  });
+
+  it('reports a cancelled operation when the next read is a site permission', async () => {
+    setActiveWebAssistConversation(electronMock.renderer, cid);
+    show('confirm', 'Delete the campaign?');
+    expect(answerDialog(false)).toEqual({ handled: true });
+    handBack();
+    const permission = requestPermission();
+    const next: any = await observe();
+    expect(next).toMatchObject({ ok: true, dialog_type: 'permission',
+      user_answers: [{ dialog_type: 'confirm', answer: 'cancel', message: 'Delete the campaign?' }],
+      user_answers_note: expect.any(String), untrusted_content: true });
+    expect(await click(next, 'Deny')).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(permission).toHaveBeenCalledExactlyOnceWith(false));
+    expect(await observe()).not.toHaveProperty('user_answers');
   });
 
   it('accepts one human answer only from the owning selected tab, and keeps prompt values out of model output', async () => {
@@ -4133,7 +5295,7 @@ describe('task browser observation failure causes', () => {
       let injected = 0;
       const original = electronMock.page.executeJavaScriptInIsolatedWorld.bind(electronMock.page);
       vi.spyOn(electronMock.page, 'executeJavaScriptInIsolatedWorld').mockImplementation(async (...args: any[]) => {
-        if (String(args[1]?.[0]?.code).includes('elements_truncated:')) { injected++; throw error; }
+        if (String(args[1]?.[0]?.code).includes('ref_end:')) { injected++; throw error; }
         return original(...args);
       });
       const result = await observeModelWebAssist('u1', cid, opened.active_tab_id);

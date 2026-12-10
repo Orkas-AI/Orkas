@@ -12,6 +12,8 @@ import { armWebAssistMediaCapture } from './web_assist_media_capture';
  */
 
 import { displayBrowserUrl } from './web_assist_url';
+import { forgetLocalPages, grantLocalPage, localPageFilePath, localPageUrl, localPageUrlInGrant, serveLocalPage } from './web_assist_local_page';
+import { LOCAL_PAGE_SCHEME } from '../util/local-page-scheme';
 import { createHash } from 'node:crypto';
 import { webAssistVisualStampScript, buildWebAssistPointScript, type WebAssistVisualStamp } from './web_assist_visual';
 import * as fs from 'node:fs';
@@ -19,6 +21,8 @@ import * as path from 'node:path';
 
 import {
   BrowserWindow,
+  clipboard,
+  Menu,
   session,
   shell,
   WebContentsView,
@@ -31,7 +35,11 @@ import {
 
 import { userWebAssistProfileDir } from '../paths';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
-import { recordGeneratedAttachment, deleteAttachment } from './chat_attachments';
+import { recordGeneratedAttachment, deleteAttachment, uploadAttachment, type AttachmentInfo } from './chat_attachments';
+import {
+  sanitizeWebAssistPick, webAssistPickHighlightSvg, webAssistPickPollScript, webAssistPickStartScript, webAssistPickStopScript,
+  WEB_ASSIST_PICK_POLL_MS, WEB_ASSIST_PICK_TIMEOUT_MS, type WebAssistPick,
+} from './web_assist_annotate';
 import { genId12, safeId } from '../storage';
 import { createLogger } from '../logger';
 import { logErrorRef } from '../util/log-redact';
@@ -39,15 +47,27 @@ import { DEFAULT_INLINE_RESULT_TOKENS, estimateToolResultTokens } from '../util/
 import { encodeImage, imageMetadata } from '../util/sharp-runtime';
 import { prepareBrowserProxy } from '../util/browser-proxy';
 import { OperationTimeoutError, withOperationTimeout } from '../util/operation-timeout';
-import { dispatchWebAssistPointer, dispatchWebAssistKeys, wakeWebAssistRendering } from './web_assist_input';
+import { dispatchWebAssistPointer, dispatchWebAssistKeys, isWebAssistKeyEventPending, wakeWebAssistRendering } from './web_assist_input';
 import { attachWebAssistDialogs, configureWebAssistDialogs, webAssistDialogs, interruptOnWebAssistDialog, WebAssistDialogOpenedError } from './web_assist_dialogs';
 import { attachWebAssistViewport, configureWebAssistViewport, setWebAssistViewport } from './web_assist_viewport';
+import {
+  isPageSizePreset, pageLayout, pageSizeName, pageViewBounds, pageZoomShortcut, stepPageSize,
+  type PageSize,
+} from './web_assist_page_size';
+import { attachWebAssistPageErrors, configureWebAssistPageErrorRequests, takeWebAssistPageErrors } from './web_assist_page_errors';
+import { noteWebAssistRequestStart, webAssistNetworkActivity } from './web_assist_network_activity';
 import { watchWebAssistUserActivity, WEB_ASSIST_USER_IDLE_MS } from './web_assist_activity';
-import { prepareWebAssistSession } from './web_assist_session';
 import { prepareWebAssistCache } from './web_assist_cache';
 import { attachWebAssistPasskeys, cancelWebAssistPasskey, webAssistPasskeyRequest, cancelModelWebAssistPasskey } from './web_assist_passkey';
 import { configurePasskeyTransportSession } from './web_assist_passkey_transport';
 import { logWebAssistFailure } from './web_assist_diagnostics';
+import { getChatLinkBrowser } from './config';
+import { t } from '../i18n';
+import { webAssistContextMenuItems, webAssistShortcut, type WebAssistMenuItem } from './web_assist_shortcuts';
+import {
+  clearWebAssistHistory, deleteWebAssistHistory, listWebAssistHistory, recordWebAssistVisit, suggestWebAssistHistory, titleWebAssistVisit,
+} from './web_assist_history';
+import { forgetWebAssistSessionCookies, prepareWebAssistSession } from './web_assist_session';
 import { registerUserSwitchHook } from './user-switch-hooks';
 import {
   registerBrowserTab, forgetBrowserTab, retainBrowserTab, browserTaskRunId, watchBrowserTaskRun,
@@ -57,18 +77,30 @@ import { hardenedWebPreferences, safeExternalHttpUrl } from '../util/window-secu
 import { getWindowHiddenSince } from '../util/window-presentation';
 import {
   buildWebAssistActionScript,
+  describeWebAssistCover,
+  buildWebAssistElementGoneScript,
   buildWebAssistTextConditionScript,
+  fitWebAssistObservation,
+  WEB_ASSIST_DOM_ACTIVITY_SCRIPT,
+  neutralizeWebAssistMarkers,
   sanitizeWebAssistObservation,
   webAssistObserveScript,
+  WEB_ASSIST_FRAME_INLINE_WINDOW,
   type WebAssistObserveWindow,
   type WebAssistPageAction,
+  type WebAssistPageScope,
+  type WebAssistRawElement,
+  type WebAssistRawObservation,
   type WebAssistStoredElementRef,
 } from './web_assist_page';
 
 import { webAssistEvaluate, webAssistFrames, webAssistRootPointer, webAssistPointPointer, setWebAssistInputFiles,
   attachWebAssistFileChoosers, refreshWebAssistFileChoosers, webAssistFileChooser, clearWebAssistFileChooser,
-  configureWebAssistFilePickers, takeWebAssistFilePickerNotice, cancelWebAssistFileChooser } from './web_assist_protocol';
-import { configureWebAssistPermissions, resetWebAssistSitePermissions, webAssistPermissionRequest, respondWebAssistPermission, respondModelWebAssistPermission, webAssistNativeSelection, cancelWebAssistNativeSelection, type WebAssistPermissionRequest } from './web_assist_permissions';
+  configureWebAssistFilePickers, takeWebAssistFilePickerNotice, cancelWebAssistFileChooser,
+  webAssistFrameOwnerIdentities, type WebAssistFrame } from './web_assist_protocol';
+
+export { fitWebAssistObservation } from './web_assist_page';
+import { configureWebAssistPermissions, resetWebAssistSitePermissions, webAssistSitePermissionChoices, resetWebAssistOriginPermissions, webAssistPermissionRequest, respondWebAssistPermission, respondModelWebAssistPermission, webAssistNativeSelection, cancelWebAssistNativeSelection, type WebAssistPermissionRequest } from './web_assist_permissions';
 import type { ToolResult } from '#core-agent';
 const log = createLogger('web-assist');
 function webAssistPageOrigin(url: string): string {
@@ -89,8 +121,6 @@ export const MAX_TABS_PER_CONVERSATION = 30;
 const IDLE_PAGE_TIMEOUT_MS = 10 * 60_000;
 const IDLE_PAGE_SCAN_MS = 30_000;
 const MIN_VIEW_EDGE = 80;
-/** 1280 is the common floor for a site's desktop breakpoint. */
-const DESKTOP_VIEWPORT_WIDTH = 1280;
 const WEB_ASSIST_SEARCH_URL = 'https://www.bing.com/search';
 
 export interface WebAssistSnapshot {
@@ -156,6 +186,8 @@ interface WebAssistObservationState {
   refs: Map<string, WebAssistStoredElementRef>;
   hrefs: Set<string>;
   frameId?: string;
+  /** The read was of the top-level document, whose refs no other frame can change. */
+  mainFrame?: boolean;
   visual?: WebAssistVisualStamp & { pageId: string };
 }
 
@@ -200,6 +232,17 @@ const downloadLedgers = new Map<string, WebAssistDownloadEntry[]>();
 const downloadPaths = new WeakMap<WebAssistDownloadEntry, string>();
 const navigationLedgers = new Map<string, WebAssistNavigationEntry[]>();
 
+/** A person's own answer to a page dialog or site permission. Never the text
+ *  they entered in a prompt. */
+interface WebAssistUserAnswer {
+  dialog_type: 'alert' | 'confirm' | 'prompt' | 'permission';
+  answer: 'ok' | 'cancel' | 'allow' | 'deny';
+  message?: string;
+  message_truncated?: true;
+  origin?: string;
+  permission?: string;
+}
+
 interface WebAssistTabRecord {
   id: string;
   lifetime: BrowserTabLifetime;
@@ -211,19 +254,24 @@ interface WebAssistTabRecord {
   bounds?: Rectangle;
   pendingBounds?: Rectangle;
   boundsUpdate?: ReturnType<typeof setImmediate>;
-  /** Drawer width the current emulation was computed for. */
-  virtualViewportWidth?: number;
-  virtualViewportHeight?: number;
+  /** Panel size and page size the current zoom was computed for. */
+  viewportKey?: string;
   viewportUpdate?: Promise<void>;
+  /** User or AI page size; absent means the desktop layout fitted to the panel. */
+  pageSize?: PageSize;
   lastUsedAt: number;
   activeOperations: number;
   userControlled?: boolean;
   modelControlRunId?: string;
   userActivity?: ReturnType<typeof watchWebAssistUserActivity>;
+  /** Page prompts a person answered; `current` while the same task turn runs. */
+  userAnswers?: Array<{ current: () => boolean; fact: WebAssistUserAnswer }>;
   controlRevision?: number;
   /** Host-only wait evidence version, including same-URL reloads. */
   navigationRevision?: number;
   inputBusy?: boolean;
+  /** A model act batch runs on this page; other model input waits for it. */
+  batchBusy?: boolean;
   edited: boolean;
   replayable: boolean;
   relatedTabs: Set<string>;
@@ -262,14 +310,30 @@ interface WebAssistConversationBinding {
 
 let nextOverlayEpoch = 0;
 const records = new Map<number, WebAssistRecord>();
+// macOS Chromium can still consume a SharedImage after its child view has
+// been detached. Keep only the native resource alive for one bounded grace
+// period; the tab and its authority are already gone.
+const NATIVE_VIEW_CLOSE_GRACE_MS = 100;
+const retiredViews = new Map<number, { owner: BrowserWindow; userId: string; close: () => void }>();
+const retiredOwners = new WeakMap<BrowserWindow, { ids: Set<number>; closed: () => void }>();
+
+function drainRetiredViews(matches: (entry: { owner: BrowserWindow; userId: string }) => boolean): void {
+  for (const entry of [...retiredViews.values()]) if (matches(entry)) entry.close();
+}
 const configuredSessions = new WeakMap<Session, ReturnType<typeof prepareBrowserProxy>>();
 const conversationBindings = new Map<string, WebAssistConversationBinding>();
 const boundSenders = new WeakSet<object>();
 const activeConversationBySender = new WeakMap<object, string>();
 
-/** Web Assist accepts credential-free HTTP(S) destinations only. */
+/** Web Assist opens credential-free HTTP(S) destinations only. */
 export function safeWebAssistUrl(raw: unknown): string | null {
   return safeExternalHttpUrl(raw);
+}
+
+/** What a tab may show: an HTTP(S) page, or a local page the user opened
+ * (`openWebAssistLocalPage`). Opening and model navigation stay HTTP(S). */
+function webAssistPageUrl(raw: unknown): string | null {
+  return safeWebAssistUrl(raw) || localPageUrl(raw);
 }
 
 function directWebAssistAddress(value: string): string | null {
@@ -419,6 +483,9 @@ export function forgetWebAssistDownloads(userId: string, conversationId: string)
 
 export function displayUrl(raw: unknown): string {
   if (raw === 'about:blank') return 'about:blank';
+  // A local page reads as its file, which is also what the Agent edits.
+  const local = localPageFilePath(raw);
+  if (local) return local;
   const safe = safeWebAssistUrl(raw);
   if (!safe) return '';
   return displayBrowserUrl(safe);
@@ -453,54 +520,9 @@ export function webAssistFrameInventory(
   };
 }
 
-/** Size a full observation the way read_files sizes a page: the result the
- *  model receives stays within `budget` estimated tokens. Everything except
- *  the page text is kept first and the text gets what remains, cut at a UTF-16
- *  offset the caller continues from with `text_offset`. Elements are cut from
- *  the end, with `element_next_offset`, only when they alone do not fit. */
-export function fitWebAssistObservation(
-  result: Record<string, unknown>,
-  budget: number,
-): Record<string, unknown> {
-  const limit = Math.max(0, Math.floor(budget));
-  const cost = (value: Record<string, unknown>) => estimateToolResultTokens(JSON.stringify(value));
-  if (cost(result) <= limit) return result;
-  const text = typeof result.text === 'string' ? result.text : '';
-  const textOffset = Number(result.text_offset) || 0;
-  const elements = Array.isArray(result.elements) ? result.elements : [];
-  const elementOffset = Number(result.element_offset) || 0;
-  const withElements = (count: number): Record<string, unknown> => count >= elements.length
-    ? result
-    : { ...result, elements: elements.slice(0, count), elements_truncated: true, element_next_offset: elementOffset + count };
-  const withText = (base: Record<string, unknown>, end: number): Record<string, unknown> => end >= text.length
-    ? base
-    : { ...base, text: text.slice(0, end), text_truncated: true, text_next_offset: textOffset + end };
-  /** Largest n in [0, high] that fits; 0 is the floor even when it does not. */
-  const largest = (high: number, fits: (n: number) => boolean): number => {
-    let low = 0;
-    while (low < high) {
-      const mid = Math.ceil((low + high) / 2);
-      if (fits(mid)) low = mid;
-      else high = mid - 1;
-    }
-    return low;
-  };
-  const count = cost(withText(result, 0)) <= limit
-    ? elements.length
-    : largest(elements.length, n => cost(withText(withElements(n), 0)) <= limit);
-  const base = withElements(count);
-  let end = largest(text.length, n => cost(withText(base, n)) <= limit);
-  // Never leave half of a surrogate pair at the end of the window.
-  if (end > 0 && end < text.length) {
-    const code = text.charCodeAt(end - 1);
-    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
-  }
-  return withText(base, end);
-}
-
 function frameDisplayUrl(raw: string): string {
   const shown = displayUrl(raw);
-  if (!shown || shown === 'about:blank') return shown;
+  if (!shown || shown === 'about:blank' || localPageFilePath(raw)) return shown;
   try {
     const url = new URL(shown);
     return `${url.origin}${url.pathname}`;
@@ -568,6 +590,9 @@ function configureSession(userId: string, ses: Session): ReturnType<typeof prepa
   if (existing) return existing;
   const proxy = prepareBrowserProxy(ses);
   configureWebAssistViewport();
+  configureWebAssistPageErrorRequests(ses);
+  // Local pages this account opened; other sessions and accounts never resolve them.
+  ses.protocol.handle(LOCAL_PAGE_SCHEME, request => serveLocalPage(userId, request));
   ses.registerPreloadScript({ id: 'orkas-browser-activity', type: 'frame',
     filePath: path.join(__dirname, 'web_assist_activity_preload.js') });
   configureWebAssistDialogs();
@@ -600,6 +625,8 @@ function configureSession(userId: string, ses: Session): ReturnType<typeof prepa
     }
   });
   ses.webRequest.onBeforeRequest((details, callback) => {
+    if (retiredViews.has(details.webContentsId)) { callback({ cancel: true }); return; }
+    noteWebAssistRequestStart(details);
     if (details.resourceType === 'mainFrame') {
       for (const record of records.values()) for (const tab of record.tabs.values()) {
         if (tab.view?.webContents.id === details.webContentsId) {
@@ -608,7 +635,7 @@ function configureSession(userId: string, ses: Session): ReturnType<typeof prepa
       }
     }
     // Includes native child windows and subresources, not only loadURL callers.
-    void ready.then(ready => callback({ cancel: !ready }));
+    void ready.then(ready => callback({ cancel: !ready || retiredViews.has(details.webContentsId) }));
   });
   // A download cannot be held for an approval dialog. Measured 2026-09-18: a
   // 2.5 MB streamed body does stay at received=0 under `pause()`, but a 256 KB
@@ -618,6 +645,7 @@ function configureSession(userId: string, ses: Session): ReturnType<typeof prepa
   // preventDefault *without* setSavePath: setting a path and cancelling later
   // still leaves a partial file on disk.
   ses.on('will-download', (event, item, webContents) => {
+    if (retiredViews.has(webContents.id)) { event.preventDefault(); return; }
     const claim = downloadClaims.get(webContents.id);
     if (claim && (item.getURLChain()[0] ?? item.getURL()) === claim.url) {
       downloadClaims.delete(webContents.id);
@@ -746,7 +774,36 @@ function tabSnapshot(tab: WebAssistTabRecord): WebAssistTabSnapshot {
     ...(tab.userControlled ? { user_controlled: true } : {}),
     ...(tab.assistantAction ? { assistant_action: tab.assistantAction } : {}),
     ...(tab.errorCode ? { error_code: tab.errorCode } : {}),
+    ...pageSizeSnapshot(tab),
   };
+}
+
+/** Shown in browser chrome only when the page is not the fitted desktop layout. */
+function pageSizeSnapshot(tab: WebAssistTabRecord): { page_size?: string; page_zoom?: number; page_viewport?: [number, number] } {
+  if (!tab.pageSize || tab.pageSize.mode === 'auto') return {};
+  const panel = tab.bounds || tab.view?.getBounds();
+  if (!panel) return { page_size: pageSizeName(tab.pageSize) };
+  const layout = pageLayout(tab.pageSize, panel);
+  return { page_size: pageSizeName(tab.pageSize), page_zoom: Math.round(layout.zoom * 100), page_viewport: layout.viewport };
+}
+
+/** Callers read a non-default layout; its CSS size is a fact they cannot see otherwise. */
+function pageViewportFact(tab: WebAssistTabRecord): { viewport?: [number, number] } {
+  if (!tab.pageSize || tab.pageSize.mode === 'auto') return {};
+  const panel = tab.bounds || tab.view?.getBounds();
+  return panel ? { viewport: pageLayout(tab.pageSize, panel).viewport } : {};
+}
+
+/** Apply a page size to a tab: retire its observation and re-lay it out if shown. */
+function changePageSize(record: WebAssistRecord, tab: WebAssistTabRecord, next: PageSize): void {
+  tab.pageSize = next.mode === 'auto' ? undefined : next;
+  tab.viewportKey = undefined;
+  invalidateObservation(tab);
+  if (tab.view && !tab.view.webContents.isDestroyed()) {
+    if (tab.bounds) tab.view.setBounds(pageViewBounds(tab.pageSize, tab.bounds));
+    void applyDesktopViewport(tab);
+  }
+  emit(record);
 }
 
 function activeTab(record: WebAssistRecord): WebAssistTabRecord | null {
@@ -810,7 +867,7 @@ function rendererSnapshot(record: WebAssistRecord): WebAssistSnapshot {
       const dialog = webAssistDialogs(contents)?.pending();
       return {
         ...tab,
-        address_url: rawUrl === 'about:blank' ? rawUrl : safeWebAssistUrl(rawUrl) || '',
+        address_url: rawUrl === 'about:blank' ? rawUrl : safeWebAssistUrl(rawUrl) || localPageFilePath(rawUrl) || '',
         ...(permission ? { permission_request: permission } : {}),
         ...(dialog ? { page_dialog: { id: dialog.id, type: dialog.info.dialogType,
           message: dialog.info.messageText.slice(0, 6000),
@@ -857,7 +914,82 @@ function emitClosed(record: WebAssistRecord, modelClosedConversationId?: string)
   }
 }
 
-function closeRecord(record: WebAssistRecord, notifyRenderer = false, modelClosedConversationId?: string): void {
+/** Read live authority before removing the tab from its logical registry. */
+function canDeferNativeClose(record: WebAssistRecord, tab: WebAssistTabRecord): boolean {
+  if (process.platform !== 'darwin' || record.owner.isDestroyed()) return false;
+  const contents = tab.view?.webContents;
+  const dialogs = webAssistDialogs(contents);
+  return Boolean(contents && !contents.isDestroyed() && dialogs && !tab.activeOperations
+    && !tab.inputBusy && !tab.batchBusy && !tab.userControlled && !tab.suspended
+    && !tab.authorizationPopups.size && !dialogs.pending() && !webAssistPermissionRequest(contents)
+    && !webAssistNativeSelection(contents) && !webAssistPasskeyRequest(contents)
+    && !webAssistFileChooser(contents) && !downloadClaims.has(contents.id));
+}
+
+function closeTabView(record: WebAssistRecord, tab: WebAssistTabRecord, defer: boolean): void {
+  const view = tab.view;
+  const contents = view?.webContents;
+  const close = () => {
+    try {
+      if (contents && !contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+    } catch (error) {
+      log.warn('native page cleanup failed', { error: logErrorRef(error) });
+    }
+  };
+  const dialogs = webAssistDialogs(contents);
+  // If hiding or detachment fails, do not leave a live unowned native page.
+  try { setTabVisible(tab, false); } catch { defer = false; }
+  try { if (view) record.owner.contentView.removeChildView(view); } catch { defer = false; }
+  // A late event or in-flight operation must no longer see this native view
+  // as its page, even during the compositor-only grace period.
+  tab.view = undefined;
+  invalidateObservation(tab);
+  if (!defer || !contents || !dialogs) { close(); return; }
+
+  const id = contents.id;
+  const owner = record.owner;
+  let group = retiredOwners.get(owner);
+  if (!group) {
+    group = { ids: new Set(), closed: () => drainRetiredViews(entry => entry.owner === owner) };
+    retiredOwners.set(owner, group);
+    owner.once('closed', group.closed);
+  }
+  group.ids.add(id);
+  const ownerGroup = group;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let complete = false;
+  const cleanup = () => {
+    if (complete) return;
+    complete = true;
+    clearTimeout(timer);
+    contents.removeListener('destroyed', cleanup);
+    retiredViews.delete(id);
+    ownerGroup.ids.delete(id);
+    if (!ownerGroup.ids.size) {
+      owner.removeListener('closed', ownerGroup.closed);
+      retiredOwners.delete(owner);
+    }
+  };
+  const finish = () => { if (!complete) { close(); cleanup(); } };
+  retiredViews.set(id, { owner, userId: record.ownerUserId, close: finish });
+  try {
+    dialogs.retire();
+    contents.stop();
+    contents.setAudioMuted(true);
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    timer = setTimeout(finish, NATIVE_VIEW_CLOSE_GRACE_MS);
+    timer.unref?.();
+    contents.once('destroyed', cleanup);
+  } catch {
+    // No grace period if the native page cannot be retired safely.
+    finish();
+  }
+}
+
+function closeRecord(record: WebAssistRecord, notifyRenderer = false, modelClosedConversationId?: string, immediate = false): void {
+  // Active input, pending native decisions and security-sensitive shutdown
+  // retain immediate physical cancellation.
+  const deferred = new Set(immediate ? [] : [...record.tabs.values()].filter(tab => canDeferNativeClose(record, tab)));
   clearInterval(record.idleTimer);
   records.delete(record.owner.id);
   record.owner.removeListener('closed', record.ownerClosed);
@@ -872,11 +1004,7 @@ function closeRecord(record: WebAssistRecord, notifyRenderer = false, modelClose
     clearDeferredWebAssistBounds(tab);
     tab.userActivity?.dispose();
     forgetBrowserTab(record.ownerUserId, tab.conversationId, tab.id);
-    try { setTabVisible(tab, false); } catch { /* best effort */ }
-    try { record.owner.contentView.removeChildView(tab.view); } catch { /* best effort */ }
-    try {
-      if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.close({ waitForBeforeUnload: false });
-    } catch { /* best effort */ }
+    closeTabView(record, tab, deferred.has(tab));
   }
   record.tabs.clear();
   record.activeTabId = '';
@@ -893,9 +1021,34 @@ function invalidateObservation(tab: WebAssistTabRecord): void {
   tab.observation = undefined;
 }
 
-function userControlResult(): Record<string, unknown> & { ok: false; code: string; error: string } {
+function userControlResult(tab: WebAssistTabRecord): Record<string, unknown> & { ok: false; code: string; error: string } {
   return { ok: false, code: 'user_controlled', retry_after_ms: WEB_ASSIST_USER_IDLE_MS,
-    error: `User input temporarily paused this page. Control resumes after ${WEB_ASSIST_USER_IDLE_MS / 1000} seconds without input once held input ends. Wait, then observe the page before continuing.` };
+    error: `User input temporarily paused actions on this page. You can observe it now; acting works again ${WEB_ASSIST_USER_IDLE_MS / 1000} seconds after their last input once held input ends.`,
+    ...userAnswerFacts(tab) };
+}
+
+const MAX_USER_ANSWERS = 4;
+
+/** Remember a person's answer for the running task turn, so the model does not
+ *  take their decision for a prompt that went away and ask it again. A later
+ *  turn starts from what they ask for then. */
+function noteUserAnswer(record: WebAssistRecord, tab: WebAssistTabRecord, fact: WebAssistUserAnswer): void {
+  const uid = record.ownerUserId;
+  const cid = tab.conversationId;
+  const runId = browserTaskRunId(uid, cid);
+  if (!runId) return;
+  const current = () => browserTaskRunId(uid, cid) === runId;
+  tab.userAnswers = [...(tab.userAnswers || []), { current, fact }].slice(-MAX_USER_ANSWERS);
+}
+
+/** What a person answered. A refusal repeats it; the next read (`take`) ends it. */
+function userAnswerFacts(tab: WebAssistTabRecord, take = false): Record<string, unknown> {
+  const answers = (tab.userAnswers || []).filter(answer => answer.current()).map(answer => answer.fact);
+  if (take) tab.userAnswers = undefined;
+  if (!answers.length) return {};
+  return { user_answers: answers, untrusted_content: true,
+    ...(answers.some(answer => answer.answer === 'cancel' || answer.answer === 'deny')
+      ? { user_answers_note: 'The user answered these prompts in the browser. Do not repeat what they cancelled or denied, or answer it for them, unless they ask again; tell them it was not done.' } : {}) };
 }
 
 function takePageControl(record: WebAssistRecord, tab: WebAssistTabRecord, controlled: boolean): void {
@@ -986,20 +1139,16 @@ function applyDesktopViewport(tab: WebAssistTabRecord): Promise<void> {
   if (!contents || contents.isDestroyed()) return Promise.resolve();
   const width = Math.round(Number(tab.bounds?.width) || 0);
   const height = Math.round(Number(tab.bounds?.height) || 0);
-  if (tab.virtualViewportWidth === width && tab.virtualViewportHeight === height) return tab.viewportUpdate || Promise.resolve();
-  const actualWidth = width || tab.view!.getBounds().width;
-  const scale = Math.min(1, actualWidth / DESKTOP_VIEWPORT_WIDTH);
-  const update = setWebAssistViewport(contents, scale);
+  const key = JSON.stringify([width, height, tab.pageSize || null]);
+  if (tab.viewportKey === key) return tab.viewportUpdate || Promise.resolve();
+  const panel = width && height ? { width, height } : tab.view!.getBounds();
+  const update = setWebAssistViewport(contents, pageLayout(tab.pageSize, panel).zoom);
   const previous = tab.viewportUpdate;
   tab.viewportUpdate = update;
-  tab.virtualViewportWidth = width;
-  tab.virtualViewportHeight = height;
+  tab.viewportKey = key;
   if (previous !== update) void update.catch(error => {
     if (tab.view?.webContents !== contents || contents.isDestroyed()) return;
-    if (tab.viewportUpdate === update) {
-      tab.virtualViewportWidth = undefined;
-      tab.virtualViewportHeight = undefined;
-    }
+    if (tab.viewportUpdate === update) tab.viewportKey = undefined;
     log.warn('desktop viewport emulation failed', { error: logErrorRef(error) });
   });
   return update;
@@ -1052,7 +1201,7 @@ export async function reclaimIdleWebAssistPages(now = Date.now(), ownerId?: numb
     if ((ownerId !== undefined && record.owner.id !== ownerId) || tab.idleCheckInFlight || !canUnloadTab(record, tab, now)) continue;
     const view = tab.view;
     const touchedAt = tab.lastUsedAt;
-    const url = safeWebAssistUrl(view.webContents.getURL());
+    const url = webAssistPageUrl(view.webContents.getURL());
     if (!url) continue; // Empty/document-written contexts cannot be replayed.
     tab.idleCheckInFlight = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -1065,7 +1214,7 @@ export async function reclaimIdleWebAssistPages(now = Date.now(), ownerId?: numb
           || view.webContents.getURL() !== url || !canUnloadTab(record, tab, now)) continue;
       const history = view.webContents.navigationHistory;
       const entries = history.getAllEntries().map(entry => ({ url: entry.url, title: safeLabel(entry.title) }));
-      if (entries.length > 100 || entries.some(entry => !safeWebAssistUrl(entry.url))) continue;
+      if (entries.length > 100 || entries.some(entry => !webAssistPageUrl(entry.url))) continue;
       const saved = { url, title: safeLabel(view.webContents.getTitle()), entries, index: history.getActiveIndex() };
       // Respect the page's beforeunload veto. Do not force-close unsaved work.
       const veto = () => {
@@ -1459,6 +1608,7 @@ async function withAssistantAction<T>(
 ): Promise<T> {
   tab.activeOperations += 1;
   tab.lastUsedAt = Date.now();
+  const outer = tab.assistantAction;
   // Connector and generic browser work share the same selected tab and UI
   // activity signal. The renderer owns whether to reveal or keep it hidden.
   if (!tab.userControlled && activeConversationBySender.get(record.owner.webContents as unknown as object) === tab.conversationId) {
@@ -1474,7 +1624,8 @@ async function withAssistantAction<T>(
   } finally {
     tab.activeOperations -= 1;
     tab.lastUsedAt = Date.now();
-    tab.assistantAction = undefined;
+    // An operation inside another gives its status back; the last one clears it.
+    tab.assistantAction = tab.activeOperations > 0 ? outer : undefined;
     emit(record);
   }
 }
@@ -1568,7 +1719,7 @@ function createRecord(owner: BrowserWindow, userId: string): WebAssistRecord {
     overlayRevision: -1,
     overlayEpoch: ++nextOverlayEpoch,
   };
-  record.ownerClosed = () => closeRecord(record);
+  record.ownerClosed = () => closeRecord(record, false, undefined, true);
   owner.once('closed', record.ownerClosed);
   record.ownerNavigation = (_event, _url, isSameDocument, isMainFrame) => {
     if (!isMainFrame || isSameDocument) return;
@@ -1590,6 +1741,7 @@ function createRecord(owner: BrowserWindow, userId: string): WebAssistRecord {
 
 function removeTab(record: WebAssistRecord, tab: WebAssistTabRecord, notifyRenderer = true, modelInitiated = false): void {
   if (record.tabs.get(tab.id) !== tab) return;
+  const defer = canDeferNativeClose(record, tab);
   cancelWebAssistPasskey(tab.view?.webContents);
   for (const popup of tab.authorizationPopups) {
     cancelWebAssistPasskey(popup);
@@ -1598,18 +1750,16 @@ function removeTab(record: WebAssistRecord, tab: WebAssistTabRecord, notifyRende
   clearDeferredWebAssistBounds(tab);
   tab.userActivity?.dispose();
   forgetBrowserTab(record.ownerUserId, tab.conversationId, tab.id);
+  const siblings = [...record.tabs.values()].filter(candidate => candidate.conversationId === tab.conversationId);
+  const position = siblings.indexOf(tab);
   record.tabs.delete(tab.id);
   for (const candidate of record.tabs.values()) candidate.relatedTabs.delete(tab.id);
-  try { setTabVisible(tab, false); } catch { /* best effort */ }
-  try { record.owner.contentView.removeChildView(tab.view); } catch { /* best effort */ }
-  try {
-    if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.close({ waitForBeforeUnload: false });
-  } catch { /* best effort */ }
+  closeTabView(record, tab, defer);
   if (record.activeTabId === tab.id) {
-    const sameConversation = [...record.tabs.values()].find((candidate) => (
-      candidate.conversationId === tab.conversationId
-    ));
-    record.activeTabId = sameConversation?.id || activeTab(record)?.id || '';
+    // The tab that takes the closed one's place, as in other browsers: the
+    // next one, or the previous one when it was the last.
+    const neighbor = siblings[position + 1] || siblings[position - 1];
+    record.activeTabId = neighbor?.id || activeTab(record)?.id || '';
   }
   const modelClosedConversationId = modelInitiated
     && ![...record.tabs.values()].some(candidate => candidate.conversationId === tab.conversationId)
@@ -1684,7 +1834,7 @@ function mountTab(
   try {
     view.setBackgroundColor('#ffffff');
     view.setVisible(false);
-    view.setBounds(tab.bounds || { x: 0, y: 0, width: 800, height: 600 });
+    view.setBounds(pageViewBounds(tab.pageSize, tab.bounds || { x: 0, y: 0, width: 800, height: 600 }));
     record.owner.contentView.addChildView(view);
   } catch (error) {
     try {
@@ -1693,8 +1843,7 @@ function mountTab(
     throw error;
   }
   tab.view = view;
-  tab.virtualViewportWidth = undefined;
-  tab.virtualViewportHeight = undefined;
+  tab.viewportKey = undefined;
   tab.viewportUpdate = undefined;
 
   const contents = view.webContents;
@@ -1712,17 +1861,52 @@ function mountTab(
     invalidateObservation(tab);
     // Auto-acknowledged alert bursts only update the bounded model receipt;
     // they do not produce one full renderer snapshot per message.
-    if (pendingChanged) emit(record);
+    if (pendingChanged && tab.view === view && records.get(record.owner.id) === record && record.tabs.get(tab.id) === tab) emit(record);
   }, () => Boolean(authority()));
   attachWebAssistFileChoosers(contents, authority, () => invalidateObservation(tab));
   const stopWatching = watchBrowserTaskRun(record.ownerUserId, conversationId, () => {
+    if (tab.view !== view || records.get(record.owner.id) !== record || record.tabs.get(tab.id) !== tab) return;
     invalidateObservation(tab); emit(record);
     void refreshWebAssistFileChoosers(contents).catch(error => {
       log.warn('file chooser control update failed', { error: logErrorRef(error) });
     });
   });
   contents.once('destroyed', stopWatching);
-  attachWebAssistViewport(contents, Math.min(1, view.getBounds().width / DESKTOP_VIEWPORT_WIDTH));
+  attachWebAssistViewport(contents, pageLayout(tab.pageSize, tab.bounds || view.getBounds()).zoom);
+  attachWebAssistPageErrors(contents);
+  // Page zoom shortcuts change the layout, not the page: they never reach it.
+  // Browser shortcuts (tabs, address, history, find) belong to the browser
+  // chrome in the app renderer, as in Chrome; the page never receives them.
+  contents.on('before-input-event', (event, input) => {
+    if (isWebAssistKeyEventPending(contents, input)) return;
+    const shortcut = webAssistShortcut(input, process.platform);
+    if (shortcut) {
+      event.preventDefault();
+      if (input.isAutoRepeat || record.tabs.get(tab.id) !== tab || tab.view !== view || record.owner.isDestroyed()) return;
+      record.owner.webContents.send('web-assist:shortcut', { tab_id: tab.id, action: shortcut });
+      return;
+    }
+    const step = pageZoomShortcut(input, process.platform);
+    if (!step) return;
+    event.preventDefault();
+    if (record.tabs.get(tab.id) === tab && tab.view === view) changePageSize(record, tab, stepPageSize(tab.pageSize, tab.bounds || view.getBounds(), step));
+  });
+  contents.on('context-menu', (_event, params) => {
+    if (record.tabs.get(tab.id) === tab && tab.view === view && !record.owner.isDestroyed()) showWebAssistContextMenu(record, tab, contents, params);
+  });
+  // Local browsing history (Settings > General > Browser): committed pages only.
+  contents.on('did-navigate', () => {
+    if (record.tabs.get(tab.id) === tab && tab.view === view) recordWebAssistVisit(record.ownerUserId, contents.getURL(), contents.getTitle());
+  });
+  contents.on('page-title-updated', (_event, title) => {
+    if (record.tabs.get(tab.id) === tab && tab.view === view) titleWebAssistVisit(record.ownerUserId, contents.getURL(), title);
+  });
+  contents.on('found-in-page', (_event, result) => {
+    if (record.tabs.get(tab.id) !== tab || tab.view !== view || record.owner.isDestroyed()) return;
+    record.owner.webContents.send('web-assist:find-result', {
+      tab_id: tab.id, active: result.activeMatchOrdinal, matches: result.matches, final: result.finalUpdate,
+    });
+  });
   proxy.attach(contents);
   attachWebAssistPasskeys(contents, {
     parent: record.owner, attachProxy: proxy.attach,
@@ -1742,7 +1926,7 @@ function mountTab(
     if (records.get(record.owner.id) !== record || record.tabs.get(tab.id) !== tab) {
       return { action: 'deny' };
     }
-    if (url !== 'about:blank' && !safeWebAssistUrl(url)) return { action: 'deny' };
+    if (url !== 'about:blank' && !webAssistPageUrl(url)) return { action: 'deny' };
     // Chromium has already interpreted target, popup features and click
     // modifiers. Do not infer a window type from page content or URL keywords.
     if (['foreground-tab', 'background-tab', 'default', 'new-window'].includes(disposition)) {
@@ -1757,6 +1941,10 @@ function mountTab(
         createWindow: (windowOptions) => {
           // Electron supplies this guest at runtime; its constructor type omits it.
           const nativeOptions = windowOptions as typeof windowOptions & { webContents?: WebContents };
+          if (tab.view !== view || records.get(record.owner.id) !== record || record.tabs.get(tab.id) !== tab) {
+            if (nativeOptions.webContents && !nativeOptions.webContents.isDestroyed()) nativeOptions.webContents.close({ waitForBeforeUnload: false });
+            throw new Error('The browser task page is no longer available.');
+          }
           // Adopt Chromium's guest rather than cancelling and reopening the URL:
           // this preserves opener, named targets, POST and referrer semantics.
           const activate = disposition !== 'background-tab'
@@ -1797,6 +1985,10 @@ function mountTab(
     return { action: 'deny' };
   });
   contents.on('did-create-window', (popup) => {
+    if (tab.view !== view || records.get(record.owner.id) !== record || record.tabs.get(tab.id) !== tab) {
+      if (!popup.webContents.isDestroyed()) popup.webContents.close({ waitForBeforeUnload: false });
+      return;
+    }
     tab.authorizationPopups.add(popup.webContents);
     if (!taskIsForeground(record.owner.webContents, conversationId)) deferredAuthorizationPopups.add(popup.webContents);
     popup.webContents.once('destroyed', () => tab.authorizationPopups.delete(popup.webContents));
@@ -1809,7 +2001,7 @@ function mountTab(
     });
   });
   const guardNavigation = (event: { preventDefault(): void }, target: string): void => {
-    if (!safeWebAssistUrl(target)) event.preventDefault();
+    if (tab.view !== view || !webAssistPageUrl(target)) event.preventDefault();
   };
   contents.on('will-navigate', guardNavigation);
   contents.on('will-redirect', guardNavigation);
@@ -1820,7 +2012,7 @@ function mountTab(
       tab.lastUsedAt = Date.now();
       if (!_isSameDocument) {
         tab.edited = false;
-        tab.pendingAddressUrl = safeWebAssistUrl(_url) || undefined;
+        tab.pendingAddressUrl = webAssistPageUrl(_url) || undefined;
       }
       invalidateObservation(tab);
     }
@@ -1846,8 +2038,7 @@ function mountTab(
     if (tab.errorCode === 'page_load_failed') tab.errorCode = undefined;
     // A new document initializes its temporary zoom in the isolated preload.
     // Invalidate the layout receipt so observation waits for the new document.
-    tab.virtualViewportWidth = undefined;
-    tab.virtualViewportHeight = undefined;
+    tab.viewportKey = undefined;
     applyDesktopViewport(tab);
     invalidateObservation(tab);
     emit(record);
@@ -1856,7 +2047,11 @@ function mountTab(
     if (tab.view !== view) return;
     if (isMainFrame !== false) tab.navigationRevision = (tab.navigationRevision || 0) + 1;
     tab.pendingAddressUrl = undefined;
-    invalidateObservation(tab);
+    // Ads, widgets and embedded modules change their own address constantly.
+    // That cannot change the main document's refs, so a read of it survives;
+    // its screenshot pixels include that frame, so they do not.
+    if (isMainFrame === false && tab.observation?.mainFrame) tab.observation.visual = undefined;
+    else invalidateObservation(tab);
     emit(record);
   });
   contents.on('page-title-updated', () => { if (tab.view === view) emit(record); });
@@ -1967,6 +2162,18 @@ export async function openWebAssist(
   if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
   const url = safeWebAssistUrl(input?.url);
   if (!url) return { ok: false, code: 'invalid_url', error: 'Open an HTTP or HTTPS page in Web Assist.' };
+  return openWebAssistAt(userId, sender, url, input, createdBy, modelRetention);
+}
+
+/** Open `url`, already validated by the caller, in a new or requested tab. */
+async function openWebAssistAt(
+  userId: string,
+  sender: WebContents,
+  url: string,
+  input: { label?: unknown; conversationId?: unknown; tabId?: unknown },
+  createdBy: BrowserTabLifetime['createdBy'],
+  modelRetention?: { runId: string; retention: BrowserTabRetention },
+): Promise<{ ok: true; state: WebAssistSnapshot; closed_tab_ids: string[]; tab_id: string } | { ok: false; code: string; error: string }> {
   const owner = BrowserWindow.fromWebContents(sender);
   if (!owner || owner.isDestroyed()) {
     return { ok: false, code: 'window_unavailable', error: 'The Orkas window is unavailable.' };
@@ -1988,8 +2195,9 @@ export async function openWebAssist(
 
   let record = records.get(owner.id);
   let createdRecord = false;
+  drainRetiredViews(retired => retired.owner === owner && retired.userId !== userId);
   if (record && (record.owner.webContents !== sender || record.ownerUserId !== userId)) {
-    closeRecord(record);
+    closeRecord(record, false, undefined, true);
     record = undefined;
   }
   if (!record) {
@@ -2065,8 +2273,9 @@ export async function addWebAssistTab(
   if (!owner || owner.isDestroyed()) return { ok: false, code: 'window_unavailable', error: 'The Orkas window is unavailable.' };
   if (!await prepareBrowserCache(userId, sender, owner)) return { ok: false, code: 'view_unavailable', error: 'Web Assist could not be opened. Try again.' };
   let record = records.get(owner.id);
+  drainRetiredViews(retired => retired.owner === owner && retired.userId !== userId);
   if (record && (record.owner.webContents !== sender || record.ownerUserId !== userId)) {
-    closeRecord(record);
+    closeRecord(record, false, undefined, true);
     record = undefined;
   }
   // Reopening browser chrome must not duplicate a task's existing tabs, even
@@ -2113,7 +2322,17 @@ export async function navigateWebAssistTo(
   if (!record) return { ok: false, code: 'not_open', error: 'Add a browser tab first.' };
   const tab = record.tabs.get(String(input?.tabId || ''));
   if (!tab) return { ok: false, code: 'unknown_tab', error: 'This browser tab is unavailable.' };
-  const url = normalizeWebAssistUserUrl(input?.url);
+  let url: string | null;
+  const shown = tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : tab.suspended?.url;
+  if (!modelInitiated && localPageFilePath(shown) && typeof input?.url === 'string'
+      && path.isAbsolute(input.url.trim())) {
+    // A local page's address bar holds its file path: another page of the
+    // same folder opens; any other path is never sent to web search.
+    url = localPageUrlInGrant(shown, input.url.trim());
+    if (!url) return { ok: false, code: 'invalid_url', error: 'Open a page in the same folder, or enter a web address.' };
+  } else {
+    url = normalizeWebAssistUserUrl(input?.url);
+  }
   if (!url) return { ok: false, code: 'invalid_url', error: 'Enter a valid HTTP or HTTPS URL.' };
   if (!ensureTabLoaded(record, tab, false)) return { ok: false, code: 'page_unavailable', error: 'The page could not be restored. Try opening it again.' };
   tab.errorCode = undefined;
@@ -2127,6 +2346,62 @@ export async function navigateWebAssistTo(
   emit(record);
   tab.view.webContents.loadURL(url).catch(() => undefined);
   return { ok: true, state: rendererSnapshot(record) };
+}
+
+/** A user's plain click on a web link in a task's transcript. `external`
+ * leaves the link to the renderer's validated default-browser route: the
+ * user chose the default browser, or the task browser cannot open the URL.
+ * A tab of this task already at that address is shown instead of a copy. */
+export async function openWebAssistChatLink(
+  userId: string,
+  sender: WebContents,
+  input: { url?: unknown; conversationId?: unknown },
+): Promise<{ ok: true; target: 'external' } | { ok: true; target: 'browser'; state: WebAssistSnapshot } | { ok: false; code: string; error: string }> {
+  if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
+  if (getChatLinkBrowser(userId) === 'default') return { ok: true, target: 'external' };
+  const url = safeWebAssistUrl(input?.url);
+  if (!url) return { ok: true, target: 'external' };
+  const conversationId = String(input?.conversationId || '');
+  if (!safeId(conversationId)) return { ok: false, code: 'invalid_conversation', error: 'Open Web Assist from a valid task.' };
+  const record = recordForSender(sender);
+  const existing = record && [...record.tabs.values()].find(tab => tab.conversationId === conversationId
+    && safeWebAssistUrl(tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : tab.suspended?.url) === url);
+  if (existing) {
+    const shown = activateWebAssistTab(sender, existing.id);
+    if (shown.ok) return { ok: true, target: 'browser', state: shown.state };
+  }
+  const opened = await openWebAssist(userId, sender, { url, conversationId });
+  if (!opened.ok) return opened as { ok: false; code: string; error: string };
+  return { ok: true, target: 'browser', state: opened.state };
+}
+
+/** The user opens a local HTML page from its preview in this task's browser.
+ * The page gets its own address that reaches only its folder; a tab of this
+ * task already showing it is reloaded and shown instead of a copy. */
+export async function openWebAssistLocalPage(
+  userId: string,
+  sender: WebContents,
+  input: { path?: unknown; conversationId?: unknown },
+): Promise<{ ok: true; state: WebAssistSnapshot; tab_id: string } | { ok: false; code: string; error: string }> {
+  if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
+  const conversationId = String(input?.conversationId || '');
+  if (!safeId(conversationId)) return { ok: false, code: 'invalid_conversation', error: 'Open Web Assist from a valid task.' };
+  const granted = grantLocalPage(userId, input?.path);
+  if (granted.ok === false) return { ok: false, code: granted.code, error: granted.error };
+  const record = recordForSender(sender);
+  const existing = record && [...record.tabs.values()].find(tab => tab.conversationId === conversationId
+    && localPageFilePath(tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : tab.suspended?.url) === granted.path);
+  if (existing) {
+    const shown = activateWebAssistTab(sender, existing.id);
+    if (shown.ok) {
+      // The file may have changed since: show what is on disk now.
+      if (existing.view && !existing.view.webContents.isDestroyed() && !existing.suspended) existing.view.webContents.reload();
+      return { ok: true, state: shown.state, tab_id: existing.id };
+    }
+  }
+  const opened = await openWebAssistAt(userId, sender, granted.url, { conversationId }, 'user');
+  if (!opened.ok) return opened;
+  return { ok: true, state: opened.state, tab_id: opened.tab_id };
 }
 
 export function activateWebAssistTab(
@@ -2154,11 +2429,168 @@ export function closeWebAssistTab(
   const record = recordForSender(sender);
   const tab = record?.tabs.get(String(tabId || ''));
   if (!record || !tab) return { ok: true, closed: false, state: record ? rendererSnapshot(record) : emptySnapshot() };
+  const live = tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : '';
+  const closedUrl = safeWebAssistUrl(live || tab.suspended?.url);
+  // Kept per window, not per record: closing the last tab ends the record.
+  if (closedUrl) {
+    closedTabsBySender.set(sender, [...(closedTabsBySender.get(sender) || []),
+      { conversationId: tab.conversationId, url: closedUrl }].slice(-MAX_CLOSED_TABS));
+  }
   removeTab(record, tab, false);
   const liveRecord = recordForSender(sender);
   if (liveRecord) emit(liveRecord);
   else emitClosed(record);
   return { ok: true, closed: true, state: liveRecord ? rendererSnapshot(liveRecord) : emptySnapshot() };
+}
+
+const MAX_CLOSED_TABS = 20;
+/** Pages the user closed in a window, newest last, for Reopen closed tab. */
+const closedTabsBySender = new WeakMap<WebContents, Array<{ conversationId: string; url: string }>>();
+
+/** Reopen the page the user last closed in this task (Cmd/Ctrl+Shift+T). */
+export async function reopenWebAssistTab(
+  userId: string, sender: WebContents, input: { conversationId?: unknown },
+): Promise<{ ok: true; reopened: boolean; state?: WebAssistSnapshot } | { ok: false; code: string; error: string }> {
+  const conversationId = String(input?.conversationId || '');
+  const closed = closedTabsBySender.get(sender) || [];
+  const index = closed.map(entry => entry.conversationId).lastIndexOf(conversationId);
+  if (index < 0) return { ok: true, reopened: false };
+  const [entry] = closed.splice(index, 1);
+  const opened = await openWebAssist(userId, sender, { url: entry.url, conversationId });
+  if (opened.ok === false) return opened;
+  return { ok: true, reopened: true, state: opened.state };
+}
+
+function findTarget(sender: WebContents, tabId: unknown): WebContents | null {
+  const record = recordForSender(sender);
+  const tab = record?.tabs.get(String(tabId || ''));
+  if (!record || !tab || tab.suspended || tab.conversationId !== activeConversationBySender.get(sender)) return null;
+  const contents = tab.view?.webContents;
+  return contents && !contents.isDestroyed() ? contents : null;
+}
+
+/** Find in the selected page; results arrive as `web-assist:find-result`. */
+export function findInWebAssistPage(
+  sender: WebContents, input: { tabId?: unknown; text?: unknown; forward?: unknown; newSearch?: unknown },
+): { ok: true } | { ok: false; code: string; error: string } {
+  const contents = findTarget(sender, input?.tabId);
+  if (!contents) return { ok: false, code: 'unknown_tab', error: 'This browser tab is unavailable.' };
+  const text = typeof input?.text === 'string' ? input.text.slice(0, 256) : '';
+  if (!text) { contents.stopFindInPage('clearSelection'); return { ok: true }; }
+  contents.findInPage(text, { forward: input?.forward !== false, findNext: input?.newSearch === true });
+  return { ok: true };
+}
+
+export function stopFindInWebAssistPage(sender: WebContents, input: { tabId?: unknown }): { ok: true } {
+  findTarget(sender, input?.tabId)?.stopFindInPage('clearSelection');
+  return { ok: true };
+}
+
+type WebAssistContextMenuParams = Electron.ContextMenuParams;
+
+function showWebAssistContextMenu(record: WebAssistRecord, tab: WebAssistTabRecord, contents: WebContents, params: WebAssistContextMenuParams): void {
+  const history = contents.navigationHistory;
+  const items = webAssistContextMenuItems(params, { canGoBack: history.canGoBack(), canGoForward: history.canGoForward() });
+  const run = (id: WebAssistMenuItem) => {
+    if (record.tabs.get(tab.id) !== tab || contents.isDestroyed()) return;
+    const link = safeWebAssistUrl(params.linkURL);
+    const image = safeWebAssistUrl(params.srcURL);
+    switch (id) {
+      case 'open_link_new_tab':
+        if (link) void openWebAssist(record.ownerUserId, record.owner.webContents, { url: link, conversationId: tab.conversationId });
+        return;
+      case 'open_link_external': {
+        const external = safeExternalHttpUrl(params.linkURL);
+        if (external) void shell.openExternal(external).catch(error => log.warn('browser link open failed', { error: logErrorRef(error) }));
+        return;
+      }
+      case 'copy_link': if (link) clipboard.writeText(link); return;
+      case 'save_image': if (image) contents.downloadURL(image); return;
+      case 'copy_image': contents.copyImageAt(params.x, params.y); return;
+      case 'copy_image_address': if (image) clipboard.writeText(image); return;
+      case 'search_selection': {
+        const query = String(params.selectionText || '').replace(/\s+/gu, ' ').trim().slice(0, MAX_SEARCH_INPUT_LENGTH);
+        if (!query) return;
+        const search = new URL(WEB_ASSIST_SEARCH_URL);
+        search.searchParams.set('q', query);
+        void openWebAssist(record.ownerUserId, record.owner.webContents, { url: search.toString(), conversationId: tab.conversationId });
+        return;
+      }
+      case 'undo': contents.undo(); return;
+      case 'redo': contents.redo(); return;
+      case 'cut': contents.cut(); return;
+      case 'copy': contents.copy(); return;
+      case 'paste': contents.paste(); return;
+      case 'select_all': contents.selectAll(); return;
+      case 'back': history.goBack(); return;
+      case 'forward': history.goForward(); return;
+      case 'reload': contents.reload(); return;
+      default: return;
+    }
+  };
+  const menu = Menu.buildFromTemplate(items.map(item => (item.id === 'separator'
+    ? { type: 'separator' as const }
+    : { label: t(`web_assist.menu.${item.id}`), enabled: item.enabled, click: () => run(item.id) })));
+  try { menu.popup({ window: record.owner }); }
+  catch (error) { log.warn('browser context menu failed', { error: logErrorRef(error) }); }
+}
+
+// ── Browser settings (Settings > General > Browser), user-initiated ──
+
+function userBrowserSession(userId: string): Session {
+  return session.fromPath(userWebAssistProfileDir(userId), { cache: true });
+}
+
+export function suggestWebAssistAddresses(userId: string, query: unknown): { ok: true; suggestions: Array<{ url: string; title: string }> } {
+  return { ok: true, suggestions: safeId(userId) ? suggestWebAssistHistory(userId, query) : [] };
+}
+
+export function listWebAssistBrowsingHistory(userId: string, input: { query?: unknown; limit?: unknown; before?: unknown }) {
+  if (!safeId(userId)) return { ok: true as const, entries: [], total: 0 };
+  const limit = typeof input?.limit === 'number' && Number.isInteger(input.limit) ? input.limit : 200;
+  const before = typeof input?.before === 'number' && Number.isSafeInteger(input.before) && input.before > 0 ? input.before : undefined;
+  return { ok: true as const, ...listWebAssistHistory(userId, input?.query, limit, before) };
+}
+
+export function deleteWebAssistBrowsingHistory(userId: string, input: { ids?: unknown }): { ok: true; removed: number } {
+  return { ok: true, removed: safeId(userId) ? deleteWebAssistHistory(userId, input?.ids) : 0 };
+}
+
+/** Clear the user's task-browser data. Cookies and site data sign them out
+ * of websites, including the session-cookie checkpoint a restart restores;
+ * open tabs stay open. */
+export async function clearWebAssistBrowsingData(
+  userId: string, input: { history?: unknown; cookies?: unknown; cache?: unknown },
+): Promise<{ ok: true; cleared: string[] } | { ok: false; code: string; error: string }> {
+  if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
+  const cleared: string[] = [];
+  try {
+    if (input?.history === true) { clearWebAssistHistory(userId); cleared.push('history'); }
+    if (input?.cookies === true || input?.cache === true) {
+      const ses = userBrowserSession(userId);
+      if (input.cookies === true) {
+        await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb', 'websql', 'serviceworkers', 'cachestorage', 'filesystem', 'shadercache'] });
+        await ses.clearAuthCache();
+        await forgetWebAssistSessionCookies(userId, ses);
+        cleared.push('cookies');
+      }
+      if (input.cache === true) { await ses.clearCache(); cleared.push('cache'); }
+    }
+  } catch (error) {
+    log.warn('browser data clear failed', { cleared: cleared.length, error: logErrorRef(error) });
+    return { ok: false, code: 'clear_failed', error: 'Browsing data could not be cleared.' };
+  }
+  return { ok: true, cleared };
+}
+
+export function listWebAssistSitePermissions(userId: string) {
+  return { ok: true as const, sites: safeId(userId) ? webAssistSitePermissionChoices(userBrowserSession(userId)) : [] };
+}
+
+export function resetWebAssistSitePermissionsFor(userId: string, input: { origin?: unknown }): { ok: true; reset: number } {
+  if (!safeId(userId)) return { ok: true, reset: 0 };
+  const origin = typeof input?.origin === 'string' && input.origin ? input.origin : undefined;
+  return { ok: true, reset: resetWebAssistOriginPermissions(userBrowserSession(userId), origin) };
 }
 
 export async function openControlledWebAssist(
@@ -2234,6 +2666,13 @@ export async function openControlledWebAssist(
   return { ok: true, state };
 }
 
+/** Host-owned decision controls, written the way page elements are written
+ *  in an observation's text. */
+function decisionMarkers(controls: Array<{ ref: string; kind: string; label: string; flags?: string[] }>): string {
+  return controls.map(control => `[${control.ref} ${control.kind} ${JSON.stringify(control.label)}${
+    control.flags?.length ? ` ${control.flags.join(' ')}` : ''}]`).join('\n');
+}
+
 function observeWebAssistDialog(tab: WebAssistTabRecord, scope: 'full' | 'meta' = 'full', window: WebAssistObserveWindow = {}): Record<string, unknown> | undefined {
   const contents = tab.view?.webContents;
   if (!contents || tab.userControlled) return undefined;
@@ -2249,11 +2688,14 @@ function observeWebAssistDialog(tab: WebAssistTabRecord, scope: 'full' | 'meta' 
   tab.observation = { pageId, dialogId: dialog.id, url: contents.getURL(), hrefs: new Set(),
     refs: new Map(elements.map(e => [e.ref, { path: [], signature: { tag: e.tag, type: '', role: e.role, label: e.label } }])),
   };
-  const text = dialog.info.messageText.slice(0, 6000);
+  // The controls come first so a budget cut can only shorten the message.
+  const message = neutralizeWebAssistMarkers(dialog.info.messageText.slice(0, 6000));
+  const text = `${decisionMarkers(elements.map(element => ({ ref: element.ref, kind: element.tag === 'input' ? 'input' : 'button',
+    label: element.label, ...(element.tag === 'input' ? { flags: ['sensitive'] } : {}) })))}\n${message}`;
   return fitWebAssistObservation({ ok: true, tab_id: tab.id, page_id: pageId, dialog_type: dialog.info.dialogType,
     display_url: displayUrl(contents.getURL()), untrusted_content: true,
     ...(scope === 'meta' ? { scope, text_length: text.length } : { text, text_total: dialog.info.messageText.length,
-      text_truncated: dialog.info.messageText.length > text.length, elements, element_count: elements.length }),
+      text_truncated: dialog.info.messageText.length > message.length }),
     ...controller!.notices(),
   }, window.tokenBudget ?? DEFAULT_INLINE_RESULT_TOKENS);
 }
@@ -2269,9 +2711,13 @@ function observeWebAssistFileChooser(tab: WebAssistTabRecord, scope: 'full' | 'm
   ];
   tab.observation = { pageId, fileChooserId: chooser.id, url: contents!.getURL(), hrefs: new Set(),
     refs: new Map(elements.map(e => [e.ref, { path: [], signature: { tag: e.tag, type: 'input_type' in e ? e.input_type! : '', role: e.role, label: e.label } }])) };
+  const text = decisionMarkers([
+    { ref: 'e1', kind: 'file input', label: 'Upload files', ...(chooser.multiple ? { flags: ['multiple'] } : {}) },
+    { ref: 'e2', kind: 'button', label: 'Cancel' },
+  ]);
   return { ok: true, tab_id: tab.id, page_id: pageId, dialog_type: 'file_chooser', frame_id: chooser.frameId,
     display_url: displayUrl(contents!.getURL()), untrusted_content: true,
-    ...(scope === 'meta' ? { scope, text_length: 0 } : { text: '', elements, element_count: elements.length }) };
+    ...(scope === 'meta' ? { scope, text_length: text.length } : { text }) };
 }
 
 function observeWebAssistPermission(tab: WebAssistTabRecord, scope: 'full' | 'meta'): Record<string, unknown> | undefined {
@@ -2286,9 +2732,13 @@ function observeWebAssistPermission(tab: WebAssistTabRecord, scope: 'full' | 'me
   ];
   tab.observation = { pageId, permissionId: request.id, url: contents!.getURL(), hrefs: new Set(),
     refs: new Map(elements.map(e => [e.ref, { path: [], signature: { tag: e.tag, type: '', role: e.role, label: e.label } }])) };
+  const text = decisionMarkers([
+    { ref: 'e1', kind: 'button', label: 'Allow', ...(requiresUser ? { flags: ['requires_user_action'] } : {}) },
+    { ref: 'e2', kind: 'button', label: 'Deny' },
+  ]);
   return { ok: true, tab_id: tab.id, page_id: pageId, dialog_type: 'permission',
     origin: request.origin, permission: request.permission, requires_user_action: requiresUser,
-    ...(scope === 'meta' ? { scope, text_length: 0 } : { elements, element_count: elements.length }) };
+    ...(scope === 'meta' ? { scope, text_length: text.length } : { text }) };
 }
 
 function observeWebAssistNativeDecision(tab: WebAssistTabRecord, scope: 'full' | 'meta'): Record<string, unknown> | undefined {
@@ -2305,20 +2755,78 @@ function observeWebAssistNativeDecision(tab: WebAssistTabRecord, scope: 'full' |
     refs: new Map(elements.map(e => [e.ref, { path: [], signature: { tag: e.tag, type: '', role: e.role, label: e.label } }])) };
   return { ok: true, tab_id: tab.id, page_id: pageId, dialog_type: selection ? 'device_selection' : 'passkey',
     ...(selection ? { selection_kind: selection.kind } : {}), origin: request.origin, requires_user_action: true,
-    ...(scope === 'meta' ? { scope, text_length: 0 } : { elements, element_count: elements.length }) };
+    ...(scope === 'meta' ? { scope, text_length: decisionMarkers([{ ref: 'e1', kind: 'button', label: 'Cancel' }]).length }
+      : { text: decisionMarkers([{ ref: 'e1', kind: 'button', label: 'Cancel' }]) }) };
 }
 
 /** Host-owned decisions are outside the website DOM and its captured pixels.
  * Every browser observation lane must project the same current decision. */
 function observeWebAssistInteraction(tab: WebAssistTabRecord, scope: 'full' | 'meta' = 'full', window: WebAssistObserveWindow = {}): Record<string, unknown> | undefined {
   if (tab.userControlled) return;
-  return observeWebAssistDialog(tab, scope, window)
+  const decision = observeWebAssistDialog(tab, scope, window)
     || observeWebAssistNativeDecision(tab, scope)
     || observeWebAssistPermission(tab, scope)
     || observeWebAssistFileChooser(tab, scope);
+  return decision ? { ...decision, ...userAnswerFacts(tab, true) } : undefined;
 }
 
 type BrowserSnapshotObserver = (snapshot: { target: string; fingerprint: string }) => void;
+
+/** Child frames read into one observation, and the time all of them may take. */
+const MAX_INLINE_FRAMES = 6;
+const FRAME_INLINE_DEADLINE_MS = 2_500;
+
+/** Replace each visible child frame's placeholder with that frame's own
+ *  reading, so its text and controls appear where the frame is on the page.
+ *  Its refs continue the parent's numbering and remember their frame, so act
+ *  runs in that frame. A frame that cannot be read in time is left out; the
+ *  frame inventory still lists it for observe with frame_id. */
+async function inlineWebAssistChildFrames(
+  contents: WebContents,
+  frames: WebAssistFrame[],
+  observed: WebAssistFrame,
+  raw: unknown,
+  scope: WebAssistPageScope | undefined,
+): Promise<unknown> {
+  const source = raw as Partial<WebAssistRawObservation> | undefined;
+  if (!source || source.ok !== true || typeof source.text !== 'string'
+    || !Array.isArray(source.frames) || !source.frames.length) return raw;
+  const children = frames.filter(frame => frame.parentId === observed.id);
+  if (!children.length) return raw;
+  const deadline = Date.now() + FRAME_INLINE_DEADLINE_MS;
+  const owners = await webAssistFrameOwnerIdentities(contents, observed, children, deadline).catch(() => new Map<number, WebAssistFrame>());
+  let text = source.text;
+  let shift = 0;
+  let refBase = Number(source.ref_end) || 0;
+  const elements: WebAssistRawElement[] = Array.isArray(source.elements) ? [...source.elements] : [];
+  for (const slot of source.frames.slice(0, MAX_INLINE_FRAMES)) {
+    if (Date.now() >= deadline) break;
+    const child = owners.get(slot.identity);
+    if (!child) continue;
+    let inner: Partial<WebAssistRawObservation> | undefined;
+    try {
+      inner = await withOperationTimeout(executeWebAssistScript(contents,
+        webAssistObserveScript(scope, {}, { refBase, maxText: WEB_ASSIST_FRAME_INLINE_WINDOW }), false, child.id),
+      { timeoutMs: Math.max(1, deadline - Date.now()), code: 'observation_timeout', stage: 'browser frame observation' }) as Partial<WebAssistRawObservation>;
+    } catch (error) {
+      if (error instanceof WebAssistDialogOpenedError) throw error;
+      continue;
+    }
+    if (!inner || inner.ok !== true || typeof inner.text !== 'string' || !inner.text.trim()) continue;
+    const at = Number(slot.offset) + shift;
+    if (!Number.isInteger(at) || text[at] !== '\n') continue;
+    refBase = Math.max(refBase, Number(inner.ref_end) || refBase);
+    const name = safeLabel(child.name);
+    const header = `[frame${name ? ` ${JSON.stringify(name)}` : ''} ${frameDisplayUrl(child.url) || 'about:blank'} frame_id=${child.id}]`;
+    const more = inner.text_next_offset == null ? ''
+      : `\n(more in this frame: observe frame_id=${child.id} text_offset=${inner.text_next_offset})`;
+    const block = `\n${header}\n${inner.text}${more}\n[/frame]\n`;
+    text = text.slice(0, at) + block + text.slice(at + 1);
+    shift += block.length - 1;
+    for (const element of Array.isArray(inner.elements) ? inner.elements : []) elements.push({ ...element, frameId: child.id });
+  }
+  return { ...source, text, elements };
+}
 
 async function observeWebAssistTab(
   record: WebAssistRecord,
@@ -2334,7 +2842,7 @@ async function observeWebAssistTab(
   if (dialog) return dialog;
   const controlRevision = tab.controlRevision || 0;
   const navigationRevision = tab.navigationRevision || 0;
-  const currentUrl = contents.getURL() === 'about:blank' ? 'about:blank' : safeWebAssistUrl(contents.getURL());
+  const currentUrl = contents.getURL() === 'about:blank' ? 'about:blank' : webAssistPageUrl(contents.getURL());
   if (!currentUrl || currentUrl === 'about:blank') {
     const failure = pageLoadWaitFailure(tab);
     if (failure) return failure;
@@ -2360,10 +2868,10 @@ async function observeWebAssistTab(
       }
       return { ok: false, code: 'observation_failed', error: 'The main frame is unavailable. Check this tab before observing it again.' };
     }
-    const raw = await withAssistantAction(record, tab, 'observing', () => (
-      withOperationTimeout(executeWebAssistScript(contents, webAssistObserveScript(tab.controlContext?.scope, window), false, frame.id),
-        { timeoutMs: 5000, code: 'observation_timeout', stage: 'browser observation' })
-    ));
+    const raw = await withAssistantAction(record, tab, 'observing', async () => inlineWebAssistChildFrames(contents, frames, frame,
+      await withOperationTimeout(executeWebAssistScript(contents, webAssistObserveScript(tab.controlContext?.scope, window), false, frame.id),
+        { timeoutMs: 5000, code: 'observation_timeout', stage: 'browser observation' }),
+      tab.controlContext?.scope));
     const dialog = observeWebAssistInteraction(tab, scope, window);
     if (dialog) return dialog;
     const navigated = (tab.navigationRevision || 0) !== navigationRevision;
@@ -2377,7 +2885,7 @@ async function observeWebAssistTab(
     if (!sanitized) {
       return { ok: false, code: 'observation_failed', error: 'The page could not be observed.' };
     }
-    tab.observation = { pageId, url: currentUrl, refs: sanitized.refs, hrefs: sanitized.hrefs, frameId: frame.id };
+    tab.observation = { pageId, url: currentUrl, refs: sanitized.refs, hrefs: sanitized.hrefs, frameId: frame.id, mainFrame: !frame.parentId };
     sanitized.publicSnapshot.frame_id = frame.id;
     // `meta` walks and stores refs exactly as `full` does, then drops the page
     // payload and the frame inventory from the reply. An act whose page_id went
@@ -2385,31 +2893,35 @@ async function observeWebAssistTab(
     // a full observation for that made scroll-then-read loops cost one whole
     // page per step.
     if (scope === 'meta') {
-      const { text, elements, ...rest } = sanitized.publicSnapshot as
-        Record<string, unknown> & { text?: unknown; elements?: unknown };
+      const { text, ...rest } = sanitized.publicSnapshot as
+        Record<string, unknown> & { text?: unknown };
       return {
         ok: true,
         tab_id: tab.id,
         ...rest,
         scope: 'meta',
         text_length: typeof text === 'string' ? text.length : 0,
+        ...pageViewportFact(tab),
+        ...takeWebAssistPageErrors(contents),
         ...webAssistDialogs(contents)?.notices(),
+        ...userAnswerFacts(tab, true),
         ...takeWebAssistFilePickerNotice(contents),
       };
     }
-    Object.assign(sanitized.publicSnapshot, webAssistFrameInventory(frames, frame.id));
+    // An on-screen read names inlined frames in place; observe lists them all.
+    if (!window.viewport) Object.assign(sanitized.publicSnapshot, webAssistFrameInventory(frames, frame.id));
     const result = fitWebAssistObservation(
-      { ok: true, tab_id: tab.id, ...sanitized.publicSnapshot, ...webAssistDialogs(contents)?.notices(), ...takeWebAssistFilePickerNotice(contents) },
+      { ok: true, tab_id: tab.id, ...sanitized.publicSnapshot, ...pageViewportFact(tab), ...takeWebAssistPageErrors(contents), ...webAssistDialogs(contents)?.notices(), ...userAnswerFacts(tab, true), ...takeWebAssistFilePickerNotice(contents) },
       window.tokenBudget ?? DEFAULT_INLINE_RESULT_TOKENS,
     );
     if (onCompleteSnapshot && !frame.parentId && !tab.loading && !contents.isLoading() && !tab.userControlled
-      && !result.text_offset && !result.element_offset && !result.text_truncated && !result.elements_truncated
-      && result.text_next_offset == null && result.element_next_offset == null
-      && typeof result.text === 'string' && Array.isArray(result.elements)) {
+      && !result.text_offset && !result.text_truncated && result.text_next_offset == null
+      && typeof result.text === 'string') {
       const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
       onCompleteSnapshot({
         target: digest([tab.id, currentUrl, controlRevision]),
-        fingerprint: digest([result.title, result.text, result.elements.map(({ ref: _ref, ...element }) => element)]),
+        // Refs are numbered in reading order, so an unchanged page reads the same.
+        fingerprint: digest([result.title, result.text]),
       });
     }
     return result;
@@ -2428,6 +2940,35 @@ async function observeWebAssistTab(
 }
 
 /** Read one current field without changing it or invalidating its snapshot. */
+/** A read of a page dialog, permission, file selection or native prompt, whose
+ *  refs are its own buttons rather than page elements. */
+function isBrowserDecision(observation: WebAssistTabRecord['observation']): boolean {
+  return Boolean(observation?.dialogId || observation?.permissionId || observation?.fileChooserId || observation?.nativeDecision);
+}
+
+/** A model call may omit page_id. It then means the tab's current read: the
+ *  latest observation, or for point input the latest screenshot. The default
+ *  is only that read's own id, so every check a given page_id passes still
+ *  applies; a read retired by navigation, user input or a pointer action
+ *  leaves nothing to default to. Production samples (7 days to 2026-12-02):
+ *  43 act calls failed only for a missing page_id, 26 of them right after an
+ *  observe and 19 of them page-level keys or scrolls that name no element. */
+function withModelPageId<T extends { pageId?: unknown; point?: unknown }>(
+  tab: WebAssistTabRecord, input: T,
+): { ok: true; input: T } | { ok: false; code: string; error: string } {
+  if (typeof input.pageId === 'string' && input.pageId.trim()) return { ok: true, input };
+  // Its refs restart at e1, so an act planned for the page would answer it.
+  if (isBrowserDecision(tab.observation)) {
+    return { ok: false, code: 'decision_open',
+      error: 'A browser dialog, permission request or file selection is open on this tab. Observe the tab, then answer it with the page_id that returns.' };
+  }
+  const current = input.point !== undefined ? tab.observation?.visual?.pageId : tab.observation?.pageId;
+  if (current) return { ok: true, input: { ...input, pageId: current } };
+  return input.point !== undefined
+    ? { ok: false, code: 'screenshot_required', error: 'Take a screenshot of this tab before point input.' }
+    : { ok: false, code: 'observe_required', error: 'This tab has no current observation. Observe it, then act with its element refs.' };
+}
+
 export async function readModelWebAssistValue(
   userId: string, conversationId: string,
   input: { tabId?: unknown; pageId?: unknown; elementRef?: unknown; textOffset?: unknown; action?: 'read_value' | 'options'; optionOffset?: number },
@@ -2435,7 +2976,10 @@ export async function readModelWebAssistValue(
 ): Promise<Record<string, unknown>> {
   const resolved = taskTab(userId, conversationId, input.tabId);
   if (!resolved.ok) return resolved;
-  if (resolved.tab.inputBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
+  if (resolved.tab.inputBusy || resolved.tab.batchBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
+  const page = withModelPageId(resolved.tab, input);
+  if (!page.ok) return page;
+  input = page.input;
   const offset = input.textOffset === undefined ? 0 : input.textOffset;
   if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 5_000_000) {
     return { ok: false, code: 'invalid_offset', error: 'The field offset must be an integer from 0 to 5000000.' };
@@ -2458,7 +3002,7 @@ export async function readModelWebAssistValue(
     const raw = await withAssistantAction(record, tab, 'observing', () => withOperationTimeout(
       executeWebAssistScript(checked.contents, buildWebAssistActionScript({
         action: input.action || 'read_value', ref: checked.ref, textOffset: offset, optionOffset: input.optionOffset,
-      }), false, tab.observation?.frameId), { timeoutMs: 5000, code: 'observation_timeout', stage: 'browser field' },
+      }), false, checked.ref?.frameId ?? tab.observation?.frameId), { timeoutMs: 5000, code: 'observation_timeout', stage: 'browser field' },
     ));
     if (!current()) return { ok: false, code: 'stale_page', error: 'The page changed while the field was read.' };
     return raw as Record<string, unknown>;
@@ -2510,7 +3054,7 @@ function checkWebAssistAction(
     keys?: string;
   },
 ): CheckedWebAssistAction {
-  if (tab.userControlled) return userControlResult();
+  if (tab.userControlled) return userControlResult(tab);
   const contents = tab.view?.webContents;
   const action = String(input.action || '') as WebAssistPageAction;
   if (!PAGE_ACTIONS.has(action)) {
@@ -2521,6 +3065,9 @@ function checkWebAssistAction(
   const pageId = String(input.pageId || '');
   if (input.point !== undefined && observation?.pageId === pageId) {
     return { ok: false, code: 'screenshot_required', error: 'Point input requires page_id from a current screenshot.' };
+  }
+  if (input.point === undefined && input.elementRef !== undefined && observation?.visual?.pageId === pageId) {
+    return { ok: false, code: 'observe_required', error: 'This page_id is from a screenshot; element_ref needs the page_id from the latest observe.' };
   }
   const expectedId = input.point !== undefined ? observation?.visual?.pageId : observation?.pageId;
   if (!observation || expectedId !== pageId || contents.getURL() !== observation.url) {
@@ -2599,7 +3146,69 @@ function tabOnScreen(record: WebAssistRecord, tab: WebAssistTabRecord): boolean 
   return tab.view?.getVisible() === true && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized();
 }
 
+/** A successful action that retired the observed page states so in its receipt;
+ *  dialogs and choosers return their own current page_id instead. */
+/** After an action that retired the page_id, a model caller almost always
+ * observes next (2026-11-27 samples: clicks and observes ran about 1:1). With
+ * room in its result, the host does that read once the page settles and
+ * returns it as `observed`; otherwise, or when the read fails, the caller gets
+ * `page_id_expired` and observes itself, as before. */
+const ACT_OBSERVE_START_MS = 400;
+const ACT_OBSERVE_LOAD_MS = 4_000;
+const ACT_OBSERVE_QUIET_SCRIPT = `new Promise(resolve => {
+  let timer = setTimeout(done, 300);
+  const limit = setTimeout(done, 1500);
+  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, 300); });
+  function done() { clearTimeout(timer); clearTimeout(limit); observer.disconnect(); resolve(true); }
+  observer.observe(document.documentElement || document, { subtree: true, childList: true, characterData: true, attributes: true });
+})`;
+
+async function observeAfterAction(
+  record: WebAssistRecord, tab: WebAssistTabRecord, lifetime: WebAssistActionLifetime, tokenBudget: number,
+): Promise<Record<string, unknown> | undefined> {
+  const ended = () => lifetime.signal?.aborted || lifetime.isActive?.() === false;
+  const current = () => !ended() && record.tabs.get(tab.id) === tab && !!tab.view && !tab.view.webContents.isDestroyed() && !tab.userControlled;
+  // Let a navigation or re-render the action caused start, then finish.
+  await new Promise(resolve => setTimeout(resolve, ACT_OBSERVE_START_MS));
+  const deadline = Date.now() + ACT_OBSERVE_LOAD_MS;
+  while (current() && (tab.loading || tab.view!.webContents.isLoading())) {
+    if (Date.now() >= deadline) return undefined;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (!current()) return undefined;
+  // A decision that opened meanwhile is what the page now waits on: report it
+  // with the page_id that answers it.
+  const decision = observeWebAssistInteraction(tab, 'full', { tokenBudget });
+  if (decision) {
+    const { ok: _ok, tab_id: _tab, ...pending } = decision;
+    return pending;
+  }
+  // Content rendered from a request the action started lands a moment later.
+  await webAssistEvaluate(tab.view!.webContents, ACT_OBSERVE_QUIET_SCRIPT).catch(() => undefined);
+  if (!current() || tab.observation) return undefined;
+  // What the action changed is on screen: the target was scrolled into view
+  // before input, and a navigation opens at the top. Alerts and dialogs are
+  // read wherever they are; observe still reads the whole page.
+  const observed = await observeWebAssistTab(record, tab, 'full', { tokenBudget, viewport: true }).catch(() => undefined);
+  if (!observed || observed.ok !== true) return undefined;
+  const { ok: _ok, tab_id: _tab, ...page } = observed;
+  return page;
+}
+
 async function actOnWebAssistTab(
+  record: WebAssistRecord,
+  tab: WebAssistTabRecord,
+  input: Parameters<typeof runWebAssistTabAction>[2],
+  lifetime: WebAssistActionLifetime = {},
+  observeBudget = 0,
+): Promise<Record<string, unknown>> {
+  const result = await runWebAssistTabAction(record, tab, input, lifetime);
+  if (!(result.ok === true && result.page_id === undefined && !tab.observation)) return result;
+  const observed = observeBudget > 0 ? await observeAfterAction(record, tab, lifetime, observeBudget) : undefined;
+  return observed ? { ...result, observed } : { ...result, page_id_expired: true };
+}
+
+async function runWebAssistTabAction(
   record: WebAssistRecord,
   tab: WebAssistTabRecord,
   input: {
@@ -2614,6 +3223,13 @@ async function actOnWebAssistTab(
     filePaths?: unknown;
     values?: string[];
     keys?: string;
+    /** Batch step after a page change: the element must keep its read label. */
+    strictLabel?: boolean;
+    /** False when the read the step uses is replaced after the call, so a
+     *  cover description must not name refs from it. */
+    nameCoverRefs?: boolean;
+    /** The action's input went out to a page no dialog held. */
+    onSent?: () => void;
   },
   lifetime: WebAssistActionLifetime = {},
 ): Promise<Record<string, unknown>> {
@@ -2633,7 +3249,7 @@ async function actOnWebAssistTab(
   };
   const context = tab.controlContext;
   const validate = (): Record<string, unknown> | null => {
-    if (tab.userControlled) return userControlResult();
+    if (tab.userControlled) return userControlResult(tab);
     if ((tab.controlRevision || 0) !== revision) return { ok: false, code: 'stale_page', error: 'User input changed this page; observe it again.' };
     if (lifetime.signal?.aborted || lifetime.isActive?.() === false) {
       return { ok: false, code: 'task_run_ended', error: 'This browser task turn has ended.' };
@@ -2656,7 +3272,8 @@ async function actOnWebAssistTab(
       const handled = nativeDecision.kind === 'selection'
         ? cancelWebAssistNativeSelection(checked.contents, nativeDecision.id)
         : cancelModelWebAssistPasskey(checked.contents, nativeDecision.id);
-      return handled ? { ok: true, outcome: 'acted', action: checked.action } : { ok: false, code: 'stale_page' };
+      return handled ? { ok: true, outcome: 'acted', action: checked.action }
+        : { ok: false, code: 'stale_page', error: 'This browser decision is no longer pending; observe the page again.' };
     }
     const permissionId = tab.observation?.permissionId;
     if (permissionId) {
@@ -2686,12 +3303,31 @@ async function actOnWebAssistTab(
     const invalid = validate();
     if (invalid) return invalid;
     const visual = tab.observation?.visual;
+    // A ref read from an inlined child frame acts in that frame.
+    const targetFrameId = checked.ref?.frameId ?? tab.observation?.frameId;
     let hitIdentity: number | undefined;
     const preparePoint = async () => {
       const result = await executeWebAssistScript(checked.contents,
         buildWebAssistPointScript(visual!, input.point!, hitIdentity)) as { pointer?: { identity?: number } };
       if (typeof result?.pointer?.identity === 'number') hitIdentity = result.pointer.identity;
       return webAssistPointPointer(checked.contents, result) as Promise<Record<string, unknown>>;
+    };
+    // Name what covers the target and the refs its controls have in the
+    // current read. After any pointer input that read is no longer current.
+    const describeCover = (result: any) => {
+      if (result?.code !== 'element_obscured' || !result.cover) return result;
+      const { cover, cover_frame_id: coverFrameId, ...rest } = result;
+      const frameId = 'cover_frame_id' in result ? coverFrameId : targetFrameId;
+      const observation = tab.observation;
+      const described = describeWebAssistCover(cover, (identity, token) => {
+        if (pointerDispatched || input.nameCoverRefs === false || !observation) return undefined;
+        for (const [ref, stored] of observation.refs) {
+          if (stored.identity === identity && stored.documentToken === token
+            && (stored.frameId ?? observation.frameId) === frameId) return ref;
+        }
+        return undefined;
+      });
+      return described ? { ...rest, ...described, untrusted_content: true } : rest;
     };
     const prepare = input.point ? preparePoint : () => executeWebAssistScript(
       checked.contents,
@@ -2701,19 +3337,21 @@ async function actOnWebAssistTab(
         ...(input.values ? { values: input.values } : {}),
         ...(typeof input.text === 'string' ? { text: checked.text } : {}),
         direction: checked.direction,
+        ...(input.strictLabel ? { strictLabel: true } : {}),
       }, tab.controlContext?.scope, { preparePointer: true }),
-      true, tab.observation?.frameId,
-    ).then(result => webAssistRootPointer(checked.contents, tab.observation?.frameId, result)) as Promise<Record<string, unknown>>;
+      true, targetFrameId,
+    ).then(result => webAssistRootPointer(checked.contents, targetFrameId, result)).then(describeCover) as Promise<Record<string, unknown>>;
+    const sent = () => { if (!webAssistDialogs(checked.contents)?.pending()) input.onSent?.(); };
     const result = await withAssistantAction(record, tab, 'acting', async () => {
       if (checked.action === 'upload') {
         const invalid = validate(); if (invalid) return invalid;
-        const fileCount = await setWebAssistInputFiles(checked.contents, buildWebAssistActionScript({ action: 'upload', ref: checked.ref }, tab.controlContext?.scope), uploadFiles!.map(file => file.path), tab.observation?.frameId, validate, backgroundDirectory);
+        const fileCount = await setWebAssistInputFiles(checked.contents, buildWebAssistActionScript({ action: 'upload', ref: checked.ref }, tab.controlContext?.scope), uploadFiles!.map(file => file.path), targetFrameId, validate, backgroundDirectory);
         return { ok: true, outcome: 'acted', action: 'upload', file_count: fileCount };
       }
       if (checked.action === 'press') {
         if (checked.ref) { const focused = await prepare(); if (focused.ok === false) return focused; }
         const invalid = validate(); if (invalid) return invalid;
-        return dispatchWebAssistKeys(checked.contents, input.keys || '', validate, () => { pointerDispatched = true; });
+        return dispatchWebAssistKeys(checked.contents, input.keys || '', validate, () => { pointerDispatched = true; sent(); });
       }
       if (['click', 'check', 'uncheck', 'drag', 'hover', 'double_click', 'right_click'].includes(checked.action)) {
         const rendering = await wakeWebAssistRendering(checked.contents,
@@ -2729,7 +3367,7 @@ async function actOnWebAssistTab(
         }
         const result = await dispatchWebAssistPointer(checked.contents, prepare, validate,
           () => checked.contents.getZoomFactor(),
-          checked.drag, () => { pointerDispatched = true; }, checked.action);
+          checked.drag, () => { pointerDispatched = true; }, checked.action, input.onSent);
         if (result.ok && ['check', 'uncheck'].includes(checked.action)) {
           const verified = await withOperationTimeout(prepare(), {
             timeoutMs: 2000, code: 'input_timeout', stage: 'browser control state',
@@ -2739,6 +3377,7 @@ async function actOnWebAssistTab(
         }
         return result.ok ? { ...result, action: checked.action } : result;
       }
+      sent();
       const timeoutMs = checked.action === 'fill' && checked.text.length > 2000 ? 30_000 : 5000;
       return withOperationTimeout(prepare(), { timeoutMs, code: 'action_timeout', stage: 'browser action' });
     });
@@ -2833,7 +3472,7 @@ export async function navigateControlledWebAssist(
   const resolved = controlledRecord(userId, conversationId, scopeId);
   if (!('record' in resolved)) return { ok: false, code: resolved.code, error: resolved.error };
   const { record, tab } = resolved;
-  if (tab.userControlled) return userControlResult();
+  if (tab.userControlled) return userControlResult(tab);
   if (action === 'close') {
     removeTab(record, tab, true, true);
     return { ok: true, action: 'close', closed: true, tab_id: tab.id };
@@ -2880,15 +3519,15 @@ export async function waitForControlledWebAssist(
     return { ok: false, code: 'invalid_text', error: 'A text condition requires 1 to 240 characters.' };
   }
   const requestedTimeout = Number(input.timeoutMs);
-  const timeoutMs = Number.isFinite(requestedTimeout)
-    ? Math.max(250, Math.min(15_000, Math.round(requestedTimeout)))
-    : initial.tab.userControlled ? Math.max(8_000, WEB_ASSIST_USER_IDLE_MS + 1000) : 8_000;
+  const explicitTimeout = Number.isFinite(requestedTimeout);
+  let timeoutMs = explicitTimeout ? Math.max(250, Math.min(15_000, Math.round(requestedTimeout))) : 8_000;
   const started = Date.now();
   return withAssistantAction(initial.record, initial.tab, 'waiting', async () => {
     while (Date.now() - started < timeoutMs) {
       if (ended()) return endedResult;
       const current = controlledRecord(userId, conversationId, scopeId, initial.tab.id);
       if (!('record' in current)) return { ok: false, code: current.code, error: current.error };
+      timeoutMs = waitLimit(timeoutMs, Date.now() - started, current.tab, explicitTimeout);
       const loadFailure = pageLoadWaitFailure(current.tab);
       if (loadFailure) return loadFailure;
       const dialog = observeWebAssistInteraction(current.tab);
@@ -2923,7 +3562,7 @@ export async function waitForControlledWebAssist(
       await new Promise<void>((resolve) => setTimeout(resolve, Math.min(200, remaining)));
     }
     if (ended()) return endedResult;
-    return { ok: false, code: 'wait_timeout', error: 'The Web Assist wait timed out.', condition, timeout_ms: timeoutMs };
+    return waitUnmet(initial.tab, condition, timeoutMs, 'The Web Assist wait timed out.');
   });
 }
 
@@ -3009,8 +3648,8 @@ export async function navigateModelWebAssist(
 ): Promise<Record<string, unknown>> {
   const resolved = taskTab(userId, conversationId, input.tabId);
   if (!resolved.ok) return resolved;
-  if (resolved.tab.userControlled) return userControlResult();
-  if (resolved.tab.inputBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
+  if (resolved.tab.userControlled) return userControlResult(resolved.tab);
+  if (resolved.tab.inputBusy || resolved.tab.batchBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
   const action = String(input.action || '').trim();
   if (!['goto', 'back', 'forward', 'reload'].includes(action)) {
     return { ok: false, code: 'invalid_action', error: 'Navigation must be goto, back, forward, or reload.' };
@@ -3075,26 +3714,222 @@ export async function actOnModelWebAssist(
     filePaths?: unknown;
     values?: string[];
     keys?: string;
+    /** Tokens the result may spend on the page observed after the action; 0 skips it. */
+    observeBudget?: number;
   },
   lifetime: WebAssistActionLifetime = {},
 ): Promise<Record<string, unknown>> {
   const resolved = taskTab(userId, conversationId, input.tabId);
   if (!resolved.ok) return resolved;
   // Reject competing input before exposure can replace the running action's authority.
-  if (resolved.tab.inputBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
+  if (resolved.tab.inputBusy || resolved.tab.batchBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
   if (!PAGE_ACTIONS.has(String(input.action || '') as WebAssistPageAction)) return { ok: false, code: 'invalid_action', error: 'Unsupported Web Assist page action.' };
   ensureTabLoaded(resolved.record, resolved.tab);
+  const page = withModelPageId(resolved.tab, input);
+  if (!page.ok) return page;
+  input = page.input;
   const checked = checkWebAssistAction(resolved.tab, input);
   if (!checked.ok) return checked;
   const exposed = exposeTaskTabToModel(resolved);
   if (!exposed.ok) return exposed;
-  return actOnWebAssistTab(resolved.record, resolved.tab, input, lifetime);
+  const budget = typeof input.observeBudget === 'number' && Number.isFinite(input.observeBudget) ? Math.floor(input.observeBudget) : 0;
+  return actOnWebAssistTab(resolved.record, resolved.tab, input, lifetime, budget);
+}
+
+/** Page actions a batch step may take: those on an element of one read, and
+ *  page-level keys or scrolls. Uploads, drags and point input stay single
+ *  acts: they carry files, distances or screenshot coordinates. */
+const BATCH_ACTIONS = new Set(['click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'double_click', 'right_click', 'scroll']);
+export const MAX_WEB_ASSIST_BATCH_STEPS = 20;
+
+export interface WebAssistBatchStep {
+  elementRef?: string;
+  action: string;
+  text?: string;
+  values?: string[];
+  keys?: string;
+  direction?: 'up' | 'down' | 'top' | 'bottom' | 'left' | 'right';
+}
+
+/** Several page actions on one read, in order, in one model call. Every step
+ *  is checked against the read before any runs. A click or key press retires
+ *  a read; inside a batch the next step still uses it when nothing else did:
+ *  after each step the page gets a moment to navigate, raise an alert or open
+ *  a browser decision, and any of those, user input or another read ends the
+ *  batch. That next step's element must keep the label it was read with. A
+ *  step counts as done only once its input went out. One page read follows
+ *  when a step changed the page. */
+export async function actBatchOnModelWebAssist(
+  userId: string,
+  conversationId: string,
+  input: { tabId?: unknown; pageId?: unknown; steps: WebAssistBatchStep[]; observeBudget?: number },
+  lifetime: WebAssistActionLifetime = {},
+): Promise<Record<string, unknown>> {
+  const resolved = taskTab(userId, conversationId, input.tabId);
+  if (!resolved.ok) return resolved;
+  const { record, tab } = resolved;
+  if (tab.inputBusy || tab.batchBusy) return { ok: false, code: 'action_in_progress', error: 'An operation is already running on this page.' };
+  const steps = Array.isArray(input.steps) ? input.steps : [];
+  const total = steps.length;
+  if (!total || total > MAX_WEB_ASSIST_BATCH_STEPS) {
+    return { ok: false, code: 'invalid_steps', error: `Give 1 to ${MAX_WEB_ASSIST_BATCH_STEPS} steps.` };
+  }
+  ensureTabLoaded(record, tab);
+  const page = withModelPageId(tab, { pageId: input.pageId });
+  if (!page.ok) return page;
+  const read = tab.observation;
+  if (isBrowserDecision(read)) {
+    return { ok: false, code: 'invalid_action', error: 'Answer this browser decision with a single act.' };
+  }
+  const stepInputs = steps.map(step => ({
+    pageId: page.input.pageId,
+    ...(step.elementRef !== undefined ? { elementRef: step.elementRef } : {}),
+    action: step.action,
+    ...(typeof step.text === 'string' ? { text: step.text } : {}),
+    ...(Array.isArray(step.values) ? { values: step.values } : {}),
+    ...(typeof step.keys === 'string' ? { keys: step.keys } : {}),
+    ...(step.direction ? { direction: step.direction } : {}),
+  }));
+  for (const [index, step] of stepInputs.entries()) {
+    const refused = (result: Record<string, unknown>) => ({ ...result, failed_step: index + 1, steps_done: 0, steps_total: total });
+    if (!BATCH_ACTIONS.has(String(step.action))) {
+      return refused({ ok: false, code: 'invalid_action', error: 'A step takes click, fill, select, check, uncheck, press, hover, double_click, right_click or scroll.' });
+    }
+    const checked = checkWebAssistAction(tab, step);
+    if (!checked.ok) return refused(checked);
+  }
+  const exposed = exposeTaskTabToModel(resolved);
+  if (!exposed.ok) return exposed;
+  const ended = () => lifetime.signal?.aborted || lifetime.isActive?.() === false;
+  const controlRevision = tab.controlRevision || 0;
+  const alerts = () => webAssistDialogs(tab.view?.webContents)?.noticeCount() ?? 0;
+  const alertsBefore = alerts();
+  const left = () => (done + 1 === total ? `step ${total}` : `steps ${done + 1}-${total}`);
+  let done = 0;
+  let changed = false;
+  let stop: Record<string, unknown> | undefined;
+  let decision: Record<string, unknown> | undefined;
+  // What the page did after the last step, before the next one may run.
+  const settled = async (): Promise<boolean> => {
+    if (changed) await new Promise(resolve => setTimeout(resolve, ACT_OBSERVE_START_MS));
+    if (ended()) { stop = { ok: false, code: 'task_run_ended', error: 'This browser task turn has ended.' }; return false; }
+    if (tab.userControlled) { stop = userControlResult(tab); return false; }
+    const contents = tab.view?.webContents;
+    if (record.tabs.get(tab.id) === tab && contents && !contents.isDestroyed()) {
+      decision = observeWebAssistInteraction(tab);
+      if (decision) {
+        decision = { ...decision, outcome: decision.dialog_type === 'file_chooser' ? 'file_chooser_pending' : 'dialog_pending' };
+        return false;
+      }
+      // Anything that retires a read, other than the step itself, retired this one.
+      if (tab.observation === read && (tab.controlRevision || 0) === controlRevision && alerts() === alertsBefore
+        && !tab.loading && !contents.isLoading() && contents.getURL() === read!.url) return true;
+    }
+    stop = { ok: false, code: 'page_changed',
+      error: `${alerts() > alertsBefore ? `The page raised an alert after step ${done}` : `Step ${done} changed the page`}; ${left()} did not run. Continue from the page read.` };
+    return false;
+  };
+  const runSteps = async (): Promise<void> => {
+    for (const [index, step] of stepInputs.entries()) {
+      if (index > 0 && !await settled()) return;
+      let sent = false;
+      const result = await runWebAssistTabAction(record, tab,
+        { ...step, strictLabel: changed, nameCoverRefs: !changed, onSent: () => { sent = true; } }, lifetime);
+      if (result.ok !== true) { stop = result; return; }
+      if (result.outcome === 'dialog_pending' || result.outcome === 'file_chooser_pending') {
+        // Usually the step opened it. One open before the input went out kept
+        // the step from running.
+        if (sent) done += 1;
+        decision = result;
+        return;
+      }
+      done += 1;
+      if (tab.observation !== read) {
+        changed = true;
+        // Retired by this step alone: keep it for the next one, so anything
+        // that retires it from here on is seen.
+        if (tab.observation === undefined) tab.observation = read;
+      }
+    }
+  };
+  // One status for the whole batch, its pauses and the read after it.
+  return withAssistantAction(record, tab, 'acting', async () => {
+    tab.batchBusy = true;
+    try {
+      await runSteps();
+    } finally {
+      tab.batchBusy = false;
+      // Once a step changed the page, the read the steps used is not current.
+      if (changed && tab.observation === read) invalidateObservation(tab);
+    }
+    const progress = { steps_done: done, steps_total: total };
+    if (decision) {
+      return done < total
+        ? { ...decision, ...progress, ok: false, code: 'batch_stopped',
+          error: `A browser decision opened ${done ? `after step ${done}` : 'before step 1 was sent'}; ${left()} did not run. Answer it first.` }
+        : { ...decision, ...progress };
+    }
+    const budget = typeof input.observeBudget === 'number' && Number.isFinite(input.observeBudget) ? Math.floor(input.observeBudget) : 0;
+    const readAfter = !tab.observation && !['user_controlled', 'task_run_ended'].includes(String(stop?.code));
+    const observed = readAfter && budget > 0 ? await observeAfterAction(record, tab, lifetime, budget) : undefined;
+    const after = observed ? { observed } : tab.observation !== read ? { page_id_expired: true } : {};
+    return stop
+      ? { ...stop, failed_step: done + 1, ...progress, ...after }
+      : { ok: true, outcome: 'acted', ...progress, ...after };
+  });
+}
+
+/** A default wait outlasts a person's hold on the page when it can: `limit`
+ *  grows to the end of their idle lease, up to the longest wait. A caller's
+ *  own timeout is kept. */
+function waitLimit(limit: number, elapsed: number, tab: WebAssistTabRecord, explicit: boolean): number {
+  return explicit || !tab.userControlled ? limit
+    : Math.min(15_000, Math.max(limit, elapsed + WEB_ASSIST_USER_IDLE_MS + 1_000));
+}
+
+/** Why a wait ended unmet. While a person holds the page it cannot settle,
+ *  so say that rather than that the page was slow. Reading needs no control:
+ *  told only to wait, models slept through the hold before they read. */
+function waitUnmet(tab: WebAssistTabRecord, condition: string, timeoutMs: number, error: string): Record<string, unknown> {
+  return tab.userControlled ? { ...userControlResult(tab), condition, timeout_ms: timeoutMs,
+    error: `A person is using this page, so the wait did not finish. You can observe it now; acting works again ${WEB_ASSIST_USER_IDLE_MS / 1000} seconds after their last input.` }
+    : { ok: false, code: 'wait_timeout', error, condition, timeout_ms: timeoutMs };
+}
+
+/** Conditions a model wait can name. `text`, `text_gone` and `url` take
+ *  text; `element_gone` takes an element ref; `idle` takes nothing. */
+const MODEL_WAIT_CONDITIONS = new Set(['loaded', 'text', 'text_gone', 'element_gone', 'url', 'idle']);
+/** No DOM change and no request in flight or ending for this long is idle. */
+const WAIT_IDLE_MS = 500;
+/** A text, URL or element wait stops early once the page has been still this
+ *  long: nothing is loading, changing or being fetched, so no waiting will
+ *  meet the condition without another action. The DOM observer starts only
+ *  after the first second, so a wait met quickly runs no extra script. */
+const WAIT_STILL_MS = 2_000;
+const WAIT_STILL_PROBE_AFTER_MS = 1_000;
+
+interface DomActivity { observing: boolean; idle_ms: number; visible: boolean; complete: boolean }
+
+async function webAssistDomActivity(contents: WebContents): Promise<DomActivity | undefined> {
+  try {
+    const value = await withOperationTimeout(executeWebAssistScript(contents, WEB_ASSIST_DOM_ACTIVITY_SCRIPT),
+      { timeoutMs: 1_000, code: 'wait_timeout', stage: 'browser activity probe' }) as Partial<DomActivity> | undefined;
+    return value && typeof value === 'object' && typeof value.idle_ms === 'number' ? value as DomActivity : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function waitUrlMatches(raw: string, expected: string): boolean {
+  const shown = displayUrl(raw);
+  if (shown.includes(expected)) return true;
+  try { return decodeURI(shown).includes(expected); } catch { return false; }
 }
 
 export async function waitForModelWebAssist(
   userId: string,
   conversationId: string,
-  input: { tabId?: unknown; condition?: unknown; text?: unknown; timeoutMs?: unknown },
+  input: { tabId?: unknown; condition?: unknown; text?: unknown; timeoutMs?: unknown; elementRef?: unknown; pageId?: unknown },
   lifetime: WebAssistActionLifetime = {},
   onWaitBoundary?: () => void,
 ): Promise<Record<string, unknown>> {
@@ -3104,25 +3939,45 @@ export async function waitForModelWebAssist(
   const initial = taskTab(userId, conversationId, input.tabId);
   if (!initial.ok) return initial;
   const condition = String(input.condition || 'loaded');
-  if (condition !== 'loaded' && condition !== 'text') {
-    return { ok: false, code: 'invalid_condition', error: 'Wait condition must be loaded or text.' };
+  if (!MODEL_WAIT_CONDITIONS.has(condition)) {
+    return { ok: false, code: 'invalid_condition', error: 'Wait condition must be loaded, text, text_gone, element_gone, url or idle.' };
   }
   const expectedText = typeof input.text === 'string' ? input.text.trim() : '';
-  if (condition === 'text' && (!expectedText || expectedText.length > 240)) {
-    return { ok: false, code: 'invalid_text', error: 'A text condition requires 1 to 240 characters.' };
+  if (['text', 'text_gone', 'url'].includes(condition) && (!expectedText || expectedText.length > 240)) {
+    return { ok: false, code: 'invalid_text', error: `A ${condition} condition requires 1 to 240 characters.` };
+  }
+  // The element is the one the current read named; it is captured now, so a
+  // later read or action that retires the page_id cannot redirect the wait.
+  let gone: { ref: WebAssistStoredElementRef; frameId?: string } | undefined;
+  if (condition === 'element_gone') {
+    const page = withModelPageId(initial.tab, { pageId: input.pageId });
+    if (!page.ok) return page;
+    const observation = initial.tab.observation;
+    if (!observation || observation.pageId !== page.input.pageId) {
+      return { ok: false, code: 'stale_page', error: 'The page changed; observe it again before waiting on an element.' };
+    }
+    const ref = observation.refs.get(String(input.elementRef || ''));
+    if (!ref || !Number.isSafeInteger(ref.identity)) {
+      return { ok: false, code: 'unknown_element', error: 'Use an element ref from the current page observation.' };
+    }
+    gone = { ref, frameId: ref.frameId ?? observation.frameId };
   }
   const requestedTimeout = Number(input.timeoutMs);
-  const timeoutMs = Number.isFinite(requestedTimeout)
-    ? Math.max(250, Math.min(15_000, Math.round(requestedTimeout)))
-    : initial.tab.userControlled ? Math.max(8_000, WEB_ASSIST_USER_IDLE_MS + 1000) : 8_000;
+  const explicitTimeout = Number.isFinite(requestedTimeout);
+  let timeoutMs = explicitTimeout ? Math.max(250, Math.min(15_000, Math.round(requestedTimeout))) : 8_000;
   const exposed = exposeTaskTabToModel(initial);
   if (!exposed.ok) return exposed;
   const started = Date.now();
+  const startNavigation = initial.tab.navigationRevision || 0;
+  const watchesActivity = condition !== 'loaded';
+  // An idle wait measures quiet from its own start.
+  if (condition === 'idle') await webAssistDomActivity(initial.tab.view!.webContents);
   return withAssistantAction(initial.record, initial.tab, 'waiting', async () => {
     while (Date.now() - started < timeoutMs) {
       if (ended()) return endedResult;
       const current = taskTab(userId, conversationId, initial.tab.id);
       if (!current.ok) return current;
+      timeoutMs = waitLimit(timeoutMs, Date.now() - started, current.tab, explicitTimeout);
       const loadFailure = pageLoadWaitFailure(current.tab);
       if (loadFailure) return loadFailure;
       const dialog = observeWebAssistInteraction(current.tab);
@@ -3133,12 +3988,28 @@ export async function waitForModelWebAssist(
       const contents = current.tab.view.webContents;
       const navigationRevision = current.tab.navigationRevision || 0;
       const controlRevision = current.tab.controlRevision || 0;
+      const settled = !current.tab.userControlled && !current.tab.loading && !contents.isLoading();
+      const network = webAssistNetworkActivity(contents.id);
+      const networkQuietFor = network.inflight ? 0 : Date.now() - network.lastAt;
+      let activity: DomActivity | undefined;
       let matched = false;
       try {
         if (condition === 'loaded') {
-          matched = !current.tab.userControlled && !current.tab.loading && !contents.isLoading();
-        } else if (!current.tab.userControlled && !current.tab.loading && !contents.isLoading()) {
+          matched = settled;
+        } else if (condition === 'text' && settled) {
           matched = await readWebAssistTextCondition(contents, expectedText, started + timeoutMs, lifetime) === true;
+        } else if (condition === 'text_gone' && settled) {
+          matched = await readWebAssistTextCondition(contents, expectedText, started + timeoutMs, lifetime) === false;
+        } else if (condition === 'url') {
+          matched = !current.tab.userControlled && waitUrlMatches(contents.getURL(), expectedText);
+        } else if (condition === 'element_gone' && !current.tab.userControlled) {
+          // Leaving the page takes the element with it.
+          matched = navigationRevision !== startNavigation || await executeWebAssistScript(contents,
+            buildWebAssistElementGoneScript(gone!.ref), false, gone!.frameId).catch(error =>
+            error instanceof Error && error.message === 'browser_frame_unavailable') === true;
+        } else if (condition === 'idle' && settled && networkQuietFor >= WAIT_IDLE_MS) {
+          activity = await webAssistDomActivity(contents);
+          matched = !!activity?.observing && activity.idle_ms >= WAIT_IDLE_MS;
         }
       } catch {
         matched = false;
@@ -3154,9 +4025,19 @@ export async function waitForModelWebAssist(
         onWaitBoundary?.();
         return { ...interaction, condition, condition_matched: false };
       }
-      if (matched && Date.now() - started < timeoutMs
-        && latest.tab === current.tab && waitPageIsCurrent(latest.tab, contents, navigationRevision, controlRevision)) {
+      if (matched && Date.now() - started < timeoutMs && latest.tab === current.tab
+        && (condition === 'element_gone' || condition === 'url'
+          || waitPageIsCurrent(latest.tab, contents, navigationRevision, controlRevision))) {
         return { ok: true, tab_id: current.tab.id, condition, elapsed_ms: Math.max(0, Date.now() - started) };
+      }
+      if (!matched && watchesActivity && condition !== 'idle' && settled
+        && Date.now() - started >= WAIT_STILL_PROBE_AFTER_MS && networkQuietFor >= WAIT_STILL_MS) {
+        activity ||= await webAssistDomActivity(contents);
+        if (activity?.observing && activity.visible && activity.complete && activity.idle_ms >= WAIT_STILL_MS) {
+          return { ok: false, code: 'wait_page_still', condition, idle_ms: activity.idle_ms,
+            error: `The page has been still for ${Math.round(activity.idle_ms / 100) / 10} s: no DOM changes and no network requests. `
+              + 'The condition is unlikely to be met without another action; observe the page.' };
+        }
       }
       const remaining = started + timeoutMs - Date.now();
       if (remaining <= 0) break;
@@ -3164,7 +4045,7 @@ export async function waitForModelWebAssist(
       await new Promise<void>((resolve) => setTimeout(resolve, Math.min(200, remaining)));
     }
     if (ended()) return endedResult;
-    return { ok: false, code: 'wait_timeout', error: 'The browser wait timed out.', condition, timeout_ms: timeoutMs };
+    return waitUnmet(initial.tab, condition, timeoutMs, 'The browser wait timed out.');
   });
 }
 
@@ -3182,7 +4063,7 @@ export function retainModelWebAssistTab(
   }
   const resolved = taskTab(userId, conversationId, tabId);
   if (!resolved.ok) return resolved;
-  if (resolved.tab.userControlled) return userControlResult();
+  if (resolved.tab.userControlled) return userControlResult(resolved.tab);
   if (resolved.tab.lifetime.createdBy === 'user') {
     return { ok: false, code: 'user_owned_tab', error: 'User-created tabs already remain open without a retention mark.' };
   }
@@ -3200,7 +4081,7 @@ export function closeModelWebAssistTab(
 ): Record<string, unknown> {
   const resolved = taskTab(userId, conversationId, tabId);
   if (!resolved.ok) return resolved;
-  if (resolved.tab.userControlled) return userControlResult();
+  if (resolved.tab.userControlled) return userControlResult(resolved.tab);
   const closedTabId = resolved.tab.id;
   removeTab(resolved.record, resolved.tab, true, true);
   return { ok: true, closed: true, tab_id: closedTabId };
@@ -3314,7 +4195,7 @@ export function createModelPageVideoBrowser(
 
 /** Kept for native/CLI input compatibility; AI never opens a human file picker. */
 export async function chooseModelWebAssistFiles(_uid: string, _cid: string, _directory: boolean, lifetime: WebAssistActionLifetime = {}): Promise<Record<string, unknown>> {
-  if (lifetime.signal?.aborted || lifetime.isActive?.() === false) return { ok: false, code: 'task_run_ended' };
+  if (lifetime.signal?.aborted || lifetime.isActive?.() === false) return { ok: false, code: 'task_run_ended', error: 'This browser task turn has ended.' };
   return { ok: false, code: 'file_paths_required', error: 'Provide authorized absolute file_paths to an upload action. Use files in this task workspace or attachments; ask the user to attach external files when needed.' };
 }
 
@@ -3338,7 +4219,7 @@ export async function screenshotModelWebAssist(
   const { record, tab } = resolved;
   const exposed = exposeTaskTabToModel(resolved);
   if (exposed.ok === false) return fail(exposed.code);
-  if (tab.inputBusy || tab.userControlled) return fail('page_busy');
+  if (tab.inputBusy || tab.batchBusy || tab.userControlled) return fail('page_busy');
   const dialog = observeWebAssistInteraction(tab);
   if (dialog) return { content: JSON.stringify(dialog) };
   const contents = tab.view!.webContents;
@@ -3352,24 +4233,10 @@ export async function screenshotModelWebAssist(
   try {
     return await withAssistantAction(record, tab, 'observing', async () => {
       await applyDesktopViewport(tab);
-      let frames = await webAssistFrames(contents);
+      const frames = await webAssistFrames(contents);
       if (input.frameId && !frames.some(frame => frame.id === input.frameId)) return fail('unknown_frame');
-      const rectangles: Array<{ x: number; y: number; width: number; height: number }> = [];
-      const readMasks = async () => {
-        frames = await webAssistFrames(contents);
-        for (const frame of frames) {
-          const rects = await webAssistEvaluate(contents, WEB_ASSIST_SECRET_RECTS_SCRIPT, frame.id, true, false, frames);
-          if (!rects?.length) continue;
-          const project = async (x: number, y: number) => (await webAssistRootPointer(contents, frame.id, { pointer: { x, y } }, false, frames)).pointer;
-          const origin = await project(0, 0), axisX = await project(1, 0), axisY = await project(0, 1);
-          for (const rect of rects) {
-            const points = [[rect.x, rect.y], [rect.x + rect.width, rect.y], [rect.x, rect.y + rect.height], [rect.x + rect.width, rect.y + rect.height]]
-              .map(([x, y]) => ({ x: origin.x + x * (axisX.x - origin.x) + y * (axisY.x - origin.x), y: origin.y + x * (axisX.y - origin.y) + y * (axisY.y - origin.y) }));
-            const x = Math.min(...points.map(p => p.x)), y = Math.min(...points.map(p => p.y));
-            rectangles.push({ x, y, width: Math.max(...points.map(p => p.x)) - x, height: Math.max(...points.map(p => p.y)) - y });
-          }
-        }
-      };
+      const rectangles: WebAssistMaskRect[] = [];
+      const readMasks = async () => { rectangles.push(...await collectWebAssistSecretRects(contents)); };
       stage = 'render';
       const rendering = await wakeWebAssistRendering(contents, timeout => webAssistFrameWithin(contents, timeout), current);
       if (rendering === 'not_rendered' || !current()) return fail('page_not_rendered');
@@ -3390,16 +4257,8 @@ export async function screenshotModelWebAssist(
       const after: WebAssistVisualStamp = await webAssistEvaluate(contents, webAssistVisualStampScript);
       if (!current() || JSON.stringify(after) !== JSON.stringify(viewport)) return fail('page_changed');
       stage = 'encode';
-      const metadata = await imageMetadata(bytes);
-      const width = metadata.width!, height = metadata.height!;
+      const { masked, width, height, sx, sy } = await maskWebAssistCapture(bytes, viewport, rectangles);
       let capturedClip = [0, 0, viewport.width, viewport.height];
-      const sx = width / viewport.width, sy = height / viewport.height;
-      const mask = rectangles.map(rect => `<rect x="${rect.x * sx - 2}" y="${rect.y * sy - 2}" width="${Math.max(0, rect.width * sx + 4)}" height="${Math.max(0, rect.height * sy + 4)}" fill="black"/>`).join('');
-      // Mask at capture resolution before resizing, so the SVG and pixels use
-      // the same coordinates even on a high-DPI display.
-      const { data: masked } = await encodeImage(bytes, {
-        format: 'png', composite: [{ input: Buffer.from(`<svg width="${width}" height="${height}">${mask}</svg>`) }],
-      });
       let pixels = masked;
       if (clip) {
         const left = Math.floor(clip[0] * sx), top = Math.floor(clip[1] * sy);
@@ -3422,7 +4281,7 @@ export async function screenshotModelWebAssist(
       };
       observation.visual = { ...viewport, pageId: genId12() };
       tab.observation = observation;
-      return { content: JSON.stringify({ ok: true, tab_id: tab.id, page_id: observation.visual.pageId,
+      return { content: JSON.stringify({ ok: true, tab_id: tab.id, page_id: observation.visual.pageId, ...pageViewportFact(tab),
         viewport: { width: viewport.width, height: viewport.height }, clip: capturedClip, width: info.width, height: info.height, sensitive_fields_masked: true, untrusted_content: true }),
         images: [{ data: image.toString('base64'), mediaType: 'image/png' }] };
     });
@@ -3434,6 +4293,45 @@ export async function screenshotModelWebAssist(
     log.warn('browser screenshot failed', { stage, error: logErrorRef(error) }); return fail('screenshot_failed');
   }
   finally { tab.inputBusy = false; }
+}
+
+type WebAssistMaskRect = { x: number; y: number; width: number; height: number };
+
+/** Sensitive field boxes across every frame, in root viewport CSS pixels. */
+async function collectWebAssistSecretRects(contents: WebContents): Promise<WebAssistMaskRect[]> {
+  const rectangles: WebAssistMaskRect[] = [];
+  const frames = await webAssistFrames(contents);
+  for (const frame of frames) {
+    const rects = await webAssistEvaluate(contents, WEB_ASSIST_SECRET_RECTS_SCRIPT, frame.id, true, false, frames);
+    if (!rects?.length) continue;
+    const project = async (x: number, y: number) => (await webAssistRootPointer(contents, frame.id, { pointer: { x, y } }, false, frames)).pointer;
+    const origin = await project(0, 0), axisX = await project(1, 0), axisY = await project(0, 1);
+    for (const rect of rects) {
+      const points = [[rect.x, rect.y], [rect.x + rect.width, rect.y], [rect.x, rect.y + rect.height], [rect.x + rect.width, rect.y + rect.height]]
+        .map(([x, y]) => ({ x: origin.x + x * (axisX.x - origin.x) + y * (axisY.x - origin.x), y: origin.y + x * (axisX.y - origin.y) + y * (axisY.y - origin.y) }));
+      const x = Math.min(...points.map(p => p.x)), y = Math.min(...points.map(p => p.y));
+      rectangles.push({ x, y, width: Math.max(...points.map(p => p.x)) - x, height: Math.max(...points.map(p => p.y)) - y });
+    }
+  }
+  return rectangles;
+}
+
+/** Mask at capture resolution before any resize, so the SVG and pixels share
+ * coordinates even on a high-DPI display. `overlay` draws extra SVG on top,
+ * given the CSS-to-capture scale. */
+async function maskWebAssistCapture(
+  bytes: Buffer, viewport: { width: number; height: number }, rectangles: WebAssistMaskRect[],
+  overlay?: (scale: { x: number; y: number }) => string,
+): Promise<{ masked: Buffer; width: number; height: number; sx: number; sy: number }> {
+  const metadata = await imageMetadata(bytes);
+  const width = metadata.width!, height = metadata.height!;
+  const sx = width / viewport.width, sy = height / viewport.height;
+  const mask = rectangles.map(rect => `<rect x="${rect.x * sx - 2}" y="${rect.y * sy - 2}" width="${Math.max(0, rect.width * sx + 4)}" height="${Math.max(0, rect.height * sy + 4)}" fill="black"/>`).join('');
+  const extra = overlay ? overlay({ x: sx, y: sy }) : '';
+  const { data: masked } = await encodeImage(bytes, {
+    format: 'png', composite: [{ input: Buffer.from(`<svg width="${width}" height="${height}">${mask}${extra}</svg>`) }],
+  });
+  return { masked, width, height, sx, sy };
 }
 
 const WEB_ASSIST_SECRET_RECTS_SCRIPT = String.raw`(() => {
@@ -3503,12 +4401,14 @@ export function layoutWebAssist(
   for (const candidate of record.tabs.values()) {
     if (candidate !== tab) setTabVisible(candidate, false);
   }
-  if (tab.userActivity?.pointerHeld()) {
+  // A page dialog holds the page, so a press that opened it cannot reach its
+  // release there; the prompt's row must not wait for one.
+  if (tab.userActivity?.pointerHeld() && !webAssistDialogs(tab.view.webContents)?.pending()) {
     tab.pendingBounds = bounds;
     return { ok: true, state: rendererSnapshot(record), bounds: tab.view.getBounds() };
   }
   clearDeferredWebAssistBounds(tab);
-  tab.view.setBounds(bounds);
+  tab.view.setBounds(pageViewBounds(tab.pageSize, bounds));
   tab.bounds = bounds;
   setTabVisible(tab, true);
   revealDeferredAuthorizationPopups(record, tab);
@@ -3530,12 +4430,214 @@ export function navigateWebAssist(
   return { ok: true, state: rendererSnapshot(record) };
 }
 
+// ── Bringing a page into the task's chat (user-initiated, not model exposure) ──
+
+type WebAssistChatTab = { ok: true; record: WebAssistRecord; tab: WebAssistTabRecord; contents: WebContents; conversationId: string };
+type WebAssistChatFailure = { ok: false; code: string; error: string };
+export type WebAssistChatCapture = {
+  ok: true; kind: 'page' | 'element' | 'area'; target?: { type: string; label: string };
+  title: string; display_url: string; info: AttachmentInfo; reused?: boolean;
+};
+
+const chatAnnotations = new WeakMap<WebAssistTabRecord, { cancelled: boolean }>();
+
+/** The page a user brings into a task's chat: that task's selected tab here. */
+function chatCaptureTab(
+  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown },
+): WebAssistChatTab | WebAssistChatFailure {
+  if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
+  const conversationId = String(input?.conversationId || '');
+  if (!safeId(conversationId)) return { ok: false, code: 'invalid_conversation', error: 'Open Web Assist from a valid task.' };
+  const record = recordForSender(sender);
+  const tab = record && (typeof input?.tabId === 'string' && input.tabId ? record.tabs.get(input.tabId) : activeTab(record));
+  if (!record || !tab || tab.conversationId !== conversationId) {
+    return { ok: false, code: 'unknown_tab', error: 'This browser tab is unavailable.' };
+  }
+  const contents = tab.view?.webContents;
+  if (!contents || contents.isDestroyed() || tab.suspended || !webAssistPageUrl(contents.getURL())) {
+    return { ok: false, code: 'page_unavailable', error: 'There is no web page to add.' };
+  }
+  return { ok: true, record, tab, contents, conversationId };
+}
+
+/** The visible page with sensitive fields masked and an optional pick drawn on it. */
+async function captureWebAssistForChat(contents: WebContents, pick?: { rect: WebAssistPick['rect']; number: number }): Promise<Buffer> {
+  // Let the removed pick overlay leave the frame; a page that does not paint cannot hold this up.
+  await webAssistEvaluate(contents, 'new Promise(resolve => { requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))); setTimeout(() => resolve(false), 500); })');
+  const rectangles = await collectWebAssistSecretRects(contents);
+  const viewport: WebAssistVisualStamp = await webAssistEvaluate(contents, webAssistVisualStampScript);
+  const bitmap = await withOperationTimeout(contents.capturePage(undefined, { stayHidden: true }), {
+    timeoutMs: 5000, code: 'screenshot_timeout', stage: 'browser chat capture',
+  });
+  if (bitmap.isEmpty()) throw new Error('browser_capture_empty');
+  // A field that appeared during capture is masked too.
+  rectangles.push(...await collectWebAssistSecretRects(contents));
+  const { masked } = await maskWebAssistCapture(bitmap.toPNG(), viewport, rectangles,
+    pick ? scale => webAssistPickHighlightSvg(pick.rect, pick.number, scale) : undefined);
+  const { data } = await encodeImage(masked, {
+    format: 'png', resize: { width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true },
+  });
+  return data;
+}
+
+async function saveWebAssistChatCapture(
+  userId: string, resolved: WebAssistChatTab, name: string, pick?: WebAssistPick & { number: number },
+  documentUrl?: string,
+): Promise<WebAssistChatCapture | WebAssistChatFailure> {
+  const { contents, conversationId } = resolved;
+  const title = safeLabel(contents.getTitle());
+  // A pick inside a frame names that frame's document, where its selector applies.
+  const shownUrl = (documentUrl && displayUrl(documentUrl)) || displayUrl(contents.getURL());
+  let png: Buffer;
+  try {
+    png = await captureWebAssistForChat(contents, pick ? { rect: pick.rect, number: pick.number } : undefined);
+  } catch (error) {
+    log.warn('browser chat capture failed', { error: logErrorRef(error) });
+    return { ok: false, code: 'capture_failed', error: 'The page could not be captured.' };
+  }
+  const saved = await uploadAttachment(userId, conversationId, name, png);
+  if (saved.ok === false) return { ok: false, code: saved.error_code || 'attachment_failed', error: saved.error };
+  return {
+    ok: true,
+    kind: pick ? pick.kind : 'page',
+    ...(pick?.kind === 'element' ? { target: pick.target } : {}),
+    title, display_url: shownUrl, info: saved.info,
+    ...(saved.reused ? { reused: true } : {}),
+  };
+}
+
+/** Let the user pick an element (click) or area (drag) on the selected page
+ * of this task, then save the masked page with that pick drawn on it as a
+ * pending attachment of the task. Esc, Cancel, a new document or closing the
+ * tab ends it without saving anything. */
+export async function annotateWebAssistPage(
+  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown; number?: unknown },
+): Promise<WebAssistChatCapture | WebAssistChatFailure | { ok: true; cancelled: true }> {
+  const resolved = chatCaptureTab(userId, sender, input);
+  if (resolved.ok === false) return resolved;
+  const { record, tab, contents } = resolved;
+  if (chatAnnotations.has(tab)) return { ok: false, code: 'annotation_in_progress', error: 'This page is already being annotated.' };
+  const number = typeof input?.number === 'number' && Number.isInteger(input.number) && input.number >= 1 && input.number <= 99 ? input.number : 1;
+  const session = { cancelled: false };
+  chatAnnotations.set(tab, session);
+  const deadline = Date.now() + WEB_ASSIST_PICK_TIMEOUT_MS;
+  const live = () => !session.cancelled && Date.now() < deadline && record.tabs.get(tab.id) === tab
+    && tab.view?.webContents === contents && !contents.isDestroyed();
+  let pick: WebAssistPick | null = null;
+  let pickedFrame: WebAssistFrame | undefined;
+  // Pointer input inside a frame reaches only that frame's document, so each
+  // frame gets its own picker (the page first); the first pick wins.
+  let frames: WebAssistFrame[] = [];
+  let root: WebAssistFrame | undefined;
+  const pickers: WebAssistFrame[] = [];
+  try {
+    try {
+      frames = await webAssistFrames(contents);
+      root = frames.find(frame => !frame.parentId);
+      if (!root) throw new Error('browser_frame_unavailable');
+      await webAssistEvaluate(contents, webAssistPickStartScript, root.id, true, false, frames);
+      pickers.push(root);
+    } catch (error) {
+      log.warn('browser annotation failed', { stage: 'start', error: logErrorRef(error) });
+      return { ok: false, code: 'annotation_failed', error: 'This page cannot be annotated.' };
+    }
+    for (const frame of frames.filter(frame => frame !== root).slice(0, MAX_ANNOTATION_FRAMES)) {
+      // A frame that cannot take a picker leaves the rest of the page annotatable.
+      if (await webAssistEvaluate(contents, webAssistPickStartScript, frame.id, true, false, frames).catch(() => false)) pickers.push(frame);
+    }
+    polling: while (live()) {
+      await new Promise(resolve => setTimeout(resolve, WEB_ASSIST_PICK_POLL_MS));
+      if (!live()) break;
+      for (const frame of [...pickers]) {
+        // A new document has a new isolated world: the pick is gone. For the
+        // page that ends it; a frame that navigated just drops out.
+        const state = await webAssistEvaluate(contents, webAssistPickPollScript, frame.id, true, false, frames).catch(() => undefined);
+        if (state?.status === 'picked') {
+          pick = await webAssistPickOnPage(contents, frames, frame, state.result);
+          if (pick) pickedFrame = frame;
+          break polling;
+        }
+        if (state?.status === 'picking') continue;
+        if (frame === root || state?.status === 'cancelled') break polling;
+        pickers.splice(pickers.indexOf(frame), 1);
+      }
+    }
+  } catch (error) {
+    log.warn('browser annotation failed', { stage: 'pick', error: logErrorRef(error) });
+    return { ok: false, code: 'annotation_failed', error: 'This page cannot be annotated.' };
+  } finally {
+    chatAnnotations.delete(tab);
+    if (!contents.isDestroyed()) {
+      for (const frame of pickers) await webAssistEvaluate(contents, webAssistPickStopScript, frame.id, true, false, frames).catch(() => undefined);
+    }
+  }
+  if (!pick) return { ok: true, cancelled: true };
+  return saveWebAssistChatCapture(userId, resolved, `page-annotation-${number}.png`, { ...pick, number },
+    pickedFrame && pickedFrame !== root ? pickedFrame.url : undefined);
+}
+
+/** Frames, beyond the page itself, that take a picker during one annotation. */
+const MAX_ANNOTATION_FRAMES = 16;
+
+/** A pick in page CSS pixels: a frame's pick moves through its owners' boxes
+ *  and is cut to the part of the frame that shows. */
+async function webAssistPickOnPage(
+  contents: WebContents, frames: WebAssistFrame[], frame: WebAssistFrame, raw: any,
+): Promise<WebAssistPick | null> {
+  const viewport: WebAssistVisualStamp = await webAssistEvaluate(contents, webAssistVisualStampScript, undefined, true, false, frames);
+  if (!frame.parentId) return sanitizeWebAssistPick(raw, viewport);
+  const rect = raw?.rect;
+  const local = await webAssistEvaluate(contents, '({width:innerWidth,height:innerHeight})', frame.id, true, false, frames);
+  if (![rect?.x, rect?.y, rect?.width, rect?.height, local?.width, local?.height].every(value => typeof value === 'number' && Number.isFinite(value))) return null;
+  const left = Math.max(0, rect.x), top = Math.max(0, rect.y);
+  const right = Math.min(local.width, rect.x + rect.width), bottom = Math.min(local.height, rect.y + rect.height);
+  if (right <= left || bottom <= top) return null;
+  const corners: Array<{ x: number; y: number }> = [];
+  for (const [x, y] of [[left, top], [right, top], [left, bottom], [right, bottom]]) {
+    const mapped = await webAssistRootPointer(contents, frame.id, { pointer: { x, y } }, false, frames);
+    if (!mapped?.pointer) return null;
+    corners.push({ x: mapped.pointer.x, y: mapped.pointer.y });
+  }
+  const xs = corners.map(point => point.x), ys = corners.map(point => point.y);
+  const onPage = { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+  return sanitizeWebAssistPick({ ...raw, rect: onPage }, viewport);
+}
+
+/** Ends this window's annotation, if any; the pending call resolves as cancelled. */
+export function cancelWebAssistAnnotation(sender: WebContents): { ok: true; cancelled: boolean } {
+  let cancelled = false;
+  for (const tab of recordForSender(sender)?.tabs.values() || []) {
+    const session = chatAnnotations.get(tab);
+    if (session && !session.cancelled) { session.cancelled = true; cancelled = true; }
+  }
+  return { ok: true, cancelled };
+}
+
+/** Save the masked visible page as a pending attachment of this task. */
+export async function addWebAssistPageToChat(
+  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown },
+): Promise<WebAssistChatCapture | WebAssistChatFailure> {
+  const resolved = chatCaptureTab(userId, sender, input);
+  if (resolved.ok === false) return resolved;
+  if (chatAnnotations.has(resolved.tab)) return { ok: false, code: 'annotation_in_progress', error: 'This page is being annotated.' };
+  return saveWebAssistChatCapture(userId, resolved, 'page-screenshot.png');
+}
+
 export async function openWebAssistInDefaultBrowser(
   sender: WebContents,
 ): Promise<{ ok: true; opened: true } | { ok: false; code: string; error: string }> {
   const record = recordForSender(sender);
   const tab = record ? activeTab(record) : null;
-  const url = tab ? safeWebAssistUrl(tab.suspended?.url || tab.view?.webContents.getURL()) : null;
+  const current = tab ? tab.suspended?.url || tab.view?.webContents.getURL() : '';
+  // A local page opens as its file, in the app the system uses for it.
+  const local = localPageFilePath(current);
+  if (local) {
+    const failure = await shell.openPath(local).catch(error => String(error));
+    if (!failure) return { ok: true, opened: true };
+    log.warn('default browser open failed', { error: 'open_path_failed' });
+    return { ok: false, code: 'browser_open_failed', error: 'The page could not be opened in your default browser.' };
+  }
+  const url = safeWebAssistUrl(current);
   if (!url) return { ok: false, code: 'page_unavailable', error: 'There is no web page to open.' };
   try {
     await shell.openExternal(url);
@@ -3565,13 +4667,46 @@ export function webAssistState(sender: WebContents): { state: WebAssistSnapshot 
 // switch into another user's renderer session.
 registerUserSwitchHook('web-assist', (previousUid) => {
   accountGeneration++;
+  forgetLocalPages(previousUid);
+  drainRetiredViews(retired => retired.userId === previousUid);
   for (const record of [...records.values()]) {
-    if (record.ownerUserId === previousUid) closeRecord(record, true);
+    if (record.ownerUserId === previousUid) closeRecord(record, true, undefined, true);
   }
   for (const [key, binding] of conversationBindings) {
     if (binding.userId === previousUid) conversationBindings.delete(key);
   }
 });
+
+/** Model page size for a task tab; `fit` returns to the fitted desktop layout. */
+export function setModelWebAssistPageSize(
+  userId: string, conversationId: string, tabId: unknown, size: unknown,
+): Record<string, unknown> {
+  const resolved = taskTab(userId, conversationId, tabId);
+  if (!resolved.ok) return resolved;
+  if (size !== 'fit' && !isPageSizePreset(size)) return { ok: false, code: 'invalid_page_size', error: 'Use fit, 390x844, 768x1024, 1280x800 or 1920x1080.' };
+  const next: PageSize = size === 'fit' ? { mode: 'auto' } : { mode: 'fixed', preset: size };
+  // Nothing to change, so nothing to take from a person using the page.
+  if (pageSizeName(resolved.tab.pageSize) === pageSizeName(next)) return { ok: true };
+  if (resolved.tab.userControlled) return userControlResult(resolved.tab);
+  changePageSize(resolved.record, resolved.tab, next);
+  return { ok: true };
+}
+
+/** Trusted browser chrome: the user's page size for the selected task tab. */
+export function setWebAssistPageSize(sender: WebContents, input: { tabId?: unknown; size?: unknown }): Record<string, unknown> {
+  const record = recordForSender(sender);
+  const tab = record && record.tabs.get(String(input?.tabId || ''));
+  if (!record || !tab?.view || tab.conversationId !== activeConversationBySender.get(sender)) return { ok: false, code: 'unknown_tab' };
+  const size = input?.size;
+  const panel = tab.bounds || tab.view.getBounds();
+  let next: PageSize;
+  if (size === 'auto') next = { mode: 'auto' };
+  else if (size === 'zoom_in' || size === 'zoom_out') next = stepPageSize(tab.pageSize, panel, size === 'zoom_in' ? 'in' : 'out');
+  else if (isPageSizePreset(size)) next = { mode: 'fixed', preset: size };
+  else return { ok: false, code: 'invalid_page_size' };
+  changePageSize(record, tab, next);
+  return { ok: true, state: rendererSnapshot(record) };
+}
 
 export function resetWebAssistPermissions(sender: WebContents, tabId: unknown): Record<string, unknown> {
   const record = recordForSender(sender);
@@ -3587,7 +4722,10 @@ export function answerWebAssistPermission(sender: WebContents, input: { tabId?: 
   const tab = typeof input.tabId === 'string' ? record?.tabs.get(input.tabId) : undefined;
   if (!record || record.owner.webContents !== sender || record.activeTabId !== tab?.id
     || activeConversationBySender.get(sender) !== tab?.conversationId || !tab?.view) return { handled: false };
-  return { handled: respondWebAssistPermission(tab.view.webContents, input.requestId, input.allowed) };
+  const request = webAssistPermissionRequest(tab.view.webContents);
+  const handled = respondWebAssistPermission(tab.view.webContents, input.requestId, input.allowed);
+  if (handled && request) noteUserAnswer(record, tab, { dialog_type: 'permission', answer: input.allowed ? 'allow' : 'deny', origin: request.origin, permission: request.permission });
+  return { handled };
 }
 
 /** Only the active task tab's trusted chrome can answer a page-owned dialog. */
@@ -3612,6 +4750,12 @@ export function answerWebAssistDialog(sender: WebContents,
   if (pending.info.dialogType === 'prompt' && input.accepted && typeof input.value === 'string') {
     controller!.act(pending.id, 'fill', 'e3', input.value);
   }
-  return { handled: controller!.act(pending.id, 'click',
-    input.accepted || pending.info.dialogType === 'alert' ? 'e1' : 'e2').ok === true };
+  const accepted = input.accepted || pending.info.dialogType === 'alert';
+  const handled = controller!.act(pending.id, 'click', accepted ? 'e1' : 'e2').ok === true;
+  if (handled) {
+    const { dialogType, messageText } = pending.info;
+    noteUserAnswer(record, tab, { dialog_type: dialogType, answer: accepted ? 'ok' : 'cancel',
+      message: neutralizeWebAssistMarkers(messageText.slice(0, 500)), ...(messageText.length > 500 ? { message_truncated: true as const } : {}) });
+  }
+  return { handled };
 }

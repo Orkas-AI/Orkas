@@ -7,6 +7,7 @@
  */
 
 import { displayBrowserUrl } from './web_assist_url';
+import { estimateToolResultTokens } from '../util/tool-result-cap';
 
 export type WebAssistPageAction =
   | 'click'
@@ -29,23 +30,26 @@ export interface WebAssistElementSignature {
   label: string;
 }
 
+/** Host-side data for one element whose marker is inside the returned window.
+ *  The model reads the marker in `text` (built by the page script); these
+ *  fields stay in main-process memory so `act` can resolve the ref. */
 export interface WebAssistRawElement {
+  ref: string;
   path: number[];
   signature: WebAssistElementSignature;
-  tag: string;
-  role: string;
-  label: string;
-  input_type: string;
-  placeholder: string;
-  href: string;
-  disabled: boolean;
-  checked: boolean | null;
-  sensitive: boolean;
-  fillable: boolean;
-  options: string[];
-  option_count?: number;
+  href?: string;
   identity?: number;
   documentToken?: string;
+  /** Set by the host, never the page, for an element of an inlined child frame. */
+  frameId?: string;
+}
+
+/** A visible child frame owner. The page script leaves a one-newline
+ *  placeholder at `offset` (relative to the returned window) and the host
+ *  replaces it with that frame's own reading. */
+export interface WebAssistRawFrameSlot {
+  identity: number;
+  offset: number;
 }
 
 export interface WebAssistRawObservation {
@@ -53,16 +57,19 @@ export interface WebAssistRawObservation {
   title: string;
   document_kind?: 'non_html';
   content_type?: string;
+  /** Reading-order page text with interactive elements written in place as
+   *  `[e12 button "Save"]` markers, Markdown headings and list items. */
   text: string;
   text_offset: number;
   text_total: number;
   text_next_offset: number | null;
-  elements: WebAssistRawElement[];
-  element_offset: number;
-  element_count: number;
-  element_next_offset: number | null;
-  elements_truncated: boolean;
   text_truncated: boolean;
+  elements: WebAssistRawElement[];
+  frames?: WebAssistRawFrameSlot[];
+  /** Highest ref number this document assigned; inlined frames number after it. */
+  ref_end?: number;
+  /** An on-screen read (the read after a page-changing act). */
+  scope?: 'viewport';
 }
 
 export interface WebAssistStoredElementRef {
@@ -70,6 +77,8 @@ export interface WebAssistStoredElementRef {
   documentToken?: string;
   path: number[];
   signature: WebAssistElementSignature;
+  /** Frame that owns the element; absent means the frame that was observed. */
+  frameId?: string;
 }
 
 export type WebAssistPageScope = 'browser' | 'connector_setup';
@@ -78,12 +87,20 @@ export type WebAssistPageScope = 'browser' | 'connector_setup';
  *  change; these only move the window, so the default reply is what it was. */
 export interface WebAssistObserveWindow {
   textOffset?: number;
-  elementOffset?: number;
   frameId?: string;
   /** Estimated tokens the whole result may fill (host-side only; the page
    *  script never sees it). Omitted means the ordinary per-result ceiling. */
   tokenBudget?: number;
+  /** Host-only: read what is on screen (the read after a page-changing act).
+   *  Alerts, status and open dialogs are kept wherever they are, refs keep
+   *  their whole-page numbers, and a closing line counts what is off screen. */
+  viewport?: boolean;
 }
+
+/** Characters of the observed document per read, element markers included. */
+export const WEB_ASSIST_OBSERVE_WINDOW = 12_000;
+/** Characters of each child frame read inline into its parent's window. */
+export const WEB_ASSIST_FRAME_INLINE_WINDOW = 2_000;
 
 function safeOffset(value: unknown): number {
   const parsed = Math.floor(Number(value));
@@ -94,19 +111,29 @@ function safeOffset(value: unknown): number {
 export function webAssistObserveScript(
   scope: WebAssistPageScope = 'browser',
   window: WebAssistObserveWindow = {},
+  options: {
+    /** Number refs after this one (an inlined frame continues its parent's numbering). */
+    refBase?: number;
+    maxText?: number;
+  } = {},
 ): string {
+  const maxText = Math.max(1, safeOffset(options.maxText) || WEB_ASSIST_OBSERVE_WINDOW);
   return String.raw`
 (() => {
 
-  const MAX_ELEMENTS = 80;
-  const MAX_TEXT = 6000;
-  const TEXT_FROM = ${safeOffset(window.textOffset)};
-  const ELEMENT_FROM = ${safeOffset(window.elementOffset)};
+  const MAX_TEXT = ${maxText};
+  const VIEWPORT = ${window.viewport === true};
+  const TEXT_FROM = VIEWPORT ? 0 : ${safeOffset(window.textOffset)};
+  const REF_BASE = ${safeOffset(options.refBase)};
   const normalize = (value, cap = 240) => String(value == null ? '' : value)
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, cap);
+  // Element and frame markers are the only bracket forms the host and model
+  // rely on. Page-supplied text that starts one is shown with a full-width
+  // bracket, so a page cannot forge a marker for a different element.
+  const neutralize = (value) => String(value).replace(/\[(?=\/?(?:e\d|frame\b))/g, '\uFF3B');
   const isVisible = (element) => {
     if (!(element instanceof Element)) return false;
     const style = getComputedStyle(element);
@@ -162,86 +189,7 @@ export function webAssistObserveScript(
     if (!id) { id = identities.next++; identities.nodes.set(element, id); identities.refs.set(id, new WeakRef(element)); }
     return id;
   };
-  const selectors = [
-    'a[href]', 'button', 'input', 'select', 'textarea', '[contenteditable]:not([contenteditable="false"])', '[onclick]', '[tabindex]', 'canvas',
-    '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
-    '[role="tab"]', '[role="menuitem"]', '[role="combobox"]',
-    '[role="slider"]', '[role="listbox"]', '[role="grid"]', '[draggable="true"]', '[role="treeitem"]', '[role="option"]', '[role="switch"]', '[role="menuitemcheckbox"]',
-  ].join(',');
-  const candidates = [];
-  const seen = new Set();
-  const collect = (root) => {
-    for (const element of root.querySelectorAll(selectors)) {
-      if (seen.has(element)) continue;
-      seen.add(element);
-      candidates.push(element);
-      if (element.shadowRoot) collect(element.shadowRoot);
-    }
-    for (const host of root.querySelectorAll('*')) {
-      if (host.shadowRoot) collect(host.shadowRoot);
-      if (!seen.has(host)) {
-        const style = getComputedStyle(host);
-        if (['auto', 'scroll'].includes(style.overflowY) || ['auto', 'scroll'].includes(style.overflowX)) {
-          seen.add(host); candidates.push(host);
-        }
-      }
-    }
-  };
-  collect(document);
-  const rows = [];
-  for (const element of candidates) {
-    // Sites commonly hide their file input behind an Attach button. Upload
-    // needs a ref to that input; it does not send pointer input to it.
-    const uploadInput = element.tagName === 'INPUT'
-      && String(element.type).toLowerCase() === 'file';
-    if (!isVisible(element) && !uploadInput) continue;
-    const path = structuralPath(element);
-    if (!path.length) continue;
-    const tag = element.tagName.toLowerCase();
-    const role = normalize(element.getAttribute('role'), 40);
-    const inputType = normalize(element.getAttribute('type') || element.type, 40).toLowerCase();
-    const label = labelFor(element);
-    const sensitive = sensitiveControl(element);
-    const isFile = tag === 'input' && inputType === 'file';
-    const fillable = !isFile && !element.readOnly && (
-      tag === 'textarea'
-      || element.isContentEditable
-      || (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'image'].includes(inputType))
-    );
-    let href = '';
-    if (tag === 'a' && element.href) {
-      try {
-        const parsed = new URL(element.href, location.href);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          parsed.username = ''; parsed.password = '';
-          href = (${displayBrowserUrl.toString()})(parsed.toString());
-        }
-      } catch { /* omit malformed link */ }
-    }
-    const options = tag === 'select'
-      ? Array.from(element.options || []).slice(0, 30).map((option) => normalize(option.label || option.text, 160))
-      : [];
-    rows.push({
-      identity: identityFor(element),
-      documentToken: identities.token,
-      option_count: tag === 'select' ? element.options.length : 0,
-      path,
-      signature: { tag, type: inputType, role, label },
-      tag,
-      role,
-      label,
-      input_type: inputType,
-      placeholder: normalize(element.getAttribute('placeholder'), 160),
-      href,
-      disabled: Boolean(element.disabled || element.getAttribute('aria-disabled') === 'true'),
-      checked: (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio'))
-        ? Boolean(element.checked)
-        : null,
-      sensitive,
-      fillable,
-      options,
-    });
-  }
+  const title = normalize(document.title, 240);
   // A document that is not HTML *is* its payload. The code/pre strip further
   // down is aimed at a code block someone embedded in a page; applying it to a
   // whole JSON or text document made that entire class read as a blank page,
@@ -264,7 +212,7 @@ export function webAssistObserveScript(
     const chunkEnd = from + chunk.length;
     return {
       ok: true,
-      title: normalize(document.title, 240),
+      title,
       document_kind: 'non_html',
       content_type: normalize(contentType, 80),
       text: chunk,
@@ -273,40 +221,257 @@ export function webAssistObserveScript(
       text_next_offset: chunkEnd < payload.length ? chunkEnd : null,
       text_truncated: chunkEnd < payload.length,
       elements: [],
-      element_offset: 0,
-      element_count: 0,
-      element_next_offset: null,
-      elements_truncated: false,
+      frames: [],
+      ref_end: REF_BASE,
     };
   }
-  // Read each visible text node once, including table cells, ordinary divs and
-  // open shadow roots. Ancestor textContent duplicated nested rows and included
-  // hidden descendants; a tag whitelist silently dropped most console data.
-  // Keep form subtrees separate, and retain block/row and cell boundaries.
+  const selectors = [
+    'a[href]', 'button', 'input', 'select', 'textarea', '[contenteditable]:not([contenteditable="false"])', '[onclick]', '[tabindex]', 'canvas',
+    '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
+    '[role="tab"]', '[role="menuitem"]', '[role="combobox"]',
+    '[role="slider"]', '[role="listbox"]', '[role="grid"]', '[draggable="true"]', '[role="treeitem"]', '[role="option"]', '[role="switch"]', '[role="menuitemcheckbox"]',
+  ].join(',');
+  const candidates = [];
+  const scrollers = new Set();
+  const seen = new Set();
+  const collect = (root) => {
+    for (const element of root.querySelectorAll(selectors)) {
+      if (seen.has(element)) continue;
+      seen.add(element);
+      candidates.push(element);
+      if (element.shadowRoot) collect(element.shadowRoot);
+    }
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) collect(host.shadowRoot);
+      if (!seen.has(host)) {
+        const style = getComputedStyle(host);
+        if (['auto', 'scroll'].includes(style.overflowY) || ['auto', 'scroll'].includes(style.overflowX)) {
+          seen.add(host); candidates.push(host); scrollers.add(host);
+        }
+      }
+    }
+  };
+  collect(document);
+  // Sites commonly hide their file input behind an Attach button. Upload
+  // needs a ref to that input; it does not send pointer input to it.
+  const isUpload = (element) => element.tagName === 'INPUT' && String(element.type).toLowerCase() === 'file';
+  const marked = new Set();
+  for (const element of candidates) if (isUpload(element) || isVisible(element)) marked.add(element);
+  const parentOf = (node) => {
+    const parent = node.parentNode;
+    if (parent instanceof ShadowRoot) return parent.host;
+    return parent instanceof Element ? parent : null;
+  };
+  // An element that holds other controls is written as an opening marker
+  // followed by its content, so its descendants keep their own refs.
+  const holdsControls = new Set();
+  for (const element of marked) {
+    for (let node = parentOf(element); node && !holdsControls.has(node); node = parentOf(node)) holdsControls.add(node);
+  }
+  const quote = (value) => JSON.stringify(neutralize(value));
+  const IGNORED_ROLES = new Set(['presentation', 'none', 'generic']);
+  const kindOf = (element, tag, role, type) => {
+    if (role && !IGNORED_ROLES.has(role)) return role;
+    if (tag === 'a') return 'link';
+    if (tag === 'button') return 'button';
+    if (tag === 'select') return 'select';
+    if (tag === 'textarea') return 'textarea';
+    if (tag === 'input') {
+      if (type === 'checkbox' || type === 'radio') return type;
+      if (['button', 'submit', 'reset', 'image'].includes(type)) return 'button';
+      if (type === 'file') return 'file input';
+      return !type || type === 'text' ? 'input' : 'input:' + type;
+    }
+    if (element.isContentEditable) return 'editable';
+    if (tag === 'canvas') return 'canvas';
+    if (element.hasAttribute('onclick')) return 'clickable ' + tag;
+    if (element.getAttribute('draggable') === 'true') return 'draggable ' + tag;
+    if (scrollers.has(element)) return 'scrollable ' + tag;
+    if (element.hasAttribute('tabindex')) return 'focusable ' + tag;
+    return tag;
+  };
+  const rows = [];
+  let refCount = 0;
+  const describe = (element) => {
+    const path = structuralPath(element);
+    if (!path.length) return null;
+    const tag = element.tagName.toLowerCase();
+    const role = normalize(element.getAttribute('role'), 40);
+    const inputType = normalize(element.getAttribute('type') || element.type, 40).toLowerCase();
+    const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    const editable = !isField && element.isContentEditable;
+    const container = holdsControls.has(element) || scrollers.has(element);
+    let label = normalize(element.getAttribute('aria-label'));
+    if (!label && element.getAttribute('aria-labelledby')) {
+      const root = element.getRootNode();
+      label = normalize(element.getAttribute('aria-labelledby').split(/\s+/)
+        .map((id) => { const named = root.getElementById ? root.getElementById(id) : null; return named ? named.innerText || named.textContent : ''; })
+        .join(' '));
+    }
+    if (!label && element.labels) label = normalize(Array.from(element.labels).map((item) => item.innerText).join(' '));
+    // A short control whose text is its name is written once, as the marker.
+    // Anything longer, or holding other controls, is followed by its content.
+    let leaf = isField || editable;
+    if (!isField && !editable && !container) {
+      const inner = normalize(element.innerText, 400);
+      if (!label && inner.length <= 160) { label = inner; leaf = true; }
+      else if (label && (!inner || (inner.length <= 160 && label.toLowerCase().includes(inner.toLowerCase())))) leaf = true;
+    }
+    if (!label && tag === 'input' && ['submit', 'button', 'reset'].includes(inputType)) {
+      // The author's caption attribute, never the live value property.
+      label = normalize(element.getAttribute('value') || (inputType === 'submit' ? 'Submit' : inputType === 'reset' ? 'Reset' : ''));
+    }
+    if (!label) label = normalize(element.getAttribute('title') || element.getAttribute('alt'));
+    if (!label && !isField && element.querySelector) {
+      // Icon-only controls: an image's alt text or an SVG title names them.
+      const image = element.querySelector('img[alt]:not([alt=""]), svg[aria-label], svg title');
+      if (image) label = normalize(image.getAttribute('alt') || image.getAttribute('aria-label') || image.textContent);
+    }
+    const placeholder = normalize(element.getAttribute('placeholder'), 160);
+    if (!label && isField) label = placeholder || normalize(element.getAttribute('name'));
+    const flags = [];
+    if (placeholder && placeholder !== label) flags.push('placeholder=' + quote(placeholder));
+    if (element.disabled || element.getAttribute('aria-disabled') === 'true') flags.push('disabled');
+    if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) flags.push(element.checked ? 'checked' : 'unchecked');
+    else {
+      const checked = element.getAttribute('aria-checked');
+      if (checked === 'true') flags.push('checked');
+      else if (checked === 'mixed') flags.push('mixed');
+      else if (checked === 'false') flags.push('unchecked');
+    }
+    if (element.getAttribute('aria-selected') === 'true') flags.push('selected');
+    if (element.getAttribute('aria-pressed') === 'true') flags.push('pressed');
+    const expanded = element.getAttribute('aria-expanded');
+    if (expanded === 'true') flags.push('expanded');
+    else if (expanded === 'false') flags.push('collapsed');
+    if (sensitiveControl(element)) flags.push('sensitive');
+    const textEntry = editable || tag === 'textarea'
+      || (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'image'].includes(inputType));
+    if (textEntry && element.readOnly) flags.push('readonly');
+    if (tag === 'select') {
+      if (element.multiple) flags.push('multiple');
+      const options = Array.from(element.options || []);
+      const shown = options.slice(0, 30).map((option) => quote(normalize(option.label || option.text, 80)));
+      if (shown.length) flags.push('options:' + shown.join(',') + (options.length > shown.length ? ' +' + (options.length - shown.length) + ' more' : ''));
+      else flags.push('no options');
+    }
+    let href = '';
+    if (tag === 'a' && element.href) {
+      try {
+        const parsed = new URL(element.href, location.href);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          parsed.username = ''; parsed.password = '';
+          href = (${displayBrowserUrl.toString()})(parsed.toString());
+        }
+      } catch { /* omit malformed link */ }
+    }
+    if (href) flags.push('href=' + href.replace(/\[/g, '%5B').replace(/\]/g, '%5D').replace(/"/g, '%22'));
+    // Every control takes its whole-page number, shown or not, so an on-screen
+    // read and a whole-page read of the same document name it alike.
+    refCount += 1;
+    const ref = 'e' + (REF_BASE + refCount);
+    const row = {
+      ref,
+      identity: identityFor(element),
+      documentToken: identities.token,
+      path,
+      signature: { tag, type: inputType, role, label: labelFor(element) },
+      ...(href ? { href } : {}),
+    };
+    const kind = kindOf(element, tag, role, inputType);
+    return { leaf, row, marker: '[' + ref + ' ' + kind + (label ? ' ' + quote(label) : '') + (flags.length ? ' ' + flags.join(' ') : '') + ']' };
+  };
+  // Read each visible text node once, in reading order, including table
+  // cells, ordinary divs and open shadow roots, and write each interactive
+  // element where it appears. Headings and list items keep Markdown prefixes;
+  // rows and blocks keep line breaks and cells keep tabs.
   const parts = [];
-  const skippedTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'INPUT', 'TEXTAREA', 'SELECT',
-    ]);
-  const stack = document.body ? [{ node: document.body, hidden: false }] : [];
+  const emitted = new Set();
+  // On-screen reads skip what lies outside the viewport and count it by side.
+  const view = typeof window === 'undefined' ? globalThis : window;
+  const VIEW_HEIGHT = Number(view.innerHeight) || 0;
+  const VIEW_WIDTH = Number(view.innerWidth) || 0;
+  const offscreen = { above: { chars: 0, controls: 0 }, below: { chars: 0, controls: 0 } };
+  const placeOf = (rect, inherited) => {
+    // Without a known viewport nothing can be called off screen.
+    if (!VIEW_HEIGHT || !VIEW_WIDTH) return 'in';
+    if (!rect || (rect.width <= 0 && rect.height <= 0)) return inherited;
+    if (rect.bottom <= 0) return 'above';
+    if (rect.top >= VIEW_HEIGHT || rect.right <= 0 || rect.left >= VIEW_WIDTH) return 'below';
+    return 'in';
+  };
+  // The result of an action often appears away from the control: an alert at
+  // the top of the page, a dialog. These regions are read wherever they are.
+  const LIVE_ROLES = new Set(['alert', 'alertdialog', 'status', 'dialog']);
+  const liveRegion = (node, role) => LIVE_ROLES.has(role)
+    || ['assertive', 'polite'].includes(node.getAttribute('aria-live'))
+    || (node.tagName === 'DIALOG' && node.hasAttribute('open'));
+  const emit = (element, shown = true, place = 'in') => {
+    if (emitted.has(element)) return null;
+    emitted.add(element);
+    const described = describe(element);
+    if (!described) return null;
+    if (!shown) {
+      offscreen[place === 'above' ? 'above' : 'below'].controls += 1;
+      return described;
+    }
+    rows.push(described.row);
+    // Spaces keep an inline control apart from neighbouring text; the
+    // whitespace pass below drops them at line edges.
+    parts.push(' \u0001' + described.marker + '\u0002 ');
+    return described;
+  };
+  const skippedTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const fieldTags = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+  const stack = document.body ? [{ node: document.body, hidden: false, place: 'in', live: false }] : [];
   const visited = new Set();
   while (stack.length) {
     const entry = stack.pop();
-    if (entry.separator) { parts.push(entry.separator); continue; }
+    if (entry.separator !== undefined) { parts.push(entry.separator); continue; }
     const node = entry.node;
     if (visited.has(node)) continue;
     visited.add(node);
     if (node.nodeType === 3) {
-      if (!entry.hidden) parts.push(String(node.nodeValue || '').replace(/[\u0000-\u0020\u007f]+/g, ' '));
+      if (entry.hidden) continue;
+      const value = neutralize(String(node.nodeValue || '').replace(/[\u0000-\u0020\u007f]+/g, ' '));
+      if (VIEWPORT && !entry.live && entry.place !== 'in') offscreen[entry.place === 'above' ? 'above' : 'below'].chars += value.trim().length;
+      else parts.push(value);
       continue;
     }
     if (!(node instanceof Element)) continue;
-    if (skippedTags.has(node.tagName) || node.isContentEditable) continue;
+    if (skippedTags.has(node.tagName)) continue;
     const style = getComputedStyle(node);
-    if (style.display === 'none' || style.contentVisibility === 'hidden') continue;
+    if (style.display === 'none' || style.contentVisibility === 'hidden') {
+      // A hidden file input, or one inside a hidden block, still takes an
+      // upload; give it a ref here, on screen or not.
+      if (marked.has(node)) emit(node);
+      if (node.querySelectorAll) for (const input of node.querySelectorAll('input[type="file" i]')) if (marked.has(input)) emit(input);
+      continue;
+    }
     const hidden = style.visibility === 'hidden' || style.visibility === 'collapse';
     const role = node.getAttribute('role');
-    const separator = (style.display === 'table-cell' || role === 'cell' || role === 'gridcell' || role === 'columnheader') ? '\t'
+    const live = entry.live || (VIEWPORT && liveRegion(node, role));
+    const place = VIEWPORT ? placeOf(node.getBoundingClientRect(), entry.place) : 'in';
+    const shown = !VIEWPORT || live || place === 'in';
+    if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
+      const rect = node.getBoundingClientRect();
+      if (shown && !hidden && rect.width >= 40 && rect.height >= 20) parts.push('\u0003' + identityFor(node) + '\u0004');
+      continue;
+    }
+    const heading = /^H[1-6]$/.test(node.tagName) ? Number(node.tagName[1])
+      : role === 'heading' ? Math.min(6, Math.max(1, Number(node.getAttribute('aria-level')) || 2)) : 0;
+    const separator = heading ? '\n'
+      : (node.tagName === 'LI' || role === 'listitem') ? '\n'
+      : (style.display === 'table-cell' || role === 'cell' || role === 'gridcell' || role === 'columnheader' || role === 'rowheader') ? '\t'
       : (node.tagName === 'BR' || ['block', 'flex', 'grid', 'list-item', 'table-row'].includes(style.display) || role === 'row') ? '\n' : '';
     if (separator) parts.push(separator);
+    if (shown && heading) parts.push('#'.repeat(heading) + ' ');
+    else if (shown && (node.tagName === 'LI' || role === 'listitem')) parts.push('- ');
+    const described = marked.has(node) ? emit(node, shown, place) : null;
+    if ((described && described.leaf) || fieldTags.has(node.tagName) || node.isContentEditable) {
+      if (separator) parts.push(separator);
+      continue;
+    }
     if (separator) stack.push({ separator });
     // A shadow host's rendered children replace its light DOM. Slots expose
     // assigned nodes, with the ordinary fallback when nothing is assigned.
@@ -315,28 +480,71 @@ export function webAssistObserveScript(
       const assigned = node.assignedNodes({ flatten: true });
       if (assigned.length) children = assigned;
     }
-    for (let i = children.length - 1; i >= 0; i--) stack.push({ node: children[i], hidden });
+    for (let i = children.length - 1; i >= 0; i--) stack.push({ node: children[i], hidden, place, live });
   }
-  const joined = parts.join('').replace(/ *\t */g, '\t').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  const textFrom = Math.min(TEXT_FROM, joined.length);
-  const text = joined.slice(textFrom, textFrom + MAX_TEXT);
-  const textEnd = textFrom + text.length;
-  const elementFrom = Math.min(ELEMENT_FROM, rows.length);
-  const elements = rows.slice(elementFrom, elementFrom + MAX_ELEMENTS);
-  const elementEnd = elementFrom + elements.length;
+  const joined = parts.join('')
+    .replace(/ *\t */g, '\t')
+    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/\t{2,}/g, '\t')
+    .replace(/ {2,}/g, ' ')
+    .replace(/^(?:#{1,6}|-) *$/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+  // Markers and frame placeholders were delimited by control characters,
+  // which page text cannot contain (stripped above). Record where each one
+  // lands so a window never splits a marker.
+  let text = '';
+  const markers = [];
+  const slots = [];
+  const pattern = /\u0001([^\u0002]*)\u0002|\u0003(\d+)\u0004/g;
+  let last = 0;
+  for (let match = pattern.exec(joined); match; match = pattern.exec(joined)) {
+    text += joined.slice(last, match.index);
+    last = pattern.lastIndex;
+    if (match[1] !== undefined) {
+      markers.push({ start: text.length, end: text.length + match[1].length });
+      text += match[1];
+    } else {
+      slots.push({ identity: Number(match[2]), offset: text.length });
+      text += '\n';
+    }
+  }
+  text += joined.slice(last);
+  const total = text.length;
+  let from = Math.min(TEXT_FROM, total);
+  for (const marker of markers) if (marker.start < from && from < marker.end) { from = marker.start; break; }
+  let end = Math.min(total, from + MAX_TEXT);
+  for (const marker of markers) if (marker.start < end && end < marker.end) { end = marker.start > from ? marker.start : marker.end; break; }
+  // Never leave half of a surrogate pair at the end of the window.
+  if (end > from && end < total) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
+  }
+  // An on-screen read is one piece: it is not paged, and its closing line
+  // says what lies off screen (counts approximate; observe reads it all).
+  const note = !VIEWPORT ? '' : (() => {
+    const side = (name, count) => {
+      const amounts = [count.chars ? 'about ' + count.chars + ' characters' : '',
+        count.controls ? count.controls + (count.controls === 1 ? ' control' : ' controls') : ''].filter(Boolean);
+      return amounts.length ? amounts.join(' and ') + ' ' + name : '';
+    };
+    const sides = [side('above', offscreen.above), side('below', offscreen.below)].filter(Boolean);
+    if (!sides.length && end >= total) return '';
+    return '\n[on screen only; off screen: ' + (sides.join(', ') || 'more below') + '. observe reads the whole page]';
+  })();
   return {
     ok: true,
-    title: normalize(document.title, 240),
-    text,
-    text_offset: textFrom,
-    text_total: joined.length,
-    text_next_offset: textEnd < joined.length ? textEnd : null,
-    elements,
-    element_offset: elementFrom,
-    element_count: rows.length,
-    element_next_offset: elementEnd < rows.length ? elementEnd : null,
-    elements_truncated: elementEnd < rows.length,
-    text_truncated: textEnd < joined.length,
+    title,
+    text: text.slice(from, end) + note,
+    text_offset: from,
+    text_total: total,
+    text_next_offset: !VIEWPORT && end < total ? end : null,
+    text_truncated: end < total,
+    elements: rows.filter((row, index) => markers[index].start >= from && markers[index].end <= end),
+    frames: slots.filter((slot) => slot.offset >= from && slot.offset < end)
+      .map((slot) => ({ identity: slot.identity, offset: slot.offset - from })),
+    ref_end: REF_BASE + refCount,
+    ...(VIEWPORT ? { scope: 'viewport' } : {}),
   };
 })()
 `;
@@ -351,6 +559,137 @@ function scriptJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
+/** Page-world function `(target, x, y) => cover | null`: what covers `target`
+ *  at (x, y). From the topmost element there it walks up, stopping at the
+ *  target's own ancestors, to the nearest dialog, else the nearest fixed or
+ *  sticky layer, else the outermost covering ancestor. A layer with no
+ *  controls (a bare backdrop) defers to the page's open dialog. Lists up to
+ *  six visible controls with the controller identity an observe gave them; it
+ *  assigns none, so the host only names refs the model has read. Null when
+ *  the topmost element is the target's own ancestor (the target takes no
+ *  pointer input). Labels are page text. */
+export const WEB_ASSIST_COVER_FUNCTION = String.raw`(target, x, y) => {
+  const normalize = (value, cap) => String(value == null ? '' : value)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, cap);
+  const parentOf = (node) => {
+    const parent = node.parentNode;
+    if (parent instanceof ShadowRoot) return parent.host;
+    return parent instanceof Element ? parent : null;
+  };
+  const doc = target.ownerDocument || document;
+  let hit = doc.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  const holders = new Set();
+  for (let node = target; node; node = parentOf(node)) holders.add(node);
+  if (!hit || holders.has(hit)) return null;
+  const visible = (element) => {
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = getComputedStyle(element);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const dialogLike = (element) => {
+    const role = String(element.getAttribute('role') || '').toLowerCase();
+    return role === 'dialog' || role === 'alertdialog' || element.getAttribute('aria-modal') === 'true'
+      || (element.tagName === 'DIALOG' && element.open);
+  };
+  let layer = null, kind = '', top = hit;
+  for (let node = hit, depth = 0; node && !holders.has(node) && depth < 40; node = parentOf(node), depth++) {
+    top = node;
+    if (dialogLike(node)) { layer = node; kind = 'dialog'; break; }
+    if (!layer) {
+      const position = getComputedStyle(node).position;
+      if (position === 'fixed' || position === 'sticky') { layer = node; kind = position === 'fixed' ? 'overlay' : 'sticky bar'; }
+    }
+  }
+  if (!layer) { layer = top; kind = top.tagName === 'IFRAME' || top.tagName === 'FRAME' ? 'frame' : 'element'; }
+  const SELECTOR = 'button, a[href], input[type=button], input[type=submit], input[type=reset], input[type=checkbox], '
+    + '[role=button], [role=link], [role=menuitem], [role=checkbox], [role=switch], [role=tab]';
+  const buttonLike = (element) => element.tagName === 'BUTTON' || element.tagName === 'INPUT' || element.getAttribute('role') === 'button';
+  const controlsOf = (root) => {
+    const found = Array.from(root.querySelectorAll(SELECTOR)).filter(visible);
+    if (root.matches(SELECTOR) && visible(root)) found.unshift(root);
+    // A banner's choices first, then its links.
+    return [...found.filter(buttonLike), ...found.filter((element) => !buttonLike(element))].slice(0, 6);
+  };
+  let controls = controlsOf(layer);
+  if (!controls.length) {
+    const open = Array.from(doc.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]'))
+      .filter((element) => !holders.has(element) && visible(element)).reverse()
+      .find((element) => controlsOf(element).length);
+    if (open) { layer = open; kind = 'dialog'; controls = controlsOf(open); }
+  }
+  const textOf = (id) => {
+    const root = layer.getRootNode();
+    const element = root && root.getElementById ? root.getElementById(id) : doc.getElementById(id);
+    return element ? element.innerText : '';
+  };
+  const heading = layer.querySelector('h1, h2, h3, h4, h5, h6, [role=heading]');
+  const label = normalize(layer.getAttribute('aria-label')
+    || String(layer.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(textOf).join(' ')
+    || (heading && heading.innerText)
+    || layer.getAttribute('title')
+    || layer.innerText, 100);
+  const kindOf = (element) => {
+    const role = normalize(element.getAttribute('role'), 40);
+    if (role && !['presentation', 'none', 'generic'].includes(role)) return role;
+    if (element.tagName === 'A') return 'link';
+    if (element.tagName === 'INPUT') return element.type === 'checkbox' ? 'checkbox' : 'button';
+    return element.tagName.toLowerCase();
+  };
+  const nodes = globalThis.__orkasBrowserNodes;
+  return {
+    kind, label, token: nodes ? nodes.token : '',
+    controls: controls.map((element) => ({
+      identity: (nodes && nodes.nodes.get(element)) || 0,
+      kind: kindOf(element),
+      label: normalize(element.getAttribute('aria-label') || element.innerText || element.value
+        || element.getAttribute('title') || element.getAttribute('alt'), 60),
+    })),
+  };
+}`;
+
+const COVER_KINDS = new Set(['dialog', 'overlay', 'sticky bar', 'frame', 'element']);
+
+/** What the model reads when a control is covered: the layer and its
+ *  controls, each written as its marker when the current read showed it.
+ *  `refFor` maps a page identity to a ref of the current read in the frame
+ *  that was described. Labels are page text, quoted and marker-neutralized. */
+export function describeWebAssistCover(
+  raw: unknown,
+  refFor: (identity: number, token: string) => string | undefined,
+): { covered_by: string; error: string } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const cover = raw as { kind?: unknown; label?: unknown; token?: unknown; controls?: unknown };
+  const quote = (value: unknown, cap: number) => JSON.stringify(neutralizeWebAssistMarkers(
+    String(value ?? '').replace(/\s+/gu, ' ').trim().slice(0, cap)));
+  const kind = COVER_KINDS.has(String(cover.kind)) ? String(cover.kind) : 'element';
+  const label = String(cover.label ?? '').trim();
+  const token = typeof cover.token === 'string' ? cover.token : '';
+  let named = 0;
+  const controls = (Array.isArray(cover.controls) ? cover.controls : []).slice(0, 6)
+    .filter((control): control is { identity?: unknown; kind?: unknown; label?: unknown } => !!control && typeof control === 'object')
+    .map(control => {
+      const identity = Number(control.identity);
+      const ref = Number.isSafeInteger(identity) && identity > 0 ? refFor(identity, token) : undefined;
+      const marker = `${String(control.kind ?? '').replace(/[^\w :-]/gu, '').slice(0, 40) || 'control'} ${quote(control.label, 60)}`;
+      if (ref) named += 1;
+      return ref ? `[${ref} ${marker}]` : marker;
+    });
+  return {
+    covered_by: `${kind}${label ? ` ${quote(label, 100)}` : ''}${controls.length ? `; controls: ${controls.join(', ')}` : ''}`,
+    error: named
+      ? 'Another element covers this control (covered_by). Use one of its controls to close or answer it, then retry.'
+      : controls.length
+        ? 'Another element covers this control (covered_by); its controls are not in the current read. Observe the page, close or answer it, then retry.'
+        : 'Another element covers this control (covered_by). Observe the page to find how to close it, or press Escape.',
+  };
+}
+
 export function buildWebAssistActionScript(input: {
   ref?: WebAssistStoredElementRef;
   action: WebAssistPageAction | 'read_value' | 'options';
@@ -359,6 +698,9 @@ export function buildWebAssistActionScript(input: {
   text?: string;
   textOffset?: number;
   direction?: 'up' | 'down' | 'top' | 'bottom' | 'left' | 'right';
+  /** A batch step after one that changed the page: the element must still
+   *  carry the label it was read with, not only the same node identity. */
+  strictLabel?: boolean;
 }, scope: WebAssistPageScope = 'browser', options: {
   /** Prepare a checked pointer target for the host's native input path. */
   preparePointer?: boolean;
@@ -429,7 +771,7 @@ export function buildWebAssistActionScript(input: {
   };
   const expected = request.ref.signature;
   if (current.tag !== expected.tag || current.type !== expected.type || current.role !== expected.role
-      || (!request.ref.identity && expected.label && current.label !== expected.label)) {
+      || ((!request.ref.identity || request.strictLabel) && expected.label && current.label !== expected.label)) {
     return { ok: false, code: 'stale_element', error: 'The page changed; observe it again.' };
   }
   const optionDisabled = option => option.disabled
@@ -468,6 +810,7 @@ export function buildWebAssistActionScript(input: {
     return { ok: false, code: 'element_disabled', error: 'This element is disabled.' };
   }
   element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+  const describeCover = ${WEB_ASSIST_COVER_FUNCTION};
   const pointerTarget = () => {
     const rect = element.getBoundingClientRect();
     const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
@@ -480,7 +823,11 @@ export function buildWebAssistActionScript(input: {
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    if (!hit || (hit !== element && !element.contains(hit))) return { ok: false, code: 'element_obscured', error: 'Another element covers this control.' };
+    if (!hit || (hit !== element && !element.contains(hit))) {
+      let cover = null;
+      try { cover = describeCover(element, x, y); } catch {}
+      return { ok: false, code: 'element_obscured', error: 'Another element covers this control.', ...(cover ? { cover } : {}) };
+    }
     return { ok: true, pointer: { x, y, width: window.innerWidth, height: window.innerHeight } };
   };
   if (['click', 'drag', 'hover', 'double_click', 'right_click'].includes(request.action)) {
@@ -597,6 +944,51 @@ export function buildWebAssistActionScript(input: {
 `;
 }
 
+/** Whether a ref's element has left the page: detached, hidden or without
+ *  size, or its document replaced. Reads only; the ref is host data. */
+export function buildWebAssistElementGoneScript(ref: { identity?: number; documentToken?: string }): string {
+  const identity = Number.isSafeInteger(ref.identity) ? Number(ref.identity) : 0;
+  const token = scriptJson(typeof ref.documentToken === 'string' ? ref.documentToken : '');
+  return String.raw`
+(() => {
+  const nodes = globalThis.__orkasBrowserNodes;
+  const token = ${token};
+  if (!nodes || (token && nodes.token !== token)) return true;
+  const ref = nodes.refs.get(${identity});
+  const element = ref && ref.deref();
+  if (!element || !element.isConnected) return true;
+  const style = getComputedStyle(element);
+  if (style.display === 'none' || style.visibility === 'hidden') return true;
+  const rect = element.getBoundingClientRect();
+  return rect.width === 0 && rect.height === 0;
+})()
+`;
+}
+
+/** Time since the page's DOM last changed, from an observer this script
+ *  installs on first use in the controller world (zero right after). */
+export const WEB_ASSIST_DOM_ACTIVITY_SCRIPT = String.raw`
+(() => {
+  let tracker = globalThis.__orkasDomActivity;
+  if (!tracker) {
+    tracker = { last: performance.now(), observing: false };
+    try {
+      new MutationObserver(() => { tracker.last = performance.now(); })
+        .observe(document.documentElement || document, { subtree: true, childList: true, attributes: true, characterData: true });
+      tracker.observing = true;
+    } catch (error) { tracker.observing = false; }
+    Object.defineProperty(globalThis, '__orkasDomActivity', { value: tracker, configurable: true });
+  }
+  return {
+    observing: tracker.observing,
+    idle_ms: Math.round(performance.now() - tracker.last),
+    // Hidden documents run throttled timers, so their quiet is not stillness.
+    visible: document.visibilityState === 'visible',
+    complete: document.readyState === 'complete',
+  };
+})()
+`;
+
 export function buildWebAssistTextConditionScript(text: string): string {
   const expected = scriptJson(text);
   return String.raw`
@@ -607,6 +999,18 @@ export function buildWebAssistTextConditionScript(text: string): string {
 })()
 `;
 }
+
+const REF_PATTERN = /^e[1-9][0-9]{0,8}$/u;
+
+/** Host-side twin of the page script's guard: page-supplied text placed in an
+ *  observation (a dialog message) cannot forge an element or frame marker. */
+export function neutralizeWebAssistMarkers(value: string): string {
+  return value.replace(/\[(?=\/?(?:e\d|frame\b))/gu, '\uFF3B');
+}
+
+/** Page text plus inlined frames: the window, up to six 2,000-character
+ *  frames and their headers. A larger payload did not come from the script. */
+const MAX_OBSERVED_TEXT = 64_000;
 
 export function sanitizeWebAssistObservation(
   raw: unknown,
@@ -622,18 +1026,14 @@ export function sanitizeWebAssistObservation(
 } | null {
   if (!raw || typeof raw !== 'object' || (raw as { ok?: unknown }).ok !== true) return null;
   const source = raw as Partial<WebAssistRawObservation>;
-  const rows = Array.isArray(source.elements) ? source.elements.slice(0, 80) : [];
-  const elementOffset = Math.max(0, Math.floor(Number(source.element_offset)) || 0);
+  const rows = Array.isArray(source.elements) ? source.elements : [];
   const refs = new Map<string, WebAssistStoredElementRef>();
   const hrefs = new Set<string>();
   for (const row of rows) {
-    const href = row && typeof row.href === 'string' ? row.href.trim() : '';
+    if (!row || typeof row.ref !== 'string' || !REF_PATTERN.test(row.ref) || !Array.isArray(row.path) || !row.signature) continue;
+    const href = typeof row.href === 'string' ? row.href.trim() : '';
     if (href) hrefs.add(href);
-  }
-  const elements = rows.flatMap((row, index) => {
-    if (!row || !Array.isArray(row.path) || !row.signature) return [];
-    const ref = `e${elementOffset + index + 1}`;
-    refs.set(ref, {
+    refs.set(row.ref, {
       ...(Number.isInteger(row.identity) ? { identity: row.identity, documentToken: row.documentToken } : {}),
       path: row.path.filter((part) => Number.isInteger(part)).slice(0, 80),
       signature: {
@@ -642,34 +1042,9 @@ export function sanitizeWebAssistObservation(
         role: String(row.signature.role || '').slice(0, 40),
         label: String(row.signature.label || '').slice(0, 240),
       },
+      ...(typeof row.frameId === 'string' && row.frameId && row.frameId.length <= 128 ? { frameId: row.frameId } : {}),
     });
-    // Only values that differ from the default are sent: an absent text field
-    // is empty, an absent flag is false and an absent `checked` means the
-    // element is not a checkbox or radio. Defaults were about half of an
-    // observation's tokens and carried no information.
-    const tag = String(row.tag || '').slice(0, 40);
-    const element: Record<string, unknown> = { ref, tag };
-    const setText = (key: string, value: unknown, cap?: number) => {
-      const text = cap === undefined ? String(value || '') : String(value || '').slice(0, cap);
-      if (text) element[key] = text;
-    };
-    setText('role', row.role, 40);
-    setText('label', row.label, 240);
-    setText('input_type', row.input_type, 40);
-    setText('placeholder', row.placeholder, 160);
-    setText('href', row.href);
-    if (row.disabled === true) element.disabled = true;
-    if (typeof row.checked === 'boolean') element.checked = row.checked;
-    if (row.sensitive === true) element.sensitive = true;
-    if (row.fillable === true) element.fillable = true;
-    // A select reports its option count even when it is empty.
-    if (tag === 'select' && Number.isInteger(row.option_count)) element.option_count = row.option_count;
-    const options = Array.isArray(row.options)
-      ? row.options.slice(0, 30).map((option) => String(option).slice(0, 160))
-      : [];
-    if (options.length) element.options = options;
-    return [element];
-  });
+  }
   return {
     publicSnapshot: {
       page_id: pageId,
@@ -681,23 +1056,85 @@ export function sanitizeWebAssistObservation(
           content_type: String(source.content_type || '').slice(0, 80),
         }
         : {}),
-      text: String(source.text || '').slice(0, 6000),
+      ...(source.scope === 'viewport' ? { scope: 'viewport' } : {}),
+      text: String(source.text || '').slice(0, MAX_OBSERVED_TEXT),
       text_offset: Math.max(0, Math.floor(Number(source.text_offset)) || 0),
       text_total: Math.max(0, Math.floor(Number(source.text_total)) || 0),
       text_truncated: source.text_truncated === true,
       ...(Number.isFinite(Number(source.text_next_offset)) && source.text_next_offset !== null
         ? { text_next_offset: Math.max(0, Math.floor(Number(source.text_next_offset))) }
         : {}),
-      elements,
-      element_offset: elementOffset,
-      element_count: Math.max(elements.length + elementOffset, Number(source.element_count) || 0),
-      elements_truncated: source.elements_truncated === true,
-      ...(Number.isFinite(Number(source.element_next_offset)) && source.element_next_offset !== null
-        ? { element_next_offset: Math.max(0, Math.floor(Number(source.element_next_offset))) }
-        : {}),
       untrusted_content: true,
     },
     refs,
     hrefs,
   };
+}
+
+/** `[e12 button "Save" placeholder="…" href=…]`; quoted values may hold `]`. */
+const MARKER_PATTERN = /\[e[1-9][0-9]* (?:"(?:[^"\\\n]|\\.)*"|[^\]"\n])*\]/gu;
+/** An inlined child frame; it replaced a one-newline placeholder in the page text. */
+const FRAME_BLOCK_PATTERN = /\n\[frame [^\n]*\]\n[\s\S]*?\n\[\/frame\]\n/gu;
+
+/** Size a full observation the way read_files sizes a page: the result the
+ *  model receives stays within `budget` estimated tokens. Everything except
+ *  the page text is kept and the text is cut at the largest point that fits,
+ *  never inside an element marker. An inlined frame moves whole to the next
+ *  window, unless it opens this one; then it is cut and names its frame_id.
+ *  `text_next_offset` is an offset in the observed document, which an
+ *  inlined frame occupies as one character. */
+export function fitWebAssistObservation(
+  result: Record<string, unknown>,
+  budget: number,
+): Record<string, unknown> {
+  const limit = Math.max(0, Math.floor(budget));
+  const cost = (value: Record<string, unknown>) => estimateToolResultTokens(JSON.stringify(value));
+  if (cost(result) <= limit) return result;
+  const text = typeof result.text === 'string' ? result.text : '';
+  const textOffset = Number(result.text_offset) || 0;
+  const blocks = [...text.matchAll(FRAME_BLOCK_PATTERN)].map(match => ({
+    start: match.index!,
+    end: match.index! + match[0].length,
+    bodyStart: match.index! + match[0].indexOf(']\n') + 2,
+    frameId: /frame_id=([^\s\]]+)/u.exec(match[0].slice(0, match[0].indexOf(']\n') + 1))?.[1] || '',
+  }));
+  const markers = [...text.matchAll(MARKER_PATTERN)].map(match => ({ start: match.index!, end: match.index! + match[0].length }));
+  const documentOffset = (cut: number) => {
+    let inlined = 0;
+    for (const block of blocks) if (block.end <= cut) inlined += block.end - block.start - 1;
+    return textOffset + cut - inlined;
+  };
+  const build = (n: number): Record<string, unknown> => {
+    let cut = n;
+    const marker = markers.find(item => item.start < cut && cut < item.end);
+    if (marker) cut = marker.start;
+    const block = blocks.find(item => item.start < cut && cut < item.end);
+    if (block && block.start === 0) {
+      // Nothing of this window fits before its leading frame. Keep what fits
+      // of the frame, close it, and continue the page after it.
+      cut = Math.max(cut, block.bodyStart);
+      return {
+        ...result,
+        text: `${text.slice(0, cut)}\n(frame truncated: observe frame_id=${block.frameId} for the rest)\n[/frame]\n`,
+        text_truncated: true,
+        text_next_offset: documentOffset(block.end),
+      };
+    }
+    if (block) cut = block.start;
+    if (cut >= text.length) return result;
+    // Never leave half of a surrogate pair at the end of the window.
+    if (cut > 0) {
+      const code = text.charCodeAt(cut - 1);
+      if (code >= 0xD800 && code <= 0xDBFF) cut -= 1;
+    }
+    return { ...result, text: text.slice(0, cut), text_truncated: true, text_next_offset: documentOffset(cut) };
+  };
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (cost(build(mid)) <= limit) low = mid;
+    else high = mid - 1;
+  }
+  return build(low);
 }

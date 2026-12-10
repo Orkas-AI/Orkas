@@ -3,6 +3,65 @@ import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { expect, test } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
+
+test.describe('Commander browser', () => {
+
+
+  test('reads the main page through the configured Responses transport', async ({ modelOrkas }) => {
+    await modelOrkas.selectLocalResponsesModel();
+    const pageText = 'The gallery opens at 10 a.m.';
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><title>Gallery hours</title><p>${pageText}</p>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/hours`;
+      const created = await modelOrkas.invoke<any>('conversations.create', { title: 'Gallery hours' });
+      const cid = created.conversation.conversation_id;
+      const page = modelOrkas.page!;
+      await page.evaluate(async id => {
+        await (window as any).loadConversations();
+        (window as any).setView('conversation', id);
+        (window as any).ConversationInfo.openAndSetTab('browser');
+      }, cid);
+      const opened = await modelOrkas.invoke<any>('webAssist.open', { conversationId: cid, url });
+      expect(opened.ok).toBe(true);
+      const tabId = opened.state.active_tab_id;
+      await expect.poll(() => modelOrkas.electronApp!.evaluate(({ webContents }, pageUrl) =>
+        webContents.getAllWebContents().some(contents => contents.getURL() === pageUrl && !contents.isLoading()), url)).toBe(true);
+
+      let observations = 0;
+      modelOrkas.setModelRequestScript((request, tools) => {
+        const input = request.input;
+        if (Array.isArray(input)) {
+          const result = input.find(item => item.type === 'function_call_output' && item.call_id === 'observe-gallery');
+          if (result) {
+            const receipt = JSON.parse(result.output);
+            return { text: receipt.ok ? receipt.text : JSON.stringify(receipt) };
+          }
+        }
+        if (!tools.has('inner_browser')) {
+          return { calls: [{ callId: 'load-browser', name: 'tool_load', args: { groups: ['web'] } }] };
+        }
+        observations++;
+        return { calls: [{ callId: 'observe-gallery', name: 'inner_browser', args: { operation: 'observe', tab_id: tabId } }] };
+      });
+      await page.locator('#chat-input').fill('What time does the gallery on the open page open?');
+      await page.locator('#chat-send-btn').click();
+      await expect(page.locator('#chat-history .chat-message.assistant').last()).toContainText(pageText, { timeout: 30_000 });
+      expect(observations).toBe(1);
+      const request = modelOrkas.modelRequests.at(-1);
+      expect(request?.model).toBe('e2e-responses');
+      expect(request?.input).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'function_call_output', call_id: 'observe-gallery', output: expect.stringContaining(pageText) }),
+      ]));
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+});
 
 // Native executor and real MCP child -> run-local bridge -> real Electron page.
 // Local HTTP receipts and rendered responses prove submission without a model.
@@ -122,7 +181,7 @@ test('native and CLI browsers read fields, fill credentials, upload and submit o
     expect(listed.tabs.some((tab: any) => tab.tab_id === tabId)).toBe(true);
     expect(listed.tabs.some((tab: any) => tab.tab_id === foreignId)).toBe(false);
     let observed = await call({ operation: 'observe', tab_id: tabId });
-    const field = observed.elements.find((element: any) => element.label === 'Question');
+    const field = elementsOf(observed).find((element: any) => element.label === 'Question');
     expect(field).toBeTruthy();
     expect(await call({ operation: 'act', tab_id: tabId, page_id: observed.page_id, element_ref: field.ref, page_action: 'fill', text: 'orkas' })).toMatchObject({ ok: true });
     expect(await call({ operation: 'act', tab_id: tabId, page_id: observed.page_id, element_ref: field.ref, page_action: 'fill', text: 'Revised draft' })).toMatchObject({ ok: true });
@@ -137,7 +196,7 @@ test('native and CLI browsers read fields, fill credentials, upload and submit o
       await test.step(`${lane}: exact readback, sensitive fill without echo, upload and submission`, async () => {
         const observe = () => submitCall({ operation: 'observe', tab_id: tabId });
         const control = (snapshot: any, label: string) => {
-          const entry = snapshot.elements.find((element: any) => element.label === label);
+          const entry = elementsOf(snapshot).find((element: any) => element.label === label);
           expect(entry, label).toBeTruthy();
           return { tab_id: tabId, page_id: snapshot.page_id, element_ref: entry.ref };
         };

@@ -2,7 +2,7 @@
 import type { Input, MouseInputEvent, WebContents } from 'electron';
 import { OperationTimeoutError, withOperationTimeout } from '../util/operation-timeout';
 
-import { interruptOnWebAssistDialog, WebAssistDialogOpenedError } from './web_assist_dialogs';
+import { interruptOnWebAssistDialog, webAssistDialogs, WebAssistDialogOpenedError } from './web_assist_dialogs';
 import { ownsWebAssistDebugger } from './web_assist_protocol';
 
 type Result = Record<string, unknown>;
@@ -85,7 +85,11 @@ export async function dispatchWebAssistPointer(
   drag?: { x: number; y: number },
   onDispatch?: () => void,
   mode: string = 'click',
+  /** The whole gesture is going out to a page no dialog holds. A dialog the
+   *  gesture then opens cannot undo it; one open before means it never ran. */
+  onSent?: () => void,
 ): Promise<Result> {
+  const sent = () => { if (!webAssistDialogs(contents)?.pending()) onSent?.(); };
   const deadline = Date.now() + 2000;
   const command = async (method: string, params: Record<string, unknown>) => {
     const type = params.type === 'mousePressed' ? 'mouseDown' : params.type === 'mouseReleased' ? 'mouseUp' : 'mouseMove';
@@ -102,6 +106,8 @@ export async function dispatchWebAssistPointer(
   };
   let previous: Point | undefined;
   let point: Point | undefined;
+  // The last check found a described cover; reported if the wait runs out.
+  let covered: Result | undefined;
   // Wait only before input. Never replay a dispatched click or drag.
   while (Date.now() < deadline) {
     const invalid = validate();
@@ -118,8 +124,10 @@ export async function dispatchWebAssistPointer(
     }
     if (!result.pointer) {
       if (!['element_obscured', 'element_not_visible'].includes(String(result.code))) return result;
+      covered = result.code === 'element_obscured' && typeof result.covered_by === 'string' ? result : undefined;
       previous = undefined;
     } else {
+      covered = undefined;
       point = result.pointer as Point;
       if (![point.x, point.y, point.width, point.height].every(Number.isFinite)) {
         return { ok: false, code: 'action_failed', error: 'The control position is unavailable.' };
@@ -130,7 +138,7 @@ export async function dispatchWebAssistPointer(
     }
     await pause(50);
   }
-  if (!point) return { ok: false, code: 'element_not_ready', error: 'The control is moving, hidden or covered; observe the page again.' };
+  if (!point) return covered || { ok: false, code: 'element_not_ready', error: 'The control is moving, hidden or covered; observe the page again.' };
   const invalid = validate();
   if (invalid) return invalid;
   const end = { x: point.x + (drag?.x || 0), y: point.y + (drag?.y || 0) };
@@ -152,6 +160,7 @@ export async function dispatchWebAssistPointer(
   try {
     if (attachedHere) contents.debugger.attach('1.3');
     onDispatch?.();
+    if (mode === 'hover') sent();
     await command('Input.dispatchMouseEvent', { type: 'mouseMoved', ...last });
     if (mode === 'hover') return { ok: true, outcome: 'acted', action: 'hover' };
     // Hover handlers can replace or cover a control. Check again before pressing.
@@ -177,11 +186,13 @@ export async function dispatchWebAssistPointer(
         await pause(16);
       }
     }
+    if (mode !== 'double_click') sent();
     await release(1);
     if (mode === 'double_click') {
       const invalid = validate(); if (invalid) return invalid;
       pressed = true;
       await command('Input.dispatchMouseEvent', { type: 'mousePressed', ...last, button: 'left', buttons: 1, clickCount: 2 });
+      sent();
       await release(2);
     }
     return { ok: true, outcome: 'acted' };
@@ -195,6 +206,11 @@ export async function dispatchWebAssistPointer(
 }
 
 const pendingKeys = new WeakMap<WebContents, { key: string; type: string }>();
+/** The AI's own key event in flight, without consuming it for the activity watcher. */
+export function isWebAssistKeyEventPending(contents: WebContents, input: Input): boolean {
+  const expected = pendingKeys.get(contents);
+  return !!expected && expected.type === input.type && expected.key.toLowerCase() === String(input.key || '').toLowerCase();
+}
 export function consumeWebAssistKeyEvent(contents: WebContents, input: Input): boolean {
   const expected = pendingKeys.get(contents);
   if (!expected || expected.type !== input.type || expected.key.toLowerCase() !== String(input.key || '').toLowerCase()) return false;

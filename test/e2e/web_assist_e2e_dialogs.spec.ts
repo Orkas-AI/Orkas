@@ -3,6 +3,7 @@ import path from 'node:path';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { expect, test as base, OrkasTestApp } from './fixtures/orkas';
 import { analyzeWebAppLogs } from './fixtures/web-app-log-analysis';
+import { elementsOf } from './fixtures/observed-elements';
 
 const test = base.extend({
   orkas: async ({}, use, info) => {
@@ -73,7 +74,7 @@ test('keeps website dialogs in their task tab across AI and human handoff', asyn
     let s = await observe();
     expect(s).toMatchObject({ ok: true, dismissed_dialogs: [{ type: 'alert', message: 'Welcome' }] });
     expect((await facts()).nativeCalls).toBe(0);
-    const ref = (s: any, label: string) => s.elements.find((e: any) => e.label === label)?.ref;
+    const ref = (s: any, label: string) => elementsOf(s).find((e: any) => e.label === label)?.ref;
     for (const label of ['Wake', 'Notify']) {
       s = await observe();
       expect(await act(s, 'click', ref(s, label))).toMatchObject({ ok: true });
@@ -93,7 +94,7 @@ test('keeps website dialogs in their task tab across AI and human handoff', asyn
       const clicked = await act(s, 'click', ref(s, 'Confirm'));
       expect(clicked, JSON.stringify(clicked)).toMatchObject({ ok: true });
       s = await observe();
-      expect(s).toMatchObject({ ok: true, dialog_type: 'confirm', text: 'Continue?', untrusted_content: true });
+      expect(s).toMatchObject({ ok: true, dialog_type: 'confirm', text: '[e1 button "OK"]\n[e2 button "Cancel"]\nContinue?', untrusted_content: true });
       expect(await act(s, 'click', ref(s, accepted ? 'OK' : 'Cancel'))).toMatchObject({ ok: true });
       expect(await act(s, 'click', ref(s, 'OK'))).toMatchObject({ ok: false, code: 'stale_page' });
       await expect.poll(async () => (await facts()).page.confirmResult).toBe(accepted);
@@ -106,7 +107,7 @@ test('keeps website dialogs in their task tab across AI and human handoff', asyn
       expect(s.dialog_type).toBe('prompt');
       expect(JSON.stringify(s)).not.toContain('private-default');
       const value = '  张三\n😀  ';
-      expect(await act(s, 'fill', s.elements.find((e: any) => e.fillable).ref, value)).toMatchObject({ ok: true });
+      expect(await act(s, 'fill', elementsOf(s).find((e: any) => e.fillable).ref, value)).toMatchObject({ ok: true });
       expect(await act(s, 'click', ref(s, accepted ? 'OK' : 'Cancel'))).toMatchObject({ ok: true });
       await expect.poll(async () => (await facts()).page.promptResult).toBe(accepted ? value : null);
     }
@@ -115,7 +116,7 @@ test('keeps website dialogs in their task tab across AI and human handoff', asyn
     s = await observe(frame.frame_id);
     expect(await act(s, 'click', ref(s, 'Frame confirm'))).toMatchObject({ ok: true });
     s = await observe();
-    expect(s).toMatchObject({ dialog_type: 'confirm', text: 'Frame confirmation' });
+    expect(s).toMatchObject({ dialog_type: 'confirm', text: '[e1 button "OK"]\n[e2 button "Cancel"]\nFrame confirmation' });
     expect(await act(s, 'click', ref(s, 'Cancel'))).toMatchObject({ ok: true });
     await expect.poll(async () => (await facts()).page.frameResult).toBe(false);
     expect((await facts()).nativeCalls).toBe(0);
@@ -159,8 +160,8 @@ test('keeps website dialogs in their task tab across AI and human handoff', asyn
       (process as any).mainModule.require(a.lifePath).beginBrowserTaskRun('account-e2e', a.cid, 'dialogs-next');
     }, args);
     s = await observe();
-    expect(s).toMatchObject({ dialog_type: 'alert', text: 'Something went wrong. Please try again.' });
-    expect(s.elements.map((e: any) => e.label)).toEqual(['OK']);
+    expect(s).toMatchObject({ dialog_type: 'alert', text: '[e1 button "OK"]\nSomething went wrong. Please try again.' });
+    expect(elementsOf(s).map((e: any) => e.label)).toEqual(['OK']);
     expect(await act(s, 'click', 'e1')).toMatchObject({ ok: true });
     await expect(card).toBeHidden();
     await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }, a) => {

@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { expect, test } from './fixtures/orkas';
+import { settleTaskBrowserPages } from './fixtures/web-assist-settle';
 
 // This is a real Electron/Orkas bridge and lifecycle check with a controlled
 // native dependency. It is not phone authentication or Google acceptance.
@@ -64,6 +65,7 @@ test('Google phone passkey returns a browser-shaped assertion and cancels cleanl
     await expect.poll(() => orkas.electronApp!.evaluate(() => (globalThis as any).__phonePasskeyFixture.state.stopped)).toBe(2);
     await expect.poll(() => orkas.electronApp!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().filter(w => w.webContents.getURL().endsWith('/browser-passkey/index.html')).length)).toBe(0);
   } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
     await orkas.invoke('webAssist.close', {});
     await orkas.electronApp!.evaluate(() => (globalThis as any).__phonePasskeyFixture?.restore());
   }
