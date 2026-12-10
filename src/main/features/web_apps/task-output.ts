@@ -28,22 +28,25 @@ export function isAppTextDeliverable(text: string, format?: string): boolean {
     });
 }
 
+const deliveryExtensions = {
+    text: ['.txt', '.srt', '.json'],
+    image: ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.tiff', '.tif', '.svg', '.pdf', '.psd'],
+    video: ['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v'],
+    audio: ['.wav', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.flac', '.aiff'],
+};
+export function matchesAppDeliverableExtension(file: string, kind: keyof typeof deliveryExtensions): boolean {
+    return deliveryExtensions[kind].includes(path.extname(file).toLowerCase());
+}
+
 export async function isAppDeliverable(file: string, kind: 'image' | 'video' | 'audio' | 'text', signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return false;
     const size = (await fs.stat(file)).size;
-    if (!size) return false;
+    if (!size || !matchesAppDeliverableExtension(file, kind)) return false;
     const ext = path.extname(file).toLowerCase();
     if (kind === 'text') {
-        if (!['.txt', '.srt', '.json'].includes(ext)) return false;
         if (size > 2 * 1024 * 1024) throw new AppOutputUnverifiedError();
         return isAppTextDeliverable(await fs.readFile(file, 'utf8'));
     }
-    const extensions = {
-        image: ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.tiff', '.tif', '.svg', '.pdf', '.psd'],
-        video: ['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v'],
-        audio: ['.wav', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.flac', '.aiff'],
-    };
-    if (!extensions[kind].includes(ext)) return false;
     // These design-source formats are not FFmpeg streams. Retain the app's
     // existing PDF/PSD support; native generation/export owns their full checks.
     if (kind === 'image' && ['.pdf', '.psd', '.svg'].includes(ext)) {

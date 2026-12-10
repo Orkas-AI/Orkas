@@ -12,7 +12,8 @@ describe('writing versus target-site SEO/GEO responsibility', () => {
     const writer = readAgent('173d4235a431');
     expect(writer.description_zh).toContain('SEO/GEO');
     expect(writer.description_en).toMatch(/SEO\/GEO.*articles/i);
-    expect(writer.description_en).toMatch(/delivers copy only/i);
+    expect(writer.description_en).toMatch(/illustrates its own copy/i);
+    expect(writer.description_en).toMatch(/does not take standalone posters/i);
     expect(writer.workflow).toMatch(/complete SEO\/GEO (?:articles|writing) from the supplied topic/i);
     expect(writer.workflow).toMatch(/site diagnostics and website code are outside this role/i);
     expect(writer.inputs.filter((field: any) => field.required).map((field: any) => field.id)).toEqual(['task']);
@@ -27,23 +28,30 @@ describe('writing versus target-site SEO/GEO responsibility', () => {
     expect(seo.workflow).toMatch(/CONTENT is target-site page optimization, not standalone editorial\/social copy/);
     expect(seo.workflow).toMatch(/CONTENT creates an answer-first brief and target-page draft.*optimization goal/);
     expect(seo.workflow).toContain('publishing remains APPLY');
-    expect(seo.workflow).toMatch(/APPLY requires a supplied local repository path/);
+    expect(seo.workflow).toMatch(/APPLY uses supplied or host-scoped source repo/);
     expect(seo.workflow).toMatch(/user's current request authorizes the exact source-change batch/);
-    expect(seo.inputs.filter((field: any) => field.required).map((field: any) => field.id)).toEqual(['url']);
+    expect(seo.inputs.filter((field: any) => field.required).map((field: any) => field.id)).toEqual(['request']);
+    expect(seo.inputs.find((field: any) => field.id === 'url')).toMatchObject({ required: false });
+    expect(seo.inputs.find((field: any) => field.id === 'repo_path')).toMatchObject({ required: false });
+    expect(seo.workflow).toContain('answer general questions directly');
+    expect(seo.workflow).toContain('Require url only for missing live target');
   });
 
   it('assembles both responsibility boundaries without changing capabilities or duplicating handback', async () => {
     const writer = readAgent('173d4235a431');
     const seo = readAgent('e064dca9e1bd');
-    expect(writer.tool_list).toEqual(['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'connectors']);
+    expect(writer.tool_list).toEqual(['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'media.image', 'connectors']);
     expect(writer.skill_list).toEqual(['9dfbd4e00c0d', 'de1fe2e2c26a', 'de52c67d49dd']);
-    expect(seo.tool_list).toEqual(['workspace.read', 'workspace.write', 'workspace.execute.command', 'web', 'connectors']);
+    expect(seo.tool_list).toEqual(['workspace.read', 'workspace.write', 'workspace.execute.command', 'library', 'web', 'connectors']);
     expect(seo.skill_list).toEqual(['seo-crawl', 'seo-tech-audit', 'seo-content', 'seo-schema', 'seo-cwv', 'geo-score', 'geo-probe', 'seo-keywords', 'seo-opportunity', 'seo-monitor', 'seo-report', 'seo-backlink-value']);
     expect(writer.workflow).toMatch(/complete independent copy.*return production scope.*shared capability handback/i);
     for (const spec of [writer, seo]) {
       const normalized = normalizeAgent(spec, 'builtin')!;
       const prompt = await _buildAgentInGroupSystemPromptForTest(normalized, '/test/copy-seo', 'en');
       expect(prompt).toContain(spec.workflow);
+      const schema = JSON.parse(prompt.match(/### inputs_schema\s*\n([^\n]+)/)![1]);
+      expect(schema.filter((field: any) => field.required).map((field: any) => field.id))
+        .toEqual([spec === seo ? 'request' : 'task']);
       for (const standard of spec.standards) expect(prompt.split(standard)).toHaveLength(2);
       expect(prompt.split('<handback reason="capability_boundary" />')).toHaveLength(2);
       expect(spec.workflow).not.toMatch(/@commander|<handback|ContentWriter|SeoGeoAgent/);

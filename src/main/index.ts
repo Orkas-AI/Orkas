@@ -1,3 +1,5 @@
+import { onConnectorActivityChanged } from './util/activity-notification-events';
+import { registerUserSwitchHook } from './features/user-switch-hooks';
 import { onVideoCanvasJob } from './features/video_canvas_jobs';
 import { createShutdownCoordinator } from './util/shutdown';
 import { scheduleChatApiPreload } from './features/model-api-preload';
@@ -42,6 +44,7 @@ import { installWindowPresentationEvents } from './util/window-presentation';
 // rather than in index.ts body (esbuild CJS hoists imports → body runs
 // after paths.ts loads, which is too late to set the env var).
 import './install-data-root.cjs';
+import { isPreviewContents } from './features/preview_windows';
 import { resolveCliCommand } from './features/local_agents/spawn-command';
 import { createOptionalTray } from './util/app-tray';
 import { captureWindowsShutdownProcesses } from './util/windows-shutdown-processes';
@@ -96,6 +99,8 @@ try {
   /* userData may be unavailable in unusual test hosts; the default is fine. */
 }
 
+import { LOCAL_PAGE_SCHEME, LOCAL_PAGE_SCHEME_PRIVILEGES } from './util/local-page-scheme';
+
 // Register the KB file protocol BEFORE `app.whenReady()` — privileged
 // schemes can't be added after. `kb-file:///<relpath>` serves a single
 // file out of the current active user's `<uid>/cloud/contexts/`. Used by
@@ -135,6 +140,9 @@ protocol.registerSchemesAsPrivileged([
     scheme: 'chat-app',
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
   },
+  // `orkas-page://<grant>/<path>` shows a local HTML page the user opened in
+  // the task browser; only the browser session serves it.
+  { scheme: LOCAL_PAGE_SCHEME, privileges: { ...LOCAL_PAGE_SCHEME_PRIVILEGES } },
 ]);
 
 import * as paths from './paths';
@@ -193,6 +201,7 @@ void installEnvProxyDispatcher();
 import { installFetchDiag } from './model/core-agent/fetch-diag';
 installFetchDiag();
 
+import { onCliQuestionsChanged } from './util/cli-question-updates';
 import { hasActiveWork, prepareForShutdown, resumeAfterFailedShutdown, subscribeTaskTerminals, type TaskTerminalEvent } from './features/group_chat/bus';
 import { setFetchImplementation } from './util/retry';
 setFetchImplementation((input, init) => net.fetch(input as Parameters<typeof net.fetch>[0], init));
@@ -216,6 +225,7 @@ import * as projectTasks from './features/project_tasks';
 import * as projects from './features/projects';
 import { onProjectGoalChanged } from './features/project_goal';
 import * as conversationFiling from './features/conversation_filing';
+import { onStandaloneProjectCreated } from './features/project_setup_tool';
 import * as systemSkills from './features/system_skills';
 import * as bundledContentStartup from './features/bundled_content_startup';
 import * as builtinMarketplaceStartup from './features/builtin_marketplace_startup';
@@ -285,14 +295,30 @@ function rendererChannel(channel: string, options: RendererChannelOptions): Rend
   return created;
 }
 const taskTerminalUi = rendererChannel('conversation:task_terminal', { maxPending: 100, ownerScoped: true });
+const projectUpdatesChanged = rendererChannel('projects:updates-changed', { maxPending: 1, ownerScoped: true });
 const videoCanvasJob = rendererChannel('conversations:video-canvas-job', { maxPending: 50, ownerScoped: true });
 const conversationFilingFailure = rendererChannel('conversations:filing-failed', { maxPending: 20, ownerScoped: true });
 
+registerUserSwitchHook('saved-app-recovery-prewarm', (_previousUid, nextUid) => {
+  // Account adoption can move the data root during the synchronous switch.
+  queueMicrotask(() => {
+    if (users.hasActiveUser() && users.getActiveUserId() === nextUid) {
+      void savedApps.primeSavedAppRecovery(nextUid).catch(error => {
+        log.warn('saved app recovery prewarm deferred', { error: logErrorSummary(error) });
+      });
+    }
+  });
+});
 function emitTaskTerminalToRenderer(event: TaskTerminalEvent): void {
   // App requests own their result UI and private execution lifecycle.
   if (paths.appConversationOwner(event.conversation_id)) return;
   const { user_id: ownerUserId, ...terminal } = event;
   taskTerminalUi.emit({ type: 'terminal', ...terminal }, ownerUserId);
+  void import('./features/project_updates').then(({ recordUpdateTerminal }) => recordUpdateTerminal(event))
+    .then((changed) => {
+      if (changed) projectUpdatesChanged.emit({}, ownerUserId);
+    })
+    .catch(error => log.warn('Task update receipt unavailable', logErrorSummary(error)));
 }
 
 let modelApiPreloadScheduled = false;
@@ -465,12 +491,16 @@ function registerIpc(
   projectTasks.onTasksChanged((e) => ipc.broadcastToRenderer('projects:tasks-changed', {
     projectId: e.pid,
   }));
-  const stopAutomationRunEnds = autoTasks.subscribeRunEnds(({ userId, cid, taskId }) => {
-    if (users.hasActiveUser() && users.getActiveUserId() === userId) ipc.broadcastToRenderer('conversations:automation_run_ended', { cid, taskId });
+  const stopAutomationRunEnds = autoTasks.subscribeRunEnds(({ userId, cid, taskId, projectId }) => {
+    if (users.hasActiveUser() && users.getActiveUserId() === userId) ipc.broadcastToRenderer('conversations:automation_run_ended', { cid, taskId, projectId });
   });
   app.once('will-quit', stopAutomationRunEnds);
   // A conversation filed under a project by the host has no renderer request to
   // answer, so the sidebar is told directly.
+  onStandaloneProjectCreated((event) => {
+    if (!users.hasActiveUser() || users.getActiveUserId() !== event.userId) return;
+    ipc.broadcastToRenderer('projects:created', { userId: event.userId });
+  });
   conversationFiling.onConversationFiled((e) => {
     if (!users.hasActiveUser() || users.getActiveUserId() !== e.userId) return;
     ipc.broadcastToRenderer('conversations:filed', { conversation: e.conversation });
@@ -493,6 +523,10 @@ function registerIpc(
   conversationTaskBoard.onBacklogExecutionChanged((e) => ipc.broadcastToRenderer('projects:tasks-changed', {
     projectId: e.pid,
   }));
+  conversationTaskBoard.onBlockedConversationChanged(uid => projectUpdatesChanged.emit({}, uid));
+  const stopCliQuestionUpdates = onCliQuestionsChanged(uid => projectUpdatesChanged.emit({}, uid));
+  app.once('will-quit', stopCliQuestionUpdates);
+  app.once('will-quit', onConnectorActivityChanged(uid => projectUpdatesChanged.emit({}, uid)));
 
   ipcMain.handle('orkas.ping', () => {
     return { ok: true, pong: 'pong', ts: storage.nowIso() };
@@ -698,7 +732,7 @@ function registerIpc(
       builtin_skills_dir: 'X', custom_skills_dir: 'X',
       agents_index: '', plan_state: '',
       project_tasks_rules: '',
-      os: 'X', working_dir: 'X', shell_hint: '',
+      os: 'X', working_dir: 'X', workspace_scope: '', shell_hint: '',
       output_format_hint: 'X',
       project_files_block: '',
     });
@@ -1270,7 +1304,7 @@ function _pathnameToAbsPath(pathname: string): string {
   const decoded = decodeURIComponent(pathname || '');
   if (process.platform === 'win32') {
     // Match `/X:/...` or `/X:\...` — strip the synthetic leading slash.
-    if (/^\/[A-Za-z]:[\\/]/.test(decoded)) return decoded.slice(1);
+    if (/^\/[A-Za-z]:[\\/]/.test(decoded)) return decoded.slice(1).replaceAll('/', path.sep);
   }
   return decoded;
 }
@@ -1666,6 +1700,7 @@ if (!gotLock) {
     // Only the trusted main frame can capture audio. Previews and embedded apps
     // retain their independent, default-deny permission handlers.
     session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) => {
+      if (wc && isPreviewContents(wc)) return details.isMainFrame === true && permission === 'clipboard-sanitized-write';
       if (permission === 'media') {
         const owner = wc ? BrowserWindow.fromWebContents(wc) : null;
         return !!owner && mainWindows.has(owner) && details.isMainFrame === true && details.mediaType === 'audio';
@@ -1673,6 +1708,11 @@ if (!gotLock) {
       return permission === 'clipboard-read' || permission === 'clipboard-sanitized-write';
     });
     session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+      // The trusted file-preview chrome can copy a draft on user action.
+      if (wc && isPreviewContents(wc)) {
+        callback(details.isMainFrame === true && permission === 'clipboard-sanitized-write');
+        return;
+      }
       const owner = wc ? BrowserWindow.fromWebContents(wc) : null;
       if (!owner || !mainWindows.has(owner) || !details.isMainFrame) { callback(false); return; }
       if (permission === 'media') {
@@ -1699,11 +1739,24 @@ if (!gotLock) {
       setBadgeCount: setTaskNotificationBadgeCount,
       createNotification: (options) => {
         const notification = new Notification(options);
+        let awaitingShow = false;
+        let closeOnShow = false;
         notification.on('show', () => {
+          awaitingShow = false;
+          if (closeOnShow) {
+            // Windows may still be creating the underlying toast after show()
+            // returns. Dismiss it once the native handle is available.
+            setImmediate(() => {
+              try { notification.close(); }
+              catch { log.warn('native task notification deferred close failed'); }
+            });
+            return;
+          }
           notificationPermissions.markSystemNotificationDelivered();
           log.info('native task notification accepted by OS');
         });
         notification.on('failed', (_event, error) => {
+          awaitingShow = false;
           notificationPermissions.markSystemNotificationFailed();
           log.warn('native task notification rejected by OS', { error: error || 'unknown' });
         });
@@ -1719,16 +1772,25 @@ if (!gotLock) {
           });
         });
         return {
+          onShow: (listener) => { notification.once('show', listener); },
           onClick: (listener) => { notification.on('click', listener); },
           onClose: (listener) => {
             notification.once('close', (details) => listener(details.reason));
           },
           onFailed: (listener) => { notification.once('failed', () => listener()); },
-          show: () => { notification.show(); },
-          close: () => { notification.close(); },
+          show: () => {
+            awaitingShow = true;
+            try { notification.show(); }
+            catch (error) { awaitingShow = false; throw error; }
+          },
+          close: () => {
+            if (awaitingShow) closeOnShow = true;
+            else notification.close();
+          },
         };
       },
       openConversation: openConversationFromTaskNotification,
+      focusApp: showMainWindow,
     });
     startupDisposers.push(stopTaskNotifications);
     const stopTaskTerminalUi = subscribeTaskTerminals(emitTaskTerminalToRenderer);
@@ -1859,6 +1921,10 @@ if (!gotLock) {
     // Small schedulers/cache reads may share the first deferred cohort. Disk
     // walkers below are serial barriers so low-end devices do not receive a
     // simultaneous search + KB + marketplace I/O burst.
+    registerDeferred('region-questions:recover-snapshots', async signal => {
+      const { recoverSourceSnapshots } = require('./features/group_chat/region-question-source') as typeof import('./features/group_chat/region-question-source');
+      await recoverSourceSnapshots(users.getActiveUserId(), signal);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('marketplace:prime-cache', async () => {
       // Primes the in-memory category cache from disk/fallback only; the lazy
       // path in features/marketplace_biz.ts refreshes from Server when needed.
@@ -1875,6 +1941,10 @@ if (!gotLock) {
       await warmLocalClis(signal);
     }, 'parallel', 0, idleProcess);
     registerDeferred('auto-tasks:scheduler', () => autoTasks.startScheduler());
+    registerDeferred('connector-activity:scheduler', async signal => {
+      const { startConnectorActivityScheduler } = await import('./features/connector_activity');
+      if (!signal?.aborted) app.once('will-quit', startConnectorActivityScheduler());
+    });
     registerDeferred('app-tasks:finalize', async () => {
       const tasks = await import('./features/web_apps/task-host');
       await tasks.maintainAppTasks();
@@ -1894,6 +1964,8 @@ if (!gotLock) {
     registerDeferred('marketplace:reconcile', (signal) => runMarketplaceInstallReconcile('startup', signal));
 
     registerDeferred('boot:maintenance-sweeps', () => runBootMaintenanceSweeps(), 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    registerDeferred('saved-apps:legacy-recovery-index', () => savedApps.primeSavedAppRecovery(users.getActiveUserId()),
+      'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('browser:http-cache', async (signal) => {
       const { sweepWebAssistCache } = await import('./features/web_assist_cache');
       const result = await sweepWebAssistCache(users.getActiveUserId(), signal);

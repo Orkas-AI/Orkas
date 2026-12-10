@@ -49,7 +49,9 @@ const CREATOR_ROOT_MAX_CHARS = 7_500;
 // These are ceilings for documented, actually loaded paths. Never add every
 // optional reference in a Skill directory together and treat that sum as one
 // prompt: references exist specifically so unrelated branches stay unloaded.
-const CREATOR_ROUTE_MAX_CHARS = 20_000;
+// Raised 2026-11-30 for the requester-confirmed agent-creator rule that only
+// Commander delegates (298 characters; the crystallization route was 19,910).
+const CREATOR_ROUTE_MAX_CHARS = 20_250;
 const SHARED_ROOT_MAX_CHARS = 20_000;
 const SHARED_ROUTE_MAX_CHARS = 40_000;
 const AGENT_PRIVATE_ROUTE_MAX_CHARS = 60_000;

@@ -7,7 +7,7 @@
  *
  * Dispatches by file extension so the LLM uses one invocation form regardless
  * of skill language:
- *   .ts / .js        — require() with tsx/cjs hook, call default export as
+ *   .ts / .js / .cjs — require() with tsx/cjs hook, call default export as
  *                       `async (args) => result`, JSON.stringify result to stdout.
  *   .mjs             — native ESM with legacy CJS globals on the bundled Node;
  *                       call the same default-function/JSON entry contract.
@@ -76,12 +76,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
-const SCRIPT_EXTS = ['py', 'ts', 'mjs', 'js', 'ps1', 'cmd', 'bat', 'sh', 'rb'];
+// CJS is appended to preserve every previously supported entry's priority.
+const SCRIPT_EXTS = ['py', 'ts', 'mjs', 'js', 'ps1', 'cmd', 'bat', 'sh', 'rb', 'cjs'];
 const PKG_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function scriptExtsForPlatform(platform = process.platform) {
   if (platform === 'win32') return SCRIPT_EXTS;
-  return ['py', 'ts', 'mjs', 'js', 'sh', 'rb', 'ps1'];
+  return ['py', 'ts', 'mjs', 'js', 'sh', 'rb', 'ps1', 'cjs'];
 }
 
 function die(exitCode, message, extra) {
@@ -354,6 +355,7 @@ function locateSkillScript(skillId, scriptBase) {
   const scriptExts = scriptExtsForPlatform();
   const candidates = [];
   const available = new Set();
+  const unsupported = new Set();
   for (const dir of skillDirs) {
     let realScriptsDir;
     try {
@@ -369,8 +371,17 @@ function locateSkillScript(skillId, scriptBase) {
     }
     try {
       for (const entry of fs.readdirSync(realScriptsDir, { withFileTypes: true })) {
-        const ext = path.extname(entry.name).slice(1);
-        if (entry.isFile() && scriptExts.includes(ext)) available.add(entry.name.slice(0, -(ext.length + 1)));
+        if (!entry.isFile()) continue;
+        const extension = path.extname(entry.name);
+        const ext = extension.slice(1);
+        if (scriptExts.includes(ext)) {
+          available.add(entry.name.slice(0, -extension.length));
+        } else if (extension && unsupported.size < 16
+          && (entry.name === scriptBase || entry.name.slice(0, -extension.length) === scriptBase)) {
+          // Only report regular files inside an admitted scripts directory.
+          // An unsupported sibling must never shadow a supported entry.
+          unsupported.add(extension);
+        }
       }
     } catch {
       /* an unreadable scripts/ lists nothing */
@@ -391,8 +402,19 @@ function locateSkillScript(skillId, scriptBase) {
       }
     }
   }
+  const searched = candidates.map((candidate) => `${skillId}/scripts/${path.basename(candidate)}`);
+  if (unsupported.size) {
+    const extensions = [...unsupported].sort();
+    die(66, `skill script format not supported: ${skillId}/${scriptBase} (found ${extensions.join(', ')})`, {
+      code: 'skill_script_unsupported_format',
+      unsupported_extensions: extensions,
+      supported_extensions: scriptExts.map(ext => `.${ext}`),
+      searched,
+      hint: 'Use a runner-compatible entry in one of the supported formats; pass its basename without extension.',
+    });
+  }
   die(66, `skill script not found: ${skillId}/${scriptBase}.{${scriptExts.join(',')}}`, {
-    searched: candidates.map((candidate) => `${skillId}/scripts/${path.basename(candidate)}`),
+    searched,
     hint: available.size
       ? `${skillId} has these scripts: ${[...available].sort().join(', ')}. Pass one of these as the script name and its options after --.`
       : 'check skill id/display name and script name; ORKAS_PC_DIR / ORKAS_WORKSPACE_ROOT env',
@@ -977,7 +999,7 @@ async function main() {
   const scriptPath = locateSkillScript(skillId, scriptBase);
 
   const ext = path.extname(scriptPath).slice(1).toLowerCase();
-  if (ext === 'ts' || ext === 'mjs' || ext === 'js') {
+  if (ext === 'ts' || ext === 'mjs' || ext === 'js' || ext === 'cjs') {
     await runAsModule(scriptPath, scriptArgs, skillId);
   } else {
     runViaSubprocess(scriptPath, scriptArgs, skillId);

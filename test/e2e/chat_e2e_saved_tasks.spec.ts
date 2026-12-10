@@ -385,6 +385,7 @@ test('keeps saved automation and todo shortcuts usable live and after restart', 
   expect(restored.conversations.find(item => item.conversation_id === cid)?.project_id)
     .toBe(project.project.project_id);
   await page.evaluate((pid) => (window as any).setView('project', pid), project.project.project_id);
+  await page.locator('[data-project-tab="tasks"]').click();
   await page.locator(`#project-tasks-list .conv-item[data-cid="${cid}"]`).click();
   await expect(page.locator('#chat-history [data-saved-task-key]')).toHaveCount(2);
   await expect(page.locator('#chat-header-task-links')).toBeHidden();

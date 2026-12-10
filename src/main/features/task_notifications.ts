@@ -13,9 +13,12 @@ import {
   type TaskInterventionListener,
 } from '../util/task-intervention-events';
 
+import { subscribeActivityNotifications, type ActivityNotificationEvent } from '../util/activity-notification-events';
+import { registerUserSwitchHook } from './user-switch-hooks';
 const log = createLogger('task-notifications');
 
 export interface TaskNotificationHandle {
+  onShow(listener: () => void): void;
   onClick(listener: () => void): void;
   onClose(listener: (reason?: string) => void): void;
   onFailed(listener: () => void): void;
@@ -35,6 +38,7 @@ export interface TaskNotificationRuntime {
   watchBashPermission(requestId: string, uid: string, cid: string, onResolved: () => void): (() => void) | undefined;
   createNotification(options: { title: string; body: string }): TaskNotificationHandle;
   openConversation(conversationId: string, status: TaskTerminalStatus, userId: string): void;
+  focusApp(): void;
 }
 
 type ForegroundEvent = 'browser-window-focus' | 'did-become-active' | 'browser-window-blur' | 'did-resign-active';
@@ -99,18 +103,43 @@ export function createTaskNotificationForeground(
 type TaskTerminalSubscribe = (listener: TaskTerminalListener) => () => void;
 type TaskInterventionSubscribe = (listener: TaskInterventionListener) => () => void;
 type TaskNotificationStatus = Exclude<TaskTerminalStatus, 'cancelled'>;
-/** What produced the run: a scheduled automation, or any other task. The
- *  copy names the kind and, when several of one kind and status pile up
- *  while the app is in the background, their count; never task content. */
+/** Name the kind and count of unread work, never its private content. */
 type TaskNotificationKind = 'task' | 'automation';
-type TaskNotificationEvent = Pick<TaskTerminalEvent, 'user_id' | 'conversation_id'> & {
-  status: TaskNotificationStatus;
-  kind: TaskNotificationKind;
-};
+type TaskNotificationEvent =
+  | (Pick<TaskTerminalEvent, 'user_id' | 'conversation_id'> & { status: TaskNotificationStatus; kind: TaskNotificationKind })
+  | ({ kind: 'activity' } & ActivityNotificationEvent);
 const INTERVENTION_TERMINAL_COALESCE_MS = 2 * 60_000;
+const MAX_RECENT_INTERVENTIONS = 256;
+const SHOW_CONFIRMATION_MS = 5_000;
 
-function eventKey(event: Pick<TaskTerminalEvent, 'user_id' | 'conversation_id'>): string {
-  return `${event.user_id}\0${event.conversation_id}`;
+interface InterventionReceipt {
+  key: string;
+  offeredAt: number;
+  batch?: NotificationBatch;
+  terminal?: TaskNotificationEvent;
+}
+
+interface NotificationBatch {
+  target: TaskNotificationEvent;
+  increment: number;
+  interventions?: Set<InterventionReceipt>;
+}
+
+interface NativeDelivery {
+  batch: NotificationBatch;
+  count: number;
+  handle: TaskNotificationHandle;
+  deadline?: ReturnType<typeof setTimeout>;
+}
+
+interface NotificationGroup {
+  shown?: NativeDelivery;
+  pending?: NativeDelivery;
+  queued?: NotificationBatch;
+}
+
+function runKey(event: Pick<TaskInterventionEvent, 'user_id' | 'conversation_id' | 'run_id'>): string | undefined {
+  if (event.run_id) return `${event.user_id}\0${event.conversation_id}\0${event.run_id}`;
 }
 
 /** Unread notifications of one kind and status for one account collapse into
@@ -125,11 +154,14 @@ function kindFor(event: Pick<TaskTerminalEvent, 'kind'>): TaskNotificationKind {
 }
 
 function copyFor(
-  kind: TaskNotificationKind,
-  status: TaskNotificationStatus,
+  { kind, status }: TaskNotificationEvent,
   count: number,
   lang: Lang,
 ): { title: string; body: string } {
+  if (kind === 'activity') return {
+    title: t(`notification.activity.${status}.title`, undefined, lang),
+    body: t('notification.task.completed.body', undefined, lang),
+  };
   return {
     title: count > 1
       ? t(`notification.${kind}.${status}.title_many`, { count }, lang)
@@ -149,11 +181,9 @@ export function startTaskNotifications(
 ): () => void {
   let unreadCount = 0;
   const activeNotifications = new Set<TaskNotificationHandle>();
-  const recentInterventions = new Map<string, number>();
+  const recentInterventions = new Map<string, InterventionReceipt>();
   const bashReminders = new Map<string, { stopWatching: () => void; remind: () => void }>();
-  /** The one visible notification per account, kind and status, with how
-   *  many events it stands for and the conversation its click opens. */
-  const groups = new Map<string, { count: number; handle: TaskNotificationHandle; conversationId: string }>();
+  const groups = new Map<string, NotificationGroup>();
 
   const updateBadge = (nextCount: number): void => {
     unreadCount = Math.max(0, Math.trunc(nextCount));
@@ -174,152 +204,202 @@ export function startTaskNotifications(
       });
     }
   };
-  const closeActiveNotifications = (): void => {
-    const notifications = [...activeNotifications];
-    activeNotifications.clear();
-    groups.clear();
-    for (const notification of notifications) closeNotification(notification);
-  };
   const markNotificationsRead = (): void => {
     if (unreadCount > 0) updateBadge(0);
     recentInterventions.clear();
-    closeActiveNotifications();
+    const notifications = [...activeNotifications];
+    activeNotifications.clear();
+    for (const group of groups.values()) clearTimeout(group.pending?.deadline);
+    groups.clear();
+    for (const notification of notifications) closeNotification(notification);
+  };
+  const clearBashReminders = (): void => {
+    for (const reminder of bashReminders.values()) reminder.stopWatching();
+    bashReminders.clear();
   };
 
   // Clear any stale OS-owned badge left behind by an unclean prior exit.
   updateBadge(0);
   const stopForegroundListener = runtime.onDidEnterForeground(markNotificationsRead);
-  const deliver = (event: TaskNotificationEvent, intervention = false, bashRequestId?: string): (() => void) | undefined => {
-    if (appConversationOwner(event.conversation_id)) return;
-    const key = eventKey(event);
-    const group = bashRequestId ? `${groupKey(event)}\0${bashRequestId}` : groupKey(event);
-    let badgeOwned = false;
-    let interventionShownAt = 0;
-    let notification: TaskNotificationHandle | null = null;
-    try {
-      if (runtime.getActiveUserId() !== event.user_id) return;
-      if (!runtime.isEnabled()) return;
-      if (runtime.isForeground() || !runtime.isSupported()) return;
+  const stopUserSwitchListener = registerUserSwitchHook('task-notifications', () => {
+    markNotificationsRead();
+    clearBashReminders();
+  });
+  const canDeliver = (event: TaskNotificationEvent): boolean =>
+    runtime.getActiveUserId() === event.user_id && runtime.isEnabled()
+    && !runtime.isForeground() && runtime.isSupported();
 
-      // Read the originating account's persisted language at delivery time.
-      // The process-global locale can be stale when another Orkas process or
-      // cloud sync updates preferences while this process stays in the
-      // background.
-      const lang = runtime.resolveLanguageForUser(event.user_id);
-      updateBadge(unreadCount + 1);
-      badgeOwned = true;
-      const previous = groups.get(group);
-      const count = (previous?.count || 0) + 1;
-      const createdNotification = runtime.createNotification(copyFor(event.kind, event.status, count, lang));
-      notification = createdNotification;
-      activeNotifications.add(createdNotification);
-      // The counted notification replaces the one it absorbs. Register the
-      // new owner before closing the old handle so its close callback cannot
-      // drop the group it no longer owns.
-      groups.set(group, { count, handle: createdNotification, conversationId: event.conversation_id });
-      if (previous) {
-        activeNotifications.delete(previous.handle);
-        closeNotification(previous.handle);
-      }
-      const releaseGroup = (): void => {
-        if (groups.get(group)?.handle === createdNotification) groups.delete(group);
-      };
-      createdNotification.onClose((reason) => {
-        // A timed-out Windows toast can remain in Action Center. Keep the
-        // handle alive so its message and click route remain available there,
-        // and keep counting into it until the user acts on it.
-        if (reason === 'timedOut') return;
-        activeNotifications.delete(createdNotification);
-        // Dismissing the banner leaves its pending approval in the unread count.
-        // Keep that request's slot until settlement or foreground acknowledgement.
-        if (!bashRequestId) releaseGroup();
-      });
-      createdNotification.onFailed(() => {
-        // Native delivery failures are asynchronous on macOS and Windows.
-        // Roll back only while this notification still owns an unread badge.
-        if (!activeNotifications.delete(createdNotification)) return;
-        releaseGroup();
-        if (
-          interventionShownAt > 0
-          && recentInterventions.get(key) === interventionShownAt
-        ) {
-          recentInterventions.delete(key);
+  const forgetIntervention = (receipt: InterventionReceipt): void => {
+    if (recentInterventions.get(receipt.key) === receipt) recentInterventions.delete(receipt.key);
+  };
+
+  const addIntervention = (batch: NotificationBatch, key: string): void => {
+    const now = Date.now();
+    for (const oldest of recentInterventions.values()) {
+      if (now - oldest.offeredAt <= INTERVENTION_TERMINAL_COALESCE_MS) break;
+      // A pending receipt still owns any deferred terminal until delivery settles.
+      recentInterventions.delete(oldest.key);
+    }
+    if (recentInterventions.has(key) || recentInterventions.size >= MAX_RECENT_INTERVENTIONS) return;
+    const receipt: InterventionReceipt = { key, offeredAt: now, batch };
+    (batch.interventions ??= new Set()).add(receipt);
+    recentInterventions.set(key, receipt);
+  };
+
+  const present = (
+    key: string, group: NotificationGroup, batch: NotificationBatch, bashRequestId?: string,
+  ): void => {
+    const { target } = batch;
+    let delivery: NativeDelivery | undefined;
+    const discardEmptyGroup = (): void => {
+      if (!group.shown && !group.pending && !group.queued && groups.get(key) === group) groups.delete(key);
+    };
+    const showQueued = (): void => {
+      if (groups.get(key) !== group) return;
+      const next = group.queued;
+      group.queued = undefined;
+      if (next) present(key, group, next, bashRequestId);
+      discardEmptyGroup();
+    };
+    const settleInterventions = (shown: boolean): void => {
+      for (const receipt of batch.interventions ?? []) {
+        receipt.batch = undefined;
+        const terminal = receipt.terminal;
+        receipt.terminal = undefined;
+        if (!shown) {
+          forgetIntervention(receipt);
+          if (terminal) deliver(terminal);
         }
-        badgeOwned = false;
-        updateBadge(unreadCount - 1);
+      }
+    };
+    const reject = (close: boolean): void => {
+      if (groups.get(key) !== group) return;
+      if (delivery) {
+        const { handle } = delivery;
+        if (!activeNotifications.delete(handle)) return;
+        if (group.pending === delivery) group.pending = undefined;
+        if (group.shown === delivery) group.shown = undefined;
+        clearTimeout(delivery.deadline);
+        if (close) closeNotification(handle);
+      }
+      updateBadge(unreadCount - batch.increment);
+      settleInterventions(false);
+      if (!group.pending) showQueued();
+    };
+
+    try {
+      if (!canDeliver(target)) {
+        reject(false);
+        return;
+      }
+      const lang = runtime.resolveLanguageForUser(target.user_id);
+      const count = (group.shown?.count ?? 0) + batch.increment;
+      const handle = runtime.createNotification(copyFor(target, count, lang));
+      const candidate: NativeDelivery = { handle, batch, count };
+      delivery = candidate;
+      group.pending = candidate;
+      activeNotifications.add(handle);
+      handle.onShow(() => {
+        if (groups.get(key) !== group || group.pending !== candidate) return;
+        clearTimeout(candidate.deadline);
+        const previous = group.shown;
+        group.pending = undefined;
+        group.shown = candidate;
+        settleInterventions(true);
+        if (previous && activeNotifications.delete(previous.handle)) closeNotification(previous.handle);
+        showQueued();
       });
-      createdNotification.onClick(() => {
+      handle.onFailed(() => reject(false));
+      handle.onClose((reason) => {
+        // A timed-out Windows toast can still be clicked in Action Center.
+        if (reason === 'timedOut' || !activeNotifications.has(handle)) return;
+        if (group.pending === candidate) {
+          reject(false);
+          return;
+        }
+        activeNotifications.delete(handle);
+        // Keep a dismissed Bash approval's badge until its request settles.
+        if (!bashRequestId && group.shown === candidate) group.shown = undefined;
+        discardEmptyGroup();
+      });
+      handle.onClick(() => {
         try {
+          if (!activeNotifications.has(handle)) return;
           if (bashRequestId && !bashReminders.has(bashRequestId)) return;
-          // A stale notification must never navigate into another account's
-          // local conversation namespace after an account switch.
-          if (runtime.getActiveUserId() !== event.user_id) {
-            if (activeNotifications.delete(createdNotification)) {
-              releaseGroup();
-              badgeOwned = false;
-              updateBadge(unreadCount - 1);
-            }
+          if (runtime.getActiveUserId() !== target.user_id) {
+            markNotificationsRead();
             return;
           }
-          // A counted notification opens the conversation of its latest event;
-          // the sidebar shows the rest.
-          const target = groups.get(group)?.handle === createdNotification
-            ? groups.get(group)!.conversationId
-            : event.conversation_id;
+          // A counted notification opens the latest item represented by this handle.
           markNotificationsRead();
-          runtime.openConversation(target, event.status, event.user_id);
+          if (target.kind === 'activity') runtime.focusApp();
+          else runtime.openConversation(target.conversation_id, target.status, target.user_id);
         } catch (err) {
           log.warn('task notification click failed', { error: (err as Error)?.message || String(err) });
         }
       });
-      if (intervention) {
-        interventionShownAt = Date.now();
-        recentInterventions.set(key, interventionShownAt);
-      }
-      createdNotification.show();
-      return () => {
-        if (recentInterventions.get(key) === interventionShownAt) recentInterventions.delete(key);
-        if (groups.get(group)?.handle !== createdNotification) return;
-        releaseGroup();
-        if (activeNotifications.delete(createdNotification)) closeNotification(createdNotification);
-        if (badgeOwned) updateBadge(unreadCount - 1);
-      };
+      candidate.deadline = setTimeout(() => reject(true), SHOW_CONFIRMATION_MS);
+      candidate.deadline.unref();
+      handle.show();
     } catch (err) {
-      // Notifications are a best-effort attention layer. They must never
-      // affect persistence, task completion, the worker scheduler, or leave a
-      // badge for a notification the operating system never accepted.
-      if (notification && activeNotifications.delete(notification)) {
-        if (groups.get(group)?.handle === notification) groups.delete(group);
-        try {
-          notification.close();
-        } catch {
-          // The original creation/show failure remains the actionable error.
-        }
-      }
-      if (
-        interventionShownAt > 0
-        && recentInterventions.get(key) === interventionShownAt
-      ) {
-        recentInterventions.delete(key);
-      }
-      if (badgeOwned) updateBadge(unreadCount - 1);
+      // Native notification failures must never affect task settlement.
+      reject(true);
       log.warn('native task notification failed', { error: (err as Error)?.message || String(err) });
     }
   };
+
+  function deliver(event: TaskNotificationEvent, interventionKey?: string, bashRequestId?: string): (() => void) | undefined {
+    if (('conversation_id' in event && appConversationOwner(event.conversation_id)) || !canDeliver(event)) return;
+    const key = bashRequestId ? `${groupKey(event)}\0${bashRequestId}` : groupKey(event);
+    const count = event.kind === 'activity' ? event.count : undefined;
+    const increment = Math.max(1, Math.min(10_000, Math.trunc(count || 1)));
+    let group = groups.get(key);
+    if (!group) {
+      group = {};
+      groups.set(key, group);
+    }
+    const batch = group.queued ?? { target: event, increment: 0 };
+    batch.target = event;
+    batch.increment += increment;
+    if (interventionKey) addIntervention(batch, interventionKey);
+    updateBadge(unreadCount + increment);
+    if (group.pending) group.queued = batch;
+    else {
+      group.queued = undefined;
+      present(key, group, batch, bashRequestId);
+    }
+
+    if (!bashRequestId || groups.get(key) !== group) return;
+    return () => {
+      if (groups.get(key) !== group) return;
+      const delivery = group.pending ?? group.shown;
+      if (!delivery) return;
+      groups.delete(key);
+      clearTimeout(delivery.deadline);
+      for (const receipt of delivery.batch.interventions ?? []) forgetIntervention(receipt);
+      if (activeNotifications.delete(delivery.handle)) closeNotification(delivery.handle);
+      updateBadge(unreadCount - delivery.batch.increment);
+    };
+  }
+
   const unsubscribeTerminals = subscribeTerminals((event: TaskTerminalEvent) => {
     if (event.status === 'cancelled') return;
-    const key = eventKey(event);
-    const interventionAt = recentInterventions.get(key);
-    if (interventionAt !== undefined) {
-      if (Date.now() - interventionAt <= INTERVENTION_TERMINAL_COALESCE_MS) return;
-      recentInterventions.delete(key);
-    }
-    deliver({
+    const target = {
       user_id: event.user_id,
       conversation_id: event.conversation_id,
       status: event.status,
       kind: kindFor(event),
-    });
+    };
+    const key = runKey(event);
+    const receipt = key ? recentInterventions.get(key) : undefined;
+    if (receipt) {
+      if (Date.now() - receipt.offeredAt <= INTERVENTION_TERMINAL_COALESCE_MS) {
+        if (receipt.batch) receipt.terminal = target;
+        return;
+      }
+      forgetIntervention(receipt);
+    }
+    deliver(target);
   });
   const unsubscribeInterventions = subscribeInterventions((event: TaskInterventionEvent) => {
     const target = {
@@ -329,8 +409,9 @@ export function startTaskNotifications(
       kind: 'task',
     } as const;
     const requestId = event.bash_request_id;
+    const key = runKey(event);
     if (!requestId) {
-      deliver(target, true);
+      deliver(target, key);
       return;
     }
     if (bashReminders.has(requestId) || runtime.getActiveUserId() !== event.user_id) return;
@@ -340,7 +421,7 @@ export function startTaskNotifications(
       retract?.();
     });
     if (!stopWatching) return;
-    const remind = () => { retract ??= deliver(target, true, requestId); };
+    const remind = () => { retract ??= deliver(target, key, requestId); };
     bashReminders.set(requestId, { stopWatching, remind });
     remind();
   });
@@ -348,16 +429,18 @@ export function startTaskNotifications(
     for (const reminder of bashReminders.values()) reminder.remind();
   });
 
+  const unsubscribeActivity = subscribeActivityNotifications(event => deliver({ ...event, kind: 'activity' }));
   let stopped = false;
   return () => {
     if (stopped) return;
     stopped = true;
+    unsubscribeActivity();
     unsubscribeTerminals();
     unsubscribeInterventions();
     stopForegroundListener();
     stopBackgroundListener();
-    for (const reminder of bashReminders.values()) reminder.stopWatching();
-    bashReminders.clear();
+    stopUserSwitchListener();
+    clearBashReminders();
     markNotificationsRead();
   };
 }

@@ -3,14 +3,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const mocks = vi.hoisted(() => ({ rows: [] as any[], quiet: true,
+const mocks = vi.hoisted(() => ({ rows: [] as any[], quiet: true, shareBlocked: new Set<string>(),
   archive: vi.fn(), remove: vi.fn(), discard: vi.fn(), abort: vi.fn() }));
+// Cleanup asks the shared-task layer whether a task must end or leave sharing
+// first (2026-12-04). Its real module loads the whole group chat facade.
+vi.mock('../../../src/main/features/shared_projects/conversations', () => ({
+  mustEndOrLeaveShareBeforeDelete: async (_uid: string, cid: string) => mocks.shareBlocked.has(cid),
+  // Draft detection also asks which attachments a shared task still references.
+}));
 vi.mock('../../../src/main/features/chats', () => ({
   listCleanupConversationRows: async () => mocks.rows,
   getConversationMetadata: async (_uid: string, cid: string) => mocks.rows.find(r => r.conversation_id === cid) || null,
   deleteConversation: (...args: any[]) => mocks.remove(...args),
 }));
-vi.mock('../../../src/main/features/group_chat/bus', () => ({ isQuiescent: () => mocks.quiet, abort: (...args: any[]) => mocks.abort(...args) }));
+// The group chat facade binds `subscribe` when it loads; cleanup never subscribes.
+vi.mock('../../../src/main/features/group_chat/bus', () => ({ isQuiescent: () => mocks.quiet, abort: (...args: any[]) => mocks.abort(...args),
+  subscribe: () => () => {} }));
 vi.mock('../../../src/main/features/projects', () => ({ getProject: async (_uid: string, projectId: string) => ({ project_id: projectId, name: 'Fixture project' }) }));
 vi.mock('../../../src/main/features/recycle_bin', () => ({
   createAppRecycleBatchForConversation: (...args: any[]) => mocks.archive(...args),

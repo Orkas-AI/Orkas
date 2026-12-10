@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -13,6 +14,10 @@ import type { Page } from '@playwright/test';
 
 import { openSidebarEntry, expect, test, type OrkasTestApp } from './fixtures/orkas';
 import { estimateBudgetTokens } from '../../src/main/util/token-estimate';
+
+declare function isConvPending(cid: string): boolean;
+declare function setGroupConversationBusy(cid: string, busy: boolean): void;
+declare function _retryFailedAssistantMessage(message: HTMLElement): Promise<void>;
 
 async function createCliAgent(
   app: OrkasTestApp,
@@ -120,11 +125,12 @@ test('connects Kimi with the standard dialog, runs a task and resumes it with a 
           clientInfo:{name:'cli-fixture',version:'1.0.0'}}});
       }
       if (m.method === 'session/prompt') {
+        const update = update => send({method:'session/update',params:{sessionId:'kimi-e2e-session',update}});
         if (fs.existsSync(${JSON.stringify(failPrompt)})) {
+          update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Started checking the selected scope.'}});
           send({id:m.id,error:{code:-32603,message:${JSON.stringify(nativeError)} + '; token=fixture-secret'}});
           return;
         }
-        const update = update => send({method:'session/update',params:{sessionId:'kimi-e2e-session',update}});
         const text = text => update({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
         const finish = () => send({id:m.id,result:{stopReason:'end_turn'}});
         const waitFor = (file, ready) => {
@@ -241,6 +247,13 @@ test('connects Kimi with the standard dialog, runs a task and resumes it with a 
   const saved = await app.invoke<{ history: Array<{ text?: string }> }>('conversations.history', { cid });
   expect(saved.history.at(-1)?.text).toContain(nativeError);
   expect(saved.history.at(-1)?.text).not.toContain('fixture-secret');
+  await expect(restored.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+  unlinkSync(failPrompt);
+  await failure.hover();
+  await failure.locator('.bubble-retry-btn').click();
+  await expect(finalBody(restored, 'Scoped continuation ready')).toHaveCount(2);
+  const resumedStarts = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  expect(resumedStarts.map(row => row.method)).toEqual(['session/new', 'session/resume', 'session/resume', 'session/resume']);
 });
 
 test.describe('CLI Agent runtime settings', () => {
@@ -257,12 +270,20 @@ test.describe('CLI Agent runtime settings', () => {
     await expect(retry).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('#chat-history')).toContainText("Could not check OpenCode's run options. Please retry.");
     expect(cliOrkas.readCliState().invocations).toHaveLength(0);
+    const failedHistory = await cliOrkas.invoke<{ history: Array<{ from: string; execution_not_started?: boolean }> }>(
+      'conversations.history', { cid: conversationId });
+    expect(failedHistory.history.find(row => row.from === agentId)?.execution_not_started).toBe(true);
 
     writeFileSync(cliOrkas.cliStatePath, JSON.stringify({ ...cliOrkas.readCliState(), opencodeHelpFault: false }));
     await expect(cliOrkas.invoke<any>('localAgents.runtimeOptions', { agent_id: agentId }))
       .resolves.toMatchObject({ options: { status: 'ready' } });
+    // Keep the renderer's busy state visible across the click, even when the
+    // real turn has already settled. The real retry still goes through Main.
     await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
-    await retry.click();
+    await retry.evaluate((button, cid) => {
+      setGroupConversationBusy(cid, true);
+      (button as HTMLButtonElement).click();
+    }, conversationId);
     await expect(page.locator('#chat-history')).toContainText('E2E_CLI_DEFAULT_OK', { timeout: 30_000 });
     expect(cliOrkas.readCliState().invocations).toHaveLength(1);
     // Streamed text precedes canonical history settlement. Observe the terminal
@@ -714,6 +735,7 @@ test.describe('CLI failed-turn recovery', () => {
       expect(failures).toHaveLength(1);
       expect(failures[0]).toMatchObject({
         failure_kind: fault === 'version_unknown' ? 'dependency' : 'runtime',
+        execution_not_started: true,
         // Hermes exits during initialize, before any reply reaches the user.
         failure_code: fault === 'version_unknown' ? 'version_unknown' : 'cli_failed_before_output',
       });
@@ -829,44 +851,44 @@ test.describe('CLI failed-turn recovery', () => {
     expect(recovered.toolExecutions).toBe(1);
   });
 
-  test('drops a stale binding and starts fresh when the failed attempt never established a session', async ({ cliOrkas }) => {
-    const { page } = await createCliAgent(cliOrkas, 'OpenCodeRestartE2E', 'opencode');
-    const conversationId = await sendNewChat(page, '@OpenCodeRestartE2E E2E_CLI_ESTABLISH_SESSION');
-    await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
-      hasText: 'E2E_CLI_SESSION_ESTABLISHED',
-    })).toBeVisible({ timeout: 30_000 });
+  for (const busy of [true, false]) {
+    test(`recovers the selected OpenCode failure with its evidence instead of replaying the old session (busy: ${busy})`, async ({ cliOrkas }) => {
+      const { page } = await createCliAgent(cliOrkas, 'OpenCodeRestartE2E', 'opencode');
+      const cid = await sendNewChat(page, '@OpenCodeRestartE2E E2E_CLI_ESTABLISH_SESSION');
+      await expect(page.locator('#chat-history .chat-message.assistant', {
+        hasText: 'E2E_CLI_SESSION_ESTABLISHED',
+      })).toBeVisible({ timeout: 30_000 });
 
-    await sendFollowUp(page, '@OpenCodeRestartE2E E2E_CLI_RESTART_STALE_BINDING');
-    const retry = page.locator('#chat-history .bubble-retry-btn').last();
-    await expect(retry).toBeVisible({ timeout: 30_000 });
-    const failed = cliOrkas.readCliState();
-    expect(failed.invocations).toHaveLength(2);
-    expect(failed.invocations[1].resumeSessionId).toBe(failed.invocations[0].sessionId);
+      await sendFollowUp(page, '@OpenCodeRestartE2E E2E_CLI_RESTART_STALE_BINDING');
+      const retry = page.locator('#chat-history .bubble-retry-btn').last();
+      await expect(retry).toBeVisible({ timeout: 30_000 });
+      const before = cliOrkas.readCliState().invocations;
+      expect(before).toHaveLength(2);
+      expect(before[1].resumeSessionId).toBe(before[0].sessionId);
+      const failedId = await retry.evaluate(button => button.closest<HTMLElement>('.chat-message')?.dataset.msgId);
+      expect(failedId).toBeTruthy();
 
-    await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
-    await retry.click();
-    await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
-      hasText: 'E2E_CLI_FRESH_RESTART_OK',
-    })).toBeVisible({ timeout: 30_000 });
+      await retry.evaluate((button, input) => {
+        setGroupConversationBusy(input.cid, input.busy);
+        (button as HTMLButtonElement).click();
+      }, { cid, busy });
+      await expect(page.locator('#chat-history .chat-message.assistant', {
+        hasText: 'E2E_CLI_FRESH_RESTART_OK',
+      })).toBeVisible({ timeout: 30_000 });
 
-    const restarted = cliOrkas.readCliState();
-    expect(restarted.invocations).toHaveLength(3);
-    expect(restarted.invocations[2].resumeSessionId).toBeNull();
-    expect(restarted.invocations[2].sessionId).not.toBe(restarted.invocations[0].sessionId);
-    // Visible CLI text can precede process exit and the durable terminal binding.
-    await expect.poll(() => {
-      const file = cliSessionFile(cliOrkas, conversationId);
-      if (!existsSync(file)) return null;
-      const bindingAfter = JSON.parse(readFileSync(file, 'utf8')) as Record<
-        string,
-        { sessionId: string; terminalStatus?: string }
-      >;
-      return Object.values(bindingAfter)[0];
-    }).toMatchObject({
-      sessionId: restarted.invocations[2].sessionId,
-      terminalStatus: 'completed',
+      const invocations = cliOrkas.readCliState().invocations;
+      expect(invocations).toHaveLength(3);
+      const recovery = invocations[2];
+      expect(recovery.resumeSessionId).toBeNull();
+      expect(recovery.sessionId).not.toBe(before[1].sessionId);
+      expect(recovery.prompt).not.toBe(before[1].prompt);
+      expect(recovery.prompt).toContain('<task-retry mode="recover">');
+      expect(recovery.prompt).toContain('E2E_CLI_RESTART_STALE_BINDING');
+      expect(recovery.prompt).toContain('<recovery-evidence>');
+      const target = recovery.prompt.match(/<retry-target>\s*(.*?)\s*<\/retry-target>/s);
+      expect(JSON.parse(target?.[1] || '{}').failed_message_id).toBe(failedId);
     });
-  });
+  }
 
   test('Hermes always creates a fresh ACP session and receives bridged visible history', async ({ cliOrkas }, testInfo) => {
     const { page } = await createCliAgent(cliOrkas, 'HermesHistoryE2E', 'hermes');
@@ -1081,29 +1103,30 @@ test.describe('CLI failed-turn recovery', () => {
     expect(cliOrkas.readCliState().invocations[2].resumeSessionId).toBe(runs[1].sessionId);
   });
 
-  test('steers a composer update into the active Codex App Server turn without starting another CLI run', async ({ cliOrkas }) => {
-    // Queue absorption retired the local queue rows and their per-row "Send
-    // now": steering the live turn is the composer steer button, visible only
-    // while the composer's single target has a steerable running turn.
+  test('sends a queued update during Codex startup and steers it once the turn is ready', async ({ cliOrkas }, testInfo) => {
     const agentName = 'CodexSendNowE2E';
     const { page } = await createCliAgent(cliOrkas, agentName, 'codex');
+    writeFileSync(cliOrkas.cliStatePath, JSON.stringify({ ...cliOrkas.readCliState(), codexHoldThreadStart: true }));
     await sendNewChat(page, `@${agentName} E2E_CODEX_SEND_NOW_ACTIVE`);
-    await expect(page.locator('#chat-send-btn')).toHaveClass(/\bstreaming\b/);
-
-    const input = page.locator('#chat-input');
-    await input.fill('E2E_CODEX_SEND_NOW_UPDATE');
-    await input.press('Enter');
-    // The busy send parks as a queued board row; its Send now action folds
-    // it into the live Codex App Server turn (composer shortcut removed).
-    const queuedRow = page.locator('#chat-task-board-list .chat-queue-item', {
+    const update = page.locator('#chat-history .chat-message.user', {
       hasText: 'E2E_CODEX_SEND_NOW_UPDATE',
     });
-    await expect(queuedRow.locator('[data-act="task-send-now"]')).toBeVisible({ timeout: 10_000 });
-    await queuedRow.locator('[data-act="task-send-now"]').click();
-
-    await expect(page.locator('#chat-history .chat-message.user', {
-      hasText: 'E2E_CODEX_SEND_NOW_UPDATE',
-    })).toBeVisible();
+    try {
+      await expect.poll(() => cliOrkas.readCliState().codexThreadRequests?.at(-1)?.method).toBe('thread/start');
+      const input = page.locator('#chat-input');
+      await input.fill('E2E_CODEX_SEND_NOW_UPDATE');
+      await input.press('Enter');
+      const sendNow = page.locator('#chat-task-board-list .chat-queue-item', {
+        hasText: 'E2E_CODEX_SEND_NOW_UPDATE',
+      }).getByRole('button', { name: 'Send now', exact: true });
+      await expect(sendNow).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath('codex-startup-send-now.png') });
+      await sendNow.click();
+      await expect(update).toBeVisible();
+      expect(cliOrkas.readCliState().invocations).toHaveLength(0);
+    } finally {
+      writeFileSync(cliOrkas.cliStatePath, JSON.stringify({ ...cliOrkas.readCliState(), codexHoldThreadStart: false }));
+    }
     await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
       hasText: 'E2E_CODEX_STEER_APPLIED',
     })).toBeVisible({ timeout: 30_000 });
@@ -1111,8 +1134,10 @@ test.describe('CLI failed-turn recovery', () => {
     const state = cliOrkas.readCliState();
     const codexRuns = state.invocations.filter((item) => item.cli === 'codex');
     expect(codexRuns).toHaveLength(1);
+    expect(codexRuns[0].prompt).not.toContain('E2E_CODEX_SEND_NOW_UPDATE');
     expect(codexRuns[0].steers).toHaveLength(1);
     expect(codexRuns[0].steers?.[0].text).toContain('E2E_CODEX_SEND_NOW_UPDATE');
+    await expect(update).toHaveCount(1);
   });
 
   test.describe('native question history', () => {
@@ -1170,6 +1195,13 @@ test.describe('CLI failed-turn recovery', () => {
         const cid = await sendNewChat(page, `@${name} E2E_CLI_NATIVE_QUESTION`);
         const card = page.locator('#chat-cli-questions');
         await expect(card.getByRole('textbox', { name: 'Which scope?' })).toBeVisible({ timeout: 30_000 });
+        const pending = page.locator('#home-work .updates-row').filter({ hasText: 'Which scope?' });
+        await page.locator('#new-chat-btn').click();
+        await expect(pending).toContainText('Needs your input');
+        await expect(pending).toContainText('Reply');
+        await page.screenshot({ path: testInfo.outputPath('native-question-update.png') });
+        await pending.press('Enter');
+        await expect(card.getByRole('textbox', { name: 'Which scope?' })).toBeVisible();
         await card.getByRole('button', { name: 'Current', exact: true }).click();
         await card.getByRole('button', { name: 'Send answer', exact: true }).click();
         await expect(card).toBeHidden();
@@ -1182,6 +1214,8 @@ test.describe('CLI failed-turn recovery', () => {
         const history = await cliOrkas.invoke<{ history: Array<{ from: string; text: string }> }>('conversations.history', { cid, limit: 20 });
         expect(history.history.filter(row => row.from === 'user' && row.text === 'Which scope?\nCurrent')).toHaveLength(1);
         await page.screenshot({ path: testInfo.outputPath('native-question-answer.png'), fullPage: true });
+        await page.locator('#new-chat-btn').click();
+        await expect(pending).toHaveCount(0);
         await Promise.all([
           page.waitForEvent('domcontentloaded'),
           cliOrkas.electronApp!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.reload()),
@@ -1198,12 +1232,16 @@ test.describe('CLI failed-turn recovery', () => {
     }
   });
 
-  test('cancels a live Codex question without an answer and keeps it dismissed after switching and reload', async ({ cliOrkas }) => {
+  test('cancels a live Codex question from updates without an answer and keeps it dismissed after switching and reload', async ({ cliOrkas }) => {
     const { page } = await createCliAgent(cliOrkas, 'CancelQuestionCodex', 'codex');
     const cid = await sendNewChat(page, '@CancelQuestionCodex E2E_CODEX_SEND_NOW_ACTIVE E2E_CODEX_ASYNC_QUESTION');
     try {
       const card = page.locator('#chat-cli-questions');
       await expect(card.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled();
+      const pending = page.locator('#home-work .updates-row').filter({ hasText: 'Which scope?' });
+      await page.locator('#new-chat-btn').click();
+      await expect(pending).toContainText('Needs your input');
+      await pending.click();
       await card.getByRole('button', { name: 'Cancel', exact: true }).click();
       await expect(card).toBeHidden();
       await expect.poll(async () => {
@@ -1212,6 +1250,7 @@ test.describe('CLI failed-turn recovery', () => {
       }).toBe(true);
       await expect(page.locator('#chat-send-btn')).toHaveClass(/\bstreaming\b/);
       await page.locator('#new-chat-btn').click();
+      await expect(pending).toHaveCount(0);
       await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
       await expect(card).toBeHidden();
       await Promise.all([
@@ -1232,28 +1271,27 @@ test.describe('CLI failed-turn recovery', () => {
     }
   });
 
-  test('offers no steer for an unsupported one-shot CLI and runs the busy send as the next native turn', async ({ cliOrkas }) => {
-    // OpenCode's one-shot adapter has no active-turn ingress: the steer
-    // button must never appear, and a message sent while the turn runs goes
-    // to the backend board, waiting for the same-agent serial rule to admit
-    // it as the next native turn.
+  test('sends a queued update immediately and runs it as a follow-up for one-shot OpenCode', async ({ cliOrkas }, testInfo) => {
     const agentName = 'OpenCodeSendNowE2E';
     const { page } = await createCliAgent(cliOrkas, agentName, 'opencode');
+    await page.setViewportSize({ width: 900, height: 650 });
+    await page.evaluate(async () => { await (window as any).setLang('zh'); });
     await sendNewChat(page, `@${agentName} E2E_CLI_SEND_NOW_ACTIVE`);
     await expect.poll(() => cliOrkas.readCliState().invocations.length, { timeout: 30_000 }).toBe(1);
     await expect(page.locator('#chat-send-btn')).toHaveClass(/\bstreaming\b/);
 
     const input = page.locator('#chat-input');
-    await input.fill('E2E_CLI_SEND_NOW_FOLLOWUP');
+    await input.fill('E2E_CLI_SEND_NOW_FOLLOWUP Please review the scope and confirm that the original message is kept with the rest of the conversation.');
     await input.press('Enter');
 
-    // The busy send parks as a queued board task behind the running one; its
-    // bubble waits for execution (queued-until-execution, 2026-08-27), and a
-    // one-shot CLI has no live-turn ingress so the row offers no Send now.
-    await expect(page.locator('#chat-task-board-list .chat-queue-item')).toHaveCount(2);
-    await expect(page.locator('#chat-task-board-list [data-act="task-send-now"]')).toHaveCount(0);
+    const queuedRow = page.locator('#chat-task-board-list .chat-queue-item', { hasText: 'E2E_CLI_SEND_NOW_FOLLOWUP' });
+    await expect(queuedRow.getByRole('button', { name: '立即发送', exact: true })).toBeInViewport();
+    await page.screenshot({ path: testInfo.outputPath('opencode-send-now-zh.png') });
     const users = page.locator('#chat-history .chat-message.user');
     await expect(users).toHaveCount(1);
+    await input.press('Shift+Enter');
+    await expect(users).toHaveCount(2);
+    await expect(users.nth(1)).toContainText('E2E_CLI_SEND_NOW_FOLLOWUP');
     await expect(page.locator('#chat-send-btn')).toHaveClass(/\bstreaming\b/);
     // Same-agent serial: no second CLI child starts while the first runs.
     expect(cliOrkas.readCliState().invocations).toHaveLength(1);

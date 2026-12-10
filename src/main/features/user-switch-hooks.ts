@@ -26,9 +26,10 @@ const globalState = globalThis as typeof globalThis & {
 const hooks = globalState[REGISTRY_KEY] || new Map<string, UserSwitchHook>();
 globalState[REGISTRY_KEY] = hooks;
 
-export function registerUserSwitchHook(name: string, hook: UserSwitchHook): void {
+export function registerUserSwitchHook(name: string, hook: UserSwitchHook): () => void {
   if (!name || typeof hook !== 'function') throw new Error('invalid user switch hook');
   hooks.set(name, hook);
+  return () => { if (hooks.get(name) === hook) hooks.delete(name); };
 }
 
 export function notifyUserSwitch(previousUid: string, nextUid: string): void {

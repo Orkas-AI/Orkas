@@ -36,7 +36,7 @@ import { probeMediaDurationSec } from '../util/media_probe';
 import { createLogger } from '../logger';
 import { throwIfAborted } from '../util/abort';
 import { RetriableHttpStatusError } from '../util/retry';
-import { resolveTtsSelection } from './tts_capabilities';
+import { resolveTtsSelection, type ResolvedTtsSelection } from './tts_capabilities';
 import { DOUBAO_TTS_FORMATS, ttsModelPreset } from './tts_catalog';
 import { decodeSpeechBase64, synthesizeNativeWebSocket } from './tts_native_websocket';
 import { convertTtsWav, ttsWavConversionAvailable } from '../util/tts-audio';
@@ -72,6 +72,8 @@ export interface TtsParams {
   /** Output container (mp3 | wav | opus | ...); falls back to the profile default. */
   format?: string;
   signal?: AbortSignal;
+  /** Check the selected voice's timing before dispatch; return a refusal message if it overruns. */
+  checkNarrationTiming?: (selection: ResolvedTtsSelection) => string | undefined;
   onProgress?: (event: { phase: string; message: string }) => void;
   usageContext?: OrkasApiUsageContext;
 }
@@ -979,6 +981,11 @@ async function generateSpeechObserved(p: TtsParams, owner: string, ownerVersion:
       chargeStatus: 'not_charged',
       retryPolicy: 'unknown',
     };
+  }
+  const timingError = p.checkNarrationTiming?.(resolved.selection);
+  if (timingError) {
+    return { ok: false, errorCode: 'E_TTS_TEXT_TOO_LONG', message: timingError,
+      requestDisposition: 'rejected_preflight', chargeStatus: 'not_charged', retryPolicy: 'safe_after_plan_fix' };
   }
   const backend = resolveTtsBackend(resolved.selection.routeRef);
   const diagnostics = mediaLimitDiagnostics('tts');

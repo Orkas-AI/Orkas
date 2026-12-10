@@ -1,5 +1,6 @@
 // Width preference and resize behavior for the task's side panels. They share one preference
-// unless a panel names its own.
+// unless a panel names its own. A panel may name it per view: `storageKey` can be a function
+// read on every layout, with `defaultWidth(available, storageKey)` for its unsaved default.
 (function () {
   const SHARED_STORAGE_KEY = 'orkas.conversationInfo.width';
   const controllers = new Map();
@@ -25,17 +26,21 @@
     const panel = document.getElementById(panelId);
     const handle = document.getElementById(handleId);
     if (!panel || !handle) return null;
-    const preference = preferenceFor(options.storageKey || SHARED_STORAGE_KEY);
+    const storageKey = typeof options.storageKey === 'function'
+      ? options.storageKey : () => options.storageKey || SHARED_STORAGE_KEY;
     const defaultWidth = options.defaultWidth || (() => window.innerWidth * 0.3);
     let resizing = false;
+    // A drag or key press keeps writing the preference it started on.
+    let preference = preferenceFor(storageKey() || SHARED_STORAGE_KEY);
     function apply() {
+      if (!resizing) preference = preferenceFor(storageKey() || SHARED_STORAGE_KEY);
       const container = panel.parentElement;
       if (!container) return;
       const available = container.getBoundingClientRect().width;
       if (available <= 0) return;
       const minimum = Math.min(400, available);
       const maximum = Math.max(minimum, available - Math.min(420, available * 0.5));
-      const width = Math.round(Math.max(minimum, Math.min(preference.width ?? defaultWidth(available), maximum)));
+      const width = Math.round(Math.max(minimum, Math.min(preference.width ?? defaultWidth(available, preference.storageKey), maximum)));
       if (preference.width !== null) preference.width = width;
       panel.style.width = `${width}px`;
       panel.style.flexBasis = `${width}px`;

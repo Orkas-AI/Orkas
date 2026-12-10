@@ -16,6 +16,8 @@
 
 import type { AgentRunSteerInput, AgentTool, HistoryResource, Message } from '#core-agent';
 import type { SkillRuntimeBinding, SkillSelectionInput } from './core-agent/skill-registry';
+import type { OutputPublicationCallback } from '../util/output-publication';
+import type { PredecessorHistoryRecord } from '../features/chat-history-records';
 
 import {
   abortActiveSession as _abortActiveSession,
@@ -40,6 +42,8 @@ export interface StreamEvent {
   retryExhausted?: boolean;
   /** Sanitized provider rejection detail displayed only to the user. */
   detail?: string;
+  /** The text describes a real third-party response and is already formatted. */
+  providerResponse?: true;
   /** Runtime phase where the terminal failure occurred. */
   failurePhase?: 'preflight' | 'provider_wait' | 'model_text' | 'tool_input' | 'tool' | 'compaction';
   /** Bounded provider code retained only for local failure classification. */
@@ -83,6 +87,8 @@ export interface ChatOptions {
   /** Continue a verified failed active turn in the same persistent session.
    * Falls back to a normal new turn if no active turn remains. */
   resumeActiveTurn?: boolean;
+  /** Explicit retry of a failed conversation task, set by the host. */
+  retryLocalCooldown?: boolean;
   /** Extra system prompt prepended to core-agent's auto-generated skills block.
    * Use this for conversation-level rules that must stay in context for every
    * turn (kept on the system channel, not duplicated into each user message). */
@@ -185,10 +191,12 @@ export interface ChatOptions {
   /** Stable id of the inbound conversation message that triggered this run.
    * Current-scope history tools stop strictly before this record. */
   historyBoundaryMessageId?: string;
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
   /** Host-owned final delivery versus intermediate work for Commander. */
   outputDelivery?: 'final' | 'process';
   /** The host started this turn to run a to-do; see core-agent runner. */
   hostTodoRun?: boolean;
+  automaticTodoTarget?: import('../features/project_task_record').AutomaticTodoTarget;
   /** Project id of the conversation, when it belongs to one. Threaded
    *  through to local-tools / file-tools / image-gen-tool so workspace
    *  resolution picks up the project-scoped selection. Caller (group_chat
@@ -232,7 +240,7 @@ export interface ChatOptions {
   /** Accepts the model's complete final-deliverable declaration for this
    * turn and returns the subset eligible for resource display. Paths are
    * absolute before this callback runs. */
-  onOutputsPublished?: (absPaths: string[]) => string[] | Promise<string[]>;
+  onOutputsPublished?: OutputPublicationCallback;
   imageStudioNativePngDelivery?: import('../features/image_studio_delivery').ImageStudioNativePngDelivery;
   /** Predicate: true when the given absolute path was already written by
    * this caller's session (typically: a `Set` populated by `onFileWritten`

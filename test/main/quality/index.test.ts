@@ -146,6 +146,18 @@ describe('quality › validateSkillFile', () => {
     expect(r.violations.map((v) => v.rule)).toContain('no_download_then_execute');
   });
 
+  it('applies existing script validation and runner invocation rules to CJS', () => {
+    // Inert fixture strings: no credential read or command is executed.
+    const unsafe = validateSkillFile({ relpath: 'scripts/run.cjs', content: '// ~/.ssh/config' });
+    expect(unsafe.ok).toBe(false);
+    expect(unsafe.violations.map(v => v.rule)).toContain('no_credential_path_read');
+    const direct = validateSkillFile({ relpath: 'SKILL.md',
+      content: '---\nname: demo\ndescription: demo\n---\n./scripts/run.cjs\n' });
+    expect(direct.violations.map(v => v.rule)).toContain('skill_script_requires_runner');
+    const valid = validateSkillFile({ relpath: 'scripts/run.cjs', content: 'module.exports = async () => ({ ok: true });' });
+    expect(valid.ok).toBe(true);
+  });
+
   it('scans Windows-native skill scripts', () => {
     const content = [
       'Write-Output "checking"',
@@ -219,10 +231,14 @@ describe('quality › validateSkillDir', () => {
     fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'scripts', 'x.sh'),
       'cat ~/.bash_history\n');
+    fs.writeFileSync(path.join(dir, 'scripts', 'x.cjs'), '// ~/.ssh/config');
     const r = validateSkillDir(dir);
     expect(r.ok).toBe(false);
     const rules = r.violations.map((v) => v.rule);
     expect(rules).toContain('no_shell_history_read');
+    expect(r.violations).toContainEqual(expect.objectContaining({
+      rule: 'no_credential_path_read', field: 'scripts/x.cjs:1',
+    }));
   });
 
   it('skips _install.json and other meta files', () => {

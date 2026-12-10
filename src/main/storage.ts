@@ -14,6 +14,8 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { Mutex, type MutexInterface } from 'async-mutex';
 import { INVALID_JSON_RECORD, readJsonObjectFields } from './util/json-object-fields';
+import { FILE_EDIT_CONFLICT, TEXT_EDIT_TOO_LARGE, matchesTextEditRevision, readTextEditBom, textEditRevision } from './util/text-preview';
+import { fileSnapshotSignature } from './util/file-snapshot';
 
 // ── Timestamps / IDs ─────────────────────────────────────────────────────
 
@@ -30,6 +32,11 @@ export function localIsoAt(at: number | Date): string {
 /** Local-time ISO8601 down to seconds, no TZ suffix (matches Python `now_iso`). */
 export function nowIso(): string {
   return localIsoAt(new Date());
+}
+
+/** Stamp both message fields from one instant for mixed-version readers. */
+export function messageTimestamp(at = Date.now()): { ts: string; ts_ms: number } {
+  return { ts: localIsoAt(at), ts_ms: at };
 }
 
 /** UUID v4 local user id: 32 lowercase hexadecimal characters without hyphens. */
@@ -72,12 +79,44 @@ export async function readJson<T = Record<string, any>>(
 }
 
 /** Synchronous variant — used in startup paths before the event loop is hot. */
-export function readJsonSync<T = Record<string, any>>(filePath: string): T {
+export function readJsonSync<T = Record<string, any>>(filePath: string, opts?: { strict?: boolean }): T {
   try {
     const text = fs.readFileSync(filePath, 'utf8');
     return JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text) as T;
-  } catch {
+  } catch (error) {
+    if (opts?.strict) throw error;
     return {} as T;
+  }
+}
+
+const READ_RETRY_DELAYS_MS = [200, 1000];
+const READ_RETRY_CODES = new Set([
+  'UNKNOWN', 'EIO', 'EBUSY', 'EAGAIN', 'EINTR', 'EMFILE', 'ENFILE', 'EPERM', 'EACCES',
+]);
+
+/** Opt-in bounded recovery for native file reads, on every platform.
+ * Missing files and invalid payloads are not transient IO failures. Callers
+ * that synchronously decode/migrate a read must identify the read boundary,
+ * and may check ownership before each attempt. Delays never block main. */
+export async function retryFileRead<T>(
+  read: () => T | Promise<T>,
+  options: {
+    beforeAttempt?: () => void;
+    isReadFailure?: (error: unknown) => boolean;
+    onRetry?: (error: unknown, attempt: number) => void;
+  } = {},
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    options.beforeAttempt?.();
+    try {
+      return await read();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (attempt >= READ_RETRY_DELAYS_MS.length || !code || !READ_RETRY_CODES.has(code)
+        || (options.isReadFailure && !options.isReadFailure(error))) throw error;
+      options.onRetry?.(error, attempt + 1);
+      await sleep(READ_RETRY_DELAYS_MS[attempt]);
+    }
   }
 }
 
@@ -92,6 +131,21 @@ export function isAtomicWriteTempPath(filePath: string): boolean {
 
 export function atomicTmpPath(filePath: string): string {
   return `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+}
+
+const atomicCommitListeners = new Set<(file: string) => void>();
+
+/** Signals a completed file replacement. Subscribers must enqueue work and return. */
+export function onAtomicFileCommit(listener: (file: string) => void): () => void {
+  atomicCommitListeners.add(listener);
+  return () => { atomicCommitListeners.delete(listener); };
+}
+
+function signalAtomicFileCommit(temp: string, file: string): void {
+  if (!atomicCommitListeners.size || !isAtomicWriteTempPath(temp)) return;
+  for (const notify of atomicCommitListeners) {
+    try { notify(file); } catch { /* Subscribers cannot change the result of a committed write. */ }
+  }
 }
 
 function isRetryableRenameError(err: unknown): boolean {
@@ -119,6 +173,7 @@ async function renameWithRetryUsing(
     if (shouldCommit && !shouldCommit()) return false;
     try {
       await renameFn(tmp, filePath);
+      signalAtomicFileCommit(tmp, filePath);
       return true;
     } catch (err) {
       if (!isRetryableRenameError(err) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
@@ -150,6 +205,7 @@ function renameWithRetrySyncUsing(
     if (shouldCommit && !shouldCommit()) return false;
     try {
       renameFn(tmp, filePath);
+      signalAtomicFileCommit(tmp, filePath);
       return true;
     } catch (err) {
       if (!isRetryableRenameError(err) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
@@ -160,15 +216,83 @@ function renameWithRetrySyncUsing(
 
 /** Guarded small-text publication. Check and rename share one main-process
  * critical section, including Windows retries; no event-loop yield between them. */
-export function writeTextAtomicGuardedSync(filePath: string, text: string, shouldCommit: () => boolean): boolean {
+export function writeTextAtomicGuardedSync(
+  filePath: string, text: string, shouldCommit: (stagedPath: string) => boolean, mode?: number,
+): boolean {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = atomicTmpPath(filePath);
   try {
-    fs.writeFileSync(tmp, text, 'utf8');
-    return renameWithRetrySyncUsing(tmp, filePath, fs.renameSync, shouldCommit);
+    fs.writeFileSync(tmp, text, mode === undefined ? 'utf8' : { encoding: 'utf8', mode });
+    return renameWithRetrySyncUsing(tmp, filePath, fs.renameSync, () => shouldCommit(tmp));
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+function textReplacementMode(filePath: string): number {
+  const target = fs.statSync(filePath, { throwIfNoEntry: false });
+  if (!target?.isFile()) throw new Error(FILE_EDIT_CONFLICT);
+  fs.accessSync(filePath, fs.constants.W_OK);
+  return target.mode & 0o777;
+}
+
+function installedTextRevision(filePath: string, text: string, staged: fs.Stats): string {
+  const installed = fs.statSync(filePath, { throwIfNoEntry: false });
+  const stat = installed?.dev === staged.dev && installed.ino === staged.ino ? installed : staged;
+  return textEditRevision(stat, Buffer.from(text, 'utf8'));
+}
+
+/** Save a Library edit only while the target still has the editor's bytes. */
+export function replaceTextAtomicSync(filePath: string, text: string, expectedRevision: string, maxBytes: number): string {
+  const mode = textReplacementMode(filePath);
+  let stagedStat: fs.Stats | undefined;
+  const committed = writeTextAtomicGuardedSync(filePath, text, staged => {
+    stagedStat ??= fs.statSync(staged);
+    return matchesTextEditRevision(filePath, expectedRevision, maxBytes);
+  }, mode);
+  if (!committed || !stagedStat) throw new Error(FILE_EDIT_CONFLICT);
+  return installedTextRevision(filePath, text, stagedStat);
+}
+
+/** Save the Library editor's text with the source's encoding marker.
+ * Let asynchronous readers close their handles between Windows rename attempts. */
+export async function replaceTextAtomic(filePath: string, text: string, expectedRevision: string, maxBytes: number): Promise<string> {
+  const mode = textReplacementMode(filePath);
+  const utf8Bom = readTextEditBom(filePath);
+  const storedText = utf8Bom ? '\uFEFF' + text : text;
+  if (utf8Bom && Buffer.byteLength(storedText, 'utf8') > maxBytes) throw new Error(TEXT_EDIT_TOO_LARGE);
+  const tmp = atomicTmpPath(filePath);
+  try {
+    fs.writeFileSync(tmp, storedText, { encoding: 'utf8', mode });
+    const staged = fs.statSync(tmp);
+    const committed = await renameWithRetry(tmp, filePath, () =>
+      matchesTextEditRevision(filePath, expectedRevision, maxBytes, { utf8Bom }));
+    if (!committed) throw new Error(FILE_EDIT_CONFLICT);
+    return installedTextRevision(filePath, storedText, staged);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/** Edit without replacing a workspace inode, preserving its links and mode.
+ * An existing-file descriptor also prevents resurrecting an unlinked file. */
+export function writeExistingTextSync(filePath: string, text: string, expectedRevision: string, maxBytes: number) {
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') throw new Error(FILE_EDIT_CONFLICT);
+    throw error;
+  }
+  try {
+    const bytes = Buffer.from(text, 'utf8');
+    if (!matchesTextEditRevision(filePath, expectedRevision, maxBytes, { openedFd: fd })) throw new Error(FILE_EDIT_CONFLICT);
+    fs.writeFileSync(fd, bytes);
+    fs.ftruncateSync(fd, bytes.length);
+    const stat = fs.fstatSync(fd);
+    return { size: bytes.length, editRevision: textEditRevision(stat, bytes), stamp: fileSnapshotSignature(stat) };
+  } finally { fs.closeSync(fd); }
 }
 
 /** Rename with retry on Windows AV/backup-tool lock errors (EPERM/EACCES/
@@ -283,6 +407,11 @@ function _getLineLock(filePath: string): MutexInterface {
   let m = _lineLocks.get(filePath);
   if (!m) { m = new Mutex(); _lineLocks.set(filePath, m); }
   return m;
+}
+
+/** Keep a multi-step read on one JSONL revision while local writers append. */
+export function withJsonlRead<T>(filePath: string, read: () => Promise<T>): Promise<T> {
+  return _getLineLock(filePath).runExclusive(read);
 }
 
 /** Count existing rows and leave the file ready for the next append. A crash,
@@ -442,6 +571,25 @@ export async function rewriteJsonlLine<T extends object>(
   });
 }
 
+/** Apply one ordered history edit without racing the normal append writer. */
+export async function rewriteJsonlRecords<T extends object>(
+  filePath: string, mutate: (records: T[]) => T[], legacyFile?: string,
+): Promise<void> {
+  await _getLineLock(filePath).runExclusive(async () => {
+    const text = await fsp.readFile(filePath, 'utf8').catch(error => {
+      if (error?.code === 'ENOENT' && legacyFile) return fsp.readFile(legacyFile, 'utf8');
+      throw error;
+    });
+    const records = text.split('\n').flatMap(line => {
+      const record = _parseJsonlRecord<T>(line, true);
+      return record === undefined ? [] : [record];
+    });
+    const next = mutate(records);
+    await writeBytesAtomic(filePath, Buffer.from(next.map(record => JSON.stringify(record) + '\n').join('')));
+    _lineCounts.set(filePath, next.length);
+  });
+}
+
 const JSONL_TAIL_CHUNK_BYTES = 64 * 1024;
 const JSONL_PROJECTED_CHUNK_BYTES = 256 * 1024;
 
@@ -554,7 +702,9 @@ export async function readJsonlPageWithOffsets<T = Record<string, any>>(
   }
 
   try {
-    const size = (await handle.stat()).size;
+    const stat = await handle.stat();
+    if (opts?.strict && !stat.isFile()) throw new Error('JSONL source is not a regular file');
+    const size = stat.size;
     const requestedEnd = before === null || before === undefined ? Number.NaN : Number(before);
     let position = Number.isSafeInteger(requestedEnd)
       ? Math.max(0, Math.min(requestedEnd, size))

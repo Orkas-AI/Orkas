@@ -68,6 +68,41 @@ describe('large output preview equivalence', () => {
 });
 
 describe('tool-result-cap configuration', () => {
+  it('keeps continuation evidence only when the document page reaches the model intact', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-document-result-'));
+    try {
+      const content = 'Document page. '.repeat(700);
+      const result: ToolResult = {
+        content,
+        observations: {
+          fileReads: [{
+            path: path.join(dir, 'document.txt'),
+            charRange: [0, 3_200],
+            pagination: {
+              sourceVersion: '[1,2,3,4,5,6]', displayPath: 'document.txt',
+              totalChars: 8_000, requestedEnd: 3_200, pageChars: 24_000,
+            },
+          }],
+        },
+      };
+      const inline = capToolResult('read_files', result, { state: {} }, {
+        maxInlineTokens: 10_000, toolResultsDir: dir,
+      });
+      expect(inline.content).toBe(content);
+      expect(inline.observations?.fileReads?.[0].pagination).toBeDefined();
+      const stored = capToolResult('read_files', result, { state: {} }, {
+        maxInlineTokens: 100, toolResultsDir: dir,
+      });
+      expect(stored.persistedOutput).toBeDefined();
+      expect(stored.content).not.toBe(content);
+      expect(stored.observations?.fileReads?.[0].pagination).toBeUndefined();
+      expect(stored.observations?.fileReads?.[0].charRange).toEqual([0, 3_200]);
+      expect(result.observations?.fileReads?.[0].pagination).toBeDefined();
+    } finally {
+      cleanup(dir);
+    }
+  });
+
   it('keeps ordinary output at 10K and Skill documents at 25K', () => {
     expect(DEFAULT_INLINE_RESULT_TOKENS).toBe(10_000);
     expect(MAX_PER_RESULT_INLINE_TOKENS).toBe(DEFAULT_INLINE_RESULT_TOKENS);

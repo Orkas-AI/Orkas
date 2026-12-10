@@ -355,6 +355,9 @@
           const x = document.createElement('button');
           x.type = 'button';
           x.className = 'form-field-file-chip-x';
+          x.setAttribute('data-action-tooltip', '');
+          x.setAttribute('data-i18n-aria-label', 'chat.attach_remove_title');
+          x.setAttribute('aria-label', t('chat.attach_remove_title'));
           x.textContent = '×';
           x.addEventListener('click', () => {
             const i = entries.indexOf(ent);
@@ -629,12 +632,11 @@
       // fall back to field.default". Passing the key with value `undefined`
       // would defeat that and hide the schema-defined defaults.
       const buildOpts = { disabled: submitted || stale };
-      if (submitted && form.values
+      if (draftValues && Object.prototype.hasOwnProperty.call(draftValues, f.id)) {
+        buildOpts.presetValue = draftValues[f.id];
+      } else if ((submitted || form.submission_pending) && form.values
           && Object.prototype.hasOwnProperty.call(form.values, f.id)) {
         buildOpts.presetValue = form.values[f.id];
-      } else if (!submitted && draftValues
-          && Object.prototype.hasOwnProperty.call(draftValues, f.id)) {
-        buildOpts.presetValue = draftValues[f.id];
       }
       const built = _buildField(f, fieldCtx, buildOpts);
       fields.push(built);

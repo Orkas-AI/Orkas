@@ -27,6 +27,7 @@ test('keeps task pagination close to its rows without losing focus or page navig
   }, project.project_id);
 
   await page.evaluate((pid) => { (window as any).setView('project', pid); }, project.project_id);
+  await page.locator('[data-project-tab="tasks"]').click();
   await expect(page.locator('#project-tasks-list > .conversation-list-load-more')).toBeVisible();
   const lists = ['#conversation-list', `[data-pid-children="${project.project_id}"]`, '#project-tasks-list'];
   for (const [language, width, height] of [['zh', 1100, 740], ['en', 900, 600]] as const) {

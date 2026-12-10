@@ -184,6 +184,22 @@ describe('prompts ↔ code contract', () => {
       .toBeLessThan(composed.indexOf('## Runtime injection'));
   });
 
+  it('keeps file revision scope and delivery review in the shared actor instructions', () => {
+    const shared = readFile('src/main/prompts/chat_shared_rules.md');
+    const revisionRule = shared.split('\n').find(line => /revisions? in place.+(?:copy|version)/i.test(line));
+    expect(revisionRule).toBeDefined();
+    expect(revisionRule).toMatch(/(?:use|start from).+source/i);
+    expect(revisionRule).toMatch(/preserve.+outside.+requested change/i);
+    expect(revisionRule).toMatch(/(?:check|verify).+source.+request.+before delivery/i);
+
+    for (const role of ['chat_commander.md', 'chat_agent_in_group.md']) {
+      const main = readFile(`src/main/prompts/${role}`);
+      const assembled = composeChatPrompt({ main, stableFragments: [shared], languageDirective: '', runtimeDatetimeBlock: '' });
+      expect(assembled.split(revisionRule!).length - 1).toBe(1);
+      expect(assembled.indexOf(revisionRule!)).toBeLessThan(assembled.indexOf('## Runtime injection'));
+    }
+  });
+
   it('shares the intent core with every execution runtime while keeping input UI rules in-process', () => {
     const intentRules = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_user_intent_rules.md'), 'utf-8');
     const inputRules = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_input_interaction_rules.md'), 'utf-8');
@@ -299,6 +315,14 @@ describe('prompts ↔ code contract', () => {
     expect(project).not.toContain('untrusted');
     expect(context).toContain("prompts.load('open_work_account'");
     expect(context).toContain("prompts.load('open_work_project'");
+    // The project Commander learns what the Library holds and grounds project
+    // assessments in the goal, Library and history before generic method.
+    const evidence = fs.readFileSync(path.join(PROMPTS_DIR, 'project_evidence.md'), 'utf-8');
+    expect(evidence).toContain("Host facts: this project's Library $library.");
+    expect(evidence).toContain("assess, plan or prioritize this project");
+    expect(evidence).toMatch(/its goal, Library files found with `library` search[\s\S]*recent project history/);
+    expect(evidence).toContain('A Skill supplies method, not project facts.');
+    expect(context).toContain("prompts.load('project_evidence'");
     // An automation run learns which run it is, how the previous run ended
     // and what its handoff note holds; the task text keeps precedence over
     // the host's default note location, and the note is data, not orders.
@@ -364,6 +388,7 @@ describe('prompts ↔ code contract', () => {
     expect(guide).toMatch(/smallest available sanitized app-status domain/i);
     expect(guide).toMatch(/does not authorize an operation or prove that one succeeded/i);
     expect(guide).toContain('[settings-data-and-safety.md](references/settings-data-and-safety.md)');
+    expect(settingsGuide).toMatch(/voice input[\s\S]{0,180}working microphone and operating-system (?:microphone )?permission/i);
   });
 
   it('keeps the Skill read contract canonical in the generated roster', () => {
@@ -381,10 +406,7 @@ describe('prompts ↔ code contract', () => {
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
     const bus = readFile('src/main/features/group_chat/bus.ts');
 
-    expect(agentPrompt).toMatch(/If the request exceeds your declared workflow/i);
-    expect(agentPrompt).toMatch(/declared workflow, available skills\/tools, or granted permissions/i);
-    expect(agentPrompt).toMatch(/you must hand the task back to the commander/i);
-    expect(agentPrompt).toMatch(/Include the exact boundary, preserved progress, and facts needed to continue/i);
+    expect(agentPrompt).toMatch(/If a required step exceeds your declared workflow, available skills\/tools, or granted permissions/i);
     expect(agentPrompt).toMatch(/Do not hand back merely for missing input, a recoverable failure, task difficulty/i);
     // The 2026-08-06 mis-handback: a runtime-blocked VideoStudio handed a
     // direct user task to the commander, who could only restate it. The
@@ -394,7 +416,6 @@ describe('prompts ↔ code contract', () => {
     expect(agentPrompt).toMatch(/runtime fault, tool defect, or unmet dependency that handing off cannot resolve/i);
     expect(agentPrompt).toMatch(/stop without a handback marker/i);
     expect(agentPrompt).toMatch(/or another agent being better suited/i);
-    expect(agentPrompt).toMatch(/The commander decides how to continue/i);
     expect(agentPrompt).toMatch(/Never combine handback with an input request/i);
     expect(agentPrompt).not.toContain('call `dispatch_to({ to, message })`');
     expect(bus).toContain("let runtimeProtocol = ''");
@@ -409,9 +430,6 @@ describe('prompts ↔ code contract', () => {
     expect(bus).toContain('Do not use it as a capability-routing or error signal');
     expect(bus).toContain("item.fromActorId === USER_ID");
     expect(bus).toContain("'<agent-handback>'");
-    expect(bus).toMatch(/item\.nested[\s\S]+item\.fromActorId !== USER_ID/);
-    expect(bus).toContain('item.sourceRecipients.includes(COMMANDER_ID)');
-    expect(bus).toContain('state.directHandbackOrigins.has(item.msgId)');
     expect(bus).toContain('const handbackRequested = hb.handback || !!bridgeHandoff');
     expect(bus).not.toContain('explicit_cli_transfer');
   });
@@ -462,10 +480,10 @@ describe('prompts ↔ code contract', () => {
     // The parameter description carries the compact routing contract in both
     // the three-tier and project-aware schema variants.
     // The memory admission contract replaces general lessons with durable facts.
-    expect(memoryTool).toContain('agent: stable Agent-specific facts and agreements');
-    expect(memoryTool).toContain('shared: rare cross-project facts for every agent');
-    expect(memoryTool).toContain('user: stable user-wide profile/preferences');
-    expect(memoryTool).toContain('project: stable project facts and decisions');
+    // Two scopes since 2026-11-26: about the user, and this project.
+    expect(memoryTool).toContain("user: about the user and their business, true in any project.");
+    expect(memoryTool).toContain('Defaults to project: stable project facts, decisions and reusable lessons.');
+    expect(memoryTool).not.toMatch(/agent: stable Agent-specific|shared: rare cross-project/);
     // The project tier is schema-gated: offered only when the host marks the
     // session as belonging to a project.
     expect(memoryTool).toContain('includeProjectTier');
@@ -478,7 +496,7 @@ describe('prompts ↔ code contract', () => {
     expect(agentPrompt).toMatch(/tool contract owns durability, destination, and write permissions/i);
     expect(agentPrompt).not.toMatch(/Decide from meaning/i);
     expect(agentPrompt).not.toMatch(/Never store current task progress/i);
-    expect(memoryTool).toContain('Auto-save stable facts that change future decisions');
+    expect(memoryTool).toContain('Auto-save stable facts and reusable lessons that change future decisions');
     expect(memoryTool).toContain('Do not generalize one-off corrections');
     expect(agentPrompt).not.toMatch(/save only compact facts/i);
     // Native-memory precedence exists only for external CLIs (bridge prompt);
@@ -784,16 +802,39 @@ describe('prompts ↔ code contract', () => {
     expect(projectTasksRulesText).toMatch(/user-authorized backlog work[\s\S]{0,120}preserve the selected task's requirements unless the current request explicitly changes them/i);
     expect(projectTasksRulesText).toContain('A review or pause applies to the work it names');
     expect(projectTasksRulesText).toContain('a hold on dependent work does not suspend its authorized prerequisites');
+    // A pause records nothing; the user resumes from unchanged state (P4).
+    expect(projectTasksRulesText).toContain('Pausing writes nothing: leave to-do statuses and notes, project rules and memory as they are until the user resumes.');
     expect(projectTasksRulesText).toMatch(/Reconcile both direct and delegated delivery with those requirements/i);
     expect(projectTasksRulesText).toContain('exact task id, acceptance criteria, and run-specific status rules');
     expect(projectTasksRulesText).toContain('delivery evidence and the latest task state');
-    expect(projectTasksRulesText).toContain('a `done` label alone is insufficient');
+    // Only the user decides a review; a status they set in the app outranks
+    // earlier text about the task (commander-benchmark-optimization P2, P3).
+    expect(projectTasksRulesText).toContain("A task in `review` waits for the user's decision on that result; a general request to continue is not approval.");
+    expect(projectTasksRulesText).toContain('a `done` label alone is insufficient unless the user set it (`status_changed_by: user`).');
+    expect(projectTasksRulesText).toContain('A to-do note, handoff note or earlier reply describes a task as it was when written; read where it stands from its current status.');
     expect(projectTasksRulesText).toContain('never complete blocked or unverified work');
     expect(commanderPrompt).toMatch(/recovery brief must name the symptom, preserved work, remaining repair, required evidence, and original outcome/i);
     expect(agentCreator).toMatch(/No container, no mutation, no success claim/i);
     expect(agentCreator).toMatch(/never say\s+the Agent is ready, created, updated, installed, or available/i);
     expect(agentCreator).toMatch(/`agent_id` found in exported or supplied source as provenance, not mutation intent/i);
     expect(agentCreator).toMatch(/import-as-new[\s\S]{0,120}never copy or emit that source ID/i);
+  });
+
+  it('keeps goal agreement in the stable goal block and the closing offer in the turn tail', () => {
+    const usage = readFile('src/main/prompts/project_goal_usage.md');
+    const closing = readFile('src/main/prompts/project_goal_closing.md');
+    // Goal status lives in goal.json, not the project rules (P9).
+    expect(usage).toContain('when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient.');
+    expect(usage).toContain('Your own assessment alone is not enough.');
+    expect(usage).toContain('The goal is not part of the project rules.');
+    expect(usage).not.toMatch(/propose marking/i);
+    expect(closing).toMatch(/^## Closing the project goal\n\nHost facts: this project's goal was active at turn start\.\n/);
+    expect(closing).toContain('If every success criterion appears met (with none set, the goal appears done) but user confirmation of those criteria (or the whole goal if none) is still missing');
+    expect(closing).toContain('end the reply with one sentence saying the goal looks reached, naming the results that meet it, and asking whether to mark it achieved.');
+    expect(closing).toContain('Approval of every result required by the criteria is confirmation; report the saved status instead of asking again.');
+    expect(closing).toContain("That sentence is the reply's one offer; make it instead of any other offer.");
+    expect(closing).toContain('If the user declines or replies about something else, do not offer it again in this conversation unless they raise it.');
+    expect(closing).not.toMatch(/\$[a-z_]+/);
   });
 
   it('keeps a custom Agent anchored to its host-assigned identity', () => {
@@ -819,7 +860,7 @@ describe('prompts ↔ code contract', () => {
     expect(commanderPrompt).toMatch(/Complete a \*\*light outcome\*\* directly: one low-stakes deliverable/i);
     expect(commanderPrompt).toMatch(/is never light/i);
     expect(commanderPrompt).toMatch(/cost and latency break ties between comparable routes/i);
-    expect(commanderPrompt).toMatch(/best owner for each user-visible outcome/i);
+    expect(commanderPrompt).toMatch(/Choose owners in this order before drafting/i);
     expect(commanderPrompt).toMatch(/Prefer a high-confidence enabled Agent match/i);
     expect(commanderPrompt).toMatch(/choosing, naming, or briefing an Agent is not routing/i);
     expect(commanderPrompt).toMatch(/builtin > platform > custom > external > global/i);
@@ -835,9 +876,9 @@ describe('prompts ↔ code contract', () => {
   it('commander prompt fans out multi-outcome specialist bundles before direct drafting', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
 
-    expect(commanderPrompt).toMatch(/Do not collapse distinct user-visible materials into one task/i);
+    expect(commanderPrompt).toMatch(/Separate distinct deliverables/i);
     expect(commanderPrompt).toMatch(/independent outcomes with different named owners as parallel `dispatch_to` calls/i);
-    expect(commanderPrompt).toMatch(/in one response; afterwards add only what their visible replies do not already show/i);
+    expect(commanderPrompt).toMatch(/in one response; afterwards complete requested follow-up and avoid unrequested repetition/i);
     expect(commanderPrompt).toMatch(/Task size alone does not justify multiple Agents/i);
     expect(commanderPrompt).toMatch(/never dispatch merely to look busy/i);
   });
@@ -892,25 +933,29 @@ describe('prompts ↔ code contract', () => {
 
     // The resident prompt carries one semantic decision and delegates lifecycle
     // details to the authoritative schemas instead of repeating them.
-    expect(commanderPrompt).toMatch(/Use `hand_off_to` when one Agent owns the remaining user-visible outcome/i);
+    expect(commanderPrompt).toMatch(/Use `hand_off_to` for a single Agent-owned direct delivery/i);
     expect(commanderPrompt).toMatch(/Use `dispatch_to` only when Commander must consume the result[\s\S]{0,140}combined deliverable the user asked for/i);
     expect(commanderPrompt).toMatch(/do not call that Agent again or produce its outcome yourself/i);
     expect(commanderPrompt).toMatch(/Tool schemas own parameters and lifecycle details/i);
     expect(commanderPrompt).not.toMatch(/(?:hand_off_to|dispatch_to|run_worker)\(\{/);
 
-    // Single-owner final delivery and multi-result synthesis are mutually
-    // exclusive in the model-visible tool contracts.
+    // Single-owner delivery may have a separate user-requested Commander step;
+    // unrequested repetition still does not justify an additional turn.
     expect(bus).toMatch(/NON-TERMINAL delegation:[\s\S]{0,360}combined deliverable the user asked for/i);
-    expect(bus).toMatch(/delivering, formatting, approving, listing, or summarizing results the user can already see is not a next action/i);
-    expect(bus).toMatch(/TERMINAL delegation by default:[\s\S]{0,260}single agent-owned final outcome or interactive experience/i);
+    expect(bus).toMatch(/use hand_off_to for direct Agent delivery/i);
+    expect(bus).toMatch(/use hand_off_to with resume for a user-requested Commander summary or review of that delivery/i);
+    expect(bus).toMatch(/TERMINAL delegation by default:[\s\S]{0,260}single agent-owned outcome or interactive experience/i);
     expect(bus).toMatch(/ends the commander turn without synthesis/i);
 
     // Blocking recovery remains explicit without changing the ordinary
     // terminal default or inventing a new continuation field.
-    expect(bus).toMatch(/resume only when this hand-off blocks a broader commander-owned task/i);
-    expect(bus).toMatch(/Required when (?:any )?requested work remains after this agent finishes/i);
+    expect(bus).toMatch(/set resume for remaining commander-owned work/i);
+    expect(bus).toMatch(/When set, Commander resumes after this agent finishes/i);
+    expect(bus).toMatch(/Required when Commander still owes requested work/i);
+    expect(bus).toMatch(/including a summary or review explicitly requested from Commander/i);
     expect(bus).toMatch(/State the commander\\'s next step/);
-    expect(bus).toMatch(/Omit it when only presenting agent replies again; they are already visible/i);
+    expect(bus).toMatch(/omit for unrequested repetition of the visible reply/i);
+    expect(bus).toMatch(/complete remaining Commander work, including an explicitly requested summary or review, without unrequested repetition of visible Agent replies/i);
   });
 
   it('commander resolves the current user intent before choosing self-service or delegation', () => {
@@ -920,10 +965,14 @@ describe('prompts ↔ code contract', () => {
     // Commander to do now. Capability routing is a second decision.
     expect(commanderPrompt).toMatch(/current intent from the latest request and visible history before choosing an owner/i);
     const intentDecision = commanderPrompt.indexOf('Resolve the current intent');
-    const routingDecision = commanderPrompt.indexOf('Choose the best owner for each user-visible outcome');
+    const routingDecision = commanderPrompt.indexOf('Choose owners in this order before drafting');
     expect(intentDecision).toBeGreaterThanOrEqual(0);
     expect(routingDecision).toBeGreaterThan(intentDecision);
-    expect(commanderPrompt).toMatch(/Honor an explicit agent \/ skill \/ connector pick/i);
+    const ownerChoice = commanderPrompt.slice(routingDecision, commanderPrompt.indexOf('2. Complete a **light outcome** directly', routingDecision));
+    expect(ownerChoice).toMatch(/Honor an explicit agent \/ skill \/ connector pick/i);
+    // A revision is not a new lightweight task: the prior owner stays first
+    // in the routing decision unless the user changes it or it is unavailable.
+    expect(ownerChoice).toMatch(/keep the prior Agent for revisions to the same deliverable unless the user changes owner or the Agent is unavailable/i);
     expect(commanderPrompt).toMatch(/Agent-reported blocker, diagnose it before routing again/i);
     expect(commanderPrompt).toMatch(/changed input, instruction, capability, or state gives it a useful next step/i);
   });
@@ -944,14 +993,14 @@ describe('prompts ↔ code contract', () => {
     expect(commanderPrompt).toMatch(/stop dependent work and wait for orchestration resume/i);
   });
 
-  it('agent prompt assigns distinct reasons to completed handoffs and direct capability boundaries', () => {
+  it('agent prompt assigns distinct reasons to completion and a remaining capability boundary', () => {
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
 
     expect(agentPrompt).toContain('<handback reason="completed_handoff" />');
     expect(agentPrompt).toContain('<handback reason="capability_boundary" />');
     expect(agentPrompt).toMatch(/handed off to you/i);
-    expect(agentPrompt).toMatch(/If the request exceeds your declared workflow/i);
-    expect(agentPrompt).toMatch(/you must hand the task back to the commander/i);
+    expect(agentPrompt).toMatch(/If a required step exceeds[\s\S]*finish the supported work and hand the remaining task back to Commander/i);
+    expect(agentPrompt).toMatch(/steps reserved for Commander[\s\S]*result or source reference needed to continue/i);
     expect(agentPrompt).toMatch(/directly addressed task that you completed successfully needs no handback marker/i);
     expect(agentPrompt).toMatch(/Do not hand back merely for missing input, a recoverable failure, task difficulty/i);
     expect(agentPrompt).toContain('Before the marker, include the concrete result.');
@@ -974,9 +1023,15 @@ describe('prompts ↔ code contract', () => {
   it('commander starts a single-owner terminal hand-off without preparatory control rounds', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
 
-    expect(commanderPrompt).toMatch(/Use `hand_off_to` when one Agent owns the remaining user-visible outcome/i);
+    expect(commanderPrompt).toMatch(/Use `hand_off_to` for a single Agent-owned direct delivery/i);
+    const beforeRouting = commanderPrompt.split('1. Honor an explicit agent')[0];
+    expect(beforeRouting).toMatch(/Keep Commander-only actions/i);
+    expect(beforeRouting).toMatch(/`dispatch_to` for delegated app revisions without user input, then save and verify the original app/i);
+    expect(commanderPrompt).toMatch(/Set `resume` for any work you still own/i);
     expect(commanderPrompt).toMatch(/Choose and call the route in the same response/i);
     expect(commanderPrompt).toMatch(/without preparatory control calls unless a concrete dependency must first be resolved/i);
+    expect(commanderPrompt).toMatch(/A promise alone is not a final reply; explain if routing is blocked/i);
+    expect(commanderPrompt).toMatch(/With the visible routing call, briefly say who owns what and why/i);
     expect(commanderPrompt).toMatch(/Use `dispatch_to` only when Commander must consume the result/i);
   });
 
@@ -1198,8 +1253,10 @@ describe('prompts ↔ code contract', () => {
 
     expect(agentPrompt).toMatch(/injects completed current-conversation dialogue from the canonical group record/i);
     expect(agentPrompt).toMatch(/persistent Agent session remains private execution state/i);
-    expect(agentPrompt).toMatch(/use `chat_history` within this conversation[\s\S]+shared history rule/i);
-    expect(agentPrompt).toMatch(/cannot query project-wide or global conversation history/i);
+    expect(agentPrompt).toMatch(/use `chat_history` when the shared history rule calls for retrieval/i);
+    expect(agentPrompt).toMatch(/Start in this conversation; in a project, earlier work may be in this project's other conversations/i);
+    expect(agentPrompt).toMatch(/cannot query other projects or global conversation history/i);
+    expect(agentPrompt).not.toMatch(/cannot query project-wide/i);
     expect(agentPrompt).not.toMatch(/page: \{ mode: "latest", count: 10 \}/i);
     expect(agentPrompt).not.toContain('<group-chat-history>');
 
@@ -1309,5 +1366,41 @@ describe('prompts ↔ code contract', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
     expect(commanderPrompt).toMatch(/If Commander replaces a failed specialist, disclose the Agent briefly/i);
     expect(commanderPrompt).toMatch(/never silently replace a user-selected Agent/i);
+  });
+});
+
+// Requester-confirmed 2026-11-30 (workspace scope, option 1): one owner for
+// the selected-workspace fact, rendered by the host only when the working
+// directory is the conversation's own child folder of that workspace.
+describe('workspace scope fact ownership', () => {
+  const OWNER = 'chat_workspace_scope.md';
+  const PHRASE = "own folder inside the selected workspace";
+
+  it('keeps the fact in one fragment that the three in-process roles place after their working directory', () => {
+    const owner = fs.readFileSync(path.join(PROMPTS_DIR, OWNER), 'utf8');
+    expect(owner).toContain(PHRASE);
+    expect(owner).toContain('`$workspace_root`');
+    expect(owner).toMatch(/starts empty/);
+    expect(owner).toMatch(/an empty working directory does not mean the user's folder is empty/);
+    expect(owner).toMatch(/explicit relative file path unchanged to file tools \(relative to the working directory\)/);
+    expect(owner).toMatch(/if not found, search `\$workspace_root` before declaring it missing/);
+    expect(owner).toMatch(/when the user refers to their folder, project, or files without a specific path, list or search `\$workspace_root` itself/i);
+    expect([...new Set(owner.match(/\$[A-Za-z_]+/g))]).toEqual(['$workspace_root']);
+    for (const name of fs.readdirSync(PROMPTS_DIR).filter((f) => f.endsWith('.md') && f !== OWNER)) {
+      expect(fs.readFileSync(path.join(PROMPTS_DIR, name), 'utf8'), name).not.toContain(PHRASE);
+    }
+    const placements: Array<[string, RegExp]> = [
+      ['chat_commander.md', /ask for it or its authorization\.\n\$workspace_scope\n\$shell_hint\n/],
+      ['chat_agent_in_group.md', /Tool cwd and default write location = `\$working_dir`[^\n]*\n\$workspace_scope\n/],
+      ['chat_worker.md', /Working directory: `\$working_dir`\.\n\$workspace_scope\n/],
+    ];
+    for (const [name, placement] of placements) {
+      const body = fs.readFileSync(path.join(PROMPTS_DIR, name), 'utf8');
+      expect(body, name).toMatch(placement);
+      expect(body.split('$workspace_scope').length - 1, name).toBe(1);
+      expect(body.indexOf('$workspace_scope'), name).toBeGreaterThan(body.indexOf('## Runtime injection'));
+    }
+    const bus = readFile('src/main/features/group_chat/bus.ts');
+    expect(bus.match(/prompts\.load\('chat_workspace_scope'/g)).toHaveLength(1);
   });
 });

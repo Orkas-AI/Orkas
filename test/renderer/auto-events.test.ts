@@ -24,6 +24,7 @@ function createHarness() {
   const loadAutoList = vi.fn(async () => {});
   const observeRun = vi.fn();
   const warn = vi.fn();
+  const uiToast = vi.fn();
   const stream = vi.fn((_name: string, _payload: unknown, callback: (event: unknown) => void) => {
     let resolvePromise!: () => void;
     let rejectPromise!: (error?: unknown) => void;
@@ -52,6 +53,8 @@ function createHarness() {
     window,
     currentUserId: 'account-a',
     createLogger: () => ({ warn }),
+    t: (key: string) => key,
+    uiToast,
     loadConversations,
     loadAutoList,
     _observeConversationRunFromPlanAction: observeRun,
@@ -73,6 +76,7 @@ function createHarness() {
     loadAutoList,
     observeRun,
     warn,
+    uiToast,
   };
 }
 
@@ -178,6 +182,21 @@ describe('automation event subscription', () => {
     expect(harness.loadAutoList).toHaveBeenCalledWith(true);
     expect(harness.monitorEvent).not.toHaveBeenCalled();
     expect(harness.monitorError).not.toHaveBeenCalled();
+  });
+
+  it('only shows an attachment failure toast for the active account’s scheduled trigger', () => {
+    const harness = createHarness();
+    harness.window.startAutoEventsSubscription();
+    const callback = harness.streamRecords[0].callback;
+    const failure = { type: 'fire_failed', source: 'scheduled', user_id: 'account-a',
+      task_id: 'active-task', error_code: 'attachments_unavailable' };
+    callback({ event: { ...failure, user_id: 'account-b' } });
+    callback({ event: { ...failure, source: 'manual' } });
+    callback({ event: { ...failure, error_code: 'send_not_ok' } });
+    expect(harness.uiToast).not.toHaveBeenCalled();
+    callback({ event: failure });
+    expect(harness.uiToast).toHaveBeenCalledExactlyOnceWith('auto.run_attachments_unavailable', { variant: 'error' });
+    expect(harness.observeRun).not.toHaveBeenCalled();
   });
 
   it('reconnects after an unexpected stream end without opening duplicates', async () => {

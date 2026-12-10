@@ -92,7 +92,12 @@ runtime-generated learned Skills.
 | `MEDIUM` | Writes succeed. UI shows an advisory chip / suggestion. |
 | `LOW` | Silent — recorded only in the persisted report. |
 
-The `skill_script_requires_runner` rule is an authoring/publishing contract, not an install migration. Creation, editing, import, and Marketplace upload enforce it. Marketplace installation validates the existing security/schema rules while explicitly omitting this one rule, so historical bundles are restored verbatim rather than rejected or rewritten.
+The `skill_script_requires_runner` rule applies to creation, authoring and
+Marketplace upload. Standalone external import uses the `externalImport`
+directory profile, which gates structural integrity, ownership and executable
+risks. It preserves admitted source files and skips authoring advisories.
+Marketplace installation keeps its existing security/schema rules and omits
+the runner rule.
 
 Directory validation is source-aware. Custom and standalone Marketplace Skills
 own `_meta.json`; system freshness belongs to the system manifest, and an

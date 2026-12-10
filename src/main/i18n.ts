@@ -160,6 +160,7 @@ export function _resetCacheForTests(): void {
   for (const lang of SUPPORTED_LANGS) {
     _tables[lang] = undefined;
     _rendererTables[lang] = undefined;
+    _rendererTableVersions[lang] = undefined;
   }
 }
 
@@ -170,22 +171,34 @@ export function _resetCacheForTests(): void {
 // strings.
 
 const _rendererTables: Partial<Record<Lang, Table>> = {};
+const _rendererTableVersions: Partial<Record<Lang, string>> = {};
 
 function rendererLocaleFile(lang: Lang): string {
   return path.join(SRC_ROOT, 'renderer', 'locales', `${lang}.json`);
 }
 
 export function getRendererTable(lang: Lang): Table {
-  const cached = _rendererTables[lang];
-  if (cached) return cached;
-  let table: Table = {};
   try {
-    const raw = fs.readFileSync(rendererLocaleFile(lang), 'utf8');
+    const file = rendererLocaleFile(lang);
+    // Preview windows load renderer scripts from disk. Their synchronous boot
+    // bundle must use the matching locale revision, not the main process's
+    // first-ever snapshot. Stat only at bundle/locale requests, never per t().
+    const stat = fs.statSync(file);
+    const version = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+    const cached = _rendererTables[lang];
+    if (cached && _rendererTableVersions[lang] === version) return cached;
+    const raw = fs.readFileSync(file, 'utf8');
     const parsed = JSON.parse(raw);
-    table = normalizeTable(parsed);
-  } catch { /* missing → empty; renderer falls through to raw key */ }
-  _rendererTables[lang] = table;
-  return table;
+    const table = normalizeTable(parsed);
+    _rendererTables[lang] = table;
+    _rendererTableVersions[lang] = version;
+    return table;
+  } catch {
+    // Do not permanently cache a transient missing/partially written resource.
+    _rendererTables[lang] = undefined;
+    _rendererTableVersions[lang] = undefined;
+    return {};
+  }
 }
 
 /** Returns all renderer tables for the renderer-side i18n module. */
@@ -207,10 +220,18 @@ export function getRendererBootTables(lang: Lang): Partial<Record<Lang, Table>> 
 
 // ── Current lang ─────────────────────────────────────────────────────────
 let _current: Lang = 'en';
+const languageListeners = new Set<() => void>();
+
+export function onCurrentLanguageChange(listener: () => void): () => void {
+  languageListeners.add(listener);
+  return () => { languageListeners.delete(listener); };
+}
 
 export function setCurrentLang(lang: Lang): void {
+  const changed = lang !== _current;
   _current = lang;
   try { process.env.ORKAS_ACCEPT_LANGUAGE = acceptLanguageHeader(lang); } catch { /* non-node test harness */ }
+  if (changed) for (const listener of languageListeners) listener();
 }
 
 export function getCurrentLang(): Lang {

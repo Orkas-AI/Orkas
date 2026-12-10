@@ -58,6 +58,12 @@ export class FileSnapshotCache<T> {
     finally { if (this.pending.get(file)?.run === run) this.pending.delete(file); }
   }
 
+  clear(): void {
+    this.entries.clear();
+    this.pending.clear();
+    this.weight = 0;
+  }
+
   private drop(file: string): void {
     const entry = this.entries.get(file);
     if (entry) { this.weight -= entry.weight; this.entries.delete(file); }

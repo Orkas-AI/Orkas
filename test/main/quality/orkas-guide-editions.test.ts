@@ -89,8 +89,8 @@ it('documents same-turn project scope and the public reviewed cleanup path', () 
   const guide = read('references/projects-and-automation.md');
   expect(guide).toContain('later to-do operations in the same reply default to that new Project');
   expect(guide).toContain('explicitly request global to-dos for global work');
-  expect(guide).toMatch(/another Project is going.*to-dos.*saved goal when \*\*Goal\*\* is available/);
-  expect(guide).toMatch(/When \*\*Goal\*\* is available, Commander can also save a goal and success criteria/);
+  expect(guide).toMatch(/another Project is going.*to-dos.*saved goal/);
+  expect(guide).toMatch(/Use the Project's \*\*Goal\*\* tab to save its goal and success criteria/);
   expect(guide).toContain('Open a conversation in that Project to add or update its to-dos');
   const cleanup = guide.split('## Clean up to-dos')[1]?.split('## Schedule')[0] || '';
   for (const fact of ['**To-do > Clean up**', '7/14/30/60/90/180', '30 days', 'linked conversations', 'changed work is skipped', '**Stop**', 'deleted/skipped/failed', 'open-source']) expect(cleanup, fact).toContain(fact);

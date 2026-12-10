@@ -34,7 +34,8 @@ describe('new chat home surface', () => {
     const button = /<button\b[^>]*id="new-chat-mic-btn"[^>]*>[\s\S]*?<\/button>/.exec(html)?.[0];
     expect(button).toBeTruthy();
     expect(button).toContain('type="button"');
-    expect(button).toContain('data-i18n-title="chat.mic_title"');
+    expect(button).toContain('data-action-tooltip');
+    expect(button).toContain('data-i18n-aria-label="chat.mic_title"');
     expect(button).toContain('data-ui-icon="mic"');
     expect(html.match(/id="new-chat-mic-btn"/g)).toHaveLength(1);
     expect(html).toContain('<script src="./modules/voice-input.js"></script>');

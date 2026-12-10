@@ -87,6 +87,25 @@ const visibleKinds = (panels: FakePanel[]) => panels
   .map((panel) => panel.dataset.settingsModelPanel);
 
 describe('Settings → Models purpose sub-tabs', () => {
+  it('does not replace a known configuration when a read fails', async () => {
+    const { sandbox } = loadHarness();
+    sandbox.uiToast = vi.fn();
+    sandbox.window.orkas.invoke.mockImplementation(async (channel: string) => channel === 'auth.listProviders'
+      ? { ok: true, providers: [{ id: 'anthropic' }] }
+      : { ok: true, entries: [{ entryId: 'saved' }] });
+    await sandbox._settingsRefreshProviders();
+    await sandbox._settingsRefreshEntries();
+    sandbox.window.orkas.invoke.mockResolvedValue({
+      ok: false, code: 'MODEL_CONFIG_READ_FAILED', error: 'Unable to read model configuration right now. Please try again.',
+    });
+    await sandbox._settingsRefreshProviders();
+    await sandbox._settingsRefreshEntries();
+    const state = vm.runInNewContext('_settingsState', sandbox);
+    expect(state.providers).toEqual([{ id: 'anthropic' }]);
+    expect(state.entries).toEqual([{ entryId: 'saved' }]);
+    expect(sandbox.uiToast).toHaveBeenCalledWith(expect.stringContaining('Please try again'), { variant: 'error' });
+  });
+
   it('activates the chat sub-tab on bind without emitting navigation telemetry', () => {
     const { sandbox, tabs, panels, click } = loadHarness();
     sandbox._settingsBindModelTabsOnce();

@@ -376,14 +376,19 @@ describe('DeepResearch bundled Skill scripts through run-skill.cjs', () => {
 });
 
 it('executes the packaged research script through a freshly seeded native read binding', async () => {
+  // Exercise the real seeder with the packaged skill used by this case.
+  const builtinRoot = path.join(tmpDir, 'builtin');
+  const packagedSkill = path.join(builtinRoot, 'marketplace', 'skills', path.basename(SKILL_DIR));
+  fs.cpSync(SKILL_DIR, packagedSkill, { recursive: true });
   const previousRoot = process.env.ORKAS_WORKSPACE_ROOT, previousBuiltin = process.env.ORKAS_BUILTIN_ROOT;
   process.env.ORKAS_WORKSPACE_ROOT = path.join(tmpDir, 'runtime');
-  process.env.ORKAS_BUILTIN_ROOT = path.join(PC_ROOT, 'resources/builtin');
+  process.env.ORKAS_BUILTIN_ROOT = builtinRoot;
   vi.resetModules();
   try {
     const uid = 'research-script-binding-fixture';
     (await import('../../../src/main/features/users')).activateUser(uid);
-    await (await import('../../../src/main/features/builtin_marketplace')).seedBuiltinMarketplaceForUser(uid);
+    const seed = await (await import('../../../src/main/features/builtin_marketplace')).seedBuiltinMarketplaceForUser(uid);
+    expect(seed).toMatchObject({ seeded_agents: 0, seeded_skills: 1 });
     (await import('../../../src/main/features/permissions')).setLocalExecMode('all_files_auto');
     const bindings = new Map();
     await (await import('../../../src/main/model/core-agent/skill-registry')).getSystemPromptBlock({

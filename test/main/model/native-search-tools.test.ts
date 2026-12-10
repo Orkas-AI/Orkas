@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { PUBLIC_PROVIDER_MODELS } from '../../../src/main/model/public_model_catalog';
 import {
   nativeSearchToolForApi,
   nativeSearchToolForModel,
@@ -95,6 +96,28 @@ describe('native search eligibility for the actual request model', () => {
       expect(nativeSearchToolForModel({ provider: 'google', api: 'google-generative-ai', id }, {})).toBeUndefined();
     }
     expect(nativeSearchToolForModel({ provider: 'google-vertex', api: 'google-vertex', id: 'gemini-3.8-flash' }, {})).toBeUndefined();
+  });
+
+  it('keeps newly eligible GPT models on the verified Responses routes', () => {
+    expect(nativeSearchToolForModel({ provider: 'openai', api: 'openai-responses', id: 'gpt-6-luna' }, {})).toEqual({ type: 'web_search' });
+    expect(nativeSearchToolForModel({ provider: 'openai-codex', api: 'openai-codex-responses', id: 'gpt-6-luna' }, {})).toEqual({ type: 'web_search' });
+    for (const id of ['gpt-6-luna', 'gpt-6.2-sol']) {
+      expect(nativeSearchToolForModel({ provider: 'azure-openai-responses', api: 'azure-openai-responses', id }, {})).toBeUndefined();
+    }
+    expect(nativeSearchToolForModel({ provider: 'custom', api: 'openai-responses', id: 'gpt-6-luna' }, {})).toBeUndefined();
+  });
+});
+
+describe('native search review for bundled model catalog changes', () => {
+  it.each([
+    ['openai', 'openai-responses'],
+    ['openai-codex', 'openai-codex-responses'],
+    ['google', 'google-generative-ai'],
+  ])('requires a native-search decision for each %s catalog model', (provider, api) => {
+    const actual = PUBLIC_PROVIDER_MODELS[provider]
+      .filter(({ id }) => !nativeSearchToolForModel({ provider, api, id }, {}))
+      .map(({ id }) => id);
+    expect(actual.sort()).toEqual([]);
   });
 });
 

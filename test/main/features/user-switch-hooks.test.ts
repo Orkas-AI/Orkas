@@ -56,6 +56,22 @@ describe('user-switch safety hooks', () => {
     ]);
   });
 
+  it('disposing an old observer cannot remove the latest registration for its subsystem', async () => {
+    const hooks = await loadHooks();
+    const oldObserver = vi.fn();
+    const observer = vi.fn();
+    const disposeOld = hooks.registerUserSwitchHook('test-observer-a', oldObserver);
+    const dispose = hooks.registerUserSwitchHook('test-observer-a', observer);
+
+    disposeOld();
+    hooks.notifyUserSwitch('account-a', 'account-b');
+    dispose();
+    hooks.notifyUserSwitch('account-b', 'account-a');
+
+    expect(observer).toHaveBeenCalledExactlyOnceWith('account-a', 'account-b');
+    expect(oldObserver).not.toHaveBeenCalled();
+  });
+
   it('reports cleanup failure after giving the remaining hooks a chance to fail closed', async () => {
     const hooks = await loadHooks();
     const laterCleanup = vi.fn();

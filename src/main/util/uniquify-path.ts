@@ -71,6 +71,17 @@ export async function reserveUniquePath(
  *  always returns false against itself — fail loud rather than spin. */
 const MAX_ATTEMPTS = 10000;
 
+export function* numberedWritePathCandidates(
+  absPath: string,
+  formatBasename = (stem: string, suffix: string, ext: string) => `${stem}${suffix}${ext}`,
+): IterableIterator<string> {
+  yield absPath;
+  const { dir, name, ext } = path.parse(absPath);
+  for (let n = 2; n < MAX_ATTEMPTS; n++) {
+    yield path.join(dir, formatBasename(name, `-${n}`, ext));
+  }
+}
+
 export function uniquifyPath(
   absPath: string,
   isMine: (p: string) => boolean,
@@ -84,14 +95,10 @@ async function pathIsAvailable(p: string, isMine: (p: string) => boolean, unavai
 }
 
 async function findUniquePath(absPath: string, isAvailable: (p: string) => Promise<boolean>): Promise<UniquifyResult> {
-  if (await isAvailable(absPath)) return { finalPath: absPath, renamed: false };
-
-  const { dir, name, ext } = path.parse(absPath);
-  for (let n = 2; n < MAX_ATTEMPTS; n++) {
-    const candidate = path.join(dir, `${name}-${n}${ext}`);
-    if (await isAvailable(candidate)) return { finalPath: candidate, renamed: true };
+  for (const candidate of numberedWritePathCandidates(absPath)) {
+    if (await isAvailable(candidate)) return { finalPath: candidate, renamed: candidate !== absPath };
   }
-  throw new Error(`uniquifyPath: exhausted ${MAX_ATTEMPTS} attempts under ${dir}`);
+  throw new Error(`uniquifyPath: exhausted ${MAX_ATTEMPTS} attempts under ${path.dirname(absPath)}`);
 }
 
 /** Decide the unique path AND perform the write under one per-path mutex.

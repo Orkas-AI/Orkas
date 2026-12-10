@@ -411,10 +411,10 @@ function _iclRevealSession(session) {
         </div>
       </div>
       <div class="interactive-cli-actions">
-        <button type="button" class="interactive-cli-stop" data-icl-stop title="${_iclEsc(_iclT('interactive_cli.stop', 'Stop'))}" aria-label="${_iclEsc(_iclT('interactive_cli.stop', 'Stop'))}">
+        <button data-action-tooltip type="button" class="interactive-cli-stop" data-icl-stop aria-label="${_iclEsc(_iclT('interactive_cli.stop', 'Stop'))}">
           ${_iclIcon('squareFilled', 'interactive-cli-stop-icon')}
         </button>
-        <button type="button" class="interactive-cli-close" data-icl-close title="${_iclEsc(_iclT('common.close', 'Close'))}" aria-label="${_iclEsc(_iclT('common.close', 'Close'))}">
+        <button data-action-tooltip type="button" class="interactive-cli-close" data-icl-close aria-label="${_iclEsc(_iclT('common.close', 'Close'))}">
           ${_iclIcon('x', 'interactive-cli-close-icon')}
         </button>
       </div>
@@ -424,8 +424,8 @@ function _iclRevealSession(session) {
     ${browserAuth ? '' : `<form class="interactive-cli-form" data-icl-form>
       ${terminal ? '' : `<label data-icl-setup-prompt></label><select class="interactive-cli-input" data-icl-setup-choices hidden></select>
       <span data-icl-setup-navigation hidden>
-        <button type="button" class="btn btn-secondary btn-sm" data-icl-choice-previous aria-label="${_iclEsc(_iclT('interactive_cli.previous_option', 'Previous option'))}">↑</button>
-        <button type="button" class="btn btn-secondary btn-sm" data-icl-choice-next aria-label="${_iclEsc(_iclT('interactive_cli.next_option', 'Next option'))}">↓</button>
+        <button data-action-tooltip type="button" class="btn btn-secondary btn-sm" data-icl-choice-previous aria-label="${_iclEsc(_iclT('interactive_cli.previous_option', 'Previous option'))}">↑</button>
+        <button data-action-tooltip type="button" class="btn btn-secondary btn-sm" data-icl-choice-next aria-label="${_iclEsc(_iclT('interactive_cli.next_option', 'Next option'))}">↓</button>
       </span>`}
       <input class="interactive-cli-input" data-icl-input type="text" autocomplete="off" spellcheck="false" placeholder="${_iclEsc(_iclT('interactive_cli.input_placeholder', 'Enter here'))}" />
       ${terminal ? `<label class="interactive-cli-sensitive">
@@ -550,11 +550,37 @@ function _iclHandleEvent(payload) {
   const activeUser = _iclActiveUserId();
   if (!owner || !activeUser || owner !== activeUser) return;
   const type = String(payload && payload.type || '');
+  if (type === 'panel_state_request') {
+    const session = _interactiveCliSessions.get(payload.session_id);
+    const card = session?.card;
+    const visible = { checkOpacity: true, checkVisibilityCSS: true };
+    const displayed = !!card && session.presentation === 'agent_terminal'
+      && session.conversationId === payload.conversation_id
+      && session.status === 'running' && _iclCanShowSession(session)
+      && !document.hidden && document.body.contains(card) && card.checkVisibility(visible);
+    let panelState = 'not_displayed';
+    if (displayed) {
+      const input = card.querySelector('[data-icl-input]');
+      const send = card.querySelector('[data-icl-send]');
+      panelState = input && send && !input.readOnly && !input.matches(':disabled') && !send.matches(':disabled')
+        && !input.closest('[inert]') && !send.closest('[inert]')
+        && input.checkVisibility(visible) && send.checkVisibility(visible)
+        ? 'available' : 'input_unavailable';
+    }
+    window.orkas.invoke('interactiveCli.reportPanelState', {
+      session_id: payload.session_id,
+      conversation_id: payload.conversation_id,
+      request_id: payload.request_id,
+      panel_state: panelState,
+    }).catch(() => _interactiveCliLog.warn('could not report interactive panel state'));
+    return;
+  }
   const session = _iclEnsureSession(payload, { reveal: false });
   if (!session) return;
   if (payload.status) session.status = String(payload.status);
   if (payload.purpose) session.purpose = String(payload.purpose);
   if (payload.prompt_kind) session.prompt_kind = String(payload.prompt_kind);
+  else if (type === 'input_sent' && payload.prompt_kind === null) session.prompt_kind = '';
   if (typeof payload.sensitive_hint === 'boolean') session.sensitive_hint = payload.sensitive_hint;
   if (Array.isArray(payload.urls)) session.urls = payload.urls.map(String).filter(Boolean);
   if (type === 'output' && typeof payload.text === 'string') {

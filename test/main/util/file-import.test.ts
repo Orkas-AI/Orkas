@@ -14,6 +14,7 @@ import {
   inspectLocalImportSource,
   withLocalImportLock,
 } from '../../../src/main/util/file-import';
+import { copyConversationAttachment } from '../../../src/main/util/copy-conversation-attachment';
 
 let root = '';
 
@@ -84,6 +85,21 @@ describe('Library move revisions', () => {
 
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+it('keeps both files when task attachments compete for the same conversation name', async () => {
+  const destination = path.join(root, 'conversation');
+  const paths = [path.join(root, 'first-task'), path.join(root, 'second-task')];
+  const contents = ['First brief', 'Second brief'];
+  for (const [index, directory] of paths.entries()) {
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, 'brief.txt'), contents[index]);
+  }
+  const names = await Promise.all(paths.map(directory => copyConversationAttachment(directory, destination, root, 'brief.txt')));
+  expect(names).toContain('brief.txt');
+  expect(new Set(names).size).toBe(2);
+  expect(names.map(name => fs.readFileSync(path.join(destination, name!), 'utf8'))).toEqual(contents);
+  expect(fs.readdirSync(destination).sort()).toEqual([...names].sort());
 });
 
 describe('local file import source inspection', () => {
@@ -285,7 +301,7 @@ it('preserves a replacement destination root when partial-directory cleanup obse
 // Move safety needs a revision of every descendant, not just the root folder.
 describe('Library move source revision', () => {
   it.each(['async', 'sync'] as const)('%s capture recognizes an unchanged entry and rejects saved child changes and new children', async (mode) => {
-    const { captureLocalEntryRevision, captureLocalEntryRevisionSync, localEntryRevisionMatches } = await import('../../../src/main/util/file-import');
+    const { captureLocalEntryRevision, captureLocalEntryRevisionSync, localEntryRevisionMatches, prepareLocalEntryDelete } = await import('../../../src/main/util/file-import');
     const capture = mode === 'sync' ? captureLocalEntryRevisionSync : captureLocalEntryRevision;
     const source = path.join(root, 'folder');
     const note = path.join(source, 'nested', 'notes.md');
@@ -312,8 +328,17 @@ describe('Library move source revision', () => {
     try { expect(localEntryRevisionMatches(snapshot)).toBe(false); }
     finally { pathStat.mockRestore(); handleStat.mockRestore(); syncBuiltinESMExports(); }
     const next = await capture(source);
-    fs.writeFileSync(path.join(source, 'nested', 'added.md'), 'New child');
-    expect(localEntryRevisionMatches(next)).toBe(false);
+    expect(next).toBeDefined();
+    const confirmDelete = await prepareLocalEntryDelete([next]);
+    const nested = path.join(source, 'nested');
+    const directoryMetadata = nodeFs.lstatSync(nested, { bigint: true });
+    fs.writeFileSync(path.join(nested, 'added.md'), 'New child');
+    // NTFS can report the same directory stamp after a fast child creation.
+    const parentStat = vi.spyOn(nodeFs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatOptions) =>
+      file === nested && options?.bigint ? directoryMetadata : lstat(file, options)) as typeof lstat);
+    syncBuiltinESMExports();
+    try { expect([localEntryRevisionMatches(next), confirmDelete()]).toEqual([false, false]); }
+    finally { parentStat.mockRestore(); syncBuiltinESMExports(); }
   });
 
   it.each(['async', 'sync'] as const)('%s capture rejects replaced, missing, symbolic-link and unavailable evidence', async (mode) => {

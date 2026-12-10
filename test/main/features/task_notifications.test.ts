@@ -23,6 +23,7 @@ import {
   type TaskNotificationRuntime,
 } from '../../../src/main/features/task_notifications';
 import type { TaskTerminalEvent, TaskTerminalListener } from '../../../src/main/features/group_chat/bus';
+import { notifyUserSwitch } from '../../../src/main/features/user-switch-hooks';
 import * as bashPermissions from '../../../src/main/model/core-agent/bash-permissions';
 import {
   _resetTaskInterventionsForTest,
@@ -68,7 +69,7 @@ describe('task completion notifications', () => {
   let focused: boolean;
   let supported: boolean;
 
-  afterEach(() => { stopTaskNotifications?.(); });
+  afterEach(() => { stopTaskNotifications?.(); vi.useRealTimers(); });
 
   beforeEach(() => {
     clickListener = null;
@@ -89,13 +90,17 @@ describe('task completion notifications', () => {
     stopFocusListener = vi.fn();
     unsubscribe = vi.fn();
     unsubscribeInterventions = vi.fn();
-    createNotification = vi.fn(() => ({
-      onClick: (next: () => void) => { clickListener = next; },
-      onClose: (next: (reason?: string) => void) => { closeListener = next; },
-      onFailed: (next: () => void) => { failedListener = next; },
-      show: showNotification,
-      close: closeNotification,
-    }));
+    createNotification = vi.fn(() => {
+      let onShow: (() => void) | undefined;
+      return {
+        onShow: (next: () => void) => { onShow = next; },
+        onClick: (next: () => void) => { clickListener = next; },
+        onClose: (next: (reason?: string) => void) => { closeListener = next; },
+        onFailed: (next: () => void) => { failedListener = next; },
+        show: () => { showNotification(); onShow?.(); },
+        close: closeNotification,
+      };
+    });
     runtime = {
       getActiveUserId: () => activeUserId,
       isEnabled: () => enabled,
@@ -117,6 +122,7 @@ describe('task completion notifications', () => {
       },
       createNotification,
       openConversation,
+      focusApp: vi.fn(),
     };
     stopTaskNotifications = startTaskNotifications(runtime, (next) => {
       listener = next;
@@ -125,6 +131,29 @@ describe('task completion notifications', () => {
       interventionListener = next;
       return unsubscribeInterventions;
     });
+  });
+
+  it('alerts for a background update and restores Orkas while respecting account, focus and preference', async () => {
+    const { emitActivityNotification } = await import('../../../src/main/util/activity-notification-events');
+    const event = { user_id: 'u1', status: 'todo_review' } as const;
+    emitActivityNotification({ ...event, user_id: 'other' });
+    focused = true;
+    emitActivityNotification(event);
+    focused = false;
+    enabled = false;
+    emitActivityNotification(event);
+    expect(createNotification).not.toHaveBeenCalled();
+
+    enabled = true;
+    emitActivityNotification(event);
+    expect(createNotification).toHaveBeenCalledWith({
+      title: 'zh:notification.activity.todo_review.title',
+      body: 'zh:notification.task.completed.body',
+    });
+    expect(setBadgeCount).toHaveBeenLastCalledWith(1);
+    clickListener!();
+    expect(runtime.focusApp).toHaveBeenCalledOnce();
+    expect(openConversation).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -174,12 +203,14 @@ describe('task completion notifications', () => {
     const handles: Array<{ close: ReturnType<typeof vi.fn>; onClose: ((reason?: string) => void) | null; onClick: (() => void) | null }> = [];
     createNotification.mockImplementation(() => {
       const handle = { close: vi.fn(), onClose: null as ((reason?: string) => void) | null, onClick: null as (() => void) | null };
+      let onShow: (() => void) | undefined;
       handles.push(handle);
       return {
+        onShow: (next: () => void) => { onShow = next; },
         onClick: (next: () => void) => { handle.onClick = next; },
         onClose: (next: (reason?: string) => void) => { handle.onClose = next; },
         onFailed: () => {},
-        show: showNotification,
+        show: () => { showNotification(); onShow?.(); },
         close: handle.close,
       };
     });
@@ -217,6 +248,95 @@ describe('task completion notifications', () => {
     // Chat tasks and automation runs never share a count.
     listener({ ...terminal('failed'), conversation_id: 'c-chat', run_id: 'run-7' });
     expect(createNotification.mock.calls.at(-1)![0].title).toBe('zh:notification.task.failed.title');
+  });
+
+  function controlledNotifications() {
+    const handles: Array<EventEmitter & { close: ReturnType<typeof vi.fn> }> = [];
+    createNotification.mockImplementation(() => {
+      const events = Object.assign(new EventEmitter(), { close: vi.fn() });
+      handles.push(events);
+      return {
+        onShow: (next: () => void) => events.on('shown', next),
+        onClick: (next: () => void) => events.on('click', next),
+        onClose: (next: (reason?: string) => void) => events.on('dismissed', next),
+        onFailed: (next: () => void) => events.on('failed', next),
+        show: showNotification,
+        close: events.close,
+      };
+    });
+    return handles;
+  }
+
+  it.each(['rejected', 'timed out'] as const)('keeps the previous alert clickable when its replacement %s', disposition => {
+    vi.useFakeTimers();
+    const handles = controlledNotifications();
+    listener({ ...terminal('failed'), kind: 'automation', conversation_id: 'older' });
+    handles[0].emit('shown');
+    listener({ ...terminal('failed'), kind: 'automation', conversation_id: 'newer', run_id: 'run-2' });
+    expect(handles).toHaveLength(2);
+    expect(handles[0].close).not.toHaveBeenCalled();
+
+    if (disposition === 'rejected') handles[1].emit('failed');
+    else vi.advanceTimersByTime(6_000);
+    handles[1].emit('shown'); // An old platform callback cannot take over the group.
+    handles[1].emit('click');
+    expect(openConversation).not.toHaveBeenCalled();
+    expect(setBadgeCount).toHaveBeenLastCalledWith(1);
+    expect(handles[0].close).not.toHaveBeenCalled();
+    handles[0].emit('click');
+    expect(openConversation).toHaveBeenCalledWith('older', 'failed', 'u1');
+    expect(setBadgeCount).toHaveBeenLastCalledWith(0);
+  });
+
+  it('groups new arrivals while the OS is confirming a replacement', () => {
+    const handles = controlledNotifications();
+    const failAutomation = (id: string) => listener({
+      ...terminal('failed'), kind: 'automation', conversation_id: id, run_id: id,
+    });
+    failAutomation('one');
+    handles[0].emit('shown');
+    failAutomation('two');
+    failAutomation('three');
+    failAutomation('four');
+    expect(handles).toHaveLength(2);
+    expect(handles[0].close).not.toHaveBeenCalled();
+    expect(setBadgeCount).toHaveBeenLastCalledWith(4);
+
+    handles[1].emit('shown');
+    expect(handles[0].close).toHaveBeenCalledOnce();
+    handles[0].emit('click');
+    expect(openConversation).not.toHaveBeenCalled();
+    expect(handles).toHaveLength(3);
+    expect(createNotification.mock.calls.at(-1)![0].title).toBe('zh:notification.automation.failed.title_many:4');
+    handles[2].emit('shown');
+    handles[2].emit('click');
+    expect(openConversation).toHaveBeenCalledWith('four', 'failed', 'u1');
+  });
+
+  it.each(['foreground', 'account switch and return'] as const)('ignores late OS callbacks after %s', cleanup => {
+    const handles = controlledNotifications();
+    listener(terminal('completed'));
+    handles[0].emit('shown');
+    listener({ ...terminal('completed'), run_id: 'run-2', conversation_id: 'second' });
+    listener({ ...terminal('completed'), run_id: 'run-3', conversation_id: 'third' });
+    if (cleanup === 'foreground') focusListener!();
+    else {
+      notifyUserSwitch('u1', 'u2');
+      activeUserId = 'u2';
+      notifyUserSwitch('u2', 'u1');
+      activeUserId = 'u1';
+    }
+    for (const handle of handles.slice()) {
+      expect(handle.close).toHaveBeenCalledOnce();
+      handle.emit('shown');
+      handle.emit('click');
+      handle.emit('failed');
+    }
+    expect(handles).toHaveLength(2);
+    expect(openConversation).not.toHaveBeenCalled();
+    expect(setBadgeCount).toHaveBeenLastCalledWith(0);
+    listener({ ...terminal('completed'), run_id: 'run-4', conversation_id: 'fourth' });
+    expect(createNotification.mock.calls.at(-1)![0].title).toBe('zh:notification.task.completed.title');
   });
 
   it.each(['sensitive_operation', 'interactive_cli_input'] as const)('uses background notification and waiting-input navigation for %s', kind => {
@@ -362,12 +482,13 @@ describe('task completion notifications', () => {
     expect(setBadgeCount.mock.calls.map(([count]) => count)).toEqual([0]);
   });
 
-  it('coalesces a terminal immediately following an intervention until the app returns to the foreground', () => {
+  it('coalesces the same run but reports the next automation failure in the same conversation', () => {
     interventionListener({
       attention_id: 'delete_confirmation:req-1',
       user_id: 'u1',
       conversation_id: 'c1',
       kind: 'delete_confirmation',
+      run_id: 'run-1',
     });
     listener(terminal('completed'));
 
@@ -375,10 +496,38 @@ describe('task completion notifications', () => {
     expect(showNotification).toHaveBeenCalledTimes(1);
     expect(setBadgeCount).toHaveBeenLastCalledWith(1);
 
+    listener({ ...terminal('failed'), kind: 'automation', run_id: 'run-2' });
+    expect(createNotification.mock.calls.at(-1)![0].title).toBe('zh:notification.automation.failed.title');
+    expect(setBadgeCount).toHaveBeenLastCalledWith(2);
+
     focusListener!();
     focused = false;
-    listener({ ...terminal('completed'), run_id: 'run-2' });
-    expect(createNotification).toHaveBeenCalledTimes(2);
+    listener({ ...terminal('completed'), run_id: 'run-3' });
+    expect(createNotification).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the automation failure visible when the intervention has no proven run identity', () => {
+    interventionListener({
+      attention_id: 'interactive_cli_input:legacy', user_id: 'u1', conversation_id: 'c1', kind: 'interactive_cli_input',
+    });
+    listener({ ...terminal('failed'), kind: 'automation' });
+    expect(createNotification.mock.calls.map(([options]) => options.title)).toEqual([
+      'zh:notification.task.waiting_input.title', 'zh:notification.automation.failed.title',
+    ]);
+  });
+
+  it.each([true, false])('settles a same-run terminal after a pending intervention is confirmed=%s', confirmed => {
+    const handles = controlledNotifications();
+    interventionListener({
+      attention_id: 'delete_confirmation:pending', user_id: 'u1', conversation_id: 'c1',
+      kind: 'delete_confirmation', run_id: 'run-1',
+    });
+    listener(terminal('completed'));
+    expect(handles).toHaveLength(1);
+    handles[0].emit(confirmed ? 'shown' : 'failed');
+    expect(handles).toHaveLength(confirmed ? 1 : 2);
+    if (!confirmed) expect(createNotification.mock.calls.at(-1)![0].title).toBe('zh:notification.task.completed.title');
+    expect(setBadgeCount).toHaveBeenLastCalledWith(1);
   });
 
   it('delivers a terminal after the intervention coalescing window expires', () => {
@@ -388,6 +537,7 @@ describe('task completion notifications', () => {
       user_id: 'u1',
       conversation_id: 'c1',
       kind: 'connector_permission',
+      run_id: 'run-1',
     });
 
     now.mockReturnValue(1_000 + 2 * 60_000 + 1);
@@ -422,6 +572,7 @@ describe('task completion notifications', () => {
       user_id: 'u1',
       conversation_id: 'c1',
       kind: 'interactive_cli_input',
+      run_id: 'run-1',
     });
 
     listener(terminal('completed'));
@@ -437,6 +588,7 @@ describe('task completion notifications', () => {
       user_id: 'u1',
       conversation_id: 'c1',
       kind: 'connector_install',
+      run_id: 'run-1',
     });
 
     expect(failedListener).toBeTypeOf('function');

@@ -423,7 +423,7 @@ async function _showBashPermissionDialog(info) {
     baseMessage,
     _bashIrreversibleText(info, currentMode),
     externalMutationText,
-    ...(!isConnector && info.can_allow_run === true
+    ...(info.usage_scope !== true && info.can_allow_run === true
       ? [readFolder ? t('bash.permission.folder_read_scope', { agent, folder: readFolder }) : t('bash.permission.grant_scope')]
       : []),
   ].filter(Boolean).join('\n\n');
@@ -432,11 +432,11 @@ async function _showBashPermissionDialog(info) {
   // Connector grants stay on the host's own terms.
   const canAllowRun = isConnector ? info.can_allow_run === true
       : info.unresolved_paths !== true && (!isSensitiveApproval || info.can_allow_run === true);
-  // An earlier queued permission can switch the account to Trusted while this
-  // connector waits. Its host gate already checked availability/prohibitions.
+  // A queued connector can follow a switch to Trusted only when the host
+  // allows automatic approval for this request.
   let result;
   try {
-    result = isConnector && currentMode === 'all_files_auto'
+    result = isConnector && info.allow_trusted_auto_approval === true && currentMode === 'all_files_auto'
       ? { choice: 'allow_once', mode: currentMode }
       : await _showBashPermissionModeDialog({
         title: t(isAction ? 'bash.permission.action_title' : 'bash.permission.title'),
@@ -525,16 +525,56 @@ async function _drainBashPermissionQueue() {
   }
 }
 
+function _bashMcpCallInput(call) {
+  const input = call && call.input;
+  return input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+}
+
+/** Describe an external CLI's MCP tool call with the process rail's localized
+ * action ("View skill", "Use connector · github · create_issue"). Orkas's own
+ * bridge server is internal, so an unidentified Orkas tool stays generic. */
+function _bashMcpCallAction(call) {
+  if (!call || typeof call !== 'object') return '';
+  const server = String(call.server || '').trim();
+  const tool = String(call.tool || '').trim();
+  if (!server || (!tool && server === 'orkas')) return '';
+  if (typeof _processToolPresentation !== 'function' || typeof _processActionLine !== 'function') return '';
+  try {
+    const presentation = _processToolPresentation(
+      `mcp__${server}__${tool}`,
+      server === 'orkas' ? {} : { connector_name: server },
+      _bashMcpCallInput(call),
+    );
+    return presentation && presentation.actionKey
+      ? _processActionLine(presentation.actionKey, presentation.target)
+      : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function _bashMcpCallDetails(call) {
+  const input = _bashMcpCallInput(call);
+  if (!Object.keys(input).length) return '';
+  try { return JSON.stringify(input, null, 2); }
+  catch (_) { return ''; }
+}
+
 async function _showLocalAgentPermissionDialog(info) {
   const requestId = String(info && info.request_id || '');
   if (_bashPermCancelled.delete(requestId)) return;
   const agent = _bashAgentLabel(info);
-  const action = String(info && (info.tool || info.description) || '').trim()
+  const mcpAction = _bashMcpCallAction(info && info.mcp_call);
+  const action = mcpAction
+    || String(info && (info.tool || info.description) || '').trim()
     || t('agents.cli_permission_action_fallback');
   const details = [];
-  const description = String(info && info.description || '').trim();
-  const command = String(info && info.command || '').trim();
-  const subject = String(info && info.subject || '').trim();
+  // A described MCP call replaces the CLI's own wording, transport id and raw
+  // arguments; the arguments stay available, collapsed, below the message.
+  const description = mcpAction ? '' : String(info && info.description || '').trim();
+  const command = mcpAction ? '' : String(info && info.command || '').trim();
+  const subject = mcpAction ? '' : String(info && info.subject || '').trim();
+  const argumentDetails = mcpAction ? _bashMcpCallDetails(info.mcp_call) : '';
   if (description && description !== action) details.push(description);
   if (command) details.push(command);
   if (subject) details.push(subject);
@@ -551,6 +591,7 @@ async function _showLocalAgentPermissionDialog(info) {
     title: t('agents.cli_permission_prompt_title'),
     message,
     context: info,
+    ...(argumentDetails ? { details: argumentDetails, detailsLabel: t('connectors.action_confirm.details') } : {}),
     currentMode,
     requestId,
     allowRun: info && info.can_allow_run === true,
