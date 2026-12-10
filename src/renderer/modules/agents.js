@@ -163,7 +163,7 @@ async function _refreshCommanderAgentState() {
     ]);
     if (memoryRes.status === 'fulfilled') {
       _commanderAgentMemoryEntries = Array.isArray(memoryRes.value?.entries)
-        ? memoryRes.value.entries.map(normalizeDisplayText).filter(Boolean)
+        ? memoryRes.value.entries.map(value => String(value ?? '').trim()).filter(Boolean)
         : [];
     }
     if (avatarRes.status === 'fulfilled' && avatarRes.value?.avatar) {
@@ -265,7 +265,17 @@ function _agentWorkflowSteps(agent) {
 
 function _agentMemoryEntries(agent) {
   if (!_agentSupportsMemory(agent)) return [];
-  return _agentProfileEntries(_agentProfile(agent).memory);
+  const memory = _agentProfile(agent).memory;
+  if (!Array.isArray(memory)) return [];
+  return memory.flatMap(item => {
+    const entry = _agentProfileEntries([item])[0];
+    if (!entry) return [];
+    // Display formatting must never become the identity of a stored entry.
+    const raw = typeof item === 'object'
+      ? (entry.title ? item.title || item.name || item.t : item.description || item.d)
+      : item;
+    return [{ ...entry, selector: String(raw ?? '').trim() }];
+  });
 }
 
 function _agentKnownSkillRows() {
@@ -1403,14 +1413,14 @@ function _agentDetailListIconHtml(kind) {
 
 // The per-Agent memory is read-only to the model since the 2026-11-26 memory
 // redesign; the user may still remove an entry, but no longer adds or edits.
-function _agentMemoryListItemHtml(text, removable) {
+function _agentMemoryListItemHtml(text, removable, selector = text) {
   if (!text) return '';
   const removeTitle = _agentLabel('agents.memory_remove', '删除记忆', 'Remove memory', 'メモリを削除');
   return `
     <div class="agents-detail-list-item">
       <span class="agents-detail-list-icon is-memory" aria-hidden="true">${_agentDetailListIconHtml('memory')}</span>
       <span class="agents-detail-list-text">${escapeHtml(text)}</span>
-      ${removable ? `<button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(text)}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
+      ${removable ? `<button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(JSON.stringify(selector))}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
     </div>
   `;
 }
@@ -1648,13 +1658,11 @@ function _renderAgentDetailMemory(agent, editing = false) {
   const section = document.getElementById('agents-detail-memory-section');
   const host = document.getElementById('agents-detail-memory');
   if (!section || !host) return;
-  const memoryTags = _agentMemoryEntries(agent)
-    .map((entry) => entry.title || entry.description)
-    .filter(Boolean)
-    .slice(0, 20);
+  const memoryEntries = _agentMemoryEntries(agent).slice(0, 20);
   const canEditMemory = !!editing && _canEditAgentMemory(agent);
-  section.style.display = memoryTags.length ? '' : 'none';
-  host.innerHTML = memoryTags.map((tag) => _agentMemoryListItemHtml(tag, canEditMemory)).join('');
+  section.style.display = memoryEntries.length ? '' : 'none';
+  host.innerHTML = memoryEntries.map(entry => _agentMemoryListItemHtml(
+    entry.title || entry.description, canEditMemory, entry.selector)).join('');
   if (canEditMemory) _wireAgentMemoryControls(section, agent);
 }
 
@@ -1698,7 +1706,7 @@ function _wireAgentMemoryControls(host, agent) {
   host.querySelectorAll('[data-agent-memory-remove]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.preventDefault();
-      const text = btn.getAttribute('data-agent-memory-remove') || '';
+      const text = JSON.parse(btn.getAttribute('data-agent-memory-remove') || '""');
       if (!text) return;
       const confirmText = _agentLabel('agents.memory_remove_confirm', '确认删除这条记忆？', 'Remove this memory?', 'このメモリを削除しますか？');
       const ok = typeof uiConfirm === 'function'
