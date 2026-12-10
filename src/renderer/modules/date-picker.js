@@ -138,9 +138,9 @@ function _autoDatePickerMount(el, config = {}) {
     popover.setAttribute('aria-label', t(config.labelKey || 'auto.date_label'));
     popover.innerHTML = `
       <div class="auto-date-picker-header">
-        <button type="button" class="auto-date-picker-nav" data-action="previous" aria-label="${escape(t('auto.calendar_previous_month'))}" title="${escape(t('auto.calendar_previous_month'))}">${icon('chevron-left', 'ui-icon')}</button>
+        <button data-action-tooltip type="button" class="auto-date-picker-nav" data-action="previous" aria-label="${escape(t('auto.calendar_previous_month'))}">${icon('chevron-left', 'ui-icon')}</button>
         <div class="auto-date-picker-heading" id="${escape(headingId)}" aria-live="polite">${escape(monthTitle)}</div>
-        <button type="button" class="auto-date-picker-nav" data-action="next" aria-label="${escape(t('auto.calendar_next_month'))}" title="${escape(t('auto.calendar_next_month'))}">${icon('chevron-right', 'ui-icon')}</button>
+        <button data-action-tooltip type="button" class="auto-date-picker-nav" data-action="next" aria-label="${escape(t('auto.calendar_next_month'))}">${icon('chevron-right', 'ui-icon')}</button>
       </div>
       <div class="auto-date-picker-weekdays" role="row">${weekdayHtml}</div>
       <div class="auto-date-picker-grid" role="grid" aria-labelledby="${escape(headingId)}">${cellHtml}</div>
@@ -331,7 +331,6 @@ function _autoDatePickerMount(el, config = {}) {
       const label = t(config.labelKey || 'auto.date_label');
       input.setAttribute('aria-label', label);
       toggle.setAttribute('aria-label', t('auto.calendar_open'));
-      toggle.setAttribute('title', t('auto.calendar_open'));
       popover.setAttribute('aria-label', label);
       if (state.open) {
         render();

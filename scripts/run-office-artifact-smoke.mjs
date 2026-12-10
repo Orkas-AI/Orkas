@@ -427,6 +427,10 @@ try {
     'office-mixed-delivery',
     'office-wps-proprietary-input',
     'office-pdf-page-edit',
+    'office-sales-workbook-analysis',
+    'office-workbook-add-margin-column',
+    'office-docx-report-from-sources',
+    'office-formal-documents-batch',
   ];
   for (const scenarioId of fixtureScenarios) {
     const fixtureRoot = path.join(tempDir, 'production-fixtures', scenarioId);

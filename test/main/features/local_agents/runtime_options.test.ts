@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as processBoundary from '../../../../src/main/features/local_agents/backends/base';
+import { openclawBackend } from '../../../../src/main/features/local_agents/backends/openclaw';
 
 import {
   mapClaudeModelList,
@@ -278,6 +279,109 @@ describe('local_agents/runtime_options discovery parsing', () => {
 });
 
 describe('local_agents/runtime_options process boundary', () => {
+  it.each([
+    { customArgs: [], profile: 'default' },
+    { customArgs: ['--profile', 'design', '--timeout', '5'], profile: 'design' },
+    { customArgs: ['--profile=design'], profile: 'design' },
+    { customArgs: ['--dev'], profile: 'dev' },
+    { customArgs: ['--profile'], profile: null },
+  ])('reports and runs the same OpenClaw configuration for $customArgs', async ({ customArgs, profile }) => {
+    const dir = makeTempDir();
+    const configDirectory = path.join(dir, profile ?? 'default');
+    fs.mkdirSync(configDirectory);
+    const configFile = path.join(configDirectory, 'openclaw.json');
+    fs.writeFileSync(configFile, JSON.stringify({ model: `openai/${profile}-model` }));
+    const fake = writeFakeCli(dir, `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const flag = args.indexOf('--profile');
+const inline = args.find(arg => arg.startsWith('--profile='));
+const profile = args.includes('--dev') ? 'dev' : inline ? inline.slice(10) : flag < 0 ? 'default' : args[flag + 1];
+if (!profile || profile.startsWith('-')) process.exit(2);
+const config = path.join(${JSON.stringify(dir)}, profile, 'openclaw.json');
+const command = args.find(arg => ['config', 'models', 'agent'].includes(arg));
+if (command !== 'agent' && args.includes('--timeout')) process.exit(2);
+if (args.includes('--help')) {
+  console.log('Usage: openclaw agent --model <model>');
+} else if (command === 'config') {
+  console.log(config);
+} else if (command === 'models') {
+  const model = fs.existsSync(config) ? JSON.parse(fs.readFileSync(config)).model : 'openai/wrong-scope';
+  console.log(JSON.stringify(args.includes('status')
+    ? { defaultModel: model }
+    : { models: [{ key: model }, { key: model + '-alternate' }] }));
+} else if (command === 'agent') {
+  const overlay = process.env.OPENCLAW_CONFIG_PATH;
+  const contents = JSON.parse(fs.readFileSync(overlay, 'utf8'));
+  const selected = path.join(path.dirname(overlay), contents.$include[0]);
+  if (selected !== config) process.exit(3);
+  console.log(JSON.stringify({ payloads: [{ text: JSON.parse(fs.readFileSync(selected)).model }] }));
+} else {
+  process.exitCode = 2;
+}
+`);
+    const discovered = await getLocalCliRuntimeOptions(entry('openclaw', fake), dir, { customArgs });
+    const expectedModel = profile && `openai/${profile}-model`;
+    expect(discovered.default_model).toBe(expectedModel);
+    expect(discovered.models.map(model => model.id)).toEqual(expectedModel ? [expectedModel, `${expectedModel}-alternate`] : []);
+    const events: processBoundary.LocalEvent[] = [];
+    await openclawBackend.run({
+      binPath: fake, cwd: dir, prompt: 'Use the configured model.', customArgs,
+      signal: new AbortController().signal, timeoutMs: 5000, onEvent: event => events.push(event),
+      bridge: { mcpConfigPath: path.join(dir, 'mcp.json'), server: { command: TEST_NODE, args: ['bridge.cjs'], env: {} } },
+    });
+    expect(events.filter(event => event.type === 'text-delta')).toEqual(expectedModel ? [{ type: 'text-delta', text: expectedModel }] : []);
+    if (expectedModel) {
+      expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+    } else {
+      expect(events.some(event => event.type === 'process-info')).toBe(false);
+      expect(events.at(-1)).toMatchObject({ type: 'done', status: 'failed', cliError: 'tool_setup_failed' });
+    }
+    expect(fs.readdirSync(configDirectory)).toEqual(['openclaw.json']);
+  });
+
+  it('lists local Hermes profiles and reads the model from the saved profile', async () => {
+    const dir = makeTempDir();
+    const binPath = writeFakeCli(dir, `
+const args = process.argv.slice(2);
+if (args.join(' ') === 'profile list') {
+  console.log(' Profile          Model                        Gateway      Alias        Distribution');
+  console.log(' ───────────────    ───────────────────────────    ───────────    ────────────');
+  console.log(' ◆default         sonnet                       stopped      —            —');
+  console.log('  ' + 'UI Design (design)'.padEnd(15) + ' ' + 'opus'.padEnd(28) + ' ' + 'stopped'.padEnd(12) + ' —            —');
+  console.log('  ' + 'removed'.padEnd(15) + ' ' + '—'.padEnd(28) + ' delete incomplete');
+} else if (args.join(' ') === '--profile design status') {
+  console.log('Model: opus');
+} else if (args.join(' ') === 'status') {
+  console.log('Model: sonnet');
+} else {
+  process.exitCode = 1;
+}
+`);
+    const hermes = entry('hermes', binPath);
+    const inherited = await getLocalCliRuntimeOptions(hermes, dir);
+    const selected = await getLocalCliRuntimeOptions(hermes, dir, { customArgs: ['-p', 'design'] });
+    expect(inherited.default_model).toBe('sonnet');
+    expect(selected.default_model).toBe('opus');
+    expect(selected.hermes_profile).toBe('design');
+    expect(selected.hermes_profiles).toEqual({ names: ['default', 'design'], active: 'default' });
+  });
+
+  it('keeps a saved Hermes profile when the profile inventory cannot be read', async () => {
+    const dir = makeTempDir();
+    const binPath = writeFakeCli(dir, `
+if (process.argv.slice(2).join(' ') === 'profile list') {
+  console.log('Unexpected format with a private path');
+} else {
+  process.exitCode = 1;
+}
+`);
+    const result = await getLocalCliRuntimeOptions(entry('hermes', binPath), dir, { customArgs: ['--profile=design'] });
+    expect(result.hermes_profile).toBe('design');
+    expect(result.hermes_profiles).toBeNull();
+    expect(result.default_model).toBeNull();
+  });
   it.each(['2.0.0', '2.1.80', '2.1.81'])('does not run user hooks to discover models on Claude %s without bare support', async version => {
     const dir = makeTempDir();
     const taskProof = path.join(dir, 'unwanted-start');

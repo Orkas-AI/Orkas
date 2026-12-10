@@ -21,7 +21,11 @@ describe('conversation › _forgetCidRecipient', () => {
     // These maps had no evictor: one entry per conversation ever opened, for
     // the renderer's lifetime. Deleting a conversation is the natural
     // boundary; entries of other conversations must survive.
+    const deletedKey = JSON.stringify(['active', 'c1']);
+    const survivingKeys = [JSON.stringify(['active', 'c2']), JSON.stringify(['other', 'c1'])];
+    const queuedEntries: [string, number][] = [[deletedKey, 1], ...survivingKeys.map((key): [string, number] => [key, 1])];
     const globals = {
+      currentUserId: 'active',
       window: { CliAsyncInput: { forget: vi.fn() } },
       _taskSurfaceAbortRefreshOwners: new Map(),
       _forgetConversationRuntime: vi.fn(),
@@ -31,6 +35,8 @@ describe('conversation › _forgetCidRecipient', () => {
       _serverFloorByCid: new Map([['c1', 1]]),
       _serverFloorRevisionByCid: new Map([['c1', 3], ['c2', 1]]),
       _pendingFloorResetByCid: new Map([['c1', 1]]),
+      _unconfirmedQueuedComposerSends: new Map(queuedEntries),
+      _queuedComposerRecipientChoices: new Map(queuedEntries),
       setGroupConversationBusy: vi.fn(),
       _latestInFlight: new Map([['c1', 1]]),
       _latestActiveTurns: new Map([['c1', 1]]),
@@ -45,12 +51,15 @@ describe('conversation › _forgetCidRecipient', () => {
       _chatAttachmentRevisions: new Map([['c1', 3], ['c2', 1]]),
       pollMsgCounts: new Map([['c1', 'm9'], ['c2', 'm1']]),
     };
-    const forget = vm.runInNewContext(`(${extractFunction('_forgetCidRecipient')})`, globals);
+    const forget = vm.runInNewContext(`${extractFunction('_queuedComposerSendKey')}
+      (${extractFunction('_forgetCidRecipient')})`, globals);
 
     forget('c1');
     expect(globals.window.CliAsyncInput.forget).toHaveBeenCalledExactlyOnceWith('c1');
     expect([...globals._liveDisplayWatermarks]).toEqual([['c2', 2]]);
     expect([...globals._offViewLiveDisplayDirty]).toEqual(['c2']);
+    expect([...globals._unconfirmedQueuedComposerSends.keys()]).toEqual(survivingKeys);
+    expect([...globals._queuedComposerRecipientChoices.keys()]).toEqual(survivingKeys);
 
     expect(globals._serverFloorRevisionByCid.has('c1')).toBe(false);
     expect(globals._serverFloorRevisionByCid.get('c2')).toBe(1);

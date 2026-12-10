@@ -9,7 +9,7 @@ import { trustedIpcSender } from '../../helpers/trusted-ipc-sender';
 import { drainMainRuntimeForTest } from '../../helpers/drain-main-runtime';
 
 type InvokeFn = (event: unknown, request: { channel: string; payload?: unknown }) =>
-  Promise<{ ok: boolean; error?: string; path?: string; code?: string }>;
+  Promise<{ ok: boolean; error?: string; path?: string; code?: string; deleteRevision?: string }>;
 let invokeHandler: InvokeFn;
 let tempRoot: string;
 let workspace: string;
@@ -89,6 +89,42 @@ function expectNoShellAction() {
   expect(shell.openPath).not.toHaveBeenCalled();
   expect(shell.trashItem).not.toHaveBeenCalled();
 }
+
+describe('delete a confirmed workspace entry', () => {
+  it('retains a replacement if a pending move to the trash fails', async () => {
+    const target = path.join(workspace, 'trash-race.txt');
+    const original = path.join(workspace, 'original-report.txt');
+    fs.writeFileSync(target, 'Original report');
+    const prepared = await call('workspace.prepareDeletePath', { path: target });
+    expect(prepared).toMatchObject({ ok: true, kind: 'file' });
+    expect(prepared.deleteRevision).toEqual(expect.any(String));
+    shell.trashItem.mockImplementationOnce(async (file: string) => {
+      fs.renameSync(file, original);
+      fs.writeFileSync(file, 'Regenerated report');
+      throw new Error('Controlled OS trash failure');
+    });
+    await expect(call('workspace.deletePath', { path: target, deleteRevision: prepared.deleteRevision }))
+      .resolves.toMatchObject({ ok: false, error: 'file_delete_conflict' });
+    expect(shell.trashItem).toHaveBeenCalledExactlyOnceWith(target);
+    expect(fs.readFileSync(original, 'utf8')).toBe('Original report');
+    expect(fs.readFileSync(target, 'utf8')).toBe('Regenerated report');
+  });
+
+  it('requires a fresh selection when a file is replaced by a folder', async () => {
+    const target = path.join(workspace, 'task-export');
+    fs.writeFileSync(target, 'Original export');
+    const prepared = await call('workspace.prepareDeletePath', { path: target });
+    expect(prepared).toMatchObject({ ok: true, kind: 'file', deleteRevision: expect.any(String) });
+    fs.unlinkSync(target);
+    fs.mkdirSync(target);
+    const report = path.join(target, 'final.txt');
+    fs.writeFileSync(report, 'Report in the replacement folder');
+    await expect(call('workspace.deletePath', { path: target, deleteRevision: prepared.deleteRevision }))
+      .resolves.toMatchObject({ ok: false, error: 'file_delete_conflict' });
+    expectNoShellAction();
+    expect(fs.readFileSync(report, 'utf8')).toBe('Report in the replacement folder');
+  });
+});
 
 describe('user-requested reveal in the OS file manager', () => {
   it('reveals an outside file without requiring a conversation or produced-file record', async () => {

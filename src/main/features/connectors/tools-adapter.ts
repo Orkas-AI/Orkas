@@ -20,12 +20,28 @@ import {
   isConnectorEnabledFromSnapshot,
   readEnabledMap,
 } from '../component_enabled';
-import { isConnectorRuntimeEnabled } from './availability';
 import { findCatalogEntry } from './catalog';
 import { isConnectorActionBlocked } from './action_policy';
 import { isConnectorUsable } from './types';
 import type { ConnectorInstance, ToolSchema } from './types';
 import type { ToolResult, ToolResultImage } from '#core-agent';
+
+import { isConnectorRuntimeEnabled } from './availability';
+
+/** JSON with object keys in a fixed order, to compare two values by content. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item) => (item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : item));
+}
+
+/** MCP asks a server that returns structured content to repeat it as a JSON
+ *  text block for older clients. That block already is the receipt. */
+function mirrorsStructuredContent(text: string, canonical: string): boolean {
+  const trimmed = text.trim();
+  if (!/^[[{]/.test(trimmed)) return false;
+  try { return canonicalJson(JSON.parse(trimmed)) === canonical; } catch { return false; }
+}
 
 /** Preserve protocol receipts alongside the human-readable description. */
 export function stringifyMcpResult(raw: unknown): string {
@@ -39,8 +55,12 @@ export function stringifyMcpResult(raw: unknown): string {
         .map((p) => p.text as string);
       if (textParts.length) {
         if (obj.structuredContent !== undefined) {
-          try { textParts.push(JSON.stringify({ structuredContent: obj.structuredContent })); }
-          catch { /* Non-serializable inputs cannot carry a protocol receipt. */ }
+          try {
+            const canonical = canonicalJson(obj.structuredContent);
+            if (!textParts.some((text) => mirrorsStructuredContent(text, canonical))) {
+              textParts.push(JSON.stringify({ structuredContent: obj.structuredContent }));
+            }
+          } catch { /* Non-serializable inputs cannot carry a protocol receipt. */ }
         }
         return textParts.join('\n');
       }

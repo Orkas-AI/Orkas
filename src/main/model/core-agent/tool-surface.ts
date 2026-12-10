@@ -27,6 +27,8 @@ export { TOOL_CATALOG_REVISION } from './tool-catalog-revision';
 
 export type ToolLoadingMode = 'legacy' | 'scoped';
 
+const TOOL_LOAD_MAX_GROUPS = 8;
+
 export function configuredToolLoadingMode(): ToolLoadingMode {
   // Scoped is the production default for eligible new sessions. Operators can
   // still force the old full surface while rolling back an incident; existing
@@ -235,9 +237,9 @@ export function createToolSurfaceController(input: {
           isError: true,
         };
       }
-      if (groups.length > 8) {
+      if (groups.length > TOOL_LOAD_MAX_GROUPS) {
         return {
-          content: JSON.stringify({ ok: false, error: 'E_TOOL_GROUP_LIMIT', max_groups: 8 }),
+          content: JSON.stringify({ ok: false, error: 'E_TOOL_GROUP_LIMIT', max_groups: TOOL_LOAD_MAX_GROUPS }),
           isError: true,
         };
       }
@@ -352,11 +354,11 @@ export function createToolLoadTool(
   const policy = controller.dynamicLoadPolicy;
   const allowedGroups = controller.loadableGroups();
   const description = policy === 'agent-dependency'
-    ? 'Fallback only for an in-domain request: activate missing Agent-dependency tool groups for this user turn. This does not expand the Agent domain or execution permissions. Include every clearly needed group in one call.'
-    : 'Activate in one call the groups containing needed tools that are not currently exposed. Their full tool definitions become available on the next model round, for the current user turn only. Loading never grants execution permissions.';
+    ? 'Fallback only for an in-domain request: activate missing Agent-dependency tool groups for this user turn. This does not expand the Agent domain or execution permissions.'
+    : 'Activate groups containing needed tools that are not currently exposed. Their full tool definitions become available on the next model round, for the current user turn only. Loading never grants execution permissions.';
   return {
     name: 'tool_load',
-    description,
+    description: `${description} Load up to ${TOOL_LOAD_MAX_GROUPS} groups per call. Choose only the groups needed for the current step and load more when needed.`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -364,7 +366,7 @@ export function createToolLoadTool(
         groups: {
           type: 'array',
           minItems: 1,
-          maxItems: 8,
+          maxItems: TOOL_LOAD_MAX_GROUPS,
           uniqueItems: true,
           items: { type: 'string', enum: [...allowedGroups] },
           description: 'Exact loadable group ids from this enum.',

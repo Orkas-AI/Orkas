@@ -7,6 +7,7 @@ import { acquireWithAbort } from '../util/locks';
 import { withOperationTimeout } from '../util/operation-timeout';
 import { hardenedWebPreferences } from '../util/window-security';
 import { createLogger } from '../logger';
+import { WEB_ASSIST_COVER_FUNCTION } from './web_assist_page';
 const log = createLogger('web-assist-protocol');
 
 export interface WebAssistFrame {
@@ -324,6 +325,66 @@ export async function webAssistEvaluate(
   return returnByValue ? result.result?.value : { ...result.result, sessionId: frame.sessionId, frameId: frame.id };
 }
 
+/** Map each child frame to the controller identity the observe script gave
+ *  its owner element (`globalThis.__orkasBrowserNodes` in the parent frame's
+ *  controller world). A frame whose owner was not identified is absent. */
+export async function webAssistFrameOwnerIdentities(
+  contents: WebContents, parent: WebAssistFrame, children: WebAssistFrame[], deadline: number,
+): Promise<Map<number, WebAssistFrame>> {
+  const owners = new Map<number, WebAssistFrame>();
+  if (!contents.mainFrame || !children.length) return owners;
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const world = await webAssistCommand(contents, 'Page.createIsolatedWorld', {
+    frameId: parent.id, worldName: 'orkas-browser-controller', grantUniveralAccess: false,
+  }, parent.sessionId, remaining());
+  for (const child of children) {
+    if (Date.now() >= deadline) break;
+    let objectId: string | undefined;
+    try {
+      const owner = await webAssistCommand(contents, 'DOM.getFrameOwner', { frameId: child.id }, parent.sessionId, remaining());
+      const resolved = await webAssistCommand(contents, 'DOM.resolveNode', {
+        backendNodeId: owner.backendNodeId, executionContextId: world.executionContextId,
+      }, parent.sessionId, remaining());
+      objectId = resolved.object?.objectId;
+      if (!objectId) continue;
+      const read = await webAssistCommand(contents, 'Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function(){const nodes=globalThis.__orkasBrowserNodes;return nodes&&nodes.nodes.get(this)||0}',
+        returnByValue: true,
+      }, parent.sessionId, remaining());
+      const identity = read.result?.value;
+      if (Number.isSafeInteger(identity) && identity > 0) owners.set(identity, child);
+    } catch {
+      // A frame detached or navigated while it was located; it is left out.
+    } finally {
+      if (objectId) await webAssistCommand(contents, 'Runtime.releaseObject', { objectId }, parent.sessionId).catch(() => {});
+    }
+  }
+  return owners;
+}
+
+/** What covers a child frame's owner at (x, y) in its parent, described in
+ *  the parent's controller world so its controls carry observe identities.
+ *  A frame that changed meanwhile describes nothing. */
+async function webAssistFrameCover(contents: WebContents, parent: WebAssistFrame, backendNodeId: number, x: number, y: number): Promise<unknown> {
+  let objectId: string | undefined;
+  try {
+    const world = await webAssistCommand(contents, 'Page.createIsolatedWorld', {
+      frameId: parent.id, worldName: 'orkas-browser-controller', grantUniveralAccess: false,
+    }, parent.sessionId);
+    objectId = (await webAssistCommand(contents, 'DOM.resolveNode', { backendNodeId, executionContextId: world.executionContextId }, parent.sessionId)).object?.objectId;
+    if (!objectId) return undefined;
+    const described = await webAssistCommand(contents, 'Runtime.callFunctionOn', { objectId,
+      functionDeclaration: `function(x, y) { return (${WEB_ASSIST_COVER_FUNCTION})(this, x, y); }`,
+      arguments: [{ value: x }, { value: y }], returnByValue: true }, parent.sessionId);
+    return described.exceptionDetails ? undefined : described.result?.value ?? undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (objectId) await webAssistCommand(contents, 'Runtime.releaseObject', { objectId }, parent.sessionId).catch(() => {});
+  }
+}
+
 /** Frame-local checked pointer -> root viewport, using the actual iframe box. */
 export async function webAssistRootPointer(contents: WebContents, frameId: string | undefined, result: any, checkHit = true, knownFrames?: WebAssistFrame[]): Promise<any> {
   if (!frameId || !result?.pointer || !contents.mainFrame) return result;
@@ -355,7 +416,11 @@ export async function webAssistRootPointer(contents: WebContents, frameId: strin
         const hit = await webAssistCommand(contents, 'Runtime.callFunctionOn', { objectId: ownerObject.object.objectId,
           functionDeclaration: 'function(x,y){let hit=this.ownerDocument.elementFromPoint(x,y);while(hit?.shadowRoot){const inner=hit.shadowRoot.elementFromPoint(x,y);if(!inner||inner===hit)break;hit=inner;}return hit===this||this.contains(hit)}',
           arguments: [{value:x},{value:y}], returnByValue:true }, parent.sessionId);
-        if (hit.result?.value !== true) return { ok: false, code: 'element_obscured', error: 'Another element covers this frame.' };
+        if (hit.result?.value !== true) {
+          const cover = await webAssistFrameCover(contents, parent, owner.backendNodeId, x, y);
+          return { ok: false, code: 'element_obscured', error: 'Another element covers this frame.',
+            ...(cover ? { cover, cover_frame_id: parent.id } : {}) };
+        }
       }
     } finally {
       if (ownerObject?.object?.objectId) await webAssistCommand(contents, 'Runtime.releaseObject', { objectId: ownerObject.object.objectId }, parent.sessionId).catch(() => {});

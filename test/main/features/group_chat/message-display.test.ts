@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyNativeCommentary, normalizeNativeMessageDisplay, commanderMentionDisplayText, stripReservedRoutingMentions } from '../../../../src/main/features/group_chat/message-display';
+import { classifyNativeCommentary, classifyNativeSegment, normalizeNativeMessageDisplay, commanderMentionDisplayText, stripReservedRoutingMentions } from '../../../../src/main/features/group_chat/message-display';
 
 describe('native transcript classification', () => {
   it.each([{ process: [] }, { process: [{ type: 'event' as const,
@@ -23,6 +23,21 @@ describe('native transcript classification', () => {
     expect(normalizeNativeMessageDisplay(stored)).toBe(stored);
     expect(JSON.stringify(record)).toBe(original);
     expect(normalizeNativeMessageDisplay({ ...record, display_phase: 'pending' }).display_phase).toBe('pending');
+  });
+
+  it('keeps a reply completed before background work as body content', () => {
+    const record = { id: 'm0', ts: '2026-12-02T08:32:14', from: 'claude', to: ['user'],
+      turn_id: 't', source_message_id: 'u', seg: 6, text: '## Report\nFull answer',
+      process: [{ type: 'progress' as const, text: 'Read files' }] };
+    const reply = classifyNativeSegment(record, true);
+    expect(reply.display_phase).toBe('final_answer');
+    expect(reply.text).toBe(record.text);
+    expect(reply.process).toEqual(record.process);
+    expect(reply.turn_end).toBeUndefined();
+    expect(normalizeNativeMessageDisplay(reply)).toBe(reply);
+    // Without the boundary, or with nothing to show, it stays commentary.
+    expect(classifyNativeSegment(record, false)).toEqual(classifyNativeCommentary(record));
+    expect(classifyNativeSegment({ ...record, text: '  ' }, true).display_phase).toBe('commentary');
   });
 });
 

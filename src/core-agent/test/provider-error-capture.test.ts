@@ -98,6 +98,24 @@ describe('SDK error evidence retention', () => {
     expect(first.cause()).toBeUndefined();
   });
 
+  it('keeps the current HTTP rejection and its message when an earlier fetch resolves late', async () => {
+    const capture = createProviderErrorCapture();
+    let resolvePrevious!: (response: Response) => void;
+    const previous = capture.wrapFetch(() => new Promise<Response>(resolve => {
+      resolvePrevious = resolve;
+    }))('https://fixture.invalid');
+    const message = 'The request exceeds the maximum context length of 32768 tokens.';
+    await capture.wrapFetch(async () => new Response(JSON.stringify({ error: { message } }), {
+      status: 400, headers: { 'content-type': 'application/json' },
+    }))('https://fixture.invalid');
+    const currentCause = capture.cause();
+    resolvePrevious(new Response(null, { status: 503 }));
+    expect((await previous).status).toBe(503);
+    expect(capture.cause()).toBe(currentCause);
+    expect(capture.contextRejectionMessage(capture.cause())).toBe(message);
+    expect(JSON.stringify(currentCause)).not.toContain(message);
+  });
+
   it.each(['forbidden', 'invalid_request', '{"error":{"code":"invalid_api_key"}}'])
   ('retains actual HTTP machine fields without decoding the message: %s', async message => {
     const capture = createProviderErrorCapture();

@@ -8,6 +8,16 @@ import { execFileSync } from 'node:child_process';
 import { drainMainRuntimeForTest } from '../../helpers/drain-main-runtime';
 import { captureMainLogWorkers } from '../../helpers/capture-main-log-workers';
 
+// These fixtures assemble requests without executing Agents. Electron's Node
+// test host has no powerMonitor; use an awake clock here. OS suspend tracking
+// and the unavailable-monitor fallback retain their system-activity tests.
+vi.mock('../../../src/main/util/system-activity', async original => ({
+  ...await original<typeof import('../../../src/main/util/system-activity')>(),
+  getSystemActivityClock: async () => () => Date.now(),
+  getAgentIdleClock: async () => () => Date.now(),
+}));
+
+
 const INITIAL_OVERHEAD_TOKENS = 20_000;
 
 it('measures every shipped Agent in global and project turns and warns on high global initial overhead', async () => {

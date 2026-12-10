@@ -6,7 +6,7 @@ import * as vm from 'node:vm';
 // Scenario: a sent message quotes an earlier message ("Quoted from @Agent:").
 // Clicking that quote must take the user to the original message: revealed in
 // place when it is still mounted, loaded around its id when it scrolled out of
-// the paged transcript, opened in its source task for a cross-task quote, and
+// the paged transcript, expanded in place for a cross-task quote, and
 // reported as missing (never silently landing at the bottom) when the original
 // is gone. Legacy quotes without a stored identity remain static text.
 
@@ -39,6 +39,7 @@ function extractFunction(source: string, name: string): string {
 
 const t = (key: string, values: Record<string, string> = {}) => {
   if (key === 'chat.quote_from') return `Quoted from @${values.name}:`;
+  if (key === 'chat.reference_from_task') return `Quoted from ${values.title} @${values.name}`;
   if (key === 'chat.reference_locate_title') return 'Go to the original message';
   if (key === 'chat.reference_locate_missing') return 'The original message no longer exists.';
   return key;
@@ -50,6 +51,7 @@ function renderHarness() {
     Array,
     Math,
     escapeHtml: (value: unknown) => String(value),
+    _renderMessageMarkdown: (value: string) => value,
     _chatFileIconHtml: () => '',
     _referenceDisplayName: (ref: any) => ref.from_name || 'Unknown',
     _conversationTitleForCid: (cid: string) => `Title for ${cid}`,
@@ -135,6 +137,30 @@ describe('locating the original message behind a quoted reference', () => {
     expect(styleSource).toContain('.chat-reference-message.is-locatable {');
   });
 
+  it('keeps a forwarded quote expandable without a source task on the receiving device', () => {
+    const context = renderHarness();
+    const html = context._renderMessageReferencesHtml([
+      { source_cid: '', source_msg_id: '', source_title: 'Design review', from_name: 'Designer',
+        text: 'Short preview', forwarded: { text: 'The entire message' } },
+    ], 'task-a');
+    expect(html).toContain('Short preview');
+    expect(html).toContain('Design review');
+    expect(html).toContain('<details data-reference-index="0">');
+    expect(html).not.toContain('data-source-cid');
+  });
+
+  it('uses the destination task identity and local snapshot path for copied files', () => {
+    const context = renderHarness();
+    const localPath = 'b'.repeat(32) + '/brief.html';
+    const html = context._renderMessageReferencesHtml([{
+      source_cid: 'source-task', source_msg_id: 'm1', text: 'Forwarded preview',
+      forwarded: { local_files: [{ name: 'brief.html', path: localPath }] },
+    }], 'destination-task');
+    expect(html).toContain('data-attach-cid="destination-task"');
+    expect(html).toContain(`data-reference-copy="${localPath}"`);
+    expect(html).not.toContain('data-source-cid');
+  });
+
   it('reveals a mounted same-task original in place without reloading history', async () => {
     const h = locateHarness({ mounted: ['m0', 'm1'] });
     await expect(h.context._locateReferencedMessage({ source_cid: 'task-a', source_msg_id: 'm1' }))
@@ -178,19 +204,14 @@ describe('locating the original message behind a quoted reference', () => {
     expect(h.context.setView).not.toHaveBeenCalled();
   });
 
-  it('opens the source task positioned on the original for a cross-task quote', async () => {
+  it('does not navigate away if a stale quote control targets a different task', async () => {
     const h = locateHarness({ mounted: ['m1'] });
     await expect(h.context._locateReferencedMessage({ source_cid: 'task-b', source_msg_id: 'm9' }))
-      .resolves.toBe(true);
-    expect(h.context.setView).toHaveBeenCalledOnce();
-    const [view, cid, opts] = h.context.setView.mock.calls[0];
-    expect(view).toBe('conversation');
-    expect(cid).toBe('task-b');
-    expect(opts.historyTarget.msgId).toBe('m9');
-    expect(typeof opts.historyTarget.onMiss).toBe('function');
+      .resolves.toBe(false);
+    expect(h.context.setView).not.toHaveBeenCalled();
     expect(h.context.loadConversationHistory).not.toHaveBeenCalled();
     expect(h.flashes).toEqual([]);
-    expect(h.context.uiToast).not.toHaveBeenCalled();
+    expect(h.context.uiToast).toHaveBeenCalledOnce();
   });
 
   it('reports a legacy quote that carries no source identity without navigating', async () => {

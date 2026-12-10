@@ -9,6 +9,7 @@ vi.mock('../../../../src/main/util/bundled-runtime', () => ({
 
 import { PC_ROOT } from '../../../../src/main/paths';
 import { applyTemplate } from '../../../../src/main/features/connectors/apply-template';
+import { OFFICIAL_API_ENTRIES } from '../../../../src/main/features/connectors/catalog-official-apis';
 import type {
   CatalogEntry,
   OAuthGrant,
@@ -37,6 +38,20 @@ function entry(transport_template: TransportTemplate | null): CatalogEntry {
 }
 
 describe('connector OAuth transport materialization', () => {
+  it('uses a server-owned Zoho grant only with the product and region it authorized', () => {
+    const desk = OFFICIAL_API_ENTRIES.find(item => item.id === 'zoho-desk')!;
+    const books = OFFICIAL_API_ENTRIES.find(item => item.id === 'zoho-books')!;
+    const regionalGrant = {
+      ...grant, refresh_token: null, server_managed: true, zoho_context: { region: 'eu', catalog_id: 'zoho-desk' },
+    };
+    expect(applyTemplate(desk, regionalGrant)).toMatchObject({
+      kind: 'stdio', args: [`${PC_ROOT}/bin/zoho-business-mcp-server.cjs`, 'desk'],
+      env: { ZOHO_REGION: 'eu', ZOHO_ACCESS_TOKEN: 'access-token' },
+    });
+    expect(() => applyTemplate(books, regionalGrant)).toThrow('no matching authorized data center');
+    expect(() => applyTemplate(desk, grant)).toThrow('no matching authorized data center');
+  });
+
   it('injects a token into an ordinary stdio env without Electron-only variables', () => {
     expect(applyTemplate(entry({
       kind: 'stdio',

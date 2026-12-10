@@ -19,7 +19,7 @@ export default defineConfig({
     // Worker analysis owns console warnings/errors. Do not replay their RPC
     // copies onto the audited native FD; retain normal stdout diagnostics.
     onConsoleLog(_log, type) {
-      if (process.env.ORKAS_TEST_PROCESS_REPORT && type === 'stderr') return false;
+      if ((process.env.ORKAS_TEST_PROCESS_REPORT || process.env.ORKAS_TEST_BATCH_REPORT) && type === 'stderr') return false;
     },
     include: ['test/**/*.test.ts', 'src/core-agent/test/**/*.test.ts'],
     // Each test file gets a fresh module graph — important because several of

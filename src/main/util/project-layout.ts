@@ -425,7 +425,7 @@ function projectAutoTaskLocation(uid: string, pid: string, taskId: string): Auto
   };
 }
 
-export function listAutoTaskLocations(uid: string, strict = false): AutoTaskLocation[] {
+export function listAutoTaskLocations(uid: string, strict = false, projectId?: string): AutoTaskLocation[] {
   const out: AutoTaskLocation[] = [];
   const seen = new Set<string>();
   const scanRoot = (root: string, make: (taskId: string) => AutoTaskLocation) => {
@@ -442,6 +442,12 @@ export function listAutoTaskLocations(uid: string, strict = false): AutoTaskLoca
       out.push(loc);
     }
   };
+  if (projectId !== undefined) {
+    if (projectExistsForLayout(uid, projectId)) {
+      scanRoot(projectAutoTasksDir(uid, projectId), taskId => projectAutoTaskLocation(uid, projectId, taskId));
+    }
+    return out;
+  }
   for (const pid of listProjectIds(uid, strict)) {
     scanRoot(projectAutoTasksDir(uid, pid), (taskId) => projectAutoTaskLocation(uid, pid, taskId));
   }

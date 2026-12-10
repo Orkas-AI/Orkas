@@ -13,7 +13,7 @@ import * as path from 'node:path';
 
 import type { PDFDocument as PdfDocument } from 'pdf-lib';
 
-import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
+import type { AgentTool, ToolContext, ToolResult, FileChangeObservation } from '#core-agent';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
 import { isPathAllowed } from '../../util/path-sandbox';
@@ -22,6 +22,7 @@ import { uniquifyPath, renderRenameSignal } from '../../util/uniquify-path';
 import { fileEditLock } from '../../util/locks';
 import { createLogger } from '../../logger';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
+import { observeFileBefore, observeCommittedFile, withCommittedFile } from './committed-file-observation';
 
 const log = createLogger('pdf-tools');
 const MAX_INPUT_BYTES = 128 * 1024 * 1024;
@@ -253,14 +254,17 @@ async function loadPdf(abs: string): Promise<PdfDocument> {
   return document;
 }
 
-async function writePdf(abs: string, document: PdfDocument): Promise<void> {
+async function writePdf(abs: string, document: PdfDocument): Promise<FileChangeObservation | undefined> {
   const tmp = path.join(
     path.dirname(abs),
     `.${path.basename(abs)}.orkas-pdf-${process.pid}-${Date.now()}.tmp`,
   );
   try {
-    fs.writeFileSync(tmp, await document.save({ useObjectStreams: true, addDefaultPage: false }));
+    const bytes = await document.save({ useObjectStreams: true, addDefaultPage: false });
+    fs.writeFileSync(tmp, bytes);
+    const before = observeFileBefore(abs);
     fs.renameSync(tmp, abs);
+    return observeCommittedFile(abs, before, { binary: true, bytes: bytes.length });
   } finally {
     try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
   }
@@ -447,10 +451,10 @@ function createEditPdfTool(opts: PdfToolsOpts): AgentTool {
         input_path: { type: 'string', description: 'All actions except merge.' },
         input_paths: { type: 'array', items: { type: 'string' }, description: 'Merge only; at least two ordered PDFs.' },
         output_path: { type: 'string', description: 'Output .pdf; must differ from every input.' },
-        pages: { type: 'array', items: { type: 'number' }, description: 'Optional 1-based pages for page/overlay/form actions.' },
+        pages: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '1-based pages. Required for extract_pages and delete_pages. Omit on rotate, overlays, or forms to use all pages.' },
         page_order: { type: 'array', items: { type: 'number' }, description: 'reorder_pages: full 1-based order.' },
         degrees: { type: 'number', description: 'rotate_pages: multiple of 90.' },
-        text: { type: 'string', description: 'watermark/overlay_text text.' },
+        text: { type: 'string', maxLength: MAX_TEXT_CHARS, description: 'Required for watermark and overlay_text.' },
         image_path: { type: 'string', description: 'overlay_image PNG/JPEG path.' },
         x: { type: 'number' },
         y: { type: 'number' },
@@ -502,6 +506,7 @@ function createEditPdfTool(opts: PdfToolsOpts): AgentTool {
 
       let finalPath = outputPath;
       let renamed = false;
+      let committedChange: FileChangeObservation | undefined;
       try {
         ({ finalPath, renamed } = await uniquifyPath(outputPath, isMineFor(opts)));
         fs.mkdirSync(path.dirname(finalPath), { recursive: true });
@@ -509,7 +514,7 @@ function createEditPdfTool(opts: PdfToolsOpts): AgentTool {
         try {
           const result = await applyPdfAction(action, input, inputPaths, opts, ctx);
           if (!result.document.getPageCount()) throw new Error('PDF edit produced an empty document');
-          await writePdf(finalPath, result.document);
+          committedChange = await writePdf(finalPath, result.document);
           if (opts.onFileWritten) await opts.onFileWritten(finalPath);
           const payload = {
             path: finalPath,
@@ -519,7 +524,7 @@ function createEditPdfTool(opts: PdfToolsOpts): AgentTool {
             ...(result.notes?.length ? { notes: result.notes } : {}),
           };
           const signal = renamed ? renderRenameSignal(outputPath, finalPath) : '';
-          return { content: `${JSON.stringify(payload)}${signal}` };
+          return withCommittedFile({ content: `${JSON.stringify(payload)}${signal}` }, committedChange);
         } finally {
           release();
         }
@@ -530,7 +535,7 @@ function createEditPdfTool(opts: PdfToolsOpts): AgentTool {
           output: logPathRef(finalPath),
           error: logErrorRef(err),
         });
-        return errResult('E_PDF_EDIT_FAILED', (err as Error).message || String(err));
+        return withCommittedFile(errResult('E_PDF_EDIT_FAILED', (err as Error).message || String(err)), committedChange);
       }
     },
   };

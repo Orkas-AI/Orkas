@@ -22,6 +22,7 @@ import { LOCAL_COMMERCE_ENTRIES } from './catalog-local-commerce';
 import { REMOTE_COMMERCE_ENTRIES } from './catalog-remote-commerce';
 import { JAPAN_COMMERCE_ENTRIES } from './catalog-japan-commerce';
 import { OPENSEO_ENTRY } from './catalog-openseo';
+import { OFFICIAL_API_ENTRIES } from './catalog-official-apis';
 import type { CatalogEntry } from './types';
 
 const GOOGLE_DRIVE_ICON_SVG = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#1e88e5" d="M4.5 20.5h15L24 12.7h-15z"/><path fill="#fbc02d" d="M9 12.7h15L16.5 0h-15z"/><path fill="#43a047" d="M0 20.5h4.5L16.5 0H12z"/></svg>';
@@ -138,6 +139,7 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
   ...JAPAN_COMMERCE_ENTRIES,
   ...LOCAL_COMMERCE_ENTRIES,
   ...DOMESTIC_COLLABORATION_ENTRIES,
+  ...OFFICIAL_API_ENTRIES,
   {
     id: 'github',
     display_name: 'GitHub',

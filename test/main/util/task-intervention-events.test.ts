@@ -15,6 +15,7 @@ import {
   _resetTaskInterventionsForTest,
   captureDeliveredTaskIntervention,
   subscribeTaskInterventions,
+  withTaskInterventionOrigin,
 } from '../../../src/main/util/task-intervention-events';
 
 describe('delivered task intervention signals', () => {
@@ -72,6 +73,38 @@ describe('delivered task intervention signals', () => {
       request_id: 'req-2', cid: 'c2', permission_kind: 'connector',
     }, '')).toBe(false);
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('attributes an asynchronous gate to its originating run across overlapping executions', async () => {
+    const listener = vi.fn();
+    subscribeTaskInterventions(listener);
+    const scope = { user_id: 'u1', conversation_id: 'c1' };
+    let finishOlder!: () => void;
+    const olderMayFinish = new Promise<void>(resolve => { finishOlder = resolve; });
+    const capture = (requestId: string, cid = 'c1', uid = 'u1') =>
+      captureDeliveredTaskIntervention('local-agent:user-input', { request_id: requestId, cid }, uid);
+
+    const older = withTaskInterventionOrigin({ ...scope, run_id: 'older' }, async () => {
+      await olderMayFinish;
+      capture('older');
+    });
+    await withTaskInterventionOrigin({ ...scope, run_id: 'newer' }, async () => {
+      await Promise.resolve();
+      capture('newer');
+      capture('different-conversation', 'c2');
+      capture('different-account', 'c1', 'u2');
+    });
+    finishOlder();
+    await older;
+    capture('unscoped');
+
+    expect(listener.mock.calls.map(([event]) => [event.attention_id, event.run_id])).toEqual([
+      ['interactive_cli_input:newer', 'newer'],
+      ['interactive_cli_input:different-conversation', undefined],
+      ['interactive_cli_input:different-account', undefined],
+      ['interactive_cli_input:older', 'older'],
+      ['interactive_cli_input:unscoped', undefined],
+    ]);
   });
 
   it('emits one signal for repeated interactive CLI waiting frames and resets after the session ends', () => {

@@ -86,7 +86,10 @@ export interface LocalEvent {
    *                        // private adapter payload; runner materializes or sanitizes it;
    *                        // normalized remote items retain uri and may name a stable background cache target
    *    stderr-line:        { line, nativeLog?: { level, source, timestamp } } // runner-validated metadata; no raw message
-   *    status:             { status, usage? }   // usage carried for status:'usage' running counters
+   *    status:             { status, usage?, resultBoundary? }
+ *                        // usage carried for status:'usage' running counters;
+ *                        // resultBoundary marks Claude's completed reply that
+ *                        // hands the run to live background tasks
    *    file-change:        { paths: string[], scope?: 'conversation-media', source?: string }
    *                        // CLI-native file metadata, or host-materialized media output
    *    log:                { level: 'debug'|'info'|'warn'|'error', message, source? }
@@ -118,6 +121,10 @@ export function rpcErrorMessage(error: unknown): string | undefined {
  * translated into a durable/native CLI-session grant. */
 export type LocalCliPermissionDecision = 'allow_once' | 'allow_run' | 'deny';
 
+/** Orkas's own browser tool, as registered by bin/orkas-bridge.cjs on the
+ *  `orkas` MCP server. */
+export const ORKAS_BRIDGE_BROWSER_TOOL = 'inner_browser';
+
 export interface LocalCliPermissionRequest {
   /** Opaque upstream request id used only for the persisted process rail. */
   id?: string;
@@ -125,6 +132,10 @@ export interface LocalCliPermissionRequest {
   description?: string;
   command?: string;
   subject?: string;
+  /** The MCP tool call this request gates, as named by the CLI protocol.
+   *  `tool` is absent when the protocol identifies only the server. The
+   *  renderer describes the call with the process rail's localized action. */
+  mcpCall?: { server: string; tool?: string; input?: Record<string, unknown> };
 }
 
 export interface LocalCliUserInputOption {
@@ -208,6 +219,10 @@ export interface BackendRunOptions {
    *  capability first, so backends without resume support receive no stale
    *  handle and get a visibility-slice history bridge instead. */
   resumeSessionId?: string;
+  /** An explicit checkpoint recovery may only use the supplied session. */
+  requireResumeSession?: boolean;
+  /** Host-only receipt from the backend after the native turn is accepted. */
+  onSessionStarted?: (sessionId: string) => void;
   /** Cancellation; backend wires this to SIGTERM (10s) → SIGKILL. */
   signal: AbortSignal;
   onEvent: (e: LocalEvent) => void;

@@ -46,14 +46,17 @@ export type { Logger, LogLevel } from "./shared/logger.js";
 export type { ProviderRequestFailure } from "./providers/request-diagnostics.js";
 
 // Providers (backed by @earendil-works/pi-ai)
-export type { LLMProvider, ProviderContextBudget, CompletionParams, CompletionResult, ToolDefinition } from "./providers/index.js";
+export type { LLMProvider, ProviderContextBudget, ProviderContextImageProjection, CompletionParams, CompletionResult, ToolDefinition } from "./providers/index.js";
 export { createAnthropicProvider, createOpenAIProvider, createPiProvider } from "./providers/index.js";
 export { listPiProviders, listPiModels, getPiModel } from "./providers/index.js";
+export { selectAssistantDisplayText } from "./providers/index.js";
 export { ProviderRegistry } from "./providers/index.js";
 
 // Agent Harness
 export { AgentRunner } from "./agent/index.js";
 export { estimateCompletionRequestInputTokens, CONTEXT_COMPACTION_TRIGGER_RATIO } from "./agent/runner.js";
+export { createToolImageAdmission, imageInputTokenAdjustment } from "./agent/image-input-budget.js";
+export type { ImageInputPolicy, ToolImageAdmission } from "./agent/image-input-budget.js";
 export type {
   ReflectionModelCallEvent,
   ReflectionFailure,
@@ -130,6 +133,7 @@ export {
   toToolDefinition,
   getBuiltinTools,
   configureWebFetchRenderer,
+  createWebFetchTool,
   createExecutionPlanTool,
   runBuiltinWebSearch,
   WEB_SEARCH_DEFAULT_COUNT,

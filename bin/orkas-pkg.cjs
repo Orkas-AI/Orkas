@@ -7,7 +7,7 @@
  *   "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/orkas-pkg.cjs" <command> [args...]
  *
  * Commands:
- *   install <git-url-or-local-path> [--name <name>] [--consent-deps]
+ *   install <git-url-or-local-path> [--name <name>] [--consent-deps] [--require-cli]
  *   consent-deps <name>     — record consent + install deps for an
  *                             already-installed package (D3 second step)
  *   enable  <name>
@@ -446,11 +446,17 @@ function scanSkillRoots(pkgDir) {
   return roots;
 }
 
-function scanNodeBinEntries(pkgDir) {
+function readNodeManifest(pkgDir) {
+  try {
+    const json = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    return json && typeof json === 'object' ? json : null;
+  } catch { return null; }
+}
+
+function scanNodeBinEntries(pkgDir, subdir = '', requireTarget = false) {
   const entries = [];
-  let pkgJson = null;
-  try { pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')); } catch { return entries; }
-  if (!pkgJson || typeof pkgJson !== 'object') return entries;
+  const pkgJson = readNodeManifest(path.join(pkgDir, subdir));
+  if (!pkgJson) return entries;
   const bin = pkgJson.bin;
   if (typeof bin === 'string') {
     const name = typeof pkgJson.name === 'string' ? pkgJson.name.replace(/^@[^/]+\//, '') : '';
@@ -460,7 +466,10 @@ function scanNodeBinEntries(pkgDir) {
       if (PKG_NAME_RE.test(name) && typeof target === 'string') entries.push({ name, target, runtime: 'node' });
     }
   }
-  return entries.filter((e) => !path.isAbsolute(e.target) && !e.target.split(/[\\/]/).includes('..'));
+  const valid = entries.filter((e) => !path.isAbsolute(e.target) && !e.target.split(/[\\/]/).includes('..'));
+  if (!subdir && !requireTarget) return valid;
+  return valid.filter((entry) => isRegularFileNoFollow(path.join(pkgDir, subdir, entry.target)))
+    .map((entry) => ({ ...entry, target: path.join(subdir, entry.target).split(path.sep).join('/') }));
 }
 
 /**
@@ -505,7 +514,7 @@ function isExecutableFile(p) {
   }
 }
 
-function scanNativeBinEntries(pkgDir) {
+function scanNativeBinEntries(pkgDir, archiveExecutables) {
   const entries = [];
   const seen = new Set();
   for (const relDir of PACKAGE_BIN_DIR_CANDIDATES) {
@@ -523,11 +532,15 @@ function scanNativeBinEntries(pkgDir) {
       if (process.platform === 'win32') name = name.replace(/\.(?:exe|com|cmd|bat)$/i, '');
       if (!PKG_NAME_RE.test(name) || seen.has(name)) continue;
       const abs = path.join(absDir, dirent.name);
-      if (!isExecutableFile(abs)) continue;
+      const portablePath = path.join(relDir, dirent.name).split(path.sep).join('/');
+      const executable = archiveExecutables && process.platform !== 'win32'
+        ? archiveExecutables.has(portablePath)
+        : isExecutableFile(abs);
+      if (!executable) continue;
       seen.add(name);
       entries.push({
         name,
-        target: path.join(relDir, dirent.name).split(path.sep).join('/'),
+        target: portablePath,
         runtime: 'native',
       });
     }
@@ -535,9 +548,17 @@ function scanNativeBinEntries(pkgDir) {
   return entries;
 }
 
-function scanPackage(pkgDir) {
+function scanPackage(pkgDir, { archiveExecutables, requireCli = false } = {}) {
   const skillRoots = scanSkillRoots(pkgDir);
-  const binEntries = [...scanNodeBinEntries(pkgDir), ...scanPythonBinEntries(pkgDir), ...scanNativeBinEntries(pkgDir)];
+  const binEntries = [
+    ...scanNodeBinEntries(pkgDir, '', requireCli),
+    ...scanPythonBinEntries(pkgDir),
+    ...scanNativeBinEntries(pkgDir, archiveExecutables),
+  ];
+  const existing = new Set(binEntries.map((entry) => entry.name));
+  for (const entry of scanNodeBinEntries(pkgDir, 'npm')) {
+    if (!existing.has(entry.name)) binEntries.push(entry);
+  }
   let kind = null;
   if (skillRoots.length && binEntries.length) kind = 'both';
   else if (skillRoots.length) kind = 'skill';
@@ -548,10 +569,19 @@ function scanPackage(pkgDir) {
 // ── Dependency install ───────────────────────────────────────────────────
 
 function hasNodeDeps(pkgDir) {
-  try {
-    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-    return !!(pkgJson && (pkgJson.dependencies || pkgJson.optionalDependencies));
-  } catch { return false; }
+  const pkgJson = readNodeManifest(pkgDir);
+  return !!(pkgJson && (pkgJson.dependencies || pkgJson.optionalDependencies));
+}
+
+function npmSubdirInstall(pkgDir) {
+  const npmDir = path.join(pkgDir, 'npm');
+  if (!scanNodeBinEntries(pkgDir, 'npm').length) return null;
+  const manifest = readNodeManifest(npmDir);
+  const hasLifecycle = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare']
+    .some((key) => typeof manifest?.scripts?.[key] === 'string');
+  if (!hasNodeDeps(npmDir) && !hasLifecycle) return null;
+  const operation = isFile(path.join(npmDir, 'package-lock.json')) ? 'ci' : 'install';
+  return { args: [operation, '--prefix', 'npm', '--omit=dev'], command: 'npm ' + operation + ' --prefix npm --omit=dev' };
 }
 
 function hasPythonProject(pkgDir) {
@@ -563,6 +593,8 @@ function describeDepCommands(pkgDir, pkgMeta) {
   if (hasNodeDeps(pkgDir)) {
     cmds.push(isFile(path.join(pkgDir, 'package-lock.json')) ? 'npm ci --omit=dev' : 'npm install --omit=dev');
   }
+  const npmSubdir = npmSubdirInstall(pkgDir);
+  if (npmSubdir) cmds.push(npmSubdir.command);
   if (hasPythonProject(pkgDir)) {
     const venv = packageVenvDir(pkgMeta);
     const uv = uvCommand();
@@ -578,7 +610,7 @@ function describeDepCommands(pkgDir, pkgMeta) {
   return cmds;
 }
 
-function installDeps(pkgDir, pkgMeta) {
+function installDeps(pkgDir, pkgMeta, { allowNpmSubdir = true } = {}) {
   const performed = [];
   if (hasNodeDeps(pkgDir)) {
     // npm writes package-local node_modules under <data>/<uid>/local/packages,
@@ -590,6 +622,12 @@ function installDeps(pkgDir, pkgMeta) {
     const npm = npmInvocation(args);
     runOrDie(npm.cmd, npm.args, { cwd: pkgDir, env: nodePackageEnv() }, label);
     performed.push(`${label} --omit=dev`);
+  }
+  const npmSubdir = allowNpmSubdir ? npmSubdirInstall(pkgDir) : null;
+  if (npmSubdir) {
+    const npm = npmInvocation([...npmSubdir.args, '--no-fund', '--no-audit']);
+    runOrDie(npm.cmd, npm.args, { cwd: pkgDir, env: nodePackageEnv() }, npmSubdir.command);
+    performed.push(npmSubdir.command);
   }
   if (hasPythonProject(pkgDir)) {
     const venv = packageVenvDir(pkgMeta);
@@ -624,8 +662,11 @@ function regenerateShims(uid, registry) {
   const wanted = [];
   for (const pkg of registry.packages) {
     if (pkg.enabled === false) continue;
+    const pkgDir = path.join(packagesDir(uid), pkg.name);
+    const npmSubdirPending = pkg.npm_subdir_deps_consent !== true && !!npmSubdirInstall(pkgDir);
     for (const entry of pkg.bin_entries || []) {
-      let targetAbs = path.join(packagesDir(uid), pkg.name, entry.target);
+      if (npmSubdirPending && entry.runtime === 'node' && entry.target.startsWith('npm/')) continue;
+      let targetAbs = path.join(pkgDir, entry.target);
       if (entry.runtime === 'python') {
         const sharedTarget = venvConsoleScriptPath(packageVenvDir(pkg), entry.name);
         targetAbs = isFile(sharedTarget) ? sharedTarget : targetAbs;
@@ -876,7 +917,7 @@ function cmdInstall(args) {
     if (pi !== -1) positional.splice(pi, 1);
   }
   const source = positional[0];
-  if (!source) die(64, 'usage: orkas-pkg.cjs install <git-url-or-local-path> [--name <name>] [--consent-deps]');
+  if (!source) die(64, 'usage: orkas-pkg.cjs install <git-url-or-local-path> [--name <name>] [--consent-deps] [--require-cli]');
   const consentDeps = flags.has('--consent-deps');
 
   const name = explicitName || deriveName(source);
@@ -952,7 +993,11 @@ function cmdInstall(args) {
 
       // Reject before scanning/reading any file in the tree (symlink escape).
       assertNoSymlinks(staging, 'install');
-      const scan = scanPackage(staging);
+      const requireCli = flags.has('--require-cli');
+      const scan = scanPackage(staging, { requireCli });
+      if (requireCli && scan.kind === 'skill') {
+        die(65, 'This repository contains Skills and no supported CLI. Import its Skills as custom Skills.', { code: 'package_cli_required' });
+      }
       if (!scan.kind) {
         die(65,
           'project is not installable: no SKILL.md (top-level, skills/, or .claude/skills/) '
@@ -962,6 +1007,7 @@ function cmdInstall(args) {
       }
       const pkgMeta = { name, repo_url: source, commit };
       const depCommands = describeDepCommands(staging, pkgMeta);
+      const npmSubdir = npmSubdirInstall(staging);
       let depsInstalled = [];
       if (depCommands.length && consentDeps) {
         depsInstalled = installDeps(staging, pkgMeta);
@@ -980,6 +1026,7 @@ function cmdInstall(args) {
         skill_roots: scan.skillRoots,
         bin_entries: scan.binEntries,
         deps_consent: consentDeps,
+        ...(npmSubdir && consentDeps ? { npm_subdir_deps_consent: true } : {}),
         enabled: true,
         installed_at: now,
         updated_at: now,
@@ -1022,6 +1069,7 @@ function cmdConsentDeps(args) {
     if (!entry.commit) entry.commit = headCommit(pkgDir);
     const depsInstalled = installDeps(pkgDir, entry);
     entry.deps_consent = true;
+    if (npmSubdirInstall(pkgDir)) entry.npm_subdir_deps_consent = true;
     // Python console-script targets only materialize after dependency install,
     // so rescan bin entries before regenerating shims.
     const scan = scanPackage(pkgDir);
@@ -1095,9 +1143,14 @@ function cmdUpdate(args) {
     let depsInstalled = [];
     const pkgMeta = { ...entry, commit };
     const depCommands = describeDepCommands(pkgDir, pkgMeta);
+    const npmSubdir = npmSubdirInstall(pkgDir);
+    const allowNpmSubdir = entry.npm_subdir_deps_consent === true;
     if (depCommands.length && entry.deps_consent === true) {
-      depsInstalled = installDeps(pkgDir, pkgMeta);
+      depsInstalled = installDeps(pkgDir, pkgMeta, { allowNpmSubdir });
     }
+    const pendingCommands = entry.deps_consent === true
+      ? (!allowNpmSubdir && npmSubdir ? [npmSubdir.command] : [])
+      : depCommands;
 
     entry.commit = commit;
     entry.kind = scan.kind;
@@ -1116,7 +1169,7 @@ function cmdUpdate(args) {
       skill_roots: scan.skillRoots,
       shims,
       deps_installed: depsInstalled,
-      deps_pending_consent: depCommands.length && entry.deps_consent !== true ? depCommands : [],
+      deps_pending_consent: pendingCommands,
     });
   });
 }
@@ -1265,6 +1318,6 @@ if (require.main === module) {
   // running a command. (Run-as-CLI takes the branch above.)
   module.exports = {
     classifySource, githubTarballUrl, extractGithubTarball,
-    findSymlink, isGithubHost, validGithubId,
+    findSymlink, isGithubHost, validGithubId, scanPackage,
   };
 }

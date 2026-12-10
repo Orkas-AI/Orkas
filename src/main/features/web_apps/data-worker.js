@@ -151,6 +151,15 @@ parentPort.on('message',async m=>{if(m.close){db?.close();parentPort.close();ret
     const counts=storedDefinition.tables.map(t=>({name:t.name,fields:t.fields.map(f=>f.name),count:db.prepare(`SELECT COUNT(*) AS n FROM ${quote(physical('t_',t.id))}`).get().n}));result={definition:storedDefinition,tables:counts,records:counts.reduce((n,t)=>n+t.count,0),version:Number(db.prepare("SELECT value FROM _meta WHERE key='revision'").get().value),bytes:usage()};
   }else if(m.method==='internal.reset'){
     result=db.transaction(()=>{if(Number(db.prepare("SELECT value FROM _meta WHERE key='revision'").get().value)!==m.args.version)fail('E_CONFLICT');for(const t of storedDefinition.tables)db.exec(`DELETE FROM ${quote(physical('t_',t.id))}`);db.exec('DELETE FROM _requests');db.prepare("UPDATE _meta SET value='0' WHERE key='usage'").run();db.prepare("UPDATE _meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'").run();db.prepare("INSERT INTO _meta VALUES('reset_allowed','1') ON CONFLICT(key) DO UPDATE SET value='1'").run();return {cleared:true};}).immediate();
+  }else if(m.method==='internal.sealMigration'){
+    if(!workerData.strictMigration||typeof m.args.id!=='string'||!/^[a-f0-9]{32}$/.test(m.args.id))fail('E_INPUT');
+    if(db.pragma('quick_check',{simple:true})!=='ok')fail('E_DATA');
+    // The candidate is moved as a single file. The receipt and schema must
+    // be in that file before the host can publish its recovery journal.
+    if(db.pragma('journal_mode=DELETE',{simple:true})!=='delete')fail('E_DATA');
+    db.pragma('synchronous=FULL');
+    db.prepare("INSERT OR REPLACE INTO _meta VALUES('save_migration_id',?)").run(m.args.id);
+    result={sealed:true};
   }else if(m.method==='internal.check'){if(db.pragma('quick_check',{simple:true})!=='ok')fail('E_DATA');result={valid:true};}
   else if(m.method==='internal.version'){result={revision:Number(db.prepare("SELECT value FROM _meta WHERE key='revision'").get().value)};}
   else if(m.method==='internal.backup'){

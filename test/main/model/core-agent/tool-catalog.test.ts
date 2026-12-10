@@ -126,6 +126,17 @@ describe('tool-catalog', () => {
     }
   });
 
+  // 2026-11-28: a goal-progress run read "add existing Agents" without goals
+  // and closed the goal through project_instructions instead.
+  it('describes project_setup goal management in the tool directory', () => {
+    const entry = TOOL_CATALOG.find((item) => item.name === 'project_setup')!;
+    expect(entry.summary).toBe('Create or rename projects, manage goals, add existing Agents, or move this conversation.');
+    const directory = getLoadableToolGroupsSystemPromptBlock({
+      availableToolNames: ['project_setup'], initialActiveToolNames: [], purpose: 'runtime',
+    });
+    expect(directory).toContain('`project_setup` — Create or rename projects, manage goals, add existing Agents');
+  });
+
   it('TOOL_CATALOG has no duplicate names', () => {
     const names = TOOL_CATALOG.map((e) => e.name);
     expect(names.length).toBe(new Set(names).size);
@@ -387,6 +398,7 @@ describe('tool-catalog', () => {
     expect(statusLine).toContain('connectors');
     expect(statusLine).toContain('knowledge base');
     expect(statusLine).toContain('running conversation status');
+    expect(statusLine).toContain('external Agent status');
     expect(scheduleLine).toContain('scheduled automations');
   });
 
@@ -626,7 +638,48 @@ describe('tool-catalog', () => {
       require('../../../../bin/browser-tool-contract.cjs').shape(legacyZod),
     ).strict());
     expect(browserSchema).toEqual(withoutDescriptions(legacyBrowserSchema));
-    browser.inputSchema = withoutDescriptions(legacyBrowserSchema);
+    // Pin the approved per-tab viewport field before comparing the earlier corpus.
+    expect(browserSchema.properties.viewport).toEqual({
+      type: 'string', enum: ['fit', '390x844', '768x1024', '1280x800', '1920x1080'],
+    });
+    expect(browserSchema.required || []).not.toContain('viewport');
+    const previousBrowserSchema = withoutDescriptions(legacyBrowserSchema) as { properties: Record<string, unknown> };
+    delete previousBrowserSchema.properties.viewport;
+    // Requester-approved browser batching and waits (2db4bbe514, 61f4ed1311).
+    // Check the exact model-visible delta, then reconstruct only the retired
+    // browser fields so the independent whole-corpus pin still catches drift.
+    expect(previousBrowserSchema.properties.element_offset).toBeUndefined();
+    expect(previousBrowserSchema.properties.wait_condition).toEqual({
+      type: 'string', enum: ['loaded', 'text', 'text_gone', 'element_gone', 'url', 'idle'],
+    });
+    expect(previousBrowserSchema.properties.steps).toEqual({
+      type: 'array', minItems: 1, maxItems: 20,
+      items: {
+        type: 'object',
+        properties: {
+          element_ref: { type: 'string' },
+          page_action: { type: 'string' },
+          text: { type: 'string' },
+          values: { type: 'array', items: { type: 'string' } },
+          keys: { type: 'string' },
+          direction: { type: 'string' },
+        },
+        required: ['page_action'],
+        additionalProperties: false,
+      },
+    });
+    expect(browserSchema.required || []).not.toContain('steps');
+    expect(browserSchema.required || []).not.toContain('wait_condition');
+    delete previousBrowserSchema.properties.steps;
+    previousBrowserSchema.properties.wait_condition = { type: 'string', enum: ['loaded', 'text'] };
+    previousBrowserSchema.properties = Object.fromEntries(
+      Object.entries(previousBrowserSchema.properties).flatMap(([key, value]) =>
+        key === 'text_offset'
+          ? [[key, value], ['element_offset', { type: 'integer', minimum: 0, maximum: 100000 }]]
+          : [[key, value]],
+      ),
+    );
+    browser.inputSchema = previousBrowserSchema;
     // 2026-10-23: list_files advertises its existing runtime rejection of an
     // empty path. Undo only that bound to retain the preceding corpus oracle.
     const listFiles = schemas.find(tool => tool.name === 'list_files')!.inputSchema as any;
@@ -639,7 +692,40 @@ describe('tool-catalog', () => {
     // 2026-10-20, requester-confirmed: preview accepts path XOR artifact_id.
     // Undo only that exact delta to keep the preceding corpus pinned.
     const preview = schemas.find(tool => tool.name === 'html_preview')!.inputSchema as any;
-    expect(preview.properties.artifact_id).toEqual({ type: 'string' });
+    // 2026-12-09: a null source placeholder is equivalent to omission.
+    expect(preview.properties.path).toEqual({ type: ['string', 'null'] });
+    expect(preview.properties.artifact_id).toEqual({ type: ['string', 'null'] });
+    preview.properties.path.type = 'string';
+    // 2026-12-08: optional bounded offline verification. Pin the additive
+    // schema, then compare the original whole corpus without this one field.
+    expect(preview.properties.steps).toEqual({
+      type: 'array', minItems: 1, maxItems: 12,
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['fill', 'select', 'click', 'read_text', 'read_value', 'read_attribute', 'read_inline_download'] },
+          selector: { type: 'string', maxLength: 256 },
+          value: { type: 'string', maxLength: 1000 },
+          attribute: { type: 'string', enum: ['href', 'aria-checked', 'aria-expanded', 'aria-selected', 'aria-disabled', 'aria-pressed', 'aria-current'] },
+          expected: { type: 'string', maxLength: 1000 },
+          contains: { type: 'string', minLength: 1, maxLength: 1000 },
+        },
+        required: ['action', 'selector'],
+      },
+    });
+    delete preview.properties.steps;
+    expect(preview.properties.capture_after_steps).toEqual({ type: 'boolean' });
+    delete preview.properties.capture_after_steps;
+    expect(preview.properties.download_check).toEqual({
+      type: 'object', additionalProperties: false,
+      properties: {
+        filename: { type: 'string', minLength: 1, maxLength: 1000 },
+        mime_type: { type: 'string', minLength: 1, maxLength: 1000 },
+        text_contains: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+      required: ['filename'],
+    });
+    delete preview.properties.download_check;
     expect(preview.required).toEqual([]);
     delete preview.properties.artifact_id;
     preview.required = ['path'];
@@ -719,6 +805,13 @@ describe('tool-catalog', () => {
     delete pptxSlide.diagrams;
     delete pptxSlide.titleStyle;
     delete pptxSlide.bodyStyle;
+    // Expose the existing native chart font options without changing the other chart fields.
+    const pptxChart = pptxSlide.charts.items;
+    for (const key of ['axisfont', 'labelfont']) {
+      expect(pptxChart.properties[key]).toEqual({ type: 'string' });
+      expect(pptxChart.required).not.toContain(key);
+      delete pptxChart.properties[key];
+    }
     // Requester-confirmed Office recovery (cf5313b86c) adds an optional
     // retry identity, not a new create operation. Pin all three operands,
     // and include them in the independently source-derived public corpus below.
@@ -778,6 +871,68 @@ describe('tool-catalog', () => {
       expect(fields.artifact_id.pattern).toBe('^[A-Za-z0-9_-]+$');
       delete fields.artifact_id.pattern;
     }
+    // These fields now advertise limits the executors already enforce.
+    const pdfFields = (schemas.find(tool => tool.name === 'edit_pdf')!.inputSchema as any).properties;
+    expect(pdfFields.pages).toEqual({ type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 } });
+    expect(pdfFields.text).toEqual({ type: 'string', maxLength: 2000 });
+    pdfFields.pages = { type: 'array', items: { type: 'number' } };
+    delete pdfFields.text.maxLength;
+    const bindingFields = (schemas.find(tool => tool.name === 'generate_image')!.inputSchema as any)
+      .properties.reference_bindings.items.properties;
+    expect(bindingFields.index).toEqual({ type: 'integer', minimum: 0 });
+    bindingFields.index = { type: 'number' };
+    const stdin = (schemas.find(tool => tool.name === 'process_session')!.inputSchema as any).properties.chars;
+    expect(stdin).toEqual({ type: 'string', maxLength: 64_000 });
+    delete stdin.maxLength;
+    // 2026-12-03: opt-in revisions are optional on individual raw read items.
+    const readItem = (schemas.find(tool => tool.name === 'read_files')!.inputSchema as any).properties.paths.items;
+    expect(readItem.properties.include_revision).toEqual({ type: 'boolean' });
+    expect(readItem.required).not.toContain('include_revision');
+    delete readItem.properties.include_revision;
+    // Check the four requester-approved Office alignment enums, then reverse
+    // their exact additions for the existing independent public corpus pin.
+    const xlsx = schemas.find(tool => tool.name === 'create_xlsx')!.inputSchema as any;
+    const editOffice = schemas.find(tool => tool.name === 'edit_office')!.inputSchema as any;
+    for (const cells of [
+      xlsx.properties.sheets.items.properties.rows.items.items.properties,
+      editOffice.properties.operations.items.properties.props.properties,
+    ]) {
+      expect(cells.halign).toEqual({ type: 'string', enum: ['left', 'center', 'right', 'justify'] });
+      expect(cells.valign).toEqual({ type: 'string', enum: ['top', 'center', 'bottom'] });
+      delete cells.halign.enum;
+      delete cells.valign.enum;
+    }
+    const shapes = pptxSlide.shapes.items.properties;
+    expect(shapes.align).toEqual({ type: 'string', enum: ['left', 'center', 'right', 'justify'] });
+    expect(shapes.valign).toEqual({ type: 'string', enum: ['top', 'center', 'bottom'] });
+    delete shapes.align.enum;
+    delete shapes.valign.enum;
+    // Requester-confirmed optional append verification. Pin its exact scope,
+    // and keep the corpus comparison for all preceding review inputs.
+    const officeReview = schemas.find(tool => tool.name === 'office_review')!.inputSchema as any;
+    expect(officeReview.properties.action.enum).toEqual(['check', 'render', 'check_and_render', 'verify_append']);
+    expect(officeReview.required).toEqual(['action', 'path']);
+    expect(officeReview.properties.append_probe).toEqual({
+      type: 'object', additionalProperties: false,
+      properties: {
+        artifact_revision: { type: 'string', pattern: '^[a-f0-9]{16}$' },
+        cells: {
+          type: 'array', minItems: 1, maxItems: 32,
+          items: { type: 'object', additionalProperties: false, required: ['cell', 'value'], properties: {
+            cell: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] },
+          } },
+        },
+        checks: {
+          type: 'array', minItems: 1, maxItems: 16,
+          items: { type: 'object', additionalProperties: false, required: ['cell', 'expected_delta'], properties: {
+            cell: { type: 'string' }, expected_delta: { type: 'number' }, tolerance: { type: 'number', minimum: 0 }, chart_source: { type: 'boolean' },
+          } },
+        },
+      },
+      required: ['artifact_revision', 'cells', 'checks'],
+    });
+    officeReview.properties.action.enum.pop();
+    delete officeReview.properties.append_probe;
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(schemas))
       .digest('hex');
@@ -843,7 +998,9 @@ describe('tool-catalog', () => {
     // This yields a4d774a9. Re-inserting only the six retired plan fields and
     // removing the three Office retry fields recovers the original900cb578.
     // Exact proof and all source/public schemas are in the sync review archive.
-    ).toBe('a4d774a9afc3ee550cc69117cc8b3c7d63e164493b145cf8e25ea097700f25bf');
+    // The frozen memory contract adds bounded list/read/search IDs and
+    // narrows writable scope. Experience accepts one bounded replacement.
+    ).toBe('aa4bfb3a4011caf6698db728fbd25cf6b586951115ea6d752030d2703e78ebf8');
   });
 
   it('keeps approved Studio bindings separate from ordinary generation and retired plans', async () => {
@@ -884,21 +1041,21 @@ describe('tool-catalog', () => {
     // contract's parameter-description decision. Exact wording scopes this
     // exception: it is not permission for arbitrary future growth.
     const approvedWindowsCommand = 'Shell command. Prefer simple, direct commands that are easy to verify. Write final script-generated deliverables under `$env:ORKAS_OUTPUT_DIR`. On Windows this compatibility-named tool runs PowerShell; use PowerShell syntax and invoke quoted executables with `&`.';
-    // 2026-11-04 requester-confirmed raw_text wording: 87 estimated tokens.
-    // The owning contract keeps output variants, incompatible modes and
-    // persistence together; only this exact field qualifies for the exception.
-    const approvedRawText = 'Return complete text as JSON {files:[{requested_path,ok,path,content,total_chars,...}|{requested_path,ok:false,error}]}. UTF-8 results include file_hash; decoded results include encoding instead. Cannot combine with ranges/metadata_only. Large direct results may be persisted.';
+    // Requester-confirmed 2026-12-05 (OfficeWorker retest): the table-cell
+    // footnote parent is call-local path format that a live run got wrong;
+    // every shorter table hint measured 86-90 tokens. Exact wording only.
+    const approvedEditOfficeType = 'DOCX p/table/picture/header/footer/footnote; header/footer use parent "/" and props text/align; footnote uses the cited paragraph as parent (in a table, the cell\'s paragraph, e.g. /body/tbl[1]/tr[2]/tc[3]/p[1]) and props text. XLSX cell/table/chart/picture; PPTX shape/textbox/picture/chart/table/slide.';
     const overBudget: string[] = [];
     for (const tool of enumerateAllInjectedTools()) {
       if (estimateTextTokens(normalizedDescription(tool.description)) > TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS) {
         overBudget.push(`${tool.name}:description=${estimateTextTokens(normalizedDescription(tool.description))} tokens`);
       }
       walkSchemaDescriptions(tool.inputSchema, (path, description) => {
-        if (tool.name === 'read_files' && path === '/inputSchema/properties/raw_text'
-            && normalizedDescription(description) === approvedRawText) return;
         if (process.platform === 'win32' && tool.name === 'bash'
             && path === '/inputSchema/properties/command'
             && normalizedDescription(description) === approvedWindowsCommand) return;
+        if (tool.name === 'edit_office' && path === '/inputSchema/properties/operations/items/properties/type'
+            && normalizedDescription(description) === approvedEditOfficeType) return;
         if (estimateTextTokens(normalizedDescription(description)) > SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS) {
           overBudget.push(`${tool.name}:${path}.description=${estimateTextTokens(normalizedDescription(description))} tokens`);
         }
@@ -908,6 +1065,11 @@ describe('tool-catalog', () => {
       overBudget,
       `Descriptions above the ${TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS}/${SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS}-token review budgets need a documented exception.`,
     ).toEqual([]);
+  });
+
+  it('advertises a single directory level before list_files is loaded', () => {
+    const block = getLoadableToolGroupsSystemPromptBlock({ availableToolNames: ['list_files'] });
+    expect(block).toMatch(/list_files.*(?:direct children|one level)/i);
   });
 
   it('keeps operation and argument semantics on their owning parameters', () => {
@@ -921,6 +1083,10 @@ describe('tool-catalog', () => {
     expect(patchTool.description).not.toContain('*** Add File');
     expect(propertyDescription(patchTool, 'patch')).toContain('*** Add File');
     expect(propertyDescription(patchTool, 'patch')).toContain('*** Begin Patch');
+    const patchDescription = toToolDefinition(patchTool).inputSchema.properties?.patch?.description;
+    expect(patchDescription).toMatch(/one operation per resolved path/i);
+    expect(patchDescription).toContain('move destinations');
+    expect(patchDescription).toMatch(/multiple @@ hunks per update/i);
 
     const append = toolByName('append_file');
     expect(append.description).not.toContain('base_revision');
@@ -939,8 +1105,10 @@ describe('tool-catalog', () => {
     expect(propertyDescription(diff, 'format')).toContain('(default)');
 
     const outputs = toolByName('publish_outputs');
+    expect(outputs.description).toMatch(/\bonly (?:the )?final (?:deliverable files|file deliverables)\b/i);
     expect(outputs.description).not.toContain('Exclude previews');
     expect(propertyDescription(outputs, 'paths')).toContain('Exclude previews');
+    expect(propertyDescription(outputs, 'paths')).toMatch(/\bdrafts\b/i);
     expect(propertyDescription(outputs, 'paths')).toContain('replaces the prior declaration');
 
     const artifact = toolByName('create_artifact');
@@ -989,12 +1157,14 @@ describe('tool-catalog', () => {
     expect(propertyDescription(renderPdf, 'page')).toContain('1-based page number');
 
     const memory = toolByName('cross_session_memory');
-    expect(memory.description).not.toContain('entries are already injected');
-    expect(propertyDescription(memory, 'action')).toContain('entries are already injected');
+    expect(memory.description).not.toContain('list: summaries');
+    expect(propertyDescription(memory, 'action')).toContain('list: summaries and revision');
+    expect(propertyDescription(memory, 'id')).toBe('Entry id from the memory index or a receipt.');
+    expect(propertyDescription(memory, 'query')).toBe('Keywords; entries matching rarer words rank first.');
 
     const metacognition = toolByName('metacognition');
     expect(metacognition.description).not.toMatch(/\d+ characters/);
-    expect(propertyDescription(metacognition, 'content')).toContain('Maximum 3000 characters');
+    expect(propertyDescription(metacognition, 'content')).toContain('at most 7,000 characters');
 
     const officeRead = toolByName('office_read');
     expect(officeRead.description).not.toContain('text returns');
@@ -1012,10 +1182,17 @@ describe('tool-catalog', () => {
     const officeOperation = ((editOffice.inputSchema as any).properties.operations.items.properties);
     expect(officeOperation.action.description).toContain('omit unrelated fields');
 
-    for (const name of ['process_session', 'interactive_cli']) {
-      expect(propertyDescription(toolByName(name), 'action')).toContain('ignored_fields');
-      expect(propertyDescription(toolByName(name), 'action')).toContain('session_id');
-    }
+    const processSession = toolByName('process_session');
+    expect(propertyDescription(processSession, 'action')).toContain('ignored_fields');
+    expect(propertyDescription(processSession, 'action')).toContain('session_id');
+
+    const interactiveCli = toolByName('interactive_cli');
+    const interactiveAction = propertyDescription(interactiveCli, 'action');
+    expect(interactiveAction).toContain('launch a new session with command');
+    expect(interactiveAction).not.toContain('ignored_fields');
+    const interactiveSessionId = propertyDescription(interactiveCli, 'session_id');
+    expect(interactiveSessionId).toContain('Omit for start.');
+    expect(interactiveSessionId).toContain('For read, send, and close, use the ID returned by start.');
 
     const pptx = toolByName('create_pptx');
     expect(pptx.description).not.toContain('Positions and sizes use');
@@ -1046,7 +1223,7 @@ describe('tool-catalog', () => {
       edit_file: ['old_string', 'new_string', 'unique', 'optimistic concurrency'],
       publish_outputs: ['complete', 'final', 'paths', 'current turn'],
       create_artifact: ['interactive', 'files', 'path', 'content', 'index.html'],
-      html_preview: ['local', 'desktop', 'mobile', 'screenshot', 'overflow', 'isolated', 'artifact_id', 'current conversation', 'exactly one'],
+      html_preview: ['local', 'desktop', 'mobile', 'screenshot', 'overflow', 'isolated', 'artifact_id', 'current conversation', 'exactly one', 'steps', 'offline', 'expected'],
       delete_file: ['confirmation', 'confirmation_token', 'path'],
       process_session: ['bash', 'session_id', 'read', 'write', 'stop', 'yield_time_ms'],
       interactive_cli: ['live user input', 'command', 'purpose', 'read', 'send', 'close'],
@@ -1063,8 +1240,8 @@ describe('tool-catalog', () => {
       create_docx: ['paragraphs', 'tables', 'images', 'path'],
       create_xlsx: ['rows', 'sheets', 'formula', 'path', 'native', 'chart'],
       create_pptx: ['slides', 'shapes', 'images', 'path'],
-      cross_session_memory: ['durable', 'agent', 'shared', 'user', 'project', 'exact text', 'add', 'replace', 'remove', 'list'],
-      metacognition: ['competence', 'strategies', 'condense', 'read', 'write'],
+      cross_session_memory: ['durable', 'user', 'project', 'complete text', 'add', 'replace', 'remove', 'read', 'search', 'list', 'batch', 'id'],
+      metacognition: ['experience note', 'complete', 'living summary', '7,000'],
     };
 
     const missing: string[] = [];

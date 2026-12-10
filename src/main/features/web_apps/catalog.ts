@@ -8,6 +8,7 @@ const { schemaToJson } = require('../../../../bin/schema-to-json.cjs');
 
 export const SDK_VERSION = 1;
 export const MANIFEST_FILE = 'orkas-app.json';
+export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const SDK_PATH = '__orkas/sdk.js';
 // Leave room for base64 and JSON framing above the shared file byte ceiling.
 export const MAX_PAYLOAD_BYTES = 2 * MAX_TEXT_FILE_BYTES + 1024 * 1024;
@@ -68,6 +69,7 @@ export const CAPABILITIES = ['storage', 'appFiles', 'files', 'ai', 'library', 'c
 export const manifestSchema = z.object({ sdkVersion: z.literal(SDK_VERSION), minimumClient:z.literal('1.9.0').optional(), capabilities: z.array(z.enum(CAPABILITIES)).max(CAPABILITIES.length), data: dataDefinitionSchema.optional() }).strict();
 export type AppManifest = z.infer<typeof manifestSchema>;
 export const UNSUPPORTED = [
+  { capability: 'regionQuestions', reason: 'Host-only: document-region drafts, source-conversation batches, execution receipts and reference highlights belong to trusted desktop chrome. Applications receive no document, conversation, filesystem or retry authority.' },
   { capability: 'browser', reason: 'Host-only: task browser control, native file selection and site consent require a live conversation and its user-owned Chromium profile.' },
   { capability: 'files.writeInPlace', reason: 'Deferred: needs shared revision/lock/indexer integration; export through files.saveAs.' },
   { capability: 'projects', reason: 'Deferred: apps have no user-selected project binding; source conversation is not authority.' },

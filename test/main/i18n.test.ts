@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-  t, setCurrentLang, getCurrentLang,
+  t, setCurrentLang, getCurrentLang, onCurrentLanguageChange,
   acceptLanguageHeader, detectSystemLang, descriptionLang, getRendererBootTables,
   fallbackChain, isLang, normalizeLang, LOCALES, _resetCacheForTests,
 } from '../../src/main/i18n';
@@ -171,21 +171,42 @@ describe('i18n › t() lookup', () => {
     }
   });
 
-  it('ships privacy-safe task-intervention notification copy in every supported language', () => {
+  it('asks for action in task-intervention notifications', () => {
     // The copy names what kind of work wants attention and how many, never
     // the task's content or title.
     const expected = {
-      en: ['A task needs your reply', 'Open Orkas to view details.', '3 automation runs failed'],
-      zh: ['有任务等你回复', '打开 Orkas 查看详情。', '3 个自动化运行失败'],
-      ja: ['タスクが返信を待っています', 'Orkas を開いて詳細を確認してください。', '3 件の自動化の実行が失敗しました'],
-      pt: ['Uma tarefa aguarda sua resposta', 'Abra o Orkas para ver os detalhes.', '3 execuções de automação falharam'],
+      en: ['Task needs action', 'Open Orkas to view.', '3 automation runs failed'],
+      zh: ['任务需处理', '打开 Orkas 查看。', '3 个自动化运行失败'],
+      ja: ['要対応のタスク', 'Orkas で確認できます。', '3 件の自動化の実行が失敗しました'],
+      pt: ['Tarefa exige ação', 'Veja no Orkas.', '3 execuções de automação falharam'],
     } as const;
+    for (const { code } of LOCALES) {
+      const table = JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/main/locales', `${code}.json`), 'utf8'));
+      const body = table['notification.task.completed.body'];
+      expect(body, code).toContain('Orkas');
+      for (const status of ['waiting_input', 'failed', 'stopped']) {
+        expect(table[`notification.task.${status}.body`], `${code}: ${status}`).toBe(body);
+      }
+    }
     for (const lang of ['en', 'zh', 'ja', 'pt'] as const) {
       expect([
         t('notification.task.waiting_input.title', undefined, lang),
         t('notification.task.waiting_input.body', undefined, lang),
         t('notification.automation.failed.title_many', { count: 3 }, lang),
       ]).toEqual(expected[lang]);
+    }
+  });
+
+  it('localizes every Activity notification status', () => {
+    const statuses = ['task_blocked',
+      'todo_added', 'todo_updated', 'todo_review', 'todo_blocked', 'todo_completed'];
+    for (const { code } of LOCALES) {
+      const table = JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/main/locales', `${code}.json`), 'utf8'));
+      for (const status of statuses) {
+        const key = `notification.activity.${status}.title`;
+        expect(table[key], `${code}: ${status}`).toMatch(/\S/);
+        expect(t(key, undefined, code)).toBe(table[key]);
+      }
     }
   });
 

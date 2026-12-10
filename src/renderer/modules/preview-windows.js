@@ -14,7 +14,7 @@
   }
   function options(opts) {
     const result = {};
-    for (const key of ['cid', 'projectId', 'absPath', 'readOnly', 'fileRevision', 'autoplay', 'startTime', 'duration', 'ended']) {
+    for (const key of ['cid', 'projectId', 'absPath', 'regionReference', 'readOnly', 'fileRevision', 'autoplay', 'startTime', 'duration', 'ended']) {
       const value = opts?.[key];
       if (value != null && (typeof value !== 'number' || Number.isFinite(value))) result[key] = value;
     }
@@ -47,6 +47,23 @@
     let result = { ok: false };
     try {
       if (request.kind === 'gallery') result = await readConversationPreviewImages(request.source.cid, request.before);
+      else if (request.kind === 'open-browser') {
+        // An HTML file previewed from a task opens in that task's browser.
+        const cid = request.source.options?.cid;
+        await setView('conversation', cid);
+        if (currentCid !== cid) throw new Error('conversation_unavailable');
+        result = { ok: await window.WebAssist?.openLocalPage(request.source.path) === true };
+    }
+      else if (request.kind === 'region-source' || request.kind === 'region-submit') {
+        const cid = request.source.options?.cid;
+        await setView('conversation', cid);
+        if (!cid || currentCid !== cid) throw new Error('conversation_unavailable');
+        if (request.kind === 'region-submit') {
+          if (request.regionSource?.conversationId !== cid) throw new Error('source_unavailable');
+          window.RegionQuestions.submitToConversation(request.regionSource, request.revision);
+        }
+        result = { ok: true };
+      }
       else if (request.kind === 'artifact-submit') {
         await setView('conversation', request.source.cid);
         if (currentCid !== request.source.cid) throw new Error('conversation_unavailable');

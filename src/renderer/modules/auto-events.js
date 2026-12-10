@@ -40,7 +40,12 @@ function _autoEventsOpenSubscription() {
       const activeUserId = _autoEventsActiveUserId();
       if (!activeUserId || inner.user_id !== activeUserId) return;
       _autoEventsRetryAttempt = 0;
-      if (inner.type === 'conv_created') {
+      if (inner.type === 'fire_failed') {
+        // Manual feedback belongs to the caller of Run now.
+        if (inner.source === 'scheduled' && inner.error_code === 'attachments_unavailable') {
+          uiToast(t('auto.run_attachments_unavailable'), { variant: 'error' });
+        }
+      } else if (inner.type === 'conv_created') {
         if (typeof loadConversations === 'function') {
           Promise.resolve(loadConversations())
             .catch(() => _autoEventsLog.warn('reload after fire failed'));

@@ -9,8 +9,12 @@ must NOT be treated as them) per the repo's text-processing test rule.
 """
 
 import gzip
+import json
 import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 import zlib
@@ -159,6 +163,175 @@ class RepresentativeLinksTest(unittest.TestCase):
             ["https://example.com/about", "https://example.com/contact"],
         )
         self.assertEqual(representative_internal_links(links, limit=0), [])
+
+    def test_compact_summary_retains_discovered_landing_pages_without_more_fetches(self):
+        import tempfile
+        base = "https://example.com"
+        paths = ["/", "/pricing/", "/compare/", "/use/", "/docs/", "/blog/",
+                 "/security/", "/marketplace/", "/agents/", "/agents/a/", "/agents/b/",
+                 "/agents/c/", "/independent-product/", "/compare/product-a/",
+                 "/use/team-work/", "/use/team-work/#details"]
+        html = "<html><body>" + "".join(
+            '<a href="{}">page</a>'.format(p) for p in paths
+        ) + '<a href="https://other.example/foreign/">foreign</a></body></html>'
+        page = extract_fields(html, base + "/", status=200)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            crawl, "crawl_url", return_value={"site": {}, "pages": [page]},
+        ) as fetch_once:
+            summary = crawl.main([base, "--out", os.path.join(tmp, "crawl.json")])["summary"]
+            fetch_once.assert_called_once()
+            self.assertEqual(summary["representative_internal_links"], [
+                base + p for p in ["/pricing/", "/compare/", "/use/", "/docs/", "/blog/",
+                                     "/security/", "/marketplace/", "/", "/agents/",
+                                     "/agents/a/", "/agents/b/", "/agents/c/"]
+            ])
+            self.assertEqual(set(summary["additional_internal_links"]), {
+                base + "/independent-product/", base + "/compare/product-a/", base + "/use/team-work/",
+            })
+            self.assertEqual(summary["additional_internal_links_omitted"], 0)
+
+    def test_additional_link_summary_has_count_and_encoded_byte_bounds(self):
+        import tempfile
+        base = "https://example.com"
+        for paths in [
+            ["/p/{:03d}".format(i) for i in range(180)],
+            ["/p/{:03d}/".format(i) + "字" * 100 for i in range(180)],
+        ]:
+            html = "<html><body>" + "".join('<a href="{}">x</a>'.format(p) for p in paths) + "</body></html>"
+            page = extract_fields(html, base + "/", status=200)
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                crawl, "crawl_url", return_value={"site": {}, "pages": [page]},
+            ) as fetch_once:
+                summary = crawl.main([base, "--out", os.path.join(tmp, "crawl.json")])["summary"]
+                fetch_once.assert_called_once()
+                links = summary["additional_internal_links"]
+                self.assertLessEqual(len(links), 64)
+                self.assertLessEqual(len(json.dumps(links, ensure_ascii=False).encode("utf-8")), 4096)
+                self.assertGreater(len(links), 0)
+                self.assertEqual(len(links) + summary["additional_internal_links_omitted"], 180 - 12)
+
+
+class SavedLinkLookupTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name)
+        self.crawl_path = self.workspace / ".orkas-seo-audit" / "crawl.json"
+
+    def run_crawl(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(Path(crawl.__file__).resolve()), *args],
+            cwd=self.workspace, capture_output=True, encoding="utf-8", timeout=10,
+        )
+
+    def result(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(process.stderr, "")
+        return json.loads(process.stdout)
+
+    def save_root(self, html):
+        (self.workspace / "root.html").write_text(html, encoding="utf-8")
+        return self.result(self.run_crawl(
+            "--file", "root.html", "--base-url", "https://shop.example/",
+            "--out", ".orkas-seo-audit/crawl.json",
+        ))["summary"]
+
+    def test_recovers_an_omitted_owner_by_anchor_text_without_displacing_navigation(self):
+        order_url = "https://shop.example/help/orders"
+        guide_url = "https://shop.example/z/8431?view=help"
+        html = (
+            '<header><a href="/help/orders">Track your order</a></header>'
+            + "".join(f'<a href="/catalog/{i:03d}">Catalog</a>' for i in range(100))
+            + '<main><a href="/z/8431?view=help">Product resources</a>'
+            '<a href="/z/8431?view=help#device">Read the <strong>Setup Guide</strong></a>'
+            '<a href="https://other.example/guide">Read the Setup Guide</a>'
+            '<p>Warranty extension</p><a href="/warranty"><script>Warranty extension</script>Warranty</a>'
+            '</main>'
+        )
+        summary = self.save_root(html)
+        self.assertIn(order_url, summary["representative_internal_links"])
+        self.assertNotIn(guide_url, summary["additional_internal_links"])
+        self.assertGreater(summary["additional_internal_links_omitted"], 0)
+        saved = self.crawl_path.read_bytes()
+
+        lookup = self.result(self.run_crawl("--find-links", "--term", "setup guide", "--term", "TRACK YOUR ORDER"))
+        self.assertEqual(lookup["evidence"], "discovered")
+        self.assertCountEqual(lookup["matches"], [
+            {"url": order_url, "anchor_text": "Track your order"},
+            {"url": guide_url, "anchor_text": "Read the Setup Guide"},
+        ])
+        self.assertEqual(lookup["matches_omitted"], 0)
+        missing = self.result(self.run_crawl("--find-links", "--term", "Warranty extension"))
+        self.assertEqual(missing["matches"], [])
+        self.assertEqual(missing["matches_omitted"], 0)
+        self.assertEqual(self.crawl_path.read_bytes(), saved)
+
+    def test_old_crawl_can_find_an_encoded_url_without_anchor_text(self):
+        path = "/p/%E9%80%80%E8%B4%A7?region=eu"
+        self.save_root(f'<a href="{path}">Details</a>')
+        saved = json.loads(self.crawl_path.read_text(encoding="utf-8"))
+        saved["data"]["pages"][0].pop("internal_link_labels", None)
+        self.crawl_path.write_text(json.dumps(saved), encoding="utf-8")
+
+        lookup = self.result(self.run_crawl("--find-links", "--term", "退货"))
+        self.assertEqual(lookup["matches"], [{"url": "https://shop.example" + path, "anchor_text": None}])
+
+    def test_bounds_match_count_and_utf8_size_without_splitting_links(self):
+        for tail in ("", "/" + "目录" * 120):
+            with self.subTest(multibyte=bool(tail)):
+                paths = [f"/collection/{i:03d}{tail}" for i in range(40)]
+                self.save_root("".join(f'<a href="{path}">Collection</a>' for path in paths))
+                lookup = self.result(self.run_crawl("--find-links", "--term", "/collection/"))
+                matches = lookup["matches"]
+                observed_urls = {"https://shop.example" + path for path in paths}
+                self.assertGreater(len(matches), 0)
+                self.assertEqual(len(matches) + lookup["matches_omitted"], len(paths))
+                self.assertLessEqual(len(json.dumps(matches, ensure_ascii=False).encode("utf-8")), 4096)
+                self.assertTrue(all(row["url"] in observed_urls for row in matches))
+                if tail:
+                    self.assertLess(len(matches), 16)
+                else:
+                    self.assertEqual(len(matches), 16)
+
+    def test_fails_clearly_for_a_missing_or_invalid_crawl(self):
+        for state in (None, {"ok": True, "data": {"pages": []}}):
+            with self.subTest(state=state):
+                if state is not None:
+                    self.crawl_path.parent.mkdir()
+                    self.crawl_path.write_text(json.dumps(state), encoding="utf-8")
+                process = self.run_crawl("--find-links", "--term", "returns")
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stdout, "")
+                error = json.loads(process.stderr)
+                self.assertIs(error["ok"], False)
+                self.assertIn("crawl", error["error"].lower())
+
+    def test_lookup_rejects_empty_terms_and_cannot_write_an_output(self):
+        self.save_root('<a href="/returns">Returns</a>')
+        original = self.crawl_path.read_bytes()
+        for args, detail in ((["--term", " "], "--term"),
+                             (["--term", "returns", "--out", "overwrite.json"], "output")):
+            with self.subTest(args=args):
+                process = self.run_crawl("--find-links", *args)
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stdout, "")
+                self.assertIn(detail, json.loads(process.stderr)["error"])
+        self.assertEqual(self.crawl_path.read_bytes(), original)
+        self.assertFalse((self.workspace / "overwrite.json").exists())
+
+    def test_does_not_open_a_crawl_that_resolves_outside_the_workspace(self):
+        self.save_root('<a href="/returns">Returns</a>')
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "crawl.json"
+            self.crawl_path.replace(outside)
+            try:
+                self.crawl_path.symlink_to(outside)
+            except OSError as exc:
+                self.skipTest(f"Symlinks are unavailable: {exc.strerror}")
+            process = self.run_crawl("--find-links", "--term", "returns")
+        self.assertEqual(process.returncode, 1)
+        self.assertEqual(process.stdout, "")
+        self.assertIn("workspace", json.loads(process.stderr)["error"].lower())
 
 
 class NoindexTest(unittest.TestCase):
@@ -724,6 +897,34 @@ class AnswerFirstExtractTest(unittest.TestCase):
         # Splits at the first 。 not the latin period.
         self.assertEqual(self._fp(html),
                          "Orkas 是一个本地优先的 AI 智能体平台，数据全部留在设备本地。")
+
+    def test_bypass_link_before_the_masthead_is_not_the_opening(self):
+        # 2026-12-03 linear.app: '<a href="#skip-nav">Skip to content →</a>'
+        # came first and read as a page with no answer up top.
+        answer = ('<p>Linear is a purpose-built tool for planning and building '
+                  'products, made for modern software teams.</p>')
+        html = ('<html><body><a class="skip" href="#skip-nav">Skip to content →</a>'
+                '<div><header><nav><a href="/pricing">Pricing</a></nav></header>'
+                '<main id="skip-nav"><h1>Plan and build</h1>' + answer + '</main></div></body></html>')
+        self.assertEqual(self._fp(html),
+                         "Linear is a purpose-built tool for planning and building products, made for modern software teams.")
+        wrapped = ('<html><body><div><a href="#main">Skip to main content</a></div>'
+                   '<header>Brand</header><main id="main">' + answer + '</main></body></html>')
+        self.assertTrue(self._fp(wrapped).startswith("Linear is a purpose-built tool"))
+
+    def test_in_page_links_after_the_masthead_or_with_prose_still_count(self):
+        # An in-page CTA after the heading is the opening the reader meets.
+        cta = ('<html><body><h1>Widget</h1><a href="#pricing">See pricing</a>'
+               '<p>A much longer explanatory paragraph that only appears after the CTA.</p></body></html>')
+        self.assertEqual(self._fp(cta), "See pricing")
+        # Prose that merely contains an in-page link is prose.
+        inline = ('<html><body><p>Read the <a href="#faq">FAQ</a> for the full answer '
+                  'about plans and limits.</p></body></html>')
+        self.assertEqual(self._fp(inline), "Read the FAQ for the full answer about plans and limits.")
+        # An ordinary link before the masthead is not a bypass link.
+        offsite = ('<html><body><a href="https://status.x.test/">Status page</a>'
+                   '<header>Brand</header><p>The body answer sentence is right here.</p></body></html>')
+        self.assertEqual(self._fp(offsite), "Status page")
 
     def test_empty_body_yields_empty_first_paragraph(self):
         self.assertEqual(self._fp('<html><body></body></html>'), "")

@@ -7,11 +7,15 @@ import { logErrorSummary } from '../../util/log-redact';
 
 const log = createLogger('connectors:local-cli-downloads');
 
-/** Download receipts use the pinned Lark message-resource contract. Other
- * provider actions are left untouched; names alone do not authorize file IO. */
+/** Only reviewed local CLI actions may receive a Host-owned download directory. */
 export function isLarkMessageDownload(name: string, args: Record<string, unknown>): boolean {
   return name === 'execute_write' && typeof args.action === 'string'
     && args.action.trim().split(/[. ]+/).join('.') === 'im.+messages-resources-download';
+}
+
+export function isXeroInvoiceDownload(name: string, args: Record<string, unknown>): boolean {
+  return name === 'execute_read' && typeof args.action === 'string'
+    && args.action.trim().split(/[. ]+/).join('.') === 'invoices.pdf';
 }
 
 export async function receiveLocalCliDownload(
@@ -19,6 +23,7 @@ export async function receiveLocalCliDownload(
   conversationId: string | undefined,
   invoke: (directory: string) => Promise<unknown>,
   assertActive: () => void,
+  expectedPdf = false,
 ): Promise<unknown> {
   if (!conversationId || conversationId.includes('/') || conversationId.includes('\\')
       || conversationId.includes('\0') || conversationId === '.' || conversationId === '..') {
@@ -51,6 +56,14 @@ export async function receiveLocalCliDownload(
     });
     if (!stat.isFile() || stat.nlink !== 1 || stat.size !== data.size_bytes) {
       throw new Error('The downloaded file could not be verified.');
+    }
+    if (expectedPdf) {
+      if (data.content_type !== 'application/pdf') throw new Error('The download did not return a PDF receipt.');
+      const file = await fs.open(sourcePath, 'r');
+      const prefix = Buffer.alloc(5);
+      try { await file.read(prefix, 0, prefix.length, 0); }
+      finally { await file.close(); }
+      if (prefix.toString('ascii') !== '%PDF-') throw new Error('The downloaded file is not a valid PDF.');
     }
     assertActive();
     // Reuse attachment locking, size/type limits, project layout, atomic

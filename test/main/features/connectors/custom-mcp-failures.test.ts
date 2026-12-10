@@ -9,7 +9,7 @@ import { captureMainLogWorkers } from '../../../helpers/capture-main-log-workers
 // Exercise the real registry -> manager -> McpConnection -> SDK -> loopback
 // boundary. Peer receipts and actual effects prove remote execution and no replay.
 type Fault = 'none' | 'initialize-auth' | 'initialize-forbidden' | 'initialize-rate-limit' | 'initialize-upstream' | 'initialize-deadline' | 'initialize-timeout' | 'initialize-other-server' | 'legacy-auth' | 'list-auth' | 'call-auth' | 'initialize-reset' | 'list-reset'
-  | 'call-business' | 'call-reset-after-effect' | 'call-malformed';
+  | 'call-business' | 'call-invalid-params' | 'call-reset-after-effect' | 'call-malformed';
 const UID = 'u-custom-mcp-failure';
 let fault: Fault;
 let requests: string[];
@@ -65,6 +65,11 @@ beforeEach(async () => {
       tools: [{ name: 'write_fixture', inputSchema: { type: 'object', properties: {} } }],
     };
     else if (message.method === 'tools/call') {
+      if (fault === 'call-invalid-params') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Invalid parameters: private-peer-response' } }));
+        return;
+      }
       if (fault === 'call-business') result = {
         isError: true, content: [{ type: 'text', text: 'Fixture operation rejected' }],
       };

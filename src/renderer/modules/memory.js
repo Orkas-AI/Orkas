@@ -1,20 +1,20 @@
 // Memory detail page + import/export flows.
 //
 // A view over the main-process `features/memory.ts` (channels in
-// `ipc/memory.ts`): cross-session memory surfaced in Settings. This page shows
-// user profile (USER.md, scope "user") and global shared notes (MEMORY.md,
-// scope "shared"). Per-agent memory still exists for agent detail/runtime, but
-// is intentionally not shown here.
+// `ipc/memory.ts`): cross-session memory surfaced in Settings. The
+// page shows "about you" entries (newest first, with author and edit time)
+// and each existing Agent's experience and earlier notes.
 //
-// Char limits live in the backend and travel in each list response's
-// `usage.limit` — never hardcoded here. Stored entries are plain text.
+// Limits live in the backend and travel in each list response
+// (`entryCharLimit`, `usage`) — never hardcoded here. Entries are plain text.
 
-const _MEM_LIMIT_WARN = 0.85; // usage bar turns warn above this fraction
 const _MEM_IPC_CHANNELS = new Set([
   'memory.list',
   'memory.add',
   'memory.replace',
   'memory.remove',
+  'memory.experience.list',
+  'memory.experience.clear',
   'memory.exportInfo',
   'memory.reveal',
   'memory.importParse',
@@ -23,13 +23,15 @@ const _memLog = (typeof createLogger === 'function')
   ? createLogger('memory')
   : { info() {}, warn() {} };
 
-// Ordered scope descriptors for the current render:
-//   { key, kind:'user'|'shared', title, sub, icon }
-let _memScopes = [];
-// Last list result per scope-key: { entries:[], usage:{current,limit}, path }.
+// Last list result per scope-key: { entries, items, usage, entryCharLimit }.
 let _memData = {};
+// Each Agent's experience: [{ agentId, name, content, legacy:[text] }].
+let _memExperience = [];
+let _memExperienceFailed = false;
+let _memActiveTab = 'about';
+let _memContentObserver;
 // Inline editor state: at most one entry editable at a time.
-//   { target /* scope-key */, mode:'edit'|'add', oldText? } — null when closed.
+//   { target /* scope-key */, mode:'edit'|'add', id?, oldText? } — null when closed.
 let _memEditor = null;
 
 function _memIc(name, className) {
@@ -48,8 +50,9 @@ function _memLogSafe(level, message, data) {
   } catch (_) { /* diagnostics must not alter the operation result */ }
 }
 
-function _memTarget(target) {
-  return target === 'user' ? 'user' : 'shared';
+// The page edits only "about you"; the old shared facts are part of it.
+function _memTarget(_target) {
+  return 'user';
 }
 
 function _memChannel(channel) {
@@ -141,34 +144,27 @@ async function _memInvoke(channel, payload) {
 
 // ── Scope plumbing ───────────────────────────────────────────────────────────
 
-// A scope-key ('user' | 'shared') → the IPC payload the backend expects.
-// 'memory' (legacy) is accepted as 'shared'.
-function _memParseScope(key) {
-  if (_memTarget(key) === 'user') return { target: 'user' };
-  return { target: 'shared' }; // 'shared' | 'memory' | default
+// A scope-key → the IPC payload the backend expects. The page has one store.
+function _memParseScope(_key) {
+  return { target: 'user' };
 }
 
 function _memScopePayload(key, extra) {
   return Object.assign({}, _memParseScope(key), extra || {});
 }
 
+const _MEM_EMPTY_DATA = { entries: [], items: [], usage: { current: 0, limit: 0 }, entryCharLimit: 0 };
+
 // ── Data load ──────────────────────────────────────────────────────────────
 
 async function _memLoad() {
-  _memScopes = [
-    { key: 'user', kind: 'user', title: t('memory.section_user'), sub: t('memory.section_user_sub'), icon: 'users' },
-    { key: 'shared', kind: 'shared', title: t('memory.section_shared'), sub: t('memory.section_shared_sub'), icon: 'sparkles' },
-  ];
-
-  const results = await Promise.all(_memScopes.map((s) => _memInvoke(
-    'memory.list',
-    _memParseScope(s.key),
-  )));
-  _memData = {};
-  _memScopes.forEach((s, i) => {
-    const r = results[i];
-    _memData[s.key] = (r && r.ok) ? r : { entries: [], usage: { current: 0, limit: 0 }, path: '' };
-  });
+  const [listRes, experienceRes] = await Promise.all([
+    _memInvoke('memory.list', _memParseScope('user')),
+    _memInvoke('memory.experience.list', {}),
+  ]);
+  _memData = { user: (listRes && listRes.ok) ? listRes : _MEM_EMPTY_DATA };
+  _memExperienceFailed = !(experienceRes.ok && Array.isArray(experienceRes.agents));
+  _memExperience = _memExperienceFailed ? [] : experienceRes.agents;
 }
 
 async function _memReveal(target) {
@@ -188,15 +184,19 @@ async function renderMemoryPage() {
   _memRenderInto(host);
 }
 
-function _memRenderInto(host) {
-  let total = 0;
-  _memScopes.forEach((s) => { total += ((_memData[s.key] && _memData[s.key].entries) || []).length; });
+function _memItems(data) {
+  if (Array.isArray(data.items) && data.items.length) return data.items;
+  return (data.entries || []).map((text) => ({ id: '', text, updatedAt: 0 }));
+}
 
-  const sections = [];
-  _memScopes.forEach((s) => {
-    const data = _memData[s.key] || { entries: [], usage: { current: 0, limit: 0 } };
-    sections.push(_memRenderSection(s, data));
-  });
+function _memRenderInto(host) {
+  const data = _memData.user || _MEM_EMPTY_DATA;
+  const total = _memItems(data).length;
+  const experience = t('memory.section_experience');
+  const renderTab = (tab, label, count = '') => {
+    const selected = _memActiveTab === tab;
+    return `<button type="button" class="memory-view-tab" role="tab" id="memory-tab-${tab}" data-mem-tab="${tab}" aria-controls="memory-panel-${tab}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}">${escapeHtml(label)}${count}</button>`;
+  };
 
   host.innerHTML = `
     <div class="memory-detail-header">
@@ -218,7 +218,16 @@ function _memRenderInto(host) {
 
     <div class="memory-scroll o-scroll">
       <div class="memory-col">
-        ${sections.join('')}
+        <div class="memory-tabs" role="tablist" aria-label="${escapeHtml(t('memory.title'))}">
+          ${renderTab('about', t('memory.section_about'), `<span class="memory-tab-count" aria-hidden="true">${total}</span>`)}
+          ${renderTab('experience', experience)}
+        </div>
+        <section id="memory-panel-about" role="tabpanel" aria-labelledby="memory-tab-about" data-mem-panel="about" ${_memActiveTab === 'about' ? '' : 'hidden'}>
+          ${_memRenderAbout(data)}
+        </section>
+        <section id="memory-panel-experience" role="tabpanel" aria-labelledby="memory-tab-experience" tabindex="0" data-mem-panel="experience" ${_memActiveTab === 'experience' ? '' : 'hidden'}>
+          ${_memRenderExperience()}
+        </section>
       </div>
     </div>
   `;
@@ -227,77 +236,122 @@ function _memRenderInto(host) {
   _memBindPage(host);
 }
 
-function _memRenderSection(scope, data) {
-  const target = scope.key;
-  const entries = data.entries || [];
+function _memAuthorLabel(author) {
+  if (author === 'commander') return t('chat.recipient_commander');
+  return t(`memory.author_${author}`);
+}
+
+function _memMetaLine(item) {
+  const when = item.updatedAt ? formatTime(new Date(item.updatedAt).toISOString()) : '';
+  const parts = [item.author ? _memAuthorLabel(item.author) : '', when].filter(Boolean);
+  return parts.length ? `<span class="memory-entry-meta muted">${escapeHtml(parts.join(' · '))}</span>` : '';
+}
+
+// Keep the reading area above a single row of actions in both states.
+function _memRenderContent(text, key, meta, actions) {
+  const id = `memory-content-${escapeHtml(key)}`;
+  return `
+    <div class="memory-note">
+      <div class="memory-entry-content" id="${id}"><div class="memory-entry-text">${escapeHtml(text)}</div></div>
+      <div class="memory-entry-foot">
+        <button type="button" class="settings-link-btn memory-entry-toggle" data-mem-disclosure="${escapeHtml(key)}" aria-expanded="false" aria-controls="${id}" hidden>
+          <span class="memory-expand-label">${escapeHtml(t('memory.expand_content'))}</span>
+          <span class="memory-collapse-label">${escapeHtml(t('memory.collapse_content'))}</span>
+          ${_memIc('chevron-down')}
+        </button>
+        ${meta}
+        <span class="memory-flex"></span>
+        ${actions}
+      </div>
+    </div>
+  `;
+}
+
+function _memRenderAbout(data) {
+  const target = 'user';
+  const items = _memItems(data);
   const usage = data.usage || { current: 0, limit: 0 };
-  const fileName = scope.kind === 'user' ? 'USER.md' : 'MEMORY.md';
   const rows = [];
 
   // "Add" inline editor at the top of the section when adding here.
   if (_memEditor && _memEditor.target === target && _memEditor.mode === 'add') {
     rows.push(_memRenderEditor(target, ''));
   }
-  entries.forEach((text, idx) => {
+  items.forEach((item, idx) => {
     const editing = _memEditor && _memEditor.target === target
-      && _memEditor.mode === 'edit' && _memEditor.oldText === text;
-    rows.push(editing ? _memRenderEditor(target, text) : _memRenderEntry(target, text, idx));
+      && _memEditor.mode === 'edit' && _memEditor.oldText === item.text;
+    rows.push(editing ? _memRenderEditor(target, item.text) : _memRenderEntry(target, item, idx));
   });
-  if (!entries.length && !(rows.length)) {
+  if (!rows.length) {
     rows.push(`<div class="memory-empty muted">${escapeHtml(t('memory.section_empty'))}</div>`);
   }
-
   return `
     <div class="memory-section">
       <div class="memory-section-head">
-        <span class="memory-section-icon">${_memIc(scope.icon)}</span>
-        <h2 class="memory-section-title">${escapeHtml(scope.title)}</h2>
-        <span class="memory-section-file">${escapeHtml(fileName)} · ${t('memory.count', { n: entries.length })}</span>
-        <span class="memory-flex"></span>
-        ${_memRenderUsage(usage)}
-        <button type="button" class="memory-icon-btn" data-mem-action="add" data-mem-target="${escapeHtml(target)}" title="${escapeHtml(t('memory.add_entry'))}">${_memIc('plus')}</button>
+        <p class="memory-section-sub">${escapeHtml(t('memory.section_about_sub'))}</p>
+        <button type="button" class="btn btn-sm" data-mem-action="add" data-mem-target="${escapeHtml(target)}">${_memIc('plus')}${escapeHtml(t('memory.add_entry'))}</button>
       </div>
-      <p class="memory-section-sub">${escapeHtml(scope.sub)}</p>
       ${usage.full ? `<p class="memory-section-sub is-warn" role="status">${escapeHtml(t('memory.full_notice'))}</p>` : ''}
-      ${rows.join('')}
+      <div class="settings-sheet memory-list">${rows.join('')}</div>
     </div>
   `;
 }
 
-function _memRenderUsage(usage) {
-  const limit = usage.limit || 0;
-  const current = usage.current || 0;
-  const pct = limit > 0 ? Math.min(100, Math.round((100 * current) / limit)) : 0;
-  const warn = !!usage.full || (limit > 0 && current / limit > _MEM_LIMIT_WARN);
+function _memRenderEntry(target, item, idx) {
+  const actions = `
+    <button data-action-tooltip type="button" class="memory-icon-btn" data-mem-action="edit" data-mem-target="${escapeHtml(target)}" data-mem-idx="${idx}" aria-label="${escapeHtml(t('memory.edit'))}">${_memIc('edit-pencil')}</button>
+    <button data-action-tooltip type="button" class="memory-icon-btn is-muted" data-mem-action="delete" data-mem-target="${escapeHtml(target)}" data-mem-idx="${idx}" aria-label="${escapeHtml(t('memory.delete'))}">${_memIc('trash')}</button>
+  `;
   return `
-    <span class="memory-usage${warn ? ' is-warn' : ''}">
-      <span class="memory-usage-track"><span class="memory-usage-fill" style="width:${pct}%"></span></span>
-      <span class="memory-usage-text">${current} / ${limit}</span>
-    </span>
+    <article class="memory-entry">
+      ${_memRenderContent(item.text, `about-${item.id || idx}`, _memMetaLine(item), actions)}
+    </article>
   `;
 }
 
-function _memRenderEntry(target, text, idx) {
+// Each existing Agent gets one row, including its earlier per-Agent notes.
+function _memRenderExperience() {
+  const rows = _memExperience.map((row, agentIdx) => {
+    const name = row.agentId === 'commander' ? t('chat.recipient_commander') : (row.name || row.agentId);
+    const clear = `<button type="button" class="btn btn-sm" data-mem-action="clear-experience" data-mem-agent-idx="${agentIdx}">${escapeHtml(t('memory.experience_clear'))}</button>`;
+    const legacy = (row.legacy || []).map((text, idx) => {
+      const meta = `<span class="memory-entry-meta muted">${escapeHtml(t('memory.legacy_label'))}</span>`;
+      const remove = `<button data-action-tooltip type="button" class="memory-icon-btn is-muted" data-mem-action="delete-legacy" data-mem-agent-idx="${agentIdx}" data-mem-idx="${idx}" aria-label="${escapeHtml(t('memory.delete'))}">${_memIc('trash')}</button>`;
+      return `
+        <div class="memory-experience-legacy">
+          ${_memRenderContent(text, `legacy-${row.agentId}-${idx}`, meta, remove)}
+        </div>
+      `;
+    }).join('');
+    return `
+      <article class="memory-entry">
+        <h2 class="memory-entry-name">${escapeHtml(name)}</h2>
+        ${row.content ? _memRenderContent(row.content, `experience-${row.agentId}`, '', clear) : ''}
+        ${legacy}
+      </article>
+    `;
+  });
+  if (!rows.length) {
+    rows.push(`<div class="memory-empty muted">${escapeHtml(t(_memExperienceFailed ? 'memory.error_generic' : 'memory.section_empty'))}</div>`);
+  }
   return `
-    <div class="memory-entry">
-      <div class="memory-entry-text">${escapeHtml(text)}</div>
-      <div class="memory-entry-foot">
-        <span class="memory-flex"></span>
-        <button type="button" class="memory-icon-btn" data-mem-action="edit" data-mem-target="${escapeHtml(target)}" data-mem-idx="${idx}" title="${escapeHtml(t('memory.edit'))}">${_memIc('edit-pencil')}</button>
-        <button type="button" class="memory-icon-btn is-muted" data-mem-action="delete" data-mem-target="${escapeHtml(target)}" data-mem-idx="${idx}" title="${escapeHtml(t('memory.delete'))}">${_memIc('x')}</button>
+    <div class="memory-section">
+      <div class="memory-section-head">
+        <p class="memory-section-sub">${escapeHtml(t('memory.section_experience_sub'))}</p>
       </div>
+      <div class="settings-sheet memory-list">${rows.join('')}</div>
     </div>
   `;
 }
 
 function _memRenderEditor(target, text) {
-  const usage = (_memData[target] && _memData[target].usage) || { current: 0, limit: 0 };
+  const limit = (_memData[target] && _memData[target].entryCharLimit) || 0;
   return `
     <div class="memory-entry is-editing" data-mem-editor="${escapeHtml(target)}">
       <textarea class="memory-entry-textarea" rows="3">${escapeHtml(text)}</textarea>
       <div class="memory-entry-foot">
         <span class="memory-entry-charcount" data-mem-charcount>${(text || '').length}</span>
-        <span class="memory-entry-charlimit muted"> / ${usage.limit || 0}</span>
+        <span class="memory-entry-charlimit muted"> / ${limit}</span>
         <span class="memory-flex"></span>
         <button type="button" class="btn btn-sm" data-mem-action="cancel-edit">${escapeHtml(t('memory.cancel'))}</button>
         <button type="button" class="btn btn-sm btn-primary" data-mem-action="save-edit" data-mem-target="${escapeHtml(target)}">${escapeHtml(t('memory.save'))}</button>
@@ -311,6 +365,51 @@ function _memRenderEditor(target, text) {
 function _memBindPage(host) {
   host.querySelectorAll('[data-mem-action]').forEach((el) => {
     el.addEventListener('click', _memOnPageAction);
+  });
+  host.querySelectorAll('[data-mem-disclosure]').forEach((button) => {
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+    });
+  });
+  // Observe the full text inside the preview so wrapping can change while it is clipped.
+  _memContentObserver ??= new ResizeObserver((entries) => {
+    const visible = entries.find(({ contentRect }) => contentRect.width > 0);
+    if (!visible) return;
+    const style = getComputedStyle(visible.target);
+    const lineHeight = parseFloat(style.lineHeight);
+    const previewLines = Number(style.getPropertyValue('--memory-preview-lines'));
+    for (const { target, contentRect } of entries) {
+      if (contentRect.width === 0) continue;
+      const button = target.closest('.memory-note').querySelector('[data-mem-disclosure]');
+      const hidden = Math.round(contentRect.height / lineHeight) <= previewLines;
+      if (button.hidden !== hidden) button.hidden = hidden;
+    }
+  });
+  _memContentObserver.disconnect();
+  host.querySelectorAll('.memory-entry-text').forEach((text) => _memContentObserver.observe(text));
+  const tabs = Array.from(host.querySelectorAll('[data-mem-tab]'));
+  const activate = (tab) => {
+    _memActiveTab = tab.dataset.memTab;
+    for (const button of tabs) {
+      const selected = button === tab;
+      button.setAttribute('aria-selected', String(selected));
+      button.tabIndex = selected ? 0 : -1;
+    }
+    host.querySelectorAll('[data-mem-panel]').forEach((panel) => { panel.hidden = panel.dataset.memPanel !== _memActiveTab; });
+    host.querySelector('.memory-scroll').scrollTop = 0;
+  };
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(tab));
+    tab.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? tabs[0]
+        : event.key === 'End' ? tabs.at(-1)
+          : tabs[(index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+      activate(next);
+      next.focus();
+    });
   });
   // Live char count + limit guard on the open editor.
   const ta = host.querySelector('.memory-entry-textarea');
@@ -330,24 +429,19 @@ function _memBindPage(host) {
     sync();
     // preventScroll: the editor is already in view (scroll is preserved across
     // the rerender) — focusing must not yank the page to the textarea.
-    try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+    if (_memActiveTab === 'about') {
+      try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+    }
     // place caret at end
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (_) { /* noop */ }
   }
 }
 
-// Soft pre-check mirroring saveEntries' tail-drop: would this op push the
-// section over its limit? Uses backend-reported usage (no hardcoded limit /
-// separator); the separator delta on add is ignored — backend is authoritative
-// and truncates anyway, this only drives the disabled-save affordance.
+// Soft pre-check: is the entry longer than one entry may be? The backend is
+// authoritative; this only drives the disabled-save affordance.
 function _memWouldOverflow(target, newText) {
-  const data = _memData[target];
-  if (!data || !data.usage || !data.usage.limit) return false;
-  const limit = data.usage.limit;
-  const current = data.usage.current || 0;
-  const oldLen = (_memEditor && _memEditor.mode === 'edit') ? (_memEditor.oldText || '').length : 0;
-  const projected = current - oldLen + (newText || '').length;
-  return projected > limit;
+  const limit = (_memData[target] && _memData[target].entryCharLimit) || 0;
+  return limit > 0 && (newText || '').trim().length > limit;
 }
 
 async function _memOnPageAction(e) {
@@ -355,6 +449,7 @@ async function _memOnPageAction(e) {
   const action = el.getAttribute('data-mem-action');
   const target = el.getAttribute('data-mem-target');
   const idx = el.getAttribute('data-mem-idx');
+  const items = _memItems(_memData[target] || _MEM_EMPTY_DATA);
 
   switch (action) {
     case 'back':
@@ -371,9 +466,9 @@ async function _memOnPageAction(e) {
       _memRerender();
       return;
     case 'edit': {
-      const text = ((_memData[target] && _memData[target].entries) || [])[Number(idx)];
-      if (text === undefined) return;
-      _memEditor = { target, mode: 'edit', oldText: text };
+      const item = items[Number(idx)];
+      if (!item) return;
+      _memEditor = { target, mode: 'edit', id: item.id, oldText: item.text };
       _memRerender();
       return;
     }
@@ -385,9 +480,20 @@ async function _memOnPageAction(e) {
       await _memSaveEditor(target);
       return;
     case 'delete': {
-      const text = ((_memData[target] && _memData[target].entries) || [])[Number(idx)];
-      if (text === undefined) return;
-      await _memDelete(target, text);
+      const item = items[Number(idx)];
+      if (!item) return;
+      await _memDelete(target, item);
+      return;
+    }
+    case 'clear-experience': {
+      const row = _memExperience[Number(el.getAttribute('data-mem-agent-idx'))];
+      if (row) await _memClearExperience(row);
+      return;
+    }
+    case 'delete-legacy': {
+      const row = _memExperience[Number(el.getAttribute('data-mem-agent-idx'))];
+      const text = row && (row.legacy || [])[Number(idx)];
+      if (row && text) await _memDeleteLegacy(row, text);
       return;
     }
     default:
@@ -402,9 +508,19 @@ function _memRerender() {
   // saving / deleting an entry snaps the page back to the top.
   const prev = host.querySelector('.memory-scroll');
   const scrollTop = prev ? prev.scrollTop : 0;
+  const expanded = new Set(Array.from(host.querySelectorAll('[data-mem-disclosure][aria-expanded="true"]'), (el) => el.dataset.memDisclosure));
   _memRenderInto(host);
+  host.querySelectorAll('[data-mem-disclosure]').forEach((el) => {
+    if (expanded.has(el.dataset.memDisclosure)) el.setAttribute('aria-expanded', 'true');
+  });
   const next = host.querySelector('.memory-scroll');
   if (next) next.scrollTop = scrollTop;
+}
+
+// Reload the page data after a change, keeping the scroll position.
+async function _memReloadAndRerender() {
+  await _memLoad();
+  _memRerender();
 }
 
 async function _memSaveEditor(target) {
@@ -415,34 +531,52 @@ async function _memSaveEditor(target) {
   const content = ta.value.trim();
   if (!content) return;
   const isEdit = _memEditor && _memEditor.mode === 'edit';
+  const selector = isEdit ? (_memEditor.id ? { id: _memEditor.id } : { oldText: _memEditor.oldText }) : {};
   const res = isEdit
-    ? await _memInvoke('memory.replace', _memScopePayload(safeTarget, { oldText: _memEditor.oldText, content }))
+    ? await _memInvoke('memory.replace', _memScopePayload(safeTarget, { ...selector, content }))
     : await _memInvoke('memory.add', _memScopePayload(safeTarget, { content }));
   if (!res.ok) {
     _memToast(_memErrorToText(res.error), 'error');
     return;
   }
   _memEditor = null;
-  // Refresh just this scope from the op result (it already carries entries+usage).
-  const prev = _memData[safeTarget] || {};
-  _memData[safeTarget] = { entries: res.entries || [], usage: res.usage || prev.usage, path: prev.path };
-  _memRerender();
+  await _memReloadAndRerender();
 }
 
-async function _memDelete(target, text) {
+async function _memDelete(target, item) {
   const safeTarget = _memTarget(target);
   const ok = (typeof uiConfirm === 'function')
     ? await uiConfirm({ message: t('memory.delete_confirm'), okLabel: t('memory.delete'), cancelLabel: t('memory.cancel') })
     : true;
   if (!ok) return;
-  const res = await _memInvoke('memory.remove', _memScopePayload(safeTarget, { oldText: text }));
+  const selector = item.id ? { id: item.id } : { oldText: item.text };
+  const res = await _memInvoke('memory.remove', _memScopePayload(safeTarget, selector));
   if (!res.ok) {
     _memToast(_memErrorToText(res.error), 'error');
     return;
   }
-  const prev = _memData[safeTarget] || {};
-  _memData[safeTarget] = { entries: res.entries || [], usage: res.usage || prev.usage, path: prev.path };
-  _memRerender();
+  await _memReloadAndRerender();
+}
+
+async function _memClearExperience(row) {
+  const name = row.agentId === 'commander' ? t('chat.recipient_commander') : (row.name || row.agentId);
+  const ok = (typeof uiConfirmDanger === 'function')
+    ? await uiConfirmDanger({ message: t('memory.experience_clear_confirm', { name }), dangerLabel: t('memory.experience_clear'), cancelLabel: t('memory.cancel') })
+    : false;
+  if (!ok) return;
+  const res = await _memInvoke('memory.experience.clear', { agentId: row.agentId });
+  if (!res.ok) { _memToast(t('memory.error_generic'), 'error'); return; }
+  await _memReloadAndRerender();
+}
+
+async function _memDeleteLegacy(row, text) {
+  const ok = (typeof uiConfirm === 'function')
+    ? await uiConfirm({ message: t('memory.delete_confirm'), okLabel: t('memory.delete'), cancelLabel: t('memory.cancel') })
+    : true;
+  if (!ok) return;
+  const res = await _memInvoke('memory.remove', { target: 'agent', agentId: row.agentId, oldText: text });
+  if (!res.ok) { _memToast(_memErrorToText(res.error), 'error'); return; }
+  await _memReloadAndRerender();
 }
 
 // Map the backend's English `{ok:false, error}` to a localized toast.
@@ -495,14 +629,14 @@ function _memModalHeader(title, step, sub) {
         </div>
         ${sub ? `<p class="memory-modal-sub">${escapeHtml(sub)}</p>` : ''}
       </div>
-      <button type="button" class="modal-close-btn" data-mem-action="modal-close" title="${escapeHtml(t('common.close'))}" aria-label="${escapeHtml(t('common.close'))}">${_memIc('x', 'modal-close-icon')}</button>
+      <button data-action-tooltip type="button" class="modal-close-btn" data-mem-action="modal-close" aria-label="${escapeHtml(t('common.close'))}">${_memIc('x', 'modal-close-icon')}</button>
     </div>
   `;
 }
 
-// ── Import flow (user + shared only; per-agent seeding is done inline) ─────────
+// ── Import flow (into "about you"; per-agent seeding is done inline) ──────────
 
-let _memImportItems = []; // [{ text, target:'user'|'shared', kind, threat, keep }]
+let _memImportItems = []; // [{ text, target:'user', kind, threat, keep }]
 
 function _memOpenImport(mode) {
   const host = _memOpenModal(560, `
@@ -585,11 +719,11 @@ async function _memDoParse(text) {
     return;
   }
   if (!res.items.length) { _memToast(t('memory.import_empty'), 'warning'); return; }
-  // Flagged items default to unchecked; clean ones checked. The backend
-  // classifier emits 'memory'|'user' — normalize 'memory' → 'shared'.
+  // Flagged items default to unchecked; clean ones checked. Every item goes
+  // to "about you" (the classifier's user/shared split no longer applies).
   _memImportItems = res.items.map((it) => ({
     ...it,
-    target: it.target === 'user' ? 'user' : 'shared',
+    target: 'user',
     keep: !it.threat,
   }));
   _memOpenImportReview();
@@ -627,14 +761,10 @@ function _memRenderImportRow(it, i) {
   const threatLabel = it.threat ? t('memory.threat_' + it.threat.replace(/-/g, '_')) : '';
   return `
     <div class="memory-import-row${it.keep ? '' : ' is-off'}${it.threat ? ' is-threat' : ''}" data-mem-row="${i}">
-      <button type="button" class="memory-check${it.keep ? ' is-on' : ''}" data-mem-action="toggle-keep" data-mem-row="${i}" aria-pressed="${it.keep}">${it.keep ? _memIc('check') : ''}</button>
+      <button data-action-tooltip type="button" class="memory-check${it.keep ? ' is-on' : ''}" data-mem-action="toggle-keep" data-mem-row="${i}" aria-pressed="${it.keep}" data-i18n-aria-label="memory.include_entry" aria-label="${escapeHtml(t('memory.include_entry'))}">${it.keep ? _memIc('check') : ''}</button>
       <div class="memory-import-row-body">
         <div class="memory-import-row-text">${escapeHtml(it.text)}</div>
         <div class="memory-import-row-meta">
-          <div class="memory-seg" role="group">
-            <button type="button" class="memory-seg-opt${it.target === 'user' ? ' is-active' : ''}" data-mem-action="set-target" data-mem-row="${i}" data-mem-target="user">${escapeHtml(t('memory.kind_group_user'))}</button>
-            <button type="button" class="memory-seg-opt${it.target === 'shared' ? ' is-active' : ''}" data-mem-action="set-target" data-mem-row="${i}" data-mem-target="shared">${escapeHtml(t('memory.kind_group_shared'))}</button>
-          </div>
           ${kindLabel ? `<span class="memory-kind-pill">${escapeHtml(kindLabel)}</span>` : ''}
           ${threatLabel ? `<span class="memory-threat-pill">${escapeHtml(threatLabel)}</span>` : ''}
         </div>
@@ -651,13 +781,6 @@ function _memBindImportReview(host) {
       _memOpenImportReview(); // re-render keeps state simple
     });
   });
-  host.querySelectorAll('[data-mem-action="set-target"]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const i = Number(btn.getAttribute('data-mem-row'));
-      _memImportItems[i].target = btn.getAttribute('data-mem-target');
-      _memOpenImportReview();
-    });
-  });
   host.querySelectorAll('[data-mem-action="modal-close"]').forEach((b) => b.addEventListener('click', _memCloseModal));
   host.querySelector('#memory-review-back').addEventListener('click', () => {
     _memOpenImport('paste');
@@ -669,11 +792,9 @@ function _memBindImportReview(host) {
 
 function _memUpdateMergeSummary(host) {
   const kept = _memImportItems.filter((it) => it.keep);
-  const nUser = kept.filter((it) => it.target === 'user').length;
-  const nShared = kept.filter((it) => it.target === 'shared').length;
   const summary = host.querySelector('#memory-merge-summary');
   const label = host.querySelector('#memory-merge-label');
-  if (summary) summary.textContent = t('memory.merge_summary', { user: nUser, memory: nShared });
+  if (summary) summary.textContent = t('memory.count', { n: kept.length });
   if (label) label.textContent = ' ' + t('memory.merge_action', { n: kept.length });
   const mergeBtn = host.querySelector('#memory-review-merge');
   if (mergeBtn) mergeBtn.disabled = kept.length === 0;
@@ -685,12 +806,9 @@ async function _memDoMerge() {
   let added = 0;
   let failed = 0;
   for (const it of kept) {
-    // it.target is 'user' | 'shared' (a scope-key the backend accepts directly).
     const res = await _memInvoke('memory.add', _memScopePayload(_memTarget(it.target), { content: it.text }));
     if (res.ok) added++;
-    else {
-      failed++;
-    }
+    else failed++;
   }
   _memCloseModal();
   if (added) _memToast(t('memory.merge_done', { n: added }), 'success');
@@ -728,8 +846,7 @@ async function _memOpenExport() {
   const host = _memOpenModal(460, `
     ${_memModalHeader(t('memory.export_title'), '', t('memory.export_sub'))}
     <div class="memory-modal-body memory-export-body">
-      ${row('user', files.user, t('memory.section_user'), t('memory.kind_group_user'))}
-      ${row('shared', files.shared, t('memory.section_shared'), t('memory.kind_group_shared'))}
+      ${row('user', files.user, t('memory.section_about'), '')}
     </div>
   `);
 

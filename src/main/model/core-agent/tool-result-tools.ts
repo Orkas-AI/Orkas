@@ -20,7 +20,10 @@ import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
 import { createLogger } from '../../logger';
 import { fileEditLock } from '../../util/locks';
 import { sha256OfFileStream } from '../../util/sha256';
-import { DEFAULT_INLINE_RESULT_TOKENS, withRetrievalBudget, estimateToolResultTokens } from '../../util/tool-result-cap';
+import {
+  DEFAULT_INLINE_RESULT_TOKENS, TOOL_RESULT_IMAGE_CAPACITY_ERROR,
+  withRetrievalBudget, estimateToolResultTokens, readPersistedToolImages, toolResultImagesFit,
+} from '../../util/tool-result-cap';
 import {
   TOOL_RESULT_QUERY_MAX_INPUT_BYTES,
   TOOL_RESULT_QUERY_TOO_LARGE_MESSAGE,
@@ -218,12 +221,12 @@ class PersistedToolResultQueryWorker {
 
 export function createToolResultTools(opts: ToolResultToolsOpts): AgentTool[] {
   const tool = createToolResultTool(opts);
-  return [{ ...tool, execute: (input, ctx) => opts.isProgrammaticToolCallContext(ctx)
+  return [{ ...tool, execute: (input, ctx) => input.action === 'read_image' || opts.isProgrammaticToolCallContext(ctx)
     ? tool.execute(input, ctx)
     : withRetrievalBudget(ctx, (child) => tool.execute(input, child)) }];
 }
 
-type ToolResultAction = 'search' | 'query' | 'read' | 'materialize';
+type ToolResultAction = 'search' | 'query' | 'read' | 'read_image' | 'materialize';
 
 const TOOL_RESULT_ACTION_REQUEST_FIELDS: Readonly<Record<ToolResultAction, ReadonlySet<string>>> = {
   search: new Set(['ref', 'query']),
@@ -232,6 +235,7 @@ const TOOL_RESULT_ACTION_REQUEST_FIELDS: Readonly<Record<ToolResultAction, Reado
     'order', 'limit', 'match', 'count_unit',
   ]),
   read: new Set(['ref', 'cursor', 'max_tokens']),
+  read_image: new Set(['ref', 'image_index']),
   materialize: new Set(['ref']),
 };
 
@@ -244,7 +248,7 @@ function toolResultActionRequestError(
   for (let index = 0; index < requests.length; index++) {
     const item = requests[index];
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const ignored = action === 'read' ? ['query'] : ['cursor', 'max_tokens'];
+    const ignored = action === 'read' ? ['query'] : action === 'read_image' ? [] : ['cursor', 'max_tokens'];
     const unexpected = Object.keys(item).filter((key) => !allowed.has(key) && !ignored.includes(key)).sort();
     if (!unexpected.length) continue;
     return { content: parameterErrorContent(
@@ -282,7 +286,7 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
     filters: {
       type: 'array',
       maxItems: 8,
-      description: 'Structured predicates combined with AND.',
+      description: 'AND-combined predicates for this request only. Repeat shared filters in each applicable request; omit to match all records.',
       items: {
         type: 'object',
         additionalProperties: false,
@@ -329,6 +333,7 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
         description: 'Unstructured-text count only.',
       },
       cursor: { type: 'integer', minimum: 0, description: 'Required for read: exact character cursor. Do not prefetch sequential chunks.' },
+      image_index: { type: 'integer', minimum: 1, description: 'Required for read_image: 1-based index in a deferred image result.' },
       max_tokens: {
         type: 'integer',
         minimum: 256,
@@ -341,13 +346,13 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
   };
   const actionProperty = {
     type: 'string',
-    enum: ['search', 'query', 'read', 'materialize'],
-    description: 'search: narrow text lookup; query: deterministic aggregates; read: exact source excerpts; materialize: session-scoped UTF-8 copies for full-data calculations that query cannot express.',
+    enum: ['search', 'query', 'read', 'materialize', 'read_image'],
+    description: 'search: narrow text lookup; query: deterministic aggregates; read: exact source excerpts; read_image: one deferred image by ref and image_index; materialize: session-scoped UTF-8 copies for full-data calculations that query cannot express.',
   };
   return {
     name: 'tool_result',
     description:
-      'Inspect oversized tool results retained in the current agent session using the literal opaque tool.hash ref from a prior <persisted-output ref="..."> marker, not read_files; never use a tool-call ID such as call_.... Make at most one tool_result call per model step, batching the currently needed same-action requests.',
+      'Inspect oversized tool results retained in the current agent session using the literal opaque tool.hash ref from a prior <persisted-output ref="..."> marker, not read_files; never use a tool-call ID such as call_.... Make at most one tool_result call per model step, batching the currently needed same-action requests. For a deferred-images receipt, use read_image with exactly one ref and image_index.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -370,8 +375,8 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
           ? item as Record<string, unknown>
           : {})
         : input.requests;
-      if (!['search', 'query', 'read', 'materialize'].includes(action)) {
-        return error('E_BAD_INPUT', '`action` must be search, query, read, or materialize.');
+      if (!Object.hasOwn(TOOL_RESULT_ACTION_REQUEST_FIELDS, action)) {
+        return error('E_BAD_INPUT', '`action` must be search, query, read, read_image, or materialize.');
       }
       const shapeError = toolResultActionRequestError(action, requests);
       if (shapeError) return shapeError;
@@ -391,6 +396,26 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
           : effectiveRequests;
         return read.execute({ chunks, notice }, ctx);
       }
+      if (action === 'read_image') {
+        const request = Array.isArray(effectiveRequests) && effectiveRequests.length === 1 ? effectiveRequests[0] : undefined;
+        const ref = request?.ref;
+        const index = request?.image_index;
+        if (typeof ref !== 'string' || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 1) {
+          return error('E_BAD_INPUT', 'read_image requires exactly one request with ref and a 1-based image_index.');
+        }
+        const stored = await readPersistedToolImages(opts.toolResultsDir, ref, ctx.signal);
+        if (!stored?.images) return error('E_RESULT_REF_MISSING', 'Deferred image result is unavailable in the current session.');
+        const image = stored.images[index - 1];
+        if (!image) return error('E_BAD_INPUT', `image_index must be between 1 and ${stored.images.length}.`);
+        if (!toolResultImagesFit(ctx, [image])) {
+          return { content: TOOL_RESULT_IMAGE_CAPACITY_ERROR, isError: true };
+        }
+        return {
+          content: `Image ${index} of ${stored.images.length} from ${ref}.`,
+          images: [image],
+          ...(stored.imageRetention ? { imageRetention: stored.imageRetention } : {}),
+        };
+      }
       if (action === 'materialize') {
         const result = await materializeToolResults(opts, effectiveRequests);
         if (!notice) return result;
@@ -407,6 +432,48 @@ function createToolResultTool(opts: ToolResultToolsOpts): AgentTool {
   };
 }
 
+type MaterializedResultSource = { ref: string; path: string; bytes: number };
+
+async function selectMaterializedCopy(
+  root: string,
+  source: MaterializedResultSource,
+  listNames: () => Promise<Set<string>>,
+): Promise<{ destination: string; reusable: boolean }> {
+  const stem = `result-${createHash('sha256').update(source.ref).digest('hex')}`;
+  const baseName = `${stem}.txt`;
+  let sourceHash: string | undefined;
+  async function fileState(destination: string): Promise<'missing' | 'occupied' | 'exact'> {
+    let existing: fs.Stats;
+    try {
+      existing = await fs.promises.lstat(destination);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+      throw err;
+    }
+    if (!existing.isFile() || existing.nlink !== 1 || existing.size !== source.bytes) return 'occupied';
+    sourceHash ??= await sha256OfFileStream(source.path);
+    return sourceHash === await sha256OfFileStream(destination) ? 'exact' : 'occupied';
+  }
+
+  const base = path.join(root, baseName);
+  const baseState = await fileState(base);
+  if (baseState === 'exact') return { destination: base, reusable: true };
+
+  // An intact alternate is reusable even if earlier working copies were deleted.
+  const names = await listNames();
+  const prefix = `${stem}-`;
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !/^[1-9][0-9]*\.txt$/.test(name.slice(prefix.length))) continue;
+    const destination = path.join(root, name);
+    if (await fileState(destination) === 'exact') return { destination, reusable: true };
+  }
+
+  if (baseState === 'missing') return { destination: base, reusable: false };
+  let index = 2;
+  while (names.has(`${prefix}${index}.txt`)) index++;
+  return { destination: path.join(root, `${prefix}${index}.txt`), reusable: false };
+}
+
 async function materializeToolResults(
   opts: ToolResultToolsOpts,
   requests: unknown,
@@ -414,7 +481,7 @@ async function materializeToolResults(
   const batch = batchItems({ requests }, 'requests');
   if (batch.error) return batch.error;
 
-  const sources: Array<{ ref: string; path: string; bytes: number }> = [];
+  const sources: MaterializedResultSource[] = [];
   for (const item of batch.items) {
     const ref = String(item.ref || '').trim();
     if (!ref) return error('E_BAD_INPUT', '`ref` is required.');
@@ -438,32 +505,23 @@ async function materializeToolResults(
   try {
     await fs.promises.mkdir(opts.materializeDir, { recursive: true });
     const root = await fs.promises.realpath(path.resolve(opts.materializeDir));
-    // Publication and rollback share one session-root lock: simultaneous
-    // batches must not replace or remove each other's deterministic copies.
+    // Select and publish copies under one session-root lock. Rollback also
+    // holds the lock so another batch cannot reuse files about to be removed.
     release = await fileEditLock(root).acquire();
+    let existingNames: Set<string> | undefined;
+    const listNames = async (): Promise<Set<string>> => (
+      existingNames ??= new Set(await fs.promises.readdir(root))
+    );
     const files: Array<{ ref: string; path: string; bytes: number; encoding: 'utf8' }> = [];
     for (const source of sources) {
-      // One working copy per ref: persisted results are write-once, so a
-      // repeat materialize of the same ref in a long session reuses the copy
-      // instead of stacking identical files until the conversation is deleted.
-      // Working copies are writable. Reuse only an independent regular file
-      // whose bytes still match; size alone misses same-length edits.
-      const destination = path.join(root, `result-${createHash('sha256').update(source.ref).digest('hex')}.txt`);
+      const { destination, reusable } = await selectMaterializedCopy(root, source, listNames);
       if (!isInside(root, destination)) {
         throw new Error('materialized result path escaped its session root');
       }
-      let reusable = false;
-      try {
-        const existing = await fs.promises.lstat(destination);
-        if (existing.isFile() && existing.nlink === 1 && existing.size === source.bytes) {
-          const sourceHash = await sha256OfFileStream(source.path);
-          reusable = sourceHash === await sha256OfFileStream(destination);
-        }
-      } catch { /* not materialized yet */ }
       if (!reusable) {
-        await fs.promises.rm(destination, { force: true });
         await fs.promises.copyFile(source.path, destination, fs.constants.COPYFILE_EXCL);
         created.push(destination);
+        existingNames?.add(path.basename(destination));
       }
       files.push({ ref: source.ref, path: destination, bytes: source.bytes, encoding: 'utf8' });
     }
@@ -556,7 +614,7 @@ function createSearchTool(opts: ToolResultToolsOpts): AgentTool {
       const batch = batchItems(input, 'queries');
       if (batch.error) return batch.error;
       return executeBatch(batch.items, ledger, (item, maxOutputTokens) =>
-        executeSearchItem(opts, item, ledger, maxOutputTokens), String(input.notice ?? ''));
+        executeSearchItem(opts, item, ledger, maxOutputTokens), String(input.notice ?? ''), 'query');
     },
   };
 }
@@ -624,6 +682,7 @@ async function executeBatch(
     maxOutputTokens: number,
   ) => RetrievalItemResult | Promise<RetrievalItemResult>,
   notice = '',
+  budgetRetry: 'source cursor' | 'query' = 'source cursor',
 ): Promise<RetrievalItemResult> {
   const outputs: string[] = [];
   let successes = 0;
@@ -659,7 +718,7 @@ async function executeBatch(
   } };
   if (notice && ledger) ledger.remainingTokens = Math.max(0, ledger.remainingTokens - noticeTokens);
   if (!outputs.length) {
-    const result = budgetError();
+    const result = budgetError(budgetRetry);
     return { ...result, content: notice ? `${result.content}\n${notice.trimEnd()}` : result.content, observations };
   }
   return {
@@ -808,9 +867,10 @@ function executeSearchItem(
   const duplicate = rejectDuplicate(ledger, key);
   if (duplicate) return duplicate;
   const budget = availableBudget(ledger, Math.min(TOOL_RESULT_SEARCH_MAX_TOKENS, maxOutputTokens));
-  if (budget < 128) return budgetError();
+  if (budget < 128) return budgetError('query');
 
   const output = searchResultFile(resolved.path, ref, query, budget);
+  if (output === null) return budgetError('query');
   commitRead(ledger, key, estimateToolResultTokens(output));
   return { content: output };
 }
@@ -941,11 +1001,38 @@ export function resolveToolResultRef(
   }
 }
 
-function searchResultFile(filePath: string, ref: string, query: string, budget: number): string {
+const searchLocale = new Intl.Locale(new Intl.DateTimeFormat().resolvedOptions().locale);
+const searchCaseSegmenter = ['az', 'lt', 'tr'].includes(searchLocale.language)
+  ? new Intl.Segmenter(searchLocale, { granularity: 'grapheme' })
+  : undefined;
+
+function lowercaseSourceOffsets(source: string, lowercaseLength: number): { starts: Uint32Array; ends: Uint32Array } {
+  const starts = new Uint32Array(lowercaseLength);
+  const ends = new Uint32Array(lowercaseLength);
+  // Tailored casing can add or consume a combining mark next to a letter.
+  // Default Unicode casing only needs code points to recover the lengths.
+  const segments = searchCaseSegmenter?.segment(source) ?? source;
+  let sourceOffset = 0;
+  let lowerOffset = 0;
+  for (const part of segments) {
+    const segment = typeof part === 'string' ? part : part.segment;
+    const length = (searchCaseSegmenter ? segment.toLocaleLowerCase(searchLocale) : segment.toLowerCase()).length;
+    const sourceEnd = sourceOffset + segment.length;
+    for (let i = 0; i < length; i++) {
+      starts[lowerOffset + i] = length === segment.length ? sourceOffset + i : sourceOffset;
+      ends[lowerOffset + i] = length === segment.length ? sourceOffset + i + 1 : sourceEnd;
+    }
+    sourceOffset = sourceEnd;
+    lowerOffset += length;
+  }
+  return { starts, ends };
+}
+
+function searchResultFile(filePath: string, ref: string, query: string, budget: number): string | null {
   const terms = Array.from(new Set(
     normalizeQuery(query).match(/[\p{L}\p{N}_-]{2,}/gu) || [normalizeQuery(query)],
   )).filter(Boolean).slice(0, 12);
-  const ranges: Array<{ start: number; end: number; score: number }> = [];
+  const ranges: Array<{ start: number; end: number; score: number; matchStart: number; matchText: string }> = [];
   const foundByTerm = new Map(terms.map((term) => [term, 0]));
   const overlapChars = Math.max(0, ...terms.map((term) => term.length - 1));
   let carry = '';
@@ -953,6 +1040,7 @@ function searchResultFile(filePath: string, ref: string, query: string, budget: 
     const window = carry + text;
     const windowStart = chunkStart - carry.length;
     const lower = window.toLocaleLowerCase();
+    let originalOffsets: ReturnType<typeof lowercaseSourceOffsets> | undefined;
     for (const term of terms) {
       let found = foundByTerm.get(term) ?? 0;
       if (found >= 20) continue;
@@ -960,13 +1048,20 @@ function searchResultFile(filePath: string, ref: string, query: string, budget: 
       while (from < lower.length && found < 20) {
         const index = lower.indexOf(term, from);
         if (index < 0) break;
-        const globalIndex = windowStart + index;
+        if (lower.length !== window.length) {
+          originalOffsets ??= lowercaseSourceOffsets(window, lower.length);
+        }
+        const lastIndex = index + term.length - 1;
+        const matchStart = windowStart + (originalOffsets?.starts[index] ?? index);
+        const matchEnd = windowStart + (originalOffsets?.ends[lastIndex] ?? lastIndex + 1);
         // Matches wholly inside carry were emitted with the prior chunk.
-        if (globalIndex + term.length > chunkStart) {
+        if (matchEnd > chunkStart) {
           ranges.push({
-            start: Math.max(0, globalIndex - 500),
-            end: globalIndex + term.length + 1_000,
+            start: Math.max(0, matchStart - 500),
+            end: matchEnd + 1_000,
             score: term.length,
+            matchStart,
+            matchText: window.slice(matchStart - windowStart, matchEnd - windowStart),
           });
           found++;
         }
@@ -974,35 +1069,65 @@ function searchResultFile(filePath: string, ref: string, query: string, budget: 
       }
       foundByTerm.set(term, found);
     }
-    carry = overlapChars ? window.slice(-overlapChars) : '';
+    if (overlapChars > 0 && lower.length < window.length) {
+      // A contracted suffix can contain more source units than the overlap.
+      originalOffsets ??= lowercaseSourceOffsets(window, lower.length);
+      const carryStart = originalOffsets.starts[Math.max(0, lower.length - overlapChars)] ?? 0;
+      carry = window.slice(Math.min(carryStart, Math.max(0, window.length - overlapChars)));
+    } else {
+      carry = overlapChars ? window.slice(-overlapChars) : '';
+    }
   });
   for (const range of ranges) range.end = Math.min(totalChars, range.end);
   ranges.sort((a, b) => b.score - a.score || a.start - b.start);
-  const selected: Array<{ start: number; end: number }> = [];
-  for (const range of ranges) {
-    if (selected.some((s) => range.start < s.end && range.end > s.start)) continue;
-    selected.push(range);
-    if (selected.length >= 3) break;
+  const header = `<tool-result-search ref="${escapeAttr(ref)}" query="${escapeAttr(query)}" total_chars="${totalChars}"`;
+  const closing = '</tool-result-search>';
+  if (!ranges.length) {
+    const output = `${header} matches="0">\nNo matching text found. Refine the query; do not scan the whole result.\n${closing}`;
+    return estimateToolResultTokens(output) <= budget ? output : null;
   }
 
-  const header = `<tool-result-search ref="${escapeAttr(ref)}" query="${escapeAttr(query)}" total_chars="${totalChars}" matches="${selected.length}">`;
-  const closing = '</tool-result-search>';
-  if (!selected.length) return `${header}\nNo matching text found. Refine the query; do not scan the whole result.\n${closing}`;
-  const excerpts = readUtf8CharacterRanges(filePath, selected);
-  const pieces: string[] = [header];
-  for (let i = 0; i < selected.length; i++) {
-    const range = selected[i];
-    const wrapper = `<match covered="${range.start}-${range.end}">\n\n</match>`;
-    const remaining = budget
-      - estimateToolResultTokens([...pieces, closing].join('\n'))
-      - estimateToolResultTokens(wrapper);
-    if (remaining < 64) break;
-    const excerpt = prefixWithinTokenBudget(excerpts[i], remaining);
-    if (!excerpt) break;
-    pieces.push(`<match covered="${range.start}-${range.start + excerpt.length}">\n${excerpt}\n</match>`);
+  const selected: Array<{ start: number; end: number }> = [];
+  const pieces: string[] = [];
+  const renderResult = (matches: string[]) =>
+    [`${header} matches="${matches.length}">`, ...matches, closing].join('\n');
+  const renderMatch = (start: number, text: string) =>
+    `<match covered="${start}-${start + text.length}">\n${text}\n</match>`;
+  const fits = (piece: string) => estimateToolResultTokens(renderResult([...pieces, piece])) <= budget;
+  let fileIndex: ResultCharacterIndex | undefined;
+  for (const range of ranges) {
+    if (selected.some((s) => range.start < s.end && range.end > s.start)) continue;
+    const match = renderMatch(range.matchStart, range.matchText);
+    if (!fits(match)) continue;
+
+    fileIndex ??= resultCharacterIndex(filePath);
+    const excerpt = readIndexedCharacterRange(filePath, fileIndex, range.start, range.end);
+    const full = renderMatch(range.start, excerpt);
+    let piece = full;
+    if (!fits(full)) {
+      // Keep the complete hit and spend the remaining budget on nearby context.
+      const from = range.matchStart - range.start;
+      const to = from + range.matchText.length;
+      let low = 0;
+      let high = Math.max(from, excerpt.length - to);
+      piece = match;
+      while (low < high) {
+        const context = Math.ceil((low + high) / 2);
+        const start = Math.max(0, from - context);
+        const candidate = renderMatch(range.start + start, excerpt.slice(start, to + context));
+        if (fits(candidate)) {
+          low = context;
+          piece = candidate;
+        } else {
+          high = context - 1;
+        }
+      }
+    }
+    pieces.push(piece);
+    selected.push(range);
+    if (pieces.length === 3) break;
   }
-  pieces.push(closing);
-  return pieces.join('\n');
+  return pieces.length ? renderResult(pieces) : null;
 }
 
 /** Decode a Result Store file incrementally. `chunkStart` and the returned
@@ -1083,15 +1208,6 @@ function scanUtf8File(
   return chars;
 }
 
-function readUtf8CharacterRanges(
-  filePath: string,
-  ranges: ReadonlyArray<{ start: number; end: number }>,
-): string[] {
-  const index = resultCharacterIndex(filePath);
-  return ranges.map((range) => readIndexedCharacterRange(filePath, index, range.start, range.end));
-
-}
-
 function readLedger(ctx: ToolContext, opts: ToolResultToolsOpts): ToolResultReadLedger | null {
   // Program child results stay inside the isolated runtime and are governed
   // by run_program's call/result/wall-clock limits. Do not charge those bytes
@@ -1123,10 +1239,12 @@ function commitRead(ledger: ToolResultReadLedger | null, key: string, usedTokens
   ledger.remainingTokens = Math.max(0, ledger.remainingTokens - usedTokens);
 }
 
-function budgetError(): ReturnType<typeof error> {
+function budgetError(retry: 'source cursor' | 'query' = 'source cursor'): ReturnType<typeof error> {
   return error(
     'E_RESULT_READ_BUDGET',
-    'The available tool-result budget is exhausted. No source data was read. Retry the same source cursor when budget is available.',
+    retry === 'query'
+      ? 'The available tool-result budget cannot fit a complete search result. Retry the same query when budget is available.'
+      : 'The available tool-result budget is exhausted. No source data was read. Retry the same source cursor when budget is available.',
   );
 }
 

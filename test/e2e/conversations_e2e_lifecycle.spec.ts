@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { composerText, expectComposerText } from './fixtures/composer';
 import { expect, test } from './fixtures/orkas';
 
@@ -380,5 +382,72 @@ test.describe('conversations and resource picker', () => {
     await expect(page.locator('#new-chat-recipient-name')).toHaveText('ContentWriter');
     await page.keyboard.press('Escape');
     await expect(picker).toBeHidden();
+  });
+
+  test('browses a large external package and selects an exact skill from chat search', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    const root = path.join(orkas.workspaceRoot, 'account-e2e', 'local', 'packages');
+    const packageFixture = (name: string, count: number, enabled = true) => {
+      for (let index = 1; index <= count; index++) {
+        const number = String(index).padStart(2, '0');
+        const id = count === 1 ? 'same-skill' : `external-skill-${number}`;
+        const dir = path.join(root, name, 'skills', id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: Review item ${number}.\n---\nFixture.\n`);
+      }
+      return { name, kind: 'skill', skill_roots: ['skills'], enabled };
+    };
+    const packages = [packageFixture('workspace-toolkit', 95), packageFixture('draft-review', 1), packageFixture('disabled-toolkit', 1, false)];
+    writeFileSync(path.join(root, '_registry.json'), JSON.stringify({ version: 1, packages }));
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.locator('#new-chat-btn').click();
+    await page.locator('#new-chat-recipient-chip').click();
+    const picker = page.locator('#agent-picker');
+    const search = picker.locator('#agent-picker-search');
+    await picker.locator('[data-agent-picker-tab="skills"]').click();
+    const group = picker.getByRole('button', { name: /workspace-toolkit.*95/ });
+    await expect(group).toHaveAttribute('aria-expanded', 'false');
+    await expect(group).toBeInViewport();
+    await expect(picker.getByText('disabled-toolkit')).toHaveCount(0);
+    const first = picker.getByText('external-skill-01', { exact: true });
+    await expect(first).toHaveCount(0);
+    await picker.screenshot({ path: testInfo.outputPath('external-skills-collapsed-en.png') });
+
+    await group.press('Enter');
+    await expect(group).toHaveAttribute('aria-expanded', 'true');
+    await expect(group).toBeFocused();
+    await expect(first).toBeVisible();
+    await picker.screenshot({ path: testInfo.outputPath('external-skills-expanded-en.png') });
+    const thirteenth = picker.getByText('external-skill-13', { exact: true });
+    await expect(thirteenth).toHaveCount(0);
+    await picker.getByRole('button', { name: 'More', exact: true }).click();
+    await expect(thirteenth).toBeVisible();
+
+    await search.fill('workspace-toolkit');
+    await expect(first).toBeVisible();
+    await expect(picker.getByText('same-skill', { exact: true })).toHaveCount(0);
+    await search.fill('Review item 95');
+    await expect(picker.getByText('external-skill-95', { exact: true })).toBeVisible();
+    await search.fill('external-skill-95');
+    await expect(picker.getByText('external-skill-95', { exact: true })).toBeVisible();
+    await search.press('Enter');
+    await expect(picker).toBeHidden();
+    await expectComposerText(page.locator('#new-chat-input'), /Skill: external-skill-95/);
+    expect(await page.evaluate(() => (window as any).getChatUseSelections('new-chat'))).toEqual([
+      { kind: 'skill', id: 'external-skill-95', name: 'external-skill-95', source: 'external', package_name: 'workspace-toolkit' },
+    ]);
+
+    await orkas.invoke('config.setLanguage', { language: 'zh' });
+    await page.reload();
+    await page.setViewportSize({ width: 900, height: 590 });
+    await page.locator('#new-chat-btn').click();
+    await page.locator('#new-chat-recipient-chip').click();
+    await picker.locator('[data-agent-picker-tab="skills"]').click();
+    await search.fill('draft-review');
+    await expect(picker.getByText('same-skill', { exact: true })).toBeVisible();
+    await picker.screenshot({ path: testInfo.outputPath('external-skills-search-zh.png') });
+    await picker.getByText('same-skill', { exact: true }).click();
+    await expectComposerText(page.locator('#new-chat-input'), /same-skill/);
   });
 });

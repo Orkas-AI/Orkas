@@ -3,9 +3,11 @@ import * as path from 'node:path';
 import { WS_ROOT } from '../paths';
 
 export type ProducedPathRecord = { stored: string[]; cited: string[] };
+export type ProducedPathPage = { records: ProducedPathRecord[]; nextCursor: number | null };
+export const HISTORY_REQUEST_MS = 120_000;
 
 export type HistoryCommand = {
-  kind: 'page' | 'window' | 'window-at-message' | 'project' | 'purge' | 'turns' | 'turn-purge' | 'process-page' | 'produced-paths';
+  kind: 'page' | 'window' | 'window-at-message' | 'project' | 'purge' | 'turns' | 'turn-purge' | 'process-page' | 'produced-paths' | 'produced-paths-page';
   userId: string;
   sourceFile: string;
   cid?: string;
@@ -63,7 +65,7 @@ export class ConversationHistoryWorker {
   private armDeadline(): void {
     clearTimeout(this.deadline);
     if (this.pending.size) {
-      this.deadline = setTimeout(() => { void this.close(); }, 120_000);
+      this.deadline = setTimeout(() => { void this.close(); }, HISTORY_REQUEST_MS);
       this.deadline.unref();
     }
   }
@@ -122,17 +124,19 @@ class PersistedHistoryQueue {
   private growth?: NodeJS.Timeout;
   private growReady = false;
 
-  request<T>(command: HistoryCommand): Promise<T> {
+  request<T>(command: HistoryCommand, deadline: number): Promise<T> {
     if (this.stopped) return Promise.reject(new Error('Conversation history worker stopped'));
     if (this.pending >= 128) return Promise.reject(new Error('Conversation history worker busy'));
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return Promise.reject(new Error('Conversation history deadline exceeded'));
     const sourceFile = path.resolve(command.sourceFile);
     this.pending++;
     return new Promise((resolve, reject) => {
       const job: HistoryWaiter = { command: { ...command, sourceFile },
-        key: JSON.stringify([command.userId, sourceFile]), deadline: performance.now() + 120_000,
+        key: JSON.stringify([command.userId, sourceFile]), deadline,
         resolve, reject, settled: false };
       // Waiting and execution consume one budget, not a fresh timeout per slot.
-      job.timer = setTimeout(() => this.expire(job), 120_000);
+      job.timer = setTimeout(() => this.expire(job), remaining);
       job.timer.unref();
       this.queue.push(job);
       this.pump();
@@ -261,12 +265,12 @@ let history: PersistedHistoryQueue | undefined;
 let closingHistory: Promise<void> | undefined;
 let lifetime = 0;
 export function conversationHistoryLifetime(): number { return lifetime; }
-export function historyRequest<T>(command: HistoryCommand): Promise<T> {
+export function historyRequest<T>(command: HistoryCommand, deadline = performance.now() + HISTORY_REQUEST_MS): Promise<T> {
   // Closing rejects new admission instead of building another unbounded wait
   // queue outside the pool. A later explicit request can start a fresh lifetime.
   if (closingHistory) return Promise.reject(new ConversationHistoryClosedError());
   if (!history) history = new PersistedHistoryQueue();
-  return history.request<T>(command);
+  return history.request<T>(command, deadline);
 }
 
 let turnWorker: ConversationHistoryWorker | undefined;

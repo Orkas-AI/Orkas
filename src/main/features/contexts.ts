@@ -22,9 +22,10 @@
  * generated.
  */
 
-import { readTextPreview } from '../util/text-preview';
+import { FILE_EDIT_CONFLICT, readEditableText, readTextPreview } from '../util/text-preview';
 import { isPathAllowed, resolveSandboxRoot } from '../util/path-sandbox';
-import { writeBytesAtomicSync, writeTextAtomicSync } from '../storage';
+import { isSameFileWithDifferentCase } from '../util/user-file-fs';
+import { replaceTextAtomicSync, writeBytesAtomicSync, writeTextAtomicSync } from '../storage';
 import { fileFailureKind } from '../util/app-error';
 import type { BeforeLocalEntryDelete } from '../util/file-import';
 import * as fs from 'node:fs';
@@ -51,9 +52,11 @@ import {
   copyLocalFileAtomic,
   copyLocalEntryExclusiveSync,
   inspectLocalImportSource,
+  moveLocalEntryToAvailablePathSync,
   withLocalImportLock,
 } from '../util/file-import';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
+import { numberedWritePathCandidates } from '../util/uniquify-path';
 
 const log = createLogger('contexts');
 
@@ -175,6 +178,7 @@ interface IndexCache {
 interface ResolveOpts {
   mustExist?: boolean;
   userId?: string;
+  createOnly?: boolean;
 }
 
 function contextPathSegments(relpath: string): string[] {
@@ -193,7 +197,7 @@ export function hasHiddenContextPathSegment(relpath: string): boolean {
  */
 function resolvePath(
   relpath: string,
-  { mustExist = false, userId = getActiveUserId() }: ResolveOpts = {},
+  { mustExist = false, userId = getActiveUserId(), createOnly = false }: ResolveOpts = {},
 ): string {
   if (typeof relpath !== 'string') throw new Error('path required');
   const s = relpath.trim().replace(/^\/+|\/+$/g, '');
@@ -216,7 +220,8 @@ function resolvePath(
   const target = path.resolve(root, s);
   const rel = path.relative(root, target);
   if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('path escapes contexts root');
-  if (!isPathAllowed(target, [root])) {
+  // A create-only operation can skip an occupied leaf without following it.
+  if (!isPathAllowed(createOnly ? path.dirname(target) : target, [root])) {
     throw Object.assign(new Error('path escapes contexts root'), { code: 'E_LIBRARY_PATH_SCOPE' });
   }
   if (mustExist && !fs.existsSync(target)) {
@@ -324,7 +329,7 @@ export function listContextsTree(): Promise<ContextNode[]> {
   return pending;
 }
 
-export function readContextFile(relpath: string, preview = false): Result<{ content: string; path: string; truncated?: boolean }> {
+export function readContextFile(relpath: string, preview = false): Result<{ content: string; path: string; truncated?: boolean; editRevision?: string }> {
   let p: string;
   try { p = resolvePath(relpath, { mustExist: true }); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
@@ -335,10 +340,11 @@ export function readContextFile(relpath: string, preview = false): Result<{ cont
   }
   try {
     if (preview && /\.(csv|tsv)$/i.test(p)) {
-      const result = readTextPreview(p);
-      return { ok: true, content: result.text, path: relpath, truncated: result.truncated };
+      const { text, truncated, editRevision } = readTextPreview(p, true);
+      return { ok: true, content: text, path: relpath, truncated, editRevision };
     }
-    return { ok: true, content: fs.readFileSync(p, 'utf8'), path: relpath };
+    const { text, editRevision } = readEditableText(p, Infinity, false);
+    return { ok: true, content: text, path: relpath, editRevision };
   }
   catch (err) { return { ok: false, error: (err as Error).message }; }
 }
@@ -529,11 +535,13 @@ export function writeContextFile(relpath: string, content: string): Result<{ pat
  * Edit an existing text file — refuses to create new files and refuses to
  * touch the root `_INDEX.md` (auto-generated).
  */
-export function updateContextFile(relpath: string, content: string): Result<{ path: string }> {
+export function updateContextFile(relpath: string, content: string, editRevision: string): Result<{ path: string; editRevision: string }> {
   let p: string;
   try { p = resolvePath(relpath, { mustExist: true }); }
-  catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (!fs.statSync(p).isFile()) return { ok: false, error: 'not a file' };
+  catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    return { ok: false, error: e.code === 'ENOENT' ? FILE_EDIT_CONFLICT : e.message };
+  }
   const ext = extOf(p);
   if (!TEXT_EXTS.has(ext)) {
     return { ok: false, error: `binary file cannot be edited as text: ${ext}` };
@@ -546,13 +554,14 @@ export function updateContextFile(relpath: string, content: string): Result<{ pa
   if (bytes > MAX_FILE_BYTES) {
     return { ok: false, error: `file exceeds ${Math.round(MAX_FILE_BYTES / 1024 / 1024)}MB limit` };
   }
-  try { writeContextSourceAtomic(p, body); }
+  let savedRevision: string;
+  try { savedRevision = replaceTextAtomicSync(resolveSandboxRoot(p), body, editRevision, MAX_FILE_BYTES); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   invalidateIndex();
   const uid = getActiveUserId();
   search.upsertContext(uid, relpath);
   enqueueCommittedContextSource(uid, relpath, 'upsert');
-  return { ok: true, path: relpath };
+  return { ok: true, path: relpath, editRevision: savedRevision };
 }
 
 /**
@@ -796,6 +805,20 @@ function validateContextCopySource(sourceAbs: string): Result<{ fileCount: numbe
   return { ok: true, fileCount, bytes };
 }
 
+function numberedContextPaths(target: string, directory: boolean): Iterable<string> {
+  return numberedWritePathCandidates(target, (stem, suffix, ext) => {
+    const tail = directory ? suffix : suffix + ext;
+    let remaining = MAX_BASENAME_WEIGHT - _filenameWeight(tail);
+    let name = '';
+    for (const char of directory ? stem + ext : stem) {
+      remaining -= _filenameWeight(char);
+      if (remaining < 0 || Buffer.byteLength(name + char + tail) > 255) break;
+      name += char;
+    }
+    return name + tail;
+  });
+}
+
 /** Copy a trusted internal source entry into the global Library without the
  * upload-time content-dedup gate. An explicit Copy action is allowed to create
  * duplicate bytes under a new user-chosen path. */
@@ -804,11 +827,12 @@ export function copyContextEntryFromPath(
   targetRel: string,
   userId: string = getActiveUserId(),
   onCopied?: (absolutePath: string) => void,
+  numberConflicts = false,
 ): Result<{ path: string; fileCount: number; bytes: number }> {
   let targetAbs: string;
-  try { targetAbs = resolvePath(targetRel, { userId }); }
+  try { targetAbs = resolvePath(targetRel, { userId, createOnly: numberConflicts }); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
+  if (!numberConflicts && fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
   const targetParent = path.dirname(targetAbs);
   try {
     if (!fs.statSync(targetParent).isDirectory()) return { ok: false, error: 'not_found' };
@@ -825,35 +849,46 @@ export function copyContextEntryFromPath(
   }
   const checked = validateContextCopySource(sourceAbs);
   if (checked.ok === false) return { ok: false, error: checked.error };
-  try {
-    copyLocalEntryExclusiveSync(sourceAbs, targetAbs, sourceStat.isDirectory());
-    onCopied?.(targetAbs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return { ok: false, error: code === 'EEXIST' || code === 'ERR_FS_CP_EEXIST'
-      ? 'target_exists' : (err as Error).message };
+  let copiedPath: string | undefined;
+  for (const candidate of numberConflicts ? numberedContextPaths(targetAbs, sourceStat.isDirectory()) : [targetAbs]) {
+    try {
+      if (numberConflicts && fs.lstatSync(candidate, { throwIfNoEntry: false })) continue;
+      copyLocalEntryExclusiveSync(sourceAbs, candidate, sourceStat.isDirectory());
+      onCopied?.(candidate);
+      copiedPath = candidate;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'ERR_FS_CP_EEXIST') return { ok: false, error: (err as Error).message };
+    }
   }
+  if (!copiedPath) return { ok: false, error: 'target_exists' };
+  const copiedRel = copiedPath === targetAbs ? targetRel
+    : path.posix.join(path.posix.dirname(targetRel), path.basename(copiedPath));
 
   invalidateIndex(userId);
-  for (const rel of _collectRelsUnder(targetAbs, targetRel)) {
+  for (const rel of _collectRelsUnder(copiedPath, copiedRel)) {
     search.upsertContext(userId, rel);
     enqueueCommittedContextSource(userId, rel, 'upsert');
   }
-  return { ok: true, path: targetRel, fileCount: checked.fileCount, bytes: checked.bytes };
+  return { ok: true, path: copiedRel, fileCount: checked.fileCount, bytes: checked.bytes };
 }
 
 export function renameContextEntry(
   srcRel: string,
   dstRel: string,
   userId: string = getActiveUserId(),
+  numberConflicts = false,
 ): Result<{ src: string; dst: string }> {
   let src: string; let dst: string;
   try {
     src = resolvePath(srcRel, { mustExist: true, userId });
-    dst = resolvePath(dstRel, { userId });
+    dst = resolvePath(dstRel, { userId, createOnly: numberConflicts });
   }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(dst)) return { ok: false, error: 'destination already exists' };
+  if (!numberConflicts && fs.existsSync(dst) && !isSameFileWithDifferentCase(src, dst)) {
+    return { ok: false, error: 'destination already exists' };
+  }
   let srcStat: fs.Stats;
   try {
     srcStat = fs.statSync(src);
@@ -868,7 +903,14 @@ export function renameContextEntry(
   const oldRels = _collectRelsUnder(src, srcRel);
   try {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.renameSync(src, dst);
+    if (numberConflicts) {
+      const moved = moveLocalEntryToAvailablePathSync(src, numberedContextPaths(dst, srcStat.isDirectory()), srcStat.isDirectory());
+      if (!moved) return { ok: false, error: 'target_exists' };
+      dst = moved;
+      dstRel = path.posix.join(path.posix.dirname(dstRel), path.basename(moved));
+    } else {
+      fs.renameSync(src, dst);
+    }
   }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   invalidateIndex(userId);

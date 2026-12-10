@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 const require = createRequire(import.meta.url);
 const fixture = require('../../fixtures/libraw-runtime.cjs');
@@ -45,6 +46,21 @@ describe('bundled LibRaw contract', () => {
     const files = provision.expectedFiles(target);
     for (const name of ['libraw.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']) expect(files[`bin/${name}`].sha256).toMatch(/^[a-f0-9]{64}$/);
   });
+  it('recovers a completed curl partial with the wrong digest', () => {
+    const root = temp();
+    const source = path.join(root, 'source.zip');
+    const partial = path.join(root, 'download.part');
+    const content = Buffer.from('pinned archive');
+    fs.writeFileSync(source, content);
+    fs.writeFileSync(partial, Buffer.alloc(content.length));
+    provision.downloadWithCurl({
+      bytes: content.length,
+      sha256: crypto.createHash('sha256').update(content).digest('hex'),
+      url: pathToFileURL(source).href,
+    }, partial);
+    expect(fs.readFileSync(partial)).toEqual(content);
+  });
+
   it('reuses verified cached archives without any network request', async () => {
     const root = temp(), bytes = Buffer.from('verified archive');
     const spec = { name: 'fixture.zip', bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), url: 'https://invalid.example/never' };

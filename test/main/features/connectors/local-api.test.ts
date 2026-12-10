@@ -474,6 +474,17 @@ describe('device-local commerce API credentials', () => {
     expect(wooTransport.proxyTargetUrl).toBe('https://shop.example.com/wordpress/wp-json/wc/v3/system_status');
     expect(JSON.stringify(wooTransport)).not.toContain(`ck_${'a'.repeat(40)}`);
     expect(JSON.stringify(wooTransport)).not.toContain(`cs_${'b'.repeat(40)}`);
+    const { wooCommerceManagementEnabled, setWooCommerceManagement } = await import('../../../../src/main/features/connectors/local-api');
+    expect(wooCommerceManagementEnabled(TEST_UID, woo, wooMetadata.store_url)).toBe(false);
+    setWooCommerceManagement(TEST_UID, woo, wooMetadata.store_url, true);
+    expect(wooCommerceManagementEnabled(TEST_UID, woo, wooMetadata.store_url)).toBe(true);
+    expect(wooCommerceManagementEnabled(TEST_UID, woo, 'https://other-shop.example.com')).toBe(false);
+    const codec = createRequire(import.meta.url)('../../../../bin/local-api-credential-codec.cjs');
+    const saved = codec.readCredentialFile(wooTransport.env!.ORKAS_LOCAL_API_CREDENTIAL_FILE, wooTransport.env!.ORKAS_LOCAL_API_CREDENTIAL_KEY);
+    expect(saved.consumer_key).toBe(`ck_${'a'.repeat(40)}`);
+    expect(saved.consumer_secret).toBe(`cs_${'b'.repeat(40)}`);
+    setWooCommerceManagement(TEST_UID, woo, wooMetadata.store_url, false);
+    expect(wooCommerceManagementEnabled(TEST_UID, woo, wooMetadata.store_url)).toBe(false);
 
     const walmart = entry('walmart-marketplace');
     const walmartMetadata = await authorizeLocalApi(TEST_UID, walmart, {

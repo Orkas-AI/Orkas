@@ -13,8 +13,8 @@ import {
 } from '../../../../src/main/model/core-agent/rotating-provider';
 import type { LLMProvider, StreamEvent, CompletionParams, CompletionResult } from '#core-agent';
 import { createPiProvider, AgentRunner, createConfig, defineTool, ContextOverflowError, ProviderError, ProviderRegistry } from '#core-agent';
-import { _clearAll, getCooldown } from '../../../../src/main/model/core-agent/profile-cooldown';
-
+import { _resetCustomModelWindowsForTest, customModelWindowRecovery, primeCustomModelWindows } from '../../../../src/main/model/core-agent/custom-model-window';
+import { _clearAll, getCooldown, markCooldown } from '../../../../src/main/model/core-agent/profile-cooldown';
 import { normalizeElectronNetFetchError } from '../../../../src/main/util/proxy-dispatcher';
 import { getCurrentLang, setCurrentLang, t } from '../../../../src/main/i18n';
 
@@ -73,6 +73,54 @@ const PARAMS: CompletionParams = {
   model: 'test-model',
   messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
 };
+
+it('keeps a selected effort on its model when the request falls back', async () => {
+  _clearAll();
+  try {
+    const requests: Array<[string, CompletionParams['reasoning']]> = [];
+    const record = (id: string, thinkingLevel: CompletionParams['reasoning'], unavailable = false): RotatingCandidate => ({
+      profileId: id, providerId: 'custom', modelId: id, thinkingLevel,
+      async build() {
+        return { ...fakeProvider(id, {}), async *stream(input) {
+          requests.push([input.model, input.reasoning]);
+          if (unavailable) throw Object.assign(new Error('Rate limit'), { status: 429 });
+          yield { type: 'text_delta', text: 'Recovered' } as StreamEvent;
+        } };
+      },
+    });
+    const provider = createRotatingProvider({ providerId: 'custom', networkRetryAttempts: 0,
+      candidates: [record('configured-first', 'max', true), record('fallback-default', undefined)] });
+    expect(await collect(provider.stream(PARAMS))).toContainEqual({ type: 'text_delta', text: 'Recovered' });
+    expect(requests).toEqual([['configured-first', 'max'], ['fallback-default', undefined]]);
+  } finally { _clearAll(); }
+});
+
+it('limits deliberate cooldown recovery to one request per failed credential and respects an upstream wait', async () => {
+  _clearAll();
+  try {
+    const http = (status: number, retryAfterMs?: number) => Object.assign(new Error(`HTTP ${status}`), { status, retryAfterMs });
+    const builds: string[] = [];
+    const probe = (name: string, error: Error): RotatingCandidate => ({
+      ...candidate(name, { throwBefore: error }, 'custom', name),
+      cooldownProbe: true,
+      async build() {
+        builds.push(name);
+        return fakeProvider(name, { throwBefore: error });
+      },
+    });
+    markCooldown('explicit-wait', 'rate_limit', 'HTTP 429', 60_000, true);
+    const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0, candidates: [
+      probe('explicit-wait', http(429)), probe('edgeone', http(402)), probe('fallback', http(429, 30_000)),
+    ] });
+    await expect(collect(provider.stream(PARAMS))).rejects.toThrow();
+    expect(builds).toEqual(['edgeone', 'fallback']);
+    expect(getCooldown('fallback')).toMatchObject({ kind: 'rate_limit' });
+    await expect(collect(provider.stream(PARAMS))).rejects.toThrow();
+    expect(builds).toEqual(['edgeone', 'fallback']);
+  } finally {
+    _clearAll();
+  }
+});
 
 describe('Anthropic API-key cache retention', () => {
   it.each((['complete', 'stream'] as const).flatMap(method =>
@@ -215,6 +263,52 @@ describe('recovery of actual upstream rejections', () => {
       expect(getCooldown('primary')).toBeUndefined();
     } finally { vi.unstubAllGlobals(); _clearAll(); }
   });
+
+  it('immediately reverts the configured endpoint budget after an upstream context rejection', async () => {
+    _clearAll();
+    _resetCustomModelWindowsForTest();
+    primeCustomModelWindows({ listPiProviders: () => ['fixture'],
+      listPiModels: () => [{ id: 'fixture-known', contextWindow: 1_000_000 }] });
+    const window = customModelWindowRecovery({ userId: 'fixture', profileId: 'primary', modelId: 'fixture-known', apiKey: 'fixture',
+      config: { baseUrl: 'https://primary.invalid/v1', contextWindow: 131_072, maxTokens: 16_384 } })!;
+    expect(window.window).toBe(1_000_000);
+    const fetchStub = vi.fn(async () => new Response(JSON.stringify({ error: {
+      code: 400, type: 'exceed_context_size_error', message: 'Request rejected', n_prompt_tokens: 140000, n_ctx: 131072,
+    } }), { status: 400, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchStub);
+    try {
+      const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+        candidates: [{ profileId: 'primary', providerId: 'custom', modelId: 'fixture-known',
+          get contextWindow() { return window.window; },
+          onContextOverflow: window.noteOverflow,
+          maxTokens: 16_384,
+          build: async () => createPiProvider({ provider: 'custom', apiKey: 'fixture', customModel: {
+            id: 'fixture-known', name: 'fixture-known', api: 'openai-completions', provider: 'custom',
+            baseUrl: 'https://primary.invalid/v1', reasoning: false, input: ['text'],
+            contextWindow: window.window, maxTokens: 16_384,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          } }),
+        }],
+      });
+      await expect(provider.complete(PARAMS)).rejects.toBeInstanceOf(ContextOverflowError);
+      expect(provider.contextBudget?.()?.contextWindow).toBe(131_072);
+    } finally { vi.unstubAllGlobals(); _clearAll(); _resetCustomModelWindowsForTest(); }
+  });
+
+  it('keeps the catalog window when the host, not the endpoint, rejected the request size', async () => {
+    _clearAll();
+    const onContextOverflow = vi.fn();
+    try {
+      const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+        candidates: [{ ...candidate('primary', {
+          completeError: new ContextOverflowError('host admission', undefined, true),
+        }, 'custom', 'fixture-known'), onContextOverflow }],
+      });
+      await expect(provider.complete(PARAMS)).rejects.toBeInstanceOf(ContextOverflowError);
+      expect(onContextOverflow).not.toHaveBeenCalled();
+    } finally { _clearAll(); }
+  });
+
 });
 
 describe('HTTP 451 terminal handling', () => {
@@ -391,6 +485,8 @@ describe('rotating-provider › rotatable stream failures', () => {
         type: 'provider_fallback',
         reason: 'auth',
         providerId: 'openai-codex',
+        toProviderId: 'deepseek',
+        ...(status === 401 ? { fromModel: 'gpt-test', httpStatus: 401 } : {}),
         candidateIndex: 1,
         candidateCount: 2,
       },
@@ -729,6 +825,20 @@ describe('rotating-provider › rotatable stream failures', () => {
     await expect(collect(p.stream(PARAMS))).rejects.toBe(storageErr);
     expect(primaryBuilds).toBe(1);
     expect(fallbackBuilds).toBe(0);
+  });
+
+  it.each(['complete', 'stream'] as const)('preserves the conflicting response error without rotating in %s', async method => {
+    const conflict = Object.assign(new Error('Conflicting provider response'), { code: 'PROVIDER_TOOL_STOP_CONFLICT' });
+    const primary = candidate('primary', { throwBefore: conflict, completeError: conflict });
+    const fallback = candidate('fallback', { completeResult: { stopReason: 'end_turn' } });
+    const primaryBuild = vi.spyOn(primary, 'build');
+    const fallbackBuild = vi.spyOn(fallback, 'build');
+    const provider = createRotatingProvider({ providerId: 'test', networkRetryAttempts: 3,
+      networkRetryDelayMs: () => 0, candidates: [primary, fallback] });
+
+    await expect(method === 'complete' ? provider.complete(PARAMS) : collect(provider.stream(PARAMS))).rejects.toBe(conflict);
+    expect(primaryBuild).toHaveBeenCalledOnce();
+    expect(fallbackBuild).not.toHaveBeenCalled();
   });
 
   it('does not refresh the same-candidate retry budget during an AgentRunner recovery attempt', async () => {
@@ -2808,13 +2918,14 @@ describe('rejected requests after the candidate chain ends', () => {
       // Unchanged requests are not retried, so this was a refusal, not retries.
       expect(first.requests).toEqual(expectedRequests);
       expect(first.error).toMatchObject({ failureCode: 'provider_http_400', retryExhausted: true,
-        text: t('errors.model_request_rejected'),
-        detail: t('errors.provider_reply_detail', { detail: REASON }) });
+        text: 'Custom · HTTP 400',
+        providerResponse: true,
+        detail: t('errors.provider_reply_detail', { detail: `invalid_request_error · ${REASON}` }) });
       expect(first.error.text).not.toContain(t('errors.model_request_rejected_repeated'));
 
       const second = await refusedRun(names, scope);
       expect(second.error.text).toContain(t('errors.model_request_rejected_repeated'));
-      expect(second.error.detail).toBe(t('errors.provider_reply_detail', { detail: REASON }));
+      expect(second.error.detail).toBe(t('errors.provider_reply_detail', { detail: `invalid_request_error · ${REASON}` }));
       for (const id of names) expect(getCooldown(id)).toBeUndefined();
     } finally { vi.unstubAllGlobals(); warning.mockRestore(); _clearAll(); }
   });
@@ -2833,7 +2944,7 @@ describe('rejected requests after the candidate chain ends', () => {
       expect(second.error.text).toContain('The model service rejected several requests in a row.');
       expect(second.error.text).not.toContain('will not change the result');
       expect(second.error.text).not.toContain('remove images or attachments');
-      expect(second.error.detail).toBe(t('errors.provider_reply_detail', { detail: REASON }));
+      expect(second.error.detail).toBe(t('errors.provider_reply_detail', { detail: `invalid_request_error · ${REASON}` }));
     } finally {
       setCurrentLang(language);
       vi.unstubAllGlobals();
@@ -3724,6 +3835,25 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
     }
   });
 
+  // 2026-12-03 review S1-3: one credential can back several configured models.
+  // A model the key cannot reach says nothing about the key's other models.
+  it.each(['stream', 'complete'] as const)('keeps serving another model of the same credential when one model is missing (%s)', async (method) => {
+    const sends: string[] = [];
+    const sameKey = (modelId: string, behavior: { fail?: () => unknown }): RotatingCandidate => ({
+      ...timedCandidate(modelId, sends, behavior, 'openai'), profileId: 'my-openai-key', cooldownId: 'my-openai-key',
+    });
+    const provider = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0,
+      candidates: [
+        sameKey('missing-model', { fail: modelNotFound }),
+        sameKey('working-model', {}),
+        timedCandidate('configured-backup', sends, {}, 'custom'),
+      ] });
+    for (let round = 0; round < 3; round++) expect(await call(provider, method)).toBe('ok');
+    // The existing credential keeps serving and the configured backup is unused.
+    expect(sends).toEqual(['missing-model', 'working-model', 'working-model', 'working-model']);
+    expect(getCooldown('my-openai-key')).toBeUndefined();
+  });
+
   it.each(['stream', 'complete'] as const)('keeps a candidate that refused one request for the next one (%s)', async (method) => {
     const sends: string[] = [];
     const provider = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0,
@@ -3887,5 +4017,55 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
     expect(sends.slice(-2)).toEqual(['own-model', 'fallback-model']);
     // The fallback models are out for this run; the user's model is what is left.
     expect(provider.contextBudgetModel?.()).toBe('own-model');
+  });
+});
+
+describe('default retry pacing for provider HTTP failures', () => {
+  it.each([
+    { method: 'stream', providerId: 'custom', status: 500, times: [0, 1000, 3000, 7000, 7000] },
+    { method: 'complete', providerId: 'custom', status: 503, times: [0, 1000, 3000, 7000, 7000] },
+    { method: 'stream', providerId: 'openai', status: 500, times: [0, 500, 1500, 3500, 3500] },
+    { method: 'stream', providerId: 'custom', status: 400, times: [0, 500, 1500, 3500, 3500] },
+  ])('recovers through the fallback after three $method retries for $providerId HTTP $status', async ({
+    method, providerId, status, times,
+  }) => {
+    _clearAll();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const start = Date.now();
+    const requests: Array<{ profileId: string; elapsedMs: number }> = [];
+    const error = Object.assign(new Error('Provider HTTP error'), {
+      status, code: 'internal_server_error', providerRequestRejected: true,
+    });
+    const fallbackText = 'Recovered through the fallback model';
+    const candidates = [
+      candidate('primary', { throwBefore: error, completeError: error }, providerId),
+      candidate('fallback', {
+        streamEvents: [{ type: 'text_delta', text: fallbackText }],
+        completeResult: { content: [{ type: 'text', text: fallbackText }], stopReason: 'end_turn' },
+      }),
+    ].map(entry => ({
+      ...entry,
+      build: async () => {
+        requests.push({ profileId: entry.profileId, elapsedMs: Date.now() - start });
+        return entry.build();
+      },
+    }));
+    try {
+      const provider = createRotatingProvider({ providerId, candidates });
+      const response = method === 'stream'
+        ? collect(provider.stream(PARAMS))
+        : provider.complete(PARAMS).then(result => result.content);
+      const recovered = expect(response).resolves.toContainEqual({
+        type: method === 'stream' ? 'text_delta' : 'text', text: fallbackText,
+      });
+      await vi.advanceTimersByTimeAsync(7_000);
+      await recovered;
+      expect(requests).toEqual(['primary', 'primary', 'primary', 'primary', 'fallback'].map((profileId, index) => ({
+        profileId, elapsedMs: times[index],
+      })));
+    } finally {
+      vi.useRealTimers();
+      _clearAll();
+    }
   });
 });

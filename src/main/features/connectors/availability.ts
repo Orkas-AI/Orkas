@@ -8,6 +8,7 @@
  */
 import { getGoogleConnectorsConfig, type ConnectorSwitchState } from '../client_config';
 import type { CatalogEntry } from './types';
+import { isSharePointConnectorAvailable, isZohoConnectorAvailable } from '../client_config';
 
 export type ConnectorAvailability = 'enabled' | 'hidden' | 'visible_disabled';
 
@@ -38,6 +39,8 @@ export function isGoogleConnectorId(id: string): boolean {
 }
 
 export function connectorAvailabilityForId(id: string): ConnectorAvailability {
+  if (id === 'sharepoint' && !isSharePointConnectorAvailable()) return 'visible_disabled';
+  if ((id === 'zoho-desk' || id === 'zoho-books') && !isZohoConnectorAvailable()) return 'visible_disabled';
   // Gmail and Drive use Composio; legacy Google OAuth switches do not govern them.
   if (id === 'gmail' || id === 'gdrive') return 'enabled';
   if (!isGoogleConnectorId(id)) return 'enabled';

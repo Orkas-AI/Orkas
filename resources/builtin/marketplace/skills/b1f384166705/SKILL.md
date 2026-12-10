@@ -1,7 +1,7 @@
 ---
 name: swiftui-dev
-description_zh: "评审和重构 SwiftUI 架构、状态边界、渲染、滚动与布局，或依据性能追踪诊断 macOS/iOS 原生热点；不用于 Web 或服务端性能分析。"
-description_en: "Review or refactor SwiftUI architecture, state, rendering, scrolling and layout, or diagnose native macOS/iOS hotspots from profiling evidence; not web or server profiling."
+description_zh: "规划或执行 macOS/iOS 原生 Time Profiler 采样命令、样本导出、符号化与热点分析，含仅提供命令；评审或重构 SwiftUI 架构、状态、渲染、滚动与布局；不用于 Web 或服务端性能分析。"
+description_en: "Plan or perform native macOS/iOS Time Profiler capture, sample export, symbolication and hotspot analysis, including command-only requests; review or refactor SwiftUI architecture, state, rendering, scrolling and layout. Not web or server profiling."
 ---
 
 # SwiftUI Dev

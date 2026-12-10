@@ -68,6 +68,17 @@ export class ProviderError extends CoreAgentError {
   }
 }
 
+export const PROVIDER_TOOL_STOP_CONFLICT = "PROVIDER_TOOL_STOP_CONFLICT";
+
+export class ProviderToolStopConflictError extends ProviderError {
+  override readonly code = PROVIDER_TOOL_STOP_CONFLICT;
+
+  constructor(provider: string) {
+    super("The model reported completion while returning tool calls. Retry to continue.", provider);
+    this.name = "ProviderToolStopConflictError";
+  }
+}
+
 /** Storage retries belong to Session, never to provider/tool replay. */
 export class SessionPersistenceError extends CoreAgentError {
   constructor(public readonly storageCode?: string) {
@@ -443,7 +454,7 @@ const TERMINAL_RECOVERY_CODE_RE = /^(?:CONTEXT_OVERFLOW|context_length_exceeded|
  * Authentication itself is recovered by the credential owner, before Runner. */
 export function isTerminalRecoveryError(err: unknown): boolean {
   return isProviderLegalRestrictionError(err) || isProviderSafetyError(err) || isStorageFullError(err, false)
-    || providerErrorFacts(err, false).codes.some(code => TERMINAL_RECOVERY_CODE_RE.test(code));
+    || providerErrorFacts(err, false).codes.some(code => code === PROVIDER_TOOL_STOP_CONFLICT || TERMINAL_RECOVERY_CODE_RE.test(code));
 }
 
 function hasPermanentFailureSignal(policy: CompiledRetryErrorPolicy, err: unknown): boolean {
@@ -529,6 +540,9 @@ export function classifyRetryableErrorWithPolicy(
   // Storage exhaustion is never retryable, even when a runtime policy
   // replaces the ordinary permanent-status/message/code blacklists.
   if (isStorageFullError(err, false)) return null;
+
+  // The response already carried output and an ambiguous operation proposal.
+  if (providerErrorFacts(err, false).codes.includes(PROVIDER_TOOL_STOP_CONFLICT)) return null;
 
   // Structured permanent facts take precedence over transient wrappers.
   if (providerCredentialFailure(err, false)) return null;

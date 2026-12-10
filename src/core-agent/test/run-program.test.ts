@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as path from "node:path";
 
 import {
   createRunProgramTool,
@@ -244,11 +245,19 @@ for (const row of page.records) text(row.value);` }, ctx());
     expect(runProgram.description).toContain("Use bash for local files, shell/CLI, Python, Node");
     expect(runProgram.description).toContain("native dependencies/scripts");
     expect(runProgram.description).toContain("tools.<exact_snake_case_name>(direct args)");
+    expect(runProgram.description).toContain("Pass tool data without retyping");
     expect(runProgram.description).toContain("tool_load reveals schemas, not permission");
     expect(runProgram.description).toContain("child policy/concurrency apply");
     expect(runProgram.description).toContain("Emit a compact result");
     expect(runProgram.description).not.toContain("deterministic compute/data work");
     expect(runProgram.description).not.toContain("Object.keys");
+    const tagged = createRunProgramTool({
+      listToolNames: () => [],
+      invokeTool: async () => ({ status: "completed", result: { content: "unused" } }),
+      eligibilityMarkers: true,
+    });
+    expect(toToolDefinition(tagged).description).toContain("Pass tool data without retyping");
+    expect(tagged.description).toContain("unmarked direct-only");
     expect(runProgram.inputSchema).toEqual({
       type: "object",
       properties: {
@@ -444,6 +453,30 @@ for (const row of page.records) text(row.value);` }, ctx());
     expect(result.isError).toBe(true);
     expect(result.content).toContain("Unknown tools.listFiles");
     expect(result.content).toContain("Did you mean tools.list_files?");
+  });
+
+  it("uses the failing call site for spelling guidance when earlier source mentions other methods", async () => {
+    const runProgram = tool({ names: ["list_files", "read_files"] });
+    const result = await runProgram.execute({ code: `// tools.readFiles({})
+      const example = '😀 tools.readFiles({})'; await tools['listFiles']({});`,
+    }, ctx());
+
+    const failure = incomplete(result);
+    expect(failure.attempted_calls).toBe(0);
+    expect(failure.message).toContain("Did you mean tools.list_files?");
+    expect(failure.message).not.toContain("readFiles");
+  });
+
+  it("preserves the original error when a different expression fails", async () => {
+    const runProgram = tool({ names: ["list_files"] });
+    const result = await runProgram.execute({
+      code: "if (false) tools.listFiles({}); const number = 1; number();",
+    }, ctx());
+
+    const failure = incomplete(result);
+    expect(failure.attempted_calls).toBe(0);
+    expect(failure.message).toContain("not a function");
+    expect(failure.message).not.toContain("listFiles");
   });
 
   it("explains that text and json are output functions, not helper libraries", async () => {
@@ -740,7 +773,7 @@ if (!saved.ok) {
     expect(childObservedAbort).toBe(true);
   });
 
-  it("cancels a child call the program left un-awaited once the program finishes", async () => {
+  it("reports an incomplete program and cancels a child call left un-awaited", async () => {
     // A completed program used to leave a fire-and-forget child running with
     // a live signal (2026-08-28 review C-1).
     let childObservedAbort = false;
@@ -756,8 +789,9 @@ if (!saved.ok) {
     const result = await runProgram.execute({
       code: "tools.slow_read({}); text('returned early');",
     }, ctx());
-    expect(result.content).toContain("returned early");
     expect(childObservedAbort).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({ status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 1, completed_calls: 0 });
   });
 
   it("closes unawaited queued child calls and ignores their late results after completion", async () => {
@@ -779,9 +813,10 @@ if (!saved.ok) {
     const result = await runProgram.execute({
       code: "for (let id = 0; id < 3; id++) tools.write({id}); text('returned early');",
     }, ctx());
-    expect(result.content).toContain("returned early");
     expect(started).toEqual([0]);
     expect(childAborted).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({ status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 3, completed_calls: 0 });
     const terminalSnapshot = JSON.stringify(result);
     finishChild();
     // Drain callbacks from the deliberately non-cooperative child. Neither
@@ -791,6 +826,59 @@ if (!saved.ok) {
     expect(JSON.stringify(result)).toBe(terminalSnapshot);
     expect((await runProgram.execute({ code: "text('next program');" }, ctx())).content)
       .toContain("next program");
+  });
+
+  it.each(["", "text('Both files are ready.');"])("retains completed files but does not report success with a pending write (%s)", async output => {
+    const committed: string[] = [];
+    let cancelled = false;
+    const runProgram = tool({
+      names: ["write"],
+      invoke: async (_name, input, childCtx) => {
+        const filename = String(input.path);
+        if (filename === "second.txt") {
+          await new Promise<void>(resolve => childCtx.signal!.addEventListener("abort", () => {
+            cancelled = true;
+            resolve();
+          }, { once: true }));
+          return { status: "aborted", code: "E_PROGRAM_ABORTED", reason: "cancelled" };
+        }
+        committed.push(filename);
+        return { status: "completed", result: { content: "written", observations: {
+          fileChanges: [{ operation: "create", sourcePath: path.join(ctx().workingDir!, filename), beforeExists: false, afterExists: true }],
+        } } };
+      },
+    });
+    const result = await runProgram.execute({
+      code: `await tools.write({path: 'first.txt'}); tools.write({path: 'second.txt'}); ${output}`,
+    }, ctx());
+    expect(cancelled).toBe(true);
+    expect(committed).toEqual(["first.txt"]);
+    expect(result.isError).toBe(true);
+    expect(incomplete(result)).toMatchObject({
+      status: "incomplete", reason: "E_PROGRAM_PENDING_CALLS", attempted_calls: 2, completed_calls: 1,
+      execution: { changed_files: { total: 1, items: [{ path: "first.txt", operation: "create" }] } },
+    });
+    expect(result.observations?.programExecution?.childCalls).toMatchObject({ attempted: 2, succeeded: 1 });
+    expect(result.content).not.toContain("Both files are ready.");
+  });
+
+  it("accepts an earlier un-awaited call when all actual calls have settled before return", async () => {
+    const committed: string[] = [];
+    const runProgram = tool({
+      names: ["write"],
+      limits: { maxConcurrentToolCalls: 1 },
+      invoke: async (_name, input) => {
+        committed.push(String(input.path));
+        return { status: "completed", result: { content: "written" } };
+      },
+    });
+    const result = await runProgram.execute({
+      code: "tools.write({path: 'first.txt'}); await tools.write({path: 'second.txt'}); text('Both files are ready.');",
+    }, ctx());
+    expect(committed).toEqual(["first.txt", "second.txt"]);
+    expect(result.isError).not.toBe(true);
+    expect(receipt(result)).toMatchObject({ attempted_calls: 2, completed_calls: 2, failed_calls: 0 });
+    expect(result.content).toContain("Both files are ready.");
   });
 
   it("rejects oversized child arguments before they reach the host and remains usable", async () => {
@@ -876,6 +964,40 @@ text('caught quota error');
         hash: "sha256:after",
       }],
     });
+  });
+
+  it.each([
+    { workingDir: undefined, target: path.resolve("/tmp/orkas-other/report.json") },
+    { workingDir: path.resolve("/tmp/orkas-current"), target: path.resolve("/tmp/orkas-other/report.json") },
+    ...(process.platform === "win32" ? [{ workingDir: "C:\\work", target: "D:\\reports\\report.json" }] : []),
+  ])("returns an actionable artifact and receipt path for $workingDir / $target", async ({ workingDir, target }) => {
+    const runProgram = tool({
+      names: ["write"],
+      invoke: async () => ({
+        status: "completed",
+        result: {
+          content: "saved",
+          observations: {
+            fileChanges: [{
+              operation: "create",
+              sourcePath: target,
+              beforeExists: false,
+              afterExists: true,
+              afterBytes: 12,
+            }],
+          },
+        },
+      }),
+    });
+    const result = await runProgram.execute({
+      code: "const result=await tools.write({}); json(result.artifacts);",
+    }, { workingDir, state: {} });
+    expect(result.isError).toBeFalsy();
+    const artifacts = JSON.parse(result.content.split("\n\n").at(-1)!);
+    const returned = artifacts[0].path;
+    expect(path.resolve(workingDir ?? ".", returned)).toBe(path.resolve(target));
+    expect(receipt(result).changed_files.items[0].path).toBe(returned);
+    expect(result.observations?.fileChanges?.[0].sourcePath).toBe(target);
   });
 
   it("charges program-visible artifact identities to the aggregate result limit", async () => {
@@ -999,6 +1121,23 @@ text('caught quota error');
     const silentFailure = await failedChild.execute({ code: "await tools.write({ path: 'out.txt' });" }, ctx());
     expect(incomplete(silentFailure).reason).toBe("E_PROGRAM_NO_OUTPUT");
   });
+});
+
+it('advertises and enforces the same configured source limit for code and saved files', async () => {
+  const source = "text('ok')";
+  let savedSource = source;
+  const runProgram = tool({
+    limits: { maxSourceChars: 10 },
+    loadSourceFile: async () => ({ status: 'completed', source: savedSource, resolvedPath: '/tmp/report.js' }),
+  });
+  const fields = toToolDefinition(runProgram).inputSchema.properties as any;
+  expect(fields.code.maxLength).toBe(10);
+  expect(fields.path.description).toMatch(/10 UTF-16/);
+  expect((await runProgram.execute({ path: 'report.js' }, ctx())).content).toContain('ok');
+  savedSource += ' ';
+  for (const input of [{ path: 'report.js' }, { code: savedSource }]) {
+    expect(incomplete(await runProgram.execute(input, ctx())).reason).toBe('E_PROGRAM_SOURCE_LIMIT');
+  }
 });
 
 it('accepts an empty alternate source but never executes conflicting or malformed sources', async () => {

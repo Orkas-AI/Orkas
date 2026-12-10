@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { renameWithRetry } from '../storage';
 
 export interface AtomicDirectoryReplaceOptions {
   assertReady?: () => void;
@@ -98,7 +99,11 @@ export async function replaceDirectoryAtomically(
   const parent = path.dirname(target);
   await fsp.mkdir(parent, { recursive: true });
   await recoverPreviousDirectory(target, opts);
-  const staged = await fsp.mkdtemp(path.join(parent, `.${path.basename(target)}.install-`));
+  const prefix = path.join(parent, `.${path.basename(target)}.install-`);
+  // Windows mkdtemp needs an extended-length path for long sibling names.
+  // Keep the same path representation as the parent for the sweep and callers.
+  const temporary = await fsp.mkdtemp(path.toNamespacedPath(prefix));
+  const staged = path.join(parent, path.basename(temporary));
   const backup = `${staged}.previous`;
   let previousMoved = false;
   let stagedActivated = false;
@@ -116,7 +121,10 @@ export async function replaceDirectoryAtomically(
       }
 
       try {
-        await fsp.rename(staged, target);
+        // Short-lived Windows share locks on staged files can block directory
+        // activation. Retain the existing rollback if the lock outlasts the retry.
+        if (process.platform === 'win32') await renameWithRetry(staged, target);
+        else await fsp.rename(staged, target);
         stagedActivated = true;
         assertReady();
         await commit();

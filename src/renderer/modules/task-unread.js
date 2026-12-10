@@ -204,7 +204,8 @@ function _listUnreadTasks() {
 
 function _isConversationUnread(cid) {
   _taskUnreadEnsureOwner();
-  return _taskUnreadByCid.has(String(cid || ''));
+  const id = String(cid || '');
+  return _taskUnreadByCid.has(id);
 }
 
 function _taskUnreadProjectCount(projectId) {
@@ -366,13 +367,13 @@ function _taskUnreadSetDot(el, visible) {
 function _refreshUnreadTaskIndicators(projectIdOverride) {
   _taskUnreadEnsureOwner();
   _taskUnreadHydrateScopes();
-
   // Unread attention belongs only to the sidebar navigation. Other task-list
   // surfaces reuse `.conv-item`, so keep the selector scoped or the same task
   // will incorrectly grow a dot in project/content workbenches too.
   if (typeof document?.querySelectorAll === 'function') {
     for (const item of document.querySelectorAll('.sidebar-conversation-nav .conv-item[data-cid]')) {
-      const unread = _taskUnreadByCid.has(item.dataset?.cid || '');
+      const cid = item.dataset?.cid || '';
+      const unread = _taskUnreadByCid.has(cid);
       item.classList?.toggle?.('has-unread', unread);
       const row = item.querySelector?.(':scope > .conv-item-row')
         || item.querySelector?.('.conv-item-row');
@@ -402,7 +403,8 @@ function _refreshUnreadTaskIndicators(projectIdOverride) {
     else if (record.projectId) projectsCount += 1;
   }
   _taskUnreadSetDot(document.getElementById?.('tasks-unread-dot'), globalCount > 0);
-  _taskUnreadSetDot(document.getElementById?.('projects-unread-dot'), projectsCount > 0 || !!window.TodoDue?.hasProjects());
+  _taskUnreadSetDot(document.getElementById?.('projects-unread-dot'), projectsCount > 0
+    || !!window.TodoDue?.hasProjects());
   // The Today section mirrors rows that also live under Tasks or a Project, so
   // its header follows the rows it currently shows rather than an ownership
   // count; the loop above has just settled each row's `has-unread` class.

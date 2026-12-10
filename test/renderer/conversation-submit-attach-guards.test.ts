@@ -1,5 +1,5 @@
 import { composerAccessorSource, composerDraftSource } from './composer-test-source';
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
@@ -68,6 +68,7 @@ function loadConversation(overrides: Record<string, any> = {}, surface = 'PC') {
     escapeHtml,
     t: (key: string) => key,
     currentCid: '',
+    _isProjectSelected: () => true,
     conversations: [],
     pendingConvs: new Map(),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -120,6 +121,22 @@ describe('empty addressed composer requests', () => {
     expect(requests).toBe(0);
     expect(elements[inputId].value).toBe(text);
   });
+});
+
+it('does not send a project draft through the previous project while navigation is still loading', async () => {
+  const modelCheck = vi.fn(() => false);
+  const { context, elements } = loadConversation({
+    _isProjectSelected: (pid: string) => pid === 'p_next',
+    ensureModelConfigured: modelCheck,
+  });
+  vm.runInContext(fs.readFileSync(path.join(rendererRoot, 'modules/project-detail.js'), 'utf8'), context);
+  vm.runInContext("_projectDetailPid = 'p_previous'", context);
+  elements['project-chat-input'] = stubEl({ value: 'Use the current project brief.' });
+
+  await context._submitProjectChat();
+
+  expect(modelCheck).not.toHaveBeenCalled();
+  expect(elements['project-chat-input'].value).toBe('Use the current project brief.');
 });
 
 describe('attachment order continuity across input surfaces', () => {
@@ -380,11 +397,15 @@ describe('conversation send ownership across navigation', () => {
 });
 
 describe('composer attachment send lifecycle', () => {
-  function setup(entry: string) {
+  function setup(entry: string, { realRecipient = false } = {}) {
     const sends: any[] = [];
     const alerts: string[] = [];
     const requests: string[] = [];
     const { context, elements } = loadConversation({ currentCid: 'task-a' });
+    const recipientHandlers = {
+      _recipientSnapshotForSend: context._recipientSnapshotForSend,
+      _applyRecipientPrefixWithSnapshot: context._applyRecipientPrefixWithSnapshot,
+    };
     if (entry === 'project') {
       vm.runInContext(fs.readFileSync(path.join(rendererRoot, 'modules/project-detail.js'), 'utf8'), context);
       vm.runInContext("_projectDetailPid = 'p_send'", context);
@@ -421,6 +442,7 @@ describe('composer attachment send lifecycle', () => {
         throw new Error('Unexpected send request');
       },
     });
+    if (realRecipient) Object.assign(context, recipientHandlers);
     const inputId = entry === 'conversation' ? 'chat-input'
       : entry === 'project' ? 'project-chat-input' : 'new-chat-input';
     elements[inputId] = stubEl({ value: 'Send this text' });
@@ -541,6 +563,19 @@ describe('composer attachment send lifecycle', () => {
     expect(sends[0][2]?.attachments || []).toEqual([]);
   });
 
+  it.each(['new-chat', 'conversation', 'project'])('sends %s text even if attachment storage is unavailable', async (entry) => {
+    const { context, submit, alerts, sends } = setup(entry);
+    const fetch = context.apiFetch;
+    context.apiFetch = async (url: string) => {
+      if (url.endsWith('/attachments') || url.endsWith('/adopt')) throw new Error('Attachment storage unavailable');
+      return fetch(url);
+    };
+    await submit();
+    expect(alerts).toEqual([]);
+    expect(sends).toHaveLength(1);
+    expect(sends[0][2]?.attachments ?? []).toEqual([]);
+  });
+
   it('keeps a selected message retryable when its file disappears during send preflight', async () => {
     const { context, cid, submit, sends, alerts } = setup('conversation');
     context._chatAttachSet(cid, [{ name: 'chosen.txt', kind: 'text', bytes: 1, status: 'ready' }]);
@@ -555,6 +590,8 @@ describe('composer attachment send lifecycle', () => {
     context.pendingConvs = new Map();
     context._beginTaskSurfaceAbortRefresh = () => ({ settled: false });
     context._refreshTaskSurfacesAfterAbort = () => {};
+    const selected = { name: 'brief.txt', kind: 'text', bytes: 1, status: 'ready' };
+    context._chatAttachSet(cid, [selected]);
     context._updateConvSidebarBadge = () => {};
     context._updateConvSendUI = () => {};
     let resume!: () => void;
@@ -571,6 +608,7 @@ describe('composer attachment send lifecycle', () => {
       if (url.endsWith('/attachments')) {
         reached();
         if (phase === 'attachments') await held;
+        return { json: async () => ({ ok: true, items: [selected] }) };
       }
       return fetch(url, options);
     };
@@ -594,14 +632,23 @@ describe('composer attachment send lifecycle', () => {
     expect(sends).toHaveLength(1);
   });
 
-  it.each(['new-chat', 'conversation', 'project'])('ignores repeated %s submit during an empty attachment preflight', async (entry) => {
+  it.each(['new-chat', 'conversation', 'project'])('ignores repeated %s submit during a selected attachment preflight', async (entry) => {
     const fixture = setup(entry);
-    const { context, submit, sends, alerts, requests } = fixture;
+    const { context, cid, submit, sends, alerts, requests } = fixture;
+    const selected = { name: 'brief.txt', kind: 'text', bytes: 1, status: 'ready' };
+    context._chatAttachSet(cid, [selected]);
     const fetch = context.apiFetch;
     let resume!: () => void;
     const held = new Promise<void>((resolve) => { resume = resolve; });
     context.apiFetch = async (url: string) => {
-      if (url.endsWith('/attachments')) await held;
+      if (url.endsWith('/attachments')) {
+        await held;
+        requests.push(url);
+        return { json: async () => ({ ok: true, items: [selected] }) };
+      }
+      if (url.endsWith('/adopt')) return { json: async () => ({
+        ok: true, items: [{ sourceName: selected.name, targetName: selected.name }],
+      }) };
       return fetch(url);
     };
     const first = submit();
@@ -669,6 +716,96 @@ describe('composer attachment send lifecycle', () => {
     expect(alerts).toEqual([]);
     expect(requests.filter((url) => url.endsWith('/send'))).toHaveLength(1);
     expect(sends).toEqual([]);
+    expect(elements[inputId].value).toBe('');
+  });
+
+  it.each([false, true])('reuses the original submission after settlement (automatic recipient change: %s)', async (automaticChange) => {
+    const { context, cid, elements, inputId, submit, sends, requests } = setup('conversation', { realRecipient: true });
+    const fetch = context.apiFetch;
+    const bodies: Array<Record<string, unknown>> = [];
+    const notices: string[] = [];
+    let busy = true;
+    context.isConvPending = () => busy;
+    context.uiToast = (notice: string) => notices.push(notice);
+    context._confirmConversationSend = vi.fn(async () => ({ status: 'unconfirmed' }));
+    context.apiFetch = async (url: string, options: { body: string }) => {
+      if (!url.endsWith('/send')) return fetch(url);
+      requests.push(url);
+      bodies.push(JSON.parse(options.body));
+      if (bodies.length === 1) throw new Error('Controlled interruption before admission');
+      return { json: async () => ({ ok: true }) };
+    };
+
+    await submit();
+    expect(elements[inputId].value).toBe('Send this text');
+    expect(notices).toEqual(['chat.send_unconfirmed']);
+    if (automaticChange) {
+      context._rememberServerFloor(cid, { active_recipient: 'next-agent', active_recipient_revision: 1 });
+      await context._evaluateAutoRecipient(cid);
+      expect(context.getChatRecipient('conversation').id).toBe('next-agent');
+    }
+    busy = false;
+    await submit();
+    expect(bodies[1]).toEqual({ ...bodies[0], retry_submission_started_at: expect.any(Number) });
+    expect(context._confirmConversationSend).toHaveBeenCalledTimes(2);
+    expect(sends).toEqual([]);
+    expect(elements[inputId].value).toBe('');
+
+    busy = true;
+    elements[inputId].value = 'Send this text';
+    await submit();
+    expect(bodies[2].client_msg_id).not.toBe(bodies[0].client_msg_id);
+    expect(bodies[2]).not.toHaveProperty('retry_submission_started_at');
+  });
+
+  it.each([
+    { oldReceipt: 'accepted', chooseWhileSending: false },
+    { oldReceipt: 'unconfirmed', chooseWhileSending: false },
+    { oldReceipt: 'accepted', chooseWhileSending: true },
+  ])('sends unchanged text to the newly selected recipient (old receipt: $oldReceipt, changed while sending: $chooseWhileSending)', async ({ oldReceipt, chooseWhileSending }) => {
+    const { context, elements, inputId, cid, submit } = setup('conversation', { realRecipient: true });
+    const agent = { kind: 'agent', id: 'review-agent', name: 'QuoteAnalyst' };
+    elements[inputId].dispatchEvent = () => true;
+    context._rememberServerFloor(cid, { active_recipient: agent.id, active_recipient_revision: 1 });
+    await context._evaluateAutoRecipient(cid);
+    expect(context.getChatRecipient('conversation').id).toBe(agent.id);
+    context.isConvPending = () => true;
+    context.uiToast = () => {};
+    context._confirmConversationSend = vi.fn(async () => ({ status: oldReceipt }));
+    const fetch = context.apiFetch;
+    const posts: Array<Record<string, unknown>> = [];
+    let posted!: () => void;
+    let settle!: () => void;
+    const firstPost = new Promise<void>(resolve => { posted = resolve; });
+    const firstResponse = new Promise<void>(resolve => { settle = resolve; });
+    context.apiFetch = async (url: string, options: { body: string }) => {
+      if (url.endsWith('/floor')) return { json: async () => ({ ok: true }) };
+      if (!url.endsWith('/send')) return fetch(url, options);
+      posts.push(JSON.parse(options.body));
+      if (posts.length !== 1) return { json: async () => ({ ok: true }) };
+      posted();
+      if (chooseWhileSending) await firstResponse;
+      return { json: async () => ({ ok: false, send_receipt: 'unconfirmed' }) };
+    };
+
+    const sending = submit();
+    try {
+      await (chooseWhileSending ? Promise.race([firstPost, sending]) : sending);
+      expect(posts[0]).toMatchObject({ content: 'Send this text' });
+      context._toggleComposerRecipient('conversation', agent);
+      expect(context.getChatRecipient('conversation').kind).toBe('commander');
+      expect(elements[inputId].value).toBe('Send this text');
+    } finally {
+      settle();
+      await sending;
+    }
+    await submit();
+
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toMatchObject({ content: '@commander Send this text' });
+    expect(posts[1].client_msg_id).not.toBe(posts[0].client_msg_id);
+    expect(posts[1]).not.toHaveProperty('retry_submission_started_at');
+    expect(context._confirmConversationSend).not.toHaveBeenCalled();
     expect(elements[inputId].value).toBe('');
   });
 });
@@ -842,7 +979,7 @@ describe('submitted composer ownership across asynchronous sends', () => {
     const s = loadSender(true, 'send');
     const first = s.context.handleChatSubmit();
     await s.reachedBoundary;
-    s.release({ ok: false, error: 'injected rejection' });
+    s.release({ ok: false, admission_rejected: true, error: 'injected rejection' });
     await first;
     expect(s.input.value).toBe('First message');
     expect(s.context._getQuotes('c1').map((q: any) => q.msgId)).toEqual(['first']);

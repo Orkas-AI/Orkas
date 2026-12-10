@@ -67,8 +67,8 @@ describe('project identity across PC pages', () => {
     const cards = projects.map(project => context._renderTodoCard({ id: 'task', status: 'todo', assignee_uid: 'me' }, {
       pid: project.project_id, project, showProject: true, agents: [], members: [],
     }));
-    expect(cards.map(card => icon(card.children.find((node: any) => node.className === 'todo-card-meta')
-      .children.find((node: any) => node.className === 'todo-card-project').innerHTML))).toEqual(expected);
+    expect(cards.map(card => icon(card.children.find((node: any) => node.dataset.action === 'todo-project').innerHTML)))
+      .toEqual(expected);
   });
 
   it('refreshes the Library scope selector after project refresh and keeps global scope a folder', () => {

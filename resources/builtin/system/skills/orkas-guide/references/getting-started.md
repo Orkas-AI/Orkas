@@ -8,7 +8,7 @@ Start in **Commander** to describe the outcome, provide context, follow the work
 |---|---|---|
 | **Task / conversation** | Carry out a concrete request and retain its discussion, execution and results; enough for a one-off request. | Follow up in the same task when its context still applies. |
 | **Project** | Group related tasks when they need shared goals, rules, sources or specialist resources over time. | Reuse an existing suitable Project; creating one does not itself start work. |
-| **Goal** | State what the Project should achieve, optionally with success criteria. | The tab is off by default. |
+| **Goal** | State what the Project should achieve, optionally with success criteria. | Open Goal in the Project's Context card. |
 | **Rules** | State standing requirements and preferred output that apply across Project conversations. | Temporary directions belong in the current task. |
 | **To-do** | Track specific work that needs a status, responsible Agent or member, deadline or materials. | Can link to an execution conversation and run manually or through enabled auto-advance; a deadline is not a scheduled start. |
 | **Auto** | Start a saved instruction at a future time or on a repeating schedule. | Runs continue in the automation's conversation; the assigned device and required access must be available. |
@@ -31,7 +31,7 @@ Commander is also the in-app support entry point. Ask it any Orkas usage questio
 
 ## Complete a first task
 
-1. Open **Commander** and start a new task.
+1. Open **New Task** to start with **Commander**. Use **Home** for quick starts or **Activity** to return to work that needs attention.
 2. Describe the desired result and any important constraints.
 3. Add a file or select an available Orkas resource if the task needs context.
 4. Send the request and follow the task status.
@@ -44,9 +44,9 @@ The task composer separates three choices:
 - **Recipient:** choose one or more Agents with @ mentions or the recipient panel. Panel selections and explicit mentions stay synchronized. Selected Agents have a checkmark and appear at the top of the panel; remove one there or select its row again to remove the corresponding mention. A selected Skill or Connector is task context/capability, not another recipient.
 - **Workspace:** choose the folder the task may read from and save or change files in. Attaching a file does not change the Workspace.
 
-Write each instruction as **@Agent + description**. An opening @ overrides the current recipient; text before the first @ belongs to the current recipient. Later mentions start new instructions, and adjacent mentions share the following description. The panel inserts mentions at the cursor and shows every recipient, including the owner of an unaddressed first instruction. Quoted mentions remain context.
+To send work directly, start with **@Agent** and describe the result you want. If you mention several Agents or address one partway through a message, Orkas can use the whole request to assign work. Say what each Agent should do. Mentions inside quoted messages stay part of the quote.
 
-After a message is accepted, one recipient stays selected; multiple recipients reset the next message to Commander. A failed send keeps the draft. A manual single-Agent choice stays selected through normal completion. A Commander handoff selects its Agent. Temporary delegation keeps the current recipient until an Agent requests your input; a pending input form selects its owner. You can ask that Agent to explain the form without submitting it. Automatic selection ends when the task completes, is cancelled, or hands back; an explicit transfer to Commander selects Commander, while a newer user choice takes precedence. Automation setup keeps its single-recipient selection.
+After a message is accepted, a sole assignee stays selected. Multiple assignees reset the next message to Commander. A failed send keeps the draft. A manual single-Agent choice stays selected through normal completion. A Commander handoff selects its Agent. Temporary delegation keeps the current recipient until an Agent requests your input. A pending input form selects its owner. You can ask that Agent to explain the form without submitting it. Automatic selection ends when the task completes, is cancelled, or hands back. An explicit transfer to Commander selects Commander, while a newer user choice takes precedence. Automation setup keeps its single-recipient selection.
 
 The current controls and settings rows are authoritative for the available choices.
 When explaining these controls, keep **view models**, **switch models**, and **add a model** as three explicit model actions; “manage models” alone does not explain the control completely.

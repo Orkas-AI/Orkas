@@ -11,12 +11,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import { isIP } from 'node:net';
 import * as path from 'node:path';
 
 import { composeAbortSignal } from '../../util/abort.js';
 import { MAX_IMAGE_ATTACHMENT_BYTES } from '../chat_attachments.js';
-import { downloadBinaryWithProxyPolicy } from '../../util/proxy-dispatcher.js';
+import { downloadBinaryWithProxyPolicy, isPublicRemoteIp, publicHttpsDownloadUrl } from '../../util/proxy-dispatcher.js';
+
+export { isPublicRemoteIp as isPublicRemoteMediaIp } from '../../util/proxy-dispatcher.js';
 
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const JPEG_SIGNATURE = Buffer.from('ffd8', 'hex');
@@ -359,55 +360,6 @@ export function decodeLocalAgentMediaData(raw: unknown, declaredMime?: unknown):
   return inspectLocalAgentMedia(buffer, mime);
 }
 
-function isPublicRemoteMediaIpv4(address: string): boolean {
-  const parts = address.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b, c] = parts;
-  return !(
-    a === 0 || a === 10 || a === 127 || a >= 224
-    || (a === 100 && b >= 64 && b <= 127)
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168)
-    || (a === 192 && b === 0 && (c === 0 || c === 2))
-    || (a === 198 && (b === 18 || b === 19))
-    || (a === 198 && b === 51 && c === 100)
-    || (a === 203 && b === 0 && c === 113)
-  );
-}
-
-export function isPublicRemoteMediaIp(address: string): boolean {
-  const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%[^%]+$/, '');
-  if (isIP(normalized) === 4) return isPublicRemoteMediaIpv4(normalized);
-  if (isIP(normalized) !== 6) return false;
-  return !(
-    normalized === '::' || normalized === '::1'
-    || normalized.startsWith('::ffff:')
-    || /^(?:fc|fd)/.test(normalized)
-    || /^fe[89ab]/.test(normalized)
-    || /^ff/.test(normalized)
-    || /^2001:db8(?:[:]|$)/.test(normalized)
-  );
-}
-
-function validateRemoteMediaUrl(raw: string): URL {
-  let url: URL;
-  try { url = new URL(raw); }
-  catch { throw new Error('malformed remote media URL'); }
-  // The remote URL remains available to the renderer as the compatibility
-  // fallback, but main-process background materialization is HTTPS-only.
-  if (url.protocol !== 'https:') throw new Error('background media download requires HTTPS');
-  if (url.username || url.password) throw new Error('remote media URL must not use URL credentials');
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
-    throw new Error('remote media URL resolves to a local host');
-  }
-  if (isIP(hostname) && !isPublicRemoteMediaIp(hostname)) {
-    throw new Error('remote media URL resolves to a non-public address');
-  }
-  return url;
-}
-
 export async function downloadLocalAgentMedia(
   uri: string,
   declaredMime: unknown,
@@ -419,7 +371,8 @@ export async function downloadLocalAgentMedia(
   const maxBytes = kind === 'image' ? MAX_IMAGE_ATTACHMENT_BYTES : LOCAL_AGENT_MEDIA_VIDEO_MAX_BYTES;
   const composed = composeAbortSignal(signal, timeoutMs, 'remote media download timed out');
   try {
-    const url = validateRemoteMediaUrl(uri);
+    const url = publicHttpsDownloadUrl(uri);
+    if (!url) throw new Error('remote media requires a public HTTPS URL');
     const result = await downloadBinaryWithProxyPolicy(url.toString(), {
       label: 'local agent remote media download',
       signal: composed.signal,
@@ -427,7 +380,7 @@ export async function downloadLocalAgentMedia(
       redirect: 'error',
       retries: 0,
       headers: { Accept: kind === 'video' ? 'video/*' : 'image/*' },
-      isAllowedDirectAddress: isPublicRemoteMediaIp,
+      isAllowedDirectAddress: isPublicRemoteIp,
       validate: body => {
         const inspected = inspectLocalAgentMedia(body, declaredMime, name || url.pathname);
         if ('reason' in inspected) throw new Error(`remote media rejected: ${inspected.reason}`);

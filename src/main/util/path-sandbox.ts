@@ -18,6 +18,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileSystemForPath } from './user-file-fs';
 
@@ -131,4 +132,16 @@ export function isPathAllowed(
     if (candidateKey.startsWith(prefix)) return true;
   }
   return false;
+}
+
+/**
+ * A folder whose whole tree must not be shared with a previewed page: the
+ * file-system root, the home folder, or anything above it, since that would
+ * expose every project below. `rootReal` is a real path.
+ */
+export function isFolderTooBroadToShare(rootReal: string): boolean {
+  if (rootReal === path.parse(rootReal).root) return true;
+  let home = os.homedir();
+  try { home = fs.realpathSync(home); } catch { /* keep the unresolved home */ }
+  return !!home && isPathAllowed(home, [rootReal]);
 }

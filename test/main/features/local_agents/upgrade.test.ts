@@ -150,6 +150,152 @@ setInterval(() => {}, 1000);`], 1000, 'failure');
 });
 
 describe('CLI installation ownership', () => {
+  it.each([
+    ['claude', '@anthropic-ai/claude-code', 'claude'],
+    ['opencode', '@opencode/cli', 'opencode'],
+    ['opencode', 'opencode-ai', 'opencode'],
+  ] as const)('recognizes the official Windows npm native executable shim: %s %s', async (type, pkg, alias) => {
+    const packageRoot = path.join(root, 'node_modules', pkg);
+    const entry = executable(path.join(packageRoot, 'bin', alias + '.exe'), '');
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: pkg, bin: { [alias]: 'bin/' + alias + '.exe' } }));
+    const bin = path.join(root, alias + '.cmd');
+    const header = ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0'].join('\r\n');
+    const target = path.relative(root, entry).split(path.sep).join('\\');
+    const shim = header + '\r\n"%dp0%\\' + target + '"  %*\r\n';
+    fs.writeFileSync(bin, shim);
+    const npm = executable(path.join(root, 'npm.cmd'), '');
+    vi.spyOn(spawnCommand, 'resolveCliCommand').mockReturnValue({ command: 'cmd.exe', args: ['/d', '/c', bin] });
+    vi.spyOn(which, 'whichBin').mockResolvedValue(npm);
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'npm', command: npm,
+        args: ['install', '--global', pkg + '@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
+      // A nonstandard launcher must not upgrade an unrelated installed package.
+      fs.writeFileSync(bin, shim + 'echo different command\r\n');
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'unavailable', reason_code: 'owner_unknown' });
+      fs.writeFileSync(bin, shim);
+      fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: pkg, bin: { [alias]: 'bin/other.exe' } }));
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'unavailable', reason_code: 'owner_unknown' });
+    } finally { Object.defineProperty(process, 'platform', descriptor); }
+  });
+  it.skipIf(process.platform === 'win32').each([
+    ['dsh', '@deepseek-ai/dsh', 'dsh'],
+    ['kimi', '@moonshot-ai/kimi-code', 'kimi'],
+    ['copilot', '@github/copilot', 'copilot'],
+  ] as const)('updates the owning npm prefix for %s', async (type, pkg, alias) => {
+    const packageRoot = path.join(root, 'lib', 'node_modules', pkg);
+    const entry = executable(path.join(packageRoot, 'bin', alias), '');
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: pkg, bin: { [alias]: 'bin/' + alias } }));
+    const npm = executable(path.join(root, 'bin', 'npm'), '');
+    const bin = path.join(root, 'bin', alias);
+    fs.symlinkSync(entry, bin);
+    vi.spyOn(which, 'whichBin').mockResolvedValue(npm);
+    expect(await planCliUpgrade(type, bin)).toEqual({ method: 'npm', command: npm, args: ['install', '--global', pkg + '@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
+    vi.spyOn(which, 'whichBin').mockResolvedValue(null);
+    expect(await planCliUpgrade(type, bin)).toEqual({ method: 'unavailable', reason_code: 'owner_tool_missing' });
+  });
+  it.skipIf(process.platform === 'win32').each([
+    ['kimi', '.kimi-code/bin/kimi', 'upgrade', '--yes', 'kimi'],
+    ['traecli', '.local/share/traecli/releases/current/traecli', 'update', '', 'traecli'],
+    ['cursor', '.local/share/cursor-agent/versions/current/cursor-agent', 'update', '', 'agent'],
+    ['copilot', '.local/bin/copilot', 'update', '', 'copilot'],
+    ['antigravity', '.local/bin/agy', 'update', '', 'agy'],
+    ['hermes', '.local/bin/hermes', 'update', '--yes', 'hermes'],
+  ] as const)('uses only the advertised native command and verified ownership for %s', async (type, relative, command, flag, alias) => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    const help = `Usage: ${alias} ${command} [options]\n  ${flag}  noninteractive`;
+    const source = `console.log(${JSON.stringify(help)});`;
+    const bin = executable(path.join(root, relative), source);
+    if (type === 'hermes') {
+      const checkout = path.join(root, '.hermes', 'hermes-agent');
+      fs.mkdirSync(path.join(checkout, '.git'), { recursive: true });
+      // Create the exact official launcher with a controlled Python stand-in.
+      const python = executable(path.join(checkout, 'venv', 'bin', 'python'), source);
+      fs.writeFileSync(bin, `#!/bin/sh\nexec "${python}" "${path.join(checkout, 'hermes')}" "$@"\n`);
+    }
+    expect(await planCliUpgrade(type, bin)).toEqual({ method: 'native', command: bin, args: [command, ...(flag ? [flag] : [])] });
+    const unknown = executable(path.join(root, 'unmanaged', alias), source);
+    expect(await planCliUpgrade(type, unknown)).toEqual({ method: 'unavailable', reason_code: 'owner_unknown' });
+  });
+  it.skipIf(process.platform === 'win32')('supports the official Hermes durable source launcher without another checkout', async () => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    const checkout = path.join(root, '.hermes', 'hermes-agent');
+    fs.mkdirSync(path.join(checkout, '.git'), { recursive: true });
+    const target = executable(path.join(checkout, '.hermes', 'bin', 'hermes'),
+      'console.log("Usage: hermes update [options]\\n  --yes");');
+    const bin = executable(path.join(root, '.local', 'bin', 'hermes'), '');
+    fs.writeFileSync(bin, `#!/bin/sh\nexec "${target}" "$@"\n`);
+    expect(await planCliUpgrade('hermes', bin)).toEqual({ method: 'native', command: bin, args: ['update', '--yes'] });
+    const other = executable(path.join(root, 'other', 'hermes'), 'console.log("Usage: hermes update [options]\\n  --yes");');
+    fs.writeFileSync(bin, `#!/bin/sh\nexec "${other}" "$@"\n`);
+    expect(await planCliUpgrade('hermes', bin)).toEqual({ method: 'unavailable', reason_code: 'owner_unknown' });
+  });
+  it.skipIf(process.platform === 'win32')('keeps a real-sized OpenClaw manifest within the bounded package check', async () => {
+    const pkg = 'openclaw';
+    const packageRoot = path.join(root, 'lib', 'node_modules', pkg);
+    const entry = executable(path.join(packageRoot, 'openclaw.mjs'), '');
+    const manifest = path.join(packageRoot, 'package.json');
+    fs.writeFileSync(manifest, JSON.stringify({ name: pkg, bin: { openclaw: 'openclaw.mjs' }, description: 'x'.repeat(75000) }));
+    const npm = executable(path.join(root, 'bin', 'npm'), '');
+    const bin = path.join(root, 'bin', 'openclaw'); fs.symlinkSync(entry, bin);
+    vi.spyOn(which, 'whichBin').mockResolvedValue(npm);
+    expect(await planCliUpgrade('openclaw', bin)).toMatchObject({ method: 'npm', command: npm,
+      args: ['install', '--global', 'openclaw@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
+    fs.writeFileSync(manifest, JSON.stringify({ name: pkg, description: 'x'.repeat(256 * 1024) }));
+    expect(await planCliUpgrade('openclaw', bin)).toEqual({ method: 'unavailable', reason_code: 'owner_unknown' });
+  });
+  it.each([
+    ['claude', 'Anthropic.ClaudeCode'],
+    ['copilot', 'GitHub.Copilot'],
+  ] as const)('maintains the exact user-scope WinGet portable owner for %s', async (type, id) => {
+    const local = path.join(root, 'AppData', 'Local');
+    const bin = executable(path.join(local, 'Microsoft', 'WinGet', 'Packages',
+      id + '_Microsoft.Winget.Source_8wekyb3d8bbwe', type + '.exe'), '');
+    const winget = executable(path.join(root, 'winget.exe'), '');
+    const old = process.env.LOCALAPPDATA;
+    process.env.LOCALAPPDATA = local;
+    vi.spyOn(spawnCommand, 'resolveCliCommand').mockReturnValue({ command: bin, args: [] });
+    vi.spyOn(which, 'whichBin').mockResolvedValue(winget);
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'winget', command: winget,
+        args: ['upgrade', '--id', id, '--exact', '--scope', 'user', '--source', 'winget', '--silent', '--disable-interactivity'] });
+      expect(await planCliUpgrade(type === 'claude' ? 'copilot' : 'claude', bin)).toEqual({ method: 'unavailable', reason_code: 'owner_mismatch' });
+      vi.spyOn(which, 'whichBin').mockResolvedValue(null);
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'unavailable', reason_code: 'owner_tool_missing' });
+    } finally {
+      Object.defineProperty(process, 'platform', descriptor);
+      if (old === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = old;
+    }
+  });
+  it.skipIf(process.platform === 'win32').each([
+    ['claude', '.local/bin/claude.exe', 'claude'],
+    ['traecli', 'AppData/Local/Programs/TraeCLI/bin/traecli.exe', 'traecli'],
+    ['cursor', 'AppData/Local/cursor-agent/agent.cmd', 'agent'],
+    ['antigravity', 'AppData/Local/agy/bin/agy.exe', 'agy'],
+    ['hermes', '.hermes/bin/hermes.exe', 'hermes'],
+  ] as const)('recognizes the official Windows default native layout for %s', async (type, relative, alias) => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    const old = process.env.LOCALAPPDATA; process.env.LOCALAPPDATA = path.join(root, 'AppData', 'Local');
+    if (type === 'hermes') fs.mkdirSync(path.join(root, '.hermes', 'hermes-agent', '.git'), { recursive: true });
+    const bin = executable(path.join(root, relative), `console.log("Usage: ${alias} update [options]\\n  --yes  noninteractive");`);
+    vi.spyOn(spawnCommand, 'resolveCliCommand').mockImplementation((command, args) => ({ command, args: [...args] }));
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
+      expect(await planCliUpgrade(type, bin)).toEqual({ method: 'native', command: bin, args: ['update', ...(type === 'hermes' ? ['--yes'] : [])] });
+    } finally {
+      Object.defineProperty(process, 'platform', descriptor);
+      if (old === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = old;
+    }
+  });
+  it('does not treat the ZCode desktop updater or arbitrary distribution as an in-place CLI updater', async () => {
+    const bin = executable(path.join(root, '.zcode', 'runtime', 'bin', 'zcode'), 'console.log("  update")');
+    expect(await planCliUpgrade('zcode', bin)).toEqual({ method: 'unavailable', reason_code: 'vendor_manual_only' });
+  });
+
   it.runIf(process.platform === 'win32')('plans a real extension-less Windows npm launcher without running an installer', async () => {
     const packageRoot = path.join(root, 'node_modules', 'opencode-ai');
     const entry = path.join(packageRoot, 'bin', 'opencode');
@@ -171,7 +317,7 @@ describe('CLI installation ownership', () => {
       expect(plan.command?.toLowerCase()).toBe(npm.toLowerCase());
       expect(plan).toMatchObject({ method: 'npm',
         args: ['install', '--global', 'opencode-ai@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
-      expect(await planCliUpgrade('claude', bin)).toEqual({ method: 'unavailable' });
+      expect(await planCliUpgrade('claude', bin)).toMatchObject({ method: 'unavailable' });
       expect(fs.existsSync(marker)).toBe(false);
     } finally {
       for (const [name, value] of Object.entries(saved)) {
@@ -195,7 +341,7 @@ describe('CLI installation ownership', () => {
       Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
       expect(await planCliUpgrade('opencode', bin)).toEqual({ method: 'npm', command: npm,
         args: ['install', '--global', 'opencode-ai@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
-      expect(await planCliUpgrade('claude', bin)).toEqual({ method: 'unavailable' });
+      expect(await planCliUpgrade('claude', bin)).toMatchObject({ method: 'unavailable' });
     } finally { Object.defineProperty(process, 'platform', descriptor); }
   });
 
@@ -209,18 +355,18 @@ describe('CLI installation ownership', () => {
     const bin = path.join(root, 'bin', 'opencode'); fs.symlinkSync(entry, bin);
     expect(await planCliUpgrade('opencode', bin)).toEqual({ method: 'brew', command: fs.realpathSync(brew), args: ['upgrade', 'opencode'] });
     fs.unlinkSync(brew);
-    expect(await planCliUpgrade('opencode', bin)).toEqual({ method: 'unavailable' });
+    expect(await planCliUpgrade('opencode', bin)).toMatchObject({ method: 'unavailable' });
   });
 
   it('does not modify source or bundled application binaries', async () => {
     for (const file of ['source/codex', 'Codex.app/Contents/bin/codex']) {
       const bin = executable(path.join(root, file), `console.log('  update Upgrade Codex');`);
-      expect(await planCliUpgrade('codex', bin)).toEqual({ method: 'unavailable' });
+      expect(await planCliUpgrade('codex', bin)).toMatchObject({ method: 'unavailable' });
     }
   });
   it.skipIf(process.platform === 'win32')('requires an advertised native updater', async () => {
     const bin = executable(path.join(root, '.codex/packages/standalone/current/bin/codex'), `console.log('Usage: codex');`);
-    expect(await planCliUpgrade('codex', bin)).toEqual({ method: 'unavailable' });
+    expect(await planCliUpgrade('codex', bin)).toMatchObject({ method: 'unavailable' });
     executable(bin, `console.log('Commands:\\n  update  Upgrade Codex');`);
     expect(await planCliUpgrade('codex', bin)).toEqual({ method: 'native', command: bin, args: ['update'] });
   });
@@ -231,7 +377,7 @@ describe('CLI installation ownership', () => {
   ])('recognizes exact native Claude command aliases: %s', async (command, supported) => {
     const bin = executable(path.join(root, '.local/share/claude/versions/2.1.112'),
       `console.log(${JSON.stringify('Commands:\n  ' + command + '  Check for updates and install if available')});`);
-    expect(await planCliUpgrade('claude', bin)).toEqual(supported
+    expect(await planCliUpgrade('claude', bin)).toMatchObject(supported
       ? { method: 'native', command: bin, args: ['update'] } : { method: 'unavailable' });
   });
   it.skipIf(process.platform === 'win32').each([
@@ -245,7 +391,7 @@ if (process.argv.slice(2).join(' ') === 'update --help') {
   console.log(${JSON.stringify(usage)}); process.exitCode = ${code};
 } else if (process.argv.slice(2).join(' ') === '--help') console.log('Usage: claude [options] [command]');
 else process.exit(9);`);
-    expect(await planCliUpgrade('claude', bin)).toEqual(supported
+    expect(await planCliUpgrade('claude', bin)).toMatchObject(supported
       ? { method: 'native', command: bin, args: ['update'] } : { method: 'unavailable' });
   });
   it.skipIf(process.platform === 'win32')('targets the owning global npm prefix and exact known package', async () => {
@@ -256,19 +402,19 @@ else process.exit(9);`);
     const plan = await planCliUpgrade('codex', bin);
     expect(plan.method).toBe('npm');
     expect(plan.args).toEqual(['install', '--global', '@openai/codex@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund']);
-    expect(await planCliUpgrade('claude', bin)).toEqual({ method: 'unavailable' });
+    expect(await planCliUpgrade('claude', bin)).toMatchObject({ method: 'unavailable' });
     fs.mkdirSync(path.join(root, 'other')); const other = path.join(root, 'other/codex'); fs.symlinkSync(entry, other);
-    expect(await planCliUpgrade('codex', other)).toEqual({ method: 'unavailable' });
+    expect(await planCliUpgrade('codex', other)).toMatchObject({ method: 'unavailable' });
   });
   it.skipIf(process.platform === 'win32')('uses only the owning Homebrew installation and registered formula or cask', async () => {
     const brew = executable(path.join(root, 'bin/brew'), '');
     for (const [store, args] of [['Cellar', ['upgrade', 'codex']], ['Caskroom', ['upgrade', '--cask', 'codex']]] as const) {
       const bin = executable(path.join(root, store, 'codex/0.156.1/bin/codex'), '');
       expect(await planCliUpgrade('codex', bin)).toEqual({ method: 'brew', command: fs.realpathSync(brew), args });
-      expect(await planCliUpgrade('claude', bin)).toEqual({ method: 'unavailable' });
+      expect(await planCliUpgrade('claude', bin)).toMatchObject({ method: 'unavailable' });
     }
     fs.unlinkSync(brew);
-    expect(await planCliUpgrade('codex', path.join(root, 'Cellar/codex/0.156.1/bin/codex'))).toEqual({ method: 'unavailable' });
+    expect(await planCliUpgrade('codex', path.join(root, 'Cellar/codex/0.156.1/bin/codex'))).toMatchObject({ method: 'unavailable' });
   });
 });
 describe.skipIf(process.platform === 'win32')('CLI maintenance lifecycle', () => {
@@ -285,6 +431,37 @@ else if (process.argv.includes('update')) {
 } else process.exit(8);`);
     process.env.ORKAS_CODEX_PATH = bin; return { bin, updates };
   }
+  it('recovers an outdated DSH through its owning npm installation and verifies the original entry point', async () => {
+    const pkg = '@deepseek-ai/dsh';
+    const packageRoot = path.join(root, 'lib', 'node_modules', pkg);
+    const state = path.join(root, 'dsh-version'); fs.writeFileSync(state, '0.2.1');
+    const marker = path.join(root, 'dsh-updates');
+    const entry = executable(path.join(packageRoot, 'lib', 'bin.js'),
+      `console.log(require('node:fs').readFileSync(${JSON.stringify(state)}, 'utf8'));`);
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: pkg, bin: { dsh: 'lib/bin.js' } }));
+    const bin = path.join(root, 'bin', 'dsh');
+    executable(path.join(root, 'bin', 'npm'), `
+const fs = require('node:fs'); const args = process.argv.slice(2);
+if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(['install', '--global', pkg + '@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund']))}) process.exit(8);
+fs.appendFileSync(${JSON.stringify(marker)}, 'update\\n');
+fs.writeFileSync(${JSON.stringify(state)}, '0.2.2-rc.5');`);
+    fs.symlinkSync(entry, bin);
+    const saved = { ORKAS_DSH_PATH: process.env.ORKAS_DSH_PATH, PATH: process.env.PATH };
+    process.env.ORKAS_DSH_PATH = bin;
+    process.env.PATH = path.join(root, 'bin') + path.delimiter + (saved.PATH || '');
+    try {
+      const progress = vi.fn();
+      expect(await upgradeLocalCli('dsh', progress)).toMatchObject({
+        ok: true, method: 'npm', outcome: 'upgraded', version: '0.2.2-rc.5', entry: { path: bin, available: true },
+      });
+      expect(fs.readFileSync(marker, 'utf8')).toBe('update\n');
+      expect(progress.mock.calls.map(([event]) => event.phase)).toEqual(['checking', 'upgrading', 'verifying']);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
   it('coalesces surfaces and verifies the original executable after upgrade', async () => {
     const { bin, updates } = native('success');
     const joined = vi.fn();

@@ -185,25 +185,78 @@ function composerSnapshot(input) {
   return { stamp: api.stamp, text: () => _composerDocumentText(doc), matches: () =>
     !api.view.composing && api.revision === revision && api.owner === owner && api.epoch === epoch };
 }
+
+function _newTaskDraftStorageId(inputId, account, owner) {
+  // New Task has a fixed owner and projects can be visible to multiple users.
+  // Include the account and keep these keys distinct from conversation ids.
+  return account && owner ? JSON.stringify([account, inputId, owner]) : '';
+}
+
+const _newTaskTemplateMarkers = ['commanderQuickStartPlaceholder', 'ossTemplatePlaceholder'];
+function _saveNewTaskDraft(api) {
+  const { editor, draftAccount, owner } = api;
+  const home = editor.id === 'new-chat-input';
+  const id = _newTaskDraftStorageId(editor.id, draftAccount, home ? 'new-chat' : owner);
+  if (!id) return;
+  const snapshot = composerSnapshot(editor);
+  _scheduleDraftSave(id, () => {
+    const text = snapshot.text();
+    const markers = {};
+    if (home) {
+      for (const key of _newTaskTemplateMarkers) {
+        const marker = editor.dataset[key];
+        if (marker && text.includes(marker)) markers[key] = marker;
+      }
+    }
+    _writeDraftData(id, text, [], Object.keys(markers).length ? markers : undefined);
+  });
+}
+
+function composerRestoreNewChatDraft(account) {
+  const api = _composerApi('new-chat-input');
+  if (!api || !account || api.draftAccount === account) return;
+  // The static shell accepts typing before startup finishes. Keep those edits
+  // when the account's saved draft becomes available.
+  const editedDuringStartup = !api.draftAccount && api.revision > 0;
+  api.draftAccount = account;
+  if (editedDuringStartup) {
+    _saveNewTaskDraft(api);
+    return;
+  }
+  const draft = _readDraftData(_newTaskDraftStorageId(api.editor.id, account, 'new-chat'));
+  api.resetHistoryOnSet = true;
+  api.setText(typeof draft.text === 'string' ? draft.text : '');
+  for (const key of _newTaskTemplateMarkers) {
+    const marker = draft.templatePlaceholders?.[key];
+    if (typeof marker === 'string' && marker) api.editor.dataset[key] = marker;
+    else delete api.editor.dataset[key];
+  }
+}
+
 function composerBindOwner(input, owner) {
   const api = _composerApi(input);
   if (!api) return;
   let doc = api.view.state.doc;
-  if (api.editor.id === 'project-chat-input') {
-    // The shared project panel must swap documents at the synchronous routing
-    // boundary, before its deferred project data load. Keep immutable drafts
-    // in this renderer session, scoped to the account as well as the project.
+  const project = api.editor.id === 'project-chat-input';
+  if (project) {
     const account = typeof currentUserId === 'string' ? currentUserId : '';
     const accountChanged = api.draftAccount !== account;
     if (!accountChanged && api.owner === owner) return;
-    if (accountChanged) {
-      api.projectDrafts = new Map();
-      api.draftAccount = account;
-    } else if (api.owner) {
+    _flushDraftSave(_newTaskDraftStorageId(api.editor.id, api.draftAccount, api.owner));
+    api.draftAccount = account;
+    // Swap documents before deferred project loading. Keep the session cache
+    // for undo isolation, send ownership and unavailable local storage.
+    if (accountChanged) api.projectDrafts = new Map();
+    else if (api.owner) {
       if (doc.content.size > 2) api.projectDrafts.set(api.owner, { doc, stamp: api.stamp });
       else api.projectDrafts.delete(api.owner);
     }
-    doc = api.projectDrafts.get(owner)?.doc || _composerDocument('', api.editor.id);
+    doc = api.projectDrafts.get(owner)?.doc;
+    api.projectDrafts.delete(owner);
+    if (!doc) {
+      const draft = _readDraftData(_newTaskDraftStorageId(api.editor.id, account, owner));
+      doc = _composerDocument(typeof draft.text === 'string' ? draft.text : '', api.editor.id);
+    }
   } else if (api.owner === owner) return;
   api.owner = owner;
   api.resetHistoryOnSet = true;
@@ -219,13 +272,17 @@ function composerBindOwner(input, owner) {
   // Undo must never restore a different task's draft.
   api.view.updateState(OrkasEditor.EditorState.create({ schema: _composerSchema,
     doc, plugins: api.plugins }));
-  if (api.editor.id === 'project-chat-input') api.autoGrow();
+  if (project) api.autoGrow();
 }
 function composerDiscardStoredDraft(input, owner, snapshot) {
   const api = _composerApi(input);
+  if (!api) return;
   // A background send may finish after the panel switched projects. Consume
   // only the submitted revision; edits made during the send remain unsent.
-  if (api?.projectDrafts?.get(owner)?.stamp === snapshot.stamp) api.projectDrafts.delete(owner);
+  const cached = api.projectDrafts?.get(owner);
+  if (cached?.stamp === snapshot.stamp) api.projectDrafts.delete(owner);
+  else if (!snapshot.matches()) return;
+  _clearDraft(_newTaskDraftStorageId(api.editor.id, api.draftAccount, owner));
 }
 function composerSetDisabled(input, disabled) {
   const el = _composerElement(input), api = _composerApi(el);
@@ -444,6 +501,9 @@ function _initComposerInput(el) {
     return true;
   };
   _composerInputs.set(el.id, api);
+  if (el.id === 'new-chat-input' || el.id === 'project-chat-input') {
+    el.addEventListener('composer-change', () => _saveNewTaskDraft(api));
+  }
   api.autoGrow(_chatRichAutoGrowMax(el.id));
   return api;
 }

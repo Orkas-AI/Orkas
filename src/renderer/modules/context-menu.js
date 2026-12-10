@@ -1,6 +1,6 @@
 // ─── Generic right-click context menu ───
 // Small floating menu anchored at the cursor; items are { label, onClick,
-// disabled?, danger?, icon? }. There's exactly one menu instance at a time — opening a new
+// disabled?, danger?, icon?, separatorBefore? }. There's exactly one menu instance at a time — opening a new
 // menu closes the previous one. A row may provide a leading `icon`, a
 // structured Agent `avatar`, and/or a `trailingIcon` for selection state.
 // Dismissers: outside click, Escape, scroll,
@@ -19,6 +19,7 @@ let _ctxMenuActiveIdx = -1;
 let _ctxMenuOpen = false;
 let _ctxMenuPreviousFocus = null;
 let _ctxMenuScrollAnchor = null;
+let _ctxMenuOnClose = null;
 
 function _runContextMenuAction(item) {
   if (!item || item.disabled) return;
@@ -32,7 +33,7 @@ function _runContextMenuAction(item) {
   }
 }
 
-function showContextMenu(event, items, { scrollAnchor = null } = {}) {
+function showContextMenu(event, items, { scrollAnchor = null, onClose = null } = {}) {
   closeContextMenu();
   if (!Array.isArray(items) || items.length === 0) return;
   _ctxMenuItems = items.filter((it) => it && typeof it.label === 'string' && typeof it.onClick === 'function');
@@ -43,6 +44,12 @@ function showContextMenu(event, items, { scrollAnchor = null } = {}) {
   menu.setAttribute('role', 'menu');
   menu.tabIndex = -1;
   _ctxMenuItems.forEach((it, idx) => {
+    if (it.separatorBefore && idx > 0) {
+      const separator = document.createElement('div');
+      separator.className = 'context-menu-separator';
+      separator.setAttribute('role', 'separator');
+      menu.appendChild(separator);
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `context-menu-item${it.danger ? ' is-danger' : ''}${it.disabled ? ' is-disabled' : ''}`;
@@ -79,6 +86,7 @@ function showContextMenu(event, items, { scrollAnchor = null } = {}) {
   });
   _ctxMenuPreviousFocus = document.activeElement;
   _ctxMenuScrollAnchor = scrollAnchor;
+  _ctxMenuOnClose = typeof onClose === 'function' ? onClose : null;
   document.body.appendChild(menu);
   _ctxMenuEl = menu;
   _ctxMenuOpen = true;
@@ -135,7 +143,11 @@ function closeContextMenu() {
   const previousFocus = _ctxMenuPreviousFocus;
   _ctxMenuPreviousFocus = null;
   _ctxMenuScrollAnchor = null;
+  const onClose = _ctxMenuOnClose;
+  _ctxMenuOnClose = null;
   try { previousFocus?.focus?.(); } catch (_) {}
+  // The opener's pressed state ends with the menu, whichever dismisser ran.
+  try { onClose?.(); } catch (_) { _ctxMenuLog.warn('context menu close callback failed'); }
 }
 
 function _setActiveIdx(idx) {

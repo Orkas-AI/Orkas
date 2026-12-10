@@ -757,6 +757,68 @@ class CompactLandscapeInput(unittest.TestCase):
                 self.assertFalse(os.path.exists(report_path))
                 self.assertFalse(os.path.exists(output_path))
 
+    def test_compact_report_marks_unverified_citations_at_their_explicit_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            url = "https://example.test/guide"
+            input_path = _write_single_compact_case(tmp, source_url=url,
+                                                    claim="Windows computers are supported.")
+            rows = [
+                ("E1", "os", "Windows computers are supported."),
+                ("E2", "pricing_cost", "Free for every user forever."),
+                ("E3", "local_offline", "Local models run on the device."),
+                ("E4", "privacy_data_handling", "Private."),
+                ("risk_4", "key_limitations", "Memory use is lower compared with earlier versions."),
+                ("E20", "setup_ease", "Installers are available for download."),
+            ]
+            with open(os.path.join(tmp, "evidence_ledger.jsonl"), "w", encoding="utf-8") as fh:
+                for claim_id, field, claim in rows:
+                    fh.write(json.dumps({"id": claim_id, "candidate": "Example app", "field": field,
+                                         "claim": claim, "quote": claim, "source_id": "official",
+                                         "canonical_url": url}) + "\n")
+            snapshot = os.path.join(tmp, "snapshots.jsonl")
+            _write_trusted_snapshot(snapshot, url, " ".join(rows[i][2] for i in (0, 2, 3, 5)))
+            with open(input_path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            untouched = ("Verified [E1] (E20) and （E3）. Model E2, [E2-doc], [E99].\n"
+                         "Literal `([E2])` and [E2](https://example.test/docs) and https://example.test/(E2).\n"
+                         "Escaped \\[E2] and [text](E2) and [E2]: ordinary reference definition.\n"
+                         "```text\n[E2]\n```\n")
+            analysis = ("## Selection\nFree（E2）。 Mixed [E1, E2]. Range (E1–E3). Risk [risk_4]. Privacy [E4].\n" + untouched)
+            payload["compact_landscape"]["analysis_markdown"] = analysis
+            payload["compact_landscape"]["boundary"] = "Source caveat (E2)."
+            with open(input_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            report_path = os.path.join(tmp, "report.md")
+            with mock.patch.dict(os.environ, {"ORKAS_DEEP_RESEARCH_EVIDENCE_FILE": snapshot}):
+                result = citations.main(["--op", "verify", "--input", input_path,
+                                         "--report-out", report_path])
+                data = result["data"]
+            with open(report_path, encoding="utf-8") as fh:
+                report = fh.read()
+            self.assertEqual(data["summary"]["verified"], 3)
+            self.assertEqual(data["summary"]["flagged"], 2)
+            self.assertEqual(data["summary"]["weak"], 1)
+            self.assertIn("Free（E2） (Not verified: E2)。", report)
+            self.assertIn("Mixed [E1, E2] (Not verified: E2).", report)
+            self.assertIn("Range (E1–E3) (Not verified: E2).", report)
+            self.assertIn("Risk [risk_4] (Not verified: risk_4).", report)
+            self.assertIn("Privacy [E4] (Not verified: E4).", report)
+            self.assertIn("Source caveat (E2) (Not verified: E2).", report)
+            self.assertIn(untouched, report)
+            self.assertIn("Not verified: Pricing/cost", data["comparison_markdown"])
+            self.assertEqual({row["evidence_id"] for row in data["evidence_rows"]}, {"E1", "E3", "E20"})
+            # Claims are selected in comparison-field order, not ledger order.
+            # A compact diagnostic must identify the original durable row.
+            stdout = _cli_stdout(result, ["--out", "audit.json", "--report-out", report_path])
+            self.assertEqual(stdout["flag_details"], [
+                {"claim": 4, "citation": 0, "issue": "quote_not_found_in_source", "evidence_id": "E2"},
+                {"claim": 5, "citation": 0, "issue": "quote_not_found_in_source", "evidence_id": "risk_4"},
+            ])
+            self.assertEqual(stdout["warning_details"], [
+                {"claim": 5, "issue": "comparison_baseline_missing", "evidence_id": "risk_4"},
+            ])
+            self.assertNotIn("evidence_id", data["flags"][0])
+
     def test_rejects_mixed_compact_and_expanded_payloads(self):
         with self.assertRaisesRegex(ValueError, "must not be mixed"):
             _expand_compact_landscape_payload({
@@ -1494,7 +1556,9 @@ class AbstainAndSummary(unittest.TestCase):
                 persisted = json.load(fh)
 
         self.assertEqual(stdout["flags"], 1)
-        self.assertEqual(stdout["flag_details"][0]["issue"], "quote_not_found_in_source")
+        self.assertEqual(stdout["flag_details"], [
+            {"claim": 0, "citation": 0, "issue": "quote_not_found_in_source"},
+        ])
         self.assertNotIn("detail", stdout["flag_details"][0])
         self.assertGreater(stdout["comparison_warnings"], 0)
         self.assertNotIn("detail", stdout["comparison_warning_details"][0])

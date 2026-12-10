@@ -38,6 +38,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileSourceVersion } from '../../core-agent/src/tools/file-source-version';
 import { fileSystemForPath } from '../util/user-file-fs';
 import { finished } from 'node:stream/promises';
 
@@ -118,6 +119,14 @@ const SPREADSHEET_EXTS: ReadonlySet<string> = new Set(['.xlsx', '.xlsm', '.xls']
 const PRESENTATION_EXTS: ReadonlySet<string> = new Set(['.pptx', '.pptm']);
 const LEGACY_OFFICE_EXTS: ReadonlySet<string> = new Set(['.doc', '.ppt']);
 
+/** Do not search the raw bytes of file kinds whose model-facing text comes
+ * from extraction (or has no text representation). Keep native search's
+ * exclusions derived from the same extension sets that drive kindOf. */
+export const NON_TEXT_FILE_EXTENSIONS: readonly string[] = [
+  PDF_EXT, ...DOCX_EXTS, ...SPREADSHEET_EXTS, ...PRESENTATION_EXTS,
+  ...LEGACY_OFFICE_EXTS, ...IMAGE_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS,
+];
+
 // ── Types ────────────────────────────────────────────────────────────────
 
 export type FileKind = 'text' | 'pdf' | 'docx' | 'spreadsheet' | 'presentation' | 'legacy_office' | 'image' | 'video' | 'audio';
@@ -133,18 +142,17 @@ export interface FileMeta {
   /** Total character length of the text representation. Populated after
    *  materialisation for text / rich documents; undefined for media (no text). */
   totalChars?: number;
-  /** pdf only: the extractor (pdfjs) produced empty text on EVERY page —
-   *  almost always a font-mapping failure (embedded / subset / CJK cmap
-   *  gaps), not a genuinely blank document. `totalChars` is still non-zero
-   *  because the page delimiters count. The file tools surface this so the
-   *  model can retry with a different reader (bash + PyMuPDF). Absent = at
-   *  least one page yielded text. */
+  /** PDF only: no text was extracted from any page. Page headers still count toward totalChars. */
   extractionEmpty?: boolean;
+  /** PDF pages with no extracted text, within the requested range or the whole PDF for metadata. */
+  pdfPagesWithoutText?: { ranges: string; truncated: boolean };
 }
 
 export interface TextReadResult {
   content: string;
   meta: FileMeta;
+  /** Filesystem version checked against the source metadata after reading. */
+  sourceVersion: string;
   /** Hash of the complete source bytes for editable plain-text files. This is
    *  intentionally absent for extracted rich-document text, which cannot be
    *  edited in place. */
@@ -241,9 +249,7 @@ interface OnDiskMeta {
   docxExtractionVersion?: number;
   /** pdf only — see FileMeta.extractionEmpty. */
   extractionEmpty?: boolean;
-  /** Per-page [charStart, charEnd) offsets into text.md. Populated for pdf only.
-   *  Kept as a materialise by-product so grep / future per-page features don't
-   *  have to re-scan; the file tools never expose it to the model. */
+  /** PDF page spans in text.md, including headers and separators. */
   pageMap?: Array<{ page: number; charStart: number; charEnd: number }>;
   cacheVersion: number;
   lastAccessed: number;
@@ -298,16 +304,58 @@ function metaToPublic(meta: OnDiskMeta): FileMeta {
   return out;
 }
 
+const PDF_PAGE_SEPARATOR = '\n\n';
+const MAX_NO_TEXT_PAGE_RANGES = 16;
+
+function pdfPageHeader(page: number): string {
+  return `--- page ${page} ---\n`;
+}
+
+function summarizePdfPagesWithoutText(
+  meta: OnDiskMeta,
+  start = 0,
+  end = meta.totalChars ?? 0,
+): FileMeta['pdfPagesWithoutText'] {
+  const pages = meta.pageMap;
+  if (!pages?.length || start >= end) return undefined;
+
+  // Locate the first page overlapping the half-open requested text range.
+  let first = 0;
+  let limit = pages.length;
+  while (first < limit) {
+    const mid = Math.floor((first + limit) / 2);
+    if (pages[mid].charEnd <= start) first = mid + 1;
+    else limit = mid;
+  }
+
+  // A textless page in the existing cache contains only its framing.
+  const ranges: Array<{ start: number; end: number }> = [];
+  let truncated = false;
+  for (let i = first; i < pages.length && pages[i].charStart < end; i++) {
+    const { page, charStart, charEnd } = pages[i];
+    const separatorLength = i < pages.length - 1 ? PDF_PAGE_SEPARATOR.length : 0;
+    if (charEnd - charStart !== pdfPageHeader(page).length + separatorLength) continue;
+    const tail = ranges[ranges.length - 1];
+    if (tail && page === tail.end + 1) {
+      tail.end = page;
+    } else if (ranges.length < MAX_NO_TEXT_PAGE_RANGES) {
+      ranges.push({ start: page, end: page });
+    } else {
+      truncated = true;
+      break;
+    }
+  }
+  if (ranges.length === 0) return undefined;
+  return {
+    ranges: ranges.map(({ start, end }) => start === end ? String(start) : `${start}-${end}`).join(','),
+    truncated,
+  };
+}
+
 // ── Source validation / cache freshness ─────────────────────────────────
 
 function isRichDocument(kind: FileKind): boolean {
   return kind === 'pdf' || kind === 'docx' || kind === 'spreadsheet' || kind === 'presentation';
-}
-
-function richSourceVersion(stat: fs.Stats): string {
-  // Detect in-place saves and atomic replacements without hashing the whole
-  // source on every cache hit. Keep sub-millisecond source precision here.
-  return JSON.stringify([stat.size, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs, stat.dev, stat.ino]);
 }
 
 function isFresh(meta: OnDiskMeta, stat: fs.Stats): boolean {
@@ -316,7 +364,7 @@ function isFresh(meta: OnDiskMeta, stat: fs.Stats): boolean {
       && meta.size === stat.size
       && meta.mtime === Math.floor(stat.mtimeMs)
       && (meta.kind !== 'text' || meta.ctime === stat.ctimeMs)
-      && (!isRichDocument(meta.kind) || meta.sourceVersion === richSourceVersion(stat));
+      && (!isRichDocument(meta.kind) || meta.sourceVersion === fileSourceVersion(stat));
 }
 
 /** Stat the source; throw if missing/not a file. Normalises mtime to ms-int. */
@@ -617,7 +665,7 @@ async function materialise(
     cacheVersion: EXTRACT_CACHE_VERSION,
     lastAccessed: Date.now(),
     ...(kind === 'text' ? { ctime: stat.stat.ctimeMs } : {}),
-    ...(isRichDocument(kind) ? { sourceVersion: richSourceVersion(stat.stat) } : {}),
+    ...(isRichDocument(kind) ? { sourceVersion: fileSourceVersion(stat.stat) } : {}),
     ...(kind === 'docx' ? { docxExtractionVersion: DOCX_EXTRACTION_VERSION } : {}),
   };
   let extracted: string | undefined;
@@ -629,18 +677,14 @@ async function materialise(
     const pageMap: Array<{ page: number; charStart: number; charEnd: number }> = [];
     let acc = '';
     for (let i = 0; i < pages.length; i++) {
-      const header = `--- page ${i + 1} ---\n`;
       const charStart = acc.length;
-      acc += header + pages[i] + (i < pages.length - 1 ? '\n\n' : '');
+      acc += pdfPageHeader(i + 1) + pages[i] + (i < pages.length - 1 ? PDF_PAGE_SEPARATOR : '');
       pageMap.push({ page: i + 1, charStart, charEnd: acc.length });
     }
     extracted = acc;
     base.totalChars = acc.length;
     base.pageMap = pageMap;
-    // Every page came back blank → pdfjs almost certainly failed to map the
-    // fonts (vs a genuinely blank doc). Flag it so the file tools can steer
-    // the model to a different reader. Guard pages.length so a 0-page parse
-    // doesn't trip `[].every() === true`.
+    // Keep the whole-document signal for callers that already use it.
     if (pages.length > 0 && pages.every((p) => p.trim().length === 0)) {
       base.extractionEmpty = true;
     }
@@ -828,11 +872,18 @@ export function getCachedMeta(userId: string, absPath: string): FileMeta | null 
  *  For image kind throws `NoTextError` since image has no text
  *  representation (use `readImageAsJpeg` instead). Audio/video return only
  *  source metadata without reading or caching their bodies. */
-export async function statFile(userId: string, absPath: string): Promise<FileMeta> {
+export async function statFile(
+  userId: string,
+  absPath: string,
+  opts: { includePdfTextCoverage?: boolean } = {},
+): Promise<FileMeta> {
   if (kindOf(absPath) === 'image') throw new NoTextError(absPath);
   if (kindOf(absPath) === 'legacy_office') throw new UnsupportedFileKindError(absPath, 'legacy_office');
   const meta = await ensureFresh(userId, absPath);
-  return metaToPublic(meta);
+  const result = metaToPublic(meta);
+  const coverage = opts.includePdfTextCoverage ? summarizePdfPagesWithoutText(meta) : undefined;
+  if (coverage) result.pdfPagesWithoutText = coverage;
+  return result;
 }
 
 /** Unified text-slice reader. `charStart` defaults to 0, `charEnd` defaults
@@ -933,15 +984,19 @@ export async function readRange(
     slice = await readUtf8CharSlice(textPath, textBytes, total, start, end, maxContentChars, encoding);
   }
 
-  if (kind === 'text' && !isFresh(meta, statSource(absPath).stat)) {
-    throw new Error('file changed while preparing text metadata');
-  }
-  if (isRichDocument(kind) && !isFresh(meta, statSource(absPath).stat)) {
+  const sourceStat = statSource(absPath).stat;
+  if (!isFresh(meta, sourceStat)) {
+    if (kind === 'text') throw new Error('file changed while preparing text metadata');
     throw new NeedStatError(absPath, kind);
   }
+  const resultMeta = metaToPublic(meta);
+  if (encoding) resultMeta.totalChars = total;
+  const coverage = summarizePdfPagesWithoutText(meta, slice.charStart, slice.requestedCharEnd ?? slice.charEnd);
+  if (coverage) resultMeta.pdfPagesWithoutText = coverage;
   return {
     content: slice.content,
-    meta: encoding ? { ...metaToPublic(meta), totalChars: total } : metaToPublic(meta),
+    meta: resultMeta,
+    sourceVersion: fileSourceVersion(sourceStat),
     ...(kind === 'text' && meta.sourceHash && !encoding ? { sourceHash: meta.sourceHash } : {}),
     ...(encoding ? { encoding } : {}),
     ...(kind === 'text' && !encoding && meta.utf8Valid === false ? { notUtf8: true } : {}),

@@ -9,6 +9,7 @@ import { measureWorkload } from "../../../test/helpers/workload-metrics.cjs";
 import { checkLatencyBudget, BULK_MAIN_GAP_LIMIT_MS } from "../../../test/helpers/latency-budget";
 import { PersistentSession } from "../src/agent/persistent-session.js";
 import { contextBudget } from "../src/agent/session.js";
+import { WORKSPACE_SNAPSHOT_MAX_CHARS, WORKSPACE_SNAPSHOT_TOTAL_MAX_CHARS } from "../src/agent/workspace-state.js";
 import type { Message, MessageContent } from "../src/shared/types.js";
 
 // Mirrors the constant in persistent-session.ts; kept inline (not exported)
@@ -2075,6 +2076,114 @@ describe("context save integrity and efficiency", () => {
     expect(JSON.parse(fs.readFileSync(sidecar, "utf8"))).toEqual(JSON.parse(JSON.stringify(session.getSerializedContextState())));
     return new PersistentSession({ sessionFile: file });
   }
+  function recordSnapshot(session: PersistentSession, toolCallId: string, beforeContent: string, afterContent: string) {
+    session.recordToolObservations({
+      tool: "fixture",
+      toolCallId,
+      observations: { fileChanges: [{
+        operation: "update", sourcePath: path.join(root, "input.txt"), coverage: "exact",
+        beforeExists: true, afterExists: true, beforeContent, afterContent,
+      }] },
+    });
+  }
+
+  it("preserves exact recovery bytes while reusing encoded file observations across commits", () => {
+    const session = started();
+    const transcript = fs.readFileSync(file);
+    const before = "before\r\n\"\\界🙂".repeat(1024) + String.fromCharCode(0xd800);
+    const first = "first\t界".repeat(1024);
+    const second = "second\n🙂".repeat(1024);
+    const encodedTexts = [before, first, second].map(value => JSON.stringify(value));
+    const encodes: number[] = [];
+    const from = Buffer.from;
+    const spy = vi.spyOn(Buffer, "from").mockImplementation(((...args: unknown[]) => {
+      const index = typeof args[0] === "string" ? encodedTexts.indexOf(args[0]) : -1;
+      if (index >= 0) encodes.push(index);
+      return Reflect.apply(from, Buffer, args);
+    }) as typeof Buffer.from);
+    try {
+      recordSnapshot(session, "first", before, first);
+      recordSnapshot(session, "second", first, second);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(encodes).toEqual([0, 1, 2]);
+    expect(fs.readFileSync(file)).toEqual(transcript);
+    expect(fs.readFileSync(sidecar, "utf8")).toBe(JSON.stringify(session.getSerializedContextState()) + "\n");
+    const restored = assertSaved(session);
+    expect(restored.getWorkspaceObservations().entries.flatMap(entry =>
+      entry.fileChanges?.map(change => [change.beforeContent, change.afterContent]) ?? []
+    )).toEqual([[before, first], [first, second]]);
+
+    const marker = "\0orkas-context-file-text\0";
+    session.addHistoryResource({ kind: "attachment", path: "/marker", name: marker });
+    expect(fs.readFileSync(sidecar, "utf8")).toBe(JSON.stringify(session.getSerializedContextState()) + "\n");
+    expect(assertSaved(session).getSerializedContextState()?.resources.at(-1)?.name).toBe(marker);
+  });
+
+  it("reopens exact file observations when optional fragment encoding fails", () => {
+    const session = started();
+    const before = "before界".repeat(1024), after = "after🙂".repeat(1024);
+    const target = JSON.stringify(before), from = Buffer.from;
+    let failures = 0;
+    const spy = vi.spyOn(Buffer, "from").mockImplementation(((...args: unknown[]) => {
+      if (args[0] === target) {
+        failures++;
+        throw new Error("injected optional fragment encoding failure");
+      }
+      return Reflect.apply(from, Buffer, args);
+    }) as typeof Buffer.from);
+    try {
+      recordSnapshot(session, "kept", before, after);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failures).toBe(1);
+    expect(fs.readFileSync(sidecar, "utf8")).toBe(JSON.stringify(session.getSerializedContextState()) + "\n");
+    expect(assertSaved(session).getWorkspaceObservations().entries[0].fileChanges?.[0]).toMatchObject({
+      beforeContent: before, afterContent: after,
+    });
+  });
+
+  it("reopens the trimmed snapshot ledger after exceeding its retained text budget", () => {
+    const session = started();
+    recordSnapshot(session, "old", "old before".repeat(1024), "old after".repeat(1024));
+    const large = "x".repeat(WORKSPACE_SNAPSHOT_MAX_CHARS);
+    const entries = Math.floor(WORKSPACE_SNAPSHOT_TOTAL_MAX_CHARS / (large.length * 2)) + 1;
+    session.withContextMutationBatch(() => {
+      for (let i = 0; i < entries; i++) recordSnapshot(session, `large-${i}`, large, large);
+    });
+    const restored = assertSaved(session).getWorkspaceObservations().entries;
+    expect(restored).toHaveLength(entries + 1);
+    expect(restored[0].fileChanges?.[0]).toMatchObject({ beforeExists: true, afterExists: true });
+    expect(restored[0].fileChanges?.[0]?.beforeContent).toBeUndefined();
+    expect(restored[0].fileChanges?.[0]?.afterContent).toBeUndefined();
+    expect(restored.at(-1)?.fileChanges?.[0]?.afterContent).toBe(large);
+  });
+
+  it("retains the previous snapshot through a failed replacement and saves the latest observations on retry", async () => {
+    const session = started();
+    const before = "before".repeat(1024), first = "first".repeat(1024), second = "second".repeat(1024);
+    recordSnapshot(session, "first", before, first);
+    const prior = fs.readFileSync(sidecar);
+    vi.useFakeTimers();
+    const rename = fs.renameSync;
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {
+      if (destination === sidecar) throw Object.assign(new Error("injected rename failure"), { code: "EACCES" });
+      return rename(source, destination);
+    });
+    recordSnapshot(session, "second", first, second);
+    expect(session.hasPendingPersistence()).toBe(true);
+    expect(fs.readFileSync(sidecar)).toEqual(prior);
+    fault.mockRestore();
+    const flush = session.flushPending();
+    await vi.advanceTimersByTimeAsync(200);
+    await flush;
+    expect(fs.readFileSync(sidecar, "utf8")).toBe(JSON.stringify(session.getSerializedContextState()) + "\n");
+    const restored = assertSaved(session).getWorkspaceObservations().entries;
+    expect(restored.map(entry => entry.toolCallId)).toEqual(["first", "second"]);
+    expect(restored[1].fileChanges?.[0]?.afterContent).toBe(second);
+  });
 
   it("keeps the active checkpoint retry reservation on reopen and resets it for a new user turn", async () => {
     const session = started();

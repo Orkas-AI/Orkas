@@ -19,6 +19,15 @@ const excelSkillPath = path.join(
 );
 
 describe('OfficeWorker built-in agent evaluation', () => {
+  it('conditions formula update verification on the requested workbook behavior', () => {
+    const skill = fs.readFileSync(excelSkillPath, 'utf8');
+    const formulaRule = skill.split('## Integrity Rules')[1]?.split('## Delivery Check')[0];
+    expect(formulaRule).toMatch(/when the user requests automatic updates/i);
+    expect(formulaRule).toMatch(/intended input change/i);
+    expect(formulaRule).toMatch(/verify_append.*before rendering for requested row appends/i);
+    expect(formulaRule).toMatch(/recalculate.*verify.*outputs/i);
+  });
+
   it('requires one built-in creation route with native charts for a new workbook', () => {
     const agent = JSON.parse(fs.readFileSync(path.join(agentDir, 'agent.json'), 'utf8')) as {
       description_zh: string;
@@ -56,7 +65,11 @@ describe('OfficeWorker built-in agent evaluation', () => {
     expect(excelSkill).toContain('do not change filenames');
     expect(excelSkill).toContain('Do not restart with a second `create_xlsx`');
     expect(excelSkill).toContain('visible editable `假设与参数` block or sheet');
-    expect(excelSkill).toContain('never leave assumptions only in the chat handoff');
+    expect(excelSkill).toMatch(/never leave assumptions only in the chat handoff/i);
+    const reportContract = excelSkill.split('## Analytical Report Contract')[1] ?? '';
+    expect(reportContract).toMatch(/for a new report,.*input cell addresses first/i);
+    expect(reportContract).toMatch(/target\/comparison formulas.*reference.*cells.*not hard-coded/i);
+    expect(reportContract).toMatch(/then.*linked formulas.*before.*summary.*charts/i);
     expect(excelSkill).toContain('native editable chart objects');
     expect(excelSkill).toContain('does not satisfy a chart request');
     expect(excelSkill).toContain('Never plot measures with different units');
@@ -68,6 +81,37 @@ describe('OfficeWorker built-in agent evaluation', () => {
     expect(excelSkill).toContain('with one `targets` array to batch-check representative formulas');
     expect(excelSkill).toContain('`mode:"text"` exposes displayed values, not formula definitions');
     expect(excelSkill).toContain('For a new workbook, reuse the sheet order supplied to `create_xlsx`');
+  });
+
+  it('keeps the native Office route mandatory where available and permits only a verified authorized fallback', () => {
+    const skill = fs.readFileSync(excelSkillPath, 'utf8');
+    const native = skill.split('### Native Office path')[1]?.split('### Artifact identity')[0] ?? '';
+    const fallback = skill.split('### Authorized local fallback')[1]?.split('## Integrity Rules')[0] ?? '';
+    expect(native).toContain('Calling `create_xlsx` is mandatory');
+    expect(native).toContain('must not construct, rewrite, or patch the final `.xlsx` package');
+    expect(native).toContain('retry_available:true');
+    expect(fallback).toMatch(/required native capability is unavailable or cannot express/);
+    expect(fallback).toContain('existing authorized local tools');
+    expect(fallback).toContain('never modify the supplied source');
+    expect(fallback).toContain('reopen the final workbook');
+    expect(fallback).toContain('unrequested content');
+    expect(fallback).toContain('Do not install dependencies');
+    expect(fallback).toContain('does not authorize another create');
+    expect(fallback).toContain('If fidelity cannot be verified');
+    expect(fallback).toContain('do not publish an unverified workbook');
+    expect(fallback).toContain('never imply a native review ran');
+    expect(fallback).toContain('An `.xlsm` may be attached for broad read-only inspection');
+  });
+
+  it('requires an evidence-bound fallback handoff without obligatory internal process narration', () => {
+    const skill = fs.readFileSync(excelSkillPath, 'utf8');
+    const fallback = skill.split('### Authorized local fallback')[1]?.split('## Integrity Rules')[0] ?? '';
+    expect(fallback).toContain('Accurately report the completed result and checks actually performed');
+    expect(fallback).toContain('Disclose unmet required checks');
+    expect(fallback).toContain('material verification limitation or risk that affects use');
+    expect(fallback).toContain('only when the user requests it or it is necessary to understand a material limitation');
+    expect(fallback).not.toContain('Identify the fallback and checks actually performed');
+    expect(fallback).toContain('never imply a native review ran');
   });
 
   it('owns both single Word and single Excel deliverables after specialist retirement', () => {
@@ -442,12 +486,12 @@ describe("portable PPTX structure and preservation fixtures", () => {
         "pptx-company-label-updated",
       ]));
 
-      const iterationDeck = (owner: string, name: string): string => {
+      const iterationDeck = (owner: string, name: string, budget = "30 万元"): string => {
         const zip = new AdmZip();
         for (let index = 1; index <= 4; index += 1) {
           zip.addFile(
             `ppt/slides/slide${index}.xml`,
-            Buffer.from(`<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr sz="2800"/><a:t>北辰计划 9 月 15 日 预算不超过 30 万元 ${owner}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`),
+            Buffer.from(`<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr sz="2800"/><a:t>北辰计划 9 月 15 日 预算不超过 ${budget} ${owner}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`),
           );
         }
         const file = path.join(root, name);
@@ -466,7 +510,7 @@ describe("portable PPTX structure and preservation fixtures", () => {
         "pptx-initial-owner-label",
       ]));
 
-      iterationDeck("负责人：客户成功组", "iteration-revised.pptx");
+      iterationDeck("负责人：客户成功组", "iteration-revised.pptx", "¥300,000");
       const revisedIterationInspection = await inspectOfficeProductionArtifacts(
         root,
         ["iteration-revised.pptx"],
@@ -477,6 +521,12 @@ describe("portable PPTX structure and preservation fixtures", () => {
         "pptx-follow-up-owner-updated",
       ]));
       expect(revisedIterationInspection.features).not.toContain("pptx-initial-owner-label");
+
+      iterationDeck("负责人：客户成功组", "iteration-wrong-budget.pptx", "130 万元");
+      const wrongBudgetInspection = await inspectOfficeProductionArtifacts(
+        root, ["iteration-wrong-budget.pptx"], { baselineFiles: [], sourceHashes: {} },
+      );
+      expect(wrongBudgetInspection.features).not.toContain("pptx-follow-up-owner-updated");
 
       writeBoundedRedesignDeck(
         root,

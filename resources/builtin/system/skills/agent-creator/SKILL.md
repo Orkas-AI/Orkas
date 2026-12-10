@@ -28,14 +28,15 @@ Do not read unrelated references. A simple bound edit normally needs only `llm-a
 - **Keep user-visible prose outcome-based.** State what the Agent does, when to use it, and the substantive change; do not expose XML/field/schema/id mechanics or source provenance by default.
 - **Agent roles are not model runtimes.** Do not imitate or claim an unavailable provider by naming an ordinary role Agent after a model. Real external CLI runtimes are handled by their smaller editable contract.
 - **Do not hard-code other Agent display names** in authored content; describe downstream roles by capability.
+- **Only Commander delegates.** A custom Agent cannot hand work to another Agent or receive its result. If the user wants one that coordinates other Agents, say so before the container, offer to put the coordination rules in the Project's Rules for Commander, and author no relay or waiting steps.
 - **Agent workflows invoke Skills by their visible names, not Skill files or installation paths.** List every invoked Skill in `<skills>`. Built-in tool names belong to `<tools>`, never `<skills>`.
 - **Keep runtime guidance bounded.** Use at most 5 items per field.
 - **Run the category sanity check.** Do not accept an invalid source category or silently fall back to `general` when one domain clearly dominates.
 
 ## Decide create versus edit
 
-- Bound edit session: Runtime injection supplies the target. Omit both `<operation>` and `<agent_id>` and patch only that Agent.
-- Unbound session: always emit `<operation>` first with exactly `create` or `edit`. The host does not infer intent from `<agent_id>`.
+- Bound edit session: Only the dedicated editor with an explicit host session binding supplies the mutation target. Omit both `<operation>` and `<agent_id>` and patch only that Agent.
+- Unbound session: Commander chat remains unbound even after reading the target Agent's current spec. Always emit `<operation>` first with exactly `create` or `edit`. The host does not infer intent from `<agent_id>`.
 - Unbound create: emit `<operation>create</operation>` and omit `<agent_id>`.
 - Unbound edit: emit `<operation>edit</operation>` plus the canonical `<agent_id>` of an existing custom Agent. Read the current spec first as required by [source-and-editing.md](references/source-and-editing.md).
 - A host correction never changes the operation. Correct the rejected fields while preserving `create` or `edit`; if an edit target cannot be resolved, ask the user and emit no create container.

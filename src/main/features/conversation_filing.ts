@@ -87,7 +87,7 @@ export async function conversationMemberAgentIds(
   return [...ids];
 }
 
-async function createUniquelyNamedProject(
+export async function createUniquelyNamedProject(
   userId: string,
   rawName: string,
   uniquify: boolean,

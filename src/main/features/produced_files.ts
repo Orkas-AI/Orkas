@@ -1,13 +1,7 @@
 /**
- * Select the files that deserve a compact user-facing footer on a completed
- * assistant message. The workspace file listing remains the source of truth
- * for every supporting file; this module only decides what is prominent in
- * chat.
- *
- * The selector is deliberately conservative when no rendered/package output
- * exists: an ambiguous `.md`, `.py`, or `.json` may itself be what the user
- * requested, so it stays visible. When a higher-confidence terminal output is
- * present, likely sources and assets are suppressed from the message footer.
+ * Order user-facing files for a completed assistant message. Explicit
+ * declarations own membership and order. Without a declaration, format
+ * priority orders the eligible files, which may include editable sources.
  */
 
 import * as path from 'node:path';
@@ -44,6 +38,7 @@ const VIDEO_COMPANION_EXTS = new Set(['srt', 'vtt']);
 const AUDIO_EXTS = new Set(['aac', 'flac', 'm4a', 'mp3', 'ogg', 'wav']);
 const HTML_EXTS = new Set(['htm', 'html']);
 const IMAGE_EXTS = new Set(['gif', 'jpeg', 'jpg', 'png', 'svg', 'webp']);
+const FORMAT_ORDER = [EXPORTED_DOCUMENT_EXTS, VIDEO_EXTS, HTML_EXTS, AUDIO_EXTS, IMAGE_EXTS];
 
 type ProducedCandidate = {
   path: string;
@@ -84,23 +79,15 @@ function uniqueCandidates(paths: Iterable<string>): ProducedCandidate[] {
   return out;
 }
 
-function pathsWithExts(
-  candidates: readonly ProducedCandidate[],
-  exts: ReadonlySet<string>,
-): string[] {
-  return candidates.filter((item) => exts.has(item.ext)).map((item) => item.path);
-}
-
 /**
- * Return only the high-confidence deliverables for a message footer.
- * Priority models common production chains:
- * source markdown/html/assets -> Office/PDF/archive, composition assets ->
- * rendered video/audio, and image-generation metadata -> final images.
+ * Keep the first format group for output finalization. Showing a file in the
+ * footer also makes it reachable through task files without declaring that
+ * its bytes may be rewritten by a finalizer.
  */
-export function selectVisibleProducedFiles(
+export function selectProducedFilePresentation(
   paths: Iterable<string>,
   explicitlyPublished?: Iterable<string>,
-): string[] {
+): { files: string[]; primary: string[] } {
   const allPaths: string[] = [];
   const available = new Set<string>();
   for (const raw of paths) {
@@ -120,32 +107,20 @@ export function selectVisibleProducedFiles(
     }
     // An explicit empty declaration is meaningful: the turn created working
     // files but has no file deliverable that belongs in the message footer.
-    return explicit;
+    return { files: explicit, primary: explicit };
   }
 
   const candidates = uniqueCandidates(allPaths);
-  if (!candidates.length) return [];
-
-  const documents = pathsWithExts(candidates, EXPORTED_DOCUMENT_EXTS);
-  if (documents.length) return documents;
-
-  const videos = pathsWithExts(candidates, VIDEO_EXTS);
-  if (videos.length) {
-    return candidates
-      .filter((item) => VIDEO_EXTS.has(item.ext) || VIDEO_COMPANION_EXTS.has(item.ext))
-      .map((item) => item.path);
+  const hasVideo = candidates.some(item => VIDEO_EXTS.has(item.ext));
+  const buckets = Array.from({ length: FORMAT_ORDER.length + 1 }, (): string[] => []);
+  for (const item of candidates) {
+    const formats = hasVideo && VIDEO_COMPANION_EXTS.has(item.ext) ? VIDEO_EXTS
+      : FORMAT_ORDER.find(exts => exts.has(item.ext));
+    buckets[formats ? FORMAT_ORDER.indexOf(formats) : FORMAT_ORDER.length].push(item.path);
   }
+  return { files: buckets.flat(), primary: buckets.find(bucket => bucket.length) ?? [] };
+}
 
-  const html = pathsWithExts(candidates, HTML_EXTS);
-  if (html.length) return html;
-
-  const audio = pathsWithExts(candidates, AUDIO_EXTS);
-  if (audio.length) return audio;
-
-  const images = pathsWithExts(candidates, IMAGE_EXTS);
-  if (images.length) return images;
-
-  // No terminal-output signal: retain ambiguous files rather than hiding a
-  // requested script, Markdown report, CSV, or JSON deliverable.
-  return candidates.map((item) => item.path);
+export function selectVisibleProducedFiles(paths: Iterable<string>, explicitlyPublished?: Iterable<string>): string[] {
+  return selectProducedFilePresentation(paths, explicitlyPublished).files;
 }

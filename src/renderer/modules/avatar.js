@@ -120,7 +120,7 @@ function applyAvatarToElement(el, iconId, colorId, seed) {
 
 /** Generate an avatar HTML fragment. Used by cards, the detail view,
  *  chat rows, and the settings page.
- *  opts: { size=28, seed='', clickable=false, extraClass='', dataAttrs={} } */
+ *  opts: { size=28, seed='', clickable=false, extraClass='', dataAttrs={}, initial='' } */
 function renderAvatarHtml(iconId, colorId, opts = {}) {
   const a = resolveAvatar(iconId, colorId, opts.seed || '');
   const size = opts.size || 28;
@@ -131,7 +131,9 @@ function renderAvatarHtml(iconId, colorId, opts = {}) {
     .map(([k, v]) => `data-${k}="${String(v).replace(/"/g, '&quot;')}"`)
     .join(' ');
   const innerSize = Math.round(size * 0.55);
-  const inner = a.iconSvg
+  const inner = opts.initial
+    ? `<span style="font-size:${Math.round(size * 0.46)}px;font-weight:600">${escapeHtml(opts.initial)}</span>`
+    : a.iconSvg
     ? a.iconSvg.replace('<svg ', `<svg width="${innerSize}" height="${innerSize}" `)
     : '';
   return `<span class="${cls.join(' ')}" style="--avatar-bg:${a.bg};--avatar-fg:${a.fg};width:${size}px;height:${size}px" ${data}>${inner}</span>`;

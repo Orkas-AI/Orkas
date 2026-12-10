@@ -57,24 +57,33 @@ describe('features/connectors/registry', () => {
     await registry.upsert(uid, instance);
     let info: any;
     confirm._setBroadcastForTest((channel, payload) => { if (channel === 'connectors:action-confirm') info = payload; });
-    const opts = { userId: uid, cid: 'grant-task', connectorId: instance.id, displayName: 'GitHub', toolName: 'publish', risk: 'H' as const, args: {} };
-    const granted = confirm.requestActionConfirm(opts);
-    confirm.respond(info.request_id, true, 'task');
-    await expect(granted).resolves.toBe(true);
-    // Ordinary tool-cache/status refresh is not account replacement.
-    await registry.update(uid, instance.id, (current) => ({ ...current, tools_cached_at: 123 }));
-    await expect(confirm.requestActionConfirm(opts)).resolves.toBe(true);
-    const waiting = confirm.requestActionConfirm({ ...opts, cid: 'waiting-task' });
-    const staleId = info.request_id;
-    if (operation === 'replace') await registry.upsert(uid, instance);
-    else await registry.remove(uid, instance.id);
-    await expect(waiting).resolves.toBe(false);
-    expect(confirm.respond(staleId, true, 'task')).toBe(false);
-    const next = confirm.requestActionConfirm(opts);
-    expect(info.request_id).not.toBe(staleId);
-    confirm.respond(info.request_id, false);
-    await expect(next).resolves.toBe(false);
-    confirm._setBroadcastForTest(null);
+    const opts = {
+      userId: uid, cid: 'grant-task', connectorId: instance.id, displayName: 'GitHub',
+      accountKey: confirm.connectorAccountKey(instance), toolName: 'publish', risk: 'H' as const,
+      args: { owner: 'fixture', repo: 'grant-target' },
+    };
+    try {
+      const granted = confirm.requestActionConfirm(opts);
+      expect(info.can_allow_run).toBe(true);
+      expect(confirm.respond(info.request_id, true, 'task')).toBe(true);
+      await expect(granted).resolves.toBe(true);
+      // Tool-cache and status updates keep the existing account grant.
+      await registry.update(uid, instance.id, (current) => ({ ...current, tools_cached_at: 123 }));
+      await expect(confirm.requestActionConfirm(opts)).resolves.toBe(true);
+      const waiting = confirm.requestActionConfirm({ ...opts, cid: 'waiting-task' });
+      const staleId = info.request_id;
+      if (operation === 'replace') await registry.upsert(uid, instance);
+      else await registry.remove(uid, instance.id);
+      await expect(waiting).resolves.toBe(false);
+      expect(confirm.respond(staleId, true, 'task')).toBe(false);
+      const next = confirm.requestActionConfirm(opts);
+      expect(info.request_id).not.toBe(staleId);
+      expect(confirm.respond(info.request_id, false)).toBe(true);
+      await expect(next).resolves.toBe(false);
+    } finally {
+      confirm.cancelForConnector(uid, instance.id);
+      confirm._setBroadcastForTest(null);
+    }
   });
 
   it('writes a tombstone on remove and clears it when reconnecting the same id', async () => {

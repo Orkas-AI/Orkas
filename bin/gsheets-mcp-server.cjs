@@ -210,6 +210,90 @@ async function gFetch(pathAndQuery, init) {
   return text ? JSON.parse(text) : {};
 }
 
+function parseA1Point(point) {
+  // Sheets columns run from A through ZZZ. Longer titles such as Sheet1 are not cell addresses.
+  const match = /^(?:\$?([A-Za-z]{1,3}))?(?:\$?([1-9][0-9]*))?$/.exec(point);
+  if (!match || !point) return null;
+  const [, letters, digits] = match;
+  let column;
+  if (letters) {
+    column = 0;
+    for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
+  }
+  return { row: digits ? Number(digits) : undefined, column };
+}
+
+function parseA1Bounds(address) {
+  const points = address.split(':');
+  if (points.length > 2) return null;
+  const [first, last] = points;
+  const start = parseA1Point(first);
+  const end = last === undefined ? start : parseA1Point(last);
+  if (!start || !end || (start.column === undefined) !== (end.column === undefined)) return null;
+  if (last === undefined && (start.row === undefined || start.column === undefined)) return null;
+
+  // A1 coordinates are 1-based and inclusive. GridRange is 0-based and end-exclusive.
+  const bounds = {};
+  if (start.row !== undefined) bounds.startRowIndex = start.row - 1;
+  if (end.row !== undefined) bounds.endRowIndex = end.row;
+  if (start.column !== undefined) bounds.startColumnIndex = start.column - 1;
+  if (end.column !== undefined) bounds.endColumnIndex = end.column;
+  return bounds;
+}
+
+async function resolveFindReplaceRange(id, range, sheetId, signal) {
+  if (typeof range !== 'string' || !range.trim()) throw new Error('Provide a non-empty A1 range.');
+  const a1 = range.trim();
+  // A quoted tab title can itself contain an exclamation mark.
+  const wholeQuoted = a1.startsWith("'") && a1.endsWith("'");
+  const separator = wholeQuoted ? -1 : a1.lastIndexOf('!');
+  const selector = separator === -1 ? a1 : a1.slice(0, separator);
+  const quoted = selector.startsWith("'") && selector.endsWith("'");
+  const title = quoted ? selector.slice(1, -1).replaceAll("''", "'") : selector;
+  const bounds = separator !== -1 ? parseA1Bounds(a1.slice(separator + 1)) : quoted ? null : parseA1Bounds(a1);
+  if (!title || (!bounds && (separator !== -1 || (!quoted && a1.includes(':'))))) {
+    throw new Error('Provide a valid A1 range, such as Sheet1!B2:C4.');
+  }
+
+  const fields = 'sheets(properties(sheetId,title,index,hidden,gridProperties(rowCount,columnCount))),namedRanges(name,range)';
+  const metadata = await gFetch(`/spreadsheets/${id}?${new URLSearchParams({ fields })}`, { signal });
+  const sheets = (metadata.sheets || []).map(({ properties }) => properties).filter(Boolean);
+  const namedRange = separator === -1 && !quoted && !bounds
+    ? (metadata.namedRanges || []).find(({ name }) => name?.toLowerCase() === title.toLowerCase())
+    : undefined;
+
+  let sheet;
+  if (namedRange) {
+    sheet = sheets.find((tab) => tab.sheetId === namedRange.range?.sheetId);
+  } else if (separator !== -1 || !bounds) {
+    sheet = sheets.find((tab) => tab.title === title);
+  } else if (sheetId !== undefined) {
+    sheet = sheets.find((tab) => tab.sheetId === sheetId);
+  } else {
+    sheet = sheets.reduce((first, tab) => (
+      !tab.hidden && (!first || (tab.index ?? 0) < (first.index ?? 0)) ? tab : first
+    ), undefined);
+  }
+
+  if (!Number.isInteger(sheet?.sheetId)) throw new Error('The range does not identify an available sheet tab.');
+  if (sheetId !== undefined && sheetId !== sheet.sheetId) throw new Error('sheetId and range must target the same tab.');
+
+  const { startRowIndex, endRowIndex, startColumnIndex, endColumnIndex } = namedRange?.range || bounds || {};
+  for (const [start, end, size] of [
+    [startRowIndex, endRowIndex, sheet.gridProperties?.rowCount],
+    [startColumnIndex, endColumnIndex, sheet.gridProperties?.columnCount],
+  ]) {
+    if (start === undefined && end === undefined) continue;
+    const from = start ?? 0;
+    const to = end ?? size;
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || !Number.isSafeInteger(size)
+        || from < 0 || from >= to || to > size) {
+      throw new Error('The A1 range is reversed or outside the sheet grid.');
+    }
+  }
+  return { sheetId: sheet.sheetId, startRowIndex, endRowIndex, startColumnIndex, endColumnIndex };
+}
+
 async function callTool(name, args) {
   if (name === 'list_sheets') {
     const id = encodeURIComponent(String(args.spreadsheetId || ''));
@@ -357,6 +441,10 @@ async function callTool(name, args) {
     if (!id) throw new Error('spreadsheetId is required');
     const find = String(args.find || '');
     if (!find) throw new Error('find is required');
+    const { sheetId, range } = args;
+    if (sheetId !== undefined && (!Number.isSafeInteger(sheetId) || sheetId < 0)) {
+      throw new Error('sheetId must be a non-negative integer.');
+    }
     const fr = {
       find,
       replacement: String(args.replacement ?? ''),
@@ -364,12 +452,18 @@ async function callTool(name, args) {
       matchEntireCell: args.matchEntireCell === true,
       searchByRegex: args.searchByRegex === true,
     };
-    if (Number.isInteger(args.sheetId)) fr.sheetId = args.sheetId;
-    else if (typeof args.range === 'string' && args.range) fr.range = { sheetId: 0 }; // simplified — range scoping needs gridrange parsing; default to first sheet
-    else fr.allSheets = true;
+    const signal = range === undefined ? undefined : AbortSignal.timeout(60_000);
+    if (range !== undefined) {
+      fr.range = await resolveFindReplaceRange(id, range, sheetId, signal);
+    } else if (sheetId !== undefined) {
+      fr.sheetId = sheetId;
+    } else {
+      fr.allSheets = true;
+    }
     const r = await gFetch(`/spreadsheets/${id}:batchUpdate`, {
       method: 'POST',
       body: JSON.stringify({ requests: [{ findReplace: fr }] }),
+      ...(signal ? { signal } : {}),
     });
     const reply = r.replies?.[0]?.findReplace || {};
     return {

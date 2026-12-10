@@ -47,6 +47,7 @@ let _viewerEl = null;
 let _viewerBody = null;
 let _viewerTitle = null;
 let _viewerRevealBtn = null;
+let _viewerOpenBrowserBtn = null;
 let _viewerAddLibraryBtn = null;
 let _viewerSaveAppBtn = null;
 let _viewerSaveNewAppBtn = null;
@@ -452,7 +453,10 @@ function _viewerAppendLoadingResource(resource) {
 function _viewerFinishLoading(resource) {
   if (!_viewerBody) return;
   if (resource && !_viewerBody.contains(resource)) return;
-  if (resource) resource.classList.remove('chat-file-viewer-loading-resource');
+  if (resource) {
+    resource.classList.remove('chat-file-viewer-loading-resource');
+    resource.inert = false;
+  }
   const loading = _viewerBody.querySelector('.chat-file-viewer-loading');
   if (loading) loading.remove();
   _viewerBody.removeAttribute('aria-busy');
@@ -476,8 +480,6 @@ function _viewerSaveAppButtonHtml(_label, iconName = 'layout-grid') {
 function _setViewerButtonLabel(btn, label) {
   if (!btn) return;
   btn.setAttribute('aria-label', label);
-  btn.setAttribute('title', label);
-  btn.dataset.tooltip = label;
 }
 
 function _setSaveAppVisible(visible) {
@@ -522,6 +524,7 @@ function _ensureViewer() {
   root.setAttribute('aria-hidden', 'true');
   const closeLabel = _viewerLabel('chat.preview_close_title', 'Close');
   const revealLabel = _viewerLabel('chat.preview_reveal_title', 'Open in folder');
+  const openBrowserLabel = _viewerLabel('chat.preview_open_browser_title', 'Open in Orkas browser');
   const addLibraryLabel = _viewerLabel('chat.preview_add_library_title', 'Add to Library');
   const saveAppLabel = _viewerLabel('apps.save_from_file_action', 'Save as app');
   const folderIcon = _viewerUiIconHtml('folder', 'chat-file-viewer-folder-icon');
@@ -532,17 +535,23 @@ function _ensureViewer() {
         <span class="chat-file-viewer-title"></span>
         <div class="chat-file-viewer-actions">
           <div class="chat-file-viewer-md-actions"></div>
-          <button type="button" class="chat-file-viewer-add-library" aria-label="${addLibraryLabel}" title="${addLibraryLabel}" data-tooltip="${addLibraryLabel}">
+          <button data-action-tooltip type="button" class="chat-file-viewer-ask-selection region-question-open" hidden>
+            ${_viewerUiIconHtml('message-circle-more', 'chat-file-viewer-ask-selection-icon')}
+          </button>
+          <button data-action-tooltip type="button" class="chat-file-viewer-add-library" aria-label="${addLibraryLabel}">
             ${_viewerAddLibraryButtonHtml(addLibraryLabel)}
           </button>
-          <button type="button" class="chat-file-viewer-save-app" aria-label="${saveAppLabel}" title="${saveAppLabel}" data-tooltip="${saveAppLabel}" hidden>
+          <button data-action-tooltip type="button" class="chat-file-viewer-save-app" aria-label="${saveAppLabel}" hidden>
             ${_viewerSaveAppButtonHtml(saveAppLabel)}
           </button>
-          <button type="button" class="chat-file-viewer-save-new-app" hidden>
+          <button data-action-tooltip type="button" class="chat-file-viewer-save-new-app" hidden>
             ${_viewerSaveAppButtonHtml('', 'plus')}
           </button>
-          <button type="button" class="chat-file-viewer-reveal" aria-label="${revealLabel}" title="${revealLabel}" data-tooltip="${revealLabel}">${folderIcon}</button>
-          <button type="button" class="modal-close-btn chat-file-viewer-close" aria-label="${closeLabel}" title="${closeLabel}" data-tooltip="${closeLabel}">${_viewerUiIconHtml('x', 'modal-close-icon')}</button>
+          <button data-action-tooltip type="button" class="chat-file-viewer-open-browser" aria-label="${openBrowserLabel}" hidden>
+            ${_viewerUiIconHtml('globe', 'chat-file-viewer-open-browser-icon')}
+          </button>
+          <button data-action-tooltip type="button" class="chat-file-viewer-reveal" aria-label="${revealLabel}">${folderIcon}</button>
+          <button data-action-tooltip type="button" class="modal-close-btn chat-file-viewer-close" aria-label="${closeLabel}">${_viewerUiIconHtml('x', 'modal-close-icon')}</button>
         </div>
       </div>
       <div class="chat-file-viewer-body"></div>
@@ -551,9 +560,27 @@ function _ensureViewer() {
   document.body.appendChild(root);
 
   _viewerEl = root;
+  root.querySelector('.region-question-open').addEventListener('click', async () => {
+    const cid = _viewerCurrentCid, target = _viewerCurrentPath;
+    if (!cid || !target) return;
+    if (!window.RegionQuestions.isMounted(_viewerBody) && !(await _confirmDiscardViewerEdits())) return;
+    if (cid !== _viewerCurrentCid || target !== _viewerCurrentPath || !_isViewerOpen()) return;
+    if (_viewerEditController?.getMode?.() === 'edit') {
+      const cancel = _viewerMdActions.querySelector('[data-mve-action="cancel"],[data-tve-action="cancel"]');
+      // The file owner retains its in-flight save lock and canonical content.
+      if (!cancel || cancel.disabled) return;
+      cancel.click();
+      if (_viewerEditController.getMode() !== 'view') return;
+    }
+    // Keep the original native viewer and its reading/zoom state intact.
+    await window.RegionQuestions.mount(_viewerBody, { cid, path: target, onEditing: dirty => {
+      _viewerDirty = dirty; window.OrkasPreviewHost?.setDirty(dirty);
+    } });
+  });
   _viewerBody = root.querySelector('.chat-file-viewer-body');
   _viewerTitle = root.querySelector('.chat-file-viewer-title');
   _viewerRevealBtn = root.querySelector('.chat-file-viewer-reveal');
+  _viewerOpenBrowserBtn = root.querySelector('.chat-file-viewer-open-browser');
   _viewerAddLibraryBtn = root.querySelector('.chat-file-viewer-add-library');
   _viewerSaveAppBtn = root.querySelector('.chat-file-viewer-save-app');
   _viewerSaveNewAppBtn = root.querySelector('.chat-file-viewer-save-new-app');
@@ -565,6 +592,7 @@ function _ensureViewer() {
   // listener doesn't leak per re-open.
   window.addEventListener('i18n-change', () => {
     if (!_viewerEl) return;
+    _setViewerButtonLabel(_viewerEl.querySelector('.region-question-open'), t('region_questions.title'));
     const c = _viewerEl.querySelector('.chat-file-viewer-close');
     const r = _viewerEl.querySelector('.chat-file-viewer-reveal');
     const a = _viewerEl.querySelector('.chat-file-viewer-add-library');
@@ -576,6 +604,7 @@ function _ensureViewer() {
     _setViewerButtonLabel(_viewerSaveNewAppBtn, _viewerLabel('apps.save_new', 'Save new app'));
     _setViewerButtonLabel(c, cl);
     _setViewerButtonLabel(r, rl);
+    _setViewerButtonLabel(_viewerOpenBrowserBtn, _viewerLabel('chat.preview_open_browser_title', 'Open in Orkas browser'));
     if (a) {
       _setViewerButtonLabel(a, al);
       if (!a.disabled) a.innerHTML = _viewerAddLibraryButtonHtml(al);
@@ -588,13 +617,27 @@ function _ensureViewer() {
 
   root.querySelector('.chat-file-viewer-close').addEventListener('click', closeChatFileViewer);
   _viewerRevealBtn.addEventListener('click', _onRevealClick);
+  _viewerOpenBrowserBtn.addEventListener('click', _onOpenBrowserClick);
   _viewerAddLibraryBtn.addEventListener('click', _onAddLibraryClick);
   _viewerSaveAppBtn.addEventListener('click', () => _onSaveAppClick());
 
   return root;
 }
 
+async function _prepareViewerFileEdit() {
+  const controller = _viewerEditController, seq = _viewerRenderSeq;
+  if (!(await (window.RegionQuestions?.confirmDiscard() ?? true))) return false;
+  if (seq !== _viewerRenderSeq || controller !== _viewerEditController || !_isViewerOpen()) return false;
+  // Dispose before replacing the reading DOM, including hidden selection drafts.
+  // Otherwise its geometry poll targets an editor and reports a false source error.
+  window.RegionQuestions?.dispose();
+  return true;
+}
+
 async function _confirmDiscardViewerEdits() {
+  if (window.RegionQuestions?.hasUnsavedEdit()) {
+    return window.RegionQuestions.confirmDiscard();
+  }
   if (!_viewerDirty) return true;
   if (_viewerDiscardConfirmPending) return false;
   _viewerDiscardConfirmPending = true;
@@ -607,6 +650,8 @@ async function _confirmDiscardViewerEdits() {
 }
 
 function _teardownViewerContent(reason = 'replaced') {
+  window.RegionQuestions?.dispose();
+  _viewerEl?.classList.remove('is-region');
   clearTimeout(_viewerLibraryRestoreTimer);
   clearTimeout(_viewerSaveRestoreTimer);
   _viewerLibraryRestoreTimer = _viewerSaveRestoreTimer = null;
@@ -670,11 +715,38 @@ async function _onRevealClick() {
   }
 }
 
+/** Preview windows only: an HTML file from a task moves to that task's
+ * browser in the main window; this preview stays open. */
+function _viewerCanOpenInBrowser(kind, cid, previewHost) {
+  return kind === 'html' && !!cid && typeof previewHost?.openInBrowser === 'function';
+}
+
+async function _onOpenBrowserClick() {
+  const btn = _viewerOpenBrowserBtn;
+  if (!btn || btn.disabled || !_viewerCurrentPath) return;
+  btn.disabled = true;
+  try {
+    const opened = await window.OrkasPreviewHost.openInBrowser();
+    if (!opened && typeof uiAlert === 'function') {
+      await uiAlert(_viewerLabel('chat.preview_open_browser_failed', 'This page could not be opened in the Orkas browser.'));
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function _onAddLibraryClick() {
   const seq = _viewerRenderSeq;
   const p = _viewerCurrentPath;
   if (!p || !_viewerCurrentCid || !_viewerAddLibraryBtn || _viewerAddLibraryBtn.disabled) return;
   if (!_viewerCanAddToLibrary(p, { projectScoped: _viewerLibraryProjectScoped })) return;
+  if (_viewerEditController?.isDirty()) {
+    await _viewerShowAlert(
+      _viewerLabel('chat.preview_add_library_dirty', 'Save the file changes before adding it to the Library.'),
+      'file_preview_add_library_presentation',
+    );
+    return;
+  }
   const label = _viewerLabel('chat.preview_add_library_title', 'Add to Library');
   const doneLabel = _viewerLabel('chat.preview_add_library_done', 'Added');
   const original = _viewerAddLibraryButtonHtml(label);
@@ -830,8 +902,15 @@ async function _openViewerShell(displayName, opts) {
   _viewerCurrentPath = absPath || null;
   _viewerCurrentCid = cid;
   _viewerCurrentProjectId = projectId;
+  const regionButton = el.querySelector('.region-question-open');
+  _setViewerButtonLabel(regionButton, t('region_questions.title'));
+  regionButton.hidden = !cid || ['audio','video','unsupported','image'].includes(_kindOf(absPath || ''));
   _viewerLibraryProjectScoped = !!projectId || _viewerConversationIsProjectScoped(cid);
   if (_viewerRevealBtn) _viewerRevealBtn.hidden = !absPath;
+  if (_viewerOpenBrowserBtn) {
+    _viewerOpenBrowserBtn.hidden = !absPath
+      || !_viewerCanOpenInBrowser(kind, cid, typeof window !== 'undefined' ? window.OrkasPreviewHost : null);
+  }
   if (_viewerAddLibraryBtn) {
     _viewerAddLibraryBtn.disabled = false;
     _viewerAddLibraryBtn.innerHTML = _viewerAddLibraryButtonHtml(_viewerLabel('chat.preview_add_library_title', 'Add to Library'));
@@ -853,7 +932,8 @@ async function _openViewerShell(displayName, opts) {
   el.setAttribute('aria-hidden', 'false');
   if (!_viewerKeyHandler) {
     _viewerKeyHandler = (e) => {
-      if (!_isViewerOpen()) return;
+      if (!_isViewerOpen() || e.defaultPrevented) return;
+      if (document.querySelector('.modal-overlay.open, .ui-dialog-overlay.open')) return;
       // IME guard: Esc commits IME composition cancel — don't double-fire close.
       if (e.isComposing || e.keyCode === 229) return;
       const active = document.activeElement;
@@ -885,6 +965,7 @@ async function closeChatFileViewer(opts) {
   _viewerCurrentProjectId = null;
   if (_viewerAddLibraryBtn) _viewerAddLibraryBtn.hidden = true;
   if (_viewerSaveAppBtn) _viewerSaveAppBtn.hidden = true;
+  if (_viewerOpenBrowserBtn) _viewerOpenBrowserBtn.hidden = true;
   if (_viewerKeyHandler) {
     document.removeEventListener('keydown', _viewerKeyHandler);
     _viewerKeyHandler = null;
@@ -905,6 +986,7 @@ async function _renderPdfBody(absPath, displayName, cid, projectId) {
     const url = _chatMediaLocalUrl(absPath);
     const iframe = document.createElement('iframe');
     iframe.className = 'chat-file-viewer-pdf';
+    iframe.name = 'orkas-region-document';
     iframe.title = displayName || '';
     iframe.addEventListener('load', () => {
       _viewerPdfIframeLoaded(state);
@@ -917,6 +999,7 @@ async function _renderPdfBody(absPath, displayName, cid, projectId) {
     _viewerShowLoading();
     _viewerAppendLoadingResource(iframe);
     iframe.src = `${url}#toolbar=1&navpanes=0`;
+    return seq;
   } catch (err) {
     _viewerPdfIframeFailed(state, 'iframe_setup_failed');
     throw err;
@@ -999,6 +1082,7 @@ async function _renderHtmlBody(absPath, displayName, cid, projectId) {
   const sandbox = 'allow-scripts allow-forms allow-downloads allow-popups allow-modals';
   const iframe = document.createElement('iframe');
   iframe.className = 'chat-file-viewer-html';
+  iframe.name = 'orkas-region-preview';
   iframe.setAttribute('sandbox', sandbox);
   iframe.title = displayName || '';
   const frameHost = document.createElement('div');
@@ -1021,7 +1105,10 @@ async function _renderHtmlBody(absPath, displayName, cid, projectId) {
   // an about:blank load that consumes the one-shot readiness listener.
   // Navigation and the independent layout scan still run in parallel.
   iframe.src = url;
-  _viewerAppendLoadingResource(frameHost);
+  // A hidden iframe can stall before load when Chromium throttles rendering.
+  // The loading overlay covers it, and inert blocks input until it is ready.
+  frameHost.inert = true;
+  _viewerBody.appendChild(frameHost);
   const payload = { path: absPath, htmlPreviewLayoutOnly: true };
   if (cid) payload.cid = cid;
   if (projectId) payload.projectId = projectId;
@@ -1088,6 +1175,7 @@ async function _renderOfficeBody(absPath, displayName, cid, projectId) {
     const sandbox = res.allowScripts === true ? 'allow-scripts' : '';
     const iframe = document.createElement('iframe');
     iframe.className = 'chat-file-viewer-office';
+    iframe.name = /\.xls[xm]?$/i.test(absPath) ? 'orkas-region-preview' : 'orkas-region-document';
     iframe.setAttribute('sandbox', sandbox);
     iframe.title = displayName || '';
     if (fitHeight) iframe.style.height = `${fitHeight}px`;
@@ -1099,6 +1187,7 @@ async function _renderOfficeBody(absPath, displayName, cid, projectId) {
     }, { once: true });
     _viewerAppendLoadingResource(iframe);
     iframe.src = _viewerBlobUrl;
+    return seq;
   } catch (_) {
     if (seq !== _viewerRenderSeq) return;
     _viewerLog.warn('office preview failed', { error_code: 'office_preview_failed' });
@@ -1268,8 +1357,9 @@ async function _renderMarkdownBody(absPath, displayName, cid, projectId, readOnl
   const seq = await _openViewerShell(displayName, { kind: 'markdown', absPath, cid, projectId });
   if (!seq) return;
   _viewerShowLoading();
-  const text = await _readTextFile(absPath, cid, projectId, seq);
-  if (text === null || seq !== _viewerRenderSeq || !_isViewerOpen()) return; // _readTextFile already routed to the fallback dialog
+  const snapshot = await _readTextFile(absPath, cid, projectId, seq);
+  if (!snapshot || seq !== _viewerRenderSeq || !_isViewerOpen()) return; // _readTextFile already routed to the fallback dialog
+  const { text, editRevision } = snapshot;
   _viewerFinishLoading();
   if (typeof mountMdViewEdit !== 'function') {
     _viewerLog.warn('mountMdViewEdit missing; falling back to read-only markdown preview');
@@ -1287,8 +1377,10 @@ async function _renderMarkdownBody(absPath, displayName, cid, projectId, readOnl
       : { reveal: false, delete: false },
     initialMode: 'view',
     initialContent: text,
+    initialEditRevision: editRevision,
     actionIconOnly: true,
     callbacks: {
+      beforeEnterEdit: _prepareViewerFileEdit,
       onDirtyChange: (dirty) => { _viewerDirty = !!dirty; window.OrkasPreviewHost?.setDirty(_viewerDirty); },
       onSaved: () => _typesetViewerMarkdown(),
     },
@@ -1304,9 +1396,9 @@ async function _renderTextBody(absPath, displayName, cid, projectId, readOnly = 
   // back to the "open the folder?" dialog (same UX as the read-only path
   // before). On success, hand the text to mountTextViewEdit; it owns the
   // view ↔ edit transitions, save IPC, and dirty tracking from there.
-  const preview = {};
-  const text = await _readTextFile(absPath, cid, projectId, seq, preview);
-  if (text === null || seq !== _viewerRenderSeq || !_isViewerOpen()) return;
+  const snapshot = await _readTextFile(absPath, cid, projectId, seq, true);
+  if (!snapshot || seq !== _viewerRenderSeq || !_isViewerOpen()) return;
+  const { text, editRevision, truncated } = snapshot;
   _viewerFinishLoading();
   if (typeof mountTextViewEdit !== 'function') {
     _viewerLog.warn('mountTextViewEdit missing; falling back to read-only text preview');
@@ -1319,22 +1411,24 @@ async function _renderTextBody(absPath, displayName, cid, projectId, readOnly = 
     source: { absPath, cid: cid || undefined, projectId: projectId || undefined },
     // Project Library files are read-only by design (the LLM owns project workspace
     // mutations); workspace / per-conv attachments allow edit + save.
-    partial: preview.truncated === true,
-    capabilities: projectId || readOnly || preview.truncated ? { edit: false, save: false } : { edit: true, save: true },
+    partial: truncated,
+    capabilities: projectId || readOnly || truncated ? { edit: false, save: false } : { edit: true, save: true },
     initialMode: 'view',
     initialContent: text,
+    initialEditRevision: editRevision,
     actionIconOnly: true,
     callbacks: {
+      beforeEnterEdit: _prepareViewerFileEdit,
       onDirtyChange: (dirty) => { _viewerDirty = !!dirty; window.OrkasPreviewHost?.setDirty(_viewerDirty); },
     },
   });
 }
 
-// Fetch a file's text via IPC. Returns the text on success; on rejection
+// Fetch a file's text and edit revision via IPC. On rejection
 // surfaces the fallback dialog (and returns null so the caller knows to
 // stop). Closes the overlay before showing the dialog so it doesn't stack
 // on top of a half-built viewer.
-async function _readTextFile(absPath, cid, projectId, seq, preview) {
+async function _readTextFile(absPath, cid, projectId, seq, preview = false) {
   _viewerCurrentPath = absPath;
   _viewerCurrentCid = cid || null;
   _viewerCurrentProjectId = projectId || null;
@@ -1346,8 +1440,7 @@ async function _readTextFile(absPath, cid, projectId, seq, preview) {
     const res = await window.orkas.invoke('produced.readText', payload);
     if (seq && seq !== _viewerRenderSeq) return null;
     if (res && res.ok) {
-      if (preview) preview.truncated = res.truncated === true;
-      return String(res.text || '');
+      return { text: String(res.text || ''), editRevision: res.editRevision, truncated: res.truncated === true };
     }
     // Specifically distinguish too_large so the user sees "file is X MB,
     // open in folder?" instead of a generic failure.
@@ -1500,5 +1593,5 @@ async function openChatFileViewer(absPath, displayName, opts) {
 
 // CJS bridge for vitest — pure functions only, per PC/CLAUDE.md §9.
 if (typeof module !== 'undefined' && typeof module.exports === 'object') {
-  module.exports = { _kindOf, _extOf, _chatMediaLocalUrl, _viewerAbsPathFromChatMediaLocalUrl, _viewerCanAddToLibrary, _viewerVideoPlaybackOptions, _viewerVideoSeekTarget, _htmlCanvasDimensions, _htmlCanvasWidthFit };
+  module.exports = { _kindOf, _extOf, _chatMediaLocalUrl, _viewerAbsPathFromChatMediaLocalUrl, _viewerCanAddToLibrary, _viewerCanOpenInBrowser, _viewerVideoPlaybackOptions, _viewerVideoSeekTarget, _htmlCanvasDimensions, _htmlCanvasWidthFit };
 }

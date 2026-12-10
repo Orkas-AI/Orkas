@@ -1,12 +1,28 @@
 import { composerText, expectComposerText } from './fixtures/composer';
+import { PDFDocument } from 'pdf-lib';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import type { GroupMessage } from '../../src/main/features/group_chat/visibility';
 
 import { expect, test } from './fixtures/orkas';
 
 declare const currentCid: string;
+declare function setGroupConversationBusy(cid: string, busy: boolean): void;
 
 const accountTest = test;
+
+async function reopenCompletedConversation(page: import('@playwright/test').Page): Promise<void> {
+  const cid = await page.evaluate(() => currentCid);
+  await page.locator('#new-chat-btn').click();
+  // Reopening starts the real deferred index read. Finish that navigation
+  // before ordinary teardown closes its worker.
+  const navigationReady = page.waitForEvent('console', {
+    predicate: message => message.text().includes('conversation detail turn navigation ready'),
+  });
+  await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+  await navigationReady;
+  await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+}
 
 async function sendNewChat(
   app: import('./fixtures/orkas').OrkasTestApp,
@@ -552,6 +568,38 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(requestsBeforeUserRetry + 1);
   });
 
+  test('retries a failed in-process specialist after relaunch under the original actor', async ({ modelOrkas }) => {
+    const name = 'E2ERetrySpecialist';
+    const { agent } = await modelOrkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+      name, description: 'Retries a persisted failed specialist turn', category: 'general',
+    });
+    // The custom upstream receives the initial request and three bounded retries.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      modelOrkas.expectApiFailure('POST', '/api/v1/chat/completions', 500);
+    }
+    modelOrkas.setModelMode('http-error');
+    let page = await sendNewChatToAgent(modelOrkas, agent.agent_id, name, 'Summarize the supplier brief.');
+    await expect(page.locator('#chat-history .bubble-retry-btn').last()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    const cid = await page.evaluate<string>('currentCid');
+    const originalRequests = modelOrkas.modelRequests.length;
+    expect(originalRequests).toBe(4);
+    page = await modelOrkas.relaunch();
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    expect(modelOrkas.modelRequests).toHaveLength(originalRequests);
+    const retry = page.locator('#chat-history .bubble-retry-btn').last();
+    modelOrkas.setModelMode('success');
+    await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
+    await retry.click();
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: 'Hello from the local E2E model.' })).toHaveCount(1);
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    const { history } = await modelOrkas.invoke<{ history: Array<{ from: string; to: string[]; text: string }> }>(
+      'conversations.history', { cid });
+    expect(history.filter(row => row.from === 'user').at(-1)?.to).toEqual([agent.agent_id]);
+    expect(history.at(-1)).toMatchObject({ from: agent.agent_id, text: 'Hello from the local E2E model.' });
+    expect(modelOrkas.modelRequests).toHaveLength(originalRequests + 1);
+  });
+
   test('turns provider authentication failures into private actionable guidance', async ({ modelOrkas }) => {
     modelOrkas.setModelMode('auth-error');
     modelOrkas.expectApiFailure('POST', '/api/v1/chat/completions', 401);
@@ -614,7 +662,48 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(requestsAfterFailure + 1);
   });
 
-  accountTest('retries a truncated Responses stream with the original file write result', async ({ modelOrkas }) => {
+  accountTest('retries the selected failure after the Commander completes a different task', async ({ modelOrkas }, testInfo) => {
+    modelOrkas.setModelMode('truncated');
+    const page = await sendNewChat(modelOrkas, 'E2E start an interrupted task.');
+    const retry = page.locator('#chat-history .bubble-retry-btn');
+    await expect(retry).toBeVisible({ timeout: 30_000 });
+    await expect(retry).toBeEnabled();
+    const failedMessageId = await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').getAttribute('data-msg-id');
+    expect(failedMessageId).toBeTruthy();
+    const send = page.locator('#chat-send-btn');
+    await expect(send).not.toHaveClass(/\bstreaming\b/);
+
+    modelOrkas.setModelMode('success');
+    await page.locator('#chat-input').fill('Handle the unrelated birch inventory.');
+    await page.locator('#chat-input').press('Enter');
+    const reply = page.locator('#chat-history .chat-message.assistant', {
+      hasText: 'Hello from the local E2E model.',
+    });
+    await expect(reply).toHaveCount(1, { timeout: 20_000 });
+    await expect(send).not.toHaveClass(/\bstreaming\b/);
+    const cid = await page.evaluate(() => currentCid);
+    const failureBadge = page.locator(`#conversation-list .conv-item[data-cid="${cid}"] .conv-item-status-label.is-failed`);
+    await expect(failureBadge).toHaveCount(0);
+
+    const requestCount = modelOrkas.modelRequests.length;
+    await expect(retry).toBeEnabled();
+    await testInfo.attach('older-retry', { body: await page.screenshot(), contentType: 'image/png' });
+    await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
+    await retry.click();
+
+    await expect(reply).toHaveCount(2);
+    await expect(send).not.toHaveClass(/\bstreaming\b/);
+    await expect(failureBadge).toHaveCount(0);
+    await expect(retry).toHaveCount(1);
+    expect(modelOrkas.modelRequests).toHaveLength(requestCount + 1);
+    const input = JSON.stringify(modelOrkas.modelRequests.at(-1));
+    expect(input).toContain('E2E start an interrupted task.');
+    const encodedTarget = JSON.stringify(`"failed_message_id":"${failedMessageId}"`).slice(1, -1);
+    expect(input).toContain(encodedTarget);
+    expect(input).not.toContain('Handle the unrelated birch inventory.');
+  });
+
+  for (const newerTask of [false, true]) accountTest(`retries a truncated Responses stream with the original file write result (newer task: ${newerTask})`, async ({ modelOrkas }) => {
     await modelOrkas.selectLocalResponsesModel();
     const filePath = modelOrkas.createWorkspaceFile('stream-retry/report.txt', 'Report\n');
     const writeCallId = 'stream-retry-append';
@@ -659,15 +748,36 @@ test.describe('real chat pipeline with a local model', () => {
 
     modelOrkas.setModelRequestScript(null);
     modelOrkas.setModelMode('success');
+    if (newerTask) {
+      const input = page.locator('#chat-input');
+      await input.fill('Do the unrelated cedar inventory.');
+      await input.press('Enter');
+      await expect(page.locator('#chat-history .chat-message.assistant', {
+        hasText: 'Hello from the local E2E model.',
+      })).toHaveCount(1);
+      await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    }
+    const requestsBeforeRetry = modelOrkas.modelRequests.length;
     await restoredFailure.hover();
-    await restoredFailure.locator('.bubble-retry-btn').click();
+    await restoredFailure.locator('.bubble-retry-btn').evaluate((button, conversationId) => {
+      setGroupConversationBusy(conversationId, true);
+      (button as HTMLButtonElement).click();
+    }, cid);
     await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
       hasText: 'Hello from the local E2E model.',
-    })).toBeVisible({ timeout: 20_000 });
+    })).toHaveCount(newerTask ? 2 : 1, { timeout: 20_000 });
     await expect(conversation.locator('.conv-item-status-label.is-failed')).toHaveCount(0);
     expect(readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n')).toBe('Report\nWritten once\n');
-    expect(writeReceipts(modelOrkas.modelRequests[requestsAfterFailure])).toEqual(originalReceipts);
-    expect(modelOrkas.modelRequests).toHaveLength(requestsAfterFailure + 1);
+    const retryRequest = modelOrkas.modelRequests[requestsBeforeRetry];
+    if (newerTask) {
+      const rendered = JSON.stringify(retryRequest);
+      expect(rendered).toContain(receiptMarker);
+      expect(rendered).toContain('failed_message_id');
+      expect(rendered).not.toContain('Do the unrelated cedar inventory.');
+    } else {
+      expect(writeReceipts(retryRequest)).toEqual(originalReceipts);
+    }
+    expect(modelOrkas.modelRequests).toHaveLength(requestsBeforeRetry + 1);
   });
 
   test('board-queues a second message while streaming and runs it in order', async ({ modelOrkas }) => {
@@ -716,6 +826,94 @@ test.describe('real chat pipeline with a local model', () => {
     await expect(persistedReplies.nth(1)).toContainText('Hello from the local E2E model.');
     await relaunchedPage.waitForTimeout(500);
     expect(modelOrkas.modelRequests).toHaveLength(2);
+  });
+
+  accountTest('keeps an unstarted queued message editable after a normal restart', async ({ modelOrkas: app }) => {
+    test.setTimeout(90_000);
+    app.setModelMode('controlled-slow');
+    const page = await sendNewChat(app, 'Draft the source notes.');
+    await expect.poll(() => app.modelRequests.length).toBe(1);
+    const cid = await page.evaluate(() => currentCid);
+    const queued = 'Turn the notes into a customer-ready checklist.';
+    const discarded = 'Prepare another copy for a different audience.';
+    const unchanged = 'Give the checklist a short title.';
+    await app.selectFilesOnNextDialog([app.createFixtureFile('checklist-source.txt', 'Checklist evidence for the queued instruction.')]);
+    await page.locator('#chat-attach-btn').click();
+    await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveText(['checklist-source.txt']);
+    await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+    const source = page.locator('#chat-history .chat-message.user').first();
+    await source.hover();
+    await source.locator('.bubble-quote-btn').click();
+    await expect(page.locator('#chat-quote-preview')).toContainText('Draft the source notes.');
+    await page.locator('#chat-input').fill(queued);
+    await page.locator('#chat-input').press('Enter');
+    const queueRow = (p: typeof page) => p.locator('#chat-task-board-list .chat-queue-item', { hasText: queued });
+    await expect(queueRow(page)).toBeVisible();
+    await expectComposerText(page.locator('#chat-input'), '');
+    await app.selectFilesOnNextDialog([app.createFixtureFile('discarded-source.txt', 'An attachment that will be removed before resend.')]);
+    await page.locator('#chat-attach-btn').click();
+    await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveText(['discarded-source.txt']);
+    await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+    await page.locator('#chat-input').fill(discarded);
+    await page.locator('#chat-input').press('Enter');
+    await expect(page.locator('#chat-task-board-list .chat-queue-item', { hasText: discarded })).toBeVisible();
+    await expectComposerText(page.locator('#chat-input'), '');
+    await page.locator('#chat-input').fill(unchanged);
+    await page.locator('#chat-input').press('Enter');
+    await expect(page.locator('#chat-task-board-list .chat-queue-item', { hasText: unchanged })).toBeVisible();
+    await expectComposerText(page.locator('#chat-input'), '');
+    await page.locator('#chat-input').fill('Separate unsent draft.');
+
+    const reopened = await app.relaunch();
+    app.setModelMode('success');
+    await reopened.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const recovered = queueRow(reopened);
+    await expect(recovered).toContainText('Ready to resend');
+    await expectComposerText(reopened.locator('#chat-input'), 'Separate unsent draft.');
+    await expect(reopened.locator('#chat-attachments .chat-attach-label')).toHaveCount(0);
+    expect(app.modelRequests).toHaveLength(1);
+    const discardedRow = reopened.locator('#chat-task-board-list .chat-queue-item', { hasText: discarded });
+    const discardedId = await discardedRow.getAttribute('data-task-id');
+    expect(await app.invoke('conversations.attachments.delete', { cid, name: 'discarded-source.txt' })).toMatchObject({ ok: true });
+    expect(await app.invoke('groupChat.tasks.edit', {
+      cid, task_id: discardedId, instruction: discarded, expected_instruction: discarded,
+    })).toMatchObject({ ok: false, error: 'attachment_unavailable' });
+    await expect(discardedRow).toContainText('Ready to resend');
+    expect(app.modelRequests).toHaveLength(1);
+    await discardedRow.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(discardedRow).toHaveCount(0);
+    await recovered.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expectComposerText(reopened.locator('#chat-input'), queued);
+    await expect(reopened.locator('#chat-attachments .chat-attach-label')).toHaveText(['checklist-source.txt']);
+    await expect(reopened.locator('#chat-quote-preview')).toContainText('Draft the source notes.');
+    await reopened.locator('#chat-input').fill('Make the checklist concise.');
+    await reopened.locator('#chat-send-btn').click();
+    await expect(reopened.locator('#chat-history .chat-message.assistant', {
+      hasText: 'Hello from the local E2E model.',
+    })).toHaveCount(1);
+    await expect(reopened.locator('#chat-history .chat-message.user').last()).toContainText('Make the checklist concise.');
+    expect(app.modelRequests).toHaveLength(2);
+    const request = JSON.stringify(app.modelRequests.at(-1));
+    expect(request).toContain('Make the checklist concise.');
+    expect(request).toContain('checklist-source.txt');
+    expect(request).toContain('<referenced-messages>');
+    await expectComposerText(reopened.locator('#chat-input'), 'Separate unsent draft.');
+    await expect(recovered).toHaveCount(0);
+
+    const unchangedRow = reopened.locator('#chat-task-board-list .chat-queue-item', { hasText: unchanged });
+    await unchangedRow.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(reopened.locator('#chat-history .chat-message.assistant', {
+      hasText: 'Hello from the local E2E model.',
+    })).toHaveCount(2);
+    expect(app.modelRequests).toHaveLength(3);
+    expect(JSON.stringify(app.modelRequests.at(-1))).toContain(unchanged);
+    await expectComposerText(reopened.locator('#chat-input'), 'Separate unsent draft.');
+
+    const finalPage = await app.relaunch();
+    await finalPage.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    await expect(finalPage.locator('#chat-history .chat-message.user').last()).toContainText(unchanged);
+    await expect(finalPage.locator('#chat-task-board')).toBeHidden();
+    expect(app.modelRequests).toHaveLength(3);
   });
 
   for (const surface of ['composer', 'task board'] as const) {
@@ -978,7 +1176,7 @@ test.describe('real chat pipeline with a local model', () => {
   });
 
   test('cancels a queued board task before it runs so its text never reaches the model', async ({ modelOrkas }) => {
-    modelOrkas.setModelMode('slow');
+    modelOrkas.setModelMode('controlled-slow');
     const page = await sendNewChat(modelOrkas, 'E2E active turn while cancelling a queued task.');
     await expect.poll(
       () => modelOrkas.modelRequests.length,
@@ -994,6 +1192,10 @@ test.describe('real chat pipeline with a local model', () => {
     // Queued-until-execution: the board row is the message's only surface.
     await expect(page.locator('#chat-history .chat-message.user')).toHaveCount(1);
     await rows.nth(1).locator('[data-act="task-cancel"]').click();
+
+    await expect(page.locator('#chat-task-board')).toBeHidden();
+    modelOrkas.releaseControlledModelChunk();
+    modelOrkas.finishControlledModelStream();
 
     // Let the active slow turn settle. If the cancel silently failed, the
     // queued text would reach the model right here as the next admission.
@@ -1074,6 +1276,110 @@ test.describe('real chat pipeline with a local model', () => {
       ]));
   });
 
+  for (const { level, mode, requiresApproval } of [
+    { level: 'Cautious', mode: 'workspace_approval', requiresApproval: true },
+    { level: 'Standard', mode: 'all_files_approval', requiresApproval: true },
+    { level: 'Trusted', mode: 'all_files_auto', requiresApproval: false },
+  ] as const) {
+    test(`applies ${level} approval to a sensitive PDF without interrupting an ordinary PDF edit`, async ({ modelOrkas }) => {
+      const pdf = await PDFDocument.create();
+      pdf.addPage([240, 180]);
+      pdf.addPage([320, 220]);
+      const bytes = Buffer.from(await pdf.save());
+      const ordinary = modelOrkas.createWorkspaceFile('ordinary-source.pdf', bytes);
+      const sensitive = modelOrkas.createWorkspaceFile('.ssh/sensitive-source.pdf', bytes);
+      const ordinaryOutput = path.join(modelOrkas.userWorkspaceRoot, 'ordinary-extract.pdf');
+      const sensitiveOutput = path.join(modelOrkas.userWorkspaceRoot, 'sensitive-extract.pdf');
+      await expect(modelOrkas.invoke('permissions.setLocalExecMode', { mode }))
+        .resolves.toMatchObject({ ok: true, mode });
+
+      const edits = [
+        { input_path: ordinary, output_path: ordinaryOutput, pages: [1] },
+        { input_path: sensitive, output_path: sensitiveOutput, pages: [2] },
+      ];
+      let requestedTools = false;
+      let nextEdit = 0;
+      modelOrkas.setModelRequestScript((_request, tools) => {
+        if (!tools.has('edit_pdf') && !requestedTools && tools.has('tool_load')) {
+          requestedTools = true;
+          return { calls: [{ callId: 'load-pdf-tools', name: 'tool_load', args: { groups: ['office.pdf'] } }] };
+        }
+        if (tools.has('edit_pdf') && nextEdit < edits.length) {
+          const index = nextEdit++;
+          return { calls: [{ callId: `extract-pdf-${index}`, name: 'edit_pdf',
+            args: { action: 'extract_pages', ...edits[index] } }] };
+        }
+        return { text: 'PDF extraction task finished.' };
+      });
+
+      const page = await sendNewChat(modelOrkas, 'Extract one page each from ordinary-source.pdf and .ssh/sensitive-source.pdf.');
+      const dialog = page.locator('.bash-permission-dialog');
+      if (requiresApproval) {
+        await expect(dialog).toBeVisible({ timeout: 20_000 });
+        await expect(dialog).toContainText('sensitive-source.pdf');
+        await expect(dialog.locator('[data-id="allow_once"]')).toBeVisible();
+        expect(existsSync(ordinaryOutput)).toBe(true);
+        expect(existsSync(sensitiveOutput)).toBe(false);
+        await dialog.locator('[data-act="cancel"]').click();
+      }
+      await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble', {
+        hasText: 'PDF extraction task finished.',
+      })).toBeVisible({ timeout: 20_000 });
+      await expect(dialog).toHaveCount(0);
+      async function extractedPageWidths(file: string): Promise<number[]> {
+        return (await PDFDocument.load(readFileSync(file))).getPages().map(page => page.getWidth());
+      }
+      expect(await extractedPageWidths(ordinaryOutput)).toEqual([240]);
+      if (requiresApproval) {
+        expect(existsSync(sensitiveOutput)).toBe(false);
+        const messages = modelOrkas.modelRequests.at(-1)?.messages as Array<{ role: string; content: string }>;
+        expect(messages.filter(message => message.role === 'tool')).toEqual(expect.arrayContaining([
+          expect.objectContaining({ content: expect.stringContaining('E_SENSITIVE_PATH_DENIED') }),
+        ]));
+      } else {
+        expect(await extractedPageWidths(sensitiveOutput)).toEqual([320]);
+      }
+      expect(readFileSync(ordinary)).toEqual(bytes);
+      expect(readFileSync(sensitive)).toEqual(bytes);
+    });
+  }
+
+  test('shows the destination and approval choices for a Cautious public metadata read', async ({ modelOrkas }) => {
+    const mode = 'workspace_approval';
+    const url = 'https://registry.npmjs.org/react/latest';
+    await expect(modelOrkas.invoke('permissions.setLocalExecMode', { mode }))
+      .resolves.toMatchObject({ ok: true, mode });
+    let requestedTools = false;
+    let requestedFetch = false;
+    modelOrkas.setModelRequestScript((_request, tools) => {
+      if (!tools.has('web_fetch') && !requestedTools && tools.has('tool_load')) {
+        requestedTools = true;
+        return { calls: [{ callId: 'load-web-tools', name: 'tool_load', args: { groups: ['web'] } }] };
+      }
+      if (tools.has('web_fetch') && !requestedFetch) {
+        requestedFetch = true;
+        return { calls: [{ callId: 'fetch-package-version', name: 'web_fetch', args: { url } }] };
+      }
+      return { text: 'Package lookup stopped.' };
+    });
+
+    const page = await sendNewChat(modelOrkas, 'Look up the latest React version in the public npm registry.');
+    const dialog = page.locator('.bash-permission-dialog');
+    await expect(dialog).toBeVisible({ timeout: 20_000 });
+    await expect(dialog).toContainText(url);
+    await expect(dialog.locator('[data-id="allow_once"]')).toBeVisible();
+    await expect(dialog.locator('[data-id="allow_run"]')).toBeVisible();
+    await dialog.locator('[data-act="cancel"]').click();
+    await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble', {
+      hasText: 'Package lookup stopped.',
+    })).toBeVisible({ timeout: 20_000 });
+    await expect(dialog).toHaveCount(0);
+    const messages = modelOrkas.modelRequests.at(-1)?.messages as Array<{ role: string; content: string }>;
+    expect(messages.filter(message => message.role === 'tool')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ content: expect.stringContaining('E_WEB_FETCH_PERMISSION_DENIED') }),
+    ]));
+  });
+
   test('cleans up a file produced earlier in the same task without showing approval', async ({ modelOrkas }) => {
     const generatedPath = path.join(modelOrkas.userWorkspaceRoot, 'same-task-cleanup.txt');
     const generatedContent = 'created by the current task before cleanup';
@@ -1099,22 +1405,23 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(4);
   });
 
-  test('delivers an explicitly selected shell output and leaves supporting files out of the reply', async ({ modelOrkas }) => {
+  test('keeps a selected shell output visible after rejecting a later publication', async ({ modelOrkas }) => {
     const selectedName = 'script-deliverable.md';
     const supportingName = 'script-support.md';
     const shellCommand = process.platform === 'win32'
       ? `Set-Content -LiteralPath ${selectedName} -Value 'Script result' -NoNewline; Set-Content -LiteralPath ${supportingName} -Value 'Working notes' -NoNewline`
       : `printf 'Script result' > ${selectedName}; printf 'Working notes' > ${supportingName}`;
     let sentShell = false;
-    let sentPublication = false;
+    let publications = 0;
     modelOrkas.setModelRequestScript((_request, tools) => {
       if (!sentShell && tools.has('bash')) {
         sentShell = true;
         return { calls: [{ callId: 'create-files', name: 'bash', args: { command: shellCommand } }] };
       }
-      if (!sentPublication && tools.has('publish_outputs')) {
-        sentPublication = true;
-        return { calls: [{ callId: 'deliver-file', name: 'publish_outputs', args: { paths: [selectedName] } }] };
+      if (publications < 2 && tools.has('publish_outputs')) {
+        publications++;
+        return { calls: [{ callId: `deliver-file-${publications}`, name: 'publish_outputs',
+          args: { paths: [publications === 1 ? selectedName : 'missing-deliverable.md'] } }] };
       }
       return { text: 'The script result is ready.' };
     });
@@ -1122,12 +1429,99 @@ test.describe('real chat pipeline with a local model', () => {
     const produced = page.locator('#chat-history .chat-msg-produced-item');
     await expect(produced).toHaveCount(1);
     await expect(produced).toContainText(selectedName);
+    expect(publications).toBe(2);
+    expect(JSON.stringify(modelOrkas.modelRequests.at(-1))).toContain('No requested file was published.');
     const deliveredPath = await produced.getAttribute('data-produced-path');
     expect(path.basename(deliveredPath!)).toBe(selectedName);
     const relative = path.relative(modelOrkas.root, deliveredPath!);
     expect(relative.startsWith('..') || path.isAbsolute(relative)).toBe(false);
     expect(readFileSync(deliveredPath!, 'utf8')).toBe('Script result');
     expect(readFileSync(path.join(path.dirname(deliveredPath!), supportingName), 'utf8')).toBe('Working notes');
+  });
+
+  test('opens a file-only delivery while the delegated agent is still running', async ({ modelOrkas: app }) => {
+    const reviewerWorkflow = 'Independently verify the workshop access directions.';
+    const { agent } = await app.invoke<{ agent: { agent_id: string } }>('agents.create', {
+      name: 'RouteChecker', description: 'Checks access directions.', workflow: reviewerWorkflow,
+    });
+    const files = [
+      { path: 'checklist.md', content: '# Checklist\nStaff the east desk with two radios.\n' },
+      { path: 'route.md', content: '# Route\nUse the west entrance.\n' },
+    ];
+    const review = 'The west entrance is suitable.';
+    const completion = 'The reviewed route is ready.';
+    let finishReview = () => {};
+    const reviewGate = new Promise<void>(resolve => { finishReview = resolve; });
+    let reviewerRequests = 0;
+    app.setModelRequestScript((request, tools) => {
+      const messages = request.messages as Array<{ role: string; content?: string; tool_call_id?: string }>;
+      const result = (id: string) => messages.filter(row => row.role === 'tool' && row.tool_call_id === id).at(-1)?.content;
+      const call = (callId: string, name: string, args: Record<string, unknown>) => ({ calls: [{ callId, name, args }] });
+      if (JSON.stringify(messages.filter(row => row.role === 'system' || row.role === 'developer')).includes(reviewerWorkflow)) {
+        reviewerRequests++;
+        return { text: review, waitFor: reviewGate };
+      }
+      if (!tools.size) return { text: 'Workshop access' };
+      const groups = [
+        ...(!tools.has('write_file') || !tools.has('publish_outputs') ? ['workspace.write.output'] : []),
+        ...(!tools.has('dispatch_to') ? ['orchestration'] : []),
+      ];
+      if (groups.length) return call('load-delivery-tools', 'tool_load', { groups });
+      for (const [index, file] of files.entries()) {
+        if (!result(`write-delivery-${index}`)) return call(`write-delivery-${index}`, 'write_file', file);
+        const accepted = result(`publish-delivery-${index}`);
+        if (!accepted) return call(`publish-delivery-${index}`, 'publish_outputs', { paths: [file.path] });
+        expect(JSON.parse(accepted)).toMatchObject({ selection_complete: true, published: 1 });
+        if (index === 0) {
+          const delegated = result('verify-route');
+          if (!delegated) return call('verify-route', 'dispatch_to', {
+            to: agent.agent_id, mode: 'sync', message: 'Verify that the west entrance is suitable for this workshop.',
+          });
+          expect(delegated).toContain(review);
+        }
+      }
+      return { text: completion };
+    });
+
+    const page = await sendNewChat(app, 'Send the checklist first, ask RouteChecker to verify the entrance, then send the reviewed route separately.');
+    const cid = await page.evaluate(() => currentCid);
+    const deliveryRows = async () => {
+      const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid, limit: 100 });
+      return history.filter(row => row.from === 'commander' && !row.dispatch && row.produced?.length);
+    };
+    const fileButton = (view: typeof page, filename: string) => view.locator('#chat-history').getByRole('button', {
+      name: filename, exact: true,
+    });
+    const expectChecklistOpens = async (view: typeof page) => {
+      const checklist = fileButton(view, files[0].path);
+      await expect(checklist).toHaveCount(1);
+      const preview = await app.openPreview(() => checklist.click());
+      try {
+        await expect(preview.locator('.chat-file-viewer')).toContainText('Staff the east desk with two radios.');
+      } finally { await app.closePreview(preview); }
+    };
+
+    let firstDeliveryId: string;
+    try {
+      await expect.poll(() => reviewerRequests, { timeout: 20_000 }).toBe(1);
+      const staged = await deliveryRows();
+      expect(staged.map(row => ({ text: row.text, files: row.produced!.map(file => path.basename(file)) })))
+        .toEqual([{ text: '', files: [files[0].path] }]);
+      firstDeliveryId = staged[0].id;
+      await expectChecklistOpens(page);
+      await expect(fileButton(page, files[1].path)).toHaveCount(0);
+    } finally { finishReview(); }
+
+    await expect(page.locator('#chat-history')).toContainText(completion, { timeout: 20_000 });
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    await expect(fileButton(page, files[1].path)).toHaveCount(1);
+    const reopened = await app.relaunch();
+    await reopened.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    await expectChecklistOpens(reopened);
+    await expect(fileButton(reopened, files[1].path)).toHaveCount(1);
+    const saved = await deliveryRows();
+    expect(saved.map(row => row.produced!.map(file => path.basename(file)))).toEqual(files.map(file => [file.path]));
+    expect(saved[0].id).toBe(firstDeliveryId);
   });
 
   test('stopping a task closes its pending permission dialog without executing the command', async ({ modelOrkas }) => {
@@ -1182,63 +1576,48 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(3);
   });
 
-  test('allows the same dangerous category for the task without prompting twice', async ({ modelOrkas }) => {
-    const firstPath = modelOrkas.createWorkspaceFile('approval-run/first.txt', 'delete after task approval');
-    const secondPath = modelOrkas.createWorkspaceFile('approval-run/second.txt', 'delete without second prompt');
-    await requireApprovalMode(modelOrkas);
-    modelOrkas.setBashSequenceScenario(
-      [destructiveDeleteCommand(firstPath, true), destructiveDeleteCommand(secondPath, true)],
-      'E2E allow-for-task sequence completed.',
-    );
+  for (const agent of ['Commander', 'VideoStudio'] as const) {
+    test(`binds ${agent} allow-for-task to the exact deletion target`, async ({ modelOrkas }) => {
+      const firstPath = modelOrkas.createWorkspaceFile('approval-run/first.txt', 'delete after task approval');
+      const otherPath = modelOrkas.createWorkspaceFile('approval-run/other.txt', 'keep after denial');
+      const commands = [firstPath, firstPath, otherPath].map(file => destructiveDeleteCommand(file, true));
+      await requireApprovalMode(modelOrkas);
+      let step = 0;
+      let firstRemovalObserved = false;
+      modelOrkas.setModelRequestScript((_request, tools) => {
+        if (tools.has('bash') && step < commands.length) {
+          const index = step++;
+          if (index === 1) {
+            firstRemovalObserved = !existsSync(firstPath);
+            // A fixture recreates the same target so a no-op cannot prove reuse.
+            modelOrkas.createWorkspaceFile('approval-run/first.txt', 'delete under the existing approval');
+          }
+          return { calls: [{ callId: `scoped-deletion-${index}`, name: 'bash', args: { command: commands[index] } }] };
+        }
+        return { text: 'Deletion approval task finished.' };
+      });
 
-    const page = await sendNewChat(modelOrkas, 'E2E allow this dangerous category for the task.');
-    const dialog = page.locator('.bash-permission-dialog');
-    await expect(dialog).toContainText('first.txt', { timeout: 20_000 });
-    await dialog.locator('[data-id="allow_run"]').click();
+      const prompt = 'Remove first.txt again if it reappears, then remove other.txt.';
+      const page = agent === 'Commander' ? await sendNewChat(modelOrkas, prompt)
+        : await sendNewChatToAgent(modelOrkas, '79df9cc89f5f', agent, prompt);
+      const dialog = page.locator('.bash-permission-dialog');
+      await expect(dialog).toContainText('first.txt', { timeout: 20_000 });
+      await dialog.locator('[data-id="allow_run"]').click();
 
-    await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
-      hasText: 'E2E allow-for-task sequence completed.',
-    })).toBeVisible({ timeout: 20_000 });
-    expect(existsSync(firstPath)).toBe(false);
-    expect(existsSync(secondPath)).toBe(false);
-    await expect(dialog).toHaveCount(0);
-    expect(modelOrkas.modelRequests).toHaveLength(3);
-  });
-
-  test('offers allow-for-task to VideoStudio for a grantable category', async ({ modelOrkas }) => {
-    const firstPath = modelOrkas.createWorkspaceFile(
-      'approval-video-studio/first.txt',
-      'delete after VideoStudio task approval',
-    );
-    const secondPath = modelOrkas.createWorkspaceFile(
-      'approval-video-studio/second.txt',
-      'delete under the same VideoStudio task grant',
-    );
-    await requireApprovalMode(modelOrkas);
-    modelOrkas.setBashSequenceScenario(
-      [destructiveDeleteCommand(firstPath, true), destructiveDeleteCommand(secondPath, true)],
-      'E2E VideoStudio allow-for-task sequence completed.',
-    );
-
-    const page = await sendNewChatToAgent(
-      modelOrkas,
-      '79df9cc89f5f',
-      'VideoStudio',
-      'E2E verify VideoStudio can receive task-scoped approval.',
-    );
-    const dialog = page.locator('.bash-permission-dialog');
-    await expect(dialog).toContainText('first.txt', { timeout: 20_000 });
-    await expect(dialog.locator('[data-id="allow_run"]')).toBeVisible();
-    await dialog.locator('[data-id="allow_run"]').click();
-
-    await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
-      hasText: 'E2E VideoStudio allow-for-task sequence completed.',
-    })).toBeVisible({ timeout: 20_000 });
-    expect(existsSync(firstPath)).toBe(false);
-    expect(existsSync(secondPath)).toBe(false);
-    await expect(dialog).toHaveCount(0);
-    expect(JSON.stringify(modelOrkas.modelRequests[0])).toContain('VideoStudio');
-  });
+      await expect(dialog).toContainText('other.txt', { timeout: 20_000 });
+      expect(firstRemovalObserved).toBe(true);
+      expect(existsSync(firstPath)).toBe(false);
+      expect(readFileSync(otherPath, 'utf8')).toBe('keep after denial');
+      await dialog.locator('[data-act="cancel"]').click();
+      await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble', {
+        hasText: 'Deletion approval task finished.',
+      })).toBeVisible({ timeout: 20_000 });
+      expect(readFileSync(otherPath, 'utf8')).toBe('keep after denial');
+      await expect(dialog).toHaveCount(0);
+      if (agent === 'Commander') await reopenCompletedConversation(page);
+      else expect(JSON.stringify(modelOrkas.modelRequests[0])).toContain('VideoStudio');
+    });
+  }
 
   test('prompts again for a different risk category during the same task', async ({ modelOrkas }) => {
     const firstPath = modelOrkas.createWorkspaceFile(
@@ -1268,10 +1647,10 @@ test.describe('real chat pipeline with a local model', () => {
 
   test('expires allow-for-task after a completed turn in the same conversation', async ({ modelOrkas }) => {
     const firstPath = modelOrkas.createWorkspaceFile('approval-expiry/first.txt', 'delete in first task');
-    const secondPath = modelOrkas.createWorkspaceFile('approval-expiry/second.txt', 'keep after expiry');
+    const command = destructiveDeleteCommand(firstPath, true);
     await requireApprovalMode(modelOrkas);
     modelOrkas.setBashSequenceScenario(
-      [destructiveDeleteCommand(firstPath, true)],
+      [command],
       'E2E first approved task completed.',
     );
 
@@ -1285,20 +1664,18 @@ test.describe('real chat pipeline with a local model', () => {
     await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
     expect(existsSync(firstPath)).toBe(false);
 
-    modelOrkas.setBashSequenceScenario(
-      [destructiveDeleteCommand(secondPath, true)],
-      'E2E second task remained denied.',
-    );
+    modelOrkas.createWorkspaceFile('approval-expiry/first.txt', 'keep after expiry');
+    modelOrkas.setBashSequenceScenario([command], 'E2E second task remained denied.');
     await page.locator('#chat-input').fill('E2E start a new task that must ask again.');
     await page.locator('#chat-input').press('Enter');
 
-    await expect(dialog).toContainText('second.txt', { timeout: 20_000 });
-    expect(existsSync(secondPath)).toBe(true);
+    await expect(dialog).toContainText('first.txt', { timeout: 20_000 });
+    expect(readFileSync(firstPath, 'utf8')).toBe('keep after expiry');
     await dialog.locator('[data-act="cancel"]').click();
     await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
       hasText: 'E2E second task remained denied.',
     })).toBeVisible({ timeout: 20_000 });
-    expect(existsSync(secondPath)).toBe(true);
+    expect(readFileSync(firstPath, 'utf8')).toBe('keep after expiry');
     expect(modelOrkas.modelRequests).toHaveLength(4);
   });
 });

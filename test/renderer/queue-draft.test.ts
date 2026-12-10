@@ -55,6 +55,7 @@ function loadQueueDraft(stored = new Map<string, string>()) {
     _renderOrClaimPersistedUserMessage: vi.fn(),
     _queueSendNowActiveTurns: (cid: string) => activeTurnsByCid.get(cid) || [],
     _quotesByCid: quotesByCid,
+    _sharedTaskViews: new Map(),
     _getQuotes: vi.fn((cid: string) => quotesByCid.get(cid) || []),
     _renderQuotePreview: vi.fn(),
     _forgetCidRecipient: vi.fn(),

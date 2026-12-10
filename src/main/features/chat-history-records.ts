@@ -4,6 +4,26 @@ import { conversationMessageReadFile } from '../util/project-layout';
 import { getIndexedJsonl, readIndexedJsonlRecords } from '../util/indexed-jsonl';
 import type { MessageRecord } from './chats';
 
+export type PredecessorHistoryRecord = {
+  messageId: string;
+  taskId: string;
+  actorId: string;
+  /** The receiving turn received a truncated preview of the delivered files. */
+  includeProduced?: true;
+};
+
+export function predecessorProducedFiles(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && !!entry) : [];
+}
+
+export function matchesPredecessorHistoryRecord(
+  message: MessageRecord, delivery: PredecessorHistoryRecord,
+): boolean {
+  return message.id === delivery.messageId && message.from === delivery.actorId
+    && message.from !== 'user' && !message.deleted_at && !message.dispatch
+    && (!message.task_id || message.task_id === delivery.taskId);
+}
+
 function isPublicExecutionEvent(event: any): boolean {
   if (!event || event.stream === 'thinking' || event.stream === 'reasoning') return false;
   const type = String(event.data?.type || '');
@@ -14,7 +34,7 @@ function isPublicExecutionEvent(event: any): boolean {
 
 function metadata(message: MessageRecord & { content?: unknown; role?: string; time?: string }) {
   return { id: message.id, to: message.to, from: message.from || message.role, ts: message.ts || message.time,
-    turn_id: message.turn_id, source_message_id: message.source_message_id,
+    turn_id: message.turn_id, source_message_id: message.source_message_id, task_id: message.task_id,
     deleted_at: message.deleted_at, dispatch: message.dispatch,
     // A truthy placeholder preserves visibility filtering without caching bodies.
     tool_call_ids: Array.isArray(message.process) ? message.process.flatMap((item: any) => isPublicExecutionEvent(item?.event) && item.event.data?.id ? [String(item.event.data.id)] : []) : [],
@@ -37,6 +57,41 @@ function isPublicProcessItem(item: any): boolean {
 
 export function hasHistoryProcess(message: { process?: unknown }): boolean {
   return Array.isArray(message.process) && message.process.some(isPublicProcessItem);
+}
+
+const RUN_TIMING_FIELDS = [
+  ['duration_ms', 'duration_ms'],
+  ['provider_ms', 'model_request_ms'],
+  ['tool_ms', 'tool_ms'],
+  ['compaction_ms', 'compaction_ms'],
+  ['retry_wait_ms', 'retry_wait_ms'],
+  ['other_ms', 'other_ms'],
+] as const;
+type RunTimingSummary = Partial<Record<typeof RUN_TIMING_FIELDS[number][1], number>> & {
+  phase_timing_quality: 'complete' | 'partial' | 'unavailable';
+};
+
+/** Local, terminal actor-run timing only. Segment durations are not actor-run
+ * totals; missing fields and conflicting duplicate receipts are not zero. */
+export function historyRunTimingSummary(message: { process?: unknown }): RunTimingSummary | undefined {
+  if (!Array.isArray(message.process)) return undefined;
+  let summary: RunTimingSummary | undefined;
+  for (const item of message.process) {
+    if (item?.type !== 'event' || item.event?.stream !== 'runtime' || item.event.data?.phase !== 'end') continue;
+    const candidate: RunTimingSummary = { phase_timing_quality: 'unavailable' };
+    let phaseCount = 0;
+    for (const [source, target] of RUN_TIMING_FIELDS) {
+      const value = item.event.data[source];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isSafeInteger(Math.round(value))) continue;
+      candidate[target] = Math.round(value);
+      if (source !== 'duration_ms') phaseCount++;
+    }
+    candidate.phase_timing_quality = phaseCount === RUN_TIMING_FIELDS.length - 1
+      ? 'complete' : phaseCount > 0 ? 'partial' : 'unavailable';
+    if (summary && JSON.stringify(summary) !== JSON.stringify(candidate)) return { phase_timing_quality: 'unavailable' };
+    summary = candidate;
+  }
+  return summary;
 }
 
 /** Exact source-array position, not the ordinal among public entries. Direct

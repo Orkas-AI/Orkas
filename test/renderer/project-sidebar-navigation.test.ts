@@ -43,9 +43,10 @@ function mount({ cached = true, collapsed = false, previous = '' } = {}) {
   const loadProjectDetail = vi.fn();
   const context: any = {
     currentView: 'settings', currentCid: null, conversations: [], _projectDetailPid: previous, currentUserId: 'rename-user',
-    _composerNavigationEpoch: 0, composerBindOwner() {}, _saveLastView() {},
+    AbortController,
+    _composerNavigationEpoch: 0, composerBindOwner() {}, _saveLastView() {}, _syncTaskReturnButtons() {},
     _bootLog: { info() {}, warn() {} }, createLogger: () => ({ info() {}, warn() {} }),
-    _clearLazyFeatureError() {}, _showLazyFeatureError() {},
+    _clearLazyFeatureError() {}, _showLazyFeatureError() {}, _syncTaskReturnButtons() {},
     setTimeout: () => 0, clearTimeout() {}, performance, t: String, escapeHtml: String,
     localStorage: { getItem: () => null, setItem() {} },
     document: {
@@ -166,6 +167,17 @@ describe('project navigation follows the destination in the sidebar', () => {
     }
   });
 
+  it('shows an independently created project without changing the selected project', async () => {
+    const h = mount({ previous: 'alpha' });
+    h.context.setView('project', 'alpha');
+    h.projects.push({ project_id: 'independent', name: 'Independent project' });
+    await h.pushes.get('projects:created')!({ userId: 'rename-user' });
+    expect(h.list.innerHTML).toContain('Independent project');
+    expect(h.selected()).toEqual(['alpha']);
+    h.context.orkas.invoke.mockClear();
+    await h.pushes.get('projects:created')!({ userId: 'other-user' });
+    expect(h.context.orkas.invoke).not.toHaveBeenCalled();
+  });
 
   it('reflects a host rename in the sidebar and open title without replacing drafts or accepting another account event', async () => {
     const h = mount({ previous: 'alpha' });

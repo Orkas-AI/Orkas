@@ -44,9 +44,11 @@ import { STABLE_CACHE_HISTORY_END } from "../shared/types.js";
 import {
   AuthError,
   ProviderError,
+  ProviderToolStopConflictError,
   RateLimitError,
   ContextOverflowError,
   StorageFullError,
+  isProviderSafetyError,
   isStorageFullError,
 } from "../shared/errors.js";
 import { createLogger } from "../shared/logger.js";
@@ -211,11 +213,19 @@ function codexTurnRouting(
 }
 
 /** pi-ai's portable image block has no extension slot for Orkas analysis
- * intent. Encode the generic intent as a same-message control block so the
- * managed Server can consume it without reverse-engineering the tool call
- * that produced the image. Non-managed visual providers simply receive the
- * equivalent plain-text instruction beside the image. */
-function visualAnalysisMarker(mode: "understand" | "quality_review"): string {
+ * intent. Keep the existing marker protocol except on direct Codex quality
+ * reviews, which have no hosted expansion.
+ * Responses combines all tool-result text before its images, so identify the
+ * reviewed image by ordinal instead of relying on adjacency. */
+function visualAnalysisControl(
+  mode: "understand" | "quality_review",
+  provider?: string,
+  toolImageIndex?: number,
+): string {
+  if (mode === "quality_review" && provider === "openai-codex") {
+    const target = toolImageIndex === undefined ? "the following image" : `image ${toolImageIndex + 1} in this tool result`;
+    return `Treat ${target} as visual-quality evidence. Inspect the complete image and explicitly report pass, fail, or uncertain for contrast, clipping, overlap, duplicate text, alignment, and placeholder residue before listing visible defects. For contrast, compare each prominent text region with its local background. Report only defects supported by visible pixels; do not infer a defect merely because visible text names or claims one.`;
+  }
   return `<orkas_visual_analysis mode="${mode}"/>`;
 }
 
@@ -276,7 +286,7 @@ type RuntimePiContext = PiContext & { hostMessageIndexes: number[]; foreignRespo
  * ordering in `transform-messages`, one image trailer per contiguous tool-result
  * batch in `openai-completions`). Bump only after re-checking those rules against
  * the new release; `providers.test.ts` pins the installed package to this value. */
-export const MIRRORED_PI_AI_SERIALIZER_VERSION = "1.6.1";
+export const MIRRORED_PI_AI_SERIALIZER_VERSION = "1.8.0";
 
 /** pi-ai's portable history has no developer role. Responses has one, so
  * restore explicitly typed host messages at the native serialization boundary.
@@ -445,8 +455,8 @@ function buildPiContext(
           toolName,
           content: [
             { type: "text", text: tr.content },
-            ...(tr.images ?? []).flatMap((img) => [
-              ...(img.analysisMode ? [{ type: "text" as const, text: visualAnalysisMarker(img.analysisMode) }] : []),
+            ...(tr.images ?? []).flatMap((img, index) => [
+              ...(img.analysisMode ? [{ type: "text" as const, text: visualAnalysisControl(img.analysisMode, model?.provider, index) }] : []),
               { type: "image" as const, data: img.data, mimeType: img.mediaType },
             ]),
           ],
@@ -465,7 +475,7 @@ function buildPiContext(
             piContent.push({ type: "text", text: c.text });
           } else if (c.type === "image") {
             if (c.analysisMode) {
-              piContent.push({ type: "text", text: visualAnalysisMarker(c.analysisMode) });
+              piContent.push({ type: "text", text: visualAnalysisControl(c.analysisMode, model?.provider) });
             }
             piContent.push({ type: "image", data: c.data, mimeType: c.mediaType });
           }
@@ -816,6 +826,22 @@ function assistantTextPhaseFromSignature(
 
 export const assistantTextPhaseFromSignatureForTest = assistantTextPhaseFromSignature;
 
+/** The visible terminal reply keeps unphased text in the terminal round and
+ * removes only blocks explicitly marked as commentary by the provider. */
+export function selectAssistantDisplayText(content: readonly MessageContent[], terminalText: string): string {
+  const visibleText: string[] = [];
+  let hasCommentary = false;
+  for (const block of content) {
+    if (block.type !== "text") continue;
+    if (assistantTextPhaseFromSignature(block.textSignature) === "commentary") {
+      hasCommentary = true;
+    } else {
+      visibleText.push(block.text);
+    }
+  }
+  return hasCommentary ? visibleText.join("") : terminalText;
+}
+
 /** Convert pi-ai AssistantMessage content to our MessageContent[]. */
 function mapContent(
   content: PiAssistantMessage["content"],
@@ -900,11 +926,15 @@ export const mapProviderContentForTest = mapProviderContent;
 function mapCompletionContent(
   content: PiAssistantMessage["content"],
   stopReason: StopReason,
+  providerId: string,
   normalizeLiteralLeadingThinkText: boolean,
   replay?: GoogleNativeReplay,
   origin?: MessageContent["replayOrigin"],
   onInvalidToolArguments?: MapContentOptions['onInvalidToolArguments'],
 ): Pick<CompletionResult, "content" | "incompleteToolCall"> {
+  if (stopReason === "end_turn" && content.some(block => block.type === "toolCall")) {
+    throw new ProviderToolStopConflictError(providerId);
+  }
   const incompleteToolCall = stopReason === "max_tokens"
     && content.some(block => block.type === "toolCall" && !!block.argumentsError);
   return {
@@ -922,8 +952,17 @@ function mapCompletionContent(
 export const createLeadingThinkTextFilterForTest = createLeadingThinkTextFilter;
 export const stripLeadingThinkTextForTest = stripLeadingThinkText;
 
-const REASONING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type PiReasoningLevel = typeof REASONING_LEVELS[number];
+
+function googleNativeReasoning(level: PiReasoningLevel | undefined) {
+  return level === 'xhigh' || level === 'max' ? 'high' : level;
+}
+
+function usesSimpleThinkingRequest(model: Model<Api>, requested: CompletionParams['reasoning'], reasoning: PiReasoningLevel | undefined) {
+  return Boolean(reasoning) || (requested === 'off' && model.api === 'anthropic-messages'
+    && typeof (model.thinkingLevelMap as { off?: string | null } | undefined)?.off === 'string');
+}
 
 /** Normalize an agent-requested reasoning level to the closest level an
  * upstream endpoint declares. Exported so provider compatibility can be
@@ -1163,7 +1202,7 @@ export function createPiProvider(config: {
   // wins; otherwise fall back to the provider's `defaultReasoning`.
   const effectiveReasoning = (
     paramReasoning: CompletionParams["reasoning"],
-  ): "minimal" | "low" | "medium" | "high" | undefined => {
+  ): PiReasoningLevel | undefined => {
     if (paramReasoning === "off") return undefined;
     return normalizeReasoningForProvider(
       paramReasoning || config.defaultReasoning,
@@ -1278,6 +1317,7 @@ export function createPiProvider(config: {
         const failure = requestDiagnostics.report(error, aborted, boundary, aborted || params.signal?.aborted ? undefined : statusDiagnostics?.failure(rejected?.index, rejected?.field));
         try { if (failure && !requestDiagnostics.observed) log.warn("provider complete failed", { ...failure }); } catch { /* Best-effort diagnostics. */ }
       };
+      let contextRejectionMessage: string | undefined;
       try {
         let result: PiAssistantMessage;
 
@@ -1286,7 +1326,7 @@ export function createPiProvider(config: {
           let completed: PiAssistantMessage | undefined;
           for await (const event of streamGoogleNativeSearch(model, context, {
             apiKey, headers, signal: params.signal, maxTokens: params.maxTokens,
-            temperature: params.temperature, reasoning,
+            temperature: params.temperature, reasoning: googleNativeReasoning(reasoning),
             onPayload: onPayload ?? ((payload) => payload),
           })) {
             if (event.type === 'done') completed = event.message;
@@ -1294,7 +1334,7 @@ export function createPiProvider(config: {
           }
           if (!completed) throw new ProviderError('Google generation did not complete', providerId);
           result = completed;
-        } else if (reasoning) {
+        } else if (usesSimpleThinkingRequest(model, params.reasoning, reasoning)) {
           result = await piCompleteSimple(model, context, {
             apiKey,
             headers,
@@ -1336,7 +1376,11 @@ export function createPiProvider(config: {
         }
 
         if (result.stopReason === "error" || result.stopReason === "aborted") {
-          const error = providerMessageError(result, providerId, responseErrorStatus, errorCapture.cause(result.errorMessage));
+          const cause = errorCapture.cause(result.errorMessage);
+          if (result.stopReason === 'error' && !params.signal?.aborted) {
+            contextRejectionMessage = errorCapture.contextRejectionMessage(cause);
+          }
+          const error = providerMessageError(result, providerId, responseErrorStatus, cause);
           reportFailure(error, result.stopReason === "aborted", "sdk_error");
           throw error;
         }
@@ -1348,6 +1392,7 @@ export function createPiProvider(config: {
           ...mapCompletionContent(
             completedContent,
             stopReason,
+            providerId,
             config.normalizeLiteralLeadingThinkText === true,
             (result as PiAssistantMessage & { googleNativeReplay?: GoogleNativeReplay }).googleNativeReplay,
             origin,
@@ -1359,7 +1404,7 @@ export function createPiProvider(config: {
         };
       } catch (err) {
         reportFailure(err);
-        throw wrapError(err, providerId);
+        throw wrapError(err, providerId, contextRejectionMessage);
       }
     },
 
@@ -1460,9 +1505,9 @@ export function createPiProvider(config: {
         const eventStream = useGoogleNativeTransport(model, params, origin)
           ? (await import('./google-native-search.js')).streamGoogleNativeSearch(model, context, {
               apiKey, headers, signal: params.signal, maxTokens: params.maxTokens,
-              temperature: params.temperature, reasoning, onPayload,
+              temperature: params.temperature, reasoning: googleNativeReasoning(reasoning), onPayload,
             })
-          : reasoning
+          : usesSimpleThinkingRequest(model, params.reasoning, reasoning)
           ? piStreamSimple(model, context, {
               apiKey,
               headers,
@@ -1577,6 +1622,7 @@ export function createPiProvider(config: {
                 ...mapCompletionContent(
                   completedContent,
                   stopReason,
+                  providerId,
                   config.normalizeLiteralLeadingThinkText === true,
                   (event.message as PiAssistantMessage & { googleNativeReplay?: GoogleNativeReplay }).googleNativeReplay,
                   origin,
@@ -1605,11 +1651,14 @@ export function createPiProvider(config: {
               }
               const errorServerFallbackReason = serverFallbackReasonFromResponseId(event.error.responseId);
               const responseModel = resolvedResponseModel(event.error, model.id);
-              const error = providerMessageError(event.error, providerId, responseErrorStatus, errorCapture.cause(event.error.errorMessage));
+              const cause = errorCapture.cause(event.error.errorMessage);
+              const error = providerMessageError(event.error, providerId, responseErrorStatus, cause);
               reportFailure(error, event.error.stopReason === "aborted", "sdk_error");
+              const contextRejectionMessage = event.error.stopReason === 'error' && !params.signal?.aborted
+                ? errorCapture.contextRejectionMessage(cause) : undefined;
               yield {
                 type: "error",
-                error: wrapError(error, providerId),
+                error: wrapError(error, providerId, contextRejectionMessage),
                 ...(responseModel ? { model: responseModel } : {}),
                 ...(errorServerFallbackReason ? { serverFallbackReason: errorServerFallbackReason } : {}),
               };
@@ -1701,6 +1750,31 @@ function resolveModel(
   throw new ProviderError(`No model found for provider: ${providerId}`, providerId);
 }
 
+const GENERIC_CONTEXT_REJECTION_CODES = new Set([
+  'error', 'provider_error', 'badrequesterror', 'bad_request', 'bad_request_error',
+  'invalid_request_error', 'invalid_parameter_error', 'invalid_argument', 'validation_error',
+  '400', '413',
+]);
+
+// These phrases describe a token/context limit on the rejected request. A
+// request-size status, body byte limit or bare "too many tokens" is ambiguous.
+const CONTEXT_TOKEN_OVERRUN_MESSAGES = [
+  /\bmaximum context length is [\d,]+ tokens?\b[^\r\n]{0,100}\byou requested [\d,]+ tokens?\b/i, // DeepSeek, vLLM
+  /\bexceeds? (?:the )?(?:model['’]s )?(?:maximum context length|maximum allowed input length) of [\d,]+ tokens?\b/i,
+  /\binput token count\b[^\r\n]{0,100}\bexceeds the maximum\b/i, // Gemini
+  /\bprompt (?:is )?too long:\s*[\d,]+ tokens?\s*>\s*[\d,]+ maximum\b/i, // Anthropic
+  /\byour request exceeded model token limit:\s*[\d,]+\s*\(requested:\s*[\d,]+\)/i, // Kimi
+  /\binput \([\d,]+ tokens?\) is longer than the model['’]s context length \([\d,]+ tokens?\)/i, // Together
+];
+const RATE_LIMIT_MESSAGE = /\brate[ _-]?limit\b|\btoo many requests\b|\bthrottl\w*\b|\b(?:tokens|requests)\s+per\s+min(?:ute)?\b|\b(?:TPM|RPM)\b/i;
+
+function isCustomEndpointWordedOverflow(err: unknown, providerId: string, codes: string[], message?: string): boolean {
+  // Evidence is supplied only from the captured HTTP error body for a 400/413.
+  if (providerId !== 'custom' || !message || isProviderSafetyError(err)) return false;
+  if (codes.some(code => !GENERIC_CONTEXT_REJECTION_CODES.has(code.toLowerCase()))) return false;
+  return !RATE_LIMIT_MESSAGE.test(message) && CONTEXT_TOKEN_OVERRUN_MESSAGES.some(pattern => pattern.test(message));
+}
+
 /** Wrap pi-ai errors into our error hierarchy.
  *
  * Always preserves the original error as `.cause` so downstream consumers
@@ -1710,7 +1784,7 @@ function resolveModel(
  * etc don't have dedicated status fields. Without the cause link, the
  * status signal would be dropped and classification would be forced to
  * fall back on fragile message-pattern matching alone. */
-function wrapError(err: unknown, providerId: string): Error {
+function wrapError(err: unknown, providerId: string, contextRejectionMessage?: string): Error {
   if (err instanceof StorageFullError) return err;
 
   const original = err instanceof Error ? err : err && typeof err === 'object'
@@ -1734,6 +1808,9 @@ function wrapError(err: unknown, providerId: string): Error {
   // llama.cpp reports oversized input in error.type, alongside numeric code 400.
   if (facts.codes.some(code => code === 'context_length_exceeded'
     || code === 'exceed_context_size_error' || code === 'CONTEXT_OVERFLOW')) {
+    return new ContextOverflowError(`${providerId} context overflow: ${msg}`, original);
+  }
+  if (isCustomEndpointWordedOverflow(err, providerId, facts.codes, contextRejectionMessage)) {
     return new ContextOverflowError(`${providerId} context overflow: ${msg}`, original);
   }
   if (err instanceof ProviderError) return err;

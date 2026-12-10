@@ -77,6 +77,7 @@ const RESERVED_RECONCILE_DIRS = new Set([
 ]);
 
 interface ChatDisplayCatalog {
+  generation: number;
   excluded: Set<string>;
   ownershipComplete: boolean;
   titles: Map<string, string>;
@@ -97,12 +98,15 @@ export function invalidateChatDisplayCatalog(userId: string): void {
   );
 }
 
-async function _getChatDisplayCatalog(userId: string): Promise<ChatDisplayCatalog> {
+async function _getChatDisplayCatalog(userId: string, previous?: ChatDisplayCatalog): Promise<ChatDisplayCatalog> {
   const cached = _chatDisplayCatalogCache.get(userId);
   if (cached) return cached;
+  const generation = _chatDisplayCatalogGeneration.get(userId) || 0;
+  // Reuse an incomplete read within a query. The next query can retry
+  // ownership, and explicit invalidation still forces a fresh read.
+  if (previous?.generation === generation) return previous;
   const existing = _chatDisplayCatalogInFlight.get(userId);
   if (existing) return existing;
-  const generation = _chatDisplayCatalogGeneration.get(userId) || 0;
   const run = (async () => {
     const [chats, projects] = await Promise.all([
       import('../chats'),
@@ -114,6 +118,7 @@ async function _getChatDisplayCatalog(userId: string): Promise<ChatDisplayCatalo
     ]);
     const eligibility = await chatEligibility(userId, conversationRows);
     const catalog: ChatDisplayCatalog = {
+      generation,
       excluded: eligibility.excluded,
       ownershipComplete: eligibility.complete,
       titles: new Map(),
@@ -125,7 +130,7 @@ async function _getChatDisplayCatalog(userId: string): Promise<ChatDisplayCatalo
       catalog.titles.set(row.conversation_id, row.title);
       if (row.project_id) catalog.cidToPid.set(row.conversation_id, row.project_id);
     }
-    if ((_chatDisplayCatalogGeneration.get(userId) || 0) === generation) {
+    if (eligibility.complete && (_chatDisplayCatalogGeneration.get(userId) || 0) === generation) {
       _chatDisplayCatalogCache.set(userId, catalog);
     }
     return catalog;
@@ -712,7 +717,7 @@ export async function searchChatsWithStatus(
   // Visibility-filtered history tools must still inspect their source rows.
   if (metadataPreview) {
     const pendingWrites = indexer.hasDeferredChatWrites(userId);
-    const currentCatalog = await _getChatDisplayCatalog(userId);
+    const currentCatalog = await _getChatDisplayCatalog(userId, displayCatalog);
     return {
       results: candidates.filter(row => !currentCatalog.excluded.has(String(row.cid))).map(({ sourceFile, sourceIndex, ...result }) => result),
       indexComplete: indexComplete && currentCatalog.ownershipComplete && !pendingWrites,
@@ -759,7 +764,7 @@ export async function searchChatsWithStatus(
       catch { missingFiles.add(file); }
     }));
   }
-  const currentCatalog = await _getChatDisplayCatalog(userId);
+  const currentCatalog = await _getChatDisplayCatalog(userId, displayCatalog);
   indexComplete = indexComplete && currentCatalog.ownershipComplete;
   const results = candidates.flatMap(({ sourceFile, sourceIndex, ...result }) => {
     if (currentCatalog.excluded.has(String(result.cid))) return [];

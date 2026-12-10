@@ -37,6 +37,9 @@ export interface UserPreferences {
   language?: Lang;
   /** Local user's To-do page grouping. */
   todo_grouping?: 'project' | 'status';
+  /** Where a plain click on a web link in a conversation opens: the task's
+   * Orkas browser (missing or any other value) or the default browser. */
+  chat_link_browser?: 'orkas' | 'default';
   /** Per-user commander avatar (icon id + color id). Tokens come from
    * `renderer/modules/avatar.js`. Missing → renderer falls back to the
    * commander default (crown + gold). */
@@ -124,6 +127,16 @@ export function setTodoGrouping(userId: string, grouping: unknown): 'project' | 
   if (grouping !== 'project' && grouping !== 'status') throw new Error('invalid todo grouping');
   if (getTodoGrouping(userId) !== grouping) writePreferences({ todo_grouping: grouping }, userId);
   return grouping;
+}
+
+export function getChatLinkBrowser(userId: string): 'orkas' | 'default' {
+  return readPreferencesForUser(userId).chat_link_browser === 'default' ? 'default' : 'orkas';
+}
+
+export function setChatLinkBrowser(userId: string, browser: unknown): 'orkas' | 'default' {
+  if (browser !== 'orkas' && browser !== 'default') throw new Error('invalid chat link browser');
+  if (getChatLinkBrowser(userId) !== browser) writePreferences({ chat_link_browser: browser }, userId);
+  return browser;
 }
 
 // ── Back-compat aliases for older callers ────────────────────────────────

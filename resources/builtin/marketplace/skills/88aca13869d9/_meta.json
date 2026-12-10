@@ -1,6 +1,6 @@
 {
-  "version": "1.0.8",
-  "updated_at": "2026-08-16T08:43:12.000Z",
+  "version": "1.0.9",
+  "updated_at": "2026-11-30T15:45:54Z",
   "reseed_if_deleted_before": "2026-07-28T13:32:31Z",
   "category": "rnd",
   "routing": {

@@ -291,6 +291,9 @@ export function localCliSearchDirs(
     if (type === 'codex' && localAppData) {
       dirs.push(path.win32.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin'));
     }
+    if (type === 'antigravity' && localAppData) {
+      dirs.push(path.win32.join(localAppData, 'agy', 'bin'));
+    }
     return dirs;
   }
   if (home) {

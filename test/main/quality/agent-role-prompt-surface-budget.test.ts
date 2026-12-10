@@ -28,10 +28,22 @@ const AGENT_PROMPT = path.join(
 // retain the same headroom rather than allowing removed procedures to regrow.
 // 2026-11-19: three lines repeating Core task, Group-chat mechanics and a
 // missing "Shared rules" heading were removed (228 characters); same headroom.
-const WHOLE_PROMPT_CEILING = 6_122;
+// 2026-11-27: the requester-confirmed memory line (120 characters) says a
+// statement about the user is saved later and is not a capability boundary;
+// live runs showed the Writer handing such statements back before using any
+// tool, so the tool description alone cannot own it. Same headroom.
+// 2026-11-27: the requester-confirmed history line (+38 characters) says that
+// in a project earlier work may be in this project's other conversations,
+// now that a named Agent's chat_history admits project scope. Same headroom.
+// 2026-11-30: the requester-confirmed `$workspace_scope` placeholder line
+// (+17 characters). Its text lives in chat_workspace_scope.md and renders only
+// when the working directory is the conversation's own child folder of the
+// selected workspace. Same headroom.
+const WHOLE_PROMPT_CEILING = 6_297;
 // The tool owns durability, destinations and write permissions. The role keeps
-// scope preservation and the success claim; generic mechanics own handback.
-const MEMORY_SECTION_CEILING = 340;
+// scope preservation, the success claim and the no-handback line above;
+// generic mechanics own handback.
+const MEMORY_SECTION_CEILING = 460;
 
 function section(body: string, heading: string): string {
   const start = body.indexOf(`## ${heading}`);
@@ -58,6 +70,9 @@ describe('group Agent resident role prompt surface', () => {
     expect(memory.length).toBeLessThanOrEqual(MEMORY_SECTION_CEILING);
     expect(memory).toMatch(/tool contract owns durability, destination, and write permissions/i);
     expect(memory).toMatch(/Preserve the intended scope/i);
+    // A statement about the user is saved later by reflection, so it is no
+    // reason to hand back (requester-confirmed 2026-11-27).
+    expect(memory).toContain('What the user tells you about themselves or for every Agent is saved from the conversation later; it is not a capability boundary.');
     expect(memory).not.toMatch(/use `(?:agent|user|shared)`/i);
     expect(memory).not.toContain('<handback');
     expect(memory).not.toMatch(/`target: "(?:agent|user|shared|project)"`\s*=/i);

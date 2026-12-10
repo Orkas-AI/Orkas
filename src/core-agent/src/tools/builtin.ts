@@ -286,9 +286,9 @@ export const bashTool: AgentTool = defineTool({
         return { content: `Failed to start background command: ${bg.error ?? "no pid"}`, isError: true };
       }
       return {
-        content: `Started in background.\npid: ${bg.pid}\nlog: ${logPath}\n`
+        content: `Started in background.\npid: ${bg.pid}\nevidence_scope: command_launch\nlog: ${logPath}\n`
           + `Poll the log with an available file reader (or \`tail\` it); stop with \`kill ${bg.pid}\`. `
-          + `The process keeps running after this conversation ends.`,
+          + `The detached process runs independently of the conversation.`,
       };
     }
 
@@ -353,7 +353,7 @@ export function renderCommandResult(
 ): string {
   const header =
     `<command-result status="${status}" exit_code="${result.exitCode ?? "null"}" `
-    + `duration_ms="${result.durationMs}" timed_out="${result.timedOut}" `
+    + `duration_ms="${result.durationMs}" evidence_scope="command_execution" timed_out="${result.timedOut}" `
     + `output_limit_exceeded="${result.outputLimitExceeded}" `
     + `stdout_bytes="${result.stdoutBytes}" stderr_bytes="${result.stderrBytes}">`;
   const sections = [header];

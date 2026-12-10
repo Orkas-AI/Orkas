@@ -26,6 +26,7 @@ const KLAVIYO_TOOLSETS = [
   'lists:read', 'lists:write',
   'metrics:read',
   'profiles:read', 'profiles:write',
+  'reviews:read', 'reviews:write',
   'segments:read', 'segments:write',
   'subscriptions:read', 'subscriptions:write',
   'tags:read', 'tags:write',
@@ -41,12 +42,13 @@ const KLAVIYO_MCP_URL = `https://mcp.klaviyo.com/mcp?${new URLSearchParams({
   toolsets: KLAVIYO_TOOLSETS.join(','),
 }).toString()}`;
 
-// Stable, remote-capable actions documented by Klaviyo on 2026-09-03. Webhook deletion,
-// review mutation, profile-deletion requests, and beta account/security tools are deliberately
+// Reviewed stable actions on the remote server. Webhook and profile-deletion
+// requests and beta account/security tools are deliberately
 // absent. User-generated profile/event reads remain because they are essential commerce data;
 // callers must continue treating their content as untrusted input.
 const KLAVIYO_ALLOWED_TOOLS = [
   'get_account_details',
+  'get_reviews', 'get_review', 'update_review',
   'get_campaigns', 'get_campaign', 'create_campaign', 'assign_template_to_campaign_message',
   'get_campaign_send_job', 'get_campaign_recipient_estimation_job',
   'get_campaign_recipient_estimation', 'get_campaign_message',
@@ -134,6 +136,7 @@ type SensitiveOperation = 'money' | 'external_communication' | 'fulfillment'
   | 'consent' | 'bulk_or_automation' | 'business_record';
 
 const KLAVIYO_HIGH_IMPACT = new Map<string, SensitiveOperation>([
+  ['update_review', 'business_record'],
   ['send_campaign', 'external_communication'],
   ['create_back_in_stock_subscription', 'consent'],
   ['subscribe_profile_to_marketing', 'consent'],

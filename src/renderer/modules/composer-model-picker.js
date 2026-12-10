@@ -60,17 +60,15 @@ function _composerRecipientForTarget(target) {
   }
 }
 
-function _composerRecipientUsesExternalAgent(target) {
+function _composerModelSelectionDisabled(target) {
+  const hasDraft = target !== 'auto' && _COMPOSER_RECIPIENT_TARGETS.includes(target);
+  const input = hasDraft && typeof _composerRecipientInput === 'function' ? _composerRecipientInput(target) : null;
+  const text = input && typeof composerText === 'function' ? composerText(input) || '' : '';
   if (typeof _agentsCache === 'undefined' || !Array.isArray(_agentsCache)) return false;
   // A planned send (D29) is split by a model call even when every mentioned
   // actor is a CLI agent, so the model choice still applies.
-  if (target !== 'auto' && typeof _composerSendIsPlanned === 'function'
-      && typeof _composerRecipientInput === 'function' && typeof composerText === 'function') {
-    const input = _composerRecipientInput(target);
-    if (input && _composerSendIsPlanned(composerText(input) || '', target)) return false;
-  }
-  const preview = target !== 'auto' && _COMPOSER_RECIPIENT_TARGETS.includes(target)
-    && typeof _mentionPreviewRecipients === 'function'
+  if (input && typeof _composerSendIsPlanned === 'function' && _composerSendIsPlanned(text, target)) return false;
+  const preview = hasDraft && typeof _mentionPreviewRecipients === 'function'
     ? _mentionPreviewRecipients(target)
     : [];
   const selected = _composerRecipientForTarget(target);
@@ -87,8 +85,8 @@ function _syncComposerModelChipAvailability(target) {
   targets.forEach((item) => {
     const chip = document.querySelector(`[data-composer-model-chip="${item}"]`);
     if (!chip) return;
-    const disabled = _composerRecipientUsesExternalAgent(item);
-    if (disabled && _composerModelMenu?.anchor === chip) _closeComposerModelMenu();
+    const disabled = _composerModelSelectionDisabled(item);
+    if (disabled && (_composerModelMenu || _composerModelOpening)?.anchor === chip) _closeComposerModelMenu();
     chip.disabled = disabled;
     chip.hidden = false;
   });
@@ -148,6 +146,7 @@ function _createComposerModelChip(target, compact) {
   chip.type = 'button';
   chip.className = `composer-model-chip${compact ? ' is-compact' : ''}`;
   chip.dataset.composerModelChip = target;
+  if (compact) chip.setAttribute('data-action-tooltip', '');
   chip.setAttribute('aria-haspopup', 'menu');
   chip.setAttribute('aria-expanded', 'false');
   chip.innerHTML = `
@@ -181,14 +180,15 @@ function _mountComposerModelChips() {
 
 function _renderComposerModelChips() {
   const first = _composerModelEntries.find((entry) => entry && entry.selectable !== false);
-  const label = first
-    ? _composerModelEntryLabel(first)
-    : t('new_chat.model_picker.configure');
   document.querySelectorAll('[data-composer-model-chip]').forEach((chip) => {
+    const label = first
+      ? _modelLabelWithThinking(_composerModelEntryLabel(first), first.thinkingLevel)
+      : t('new_chat.model_picker.configure');
     const name = chip.querySelector('.composer-model-chip-name');
     if (name) name.textContent = label;
-    chip.title = `${t('new_chat.model_picker.aria_label')}: ${label}`;
-    chip.setAttribute('aria-label', `${t('new_chat.model_picker.aria_label')}: ${label}`);
+    const description = `${t('new_chat.model_picker.aria_label')}: ${label}`;
+    if (!chip.hasAttribute('data-action-tooltip')) chip.title = description;
+    chip.setAttribute('aria-label', description);
   });
   _syncComposerModelChipAvailability();
 }
@@ -338,6 +338,23 @@ function _composerModelCascadePlacement(ownerRect, menuSize, viewportWidth, view
 function _positionComposerModelVersionMenu(versionMenu, owner) {
   if (!versionMenu || !owner) return;
   versionMenu.style.maxHeight = '';
+  if (versionMenu._thinkingWidth) {
+    const edge = 8;
+    const gap = 5;
+    const ownerRect = owner.getBoundingClientRect();
+    const side = Math.max(ownerRect.left - edge - gap, window.innerWidth - ownerRect.right - edge - gap);
+    versionMenu.style.width = `${Math.min(versionMenu._thinkingWidth, side >= 208 ? side : window.innerWidth - edge * 2)}px`;
+    if (side < 208) {
+      const parent = owner.closest('.composer-model-menu').getBoundingClientRect();
+      const rect = versionMenu.getBoundingClientRect();
+      const placement = _dropdownVerticalPlacement(parent, rect.height, window.innerHeight, { edge, gap });
+      versionMenu.style.left = `${Math.max(edge, Math.min(parent.left, window.innerWidth - rect.width - edge))}px`;
+      versionMenu.style.top = `${placement.top}px`;
+      versionMenu.style.maxHeight = `${placement.availableHeight}px`;
+      versionMenu._thinkingEdges?.();
+      return;
+    }
+  }
   const rect = versionMenu.getBoundingClientRect();
   const placement = _composerModelCascadePlacement(
     owner.getBoundingClientRect(),
@@ -349,6 +366,7 @@ function _positionComposerModelVersionMenu(versionMenu, owner) {
   versionMenu.style.top = `${placement.top}px`;
   versionMenu.style.maxHeight = `${placement.maxHeight}px`;
   versionMenu.dataset.placement = placement.openLeft ? 'left' : 'right';
+  versionMenu._thinkingEdges?.();
 }
 
 function _openComposerModelVersionMenu(owner, versionMenu, { focusFirst = false } = {}) {
@@ -360,6 +378,7 @@ function _openComposerModelVersionMenu(owner, versionMenu, { focusFirst = false 
     _composerModelMenu.versionOwner = owner;
     versionMenu.style.visibility = 'hidden';
     document.body.appendChild(versionMenu);
+    versionMenu._refreshThinking?.();
   }
   owner.classList.add('is-version-open');
   owner.querySelector('.composer-model-menu-disclosure')?.setAttribute('aria-expanded', 'true');
@@ -438,14 +457,16 @@ async function _updateComposerModelVersion(entry, _target, version, item, versio
     const modelName = String(version.name || requestedModel);
     entry.model = requestedModel;
     entry.modelName = modelName;
+    entry.thinkingLevel = res.thinkingLevel;
     const index = _composerModelEntries.findIndex((candidate) => candidate.entryId === entry.entryId);
     if (index >= 0) {
-      _composerModelEntries[index] = { ..._composerModelEntries[index], model: requestedModel, modelName };
+      _composerModelEntries[index] = { ..._composerModelEntries[index], model: requestedModel, modelName, thinkingLevel: res.thinkingLevel };
     }
     item?.querySelector('.composer-model-menu-current-model')?.replaceChildren(modelName);
     versionList?.querySelectorAll('.composer-model-menu-version-item').forEach((versionItem) => {
       _setComposerModelVersionItemCurrent(versionItem, versionItem.dataset.model === requestedModel);
     });
+    versionList?._refreshThinking?.();
     _renderComposerModelChips();
     try {
       window.dispatchEvent(new CustomEvent('orkas:model-entries-changed', {
@@ -602,10 +623,11 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
   });
   item.appendChild(select);
 
+  const canChooseThinking = !official && ['new-chat', 'conversation', 'project'].includes(anchor.dataset.composerModelChip);
   const versions = !official && entry.modelEditable !== false
     ? _composerModelVersionOptions(entry)
-    : [];
-  if (!disabled && versions.length > 1) {
+    : canChooseThinking ? [{ id: entry.model, name: _composerModelEntryLabel(entry) }] : [];
+  if (!disabled && (versions.length > 1 || canChooseThinking)) {
     const disclosure = document.createElement('button');
     disclosure.type = 'button';
     disclosure.className = 'composer-model-menu-disclosure';
@@ -627,6 +649,23 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
     versionList.setAttribute('aria-label', t('new_chat.model_picker.version_list', {
       account: _composerModelAccountLabel(entry) || _composerModelEntryLabel(entry),
     }));
+    if (canChooseThinking) {
+      versionList._thinkingWidth = 248;
+      const thinking = _createModelThinkingBar({
+        read: async () => {
+          const result = await window.orkas.invoke('auth.getEntryThinking', { entryId: entry.entryId });
+          return result?.model === entry.model ? result : null;
+        },
+        save: (model, level) => _saveModelThinking(entry.entryId, model, level),
+        onLayout: width => {
+          versionList._thinkingWidth = width;
+          if (_composerModelMenu?.versionMenu === versionList) _positionComposerModelVersionMenu(versionList, item);
+        },
+      });
+      versionList._refreshThinking = thinking.refresh;
+      versionList._thinkingEdges = thinking.updateEdges;
+      versionList.appendChild(thinking.element);
+    }
     versions.forEach((version) => {
       const versionItem = document.createElement('button');
       versionItem.type = 'button';
@@ -815,6 +854,11 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('orkas:boot-ready', () => {
     _mountComposerModelChips();
     _refreshComposerModelEntries().catch(() => {});
+  });
+  window.addEventListener('orkas:model-thinking-changed', (event) => {
+    _composerModelEntriesEpoch += 1;
+    _applyModelThinkingUpdates(_composerModelEntries, event.detail);
+    _renderComposerModelChips();
   });
   window.addEventListener('orkas:model-entries-changed', (event) => {
     const entries = event && event.detail && event.detail.entries;

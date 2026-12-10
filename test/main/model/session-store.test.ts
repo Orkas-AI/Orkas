@@ -61,6 +61,14 @@ describe('session-store.sessionFileFor', () => {
     expect(sessionFileFor(id)).toBe(path.join(cloudDir, `${id}.jsonl`));
   });
 
+  it.each(['gconv-abcdef123456', 'gmember-cid01-agentX'])('keeps isolated retries of %s device-local', async original => {
+    const { sessionFileFor, toolResultsDirForSession, localDir, localToolResultsDir, cloudDir } = await loadRouting();
+    const id = `${original}-retry.001122334455`;
+    expect(sessionFileFor(id)).toBe(path.join(localDir, `${id}.jsonl`));
+    expect(toolResultsDirForSession(uid, id)).toBe(path.join(localToolResultsDir, id));
+    expect(sessionFileFor(original)).toBe(path.join(cloudDir, `${original}.jsonl`));
+  });
+
   it('routes resumable tool-results next to the cloud session file', async () => {
     const { toolResultsDirForSession, cloudDir } = await loadRouting();
     const id = 'gmember-cid01-agentX';

@@ -304,6 +304,14 @@ describe('chat_artifacts › createArtifact', () => {
     expect(r.ok).toBe(false);
   });
 
+  it('classifies host-owned asset names independently of filesystem casing', async () => {
+    const { isReservedArtifactAsset } = await loadMod();
+    for (const name of ['__orkas-meta.json', '__orkas-meta.json/child', '__orkas/asset']) {
+      expect(isReservedArtifactAsset(name.toUpperCase())).toBe(true);
+    }
+    expect(isReservedArtifactAsset('assets/metadata.json')).toBe(false);
+  });
+
   it('rejects: reserved __orkas-meta.json / __orkas/ paths', async () => {
     const m = await loadMod();
     expect(((await m.createArtifact(UID, CID, AGENT, { files: [{ path: 'index.html', content: 'x' }, { path: '__orkas-meta.json', content: '{}' }] })) as { ok: boolean }).ok).toBe(false);
@@ -616,5 +624,67 @@ describe('chat_artifacts › bundle summaries', () => {
       expect(await m.listArtifacts(UID, CID)).toMatchObject([{ artifactId: 'nested_fixture', bytes: 9 }]);
       expect(spy.mock.calls.some(([target]) => String(target) === path.join(dir, 'assets/gone'))).toBe(true);
     } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  });
+});
+
+describe('local files forwarded in a task quote', () => {
+  it('retains separate bytes for same-named files from authorized source roots', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const { resolveConversationWorkspace } = await import('../../../src/main/features/group_chat/conv_workspace');
+    const { chatAttachmentDirForConversation } = await import('../../../src/main/util/project-layout');
+    const { resolveLocalQuoteFile, snapshotLocalQuoteFiles } = await import('../../../src/main/features/group_chat/quote_files');
+    const sourceCid = 'quote-source';
+    await chats.createConversation(UID, { conversationId: sourceCid });
+    await chats.createConversation(UID, { conversationId: CID });
+    const { directory } = await resolveConversationWorkspace(UID, sourceCid);
+    const attachmentDir = chatAttachmentDirForConversation(UID, sourceCid);
+    const name = 'design.txt';
+    const workspaceFile = path.join(directory, name);
+    const attachmentFile = path.join(attachmentDir, name);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.mkdirSync(attachmentDir, { recursive: true });
+    fs.writeFileSync(workspaceFile, 'Workspace version');
+    fs.writeFileSync(attachmentFile, 'Attachment version');
+    const files = await snapshotLocalQuoteFiles(UID, CID, {
+      source_cid: sourceCid, source_msg_id: 'design-message', source_title: 'Design',
+      source_ts: '2026-12-07T10:46:00Z', from_actor: AGENT, text: 'Compare designs',
+      forwarded: { local_outputs: [workspaceFile], local_attachments: [name] },
+    });
+    expect(files.map(file => file.name)).toEqual([name, name]);
+    expect(files[0].path).not.toBe(files[1].path);
+    fs.rmSync(workspaceFile);
+    fs.rmSync(attachmentFile);
+    const copies = await Promise.all(files.map(async file =>
+      fs.readFileSync((await resolveLocalQuoteFile(UID, CID, file.path))!, 'utf8')));
+    expect(copies).toEqual(['Workspace version', 'Attachment version']);
+    await expect(resolveLocalQuoteFile(UID, sourceCid, files[0].path)).resolves.toBeNull();
+    await expect(resolveLocalQuoteFile(UID, CID, files[0].path.replace('/design.txt', '/../design.txt'))).resolves.toBeNull();
+  });
+
+  it('keeps the quoted application revision and supporting assets after the source is removed', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const artifacts = await loadMod();
+    const { resolveLocalQuoteFile, snapshotLocalQuoteFiles } = await import('../../../src/main/features/group_chat/quote_files');
+    const sourceCid = 'artifact-source';
+    await chats.createConversation(UID, { conversationId: sourceCid });
+    await chats.createConversation(UID, { conversationId: CID });
+    const saved = await artifacts.createArtifact(UID, sourceCid, AGENT, {
+      title: 'Design preview',
+      files: [
+        { path: 'index.html', content: '<link rel="stylesheet" href="style.css"><h1>Quoted design</h1>' },
+        { path: 'style.css', content: 'h1 { color: green }' },
+      ],
+    });
+    if (!saved.ok) throw new Error(saved.error);
+    const files = await snapshotLocalQuoteFiles(UID, CID, {
+      source_cid: sourceCid, source_msg_id: 'app-message', source_title: 'Design',
+      source_ts: '2026-12-07T10:46:00Z', from_actor: AGENT, text: 'Review the app',
+      forwarded: { artifacts: [{ id: saved.artifactId, title: 'Design preview', agent_id: AGENT, revision: 1 }] },
+    });
+    expect(files.map(file => file.name)).toEqual(['Design preview']);
+    await artifacts.purgeByCid(UID, sourceCid);
+    const index = await resolveLocalQuoteFile(UID, CID, files[0].path);
+    expect(fs.readFileSync(index!, 'utf8')).toContain('Quoted design');
+    expect(fs.readFileSync(path.join(path.dirname(index!), 'style.css'), 'utf8')).toBe('h1 { color: green }');
   });
 });

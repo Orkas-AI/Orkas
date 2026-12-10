@@ -56,9 +56,26 @@ coverage limitation instead of switching tools or broadening the request.
   written there and stdout becomes a compact summary containing
   `representative_internal_links` (at most 12 section-diverse candidates), so
   bounded multi-page planning does not need to read the full crawl artifact.
-- Use those returned candidates directly. Do not read the root or per-page
-  `crawl.json` files afterward. The `seo-report diagnose` envelope already
-  returns the page matrix; do not read per-page analysis files to rebuild it.
+  `additional_internal_links` lists other discovered page URLs (at most 64
+  and 4 KiB), with `additional_internal_links_omitted` counting omitted
+  candidates in the retained crawl inventory.
+- Use the representative candidates for bounded sampling and both link lists
+  for strategy page ownership. Use the `seo-report diagnose` page matrix for
+  audit scope without reading full crawl or per-page analysis files.
+
+For strategy, when `additional_internal_links_omitted` is positive and a material
+intent still lacks a plausible page in current evidence, look up specific terms
+once in the root crawl saved by this run:
+
+```
+"$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" seo-crawl crawl -- --find-links --term "<specific term>" [--term "<another term>"]
+```
+
+The local, read-only lookup matches up to eight literal terms against saved URL
+paths, queries, and anchor text without regard to case. It returns up to 16
+matches within 4 KiB, plus `matches_omitted`. Treat matches as discovered and
+unverified, and leave unresolved ownership unverified. Use the existing sample
+allowance when page content needs verification.
 
 For a local source file or an APPLY re-test, use the same shipped Skill Runner:
 
@@ -89,7 +106,7 @@ JSON on stdout. Success:
     "og_title": "...", "og_description": "...", "og_image": "...", "twitter_card": "...", "viewport": "...",
     "h1s": ["..."], "h1_count": 1, "h2_count": 0, "heading_order": [1,2,2,3],
     "word_count": 0, "images_total": 0, "images_missing_alt": 0, "images": [{"src":"...","alt":null}],
-    "internal_link_count": 0, "external_link_count": 0, "internal_links": ["..."], "external_links": ["..."],
+    "internal_link_count": 0, "external_link_count": 0, "internal_links": ["..."], "internal_link_labels": {"...": ["Anchor text"]}, "external_links": ["..."],
     "has_structured_data": true, "structured_data_types": ["Organization"], "structured_data": [ {} ],
     "hreflang_tags": [ {"hreflang":"zh","href":"..."} ],
     "is_indexable": true, "noindex": false, "first_paragraph": "..."

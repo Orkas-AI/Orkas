@@ -34,6 +34,7 @@ function createController(contents: WebContents, authority: () => string | undef
   let alerts: Array<{ type: 'alert'; message: string; message_truncated?: true }> = [];
   let omittedAlerts = 0;
   let disposed = false;
+  let retired = false;
   const waiting = new Set<() => void>();
   const finish = (accepted: boolean, value = '') => {
     const dialog = pending;
@@ -49,6 +50,7 @@ function createController(contents: WebContents, authority: () => string | undef
   };
   const events = contents as unknown as EventEmitter;
   const run = (info: DialogInfo, reply: Reply) => {
+    if (retired) { reply(false, ''); return; }
     const owner = authority();
     if (!owner || !['alert', 'confirm', 'prompt'].includes(info?.dialogType)
       || typeof info.messageText !== 'string' || typeof info.defaultPromptText !== 'string') return native.call(contents, info, reply);
@@ -67,6 +69,10 @@ function createController(contents: WebContents, authority: () => string | undef
   };
   const prompt = (event: IpcMainEvent, message: unknown, defaultValue: unknown) => {
     const frame = event.senderFrame;
+    if (retired && event.sender === contents) {
+      event.returnValue = { handled: true, accepted: false, value: '' };
+      return;
+    }
     if (event.sender !== contents || !frame || frame.top !== contents.mainFrame || !authority()
       || typeof message !== 'string' || typeof defaultValue !== 'string') {
       event.returnValue = { handled: false };
@@ -100,6 +106,7 @@ function createController(contents: WebContents, authority: () => string | undef
   contents.once('destroyed', dispose);
   return {
     dispose, cancel,
+    retire() { retired = true; cancel(); },
     async interruptible<T>(run: () => Promise<T>): Promise<T> {
       let wake!: () => void;
       const opened = new Promise<never>((_resolve, reject) => {
@@ -113,6 +120,8 @@ function createController(contents: WebContents, authority: () => string | undef
       } finally { waiting.delete(wake); }
     },
     pending: () => current(),
+    /** Alerts dismissed and not yet reported; reading the count reports none. */
+    noticeCount: () => alerts.length + omittedAlerts,
     notices() {
       if (!alerts.length && !omittedAlerts) return {};
       const result = { dismissed_dialogs: alerts, ...(omittedAlerts ? { dismissed_dialogs_omitted: omittedAlerts } : {}) };

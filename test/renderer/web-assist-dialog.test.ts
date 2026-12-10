@@ -18,7 +18,9 @@ function fixture(invoke = vi.fn(async () => ({ handled: true }))) {
     pageDialogEl: { hidden: true, querySelector: element, querySelectorAll: () => [element('[data-act="cancel-dialog"]'), element('[data-act="accept-dialog"]')] },
     permissionPromptEl: { hidden: true }, activePageDialog: null, activityBtn: { disabled: false },
     setActivityOpen: vi.fn(), renderState: vi.fn(() => context.renderPageDialog()),
-    label: (_key: string, fallback: string) => fallback, window: { orkas: { invoke } }, log: { warn: vi.fn() },
+    label: (_key: string, fallback: string, vars?: Record<string, string>) => String(fallback)
+      .replace(/\{(\w+)\}/g, (match, name) => vars?.[name] ?? match),
+    window: { orkas: { invoke } }, log: { warn: vi.fn() }, URL,
   });
   vm.runInContext(source.slice(source.indexOf('  function renderPageDialog()'), source.indexOf('  function setActivityOpen(')), context);
   return { context, element, invoke, first, other };
@@ -33,6 +35,8 @@ describe('tab-owned website dialog chrome', () => {
     expect(context.pageDialogEl.hidden).toBe(true);
     context.panelTab = 'browser'; context.renderPageDialog();
     expect(element('.web-assist-permission-message').textContent).toBe('<untrusted>\nYour reply?');
+    // A page without an http(s) site keeps the generic title.
+    expect(element('#web-assist-page-dialog-title').textContent).toBe('Browser');
     expect(element('.web-assist-permission-message').innerHTML).toBeUndefined();
     expect(element('input').value).toBe('private-default');
     element('input').value = 'draft'; context.renderPageDialog();
@@ -69,5 +73,18 @@ describe('tab-owned website dialog chrome', () => {
     expect(other.page_dialog).toBeDefined();
     expect(element('.web-assist-permission-error').hidden).toBe(true);
     expect(element('[data-act="accept-dialog"]').disabled).toBe(false);
+  });
+
+  // 2026-11-28 browser redesign (approved copy): the title names the page's site, as browsers do.
+  it.each([
+    ['https://shop.example/cart?step=2', 'shop.example says'],
+    ['http://127.0.0.1:62300/orders', '127.0.0.1:62300 says'],
+    ['data:text/html,<p>hi</p>', 'Browser'],
+    ['about:blank', 'Browser'],
+  ])('titles a dialog from %s as "%s"', (url, title) => {
+    const { context, first, element } = fixture();
+    first.display_url = url;
+    context.renderPageDialog();
+    expect(element('#web-assist-page-dialog-title').textContent).toBe(title);
   });
 });

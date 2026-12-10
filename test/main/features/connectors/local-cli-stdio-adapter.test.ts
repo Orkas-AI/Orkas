@@ -26,7 +26,7 @@ const adapter = require('../../../../bin/local-cli-mcp-server.cjs') as {
   executeAction: (
     risk: string,
     args: { action: string; parameters?: Record<string, unknown> },
-    options: { runner: ReturnType<typeof vi.fn> },
+    options: { runner: ReturnType<typeof vi.fn>; localFileOutputDirectory?: string },
     env: NodeJS.ProcessEnv,
   ) => Promise<unknown>;
   callTool: (
@@ -61,6 +61,47 @@ function result(payload: unknown) {
 }
 
 describe('official local CLI MCP adapter', () => {
+  it('reads the customer invoice URL and stages an existing invoice PDF under host control', async () => {
+    const invoiceId = '12345678-1234-1234-1234-123456789abc';
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-xero-invoice-'));
+    const runtime = path.join(directory, 'runtime');
+    fs.mkdirSync(runtime);
+    const env = { ...envFor('xero'), ORKAS_LOCAL_CLI_RUNTIME_DIR: runtime,
+      ORKAS_LOCAL_CLI_WORK_DIR: path.join(runtime, 'work') };
+    const params = { invoice_id: invoiceId };
+    const args = { action: 'invoices.pdf', parameters: params };
+    const pdf = Buffer.from('%PDF-1.7\nfixture\n%%EOF');
+    const invoiceLink = 'https://in.xero.com/fixture-invoice';
+    let onlineAvailable = false;
+    const runner = vi.fn(async (_node: string, argv: string[]) => {
+      if (argv.includes('--help')) return result({ help: true });
+      if (argv.includes('online-url')) return result({ invoiceID: invoiceId, available: onlineAvailable,
+        ...(onlineAvailable ? { onlineInvoiceUrl: invoiceLink } : {}) });
+      const destination = argv[argv.indexOf('--output') + 1];
+      expect(destination).toBe(path.join(fs.realpathSync(directory), 'invoice.pdf'));
+      fs.writeFileSync(destination, pdf);
+      return result({ invoiceID: invoiceId, savedTo: destination, bytes: pdf.length, contentType: 'application/pdf; version=1.7' });
+    });
+    try {
+      await expect(adapter.executeAction('R', args, { runner, localFileOutputDirectory: directory }, env))
+        .resolves.toMatchObject({ result: { ok: true, data: { saved_path: 'invoice.pdf', size_bytes: pdf.length } } });
+      expect(fs.readFileSync(path.join(directory, 'invoice.pdf'))).toEqual(pdf);
+      await expect(adapter.executeAction('R', { action: 'invoices.online-url', parameters: params }, { runner }, env))
+        .resolves.toMatchObject({ result: { invoiceID: invoiceId, available: false } });
+      onlineAvailable = true;
+      await expect(adapter.executeAction('R', { action: 'invoices.online-url', parameters: params }, { runner }, env))
+        .resolves.toMatchObject({ result: { invoiceID: invoiceId, available: true, onlineInvoiceUrl: invoiceLink } });
+      const before = runner.mock.calls.filter((call) => !call[1].includes('--help')).length;
+      await expect(adapter.executeAction('R', args, { runner }, env)).rejects.toThrow(/current conversation/);
+      await expect(adapter.executeAction('R', { ...args, parameters: { ...params, output: '/tmp/outside.pdf' } },
+        { runner, localFileOutputDirectory: directory }, env)).rejects.toThrow(/not allowed/);
+      expect(runner.mock.calls.filter((call) => !call[1].includes('--help'))).toHaveLength(before);
+      expect(() => adapter.validateAction('invoices.attachments.upload', env)).toThrow(/not allowed/);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each(['cancel', 'disconnect', 'continue'])('preserves request ownership across pending schema inspection: %s', async (abandon) => {
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cli-abort-'));
     const workDir = path.join(runtimeDir, 'work');
@@ -701,7 +742,7 @@ describe('official local CLI MCP adapter', () => {
       envFor('xero'),
     )).resolves.toMatchObject({ provider: 'xero', path: 'reports' });
     expect(xeroRunner.mock.calls[0][1]).toEqual([
-      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.7', 'reports', '--help',
+      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.8', 'reports', '--help',
     ]);
 
     const xeroExecute = vi.fn()
@@ -711,10 +752,10 @@ describe('official local CLI MCP adapter', () => {
       'R', { action: 'invoices.list', parameters: { page: 1 } }, { runner: xeroExecute }, envFor('xero'),
     )).toMatchObject({ action: 'invoices.list', risk: 'R' });
     expect(xeroExecute.mock.calls[0][1]).toEqual([
-      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.7', 'invoices', 'list', '--help',
+      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.8', 'invoices', 'list', '--help',
     ]);
     expect(xeroExecute.mock.calls[1][1]).toEqual([
-      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.7',
+      '/runtime/npx-cli.js', '--offline', '-y', '@xeroapi/xero-command-line@0.0.8',
       'invoices', 'list', '--page', '1', '--profile', 'orkas-test-profile', '--json',
     ]);
 

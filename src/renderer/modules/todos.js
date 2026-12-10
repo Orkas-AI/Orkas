@@ -9,14 +9,18 @@ let _globalTodoMode = 'project';
 let _globalTodoActiveScope = null;
 let _globalTodoLoadSeq = 0;
 let _globalTodoRefreshTimer = null;
-// True until a full load commits (and again after any failed load): a change
-// that arrives before then must not narrow the page to the changed scope.
+// True until the project catalog is known; a scope failure does not invalidate
+// other scopes or force another catalog read.
 let _globalTodoNeedsFullLoad = true;
 // Scopes ('' = global, else a project id) whose tasks changed since the last
 // paint. A change reloads only its scope; everything else stays as painted.
 const _globalTodoDirtyScopes = new Set();
+// Failed reads are separate from pending changes: do not spin on a persistent
+// failure or interpret it as an empty backlog.
+const _globalTodoFailedScopes = new Set();
+let _globalTodoCacheOwner = null;
 const _globalTodoDriverMutating = new Set();
-// A to-do the home asked to show; applied once by the next full load.
+// A to-do the home asked to show; applied once after its scope is read.
 let _globalTodoPendingFocus = null;
 let _todoGroupingState = null;
 let _todoGroupingDragging = false;
@@ -167,10 +171,83 @@ async function _loadGlobalTodoGroup(project) {
   };
 }
 
+function _globalTodoAccount() {
+  return typeof currentUserId === 'string' ? currentUserId : '';
+}
+
+function _globalTodoLoadIsCurrent(seq, owner) {
+  return seq === _globalTodoLoadSeq && owner === _globalTodoAccount() && currentView === 'todos';
+}
+
+function _showGlobalTodoLoadError(catalogFailed = false) {
+  const error = document.getElementById('todos-error');
+  const names = document.getElementById('todos-error-scopes');
+  if (names) {
+    const failed = catalogFailed ? [] : [_globalTodoScopeProject(''), ..._globalTodoProjects]
+      .filter(project => _globalTodoFailedScopes.has(project.project_id || ''))
+      .map(_globalTodoScopeName);
+    names.textContent = failed.length ? failed.join(' · ') + ': ' : '';
+  }
+  if (error) error.hidden = !catalogFailed && !_globalTodoFailedScopes.size;
+}
+
+// Apply only authoritative results. A rejected read leaves the last successful
+// snapshot of that scope in place; an actual empty result removes its section.
+function _applyGlobalTodoScopeResults(scopes, results) {
+  const byPid = new Map(_globalTodoGroups.map(group => [group.project.project_id || '', group]));
+  let failed = false;
+  scopes.forEach((pid, index) => {
+    const result = results[index];
+    if (result.status === 'rejected') {
+      _globalTodoFailedScopes.add(pid);
+      failed = true;
+      return;
+    }
+    _globalTodoFailedScopes.delete(pid);
+    if (result.value) byPid.set(pid, result.value);
+    else byPid.delete(pid);
+  });
+  const order = ['', ..._globalTodoProjects.map(project => project.project_id)];
+  const known = new Set(order);
+  for (const pid of _globalTodoFailedScopes) {
+    if (!known.has(pid)) _globalTodoFailedScopes.delete(pid);
+  }
+  _globalTodoGroups = order.map(pid => byPid.get(pid)).filter(Boolean);
+  if (failed) _projectDetailLog.warn('load global todos failed');
+  _showGlobalTodoLoadError();
+  if (_globalTodoPendingFocus && !_globalTodoFailedScopes.has(_globalTodoPendingFocus.pid)) {
+    _globalTodoActiveScope = _globalTodoPendingFocus.pid;
+  }
+  _renderGlobalTodos();
+  _applyGlobalTodoPendingFocus();
+}
+
+// Both full and incremental refreshes keep the existing bounded scope fan-out.
+async function _readGlobalTodoScopes(projects, seq, owner) {
+  const results = [];
+  for (let offset = 0; offset < projects.length; offset += 4) {
+    if (!_globalTodoLoadIsCurrent(seq, owner)) return null;
+    const batch = await Promise.allSettled(projects.slice(offset, offset + 4).map(_loadGlobalTodoGroup));
+    results.push(...batch);
+  }
+  return _globalTodoLoadIsCurrent(seq, owner) ? results : null;
+}
+
 async function loadGlobalTodos() {
+  const owner = _globalTodoAccount();
   const seq = ++_globalTodoLoadSeq;
   _globalTodoNeedsFullLoad = true;
   const host = document.getElementById('todos-content');
+  if (_globalTodoCacheOwner !== null && _globalTodoCacheOwner !== owner) {
+    _globalTodoGroups = [];
+    _globalTodoProjects = [];
+    _globalTodoFailedScopes.clear();
+    _globalTodoDirtyScopes.clear();
+    _globalTodoActiveScope = null;
+    if (host) host.innerHTML = '';
+    _showGlobalTodoLoadError();
+  }
+  _globalTodoCacheOwner = owner;
   host?.setAttribute('aria-busy', 'true');
   _bindProjectTodos();
   try {
@@ -179,65 +256,43 @@ async function loadGlobalTodos() {
     ]);
     if (!res?.ok || !Array.isArray(res.projects)) throw new Error('load_failed');
     const projects = res.projects;
-    const globalGroup = await _loadGlobalTodoGroup(_globalTodoScopeProject(''));
-    const groups = globalGroup ? [globalGroup] : [];
-    // Bound filesystem/IPC fan-out; a stale visit stops scheduling more work.
-    for (let offset = 0; offset < projects.length; offset += 4) {
-      if (seq !== _globalTodoLoadSeq || currentView !== 'todos') return;
-      const batch = await Promise.all(projects.slice(offset, offset + 4).map(_loadGlobalTodoGroup));
-      groups.push(...batch.filter(Boolean));
-    }
-    if (seq !== _globalTodoLoadSeq || currentView !== 'todos') return;
-    _globalTodoGroups = groups;
+    const scopes = [_globalTodoScopeProject(''), ...projects];
+    const results = await _readGlobalTodoScopes(scopes, seq, owner);
+    if (!results) return;
     _globalTodoProjects = projects;
     _globalTodoNeedsFullLoad = false;
     _globalTodoDirtyScopes.clear();
-    document.getElementById('todos-error').hidden = true;
-    _renderGlobalTodos();
-    _applyGlobalTodoPendingFocus();
+    _applyGlobalTodoScopeResults(scopes.map(project => project.project_id || ''), results);
   } catch (_) {
-    if (seq !== _globalTodoLoadSeq || currentView !== 'todos') return;
+    if (!_globalTodoLoadIsCurrent(seq, owner)) return;
     _globalTodoPendingFocus = null;
+    _globalTodoNeedsFullLoad = true;
     _projectDetailLog.warn('load global todos failed');
-    document.getElementById('todos-error').hidden = false;
+    _showGlobalTodoLoadError(true);
   } finally {
     if (seq === _globalTodoLoadSeq) host?.setAttribute('aria-busy', 'false');
   }
 }
 
-// Reload only the changed scopes and splice them into the painted page in the
-// full load's order (global first, then projects as sorted there).
+// Reload only changed or failed scopes and splice them into the painted page.
 async function _reloadGlobalTodoScopes(pids) {
+  const owner = _globalTodoAccount();
   const seq = ++_globalTodoLoadSeq;
   const host = document.getElementById('todos-content');
   host?.setAttribute('aria-busy', 'true');
   try {
-    const reloaded = await Promise.all(pids.map((pid) => _loadGlobalTodoGroup(_globalTodoScopeProject(pid))));
-    if (seq !== _globalTodoLoadSeq || currentView !== 'todos') {
-      // Superseded before it could paint: the scopes are still unpainted.
-      pids.forEach((pid) => _globalTodoDirtyScopes.add(pid));
+    const results = await _readGlobalTodoScopes(pids.map(_globalTodoScopeProject), seq, owner);
+    if (!results) {
+      // Superseded before painting: preserve pending scopes within this account.
+      if (owner === _globalTodoAccount()) pids.forEach(pid => _globalTodoDirtyScopes.add(pid));
       return;
     }
-    const byPid = new Map(_globalTodoGroups.map((group) => [group.project.project_id || '', group]));
-    pids.forEach((pid, index) => {
-      if (reloaded[index]) byPid.set(pid, reloaded[index]);
-      else byPid.delete(pid);
-    });
-    _globalTodoGroups = ['', ..._globalTodoProjects.map((project) => project.project_id)]
-      .map((pid) => byPid.get(pid))
-      .filter(Boolean);
-    document.getElementById('todos-error').hidden = true;
-    _renderGlobalTodos();
+    _applyGlobalTodoScopeResults(pids, results);
   } catch (_) {
-    if (seq !== _globalTodoLoadSeq || currentView !== 'todos') {
-      // Failure still leaves these scopes unpainted. Preserve them just as
-      // for a superseded success so another project's refresh cannot lose them.
-      pids.forEach((pid) => _globalTodoDirtyScopes.add(pid));
-      return;
-    }
-    _projectDetailLog.warn('load global todos failed');
+    if (!_globalTodoLoadIsCurrent(seq, owner)) return;
     _globalTodoNeedsFullLoad = true;
-    document.getElementById('todos-error').hidden = false;
+    _projectDetailLog.warn('load global todos failed');
+    _showGlobalTodoLoadError(true);
   } finally {
     if (seq === _globalTodoLoadSeq) host?.setAttribute('aria-busy', 'false');
   }
@@ -451,10 +506,12 @@ function _renderGlobalTodos() {
   _syncTodoGroupingButtons();
   const groups = _globalTodoGroups;
   if (!groups.length) {
-    const empty = document.createElement('div');
-    empty.className = 'empty muted';
-    empty.textContent = t('todo.empty');
-    host.appendChild(empty);
+    if (!_globalTodoFailedScopes.size) {
+      const empty = document.createElement('div');
+      empty.className = 'empty muted';
+      empty.textContent = t('todo.empty');
+      host.appendChild(empty);
+    }
     return;
   }
   if (_globalTodoMode === 'status') {
@@ -515,22 +572,13 @@ function focusTodo(scope, taskId, opts = {}) {
 
 function _applyGlobalTodoPendingFocus() {
   const target = _globalTodoPendingFocus;
+  // An unread scope cannot establish that a referenced to-do disappeared.
+  if (!target || _globalTodoFailedScopes.has(target.pid)) return;
   _globalTodoPendingFocus = null;
-  if (!target) return;
-  const host = document.getElementById('todos-content');
-  const row = Array.from(host?.querySelectorAll('.project-todo-item[data-tid]') || [])
-    .find((el) => el.dataset.tid === target.id && (el.dataset.pid || '') === target.pid);
-  if (!row) {
-    if (target.reportMissing && typeof uiToast === 'function') uiToast(t('todo.notification.unavailable'));
-    return;
+  const found = _revealTodoCard(document.getElementById('todos-content'), target.pid, target.id);
+  if (!found && target.reportMissing && typeof uiToast === 'function') {
+    uiToast(t('todo.notification.unavailable'));
   }
-  // Reveal it even when the user had collapsed its column; this does not
-  // change the remembered collapse state.
-  const body = row.closest('.todo-column-body');
-  if (body?.hidden) _setTodoColumnCollapsed(body, false);
-  row.classList.add('is-highlighted');
-  row.scrollIntoView({ block: 'center' });
-  setTimeout(() => row.classList.remove('is-highlighted'), 2500);
 }
 
 // `pid` undefined reloads everything (sync refresh); '' or a project id
@@ -543,7 +591,7 @@ async function _refreshGlobalTodos(pid) {
   if (pid !== undefined && pid !== null) _globalTodoDirtyScopes.add(pid);
   const scopes = [..._globalTodoDirtyScopes];
   _globalTodoDirtyScopes.clear();
-  const partial = pid !== undefined && !_globalTodoNeedsFullLoad && scopes.length > 0
+  const partial = pid !== undefined && !_globalTodoNeedsFullLoad && _globalTodoCacheOwner === _globalTodoAccount() && scopes.length > 0
     && scopes.every((scope) => !!_globalTodoScopeProject(scope));
   if (partial) await _reloadGlobalTodoScopes(scopes);
   else await loadGlobalTodos();
@@ -551,6 +599,13 @@ async function _refreshGlobalTodos(pid) {
   if (_globalTodoDirtyScopes.size && currentView === 'todos' && !_globalTodoRefreshTimer) {
     _globalTodoRefreshTimer = setTimeout(() => _refreshGlobalTodos(null), 0);
   }
+}
+
+function _retryGlobalTodos() {
+  // Explicit retry targets only failed scopes. Ordinary updates to a healthy
+  // project do not keep re-reading an unrelated unavailable project.
+  for (const pid of _globalTodoFailedScopes) _globalTodoDirtyScopes.add(pid);
+  return _refreshGlobalTodos(null);
 }
 
 function _invalidateGlobalTodoLoad() {
@@ -569,7 +624,7 @@ function _scheduleGlobalTodosRefresh(pid) {
 
 function _initGlobalTodos() {
   _bindTodoListActions(document.getElementById('todos-content'), _globalTodoContext);
-  document.getElementById('todos-retry')?.addEventListener('click', loadGlobalTodos);
+  document.getElementById('todos-retry')?.addEventListener('click', _retryGlobalTodos);
   for (const button of document.querySelectorAll('[data-todo-group]')) {
     button.addEventListener('click', () => {
       void _chooseTodoGrouping(button.dataset.todoGroup);
@@ -589,7 +644,10 @@ function _initGlobalTodos() {
     });
   });
   window.addEventListener('i18n-change', () => {
-    if (currentView === 'todos') _renderGlobalTodos();
+    if (currentView === 'todos') {
+      if (!_globalTodoNeedsFullLoad) _showGlobalTodoLoadError();
+      _renderGlobalTodos();
+    }
   });
 }
 

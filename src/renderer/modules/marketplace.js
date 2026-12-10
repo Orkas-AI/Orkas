@@ -325,7 +325,7 @@ async function _mpHydrateListingsCache() {
     const data = await window.orkas.invoke('marketplace.getListingsCache');
     const entries = data?.entries || {};
     for (const [k, v] of Object.entries(entries)) {
-      if (v && Array.isArray(v.items) && typeof v.ts === 'number') {
+      if (!_mpListingsCache.has(k) && v && Array.isArray(v.items) && typeof v.ts === 'number') {
         _mpListingsCache.set(k, { items: v.items, ts: v.ts });
       }
     }
@@ -372,7 +372,7 @@ function openMarketplace(initialTab = 'agent', opts = {}) {
     ossLoadKey: '',
     ossLoaded: false,
     ossLoading: false,
-    ossError: '',
+    ossLoadFailed: false,
     ossSearchBusy: false,
     status: '',
     q: '',
@@ -394,10 +394,9 @@ function openMarketplace(initialTab = 'agent', opts = {}) {
         installedSkillMeta: cached.skillMeta,
       };
     })(),
-    loading: true,
-    searchBusy: false,
+    listingsRefresh: null,
     installing: new Set(),
-    error: '',
+    listingsFailed: false,
     // Detail-view scratchpad
     detailKind: null,
     detailItem: null,
@@ -717,24 +716,22 @@ function _mpBindPanel(panel) {
 }
 
 // SWR entry: paint cached rows immediately, then fan out three independent network tasks
-// (installed-state / categories / listings). Each task owns its slice of `_mpState`, its own
-// error handling, and renders on completion. Previously these three lived inside a single
-// try/catch which silently swallowed `_mpLoadListings` whenever the installed-state or
-// categories IPCs hung or rejected — fresh listings never landed and the user stayed on
-// stale cached rows. Decoupling restores the SWR contract: any one task failing leaves the
-// other two free to update their slice.
+// (installed-state / categories / listings). Each task owns its slice of `_mpState`, so a
+// slow or failed fetch for one slice does not delay the other slices.
 async function _mpLoadAll() {
+  const state = _mpState;
+  const refresh = state.listingsRefresh;
   await _mpHydrateListingsCache();
-  _mpHydrateFromCache();
-  if (_mpCategoriesCache) _mpState.categories = _mpCategoriesCache;
-  _mpState.loading = _mpVisibleItems().length === 0;
-  _mpState.error = '';
-  _mpRender();
+  if (_mpState !== state) return;
+  if (_mpCategoriesCache) state.categories = _mpCategoriesCache;
+  // A search or filter change can start while the startup cache read is pending.
+  const canRefresh = state.listingsRefresh === refresh && !refresh?.pending;
+  if (canRefresh && !refresh) _mpHydrateFromCache();
 
   await Promise.all([
     _mpRefreshInstalledState(),
     _mpRefreshCategoriesIfMissing(),
-    _mpRefreshListingsAndRender(),
+    canRefresh && _mpRefreshListings({ background: true }),
   ]);
 }
 
@@ -795,17 +792,6 @@ async function _mpRefreshCategoriesIfMissing() {
   }
 }
 
-// Fresh listings for the current (kind, category, q). `_mpLoadListings` catches per-kind
-// errors internally and never rejects; this wrapper just flips `loading` off + re-renders +
-// reconciles an open detail page.
-async function _mpRefreshListingsAndRender() {
-  await _mpLoadListings();
-  if (!_mpState) return;
-  _mpState.loading = false;
-  _mpRender();
-  await _mpRefreshOpenDetailFromListings();
-}
-
 function _mpPersistCategoriesCache(list) {
   try { localStorage.setItem(MP_CATEGORIES_LS_KEY, JSON.stringify(list)); } catch { /* ignore */ }
 }
@@ -848,7 +834,7 @@ function refreshMarketplaceIfActive() {
   }
   Promise.all([
     _mpRefreshInstalledState(),
-    _mpRefreshListingsAndRender(),
+    _mpRefreshListings({ background: true }),
   ]).catch(() => { /* per-task handlers already logged */ });
 }
 
@@ -924,24 +910,29 @@ function _mpNormalizeDeepLinkPayload(payload) {
   return { kind, item };
 }
 
-// Single entry point for category-chip clicks and search submits: hydrate the cached rows for
-// the new (kind, category, q) and paint them; if the visible tab has no rows, show the body
-// spinner instead. Either way, re-fetch page 1 in the background and swap fresh data in.
-// `opts.searchBusy` additionally spins the search button while the fetch is in flight.
+// The latest page-one refresh owns both the results and their loading indicators.
+// Filter changes hydrate their cache key. Background refreshes retain visible rows.
 async function _mpRefreshListings(opts = {}) {
-  if (!_mpState) return;
-  _mpHydrateFromCache();
-  _mpState.loading = _mpVisibleItems().length === 0;
-  _mpState.error = '';
-  if (opts.searchBusy) _mpState.searchBusy = true;
+  const state = _mpState;
+  if (!state) return;
+  if (!opts.background) _mpHydrateFromCache();
+  const previous = state.listingsRefresh;
+  const refresh = {
+    pending: true,
+    searchBusy: opts.searchBusy || (opts.background && previous?.pending && previous.searchBusy),
+    loadingMore: false,
+  };
+  state.listingsRefresh = refresh;
+  state.listingsFailed = false;
   _mpRender();
-  try {
-    await _mpLoadListings();
-  } finally {
-    _mpState.loading = false;
-    if (opts.searchBusy) _mpState.searchBusy = false;
-    _mpRender();
-  }
+  await Promise.all([
+    _mpLoadListingsPage('agent', { append: false, page: 1 }),
+    _mpLoadListingsPage('skill', { append: false, page: 1 }),
+  ]);
+  if (_mpState !== state || state.listingsRefresh !== refresh) return;
+  refresh.pending = false;
+  _mpRender();
+  if (opts.background) await _mpRefreshOpenDetailFromListings();
 }
 
 // ─── Search box (input + Enter / search button + clear ×) ───
@@ -979,12 +970,13 @@ function _mpClearSearch() {
   }
 }
 
-// Reflect `_mpState.searchBusy` on the search button — spinner + greyed/disabled while a
+// Reflect the active search on the search button — spinner + greyed/disabled while a
 // search fetch is in flight, plain accent button otherwise (mirrors the install-button pattern).
 function _mpRenderSearchBtn() {
   const btn = document.getElementById('panel-marketplace')?.querySelector('[data-mp-search-btn]');
   if (!btn) return;
-  const busy = !!(_mpState && (_mpState.tab === 'oss' ? _mpState.ossSearchBusy : _mpState.searchBusy));
+  const refresh = _mpState?.listingsRefresh;
+  const busy = !!(_mpState?.tab === 'oss' ? _mpState.ossSearchBusy : refresh?.pending && refresh.searchBusy);
   btn.className = busy ? 'btn btn-sm is-disabled marketplace-search-btn' : 'btn btn-sm btn-primary marketplace-search-btn';
   btn.disabled = busy;
   const label = escapeHtml(t('marketplace.search'));
@@ -1015,17 +1007,13 @@ function _mpRenderStatusSelect(panel) {
 }
 
 // Re-point _mpState.agents/skills at the cached rows for the current (kind, category, q).
-// (Stale-response protection lives in `_mpLoadListingsPage`'s per-kind generation token.)
 function _mpHydrateFromCache() {
   const cat = _mpState.category, status = _mpState.status, q = _mpState.q;
   const cachedA = _mpListingsCache.get(_mpListingsKey('agent', cat, status, q));
   const cachedS = _mpListingsCache.get(_mpListingsKey('skill', cat, status, q));
-  // No cache for this (kind, cat, q) → clear that list rather than leave the previous
-  // tab/category's rows on screen; the caller's `loading` flag (set from
-  // `_mpVisibleItems().length`) then decides spinner vs empty-state for the now-empty tab.
+  // Only reuse rows that match the current filters.
   _mpState.agents = cachedA ? cachedA.items : [];
   _mpState.skills = cachedS ? cachedS.items : [];
-  return !!(cachedA || cachedS);
 }
 
 // Spread rows pulled from the "All" tab (category='') into each row's own category cache
@@ -1058,19 +1046,17 @@ function _mpSpreadAllIntoCategoryCaches(kind, rows, q) {
 
 // Fetch one page of (kind, category, q). `append=false` overwrites the cache slot (page 1
 // reload on tab/category switch). `append=true` extends the existing items (infinite scroll).
-// Per-kind gen token: agent and skill fetches run in parallel from `_mpLoadListings`; a single
-// shared counter would have the second sync-prefix bump invalidating the first kind's response.
 async function _mpLoadListingsPage(kind, { append, page }) {
-  if (!_mpState._loadGen) _mpState._loadGen = { agent: 0, skill: 0 };
-  const myGen = ++_mpState._loadGen[kind];
-  const cat = _mpState.category, status = _mpState.status, q = _mpState.q;
+  const state = _mpState;
+  const refresh = state.listingsRefresh;
+  const cat = state.category, status = state.status, q = state.q;
   const key = _mpListingsKey(kind, cat, status, q);
   const channel = kind === 'agent' ? 'marketplace.listAgents' : 'marketplace.listSkills';
   try {
     const r = await window.orkas.invoke(channel, {
       category: cat || null, status: status || null, q: q || null, page, size: MP_LISTINGS_PAGE_SIZE,
     });
-    if (_mpState._loadGen[kind] !== myGen) return;
+    if (_mpState !== state || state.listingsRefresh !== refresh) return;
     const rows = (r && r.list) || [];
     const total = (r && r.total) || 0;
     // exhausted when the row count returned is short of the page size, or we've covered total.
@@ -1087,43 +1073,35 @@ async function _mpLoadListingsPage(kind, { append, page }) {
     _mpListingsCache.set(key, {
       items: merged, ts: Date.now(), nextPage: page + 1, exhausted,
     });
-    if (kind === 'agent') _mpState.agents = merged;
-    else _mpState.skills = merged;
+    if (kind === 'agent') state.agents = merged;
+    else state.skills = merged;
     // "All" tab feeds per-category caches one-way.
     if (!cat) _mpSpreadAllIntoCategoryCaches(kind, rows, q);
     _mpPersistListingsCache();
   } catch (err) {
-    if (_mpState._loadGen[kind] !== myGen) return;
+    if (_mpState !== state || state.listingsRefresh !== refresh) return;
     _mpReportLoadFailure('listings', err, 'listings_failed');
-    if (_mpState.agents.length === 0 && _mpState.skills.length === 0) {
-      _mpState.error = (err && err.message) || String(err);
+    if (state.tab === kind && _mpVisibleItems().length === 0) {
+      state.listingsFailed = true;
     }
   }
 }
 
-// Convenience: SWR-reload page 1 for both kinds (called from openMarketplace + tab/category
-// switch + search submit). Cache hydration happened in the caller.
-async function _mpLoadListings() {
-  await Promise.all([
-    _mpLoadListingsPage('agent', { append: false, page: 1 }),
-    _mpLoadListingsPage('skill', { append: false, page: 1 }),
-  ]);
-}
-
 // Infinite scroll trigger — pulls the next page for the currently-visible kind.
-let _mpLoadMoreInflight = false;
 async function _mpLoadMoreCurrentKind() {
-  if (_mpLoadMoreInflight) return;
-  const kind = _mpState.tab;
-  const cat = _mpState.category, status = _mpState.status, q = _mpState.q;
+  const state = _mpState;
+  const refresh = state?.listingsRefresh;
+  if (!refresh || refresh.pending || refresh.loadingMore || state.tab === 'oss' || state.view !== 'grid') return;
+  const kind = state.tab;
+  const cat = state.category, status = state.status, q = state.q;
   const cached = _mpListingsCache.get(_mpListingsKey(kind, cat, status, q));
   if (!cached || cached.exhausted) return;
-  _mpLoadMoreInflight = true;
+  refresh.loadingMore = true;
   try {
     await _mpLoadListingsPage(kind, { append: true, page: cached.nextPage || 2 });
-    _mpRender();
+    if (_mpState === state && state.listingsRefresh === refresh) _mpRender();
   } finally {
-    _mpLoadMoreInflight = false;
+    refresh.loadingMore = false;
   }
 }
 
@@ -1131,6 +1109,13 @@ async function _mpLoadMoreCurrentKind() {
 // loading", and for rendering / finding cards on the active tab.
 function _mpVisibleItems() {
   return _mpState.tab === 'agent' ? _mpState.agents : _mpState.skills;
+}
+
+function _mpListLoadingHtml() {
+  return `<div class="marketplace-detail-loading" role="status">
+    <div class="marketplace-upload-spinner" aria-hidden="true"></div>
+    <div class="marketplace-detail-loading-text">${escapeHtml(t('marketplace.list_loading'))}</div>
+  </div>`;
 }
 
 // ─── Grid view rendering ───
@@ -1177,22 +1162,18 @@ function _mpRender() {
   });
 
   const body = panel.querySelector('[data-mp-body]');
-  if (_mpState.loading) {
-    body.innerHTML = `
-      <div class="marketplace-detail-loading">
-        <div class="marketplace-upload-spinner"></div>
-        <div class="marketplace-detail-loading-text">${escapeHtml(t('marketplace.list_loading'))}</div>
-      </div>
-    `;
+  const items = _mpVisibleItems();
+  const refresh = _mpState.listingsRefresh;
+  if (items.length === 0 && (!refresh || refresh.pending)) {
+    body.innerHTML = _mpListLoadingHtml();
     return;
   }
-  if (_mpState.error) {
-    body.innerHTML = `<div class="empty">${escapeHtml(t('marketplace.load_failed'))}: ${escapeHtml(_mpState.error)}</div>`;
+  if (_mpState.listingsFailed) {
+    body.innerHTML = `<div class="empty">${escapeHtml(t('marketplace.load_failed'))}</div>`;
     return;
   }
   // Order comes from the server: relevance for searches, name sort otherwise.
   // No further client sort — `_mpLoadListingsPage` preserves the server's slicing.
-  const items = _mpVisibleItems();
   if (items.length === 0) {
     body.innerHTML = `<div class="empty">${escapeHtml(t('marketplace.empty'))}</div>`;
     return;
@@ -1248,46 +1229,48 @@ function _mpOssLoadKey() {
 }
 
 async function _mpLoadOss(opts = {}) {
-  if (!_mpState) return;
+  const state = _mpState;
+  if (!state || (opts.forceState && state.ossSearchBusy)) return;
   const loadKey = _mpOssLoadKey();
-  if (_mpState.ossLoaded && _mpState.ossLoadKey === loadKey && !opts.force && !opts.forceState) {
-    if (_mpState.tab === 'oss') _mpRender();
+  if (!state.ossLoading && state.ossLoaded && state.ossLoadKey === loadKey && !opts.force && !opts.forceState) {
+    if (state.tab === 'oss') _mpRender();
     return;
   }
-  const myGen = (_mpState._ossLoadGen || 0) + 1;
-  _mpState._ossLoadGen = myGen;
-  _mpState.ossLoading = !_mpState.ossProjects.length;
-  _mpState.ossError = '';
-  if (opts.searchBusy) _mpState.ossSearchBusy = true;
-  if (_mpState.tab === 'oss') _mpRender();
+  const myGen = (state._ossLoadGen || 0) + 1;
+  state._ossLoadGen = myGen;
+  state.ossLoading = !state.ossProjects.length || state.ossLoadKey !== loadKey;
+  state.ossLoadFailed = false;
+  state.ossSearchBusy = !!opts.searchBusy;
+  if (state.tab === 'oss') _mpRender();
   try {
     // Catalog + locally-installed external packages, in parallel — the latter
     // decides whether each card shows 接入 (Connect) or 已安装 (Installed).
     const [data, installed] = await Promise.all([
       loadOssCatalog({
-        category: _mpState.ossCategory || '',
-        q: _mpState.ossQ || '',
+        category: state.ossCategory || '',
+        q: state.ossQ || '',
         size: typeof OSS_MARKETPLACE_PAGE_SIZE === 'number' ? OSS_MARKETPLACE_PAGE_SIZE : 100,
         force: opts.force === true,
         revalidate: opts.revalidate === false ? false : 'always',
       }),
       loadOssInstalled(),
     ]);
-    if (!_mpState || _mpState._ossLoadGen !== myGen) return;
-    _mpState.ossProjects = data.projects || [];
-    _mpState.ossCategories = data.categories || [];
-    _mpState.ossInstalled = installed instanceof Set ? installed : new Set();
-    _mpState.ossLoaded = true;
-    _mpState.ossLoadKey = loadKey;
+    if (_mpState !== state || state._ossLoadGen !== myGen) return;
+    state.ossProjects = data.projects || [];
+    state.ossCategories = data.categories || [];
+    state.ossInstalled = installed instanceof Set ? installed : new Set();
+    state.ossLoaded = true;
+    state.ossLoadKey = loadKey;
   } catch (err) {
-    if (!_mpState || _mpState._ossLoadGen !== myGen) return;
+    if (_mpState !== state || state._ossLoadGen !== myGen) return;
     _mpReportLoadFailure('oss_listings', err, 'oss_listings_failed');
-    _mpState.ossError = (err && err.message) || 'load failed';
+    state.ossLoadFailed = true;
   } finally {
-    if (!_mpState || _mpState._ossLoadGen !== myGen) return;
-    _mpState.ossLoading = false;
-    if (opts.searchBusy) _mpState.ossSearchBusy = false;
-    if (_mpState.tab === 'oss') _mpRender();
+    if (_mpState === state && state._ossLoadGen === myGen) {
+      state.ossLoading = false;
+      state.ossSearchBusy = false;
+      if (state.tab === 'oss') _mpRender();
+    }
   }
 }
 
@@ -1307,15 +1290,11 @@ function _mpRenderOss(panel, lang) {
     </div>`;
 
   if (_mpState.ossLoading && !_mpState.ossLoaded) {
-    body.innerHTML = hero + `
-      <div class="marketplace-detail-loading">
-        <div class="marketplace-upload-spinner"></div>
-        <div class="marketplace-detail-loading-text">${escapeHtml(t('marketplace.list_loading'))}</div>
-      </div>`;
+    body.innerHTML = hero + _mpListLoadingHtml();
     return;
   }
-  if (_mpState.ossError) {
-    body.innerHTML = hero + `<div class="empty">${escapeHtml(t('marketplace.load_failed'))}: ${escapeHtml(_mpState.ossError)}</div>`;
+  if (_mpState.ossLoadFailed) {
+    body.innerHTML = hero + `<div class="empty">${escapeHtml(t('marketplace.load_failed'))}</div>`;
     return;
   }
 
@@ -1330,7 +1309,8 @@ function _mpRenderOss(panel, lang) {
   ].join('');
 
   const installed = _mpState.ossInstalled instanceof Set ? _mpState.ossInstalled : new Set();
-  const items = _mpState.ossProjects || [];
+  const loading = _mpState.ossLoading;
+  const items = loading && _mpState.ossLoadKey !== _mpOssLoadKey() ? [] : _mpState.ossProjects;
   const grid = items.length
     ? `<div class="marketplace-grid mp-oss-grid">${items.map((p) => _mpOssCardHtml(
       p,
@@ -1338,7 +1318,7 @@ function _mpRenderOss(panel, lang) {
       lang,
       (typeof isOssProjectInstalled === 'function') ? isOssProjectInstalled(p, installed) : installed.has(p.id),
     )).join('')}</div>`
-    : `<div class="empty">${escapeHtml(t('marketplace.empty'))}</div>`;
+    : loading ? _mpListLoadingHtml() : `<div class="empty">${escapeHtml(t('marketplace.empty'))}</div>`;
 
   body.innerHTML = hero + `<div class="mp-oss-chips">${chips}</div>` + grid;
 

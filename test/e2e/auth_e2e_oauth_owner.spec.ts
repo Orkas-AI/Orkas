@@ -7,6 +7,9 @@ test('refuses a foreign encrypted store through IPC and recovers only the select
     await require(`${app.getAppPath()}/test/e2e/fixtures/oauth-owner-main.cjs`)(app.getAppPath());
   });
   try {
+    // Fixture account activation can queue a renderer model refresh. Settle it
+    // against the valid store before injecting the fault for listProviders.
+    await app.page!.evaluate(async () => { await (window as any).refreshModelGuard(); });
     await app.electronApp!.evaluate(({ app }) => {
       const require = (process as any).mainModule.require;
       const paths = require(`${app.getAppPath()}/src/main/paths`);
@@ -18,8 +21,10 @@ test('refuses a foreign encrypted store through IPC and recovers only the select
       c.fs.writeFileSync(c.accountFile, JSON.stringify({ user_id: c.other }));
       c.fs.writeFileSync(c.files[0], c.before[1]);
     });
+    const denialCheckpoint = app.rendererDiagnosticCheckpoint();
     const refused = await app.invoke<any>('auth.listProviders');
-    expect(refused.providers.flatMap((provider: any) => provider.profiles)).toEqual([]);
+    expect(refused).toMatchObject({ ok: false, code: 'MODEL_CONFIG_READ_FAILED' });
+    expect(refused.providers).toBeUndefined();
     expect(await app.electronApp!.evaluate(() => {
       const c = (globalThis as any).__oauthOwnerControl;
       return {
@@ -41,6 +46,7 @@ test('refuses a foreign encrypted store through IPC and recovers only the select
       const c = (globalThis as any).__oauthOwnerControl;
       return c.files.map((file: string, index: number) => c.fs.readFileSync(file).equals(c.before[index]));
     })).toEqual([true, true]);
+    await app.acknowledgeInvokeFailures('auth.listProviders', 1, denialCheckpoint);
   } finally {
     await app.electronApp!.evaluate(() => {
       const c = (globalThis as any).__oauthOwnerControl;

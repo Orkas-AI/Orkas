@@ -52,8 +52,8 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       let good: Record<string, unknown> = { files };
       let bad: Record<string, unknown> = { ...good, artifact_id: 'invented-new-app' };
       if (scenario === 'local-preview') {
-        good = { path: 'index.html' };
-        bad = { ...good, artifact_id: '' };
+        good = { path: 'index.html', artifact_id: '' };
+        bad = { ...good, artifact_id: 'other-app' };
       } else if (scenario === 'app-preview') {
         const artifacts = await import('../../../src/main/features/chat_artifacts');
         const saved = await artifacts.createArtifact(uid, cid, 'builder', { files });
@@ -61,7 +61,7 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
         const entry = artifacts.resolveArtifactFilePath(uid, cid, saved.artifactId, 'index.html');
         if (!entry.ok) throw new Error('Could not resolve preview fixture');
         expectedEntry = entry.absPath;
-        good = { artifact_id: saved.artifactId };
+        good = { artifact_id: saved.artifactId, path: null };
         bad = { ...good, path: 'index.html' };
       }
       const beforePreview = fs.readFileSync(expectedEntry);
@@ -136,6 +136,8 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       expect(declared.strict).not.toBe(true);
       expect(declared.parameters.required).toEqual(isPreview ? [] : ['files']);
       if (isPreview) {
+        expect(declared.parameters.properties.path.type).toEqual(['string', 'null']);
+        expect(declared.parameters.properties.artifact_id.type).toEqual(['string', 'null']);
         expect(declared.parameters.properties.path.description).toMatch(/omit artifact_id/i);
         expect(declared.parameters.properties.artifact_id.description).toMatch(/omit path/i);
         expect(render).toHaveBeenCalledOnce();

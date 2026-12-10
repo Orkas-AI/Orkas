@@ -2236,6 +2236,10 @@
   ],
   "unsupported": [
     {
+      "capability": "regionQuestions",
+      "reason": "Host-only: document-region drafts, source-conversation batches, execution receipts and reference highlights belong to trusted desktop chrome. Applications receive no document, conversation, filesystem or retry authority."
+    },
+    {
       "capability": "browser",
       "reason": "Host-only: task browser control, native file selection and site consent require a live conversation and its user-owned Chromium profile."
     },

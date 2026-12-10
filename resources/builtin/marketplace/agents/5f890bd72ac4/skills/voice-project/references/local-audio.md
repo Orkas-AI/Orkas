@@ -2,7 +2,7 @@
 
 For video audio extraction, format conversion, export specifications or background music ducking, read [media-delivery.md](media-delivery.md).
 
-For timed overlays or supplied-music transitions, read [timeline-mixing.md](timeline-mixing.md). For word-time transcription or selecting transcript units to cut, read [word-editing.md](word-editing.md); those timings are estimates, not forced alignment.
+For a single supplied background track spanning the complete assembled audio, prefer the project-level `music` field in [project-format.md](project-format.md). For explicitly timed overlays, partial music coverage or transitions, use `tracks` in [timeline-mixing.md](timeline-mixing.md). For word-time transcription or selecting transcript units to cut, read [word-editing.md](word-editing.md); those timings are estimates, not forced alignment.
 
 For transcription, copy the recording into the project and call `transcribe` with `input_path` and an explicit language when known. It runs the bundled Whisper model and returns TXT, SRT and JSON with segment timestamps. Retain the raw recognized wording; requested corrections should be a separate edited transcript. No automatic speaker identification or exact forced alignment is promised. An empty transcript is an observed result, not proof that the source contains no speech.
 

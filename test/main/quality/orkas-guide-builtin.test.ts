@@ -49,6 +49,14 @@ function combinedGuide(): string {
     ].join('\n');
 }
 describe('Orkas Guide builtin contract', () => {
+  it('documents the local version and bounded retention for historical region questions', () => {
+    const input = read(path.join(skillDir, 'references', 'file-inputs.md'));
+    expect(input).toContain('Sending locks a local copy of the selected file version');
+    expect(input).toContain('Deleting the task removes its copies');
+    expect(input).toContain('2 GiB and 256 versions per account');
+    expect(input).toContain('Older batches can be protected only while their matching original is still available');
+  });
+
     it('routes feature selection to the overview and distinguishes work tracking from scheduled execution', () => {
         const skill = read(path.join(skillDir, 'SKILL.md'));
         const overviewRoute = skill.split('\n').find((line) => line.startsWith('|') && line.includes('(references/getting-started.md)'));
@@ -59,9 +67,14 @@ describe('Orkas Guide builtin contract', () => {
         for (const feature of ['Task / conversation', 'Project', ...projectTabs, 'To-do', 'Auto', 'Agent', 'Skill', 'Connector', 'Library', 'Memory', 'App', 'Model', 'Workspace']) {
             expect(overview.includes(`| **${feature}** |`), feature).toBe(true);
         }
-        expect(overview).toMatch(/\| \*\*Goal\*\* \|[^\n]+\| The tab is off by default\./);
+        expect(overview).toMatch(/\| \*\*Goal\*\* \|[^\n]+\| Open Goal in the Project's Context card\./);
         const projectGuide = read(path.join(referenceDir, 'projects-and-automation.md'));
-        expect(projectGuide).toContain('The **Goal** tab is off by default.');
+        expect(projectGuide).toContain("In the Project's **Goal** tab");
+        expect(projectGuide).toContain(`**${labels['new_chat.home.tab_activity']}** on **New task**`);
+        expect(projectGuide).toContain(`starts on **${labels['new_chat.home.tab_home']}**`);
+        expect(projectGuide).toContain(`choose **${labels['project.todo.title']}** or **${labels['sidebar.connectors']}** to open the corresponding page`);
+        expect(projectGuide).toContain("Open a Project's **What's new** tab for that Project");
+        expect(projectGuide).toContain('**No updates yet**');
         expect(projectGuide.includes('does not calculate business-metric progress')).toBe(true);
         expect(projectGuide.includes('Completing to-dos measures work progress')).toBe(true);
         expect(projectGuide.includes('auto-advance is separate from scheduled Automation')).toBe(true);
@@ -108,8 +121,8 @@ describe('Orkas Guide builtin contract', () => {
     it('explains shared Project privacy, local saves and departure recovery', () => {
         const guide = read(path.join(referenceDir, 'projects-and-automation.md'));
         for (const fact of ['**Members > Invite members**', '**Start sharing and create link**',
-            '**Tasks** and **Automation** remain private', 'External CLI Agents remain private',
-            'Saved does not mean other members have received', 'turning off personal sync does not stop collaboration',
+            '**Tasks** are private by default', '**Automation** remains private', 'External CLI Agents remain private',
+            'Saved does not mean other members have received', 'Project collaboration continues when personal cloud sync is off',
             '**Refresh**', '**Project conflicts**',
             'only processes to-dos assigned to the current user', 'to-dos not assigned to you removed',
             'Project automations are paused', 'separate shared Project', '**Cancel** discards them']) {
@@ -142,9 +155,9 @@ describe('Orkas Guide builtin contract', () => {
     it('explains app permission, cost, data continuity and recovery in the in-app guide', () => {
         const apps = read(path.join(referenceDir, 'library-search-and-apps.md'));
         for (const fact of ['cannot edit the original', 'new filename', 'Model generation can incur charges',
-            'does not ask for separate app consent', 'existing tool permissions', '**Allow for this use**',
-            'Closing and reopening requires a new approval', 'other apps do not share it',
-            '**Trusted** runs available actions without confirmation', 'Prohibited actions', 'Cloud storage syncs', 'not moved automatically', 'independent', 'configure', 'close and reopen',
+            'does not ask for separate app consent', 'Connector actions follow your operation permissions', '**Allow for this use**',
+            'If the app closes, approval is requested again when needed', 'Other apps need their own approval',
+            'still ask in **Trusted** mode', 'Prohibited actions', 'Cloud storage syncs', 'not moved automatically', 'independent', 'configure', 'close and reopen',
             'older apps do not gain', 'standalone HTML export'])
             expect(apps).toContain(fact);
         expect(apps).not.toMatch(/window\.orkasApp|orkas-app\.json|__orkas\/sdk/);
@@ -271,7 +284,7 @@ describe('Orkas Guide builtin contract', () => {
         expect(settingsGuide).toContain(`**${pickerEn['new_chat.model_picker.group_official']}**`);
         expect(settingsGuide).toContain(`**${pickerEn['new_chat.model_picker.group_custom']}**`);
         expect(settingsGuide).toContain('Do not compare membership tiers');
-        expect(settingsGuide).toContain('permission, confirmation, or interactive-input gates');
+        expect(settingsGuide).toContain('a request for input or approval');
         expect(settingsGuide).toContain('Offer a provider API key only when the user asks for one');
         expect(settingsGuide).toContain('Do not present adding a key as a way to stop using credits');
         expect(settingsGuide).not.toMatch(/\b(?:Free|Lite|Pro|Max)\b/);
@@ -304,7 +317,7 @@ describe('Orkas Guide builtin contract', () => {
         expect(resourceGuide).toContain('**From folder**');
         expect(resourceGuide).toContain('does not provide a general Agent JSON import screen');
         expect(resourceGuide).toContain('**Connectors > Add MCP server**');
-        expect(resourceGuide).toContain('Claude Code, Codex, OpenClaw, OpenCode, Hermes, Kimi Code, DeepSeek Harness, TraeCode, ZCode, GitHub Copilot, Cursor, and Antigravity');
+        expect(resourceGuide).toContain('**Connect an agent** shows which tools this device can connect');
         expect(resourceGuide).toContain('For CLIs with selectable permissions, the default is **Use CLI default**');
         expect(resourceGuide).toContain('the CLI action or selected path');
         expect(resourceGuide).toContain('asks for your decision');

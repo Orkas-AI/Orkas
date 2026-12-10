@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 describe('local_access_policy', () => {
-  it('recognizes actual public keys and empty templates, retaining secret, write and custom-policy boundaries', async () => {
+  it('recognizes actual public keys and dotenv templates, retaining secret, write and custom-policy boundaries', async () => {
     const policy = await import('../../../src/main/features/local_access_policy');
     const config = await import('../../../src/main/features/client_config');
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -40,8 +40,22 @@ describe('local_access_policy', () => {
     expect(policy.sensitivePathReasons(key)).toEqual([]);
     expect(policy.sensitivePathReasons(template)).toEqual([]);
     expect(policy.sensitivePathReasons(key, 'write')).toEqual(['sensitive_path']);
-    fs.writeFileSync(template, 'API_TOKEN=real-credential\n');
+    // Requester decision 2026-12-05: a dotenv template is public by its
+    // conventional name, whatever values it holds. Writing one, or reading a
+    // link or a second name of another file, keeps the credential decision.
+    fs.writeFileSync(template, 'API_TOKEN=real-credential\nPORT=3000\n');
+    expect(policy.sensitivePathReasons(template)).toEqual([]);
+    expect(policy.sensitivePathReasons(template, 'write')).toEqual(['sensitive_path']);
+    const secret = path.join(tmpDir, '.env');
+    fs.writeFileSync(secret, 'API_TOKEN=real-credential\n');
+    for (const name of ['.env.sample', '.env.template']) {
+      fs.symlinkSync(secret, path.join(tmpDir, name));
+      expect(policy.sensitivePathReasons(path.join(tmpDir, name))).toEqual(['sensitive_path']);
+    }
+    fs.rmSync(template);
+    fs.linkSync(secret, template);
     expect(policy.sensitivePathReasons(template)).toEqual(['sensitive_path']);
+    expect(policy.sensitivePathReasons(path.join(tmpDir, '.env.example.bak'))).toEqual(['sensitive_path']);
     fs.appendFileSync(key, privateKey.export({ type: 'pkcs8', format: 'pem' }));
     expect(policy.sensitivePathReasons(key)).toEqual(['sensitive_path']);
     fs.writeFileSync(key, publicKey.export({ type: 'spki', format: 'pem' }));

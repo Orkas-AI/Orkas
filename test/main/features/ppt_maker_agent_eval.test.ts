@@ -27,6 +27,10 @@ const resourceAgentPath = path.resolve(
   'agent.json',
 );
 
+function readSharedPptSkill(): string {
+  return fs.readFileSync(path.resolve(agentDir, '../../skills/f283632103ba/SKILL.md'), 'utf8');
+}
+
 function readSkill(name: string): string {
   return fs.readFileSync(path.join(agentDir, 'skills', name, 'SKILL.md'), 'utf8');
 }
@@ -163,7 +167,7 @@ describe('PptMaker built-in agent evaluation', () => {
       standards: string[];
     };
     const craft = readSkill('ppt-craft');
-    const combined = [agent.workflow, agent.standards.join('\n'), craft, readSkill('ppt-review')].join('\n');
+    const combined = [agent.workflow, agent.standards.join('\n'), craft, readSkill('ppt-review'), readSharedPptSkill()].join('\n');
 
     for (const tool of [
       'create_pptx',
@@ -198,6 +202,54 @@ describe('PptMaker built-in agent evaluation', () => {
     expect(craft).toMatch(/does not establish SmartArt, animation sequences, speaker notes, or master\/layout authoring/i);
     expect(craft).toContain('supports native text, shapes, pictures, charts, tables');
     expect(craft).toContain('speaker notes');
+  });
+
+  // 2026-12-05 baseline: both revision rounds named a new output and left two
+  // decks; ppt-craft quoted the mixed-source case's file and wording.
+  it('revises its own deck in place and keeps the source-attribution example neutral', () => {
+    const craft = readSkill('ppt-craft');
+    const shared = readSharedPptSkill();
+    expect(shared).toMatch(/current deck confirmed by this conversation's prior artifact\s+path/);
+    expect(shared).toMatch(/omit `output_path`: the tool edits\s+it in place so one current deck remains/);
+    expect(shared).toMatch(/supplied source or uncertain\s+origin, let the tool create a separate validated working copy/);
+    expect(shared).toMatch(/save as or preserve the previous version, request a separate copy even for\s+a conversation-produced deck/);
+    expect(craft).toContain('Follow the shared `office-ppt` contract for choosing the source path and `output_path`');
+    expect(craft).not.toContain('omit `output_path`');
+    expect(craft).toContain('“数据来源：2025 年销售台账” earns its place');
+    expect(craft).toContain('“only facts from the supplied material”');
+    expect(craft).not.toContain('metrics.csv');
+    expect(craft).not.toContain('these two files');
+  });
+
+  // 2026-12-05 retest (requester decision): asked to restyle an existing deck
+  // after a template deck, round 2 reported a master/layout boundary although
+  // supported theme, background and shape edits on a working copy suffice. A
+  // first sentence without the operations changed nothing in three runs (two
+  // recolored titles only, one still reported the boundary), so it names them.
+  // 2026-12-06 (requester decision): with that sentence two of three runs sent
+  // the theme.color.*/theme.font.* names office_read reports, OfficeCLI refused
+  // them and the runs dropped the theme; the third left out the East Asian
+  // fonts. The sentence now names the accepted fields.
+  it('restyles an existing deck after another deck on its working copy', () => {
+    const craft = readSkill('ppt-craft');
+    expect(craft).toContain("- `existing-deck`: follow the source-preserving edit path below. To restyle it after another deck, "
+      + "edit its working copy: `set` `/theme` with the other deck's theme fonts and colors under the create_pptx `theme` names "
+      + '(`headingFont`, `bodyFont`, their `.ea` East Asian fonts, `dk1`, `lt1`, `dk2`, `lt2`, `accent1`-`accent6`), '
+      + 'not the `theme.font.*`/`theme.color.*` names `office_read` reports;');
+    const restyle = craft.split('**Explicit template restyle of an existing content deck**')[1]?.split('Preserve masters, layouts')[0];
+    expect(restyle).toBeTruthy();
+    expect(restyle).toMatch(/theme change alone does not override directly formatted text/i);
+    expect(restyle).toMatch(/not ordinary content edits/i);
+    expect(restyle).toMatch(/title\/body style.*furniture/i);
+    expect(restyle).toMatch(/empty-text child.*format\.fill.*textbox/i);
+    expect(restyle).toMatch(/conflicting text.*color.*font.*font\.ea.*exact returned paths/i);
+    expect(restyle).toMatch(/missing visible role decorations in the same edit batch/i);
+    expect(restyle).toMatch(/reuse existing matching objects, adding each missing object once/i);
+    expect(restyle).toMatch(/Before publication.*output slide paths.*not just.*text.*decoration fill\/bounds and typography/i);
+    expect(restyle).toMatch(/keep original content, charts, pictures and notes intact/i);
+    expect(craft).not.toContain('(the create_pptx `theme` fields)');
+    // Strict template fidelity that needs master/layout authoring still reports the boundary.
+    expect(craft).toContain('If strict template fidelity requires unsupported master/layout or duplication operations, report that boundary');
   });
 
   it('supports reference-led and autonomous visual design without rigid aesthetic quotas', () => {
@@ -280,6 +332,43 @@ describe('PptMaker built-in agent evaluation', () => {
     expect(combined).not.toContain('deck-wide visual average must be at least `4.0`');
   });
 
+  it('checks key source evidence alongside requested roles without prescribing the layout', () => {
+    const outline = readSkill('ppt-planner').split('## 4. Narrative outline')[1].split('## 5. Slide storyboard')[0];
+    expect(outline).toMatch(/coverage checklist[^.]*key source facts[^.]*core conclusions/i);
+    expect(outline).toContain('map each requested role to at least one slide');
+    expect(outline).toMatch(/choose how to present (?:the )?source facts[^.]*communication job[^.]*not[^.]*every source fact/i);
+    expect(outline).toMatch(/coverage checklist again[^.]*checks?[^.]*required roles[^.]*supporting facts/i);
+    expect(outline).toContain('Do not add a filler slide merely to reach the requested count');
+  });
+
+  it('presents the complete planning decision in ordinary language without exposing the working record format', () => {
+    const planner = readSkill('ppt-planner');
+    const visibleContract = planner.split('## 8. Planning-only visible output contract')[1].split('## Planning handoff')[0];
+    // The outline and explicit approval storyboard both use this contract.
+    // Keep detailed construction decisions, but do not turn internal fields into a visible checklist.
+    expect(visibleContract).toMatch(/keep (?:the )?complete internal planning records/i);
+    expect(visibleContract).toMatch(/combine[^.]*ordinary presentation language/i);
+    expect(visibleContract).toMatch(/not[^.]*internal field (?:names|labels)/i);
+    expect(visibleContract).toMatch(/every slide[^.]*takeaway[^.]*content[^.]*visual/i);
+    expect(visibleContract).toMatch(/check[^.]*required information[^.]*not[^.]*field (?:names|headings)/i);
+    expect(visibleContract).toContain('exact working palette');
+    expect(visibleContract).toContain('reference reuse boundary');
+    expect(visibleContract).toContain('信息与图表映射');
+    expect(visibleContract).toContain('category/series mapping');
+    expect(visibleContract).toContain('explicitly labeled draft copy');
+  });
+
+  it('keeps explicit picture treatment ahead of the smallest repair', () => {
+    const review = readSkill('ppt-review');
+    const repair = review.split('## Findings and repair')[1].split('## Delivery gate')[0];
+    expect(repair).toMatch(/smallest edit that fulfills the user's explicit requirements/i);
+    expect(repair).toMatch(/crop when requested[^.]*resizing the frame alone is not a crop/i);
+    expect(repair).toMatch(/if the user requests the whole image[^.]*fit the frame without cropping/i);
+    expect(repair).toMatch(/otherwise[^.]*layout/i);
+    expect(repair).toContain('Consolidate all known defects into one edit batch where possible');
+    expect(repair).toContain('rerendering only affected slides');
+  });
+
   it('requires current structural and visual evidence across content, design, and coherence', () => {
     const agent = JSON.parse(fs.readFileSync(path.join(agentDir, 'agent.json'), 'utf8')) as {
       workflow: string;
@@ -358,5 +447,29 @@ describe('PptMaker built-in agent evaluation', () => {
     expect(edit).toContain('ppt-craft');
     expect(edit).toContain('ppt-review');
     expect(edit).not.toContain('ppt-planner');
+    expect(edit).toMatch(/precisely identified, slide-local text-only replacement/i);
+    expect(edit).toMatch(/preserves layout, formatting and shared elements/i);
+    expect(edit).toMatch(/read craft and review only if the scope or review findings require them/i);
+    expect(edit).toMatch(/Global replacements, layout changes, shared elements and uncertain scope retain the normal EDIT sequence/i);
+    const shared = fs.readFileSync(path.join(process.cwd(), 'resources', 'builtin', 'marketplace', 'skills', 'f283632103ba', 'SKILL.md'), 'utf8');
+    expect(shared).toMatch(/owning route explicitly permits a targeted slide-local text-only edit/i);
+    expect(shared).toMatch(/render just the affected pages of the final deck/i);
+    expect(shared).toMatch(/verify the exact replacement by readback/);
+    expect(shared).toMatch(/overflow, clipping or overlap/i);
+    expect(shared).toMatch(/review reveals layout impact, follow the normal edit review sequence/i);
+    expect(shared).toContain('Use `publish_outputs` only for the final deck with the reviewed `artifact_revision`');
+    expect(agent.standards.join('\n')).toContain('route-required rendered review');
+  });
+
+  it('consults the shared preservation boundary before declining strict feature authoring', () => {
+    const router = readSkill('ppt-router');
+    const create = router.split('Populate `next_skills` progressively:')[1].split('\n').find(line => line.startsWith('- `CREATE`:'))!;
+    expect(create).toMatch(/strict feature authoring is blocked, still read `office-ppt` for its preservation boundary before reporting supported options/i);
+    expect(create).toMatch(/do not advance to planning or construction merely to produce an alternative/i);
+    const shared = fs.readFileSync(path.join(process.cwd(), 'resources', 'builtin', 'marketplace', 'skills', 'f283632103ba', 'SKILL.md'), 'utf8');
+    expect(shared).toMatch(/authoring or duplicating a requested feature is unsupported, distinguish that from preserving existing features/i);
+    expect(shared).toMatch(/inspect the named source read-only.*supported content edits in a separate copy/i);
+    expect(shared).toMatch(/obtain the user's direction before changing the requested scope or delivering an approximation/i);
+    expect(shared).toMatch(/Do not promise exact preservation without evidence or modify the source/i);
   });
 });

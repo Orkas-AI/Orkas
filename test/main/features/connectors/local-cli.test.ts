@@ -1167,6 +1167,42 @@ describe('official local CLI connector runtime', () => {
     expect(fs.existsSync(path.dirname(runtimeDir))).toBe(true);
   });
 
+  it('keeps an authorized previous Xero installation usable when the upgrade fails', async () => {
+    const entry = findCatalogEntry('xero')!;
+    const previous = { ...entry, local_cli: { ...entry.local_cli!, package_version: '0.0.7',
+      package_integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==' } };
+    const uid = 'xero-pin-upgrade';
+    const directory = seedInstalled(uid, previous);
+    const marker = path.join(directory, '.orkas-cli-integrity.json');
+    const credentials = path.join(directory, 'existing-authorization.fixture');
+    fs.writeFileSync(credentials, 'existing-account');
+    const oldMarker = fs.readFileSync(marker, 'utf8');
+    try {
+      expect(localCliTransport(uid, entry)).toMatchObject({ env: {
+        ORKAS_LOCAL_CLI_PACKAGE: '@xeroapi/xero-command-line@0.0.7',
+        ORKAS_LOCAL_CLI_PROFILE: localCliProfileName(uid, 'xero'),
+      } });
+      await expect(installLocalCli(uid, entry, { runHelper: vi.fn(async () => ({ exitCode: 1, stderr: '' })) }))
+        .rejects.toThrow(/local_cli_install/);
+      expect(fs.readFileSync(marker, 'utf8')).toBe(oldMarker);
+      expect(localCliTransport(uid, entry)).toMatchObject({ env: {
+        ORKAS_LOCAL_CLI_PACKAGE: '@xeroapi/xero-command-line@0.0.7',
+      } });
+      const update = vi.fn(async () => {
+        seedInstalled(uid, entry);
+        return { exitCode: 0, stderr: '' };
+      });
+      await expect(installLocalCli(uid, entry, { runHelper: update })).resolves.toMatchObject({ installed: true });
+      expect(localCliTransport(uid, entry)).toMatchObject({ env: {
+        ORKAS_LOCAL_CLI_PACKAGE: '@xeroapi/xero-command-line@0.0.8',
+        ORKAS_LOCAL_CLI_PROFILE: localCliProfileName(uid, 'xero'),
+      } });
+      expect(fs.readFileSync(credentials, 'utf8')).toBe('existing-account');
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('removes only the deterministic Xero profile after official logout', async () => {
     const entry = findCatalogEntry('xero');
     expect(entry).toBeTruthy();
@@ -1181,7 +1217,7 @@ describe('official local CLI connector runtime', () => {
       '/opt/orkas/runtime/lib/node_modules/npm/bin/npx-cli.js',
       '--offline',
       '-y',
-      '@xeroapi/xero-command-line@0.0.7',
+      '@xeroapi/xero-command-line@0.0.8',
     ];
     const profile = localCliProfileName('account-a', 'xero');
     expect(mockedSpawn).toHaveBeenNthCalledWith(

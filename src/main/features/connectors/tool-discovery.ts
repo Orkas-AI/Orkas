@@ -17,6 +17,7 @@ export interface DiscoveredTool {
   name: string;
   description: string;
   input_schema?: Record<string, unknown>;
+  max_batch_size?: number;
   argument_names?: string[];
 }
 export interface DiscoveryResult {
@@ -92,9 +93,16 @@ function searchText(id: string, connectorName: string, tool: ToolSchema): string
   return [identifiers, identifierWords(identifiers),
     tool.description, catalog?.description_en, catalog?.description_zh].filter(Boolean).join(' ');
 }
+export function connectorActionBatchLimit(tool: ToolSchema): number | undefined {
+  const limit = tool.orkas_action_policy?.max_batch_size;
+  return typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? limit : undefined;
+}
+
 function action(id: string, tool: ToolSchema, full: boolean): DiscoveredTool {
+  const limit = full ? connectorActionBatchLimit(tool) : undefined;
   return { connector_id: id, name: tool.name,
     description: full ? tool.description : tool.description.replace(/\s+/g, ' ').slice(0, 220),
+    ...(limit === undefined ? {} : { max_batch_size: limit }),
     ...(full ? { input_schema: tool.input_schema } : { argument_names: fields(tool).slice(0, 12) }) };
 }
 function renderedActionBytes(value: DiscoveredTool): number {

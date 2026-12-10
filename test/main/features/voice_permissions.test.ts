@@ -16,12 +16,13 @@ describe('native composer microphone boundary', () => {
     }
     visit(tree);
     const handlers: Record<string, Function> = {};
-    const main = {}, foreign = {};
+    const main = {}, preview = {}, foreign = {};
     vm.runInNewContext(ts.transpileModule(statements.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, {
       session: { defaultSession: {
         setPermissionCheckHandler: (fn: Function) => { handlers.check = fn; },
         setPermissionRequestHandler: (fn: Function) => { handlers.request = fn; },
       } }, BrowserWindow: { fromWebContents: (wc: unknown) => wc }, mainWindows: new Set([main]),
+      isPreviewContents: (wc: unknown) => wc === preview,
     });
     expect(handlers.check).toBeTypeOf('function');
     for (const [window, isMainFrame, mediaType, allowed] of [
@@ -31,6 +32,17 @@ describe('native composer microphone boundary', () => {
       expect(handlers.check(window, 'media', '', { isMainFrame, mediaType })).toBe(allowed);
       let result;
       handlers.request(window, 'media', (value: boolean) => { result = value; }, { isMainFrame, mediaTypes: [mediaType] });
+      expect(result).toBe(allowed);
+    }
+    for (const [permission, isMainFrame, allowed] of [
+      ['clipboard-sanitized-write', true, true],
+      ['clipboard-sanitized-write', false, false],
+      ['clipboard-read', true, false],
+      ['media', true, false],
+    ] as const) {
+      expect(handlers.check(preview, permission, '', { isMainFrame, mediaType: 'audio' })).toBe(allowed);
+      let result;
+      handlers.request(preview, permission, (value: boolean) => { result = value; }, { isMainFrame, mediaTypes: ['audio'] });
       expect(result).toBe(allowed);
     }
   });
@@ -68,7 +80,8 @@ describe('voice IPC ownership across compatible channel names', () => {
       isTrustedIpcSender: (sender: unknown) => sender === main || sender === preview,
       previewWindows: { isPreviewContents: (sender: unknown) => sender === preview },
       parseInvokeEnvelope: (request: unknown) => request,
-      resolveContext: async () => ({}), log: { warn() {} },
+      resolveContext: async () => ({ userId: 'local-user' }),
+      isPrivateAppConversationPayload: async () => false, log: { warn() {} },
     };
     vm.runInNewContext(ts.transpileModule(`const invokeHandlers = {${routes.join(',')}};\n${register}`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 },

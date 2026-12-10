@@ -1,11 +1,14 @@
 /** Evaluator-only facts at the provider boundary. Values/refs remain transient;
  * reports contain booleans, closed schema enums and request ordinals only. */
 import { toolInputDiagnostic } from '../../../src/core-agent/src/providers/tool-input-diagnostics';
+import { elementsOf } from './observed-elements';
 
 type Tool = { name: string; inputSchema?: { properties?: Record<string, { enum?: unknown[] }> } };
 type Call = { id: string; name: string; input: Record<string, unknown> };
 const browserTool = (name: string) => name === 'inner_browser' || name === 'connector_setup';
 const present = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+
+const MAX_RECEIPT_REFS = 400;
 
 export function browserArgumentContext(tools: readonly Tool[]) {
   const pages = new Map<string, Set<string>>();
@@ -17,9 +20,11 @@ export function browserArgumentContext(tools: readonly Tool[]) {
       if (!name || !browserTool(name) || failed || receipt?.ok !== true || !present(receipt.page_id)) return;
       // These are the existing host's observation bounds, not new actor quotas.
       if (receipt.page_id.length > 64 || (pages.size >= 128 && !pages.has(receipt.page_id))) { complete = false; return; }
-      if (Array.isArray(receipt.elements) && receipt.elements.length > 80) complete = false;
-      const refs = Array.isArray(receipt.elements) ? receipt.elements.slice(0, 80)
-        .map((element: any) => element?.ref).filter((ref: unknown) => present(ref) && ref.length <= 16) : [];
+      // Refs are written in the observation text. Keep a bounded set; a page
+      // with more controls than that is incomplete evidence, not a smaller page.
+      const shown = elementsOf(receipt);
+      if (shown.length > MAX_RECEIPT_REFS) complete = false;
+      const refs = shown.slice(0, MAX_RECEIPT_REFS).map(element => element.ref).filter(ref => present(ref) && ref.length <= 16);
       if (pages.get(receipt.page_id)?.size) pagesWithRefs--;
       const pageRefs = new Set<string>(refs);
       pages.set(receipt.page_id, pageRefs);

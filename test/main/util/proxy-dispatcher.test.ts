@@ -717,6 +717,12 @@ describe('util/proxy-dispatcher per-request system routing', () => {
       expect(sentHeaders.get(intermediate)?.get('authorization')).toBe('Bearer fixture');
       expect(sentHeaders.get(final)).toEqual(new Map([['accept', 'image/png']]));
       expect(addressPolicy).not.toHaveBeenCalled();
+      await expect(downloadBinaryWithProxyPolicy(final, {
+        label: 'anonymous metadata', credentials: 'omit', redirect: 'error', retries: 0,
+        headers: { Accept: 'application/json' },
+      })).resolves.toMatchObject({ body: Buffer.from('fixture') });
+      expect(requestOptions.at(-1)).toMatchObject({ url: final, redirect: 'error', credentials: 'omit' });
+      expect(sentHeaders.get(final)).toEqual(new Map([['accept', 'application/json']]));
     } finally {
       vi.doUnmock('electron');
     }
@@ -904,6 +910,18 @@ describe('util/proxy-dispatcher per-request system routing', () => {
       signal: controller.signal,
     })).rejects.toThrow('cancelled before download');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('omits target credentials and rejects redirects for an anonymous binary read', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    await downloadBinaryWithProxyPolicy('https://registry.npmjs.org/react/latest', {
+      label: 'anonymous metadata', credentials: 'omit', redirect: 'error', retries: 0,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(expect.any(String), {
+      method: 'GET', credentials: 'omit', redirect: 'error',
+    });
   });
 
   it('preserves GET headers, redirect policy, byte cap, and signal across retries', async () => {

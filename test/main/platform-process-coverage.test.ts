@@ -91,6 +91,10 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
     suite: 'test/main/features/connectors/local-cli.test.ts',
     evidence: 'removeLocalCliAuthorization',
   },
+  'src/main/features/connectors/wps365-runtime.ts': {
+    suite: 'test/main/features/connectors/wps365-native-contract.test.ts',
+    evidence: 'wps365ApplicationBound',
+  },
   'src/main/features/generation_reference_assets.ts': {
     suite: 'test/main/features/generation_reference_assets.test.ts',
     evidence: 'runReferenceFfmpegForTest',
@@ -98,6 +102,11 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
   'src/main/features/local_agents/backends/base.ts': {
     suite: 'test/main/features/local_agents/base.test.ts',
     evidence: 'killProcessTree',
+  },
+  'src/main/features/local_agents/backends/codex-computer-use.ts': {
+    platforms: ['darwin'],
+    suite: 'test/main/features/local_agents/codex_computer_use.test.ts',
+    evidence: 'notifyCodexComputerUseTurnEnded',
   },
   'src/main/features/local_agents/upgrade.ts': {
     suite: 'test/main/features/local_agents/upgrade.test.ts',
@@ -110,6 +119,10 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
   'src/main/features/notification_permissions.ts': {
     suite: 'test/main/features/notification_permissions.test.ts',
     evidence: 'windowsNotificationPermissionProbe',
+  },
+  'src/main/features/group_chat/region-question-document.ts': {
+    suite: 'test/main/features/group_chat/region-question-document.test.ts',
+    evidence: 'renderRegionPdfPage',
   },
   'src/main/features/office/office_engine.ts': {
     suite: 'test/main/features/office/office_engine.test.ts',

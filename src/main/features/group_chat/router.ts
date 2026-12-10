@@ -411,6 +411,9 @@ export interface ChatFormPayload {
   plan_step_index?: number;
   fields: ChatFormField[];
   submitted: boolean;
+  /** The answer is saved locally and is still eligible for delivery. */
+  submission_pending?: true;
+  submission_message_id?: string;
   values?: Record<string, unknown>;
   submitted_at?: string;
 }

@@ -301,3 +301,35 @@ describe('account to-do grouping', () => {
     expect(config.readPreferences()).toEqual(before);
   });
 });
+
+// 2026-11-27 (browser proposal D4): links in a task's messages open in the
+// task browser unless the user picks the default browser.
+describe('chat link browser preference', () => {
+  it('defaults to the Orkas browser, keeps the user\'s choice across reloads and isolates accounts', async () => {
+    let config = await import('../../../src/main/features/config');
+    expect(config.getChatLinkBrowser(TEST_UID)).toBe('orkas');
+    expect(config.setChatLinkBrowser(TEST_UID, 'default')).toBe('default');
+    const before = config.readPreferences();
+    expect(before.chat_link_browser).toBe('default');
+    expect(before._field_updated_at?.chat_link_browser).toBeGreaterThan(0);
+    expect(config.getChatLinkBrowser('other-user')).toBe('orkas');
+    config.setChatLinkBrowser(TEST_UID, 'default');
+    expect(config.readPreferences()).toEqual(before);
+    vi.resetModules();
+    config = await import('../../../src/main/features/config');
+    expect(config.getChatLinkBrowser(TEST_UID)).toBe('default');
+    config.setChatLinkBrowser(TEST_UID, 'orkas');
+    expect(config.getChatLinkBrowser(TEST_UID)).toBe('orkas');
+  });
+
+  it('rejects unsupported writes and reads unknown values as the Orkas browser without rewriting them', async () => {
+    const config = await import('../../../src/main/features/config');
+    config.writePreferences({ chat_link_browser: 'system' as any, language: 'en' });
+    const before = config.readPreferences();
+    expect(config.getChatLinkBrowser(TEST_UID)).toBe('orkas');
+    for (const value of ['system', 'Default', '', undefined, true]) {
+      expect(() => config.setChatLinkBrowser(TEST_UID, value)).toThrow('invalid chat link browser');
+    }
+    expect(config.readPreferences()).toEqual(before);
+  });
+});

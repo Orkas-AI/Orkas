@@ -35,8 +35,11 @@ const MIN_MAX_LIFETIME_MS = USER_ACTION_MIN_REMAINING_MS;
 const HARD_MAX_LIFETIME_MS = 2 * 60 * 60 * 1000;
 const EXITED_SESSION_KEEP_MS = 10 * 60 * 1000;
 const INPUT_MAX_CHARS = 64 * 1024;
+const PANEL_STATE_REPLY_MS = 250;
+const PROMPT_TAIL_CHARS = 1200;
 
 export type InteractiveCliStatus = 'running' | 'exited' | 'error' | 'closed';
+export type InteractiveCliPanelState = 'available' | 'input_unavailable' | 'not_displayed' | 'unknown';
 export type InteractiveCliStream = 'stdout' | 'stderr';
 export type InteractiveCliPromptKind = 'auth_code' | 'secret' | 'confirm' | 'generic';
 /** Host-owned UI capability. Unclassified processes have no interactive presentation. */
@@ -99,10 +102,18 @@ interface Session {
   urls: string[];
   sensitiveInputs: string[];
   promptKind?: InteractiveCliPromptKind;
+  promptOutputOffset: number;
+  panelProbe?: {
+    id: string;
+    pending: Promise<InteractiveCliPanelState>;
+    observed: 'unknown' | 'not_displayed' | 'input_unavailable';
+    finish: (state: InteractiveCliPanelState) => void;
+  };
   sensitiveHint?: boolean;
   lifetimeTimer: NodeJS.Timeout;
   cleanupTimer?: NodeJS.Timeout;
   killTimer?: NodeJS.Timeout;
+  terminationPending?: boolean;
 }
 
 const _sessions = new Map<string, Session>();
@@ -114,6 +125,7 @@ export function _setInteractiveCliBroadcastForTest(fn: ((channel: string, payloa
 
 export function _resetInteractiveCliSessionsForTest(): void {
   for (const s of _sessions.values()) {
+    s.panelProbe?.finish('unknown');
     killInteractiveProcessTree(s.child, 'SIGKILL');
     clearTimers(s);
   }
@@ -181,7 +193,7 @@ function detectUrls(text: string): string[] {
 }
 
 function detectPrompt(text: string): { kind: InteractiveCliPromptKind; sensitive: boolean } | null {
-  const tail = String(text || '').slice(-1200);
+  const tail = String(text || '').slice(-PROMPT_TAIL_CHARS);
   if (!tail.trim()) return null;
   if (
     /\b(?:enter|paste|input|provide|type)\b.{0,60}\b(?:verification|authorization|auth|device)\s+code\b/i.test(tail)
@@ -203,7 +215,7 @@ function detectPrompt(text: string): { kind: InteractiveCliPromptKind; sensitive
   return null;
 }
 
-function broadcast(s: Session, payload: Record<string, unknown>): void {
+function broadcast(s: Session, payload: Record<string, unknown>): boolean {
   const scopedPayload = {
     ...payload,
     ...(s.presentation ? { presentation: s.presentation } : {}),
@@ -212,14 +224,14 @@ function broadcast(s: Session, payload: Record<string, unknown>): void {
   };
   if (_broadcastOverride) {
     _broadcastOverride('interactive-cli:event', scopedPayload);
-    return;
+    return true;
   }
   try {
     // Lazy lookup avoids a static model -> ipc import cycle.
     // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
-    const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
-    ipc.broadcastToRenderer?.('interactive-cli:event', scopedPayload);
-  } catch { /* headless tests / early boot: session still works via tools */ }
+    const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => boolean };
+    return ipc.broadcastToRenderer?.('interactive-cli:event', scopedPayload) === true;
+  } catch { return false; /* headless tests / early boot: session still works via tools */ }
 }
 
 function touch(s: Session): void {
@@ -255,14 +267,19 @@ function appendOutput(s: Session, stream: InteractiveCliStream, raw: Buffer | st
   const text = redactOutput(decoded, s.sensitiveInputs);
   if (!text) return;
   s.output += text;
-  if (s.output.length > OUTPUT_MAX_CHARS) s.output = s.output.slice(-OUTPUT_MAX_CHARS);
+  const overflow = s.output.length - OUTPUT_MAX_CHARS;
+  if (overflow > 0) {
+    s.output = s.output.slice(overflow);
+    s.promptOutputOffset = Math.max(0, s.promptOutputOffset - overflow);
+  }
   let detectedUrl = false;
   for (const url of detectUrls(decoded)) {
     detectedUrl = true;
     if (!s.urls.includes(url)) s.urls.push(url);
     if (s.urls.length > 12) s.urls.shift();
   }
-  const prompt = detectPrompt(decoded) || detectPrompt(s.output);
+  const prompt = detectPrompt(decoded)
+    || detectPrompt(s.output.slice(Math.max(s.promptOutputOffset, s.output.length - PROMPT_TAIL_CHARS)));
   if (prompt) {
     s.promptKind = prompt.kind;
     s.sensitiveHint = prompt.sensitive;
@@ -304,6 +321,7 @@ function clearTimers(s: Session): void {
 }
 
 function scheduleCleanup(s: Session): void {
+  if (s.terminationPending) return;
   if (s.cleanupTimer) clearTimeout(s.cleanupTimer);
   s.cleanupTimer = setTimeout(() => {
     const current = _sessions.get(s.id);
@@ -322,12 +340,12 @@ function finishSession(
 ): void {
   if (s.status !== 'running') return;
   s.status = status;
+  s.panelProbe?.finish('unknown');
   if ('exitCode' in patch) s.exitCode = patch.exitCode;
   if ('signal' in patch) s.signal = patch.signal;
   if (patch.error) s.error = patch.error;
   touch(s);
   clearTimeout(s.lifetimeTimer);
-  if (s.killTimer) clearTimeout(s.killTimer);
   scheduleCleanup(s);
   broadcast(s, {
     type: status,
@@ -341,6 +359,9 @@ function finishSession(
 }
 
 function killSession(s: Session, signal: NodeJS.Signals = 'SIGTERM'): void {
+  // Closing the panel revokes stdin immediately. Keep ownership of the child
+  // and its fallback timer until the subprocess actually closes.
+  s.terminationPending = true;
   killInteractiveProcessTree(s.child, signal);
   if (s.killTimer) clearTimeout(s.killTimer);
   s.killTimer = setTimeout(() => {
@@ -357,6 +378,7 @@ function killInteractiveProcessTree(
     try { killProcessTree(child, signal); } catch { /* best effort */ }
     return;
   }
+  if (child.exitCode != null || child.signalCode != null) return;
   const windowsRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
   try {
     const result = spawnSync(
@@ -369,11 +391,16 @@ function killInteractiveProcessTree(
   try { child.kill(signal); } catch { /* process may already be dead */ }
 }
 
+function findOwnSession(uid: string, id: string): Session | undefined {
+  const session = _sessions.get(id);
+  return session?.uid === String(uid || '') ? session : undefined;
+}
+
 function assertOwnSession(uid: string, sessionId: string): Session {
   const id = String(sessionId || '').trim();
   if (!id) throw new Error('missing session_id');
-  const s = _sessions.get(id);
-  if (!s || s.uid !== String(uid || '')) throw new Error('interactive CLI session not found');
+  const s = findOwnSession(uid, id);
+  if (!s) throw new Error('interactive CLI session not found');
   return s;
 }
 
@@ -446,6 +473,7 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
     updatedAt: now,
     expiresAt: now + maxLifetimeMs,
     output: '',
+    promptOutputOffset: 0,
     urls: [],
     sensitiveInputs: [],
     lifetimeTimer: setTimeout(() => {}, maxLifetimeMs),
@@ -472,7 +500,14 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
     finishSession(session, 'error', { error: err.message });
   });
   child.on('close', (code, signal) => {
-    finishSession(session, session.status === 'running' ? (code === 0 ? 'exited' : 'error') : session.status, {
+    if (session.terminationPending) {
+      session.terminationPending = false;
+      clearTimeout(session.killTimer);
+      session.killTimer = undefined;
+      scheduleCleanup(session);
+      return;
+    }
+    finishSession(session, code === 0 ? 'exited' : 'error', {
       exitCode: code,
       signal: signal ?? null,
     });
@@ -524,11 +559,64 @@ export function readInteractiveCliSession(uid: string, sessionId: string): Inter
   return viewOf(assertOwnSession(uid, sessionId));
 }
 
+export function interactiveCliStartConflict(uid: string, sessionId: string): 'running' | 'closing' | undefined {
+  const session = findOwnSession(uid, sessionId.trim());
+  if (session?.terminationPending) return 'closing';
+  return session?.status === 'running' ? 'running' : undefined;
+}
+
 export function listInteractiveCliSessions(uid: string): InteractiveCliSessionView[] {
   const owner = String(uid || '');
   return Array.from(_sessions.values())
     .filter((s) => s.uid === owner)
     .map(viewOf);
+}
+
+/** Sample the current renderer view. A missed push must never leave a stale
+ * visible state behind after a navigation or reload. */
+export async function readInteractiveCliPanelState(
+  uid: string, cid: string | undefined, sessionId: string,
+): Promise<InteractiveCliPanelState> {
+  const s = _sessions.get(sessionId);
+  if (!s || !cid || s.uid !== uid || s.cid !== cid
+    || s.status !== 'running' || s.presentation !== 'agent_terminal') return 'unknown';
+  if (s.panelProbe) return s.panelProbe.pending;
+
+  const id = crypto.randomUUID();
+  let resolve!: (state: InteractiveCliPanelState) => void;
+  const pending = new Promise<InteractiveCliPanelState>((done) => { resolve = done; });
+  const timer = setTimeout(() => {
+    const probe = s.panelProbe;
+    if (probe) probe.finish(probe.observed);
+  }, PANEL_STATE_REPLY_MS);
+  s.panelProbe = {
+    id,
+    pending,
+    observed: 'unknown',
+    finish(state) {
+      clearTimeout(timer);
+      delete s.panelProbe;
+      resolve(state);
+    },
+  };
+  if (!broadcast(s, { type: 'panel_state_request', request_id: id, session_id: s.id })) {
+    s.panelProbe?.finish('unknown');
+  }
+  return pending;
+}
+
+export function reportInteractiveCliPanelState(
+  uid: string, cid: unknown, sessionId: string, requestId: unknown, state: unknown,
+): boolean {
+  const s = _sessions.get(sessionId);
+  const probe = s?.panelProbe;
+  if (!s || s.uid !== uid || s.cid !== cid || !probe || probe.id !== requestId) return false;
+  if (state === 'available') probe.finish(state);
+  else if (state === 'input_unavailable') probe.observed = state;
+  else if (state === 'not_displayed') {
+    if (probe.observed === 'unknown') probe.observed = state;
+  } else return false;
+  return true;
 }
 
 export function sendInteractiveCliInput(
@@ -551,12 +639,19 @@ export function sendInteractiveCliInput(
   } catch (err) {
     throw new Error(`failed to write stdin: ${(err as Error).message}`);
   }
+  const submittedDesktopInput = s.presentation === 'agent_terminal' && payload.length > 0;
+  if (submittedDesktopInput) {
+    // Keep the transcript intact, but detect subsequent prompts only in new output.
+    s.promptOutputOffset = s.output.length;
+    delete s.promptKind;
+  }
   touch(s);
   broadcast(s, {
     type: 'input_sent',
     session_id: s.id,
     status: s.status,
     sensitive: opts.sensitive === true,
+    ...(submittedDesktopInput ? { prompt_kind: null } : {}),
   });
   log.info('interactive CLI input sent', {
     session_id: maskId(s.id),
@@ -582,7 +677,12 @@ export function closeInteractiveCliSessionsForUser(uid: string): number {
   const owner = String(uid || '');
   let closed = 0;
   for (const s of _sessions.values()) {
-    if (s.uid !== owner || s.status !== 'running') continue;
+    if (s.uid !== owner) continue;
+    if (s.terminationPending) {
+      killSession(s, 'SIGKILL');
+      continue;
+    }
+    if (s.status !== 'running') continue;
     killSession(s, 'SIGKILL');
     finishSession(s, 'closed', { signal: 'account_switch' });
     closed++;

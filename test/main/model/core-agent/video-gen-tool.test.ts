@@ -86,6 +86,16 @@ describe('generate_video tool in the open build', () => {
     expect(String(result.content)).toContain('[video](');
   });
 
+  it.each([['image', 30], ['video', 10]] as const)('bounds mixed %s inputs before generation', async (type, limit) => {
+    const tool = createVideoGenTool({ userId: 'user-a' });
+    const result = await tool.execute({
+      prompt: 'A clip', output_path: 'out.mp4', [`reference_${type}_paths`]: ['missing'],
+      [`reference_${type}_urls`]: Array.from({ length: limit }, (_, i) => `https://example.com/reference-${i}`),
+    }, { workingDir: root } as any);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain(`at most ${limit}`);
+  });
+
   it('rejects out-of-scope outputs and invalid edit requests before dispatch', async () => {
     const tool = createVideoGenTool({ userId: 'user-a' });
     const outside = await tool.execute(

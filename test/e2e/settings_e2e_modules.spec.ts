@@ -274,6 +274,14 @@ test.describe('settings modules and model guard', () => {
       await expect(modal).toHaveClass(/\bopen\b/);
       await expect(orkas.page.locator('#settings-add-modal')).not.toHaveClass(/\bopen\b/);
       await expect(modal.locator('.custom-key-input')).toHaveAttribute('type', 'password');
+      const contextWindow = modal.getByRole('spinbutton', { name: 'Context window (optional)' });
+      const maxTokens = modal.getByRole('spinbutton', { name: 'Maximum output tokens (optional)' });
+      await expect(contextWindow).toBeVisible();
+      await expect(contextWindow).toHaveAttribute('placeholder', '131072');
+      await expect(contextWindow).toHaveValue('');
+      await expect(modal.getByRole('button', { name: 'Save', exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(maxTokens).toHaveAttribute('placeholder', '16384');
+      await expect(maxTokens).toHaveValue('');
       const protocolPicker = modal.locator('.custom-protocol-input');
       const protocolTrigger = protocolPicker.getByRole('combobox', { name: 'Protocol', exact: true });
       await expect(protocolPicker).toHaveAttribute('data-value', 'openai');
@@ -310,8 +318,23 @@ test.describe('settings modules and model guard', () => {
       await modal.locator('.custom-base-url-input').fill(
         'https://embedded:credential@gateway.example.invalid/v1',
       );
-      await modal.locator('.custom-model-input').fill('acme/private-reasoner');
+      await modal.locator('.custom-base-url-input').press('Tab');
+      await expect(modal.locator('.custom-key-input')).toBeFocused();
+      await modal.locator('.custom-key-input').press('Tab');
+      await expect(modal.locator('.custom-model-input')).toBeFocused();
+      await modal.locator('.custom-base-url-input').press('Enter');
+      await expect(modal.locator('.custom-key-input')).toBeFocused();
+      await test.info().attach('custom-model-form', {
+        body: await modal.getByRole('dialog').screenshot(), contentType: 'image/png',
+      });
       await modal.locator('.custom-key-input').fill('sk-custom-e2e-secret-xxxxxxxx');
+      await modal.locator('.custom-key-input').press('Enter');
+      await expect(modal.locator('.custom-model-input')).toBeFocused();
+      await modal.locator('.custom-model-input').fill('acme/private-reasoner');
+      await modal.locator('.custom-model-input').press('Enter');
+      await expect(contextWindow).toBeFocused();
+      await contextWindow.press('Enter');
+      await expect(maxTokens).toBeFocused();
       await orkas.page.locator('#add-account-actions .btn-primary').click();
       await expect(modal.locator('.form-msg')).toHaveClass(/\berror\b/);
       await expect(modal.locator('.form-msg')).not.toBeEmpty();
@@ -329,7 +352,21 @@ test.describe('settings modules and model guard', () => {
           : protocol === 'responses' ? 'https://gateway.example.invalid/v1/responses'
           : 'https://gateway.example.invalid/v1/chat/completions',
       );
-      await orkas.page.locator('#add-account-actions .btn-primary').click();
+      const rejectedLimitDiagnostics = orkas.rendererDiagnosticCheckpoint();
+      if (protocol === 'anthropic') {
+        await contextWindow.fill('98304');
+        await maxTokens.fill('98304');
+        await maxTokens.press('Enter');
+        await expect(modal.locator('.form-msg')).toContainText('smaller than the context window');
+        await expect(contextWindow).toHaveValue('98304');
+        const afterRejectedLimits = await orkas.invoke<typeof afterRejectedSave>(
+          'auth.listEntries', { includeUnavailable: true },
+        );
+        expect(afterRejectedLimits.entries.filter((entry) => entry.provider === 'custom')
+          .map((entry) => entry.entryId).sort()).toEqual(beforeCustomIds);
+        await maxTokens.fill('24576');
+      }
+      await maxTokens.press('Enter');
 
       let row = orkas.page.locator('#settings-entries .entry-row', {
         hasText: 'acme/private-reasoner',
@@ -361,10 +398,20 @@ test.describe('settings modules and model guard', () => {
         const auth = (process as any).mainModule.require(process.cwd() + '/src/main/features/auth.ts');
         const choices = await auth.pickChatEntryGroup();
         const choice = choices.find((value: { model: string }) => value.model === 'acme/private-reasoner');
-        return { protocol: choice?.customConfig?.protocol, baseUrl: choice?.customConfig?.baseUrl };
+        return {
+          protocol: choice?.customConfig?.protocol, baseUrl: choice?.customConfig?.baseUrl,
+          contextWindow: choice?.customConfig?.contextWindow, maxTokens: choice?.customConfig?.maxTokens,
+        };
       });
-      expect(storedRuntime).toEqual({ protocol, baseUrl: protocol === 'anthropic'
-        ? 'https://gateway.example.invalid/proxy/v1' : 'https://gateway.example.invalid/v1' });
+      expect(storedRuntime).toEqual({
+        protocol,
+        baseUrl: protocol === 'anthropic' ? 'https://gateway.example.invalid/proxy/v1' : 'https://gateway.example.invalid/v1',
+        contextWindow: protocol === 'anthropic' ? 98_304 : 131_072,
+        maxTokens: protocol === 'anthropic' ? 24_576 : 16_384,
+      });
+      if (protocol === 'anthropic') {
+        await orkas.acknowledgeInvokeFailures('auth.addCustomModelEntry', 1, rejectedLimitDiagnostics);
+      }
 
       await expect(row).not.toContainText('gateway.example.invalid');
       await row.locator('.entry-actions .danger').click();

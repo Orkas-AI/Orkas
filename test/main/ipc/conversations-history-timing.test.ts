@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { projectProviderErrorDetail, rememberProviderErrorDetail } from '../../../src/main/features/group_chat/provider_error_display';
 
 const source = fs.readFileSync(path.join(__dirname, '../../../src/main/ipc/index.ts'), 'utf8');
 const marker = "'conversations.history': ";
@@ -10,6 +11,9 @@ const handlerSource = source.slice(
   source.indexOf(marker) + marker.length,
   source.indexOf("'conversations.turns':"),
 ).trim().replace(/,$/, '');
+const handlerJs = ts.transpileModule(`(${handlerSource})`, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+}).outputText;
 
 function setup() {
   let clock = 0;
@@ -23,6 +27,8 @@ function setup() {
     safeId: () => true,
     conversationProjectHint: () => null,
     isAgentEnabled: () => true,
+    getConversationSendStatus: () => undefined,
+    projectProviderErrorDetail,
     log: { info },
     chats: {
       getConversationMetadata: vi.fn(async () => { clock = 100; return { project_id: null }; }),
@@ -30,9 +36,12 @@ function setup() {
       getMessagesPageAtIndex: vi.fn(() => history),
       getMessagesPageAtMessageId: vi.fn(async () => null),
     },
-    groupChat: { runtimeStatus: vi.fn(() => runtime), displaySnapshot: vi.fn(async () => ({ sequence: 7, turns: [] })) },
+    groupChat: {
+      runtimeStatus: vi.fn(() => runtime), displaySnapshot: vi.fn(async () => ({ sequence: 7, turns: [] })),
+      projectFormDelivery: vi.fn(async (_uid: string, _cid: string, page: unknown[]) => page),
+    },
   };
-  const handler = vm.runInNewContext(`(${handlerSource})`, context);
+  const handler = vm.runInNewContext(handlerJs, context);
   return {
     context, handler, info,
     setClock: (value: number) => { clock = value; },
@@ -41,6 +50,19 @@ function setup() {
 }
 
 describe('conversation history latency diagnostics', () => {
+  it('adds a recent provider error to desktop history without mutating the durable row', async () => {
+    const s = setup();
+    const msg = { id: 'provider-failure', text: 'HTTP 403' };
+    rememberProviderErrorDetail('private-user', 'private-conversation', msg.id, 'Access denied. Provider request 123');
+    const resultPromise = s.handler({ cid: 'private-conversation' }, { userId: 'private-user' });
+    s.resolveHistory({ history: [msg], nextCursor: null });
+    s.resolveRuntime({ processing: false });
+
+    const result = await resultPromise;
+    expect(result.history[0].text).toContain('<span>Access denied&#46; Provider request 123</span>');
+    expect(msg.text).toBe('HTTP 403');
+  });
+
   it.each(['history', 'runtime'])('identifies slow %s without logging message content or identity', async (slow) => {
     const s = setup();
     const page = { history: [{ id: 'private-message', text: 'Private reply' }], nextCursor: null };
@@ -107,6 +129,8 @@ function anchorSetup(found: boolean, indexedId = 'm23') {
     safeId: () => true,
     conversationProjectHint: () => null,
     isAgentEnabled: () => true,
+    getConversationSendStatus: () => undefined,
+    projectProviderErrorDetail,
     log: { info: vi.fn() },
     chats: {
       getConversationMetadata: vi.fn(async () => ({ project_id: null })),
@@ -114,9 +138,12 @@ function anchorSetup(found: boolean, indexedId = 'm23') {
       getMessagesPageAtIndex: vi.fn(async () => indexed),
       getMessagesPageAtMessageId: vi.fn(async () => (found ? quoted : null)),
     },
-    groupChat: { runtimeStatus: vi.fn(async () => ({ processing: false })), displaySnapshot: vi.fn() },
+    groupChat: {
+      runtimeStatus: vi.fn(async () => ({ processing: false })), displaySnapshot: vi.fn(),
+      projectFormDelivery: vi.fn(async (_uid: string, _cid: string, page: unknown[]) => page),
+    },
   };
-  const handler = vm.runInNewContext(`(${handlerSource})`, context);
+  const handler = vm.runInNewContext(handlerJs, context);
   return { context, handler, latest, indexed, quoted };
 }
 

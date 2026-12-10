@@ -42,6 +42,14 @@ DOCX creation also returns a field-specific `E_BAD_INPUT` for malformed
 paragraph, table-row, and image structure before reserving the destination.
 Omitted content, blank paragraphs, and empty table cells are supported.
 
+Other input the host refuses before dispatch (an image that cannot be used, a
+PPTX production-input error, a DOCX locale error, XLSX legacy fields) returns
+a correctable receipt (`retry_available:true`, `attempt:1`) without spending an
+attempt (requester decision 2026-12-05: without a receipt a mistyped image path
+ended the deck). The corrected call, named by `retry_of` or sent again, is the
+first dispatch; an existing operation at the path keeps its own receipt, so a
+refused engine correction keeps its single retry.
+
 Successful publication closes recovery permanently for that operation, even
 when its receipt fails, or the requested/collision-safe file is later removed.
 PPTX/XLSX corrections use `edit_office`. Ordinary replacement of an existing

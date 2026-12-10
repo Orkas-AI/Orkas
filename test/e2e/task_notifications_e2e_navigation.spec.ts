@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 
 type TaskNotificationNavigation = {
@@ -49,6 +50,93 @@ async function backgroundAppWindow(orkas: OrkasTestApp): Promise<void> {
 }
 
 test.describe('task notification navigation', () => {
+  test('a rejected replacement still lets the previously delivered alert open its task', async ({ orkas }) => {
+    if (!orkas.page || !orkas.electronApp) throw new Error('Orkas is unavailable');
+    const page = orkas.page;
+    const createTask = async (title: string) => (await orkas.invoke<{
+      conversation: { conversation_id: string };
+    }>('conversations.create', { title })).conversation.conversation_id;
+    const older = await createTask('Older task with a delivered alert');
+    const newer = await createTask('Newer task with a rejected alert');
+    await backgroundAppWindow(orkas);
+    const observed = await orkas.electronApp.evaluate(async ({ Notification }, fixture) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const uid = require(path.join(fixture.main, 'features/users.ts')).getActiveUserId();
+      const { emitTaskIntervention } = require(path.join(fixture.main, 'util/task-intervention-events.ts'));
+      const notifications: Electron.Notification[] = [];
+      const dismissed: Electron.Notification[] = [];
+      // Control only the platform's display acknowledgement and rejection.
+      Notification.isSupported = () => true;
+      Notification.prototype.show = function () { notifications.push(this); };
+      Notification.prototype.close = function () { dismissed.push(this); };
+      const emit = (cid: string) => emitTaskIntervention({
+        user_id: uid, conversation_id: cid, attention_id: cid, kind: 'delete_confirmation',
+      });
+      emit(fixture.older);
+      notifications[0].emit('show', {});
+      emit(fixture.newer);
+      notifications[1].emit('failed', {}, 'fixture rejected the new alert');
+      const previousStillVisible = !dismissed.includes(notifications[0]);
+
+      // Foreground/click invalidates a pending candidate before its OS receipt.
+      emit(fixture.newer);
+      notifications[0].emit('click');
+      const closedBeforeReceipt = dismissed.includes(notifications[2]);
+      notifications[2].emit('show', {});
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const closedAfterReceipt = dismissed.includes(notifications[2]);
+      return { previousStillVisible, closedBeforeReceipt, closedAfterReceipt };
+    }, { main: path.resolve('src/main'), older, newer });
+    expect(observed).toEqual({ previousStillVisible: true, closedBeforeReceipt: false, closedAfterReceipt: true });
+    await expect(page.locator(`#conversation-list .conv-item[data-cid="${older}"]`)).toHaveClass(/\bactive\b/);
+    await expect(page.locator(`#conversation-list .conv-item[data-cid="${newer}"]`)).not.toHaveClass(/\bactive\b/);
+  });
+
+  test('clicking a background to-do update restores the current task', async ({ orkas }) => {
+    if (!orkas.page || !orkas.electronApp) throw new Error('Orkas is unavailable');
+    const page = orkas.page;
+    const result = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: 'Task already open before the alert' },
+    );
+    await page.evaluate(() => (window as any).loadConversations({ fresh: true }));
+    const currentTask = page.locator(`#conversation-list .conv-item[data-cid="${result.conversation.conversation_id}"]`);
+    await currentTask.click();
+    await expect(currentTask).toHaveClass(/\bactive\b/);
+    await backgroundAppWindow(orkas);
+
+    const observed = await orkas.electronApp.evaluate(async ({ BrowserWindow, Notification }, fixture) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const uid = require(path.join(fixture.main, 'features/users.ts')).getActiveUserId();
+      const tasks = require(path.join(fixture.main, 'features/project_tasks.ts'));
+      const notifications: Electron.Notification[] = [];
+      Notification.isSupported = () => true;
+      Notification.prototype.show = function () {
+        notifications.push(this);
+        this.emit('show', {});
+      };
+      Notification.prototype.close = function () {};
+      await tasks.createTask(uid, '', { content: fixture.title, status: 'review', created_by: 'Commander' });
+      const notice = notifications[0];
+      const win = BrowserWindow.getAllWindows().find(candidate => !candidate.isDestroyed());
+      if (!win) throw new Error('Orkas BrowserWindow is unavailable');
+      // The default fixture starts with a non-focusable window.
+      win.setFocusable(true);
+      notice?.emit('click');
+      await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => resolve()))');
+      return { title: notice?.title, body: notice?.body, count: notifications.length, visible: win.isVisible() };
+    }, { main: path.resolve('src/main'), title: 'Release checklist awaits review' });
+
+    expect(observed.count).toBe(1);
+    expect(observed.visible).toBe(true);
+    expect(observed.title).toMatch(/review|确认/i);
+    expect(observed.title).not.toContain('Release checklist');
+    await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+    await expect(currentTask).toHaveClass(/\bactive\b/);
+    expect(observed.body).toContain('Orkas');
+  });
+
   test('keeps background completion unread after embedded content loads', async ({ modelOrkas }) => {
     if (!modelOrkas.page || !modelOrkas.electronApp) throw new Error('Orkas is unavailable');
     const page = modelOrkas.page;
@@ -78,7 +166,11 @@ test.describe('task notification navigation', () => {
     const row = page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`);
     await expect(row.locator('.conv-item-unread-dot')).toBeVisible({ timeout: 20_000 });
     await expect(page.locator('#tasks-unread-dot')).toBeVisible();
-    await row.click();
+    // Let the history work started by this click finish before the fixture quits.
+    await Promise.all([
+      page.waitForEvent('console', { predicate: message => message.text().includes('conversation detail turn navigation ready') }),
+      row.click(),
+    ]);
     await expect(row.locator('.conv-item-unread-dot')).toHaveCount(0);
   });
 

@@ -5,6 +5,7 @@ import type {
 } from '#core-agent';
 
 import { resolveVisibleConnectors } from '../../features/connectors/tools-adapter';
+import { isRestrictedNetworkAddress } from '../../util/restricted-network-address';
 import { getToolCatalogEntry } from './tool-catalog';
 
 export interface ProgrammaticToolPolicyOptions {
@@ -27,6 +28,9 @@ export function createProgrammaticToolPolicy(
   return {
     isEligible(name) {
       return !!getToolCatalogEntry(name)?.programmatic;
+    },
+    eligibilityMode(name) {
+      return getToolCatalogEntry(name)?.programmatic?.mode;
     },
     async authorize(name, input, ctx) {
       const access = getToolCatalogEntry(name)?.programmatic;
@@ -171,18 +175,5 @@ function stringArg(value: unknown): string {
 function isLocalOrPrivateHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
-  if (host === '::' || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
-    return true;
-  }
-  const parts = host.split('.');
-  if (parts.length !== 4 || parts.some((part) => !/^\d+$/.test(part))) return false;
-  const bytes = parts.map(Number);
-  if (bytes.some((part) => part < 0 || part > 255)) return false;
-  return bytes[0] === 0
-    || bytes[0] === 10
-    || bytes[0] === 127
-    || (bytes[0] === 169 && bytes[1] === 254)
-    || (bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31)
-    || (bytes[0] === 192 && bytes[1] === 168)
-    || (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] <= 127);
+  return isRestrictedNetworkAddress(host);
 }

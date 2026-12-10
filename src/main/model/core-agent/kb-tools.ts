@@ -1,4 +1,4 @@
-import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
+import { parameterError, parameterErrorContent } from '../../../../bin/tool-parameter-errors.cjs';
 /**
  * Library-scoped action tool injected into every main-conv runner.
  *
@@ -15,7 +15,7 @@ import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
  * (per-invocation uid swap would require tearing down the runner anyway).
  */
 
-import type { AgentTool } from '#core-agent';
+import type { AgentTool, ToolResult } from '#core-agent';
 import { createLogger } from '../../logger';
 import * as kb from '../../features/kb_vector';
 import * as kbEmbed from '../../features/kb_embed';
@@ -136,11 +136,11 @@ function createKbListTool(opts: KbToolsOpts): AgentTool {
         status: {
           type: 'string',
           enum: ['pending', 'processing', 'ready', 'failed'],
-          description: 'Optional: restrict to one indexing status.',
+          description: 'List only. Filter by indexing status.',
         },
         limit: {
           type: 'number',
-          description: `Maximum files to return. Default ${DEFAULT_LIST_LIMIT}, max ${MAX_LIST_LIMIT}.`,
+          description: `List only. Maximum files to return. Default ${DEFAULT_LIST_LIMIT}, max ${MAX_LIST_LIMIT}.`,
         },
       },
     },
@@ -249,7 +249,7 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
         },
         dir: {
           type: 'string',
-          description: 'Optional: limit Library search to files under this relative subdirectory.',
+          description: 'List and search. Restrict results to a Library-relative directory.',
         },
         path: {
           type: 'string',
@@ -258,7 +258,7 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
         kind: {
           type: 'string',
           enum: [...KB_KIND_VALUES],
-          description: 'Optional: restrict to one file kind.',
+          description: 'List and search. Restrict results to one file kind.',
         },
         scope: {
           type: 'string',
@@ -510,11 +510,28 @@ const LIBRARY_ACTION_FIELDS: Readonly<Record<LibraryAction, ReadonlySet<string>>
   read: new Set(['action', 'path', 'scope', 'chunk', 'window']),
 };
 
-function libraryActionError(action: LibraryAction, input: Record<string, unknown>): string | null {
+function libraryFieldExpectation(action: LibraryAction, field: string): string {
+  if (action === 'search' && field === 'limit') return 'Use k to cap search results.';
+  if (action === 'list' && field === 'k') return 'Use limit to cap listed files.';
+  const supported = Object.entries(LIBRARY_ACTION_FIELDS)
+    .filter(([, fields]) => fields.has(field))
+    .map(([supportedAction]) => supportedAction);
+  return supported.length ? `Use this field with ${supported.join(' or ')}.` : 'Use fields supported by the selected action.';
+}
+
+function libraryActionError(action: LibraryAction, input: Record<string, unknown>): ToolResult | null {
   const ignored = action === 'read' ? ['query', 'k', 'limit'] : ['chunk', 'window'];
-  const unexpected = Object.keys(input).filter((key) => !LIBRARY_ACTION_FIELDS[action].has(key) && !ignored.includes(key));
+  const unexpected = Object.keys(input)
+    .filter((key) => !LIBRARY_ACTION_FIELDS[action].has(key) && !ignored.includes(key))
+    .sort();
   if (!unexpected.length) return null;
-  return `library(${action}): unsupported field(s): ${unexpected.sort().join(', ')}`;
+  return {
+    isError: true,
+    content: parameterErrorContent(
+      `library(${action}): unsupported field(s): ${unexpected.join(', ')}`,
+      unexpected.map(field => ({ field, reason: 'unsupported_field', expected: libraryFieldExpectation(action, field) })),
+    ),
+  };
 }
 
 /** Build the single Library tool for one runner. */
@@ -567,7 +584,7 @@ export function createLibraryTool(opts: KbToolsOpts): AgentTool {
         return parameterError('library: `action` must be one of "list", "search", or "read"', ['action'], 'invalid_value');
       }
       const fieldError = libraryActionError(action, input);
-      if (fieldError) return parameterError(fieldError);
+      if (fieldError) return fieldError;
       const allowed = LIBRARY_ACTION_FIELDS[action];
       const ignoredFields = Object.keys(input).filter((key) => !allowed.has(key)).sort();
       const effectiveInput = Object.fromEntries(Object.entries(input).filter(([key]) => allowed.has(key)));

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Page } from '@playwright/test';
 import { expect, OrkasTestApp, test } from './fixtures/orkas';
 
@@ -15,10 +17,14 @@ const COPY = {
   },
 } as const;
 
-async function fill(app: OrkasTestApp, payload: Record<string, string>, count: number): Promise<void> {
-  for (let i = 0; i < count; i++) {
-    const res = await app.invoke<{ ok: boolean }>('memory.add', { ...payload, content: `Durable fact number ${i + 1} kept for later conversations.` });
-    expect(res.ok).toBe(true);
+const STORE_LIMIT = 1000;
+
+function fill(app: OrkasTestApp, parts: string[]): void {
+  const dir = path.join(app.workspaceRoot, 'account-e2e', 'cloud', ...parts);
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < STORE_LIMIT; i++) {
+    const id = i.toString(16).padStart(10, '0');
+    fs.writeFileSync(path.join(dir, id + '.md'), `Durable fact number ${i + 1} kept for later conversations.`);
   }
 }
 
@@ -27,31 +33,28 @@ async function openPersonalMemory(page: Page): Promise<void> {
   await page.locator('.settings-tab[data-settings-tab="data"]').click();
   await page.locator('#memory-entry-card').click();
   await expect(page.locator('#panel-memory')).toHaveClass(/\bactive\b/);
-  await expect(page.locator('#memory-page .memory-section')).toHaveCount(2);
+  await expect(page.locator('#memory-page .memory-section')).toHaveCount(1);
 }
 
 for (const locale of ['en', 'zh'] as const) {
   test(`shows the full-memory notice and refuses a user add without data loss (${locale})`, async ({}, info) => {
     const app = new OrkasTestApp(info, { seedLanguage: locale });
     try {
+      fill(app, ['memory', 'about']);
       await app.launch();
       const page = app.page!;
       await page.setViewportSize({ width: 1100, height: 740 });
 
-      // Memory page: only the full store shows the notice.
-      await fill(app, { target: 'shared' }, 16);
       await openPersonalMemory(page);
-      const sections = page.locator('#memory-page .memory-section');
-      const shared = sections.nth(1);
-      await expect(shared.getByRole('status')).toHaveText(COPY[locale].notice);
-      await expect(sections.nth(0).getByRole('status')).toHaveCount(0);
+      const about = page.locator('#memory-page .memory-section').filter({ hasText: COPY[locale].notice });
+      await expect(about.getByRole('status').filter({ hasText: COPY[locale].notice })).toHaveText(COPY[locale].notice);
       await page.screenshot({ path: info.outputPath(`memory-page-full-${locale}.png`) });
 
       // Project Memory tab.
       const created = await app.invoke<{ ok: boolean; project: { project_id: string } }>('projects.create', { name: `Full memory ${locale}` });
       expect(created.ok).toBe(true);
       const projectId = created.project.project_id;
-      await fill(app, { target: 'project', projectId }, 16);
+      fill(app, ['projects', projectId, 'memory']);
       await page.evaluate((id) => (window as any).setView('project', id), projectId);
       await page.locator('[data-project-side-tabs="context"] [data-project-side-tab="memory"]').click();
       const notice = page.locator('#project-memory-full');
@@ -66,8 +69,8 @@ for (const locale of ['en', 'zh'] as const) {
       await expect(page.getByText(COPY[locale].refused)).toBeVisible();
       await page.screenshot({ path: info.outputPath(`project-memory-refused-${locale}.png`) });
       const stored = await app.invoke<{ entries: string[]; usage: { full: boolean } }>('memory.list', { target: 'project', projectId });
-      expect(stored.entries).toHaveLength(16);
-      expect(stored.entries[0]).toContain('number 1 ');
+      expect(stored.entries).toHaveLength(STORE_LIMIT);
+      expect(stored.entries.some(entry => entry.includes('number 1 '))).toBe(true);
       expect(stored.entries).not.toContain('One more fact.');
       expect(stored.usage.full).toBe(true);
     } finally {

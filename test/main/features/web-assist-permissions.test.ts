@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const native = vi.hoisted(() => ({ dialog: vi.fn(), menu: vi.fn(), sources: vi.fn(), fromFrame: vi.fn() }));
 vi.mock('electron', () => ({ dialog: { showMessageBox: native.dialog }, Menu: { buildFromTemplate: native.menu }, desktopCapturer: { getSources: native.sources }, webContents: { fromFrame: native.fromFrame } }));
 import { setCurrentLang } from '../../../src/main/i18n';
-import { configureWebAssistPermissions, resetWebAssistSitePermissions, webAssistPermissionRequest, respondWebAssistPermission, respondModelWebAssistPermission, webAssistNativeSelection, cancelWebAssistNativeSelection } from '../../../src/main/features/web_assist_permissions';
+import { configureWebAssistPermissions, resetWebAssistSitePermissions, webAssistSitePermissionChoices, resetWebAssistOriginPermissions, webAssistPermissionRequest, respondWebAssistPermission, respondModelWebAssistPermission, webAssistNativeSelection, cancelWebAssistNativeSelection } from '../../../src/main/features/web_assist_permissions';
 function fixture() {
   const session = Object.assign(new EventEmitter(), { check: null as any, request: null as any, device: null as any, display: null as any,
     setPermissionCheckHandler(f: any) { this.check = f; }, setPermissionRequestHandler(f: any) { this.request = f; }, setDevicePermissionHandler(f: any) { this.device = f; }, setDisplayMediaRequestHandler(f: any) { this.display = f; } });
@@ -86,6 +86,32 @@ describe('task browser website consent', () => {
     expect(await f.request('clipboard-read')).toBe(false);
     expect(resetWebAssistSitePermissions(f.contents as any)).toBe(true);
     expect(await f.ask('clipboard-read')).toBe(true);
+  });
+  // 2026-11-28 (browser review item 12): Settings lists the choices this
+  // session remembers, named in the UI language without URL details, and
+  // resets one site or all of them.
+  it('lists remembered site choices for Settings and resets one site or every site', async () => {
+    setCurrentLang('en');
+    const f = fixture();
+    expect(webAssistSitePermissionChoices(f.session as any)).toEqual([]);
+    expect(await f.ask('clipboard-read', false)).toBe(false);
+    expect(await f.ask('geolocation', true)).toBe(true);
+    const rows = webAssistSitePermissionChoices(f.session as any);
+    expect(rows).toHaveLength(2);
+    expect(rows.map(({ origin, permission, allowed }) => ({ origin, permission, allowed }))).toEqual(expect.arrayContaining([
+      { origin: 'https://website.example', permission: 'clipboard-read', allowed: false },
+      { origin: 'https://website.example', permission: 'geolocation', allowed: true },
+    ]));
+    expect(rows.every(row => row.label && !row.label.includes('web_assist.'))).toBe(true);
+    expect(JSON.stringify(rows)).not.toContain('private=fixture');
+    expect(resetWebAssistOriginPermissions(f.session as any, 'https://other.example')).toBe(0);
+    expect(webAssistSitePermissionChoices(f.session as any)).toHaveLength(2);
+    expect(resetWebAssistOriginPermissions(f.session as any, 'https://website.example/any/path')).toBe(1);
+    expect(webAssistSitePermissionChoices(f.session as any)).toEqual([]);
+    expect(await f.ask('clipboard-read')).toBe(true);
+    expect(resetWebAssistOriginPermissions(f.session as any)).toBe(1);
+    expect(webAssistSitePermissionChoices(f.session as any)).toEqual([]);
+    expect(resetWebAssistOriginPermissions({} as any)).toBe(0);
   });
   it.each(['navigation', 'account', 'reset', 'close', 'crash'])('rejects a stale approval after %s', async reason => {
     const f = fixture(); const result = f.request(); const id = f.prompt()!.id;

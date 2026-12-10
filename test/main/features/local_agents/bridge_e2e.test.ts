@@ -34,6 +34,7 @@ vi.mock('../../../../src/main/features/connectors', async (importOriginal) => {
 const browserHost = vi.hoisted(() => ({
   openModelWebAssist: vi.fn(async () => ({ ok: true, active_tab_id: '0123456789ab' })),
   observeModelWebAssist: vi.fn(async () => ({ ok: true, page_id: 'page-1', untrusted_content: true, text: 'Settings' })),
+  setModelWebAssistPageSize: vi.fn(() => ({ ok: true })),
   actOnModelWebAssist: vi.fn(async () => ({ ok: true })),
   waitForModelWebAssist: vi.fn(async () => ({ ok: true })),
   screenshotModelWebAssist: vi.fn(async () => ({ content: JSON.stringify({ ok: true, sensitive_fields_masked: true }), images: [{ data: 'cG5nLWV2aWRlbmNl', mediaType: 'image/png' }] })),
@@ -266,6 +267,7 @@ async function startLifecycleBridge(label: string, projectId?: string, cli: 'cla
   });
 }
 
+
 async function startLongRunningSkill(
   client: McpStdioClient,
   skillName: string,
@@ -309,9 +311,6 @@ function forceStopProcessTree(processTree: SkillProcessTree | null): void {
 }
 
 function bridgeDescriptionBudgetProblems(tools: any[]): string[] {
-  // Reviewed 2026-10-29: preserve status semantics and the approved prose/protocol
-  // distinction (82 tokens). Only this exact field/text exceeds the soft trigger.
-  const reviewedTodoStatus = "List: filter by state; omitted includes all. Create/update: follow the run's target status. done requires verified delivery; review awaits required human approval. Keep failed or unverified work open. Describe statuses in the response language; keep enum values unchanged in tool arguments.";
   const problems: string[] = [];
   const walk = (toolName: string, value: unknown, pointer: string): void => {
     if (!value || typeof value !== 'object') return;
@@ -320,11 +319,8 @@ function bridgeDescriptionBudgetProblems(tools: any[]): string[] {
       return;
     }
     const object = value as Record<string, unknown>;
-    const reviewed = toolName === 'todo_tasks' && pointer === 'inputSchema/properties/status'
-      && object.description === reviewedTodoStatus;
     if (typeof object.description === 'string'
-      && estimateTextTokens(object.description.replace(/\s+/g, ' ').trim()) > SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS
-      && !reviewed) {
+      && estimateTextTokens(object.description.replace(/\s+/g, ' ').trim()) > SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS) {
       problems.push(`${toolName}:${pointer}/description`);
     }
     for (const [key, child] of Object.entries(object)) {
@@ -341,16 +337,17 @@ function bridgeDescriptionBudgetProblems(tools: any[]): string[] {
   return problems;
 }
 
-it('limits the reviewed status-description exception to its exact tool, field and wording', async () => {
+it('checks field budgets without tool-name or wording exemptions', async () => {
   const { createProjectTasksTool } = await import('../../../../src/core-agent/src/tools/project-tasks-tool');
   const native = createProjectTasksTool({} as any);
   const status = (native.inputSchema as any).properties.status;
   const tool = { name: 'todo_tasks', inputSchema: { properties: { status } } };
   expect(bridgeDescriptionBudgetProblems([tool])).toEqual([]);
+  const oversized = { ...status, description: 'Required field semantics. '.repeat(80) };
   for (const changed of [
-    { ...tool, name: 'other_tool' },
-    { ...tool, inputSchema: { properties: { other_field: status } } },
-    { ...tool, inputSchema: { properties: { status: { ...status, description: status.description + ' Extra wording.' } } } },
+    { ...tool, inputSchema: { properties: { status: oversized } } },
+    { ...tool, name: 'other_tool', inputSchema: { properties: { status: oversized } } },
+    { ...tool, inputSchema: { properties: { other_field: oversized } } },
   ]) expect(bridgeDescriptionBudgetProblems([changed])).toHaveLength(1);
 });
 
@@ -399,7 +396,9 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
 
   it.each(['claude', 'codex', 'opencode', 'hermes', 'openclaw'] as const)('discovers, searches, expands and calls large connector catalogs over the %s bridge', async cli => {
     const tools = Array.from({ length: 100 }, (_, i) => ({ name: `read_${i}`, description: 'Read ordinary entry', annotations: { readOnlyHint: true }, input_schema: { type: 'object' } }));
-    const target = { name: 'lookup_invoice', description: 'Find overdue invoices', annotations: { readOnlyHint: true }, input_schema: { type: 'object', properties: { invoice_id: { type: 'string' } } } };
+    const target = { name: 'lookup_invoice', description: 'Find overdue invoices', annotations: { readOnlyHint: true },
+      input_schema: { type: 'object', properties: { invoice_id: { type: 'string' } } },
+      orkas_action_policy: { risk: 'H', confirmation: 'fresh', max_batch_size: 25 } };
     const instance = { id: 'custom-discovery', origin: 'custom', display_name: 'Discovery fixture', transport: { kind: 'stdio' }, tools_cached_at: 0 };
     const scoped = [{ instance, tools: [...tools, target] }];
     bridgeConnectorMock.resolveVisibleConnectors.mockResolvedValue(scoped);
@@ -461,9 +460,9 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       const found = await call({ query: 'overdue invoices', limit: 1 });
       expect(found.search).toMatchObject({ scope: 'all_visible', searched_tools: 101 });
       expect(found.guidance).toBeUndefined();
-      expect(found.tools[0]).toMatchObject({ connector_id: instance.id, name: target.name, input_schema: target.input_schema });
+      expect(found.tools[0]).toMatchObject({ connector_id: instance.id, name: target.name, input_schema: target.input_schema, max_batch_size: 25 });
       expect((await call({ query: 'overdue invoices 发票', limit: 1 })).tools[0].name).toBe(target.name);
-      expect(await call({ connector_id: instance.id, tool_name: target.name })).toMatchObject({ mode: 'schema', tools: [expect.objectContaining({ input_schema: target.input_schema })] });
+      expect(await call({ connector_id: instance.id, tool_name: target.name })).toMatchObject({ mode: 'schema', tools: [expect.objectContaining({ input_schema: target.input_schema, max_batch_size: 25 })] });
       expect(approval).not.toHaveBeenCalled();
       const called = await client.request(++id, 'tools/call', { name: 'orkas_call_connector_tool', arguments: {
         connector_id: instance.id, tool_name: target.name, args: { invoice_id: '123' }, future_option: 'PRIVATE_VALUE',
@@ -529,31 +528,33 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       client.notify('notifications/initialized');
       const tools = await client.request(requestId++, 'tools/list', {});
       expect(bridgeDescriptionBudgetProblems(tools.result.tools)).toEqual([]);
-      expect(tools.result.tools.map((t: any) => t.name)).toContain('publish_outputs');
+      const publicationDefinition = tools.result.tools.find((t: any) => t.name === 'publish_outputs');
+      expect(publicationDefinition?.description).toMatch(/\bonly (?:the )?final (?:deliverable files|file deliverables)\b/i);
+      expect(publicationDefinition.inputSchema.properties.paths.description).toMatch(/\bexclude\b.*\bdrafts\b/i);
       const memoryDefinition = tools.result.tools.find((t: any) => t.name === 'cross_session_memory');
       expect(memoryDefinition.description).toContain('intended scope, not write access');
-      expect(memoryDefinition.description).toContain('User/shared writes belong to Commander');
+      expect(memoryDefinition.description).toContain('User writes belong to Commander');
       expect(memoryDefinition.description).toContain('hand back those changes without substituting or duplicating them in another store');
-      expect(memoryDefinition.inputSchema.properties.target.description).toContain('stable Agent-specific facts and agreements');
+      expect(memoryDefinition.inputSchema.properties.target.enum).toEqual(['user']);
+      expect(memoryDefinition.inputSchema.properties.target.description).toContain('User allows read only');
       const memory = await import('../../../../src/main/features/memory');
-      for (const target of ['user', 'shared'] as const) {
-        const scope = target === 'shared' ? 'memory' : 'user';
-        memory.addEntry(TEST_UID, scope, `Durable ${target} fact`);
-        const global = await call('cross_session_memory', { action: 'list', target });
-        expect(global.result.isError).not.toBe(true);
-        expect(JSON.parse(global.result.content[0].text).entries).toEqual([`Durable ${target} fact`]);
-        for (const input of [
-          { action: 'add', content: 'new' },
-          { action: 'replace', old_text: `Durable ${target} fact`, content: 'new' },
-          { action: 'remove', old_text: `Durable ${target} fact` },
-          { action: 'batch', expected_revision: memory.listEntries(TEST_UID, scope).revision, operations: [{ action: 'add', content: 'new' }] },
-        ]) {
-          const denied = await call('cross_session_memory', { ...input, target });
-          expect(denied.result.isError).toBe(true);
-          expect(denied.result.content[0].text).toContain('read-only');
-        }
-        expect(memory.listEntries(TEST_UID, scope).entries).toEqual([`Durable ${target} fact`]);
+      memory.addEntry(TEST_UID, 'user', 'Durable user fact');
+      const global = await call('cross_session_memory', { action: 'list', target: 'user' });
+      expect(global.result.isError).not.toBe(true);
+      expect(JSON.parse(global.result.content[0].text).entries.map((e: any) => e.summary)).toEqual(['Durable user fact']);
+      for (const input of [
+        { action: 'add', content: 'new' },
+        { action: 'replace', old_text: 'Durable user fact', content: 'new' },
+        { action: 'remove', old_text: 'Durable user fact' },
+        { action: 'batch', expected_revision: memory.listEntries(TEST_UID, 'user').revision, operations: [{ action: 'add', content: 'new' }] },
+      ]) {
+        const denied = await call('cross_session_memory', { ...input, target: 'user' });
+        expect(denied.result.isError).toBe(true);
+        expect(denied.result.content[0].text).toContain('read-only');
       }
+      // The retired shared scope is not a target any more.
+      expect((await call('cross_session_memory', { action: 'list', target: 'shared' })).result.isError).toBe(true);
+      expect(memory.listEntries(TEST_UID, 'user').entries).toEqual(['Durable user fact']);
       const listed = await call('orkas_list_skills', {});
       expect(JSON.parse(listed.result.content[0].text)).toContainEqual(expect.objectContaining({ id: 'private-helper', source: 'agent' }));
       for (const resource of [{ encoding: 'utf8', expected: Buffer.from(skillEntry) }, { path: 'template.bin', encoding: 'base64', expected: template }]) {
@@ -601,7 +602,9 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       expect(publication.outputs).toHaveLength(1);
       expect(decodeURIComponent(new URL(publication.outputs[0].url).pathname).replace(/^\/(?=[A-Za-z]:\/)/, '')).toBe(output.replace(/\\/g, '/'));
       expect(published).toEqual([output]);
-      expect(JSON.parse((await call('publish_outputs', { paths: [] })).result.content[0].text)).toEqual({ requested: 0, published: 0, outputs: [] });
+      expect(JSON.parse((await call('publish_outputs', { paths: [] })).result.content[0].text)).toMatchObject({
+        evidence_scope: 'turn_output_selection', selection_complete: true, requested: 0, published: 0, outputs: [],
+      });
       expect(published).toEqual([]);
       expect((await call('orkas_read_skill', { id: 'private-helper', path: '../outside' })).result.isError).toBe(true);
       expect((await call('publish_outputs', { paths: ['../outside'] })).result.isError).toBe(true);
@@ -666,6 +669,13 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       expect(waitLifetime.isActive()).toBe(true);
       const observed = await call({ operation: 'observe', tab_id: '0123456789ab' });
       expect(JSON.parse(observed.content[0].text)).toMatchObject({ page_id: 'page-1', untrusted_content: true });
+      expect(browserHost.setModelWebAssistPageSize).not.toHaveBeenCalled();
+      // 2026-11-27 (D1): the page size is set before the read, as for native callers.
+      await call({ operation: 'observe', tab_id: '0123456789ab', viewport: '768x1024' });
+      expect(browserHost.setModelWebAssistPageSize).toHaveBeenLastCalledWith(TEST_UID, cid, '0123456789ab', '768x1024');
+      expect((await call({ operation: 'observe', tab_id: '0123456789ab', viewport: '1024x768' })).isError).toBe(true);
+      expect(browserHost.setModelWebAssistPageSize).toHaveBeenCalledTimes(1);
+      browserHost.setModelWebAssistPageSize.mockClear();
       const captured = await call({ operation: 'screenshot', tab_id: '0123456789ab' });
       expect(captured.content).toEqual([{ type: 'text', text: JSON.stringify({ ok: true, sensitive_fields_masked: true }) }, { type: 'image', data: 'cG5nLWV2aWRlbmNl', mimeType: 'image/png' }]);
       await call({ operation: 'screenshot', tab_id: '0123456789ab', clip: [10, 20, 300, 200] });
@@ -673,7 +683,7 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
         { tabId: '0123456789ab', clip: [10, 20, 300, 200] }, expect.anything());
       expect((await call({ operation: 'act', tab_id: '0123456789ab', page_id: 'shot-1', page_action: 'click', point: [25, 60] })).isError).toBeFalsy();
       expect(browserHost.actOnModelWebAssist).toHaveBeenCalledWith(TEST_UID, cid,
-        { tabId: '0123456789ab', pageId: 'shot-1', action: 'click', point: [25, 60] }, expect.anything());
+        { tabId: '0123456789ab', pageId: 'shot-1', action: 'click', point: [25, 60], observeBudget: 9500 }, expect.anything());
       const article = '# 中文文章\n\n|字段|值|\n|---|---|\n|正文|完整|\n'.repeat(4000).slice(0, 100000);
       expect(article.length).toBe(100000);
       const fill = { operation: 'act', tab_id: '0123456789ab', page_id: 'page-1', element_ref: 'e1', page_action: 'fill' };
@@ -883,6 +893,12 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
         expect(automation.result.isError).toBeFalsy();
         const automationId = JSON.parse(automation.result.content[0].text).taskId;
         expect(await autoTasks.getTask(TEST_UID, automationId)).toMatchObject({ ...(bound ? { project_id: pid } : {}), enabled: false });
+        const rejectedTitle = await client.request(301, 'tools/call', { name: 'auto_tasks', arguments: {
+          action: 'update', task_id: automationId, title: '核'.repeat(31), content: 'Must stay unchanged',
+        } });
+        expect(rejectedTitle.result.isError).toBe(true);
+        expect(rejectedTitle.result.content[0].text).toContain('60 display units');
+        expect(await autoTasks.getTask(TEST_UID, automationId)).toMatchObject({ content: 'Daily report' });
         if (!bound) expect(await autoTasks.getTask(TEST_UID, automationId)).not.toHaveProperty('project_id');
         const { createAutoTasksTool } = await import('../../../../src/main/features/auto_tasks_tool');
         const nativeAuto = createAutoTasksTool({ userId: TEST_UID, projectId: scope || null });
@@ -1178,6 +1194,20 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       });
       expect(libraryCall.result.content[0].text).toContain('Library files');
 
+      const invalidLibraryCall = await client.request(50, 'tools/call', {
+        name: 'library', arguments: { action: 'search', query: 'alpha', limit: 1, status: 'ready' },
+      });
+      expect(invalidLibraryCall.result.isError).toBe(true);
+      const libraryError = JSON.parse((invalidLibraryCall.result.content[0].text as string).replace(/^Error: /, ''));
+      expect(libraryError).toMatchObject({
+        code: 'E_BAD_INPUT',
+        issues: expect.arrayContaining([
+          { field: 'limit', reason: 'unsupported_field', expected: expect.stringMatching(/\bk\b.*search/i) },
+          { field: 'status', reason: 'unsupported_field', expected: expect.stringMatching(/\blist\b/i) },
+        ]),
+      });
+      expect(library.inputSchema.properties.k.description).toMatch(/\bsearch\b/i);
+
       const historyCall = await client.request(6, 'tools/call', {
         name: 'chat_history',
         arguments: { action: 'search', search: { query: 'missing' }, scope: 'current' },
@@ -1273,7 +1303,7 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       const listed = await client.request(2, 'tools/list', {});
       expect(listed.result.tools.map((tool: any) => tool.name)).toEqual(expect.arrayContaining(['project_instructions', 'library_save']));
       expect(listed.result.tools.find((tool: any) => tool.name === 'cross_session_memory').inputSchema.properties.target.enum)
-        .toEqual(['agent', 'project', 'shared', 'user']);
+        .toEqual(['project', 'user']);
       expect(bridgeDescriptionBudgetProblems(listed.result.tools)).toEqual([]);
       let id = 2;
       const call = async (name: string, args: Record<string, unknown>) => {
@@ -1281,19 +1311,43 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
         expect(reply.error).toBeUndefined();
         return reply.result;
       };
-      const updated = await call('project_instructions', { instructions: 'Keep delivery accessible.', future_option: 'PRIVATE_VALUE' });
+      const updated = await call('project_instructions', { new_text: 'Keep delivery accessible.', future_option: 'PRIVATE_VALUE' });
       expect(updated.isError).toBeFalsy();
       expect(JSON.parse(updated.content.at(-1).text)).toEqual({ ignored_fields: ['future_option'] });
       expect(JSON.stringify(updated)).not.toContain('PRIVATE_VALUE');
       expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'Keep delivery accessible.' });
-      const instructionsSchema = listed.result.tools.find((tool: any) => tool.name === 'project_instructions').inputSchema.properties.instructions;
-      expect(instructionsSchema.description).toContain('4000 UTF-16 code units');
-      expect(instructionsSchema.maxLength).toBeUndefined();
-      const tooLong = await call('project_instructions', { instructions: '😀'.repeat(2000) + 'x' });
+      const instructionsTool = listed.result.tools.find((tool: any) => tool.name === 'project_instructions');
+      expect(instructionsTool.description).toBe("Edit only the project's standing rules: replace an exact passage or append nonblank text. Read rules from project context; this is not a task or goal status tool.");
+      expect(Object.keys(instructionsTool.inputSchema.properties).sort()).toEqual(['new_text', 'old_text']);
+      expect(instructionsTool.inputSchema.required).toEqual(['new_text']);
+      const { createProjectInstructionsTool } = await import('../../../../src/core-agent/src/tools/project-instructions-tool');
+      const nativeSchema = createProjectInstructionsTool({ edit: async () => ({ ok: true }) }).inputSchema as any;
+      for (const field of ['old_text', 'new_text']) {
+        expect(instructionsTool.inputSchema.properties[field].description).toBe(nativeSchema.properties[field].description);
+      }
+      expect(instructionsTool.inputSchema.properties.new_text.maxLength).toBeUndefined();
+      const tooLong = await call('project_instructions', { old_text: 'Keep delivery accessible.', new_text: '😀'.repeat(2000) + 'x' });
       expect(tooLong.isError).toBe(true);
       expect(JSON.parse(tooLong.content[0].text)).toEqual({ ok: false, error: 'too_long', limit: 4000, actual: 4001 });
       expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'Keep delivery accessible.' });
-      expect((await call('project_instructions', { instructions: 'Corrected replacement.' })).isError).toBeFalsy();
+      // The retired whole-file field and a call without new_text are refused
+      // with the same explanation, and nothing is written.
+      for (const args of [{ instructions: '?' }, { instructions: 'Whole file.', new_text: 'Whole file.' }, {}]) {
+        const refused = await call('project_instructions', args);
+        expect(refused.isError).toBe(true);
+        // Schema refusals carry the explanation as the issue's expected value;
+        // host refusals use the bridge's existing error text. Both name the new form.
+        const errorText = refused.content.map((block: any) => block.text).join('\n');
+        expect(errorText).toContain('is no longer accepted): use this tool only for a rule edit');
+        expect(errorText).toContain('Read rules from project context.');
+      }
+      for (const new_text of ['', ' ']) {
+        const refused = await call('project_instructions', { new_text });
+        expect(refused.isError).toBe(true);
+        expect(refused.content.map((block: any) => block.text).join('\n')).toContain('retry only for an actual rule edit');
+      }
+      expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'Keep delivery accessible.' });
+      expect((await call('project_instructions', { old_text: 'Keep delivery accessible.', new_text: 'Corrected replacement.' })).isError).toBeFalsy();
       expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: 'Corrected replacement.' });
       expect((await call('cross_session_memory', { action: 'add', target: 'project', content: 'The audience uses keyboards.' })).isError).toBeFalsy();
       expect(memory.listEntries(TEST_UID, { project: pid }).entries).toEqual(['The audience uses keyboards.']);
@@ -1311,7 +1365,11 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       fs.writeFileSync(path.join(tmpDir, 'revision.md'), 'MCP revision');
       expect((await call('library_save', { name: 'deliverable.md', source_path: 'revision.md', expected_revision: receipt.revision })).isError).toBeFalsy();
       expect(await files.readProjectTextFile(TEST_UID, pid, 'deliverable.md')).toMatchObject({ content: 'MCP revision' });
-      expect((await call('library_save', { source_path: 'deliverable.md' })).isError).toBe(true);
+      const duplicate = await call('library_save', { source_path: 'deliverable.md' });
+      expect(duplicate.isError).toBeFalsy();
+      expect(JSON.parse(duplicate.content[0].text)).toMatchObject({ ok: true, path: 'deliverable-2.md' });
+      expect(await files.readProjectTextFile(TEST_UID, pid, 'deliverable-2.md')).toMatchObject({ content: fs.readFileSync(path.join(tmpDir, 'deliverable.md'), 'utf8') });
+      expect(await files.readProjectTextFile(TEST_UID, pid, 'deliverable.md')).toMatchObject({ content: 'MCP revision' });
       expect((await call('todo_tasks', { action: 'complete', task_id: 'forged' })).isError).toBe(true);
     } finally {
       client.kill();
@@ -1359,12 +1417,13 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
     const native = await nativeTurn('before');
     const initialRules = 'Preserve keyboard access.';
     const initialFact = 'The supported locale is English.';
-    await native('project_instructions', { instructions: initialRules });
-    expect(await native('project_instructions', { instructions: '😀'.repeat(2000) + 'x' }, true))
+    await native('project_instructions', { new_text: initialRules });
+    expect(await native('project_instructions', { old_text: initialRules, new_text: '😀'.repeat(2000) + 'x' }, true))
       .toEqual({ ok: false, error: 'too_long', limit: 4000, actual: 4001 });
     expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: initialRules });
     await native('cross_session_memory', { action: 'add', target: 'project', content: initialFact });
-    await native('cross_session_memory', { action: 'add', target: 'agent', content: 'Native private note.' });
+    // The retired per-Agent scope is a parameter error in every runtime.
+    await native('cross_session_memory', { action: 'add', target: 'agent', content: 'Native private note.' }, true);
     fs.writeFileSync(path.join(tmpDir, 'shared.md'), 'Native draft.');
     await native('library_save', { source_path: 'shared.md' });
 
@@ -1381,13 +1440,14 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
         expect(reply.result.isError, JSON.stringify(reply.result)).toBeFalsy();
         return JSON.parse(reply.result.content[0].text);
       };
-      expect((await call('cross_session_memory', { action: 'list', target: 'project' })).entries).toEqual([initialFact]);
-      expect((await call('cross_session_memory', { action: 'list', target: 'agent' })).entries).toEqual([]);
+      const summaries = (receipt: any) => receipt.entries.map((e: any) => e.summary);
+      expect(summaries(await call('cross_session_memory', { action: 'list', target: 'project' }))).toEqual([initialFact]);
+      const retired = await client.request(++id, 'tools/call', { name: 'cross_session_memory', arguments: { action: 'add', target: 'agent', content: 'CLI private note.' } });
+      expect(retired.result.isError).toBe(true);
       const revisedFact = 'The supported locales are English and Chinese.';
       await call('cross_session_memory', { action: 'replace', target: 'project', old_text: initialFact, content: revisedFact });
-      await call('cross_session_memory', { action: 'add', target: 'agent', content: 'CLI private note.' });
       const revisedRules = `${initialRules}\nTranslate visible controls.`;
-      await call('project_instructions', { instructions: revisedRules });
+      await call('project_instructions', { new_text: 'Translate visible controls.' });
       const checkout = await call('library_save', { action: 'checkout', name: 'shared.md', source_path: 'cli-edit.md' });
       expect(fs.readFileSync(path.join(tmpDir, 'cli-edit.md'), 'utf8')).toBe('Native draft.');
       fs.writeFileSync(path.join(tmpDir, 'cli-edit.md'), 'Native draft.\nCLI revision.');
@@ -1399,16 +1459,17 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       // A rebuilt native runner reads CLI changes and may continue editing;
       // neither runtime gets ownership of the other Agent's private memory.
       const nextNative = await nativeTurn('after');
-      expect((await nextNative('cross_session_memory', { action: 'list', target: 'project' })).entries).toEqual([revisedFact]);
-      expect((await nextNative('cross_session_memory', { action: 'list', target: 'agent' })).entries).toEqual(['Native private note.']);
+      expect(summaries(await nextNative('cross_session_memory', { action: 'list', target: 'project' }))).toEqual([revisedFact]);
       const nextCopy = await nextNative('library_save', { action: 'checkout', name: 'shared.md', source_path: 'native-again.md' });
       expect(fs.readFileSync(path.join(tmpDir, 'native-again.md'), 'utf8')).toBe('Native draft.\nCLI revision.');
       fs.writeFileSync(path.join(tmpDir, 'native-again.md'), 'Native draft.\nCLI revision.\nNative follow-up.');
       await nextNative('library_save', { name: 'shared.md', source_path: 'native-again.md', expected_revision: nextCopy.revision });
-      await nextNative('project_instructions', { instructions: `${revisedRules}\nReview focus order.` });
+      await nextNative('project_instructions', { new_text: 'Review focus order.' });
       await nextNative('cross_session_memory', { action: 'remove', target: 'project', old_text: revisedFact });
-      expect((await call('cross_session_memory', { action: 'list', target: 'project' })).entries).toEqual([]);
-      expect((await call('cross_session_memory', { action: 'list', target: 'agent' })).entries).toEqual(['CLI private note.']);
+      expect(summaries(await call('cross_session_memory', { action: 'list', target: 'project' }))).toEqual([]);
+      // Neither runtime wrote the retired per-Agent store.
+      expect(memory.listAgentEntries(TEST_UID, 'native-author').entries).toEqual([]);
+      expect(memory.listAgentEntries(TEST_UID, `a-${label}`).entries).toEqual([]);
       expect(await projects.readProjectInstructions(TEST_UID, pid)).toMatchObject({ content: `${revisedRules}\nReview focus order.` });
       expect(await files.readProjectTextFile(TEST_UID, pid, 'shared.md')).toMatchObject({ content: 'Native draft.\nCLI revision.\nNative follow-up.' });
       expect(indexUpdates).toEqual([
@@ -1424,124 +1485,110 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
     client.assertCleanOutput();
   });
 
-  it('persists caller-bound single and batch memory edits with the memory grant', async () => {
+  it('keeps a CLI without a project to read-only user memory, matching the native definition', async () => {
     const bridge = await startLifecycleBridge('memory');
     const client = new McpStdioClient({ ...bridge.serverEnv, ORKAS_BRIDGE_CAPABILITIES: 'memory.agent' });
     try {
-      await client.request(1, 'initialize', {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'vitest', version: '0' },
-      });
+      await client.request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'vitest', version: '0' } });
       client.notify('notifications/initialized');
-
       const tools = await client.request(2, 'tools/list', {});
       expect(tools.result.tools.map((tool: any) => tool.name)).not.toContain('project_instructions');
       expect(tools.result.tools.map((tool: any) => tool.name)).not.toContain('library_save');
-      const memoryTool = tools.result.tools.find(
-        (tool: any) => tool.name === 'cross_session_memory',
-      );
-      expect(memoryTool).toBeTruthy();
-      // The CLI copy must state the same admission rule and content advice as
-      // the native read-only-global variant; a drifted copy fails here.
+      const memoryTool = tools.result.tools.find((tool: any) => tool.name === 'cross_session_memory');
+      // The CLI copy states the same rules as the native read-only-user
+      // variant; a drifted copy fails here.
       const { createCrossSessionMemoryTool } = await import('../../../../src/core-agent/src/tools/memory-tool');
       const native = createCrossSessionMemoryTool({} as any, { globalTiersReadOnly: true });
       expect(memoryTool.description).toBe(native.description);
-      expect(memoryTool.inputSchema.properties.content.description)
-        .toBe((native.inputSchema as any).properties.content.description);
-      expect(memoryTool.inputSchema.properties.content).not.toHaveProperty('maxLength');
-      expect(memoryTool.inputSchema.properties.target.enum).toContain('agent');
+      for (const field of ['content', 'target', 'action', 'id', 'query']) {
+        expect(memoryTool.inputSchema.properties[field].description).toBe((native.inputSchema as any).properties[field].description);
+      }
+      expect(memoryTool.inputSchema.properties.target.enum).toEqual(['user']);
       expect(memoryTool.inputSchema.properties).not.toHaveProperty('agent_id');
+      const added = await client.request(3, 'tools/call', { name: 'cross_session_memory', arguments: { action: 'add', content: 'CLI memory without a project' } });
+      expect(added.result.isError).toBe(true);
+      expect(added.result.content[0].text).toContain('read-only');
+      const listed = await client.request(4, 'tools/call', { name: 'cross_session_memory', arguments: { action: 'list' } });
+      expect(JSON.parse(listed.result.content[0].text)).toMatchObject({ ok: true, entries: [], total: 0 });
+      expect(fs.existsSync(path.join(tmpDir, TEST_UID, 'cloud', 'memory', 'agents', 'a-memory'))).toBe(false);
+      expect(fs.existsSync(path.join(tmpDir, TEST_UID, 'cloud', 'memory', 'about'))).toBe(false);
+    } finally {
+      client.kill();
+      await client.waitForExit();
+      await bridge.close();
+    }
+    client.assertCleanOutput();
+  }, 20000);
 
-      const added = await client.request(3, 'tools/call', {
-        name: 'cross_session_memory',
-        arguments: {
-          action: 'add',
-          target: 'agent',
-          content: 'CLI memory survives future runs',
-        },
-      });
-      expect(added.result.isError).not.toBe(true);
-
-      const memoryFile = path.join(
-        tmpDir,
-        TEST_UID,
-        'cloud',
-        'memory',
-        'agents',
-        'a-memory',
-        'MEMORY.md',
-      );
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('CLI memory survives future runs');
-
-      const listed = await client.request(4, 'tools/call', {
-        name: 'cross_session_memory',
-        arguments: { action: 'list' },
-      });
-      expect(JSON.parse(listed.result.content[0].text)).toMatchObject({
-        ok: true,
-        entries: ['CLI memory survives future runs'],
-      });
-
-      const replaced = await client.request(5, 'tools/call', {
-        name: 'cross_session_memory',
-        arguments: {
-          action: 'replace',
-          target: 'agent',
-          old_text: 'CLI memory survives future runs',
-          content: 'CLI memory was corrected',
-        },
-      });
-      expect(replaced.result.isError).not.toBe(true);
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('CLI memory was corrected');
-
-      const invalid = await client.request(6, 'tools/call', {
-        name: 'cross_session_memory',
-        arguments: { action: 'add', target: 'agent' },
-      });
-      expect(invalid.result.isError).toBe(true);
-      expect(JSON.parse(invalid.result.content[0].text).error).toContain('empty content');
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('CLI memory was corrected');
-
-      const removed = await client.request(7, 'tools/call', {
-        name: 'cross_session_memory',
-        arguments: {
-          action: 'remove',
-          old_text: 'CLI memory was corrected',
-        },
-      });
-      expect(removed.result.isError).not.toBe(true);
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('');
+  it('persists caller-bound single and batch project memory edits with the project grant', async () => {
+    const projects = await import('../../../../src/main/features/projects');
+    const memory = await import('../../../../src/main/features/memory');
+    const created = await projects.createProject(TEST_UID, 'CLI memory');
+    if (!created.ok) throw new Error('fixture failed');
+    const pid = created.project.project_id;
+    const scope = { project: pid };
+    const bridge = await startLifecycleBridge('memory-project', pid);
+    const client = new McpStdioClient({ ...bridge.serverEnv, ORKAS_BRIDGE_CAPABILITIES: 'memory.agent,project.context.write' });
+    let id = 0;
+    const call = (args: Record<string, unknown>) => client.request(++id + 10, 'tools/call', { name: 'cross_session_memory', arguments: args });
+    const texts = () => [...memory.listEntries(TEST_UID, scope).entries].sort();
+    try {
+      await client.request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'vitest', version: '0' } });
+      client.notify('notifications/initialized');
+      const tools = await client.request(2, 'tools/list', {});
+      const memoryTool = tools.result.tools.find((tool: any) => tool.name === 'cross_session_memory');
+      const { createCrossSessionMemoryTool } = await import('../../../../src/core-agent/src/tools/memory-tool');
+      const native = createCrossSessionMemoryTool({} as any, { includeProjectTier: true, globalTiersReadOnly: true });
+      expect(memoryTool.description).toBe(native.description);
+      expect(memoryTool.inputSchema.properties.target.description).toBe((native.inputSchema as any).properties.target.description);
+      expect(memoryTool.inputSchema.properties.target.enum).toEqual(['project', 'user']);
       expect(memoryTool.inputSchema.properties.action.enum).toContain('batch');
       expect(memoryTool.inputSchema.properties.operations.items.additionalProperties).toBe(false);
+
+      // The default scope is the run's project; one file per entry.
+      const added = await call({ action: 'add', content: 'CLI memory survives future runs' });
+      expect(added.result.isError).not.toBe(true);
+      const receipt = JSON.parse(added.result.content[0].text);
+      expect(receipt).toMatchObject({ ok: true, changed: true, entry: { id: expect.stringMatching(/^[0-9a-f]{10}$/), summary: 'CLI memory survives future runs' } });
+      expect(receipt).not.toHaveProperty('entries');
+      expect(fs.readdirSync(path.join(tmpDir, TEST_UID, 'cloud', 'projects', pid, 'memory'))).toEqual([`${receipt.entry.id}.md`]);
+      const listed = JSON.parse((await call({ action: 'list' })).result.content[0].text);
+      expect(listed.entries.map((e: any) => e.summary)).toEqual(['CLI memory survives future runs']);
+      expect(JSON.parse((await call({ action: 'read', id: receipt.entry.id })).result.content[0].text))
+        .toEqual({ ok: true, entry: { id: receipt.entry.id, text: 'CLI memory survives future runs' } });
+      expect(JSON.parse((await call({ action: 'search', query: 'future runs' })).result.content[0].text)).toMatchObject({ ok: true, total: 1 });
+
+      expect((await call({ action: 'replace', id: receipt.entry.id, content: 'CLI memory was corrected' })).result.isError).not.toBe(true);
+      expect(texts()).toEqual(['CLI memory was corrected']);
+      const both = await call({ action: 'replace', id: receipt.entry.id, old_text: 'CLI memory was corrected', content: 'x' });
+      expect(both.result.isError).toBe(true);
+      const invalid = await call({ action: 'add' });
+      expect(invalid.result.isError).toBe(true);
+      expect(JSON.parse(invalid.result.content[0].text).error).toContain('empty content');
+      const removed = await call({ action: 'remove', old_text: 'CLI memory was corrected' });
+      expect(removed.result.isError).not.toBe(true);
+      expect(texts()).toEqual([]);
+
       const revision = JSON.parse(removed.result.content[0].text).revision;
-      const callBatch = (id: number, operations: any[], expected_revision = revision, target = 'agent') => client.request(id, 'tools/call', {
-        name: 'cross_session_memory', arguments: { action: 'batch', target, expected_revision, operations },
-      });
-      const batch = await callBatch(8, [{ action: 'add', content: 'Batch fact' }]);
+      const callBatch = (operations: any[], expected_revision = revision, target = 'project') =>
+        call({ action: 'batch', target, expected_revision, operations });
+      const batch = await callBatch([{ action: 'add', content: 'Batch fact' }]);
       expect(batch.result.isError).not.toBe(true);
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('Batch fact');
-      const stale = await callBatch(9, [{ action: 'add', content: 'Stale fact' }]);
+      expect(texts()).toEqual(['Batch fact']);
+      const stale = await callBatch([{ action: 'add', content: 'Stale fact' }]);
       expect(stale.result.isError).toBe(true);
       expect(JSON.parse(stale.result.content[0].text).error).toContain('conflict');
       const currentRevision = JSON.parse(batch.result.content[0].text).revision;
-      const invalidBatch = await callBatch(10, [{ action: 'remove', old_text: 'Batch fact' }, { action: 'add', content: 'bad § fact' }], currentRevision);
+      const invalidBatch = await callBatch([{ action: 'remove', old_text: 'Batch fact' }, { action: 'add', content: 'bad § fact' }], currentRevision);
       expect(invalidBatch.result.isError).toBe(true);
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('Batch fact');
-      const denied = await callBatch(11, [{ action: 'add', content: 'Global fact' }], currentRevision, 'shared');
-      expect(denied.result.isError).toBe(true);
-      const injected = await callBatch(12, [{ action: 'add', content: 'new', target: 'user' }], currentRevision);
+      for (const target of ['shared', 'agent', 'user']) {
+        expect((await callBatch([{ action: 'add', content: 'Global fact' }], currentRevision, target)).result.isError).toBe(true);
+      }
+      const injected = await callBatch([{ action: 'add', content: 'new', target: 'user' }], currentRevision);
       expect(injected.result.isError).toBe(true);
-      expect(fs.readFileSync(memoryFile, 'utf8')).toBe('Batch fact');
-      expect(fs.existsSync(path.join(
-        tmpDir,
-        TEST_UID,
-        'cloud',
-        'memory',
-        'agents',
-        'another-agent',
-        'MEMORY.md',
-      ))).toBe(false);
+      expect(texts()).toEqual(['Batch fact']);
+      expect(memory.listEntries(TEST_UID, 'user').entries).toEqual([]);
+      expect(fs.existsSync(path.join(tmpDir, TEST_UID, 'cloud', 'memory', 'agents'))).toBe(false);
     } finally {
       client.kill();
       await client.waitForExit();
@@ -1892,6 +1939,9 @@ describe.each(['legacy', 'modern'] as const)('CLI history process discovery on %
         { id: `intervening-a${i}`, from: 'commander', text: `Unrelated response ${i}` },
       ]).flat(),
       { id: 'current', from: 'user', text: 'CURRENT_TRIGGER' },
+      { id: 'delivery', from: 'a2', task_id: 'draft', text: 'Exact predecessor checkpoint.',
+        produced: ['Exports/handed-off.pdf'],
+        process: [{ type: 'progress', text: 'WORKER_PROCESS_EXCLUDED' }] },
       { id: 'later', from: 'commander', text: 'LATER_CONCURRENT' },
     ]) {
       const { msgIndex } = await appendJsonlAtomic(conversationMessageFile(TEST_UID, 'history'), row);
@@ -1900,6 +1950,7 @@ describe.each(['legacy', 'modern'] as const)('CLI history process discovery on %
     const { startBridge } = await import('../../../../src/main/features/local_agents/bridge');
     const bridge = await startBridge({ uid: TEST_UID, cid: 'history', agentId: 'a1', agentName: 'Agent', cli: 'codex', permissionPolicy: 'ask',
       currentMessageId: 'current', runId: 'history-recovery', configDir: path.join(tmpDir, 'rundir'),
+      predecessorHistoryRecords: [{ messageId: 'delivery', taskId: 'draft', actorId: 'a2', includeProduced: true }],
       sandboxEnv: { ORKAS_NODE: TEST_NODE, ORKAS_BUNDLED_NODE: TEST_NODE, ORKAS_PC_DIR: process.cwd(), ORKAS_WORKSPACE_ROOT: tmpDir, ELECTRON_RUN_AS_NODE: '1' },
     });
     const client = new McpStdioClient(bridge.serverEnv);
@@ -1918,6 +1969,17 @@ describe.each(['legacy', 'modern'] as const)('CLI history process discovery on %
       const defaulted = await client.request(103, 'tools/call', { name: 'chat_history', arguments: { action: 'read', scope: 'current' } });
       expect(defaulted.result.isError).not.toBe(true);
       expect(defaulted.result.content[0].text).toContain('Unrelated response 5');
+      expect(defaulted.result.content[0].text).not.toContain('Exact predecessor checkpoint.');
+      const delivery = await client.request(104, 'tools/call', { name: 'chat_history', arguments: {
+        action: 'read', scope: 'current', read: { record_id: 'delivery' },
+      } });
+      expect(delivery.result.isError).not.toBe(true);
+      expect(payload(delivery.result.content[0].text)).toBe('Exact predecessor checkpoint.\nproduced: ["Exports/handed-off.pdf"]');
+      expect(delivery.result.content[0].text).not.toMatch(/process_read|WORKER_PROCESS_EXCLUDED|LATER_CONCURRENT/);
+      const later = await client.request(105, 'tools/call', { name: 'chat_history', arguments: {
+        action: 'read', scope: 'current', read: { record_id: 'later' },
+      } });
+      expect(later.result.isError).toBe(true);
       const badProcess = await client.request(101, 'tools/call', { name: 'chat_history', arguments: {
         action: 'read_process', scope: 'current', process: { record_id: '', process_index: 0 },
       } });

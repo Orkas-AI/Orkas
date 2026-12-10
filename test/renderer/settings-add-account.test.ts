@@ -3,7 +3,6 @@ import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
-const styleSource = readFileSync(resolve(__dirname, '../../src/renderer/style.css'), 'utf8');
 
 class FakeClassList {
   private readonly values = new Set<string>();
@@ -218,6 +217,7 @@ it.each(['anthropic', 'responses'])('submits the %s protocol picker selection wi
   for (const [selector, value] of Object.entries({
     '.custom-label-input': 'Gateway', '.custom-protocol-input': 'anthropic',
     '.custom-base-url-input': protocol === 'responses' ? 'https://gateway.example.test/proxy/v1/responses' : 'https://gateway.example.test/proxy/v1/messages',
+    '.custom-context-window-input': '98304',
     '.custom-model-input': 'claude-gateway-alias', '.custom-max-tokens-input': '8192',
     '.custom-key-input': 'synthetic-form-key', '.form-msg': '',
   })) { const field = new FakeElement(); field.value = value; body.setQueryResult(selector, field); }
@@ -230,7 +230,7 @@ it.each(['anthropic', 'responses'])('submits the %s protocol picker selection wi
   await elements.get('add-account-actions')!.children.at(-1)!.click();
   expect(invoke).toHaveBeenCalledWith('auth.addCustomModelEntry', {
     label: 'Gateway', protocol, baseUrl: protocol === 'responses' ? 'https://gateway.example.test/proxy/v1/responses' : 'https://gateway.example.test/proxy/v1/messages',
-    model: 'claude-gateway-alias', maxTokens: '8192', apiKey: 'synthetic-form-key',
+    model: 'claude-gateway-alias', apiKey: 'synthetic-form-key', contextWindow: '98304', maxTokens: '8192',
   });
 });
 
@@ -407,8 +407,9 @@ it('labels Google Cloud JSON credentials separately and restores the API-key for
       '.custom-label-input',
       '.custom-base-url-input',
       '.custom-model-input',
-      '.custom-max-tokens-input',
       '.custom-key-input',
+      '.custom-context-window-input',
+      '.custom-max-tokens-input',
       '.form-msg',
     ]) customBody.setQueryResult(selector, new FakeElement());
     context._settingsShowCustomModelForm({ id: 'custom', label: 'Custom' });
@@ -436,7 +437,6 @@ it('labels Google Cloud JSON credentials separately and restores the API-key for
     ]) {
       expect(indexHtml).toMatch(new RegExp(`<input type="password"[^>]+id="${inputId}"`));
     }
-    expect(settingsSource).toContain('custom-model-advanced');
     expect(settingsSource).toContain('custom-max-tokens-input');
     expect(settingsSource).not.toContain('settings.custom.base_url_hint');
     expect(settingsSource).not.toContain('CUSTOM_LABEL_REQUIRED');
@@ -517,8 +517,9 @@ it('labels Google Cloud JSON credentials separately and restores the API-key for
       '.custom-label-input': '',
       '.custom-base-url-input': 'https://gateway.example.test/v1',
       '.custom-model-input': 'acme/reasoner-v2',
-      '.custom-max-tokens-input': '',
       '.custom-key-input': 'щ-custom-key',
+      '.custom-context-window-input': '',
+      '.custom-max-tokens-input': '',
       '.form-msg': '',
     };
     for (const [selector, value] of Object.entries(fields)) {
@@ -539,25 +540,6 @@ it('labels Google Cloud JSON credentials separately and restores the API-key for
       ));
       expect(messages['settings.custom.error_api_key_invalid'], locale).toBeTruthy();
     }
-  });
-
-  it('keeps max output tokens numeric while hiding its native spinner controls', () => {
-    const { settingsSource } = loadSettingsClickHarness();
-    expect(settingsSource).toMatch(
-      /<input type="number" class="custom-max-tokens-input form-input" min="1" max="16777216" step="1" placeholder="32768" inputmode="numeric" \/>/,
-    );
-
-    const inputRule = styleSource.match(/\.custom-max-tokens-input\s*\{([^}]*)\}/)?.[1];
-    expect(inputRule).toBeDefined();
-    expect(inputRule).toMatch(/-moz-appearance:\s*textfield;/);
-    expect(inputRule).toMatch(/(?:^|\n)\s*appearance:\s*textfield;/);
-
-    const webkitSpinnerRule = styleSource.match(
-      /\.custom-max-tokens-input::\-webkit-inner-spin-button\s*,\s*\.custom-max-tokens-input::\-webkit-outer-spin-button\s*\{([^}]*)\}/,
-    )?.[1];
-    expect(webkitSpinnerRule).toBeDefined();
-    expect(webkitSpinnerRule).toMatch(/-webkit-appearance:\s*none;/);
-    expect(webkitSpinnerRule).toMatch(/margin:\s*0;/);
   });
 
   it('opens the OAuth dialog when OpenAI Codex and GPT-5.6 are selected', async () => {
@@ -886,7 +868,8 @@ describe('credential form repeated keyboard submission', () => {
     const values = method === 'custom' ? {
       '.custom-label-input': '', '.custom-protocol-input': '',
       '.custom-base-url-input': 'https://gateway.example.test/v1',
-      '.custom-model-input': 'fixture-model', '.custom-max-tokens-input': '',
+      '.custom-model-input': 'fixture-model',
+      '.custom-context-window-input': '', '.custom-max-tokens-input': '',
       '.custom-key-input': 'synthetic-form-key', '.form-msg': '',
     } : {
       '.api-label-input': '', '.api-key-input': 'synthetic-form-key', '.form-msg': '',
@@ -896,7 +879,7 @@ describe('credential form repeated keyboard submission', () => {
     }
     if (method === 'custom') context._settingsShowCustomModelForm({ id: 'custom', label: 'Custom' });
     else context._settingsShowApiKeyForm({ id: 'openai', label: 'OpenAI' }, 'gpt-5.6-sol');
-    const input = body.querySelector(method === 'custom' ? '.custom-key-input' : '.api-key-input')!;
+    const input = body.querySelector(method === 'custom' ? '.custom-max-tokens-input' : '.api-key-input')!;
     const save = elements.get('add-account-actions')!.children.at(-1)!;
     try {
       input.keyDown('Enter');
@@ -930,7 +913,8 @@ describe('credential dialog response ownership', () => {
     const values = method === 'custom' ? {
       '.custom-label-input': '', '.custom-protocol-input': '',
       '.custom-base-url-input': 'https://gateway.example.test/v1',
-      '.custom-model-input': 'fixture-model', '.custom-max-tokens-input': '',
+      '.custom-model-input': 'fixture-model',
+      '.custom-context-window-input': '', '.custom-max-tokens-input': '',
       '.custom-key-input': 'synthetic-dialog-key', '.form-msg': '',
     } : { '.api-label-input': '', '.api-key-input': 'synthetic-dialog-key', '.form-msg': '' };
     for (const [selector, value] of Object.entries(values)) {

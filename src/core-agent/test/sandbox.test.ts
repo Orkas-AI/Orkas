@@ -639,6 +639,8 @@ describe("augmentPath", () => {
       const inv = buildShellInvocation("powershell.exe", command, "win32");
       expect(inv.kind).toBe("powershell");
       const wrappedCommand = [
+        "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }",
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
         "& {",
         command,
         "$orkasCommandSucceeded = $?",
@@ -656,6 +658,26 @@ describe("augmentPath", () => {
         "-Command",
         wrappedCommand,
       ]);
+    });
+
+    // U005 (2026-11-30): Turkish Windows PowerShell wrote cp857, which the
+    // output decoder read as windows-1252 (`SÖZLÜK` -> `S™ZLšK`).
+    it.each(["powershell.exe", "pwsh.exe"])("asks %s for UTF-8 output before the command runs", (shell) => {
+      const command = "Get-ChildItem -Name";
+      const script = buildShellInvocation(shell, command, "win32").args.at(-1)!;
+      const prelude = script.slice(0, script.indexOf("& {"));
+      expect(prelude).toContain("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+      expect(prelude).toContain("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+      // A host without a console keeps its encoding instead of failing.
+      expect(prelude).toMatch(/^try \{ \[Console\]::OutputEncoding = .* \} catch \{ \}$/m);
+      expect(script.indexOf(command)).toBeGreaterThan(script.indexOf("& {"));
+    });
+
+    it("keeps the UTF-8 request ahead of a lowered && chain", () => {
+      const script = buildShellInvocation("powershell.exe", "Write-Output a && Write-Output b", "win32").args.at(-1)!;
+      const prelude = script.indexOf("$OutputEncoding = ");
+      expect(prelude).toBeGreaterThanOrEqual(0);
+      expect(prelude).toBeLessThan(script.indexOf("$orkasChainSucceeded_"));
     });
 
     it("keeps explicit Git Bash-style shells POSIX-shaped on Windows", () => {

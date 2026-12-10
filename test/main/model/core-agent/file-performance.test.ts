@@ -208,7 +208,7 @@ it.skipIf(!RG_AVAILABLE).each(['burst', 'paced'] as const)('PF-19 completes repo
   expect(workbook).toEqual(originalWorkbook);
   expect(search.available).toBe(true); expect(search.error).toBeUndefined(); expect(search.capped).toBe(false);
   expect(search.hits.map(hit => path.basename(hit.path)).sort()).toEqual(expectedHits);
-  expect(search.hits.every(hit => hit.line === 2 && hit.text === 'PF_NEEDLE')).toBe(true);
+  expect(search.hits.every(hit => hit.line === 2 && hit.snippet === 'PF_NEEDLE')).toBe(true);
   for (const { target } of inputs) complete(fs.readFileSync(target), expected);
   expect(logs.warn).toBe(0); expect(logs.error).toBe(0);
   console.log('[PF-19 code-search-office]', JSON.stringify({ arrival, tasks: 8, appends: 120, finishes, fileBytes: expected.length,

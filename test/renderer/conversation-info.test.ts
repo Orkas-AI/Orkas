@@ -38,6 +38,7 @@ function renderFilesResult(snapshot: {
   const tabs = [
     { dataset: { infoTab: 'files' }, classList: { toggle() {} }, addEventListener(type: string, fn: () => void) { (this as any)[`on${type}`] = fn; } },
     { dataset: { infoTab: 'attachments' }, classList: { toggle() {} }, addEventListener(type: string, fn: () => void) { (this as any)[`on${type}`] = fn; } },
+    { dataset: { infoTab: 'browser' }, classList: { toggle() {} }, addEventListener(type: string, fn: () => void) { (this as any)[`on${type}`] = fn; } },
   ];
 
   const context: any = {
@@ -66,6 +67,7 @@ function renderFilesResult(snapshot: {
           if (snapshot.historyError) return { ok: false, error: snapshot.historyError };
           return { ok: true, conversation: { title: 'Current title' }, history: snapshot.history };
         }
+
         if (url.includes('/files')) return { ok: true, ...snapshot.files };
         if (url.includes('/attachments')) return {
           ok: true,
@@ -236,7 +238,61 @@ describe('ConversationInfo files tab', () => {
 
       context.document.querySelectorAll('.conversation-info-tab')[0].onclick();
       await info.refresh('c1');
-      expect(body.innerHTML).toContain('is-error');
+      expect(body.innerHTML).toContain('No files yet');
+      expect(body.innerHTML).not.toContain('is-error');
+    });
+  });
+
+  it('keeps a confirmed attachment through a partial inventory and replaces it with a confirmed empty result', async () => {
+    const snapshot = { activeTab: 'attachments' as const, history: [], files: { items: [] },
+      attachments: [{ name: 'saved-roster.csv', bytes: 120 }] };
+    await renderFilesResult(snapshot, async context => {
+      const info = context.window.ConversationInfo;
+      const body = context.document.getElementById('conversation-info-body');
+      const fetch = context.apiFetch;
+      context.apiFetch = (url: string) => url.includes('/attachments')
+        ? Promise.resolve({ json: async () => ({ ok: true, items: [], readIncomplete: true }) }) : fetch(url);
+      await info.refreshAttachments('c1');
+      expect(body.innerHTML).toContain('saved-roster.csv');
+      expect(body.innerHTML).toContain('data-ci-retry-attachments');
+      context.apiFetch = fetch;
+      snapshot.attachments = [];
+      await info.refreshAttachments('c1');
+      expect(body.innerHTML).not.toContain('saved-roster.csv');
+      expect(body.innerHTML).not.toContain('data-ci-retry-attachments');
+    });
+  });
+
+  it('uses the current file result and its own retry state while history is unavailable', async () => {
+    const root = '/tmp/report-workspace';
+    const item = (name: string) => ({ name, relPath: name, path: `${root}/${name}`, bytes: 14 });
+    const snapshot = {
+      history: [], historyError: '',
+      files: { root, items: [item('original.txt')], readIncomplete: false },
+    };
+    await renderFilesResult(snapshot, async context => {
+      const info = context.window.ConversationInfo;
+      const body = context.document.getElementById('conversation-info-body');
+      expect(body.innerHTML).toContain('original.txt');
+
+      snapshot.historyError = 'History unavailable';
+      snapshot.files.items = [item('revision.txt')];
+      await info.refresh('c1');
+      expect(body.innerHTML).toContain('revision.txt');
+      expect(body.innerHTML).not.toContain('original.txt');
+      expect(body.innerHTML).not.toContain('is-error');
+
+      snapshot.files.items = [];
+      snapshot.files.readIncomplete = true;
+      await info.refresh('c1', { silent: true });
+      expect(body.innerHTML).toContain('revision.txt');
+      expect(body.innerHTML).toContain('data-ci-retry-files');
+
+      snapshot.files.readIncomplete = false;
+      await info.refreshFiles('c1');
+      expect(body.innerHTML).toContain('No files yet');
+      expect(body.innerHTML).not.toContain('revision.txt');
+      expect(body.innerHTML).not.toContain('data-ci-retry-files');
     });
   });
 
@@ -300,7 +356,8 @@ describe('ConversationInfo files tab', () => {
 
       context.document.querySelectorAll('.conversation-info-tab')[0].onclick();
       await info.refresh('c1');
-      expect(body.innerHTML).toContain('is-error');
+      expect(body.innerHTML).toContain('No files yet');
+      expect(body.innerHTML).not.toContain('is-error');
     });
   });
 
@@ -345,6 +402,36 @@ describe('ConversationInfo files tab', () => {
       const body = context.document.getElementById('conversation-info-body');
       expect(body.innerHTML).toContain('latest.txt');
       expect(body.innerHTML).not.toContain('previous.txt');
+    });
+  });
+
+  it('preserves confirmed files through incomplete reads without reusing another task’s list', async () => {
+    const root = '/tmp/report-workspace';
+    const item = (name: string) => ({ name, relPath: name, path: root + '/' + name, bytes: 4 });
+    await renderFilesResult({ history: [], files: { root, items: [item('previous.txt')] } }, async context => {
+      const info = context.window.ConversationInfo;
+      const body = context.document.getElementById('conversation-info-body');
+      const originalFetch = context.apiFetch;
+      let reply: Record<string, unknown> = { ok: true, root, readIncomplete: true, items: [item('readable.txt')] };
+      context.apiFetch = async (url: string) => url.endsWith('/files')
+        ? { json: async () => reply } : originalFetch(url);
+
+      await info.refresh('c1', { silent: true });
+      expect(body.innerHTML).toContain('previous.txt');
+      expect(body.innerHTML).toContain('readable.txt');
+      expect(body.innerHTML).toContain('Could not load the full file list.');
+
+      reply = { ok: false, error: 'transport failure' };
+      await info.refreshFiles('c1', { silent: true });
+      expect(body.innerHTML).toContain('previous.txt');
+      expect(body.innerHTML).toContain('Could not load the full file list.');
+
+      info.bind('c2');
+      info.open();
+      await info.refresh('c2', { silent: true });
+      expect(body.innerHTML).toContain('Could not load the full file list.');
+      expect(body.innerHTML).not.toContain('previous.txt');
+      expect(body.innerHTML).not.toContain('No files yet');
     });
   });
 
@@ -616,7 +703,7 @@ describe('ConversationInfo files tab', () => {
     );
   });
 
-  it('clears file loading when a silent refresh supersedes a visible refresh', async () => {
+  it('keeps confirmed files visible until a newer refresh succeeds', async () => {
     const snapshot = {
       history: [] as any[],
       files: {
@@ -664,7 +751,7 @@ describe('ConversationInfo files tab', () => {
       };
 
       const visibleRefresh = context.window.ConversationInfo.refreshFiles('c1');
-      expect(context.document.getElementById('conversation-info-body').innerHTML).toContain('Loading');
+      expect(context.document.getElementById('conversation-info-body').innerHTML).toContain('old.txt');
       await context.window.ConversationInfo.refreshFiles('c1', { silent: true });
       await visibleRefresh;
     });

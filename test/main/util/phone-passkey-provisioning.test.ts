@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
@@ -13,7 +14,13 @@ function lifecycle(name: string, helperFails = false, platform = 'darwin') {
   const verifyRuntimeRoot = vi.fn(() => []);
   const exit = vi.fn(() => { throw new Error('preparation-exit'); });
   const module = { exports: {} as any };
-  const gate = new Proxy({ PACKAGED_RUNTIME_KINDS: [], runtimeKey: (p: string, a: string) => `${p}-${a}`, verifyRuntimeRoot }, {
+  const { LIBRAW_RUNTIME_CONTRACT } = createRequire(import.meta.url)('../../../bin/runtime-gate.cjs');
+  const gate = new Proxy({
+    LIBRAW_RUNTIME_CONTRACT,
+    PACKAGED_RUNTIME_KINDS: [],
+    runtimeKey: (p: string, a: string) => `${p}-${a}`,
+    verifyRuntimeRoot,
+  }, {
     get: (target: any, key) => key in target ? target[key] : () => [],
   });
   const require = (key: string) => {

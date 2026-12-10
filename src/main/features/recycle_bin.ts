@@ -1487,16 +1487,20 @@ async function reactivateChatIndexRows(
 
     const rowDeleted = typeof row.deleted_at === 'string' && row.deleted_at;
     const metadataProjectId = typeof metadataRow?.project_id === 'string' && metadataRow.project_id ? metadataRow.project_id : '';
-    const canRepairMetadataProject = !row.project_id && metadataProjectId;
-    const canRepairLegacyProject = !row.project_id && legacyProjectId && fs.existsSync(projectMetaFile(uid, legacyProjectId));
-    if (!rowDeleted && !canRepairMetadataProject && !canRepairLegacyProject) continue;
+    const knownProjectId = metadataProjectId || pid;
+    const canRepairKnownProject = !row.project_id && knownProjectId;
+    // A conversation record without a project is valid for a global conversation.
+    // Only a missing record permits the batch-wide legacy inference.
+    const canRepairLegacyProject = !metadataRow && !row.project_id && !knownProjectId && legacyProjectId
+      && fs.existsSync(projectMetaFile(uid, legacyProjectId));
+    if (!rowDeleted && !canRepairKnownProject && !canRepairLegacyProject) continue;
 
     if (rowDeleted && metadataRow) {
       const revision = Math.max(Number(row._sync_rev) || 0, Number(metadataRow._sync_rev) || 0);
       Object.assign(row, metadataRow);
       row._sync_rev = revision;
-    } else if (canRepairMetadataProject) {
-      row.project_id = metadataProjectId;
+    } else if (canRepairKnownProject) {
+      row.project_id = knownProjectId;
     } else if (canRepairLegacyProject) {
       row.project_id = legacyProjectId;
     }
@@ -1520,13 +1524,51 @@ async function reactivateChatIndexRows(
   return Array.from(reactivated);
 }
 
-async function restoreProjectMetadata(uid: string, metadata: SyncRecycleMetadata | undefined): Promise<string[]> {
-  const restored: string[] = [];
-  for (const row of metadata?.project_rows || []) {
-    const pid = typeof row.project_id === 'string' ? row.project_id : '';
-    if (!safeId(pid)) continue;
+async function restoreProjectMetadata(
+  uid: string,
+  metadata: SyncRecycleMetadata | undefined,
+  availablePaths: string[],
+): Promise<string[]> {
+  if (!metadata?.project_rows?.length || !availablePaths.length) return [];
+
+  const legacyChatProjects = new Map<string, string>();
+  for (const row of metadata.chat_index_rows || []) {
+    if (safeId(row.conversation_id) && safeId(row.project_id)) {
+      legacyChatProjects.set(row.conversation_id, row.project_id);
+    }
+  }
+  const availableProjects = new Set<string>();
+  const cloudRoot = userCloudRoot(uid);
+  for (const relPath of availablePaths) {
+    const projectId = projectIdFromRelPath(relPath);
+    if (projectId) {
+      availableProjects.add(projectId);
+      continue;
+    }
+    // Older layouts put conversations and automation configs in global
+    // directories. Resolve ownership from their own persisted records.
+    const cid = chatCidFromRelPath(relPath);
+    const chatProject = cid ? legacyChatProjects.get(cid) : undefined;
+    if (chatProject) availableProjects.add(chatProject);
+    if (!autoTaskRootDeletedId(relPath)) continue;
     try {
-      const file = await resolveCloudRelPath(userCloudRoot(uid), `cloud/projects/${pid}/project.json`);
+      const config = await readJsonObject(await resolveCloudRelPath(cloudRoot, relPath));
+      const automationProject = config?.project_id;
+      if (safeId(automationProject)) availableProjects.add(automationProject);
+    } catch (err) {
+      log.warn('restore automation project lookup failed', {
+        path: logPathRef(relPath),
+        error: logRecycleErrorRef(err),
+      });
+    }
+  }
+
+  const restored: string[] = [];
+  for (const row of metadata.project_rows) {
+    const pid = row.project_id;
+    if (!availableProjects.has(pid)) continue;
+    try {
+      const file = await resolveCloudRelPath(cloudRoot, `cloud/projects/${pid}/project.json`);
       if (fs.existsSync(file)) continue;
       await writeJson(file, row);
       restored.push(`cloud/projects/${pid}/project.json`);
@@ -2084,13 +2126,15 @@ async function restoreBatch(
   const restored: string[] = [];
   const skipped: string[] = [];
   const failed: string[] = [];
+  const existingFiles: string[] = [];
   const now = new Date();
   for (const item of batch.items) {
     try {
       const src = await recycleFileAbs(uid, batchId, item.path);
       const dest = await resolveCloudRelPath(userCloudRoot(uid), item.path);
       try {
-        await fsp.stat(dest);
+        const destination = await fsp.stat(dest);
+        if (destination.isFile()) existingFiles.push(item.path);
         skipped.push(item.path);
         continue;
       } catch (err: any) {
@@ -2111,12 +2155,9 @@ async function restoreBatch(
     }
   }
 
-  // Relationship metadata must not materialize an empty project when every
-  // archived file is missing or unreadable. It is only a companion repair for
-  // a file that was actually restored (or already exists at the destination).
-  const restoredMetadataPaths = restored.length > 0 || skipped.length > 0
-    ? await restoreProjectMetadata(uid, batch.metadata)
-    : [];
+  // Each project needs its own restored or existing file before rebuilding
+  // relationship metadata. A successful sibling cannot recover that project.
+  const restoredMetadataPaths = await restoreProjectMetadata(uid, batch.metadata, [...restored, ...existingFiles]);
   let reactivated: string[] = [];
   const indexCandidates = Array.from(new Set([...restored, ...skipped, ...restoredMetadataPaths]));
   try {

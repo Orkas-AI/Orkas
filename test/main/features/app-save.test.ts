@@ -103,6 +103,81 @@ describe('Commander application save contract', () => {
     expect(fs.readFileSync(path.join(appDir(created.app.id), 'style.css'), 'utf8')).toBe('h1{color:blue}');
   });
 
+  it('rejects invalid declared SDK manifests before saving either source, then accepts the corrected bundle', async () => {
+    const { artifacts, call, saved } = await setup();
+    const folder = path.join(workspace, 'equipment'); fs.mkdirSync(folder);
+    const html = '<h1>Equipment</h1>';
+    const manifest = (type: string) => JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data: {
+      version: 1, tables: [{ id: 'equipment', name: 'equipment', fields: [{ id: 'label', name: 'label', type }],
+        access: { read: ['label'], insert: ['label'] } }],
+    } });
+    fs.writeFileSync(path.join(folder, 'index.html'), html);
+    const file = path.join(folder, 'orkas-app.json');
+    fs.writeFileSync(file, manifest('text'));
+    const source = await artifacts.createArtifact(uid, cid, 'maker', { files: [
+      { path: 'index.html', content: html }, { path: 'orkas-app.json', content: manifest('string') },
+    ] });
+    if (!source.ok) throw new Error(source.error);
+    // Current artifact creation already rejects this declaration. Simulate a
+    // historical artifact that was persisted before that validation existed.
+    const historical = artifacts.resolveArtifactDir(uid, cid, source.artifactId);
+    if (!historical.ok) throw new Error('Historical artifact unavailable');
+    fs.writeFileSync(path.join(historical.dirPath, 'orkas-app.json'), manifest('text'));
+    for (const input of [{ path: 'equipment' }, { artifact_id: source.artifactId }]) {
+      const failed = await call(input);
+      expect(failed).toMatchObject({ ok: false, status: 'blocked', code: 'app_invalid_manifest',
+        manifestIssues: [{ path: ['data', 'tables', 0, 'fields', 0, 'type'], message: expect.stringContaining('string') }] });
+      expect(failed.message).toContain('orkas-app.json');
+      expect(failed).not.toHaveProperty('app');
+      expect(saved.listSavedApps(uid)).toEqual([]);
+      expect(await call({ ...input, action: 'inspect' })).toMatchObject({ target: null });
+    }
+    for (const invalid of ['{', JSON.stringify({ sdkVersion: 1, capabilities: [] }).padEnd(65537, ' ')]) {
+      fs.writeFileSync(file, invalid);
+      expect(await call({ path: 'equipment' })).toMatchObject({ ok: false, code: 'app_invalid_manifest',
+        manifestIssues: [{ path: [], message: expect.any(String) }] });
+      expect(saved.listSavedApps(uid)).toEqual([]);
+    }
+    // Exact accepted byte limit and valid declaration; the save is not a rewrite.
+    const valid = manifest('string').padEnd(65536, ' ');
+    fs.writeFileSync(file, valid);
+    const corrected = await call({ path: 'equipment' });
+    expect(corrected).toMatchObject({ ok: true, status: 'saved' });
+    expect(fs.readFileSync(path.join(appDir(corrected.app.id), 'orkas-app.json'), 'utf8')).toBe(valid);
+    expect(saved.listSavedApps(uid)).toHaveLength(1);
+  });
+
+  it('rejects an invalid manifest update without replacing the working app or changing its records', async () => {
+    const { call, inspect, saved } = await setup();
+    const folder = path.join(workspace, 'notes'); fs.mkdirSync(folder);
+    const html = path.join(folder, 'index.html'), manifest = path.join(folder, 'orkas-app.json');
+    const definition = { version: 1, tables: [{ id: 'notes', name: 'notes', fields: [{ id: 'body', name: 'body', type: 'string' }],
+      access: { read: ['body'], insert: ['body'] } }] };
+    const valid = JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data: definition });
+    fs.writeFileSync(html, '<h1>Original notes</h1>'); fs.writeFileSync(manifest, valid);
+    const source = { path: 'notes' }, created = await call(source), revision = await inspect(source);
+    const key = createHash('sha256').update(JSON.stringify(['saved', created.app.id])).digest('hex');
+    const databaseFile = path.join(root, uid, 'local/web_apps', key, 'data.sqlite');
+    const { LocalAppData } = await import('../../../src/main/features/web_apps/data');
+    const database = new LocalAppData(databaseFile, path.join(root, uid, 'local'), definition as any);
+    try { await database.call('data.insert', { table: 'notes', values: { body: 'KEEP' } }); }
+    finally { await database.close(); }
+    const before = fs.readFileSync(databaseFile);
+    fs.writeFileSync(html, '<h1>Updated notes</h1>');
+    fs.writeFileSync(manifest, valid.replace('"type":"string"', '"type":"text"'));
+    expect(await call({ ...source, ...revision })).toMatchObject({ ok: false, code: 'app_invalid_manifest' });
+    expect(await inspect(source)).toEqual(revision);
+    expect(fs.readFileSync(path.join(appDir(created.app.id), 'index.html'), 'utf8')).toBe('<h1>Original notes</h1>');
+    expect(fs.readFileSync(path.join(appDir(created.app.id), 'orkas-app.json'), 'utf8')).toBe(valid);
+    expect(fs.readFileSync(databaseFile)).toEqual(before);
+    expect(saved.listSavedApps(uid).map(app => app.id)).toEqual([created.app.id]);
+    fs.writeFileSync(manifest, valid);
+    expect(await call({ ...source, ...revision })).toMatchObject({ ok: true, action: 'updated', app: { id: created.app.id } });
+    const reopened = new LocalAppData(databaseFile, path.join(root, uid, 'local'), definition as any);
+    try { expect(await reopened.call('data.query', { table: 'notes' })).toEqual({ records: [{ body: 'KEEP' }] }); }
+    finally { await reopened.close(); }
+  });
+
   it('saves a complete workspace catalog without passing the application contents through model output', async () => {
     const { call, saved } = await setup();
     const folder = path.join(workspace, 'catalog');

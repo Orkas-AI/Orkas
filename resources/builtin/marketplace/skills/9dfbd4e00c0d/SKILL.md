@@ -26,7 +26,7 @@ Use the smallest useful sequence. Do not force the user through every mode.
 
 Use this skill for individual social posts and content series. New social copy uses `draft`; social optimization uses `revise`, with `humanize`, `adapt` or `audit` only when needed. Do not create a separate social writing process.
 
-For `calendar` or `respond`, read [content-programs.md](references/content-programs.md) for the planning or response decisions; use the shared evidence and editing rules below for its copy. Do not use this skill for account operation, automatic publishing, campaign analytics, or final professional legal, medical, or financial advice.
+For a content series (including finished drafts), `calendar`, or `respond`, read [content-programs.md](references/content-programs.md) and apply the relevant guidance alongside the shared evidence and editing rules below. Do not use this skill for account operation, automatic publishing, campaign analytics, or final professional legal, medical, or financial advice.
 
 ## Build the working brief
 
@@ -127,7 +127,7 @@ snippets as discovery only, not evidence.
 - In `adapt` mode, change shape/phrasing only. Preserve supplied claim set, citations, and disclosures; add no interpretation, implication, bridge claim, or broader conclusion. A headline is also a claim: restate only an explicit source proposition; add no comparison, surprise, trend, prevalence, urgency, or popularity. Newsletter: make the first line `主题：...`; if `/report` is supplied, make the only CTA `[阅读全文](/report)`.
 - For any unfamiliar channel, choose title/lead, order, detail, rhythm, and close around the reader's job; do not stretch it into an article or generic promo.
 - Lead each section with its useful point, not meta commentary about what the section will do.
-- Place citations next to the sentence or paragraph they support. A sources list alone is not claim support.
+- Place citations next to the sentence or paragraph they support. A sources list alone is not claim support. In social copy, a plain-words attribution is the citation; see the format reference.
 - For a material current fact, make its publication date or measurement period
   visible in the supported sentence or paragraph when that timing establishes
   freshness. A link alone is not a visible freshness signal; if suitable timing
@@ -162,10 +162,15 @@ snippets as discovery only, not evidence.
 - Read [content-formats.md](references/content-formats.md) for a social post,
   newsletter, tutorial, case study, opinion piece, research explainer,
   SEO-oriented article, adaptation, or unfamiliar format.
+- When the request or named platform needs images in the copy, read
+  [illustrations.md](references/illustrations.md) before producing them.
 - For an ordinary time-boxed current-research analysis, use a title, scoped
   findings, limitations, and sources without loading the format reference.
 - For artifact-first `draft`, `revise`, `humanize`, or `adapt` without an
   audit/handoff, return the complete artifact, not a plan/status update or completion summary.
+  Keep reader-facing copy free of internal review notes, including restated
+  writing restrictions; place necessary notes outside the copy unless explicitly requested there.
+  Check the final copy against confirmed facts and explicit exclusions.
 - A completed-research artifact requires every retained material claim to pass
   the evidence decision above; when the gate ran, it must return
   `READY_TO_DRAFT`. Publication decisions use exactly one token: `READY`,

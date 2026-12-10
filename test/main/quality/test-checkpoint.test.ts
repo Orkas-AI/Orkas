@@ -174,6 +174,7 @@ it('resumes only completed, log-certified batches and keeps the original failure
   const f = fixture();
   const first = f.run();
   expect(first.status, first.stderr).toBe(1);
+  expect(first.stdout).toContain('unclassified stderr');
   expect(f.executed()).toEqual([['test/a.test.ts'], ['test/data/b.test.ts'], ['test/build/c.test.ts']].sort((a,b) => a[0].localeCompare(b[0])));
   const second = f.run(true);
   expect(second.status, second.stderr).toBe(0);

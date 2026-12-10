@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 20
     env:
       # Hosted CPU runners use the CPU binaries bundled by ONNX Runtime.
-      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+      ONNXRUNTIME_NODE_INSTALL: skip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -65,6 +65,8 @@ jobs:
           test/main/util/ensure-deps.test.ts
           test/main/util/ensure-dev-dependencies.test.ts
           test/main/util/fetch-whisper.test.ts
+          test/main/util/node-gyp-tar-compat.test.ts
+          test/main/util/packaged-dependency-gate.test.ts
           test/main/util/linux-source-dependencies.test.ts
           test/main/features/search/chat_store.test.ts
           test/renderer/agents-detail-layout.test.ts
@@ -89,6 +91,12 @@ jobs:
           test/main/features/local_agents/version.test.ts
           test/main/features/local_agents/base.test.ts
           test/main/features/local_agents/watchdog.test.ts
+      - name: Verify native Antigravity discovery on Windows
+        if: runner.os == 'Windows'
+        run: >-
+          npm run test:js -- --maxWorkers=1
+          test/main/features/local_agents/registry.test.ts
+          -t "native Antigravity install|native Windows install location"
       - name: Verify running sidebar indicator placement and transitions
         run: >-
           npm run test:js -- --maxWorkers=1
@@ -253,3 +261,43 @@ jobs:
           test/renderer/conversation-submit-attach-guards.test.ts
       - name: Type-check portable attachment journeys
         run: npm run test:e2e:typecheck
+
+      - name: Verify Windows CPU inference with the release ONNX payload
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { createRequire } = require('node:module');
+          const path = require('node:path');
+          const { pruneOnnxRuntimePackage } = require('./scripts/codesign-adhoc.cjs').__test;
+          const runtime = createRequire(require.resolve('fastembed')).resolve('onnxruntime-node/package.json');
+          pruneOnnxRuntimePackage(path.dirname(runtime), 'win32', process.arch);
+
+          async function main() {
+            const { EmbeddingModel, FlagEmbedding } = require('fastembed');
+            const embedder = await FlagEmbedding.init({
+              model: EmbeddingModel.CUSTOM,
+              modelAbsoluteDirPath: path.resolve('resources/embedding-model', EmbeddingModel.BGESmallZH),
+              modelName: 'model_optimized.onnx',
+              showDownloadProgress: false,
+            });
+            const vectors = [];
+            for await (const batch of embedder.embed(['library retrieval', 'ONNX runtime'], 2)) {
+              vectors.push(...batch);
+            }
+            assert.equal(vectors.length, 2);
+            for (const vector of vectors) {
+              assert.equal(vector.length, 512);
+              assert(vector.every(Number.isFinite));
+              assert(vector.some(value => value !== 0));
+            }
+            assert.notDeepEqual(vectors[0], vectors[1]);
+          }
+
+          main().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE

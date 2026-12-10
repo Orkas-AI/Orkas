@@ -59,7 +59,9 @@ import { listSkillsForBridge, type BridgeSkillRow } from '../../model/core-agent
 import { readDisabledSets } from '../component_enabled';
 import { createLibraryTool } from '../../model/core-agent/kb-tools';
 import { createChatHistoryTool } from '../../model/core-agent/chat-history-tools';
-import { projectExists, readProjectInstructions, writeProjectInstructionsIfUnchanged } from '../projects';
+import type { PredecessorHistoryRecord } from '../chat-history-records';
+import { projectExists, editProjectInstructions } from '../projects';
+import { PROJECT_INSTRUCTIONS_RETIRED_FIELDS, projectInstructionsEditInput } from '../../../../bin/project-instructions-contract.cjs';
 import * as projectFiles from '../project_files';
 import * as memory from '../memory';
 import { getWorkspacePath } from '../user_workspace';
@@ -80,6 +82,9 @@ import {
   type LocalCliPermissionPolicy,
   type LocalCliType,
 } from './registry';
+
+/** project_instructions bridge fields; the retired one reaches the validator to be refused. */
+const PROJECT_INSTRUCTIONS_BRIDGE_FIELDS = new Set(['old_text', 'new_text', ...PROJECT_INSTRUCTIONS_RETIRED_FIELDS]);
 
 const log = createLogger('local-agents:bridge');
 
@@ -171,6 +176,8 @@ export interface StartBridgeOpts {
   /** Inbound message that triggered this CLI run. Current history stops
    * strictly before it. */
   currentMessageId: string;
+  predecessorHistoryRecords?: readonly PredecessorHistoryRecord[];
+  automaticTodoTarget?: import('../project_task_record').AutomaticTodoTarget;
   /** Current conversation project, if any. Enables project + global Library tools. */
   projectId?: string;
   /** Host-resolved CLI working directory; never supplied by an RPC caller. */
@@ -222,14 +229,16 @@ const BASE_CAPABILITIES: readonly BridgeCapability[] = [
   'commander.handoff',
 ];
 
-type AgentMemoryAction = 'add' | 'replace' | 'remove' | 'list' | 'batch';
+type AgentMemoryAction = 'add' | 'replace' | 'remove' | 'list' | 'batch' | 'read' | 'search';
 
 const AGENT_MEMORY_ACTION_FIELDS: Readonly<Record<AgentMemoryAction, ReadonlySet<string>>> = {
   add: new Set(['action', 'target', 'content']),
-  replace: new Set(['action', 'target', 'content', 'old_text']),
-  remove: new Set(['action', 'target', 'old_text']),
+  replace: new Set(['action', 'target', 'content', 'old_text', 'id']),
+  remove: new Set(['action', 'target', 'old_text', 'id']),
   list: new Set(['action', 'target']),
   batch: new Set(['action', 'target', 'expected_revision', 'operations']),
+  read: new Set(['action', 'target', 'id']),
+  search: new Set(['action', 'target', 'query']),
 };
 
 async function _capabilitiesForRun(
@@ -286,6 +295,7 @@ function _buildMethods(
       userId: opts.uid,
       currentCid: opts.cid,
       currentMessageId: opts.currentMessageId,
+      predecessorHistoryRecords: opts.predecessorHistoryRecords,
       ...(opts.projectId ? { projectId: opts.projectId } : {}),
       allowedScopes: ['current'],
     }),
@@ -594,77 +604,74 @@ function _buildMethods(
       // Reads and writes share native validation, paging, scope and execution facts.
       const tool = createProjectTasksTool(createProjectTasksHandler(opts.uid, opts.projectId || '', opts.cid, names, {
         actorId: opts.agentId,
+        automaticTodoTarget: opts.automaticTodoTarget,
       }, { workingDir: opts.workingDir }, opts.onTodoTaskSaved, opts.onTodoTaskDeleted, call.signal), { readOnly, globalScope: !opts.projectId });
       const result = await tool.execute(params, { state: {} });
       const receipt = JSON.parse(result.content);
+      if (result.isError && receipt.error === 'automatic_todo_review_required') {
+        throw new Error(receipt.hint);
+      }
       if (result.isError) throw new Error(receipt.error || 'task operation failed');
       return receipt;
     },
   });
 
   if (capabilities.has('memory.agent')) Object.assign(methods, {
+    // External CLI Agents keep their own experience in their native memory
+    // (memory plan M15). Through Orkas they write the current project's
+    // memory when the run carries project-context writes, and read the
+    // user-wide memory (requester-confirmed 2026-11-26).
     'memory.agent': async (params, call) => {
       assertActive();
       const action = String(params.action || '') as AgentMemoryAction;
       const allowedFields = AGENT_MEMORY_ACTION_FIELDS[action];
-      if (!allowedFields) throw new Error('action must be one of: add, replace, remove, list, batch');
+      if (!allowedFields) throw new Error('action must be one of: add, replace, remove, read, search, list, batch');
       const unrelated = Object.keys(params).filter((key) => !allowedFields.has(key));
       if (unrelated.length) {
         throw new Error(`fields not allowed for ${action}: ${unrelated.sort().join(', ')}`);
       }
-      const target = params.target === undefined ? 'agent' : String(params.target);
-      if (target === 'user' || target === 'shared') {
-        if (action !== 'list') throw new Error('user/shared memory is read-only for you; only Commander may write it');
-        return memory.listEntries(opts.uid, target === 'shared' ? 'memory' : 'user');
+      const projectWritable = capabilities.has('project.context.write') && !!opts.projectId;
+      const target = params.target === undefined ? (projectWritable ? 'project' : 'user') : String(params.target);
+      if (target !== 'user' && !(target === 'project' && projectWritable)) {
+        throw new Error(projectWritable ? 'target must be "project" or "user"' : 'target must be "user"');
       }
-      if (target === 'project' && capabilities.has('project.context.write') && opts.projectId) {
-        if (!(await projectExists(opts.uid, opts.projectId))) throw new Error('project_not_found');
-        assertActive();
-        const scope = { project: opts.projectId };
+      const selector = String(params.id || params.old_text || '');
+      if (target === 'user') {
         switch (action) {
-          case 'batch': return batchMemoryEntries(opts.uid, scope, params.expected_revision, params.operations, { signal: call.signal });
-          case 'add': return addMemoryEntry(opts.uid, scope, String(params.content || ''), { signal: call.signal });
-          case 'replace': return replaceMemoryEntry(opts.uid, scope, String(params.old_text || ''), String(params.content || ''), { signal: call.signal });
-          case 'remove': return removeMemoryEntry(opts.uid, scope, String(params.old_text || ''));
-          case 'list': return memory.listEntries(opts.uid, scope);
+          case 'list': return memory.toolListReceipt(opts.uid, 'user');
+          case 'read': return memory.toolReadReceipt(opts.uid, 'user', String(params.id || ''));
+          case 'search': return memory.toolSearchReceipt(opts.uid, 'user', String(params.query || ''));
+          default: throw new Error('user memory is read-only for you; only Commander may write it');
         }
       }
-      if (target !== 'agent') throw new Error('target must be "agent" for an external CLI Agent');
-
+      if (!(await projectExists(opts.uid, opts.projectId!))) throw new Error('project_not_found');
+      assertActive();
+      const scope = { project: opts.projectId! };
+      const writeOpts = { signal: call.signal, modelWriter: 'cli' as const };
       switch (action) {
-        case 'batch':
-          return batchMemoryEntries(opts.uid, { agent: opts.agentId }, params.expected_revision, params.operations, { signal: call.signal });
-        case 'add':
-          return addMemoryEntry(opts.uid, { agent: opts.agentId }, String(params.content || ''), { signal: call.signal });
-        case 'replace':
-          return replaceMemoryEntry(
-            opts.uid,
-            { agent: opts.agentId },
-            String(params.old_text || ''),
-            String(params.content || ''),
-            { signal: call.signal },
-          );
-        case 'remove':
-          return removeMemoryEntry(opts.uid, { agent: opts.agentId }, String(params.old_text || ''));
-        case 'list':
-          return listAgentEntries(opts.uid, opts.agentId);
+        case 'batch': return memory.toolWriteReceipt(await batchMemoryEntries(opts.uid, scope, params.expected_revision, params.operations, writeOpts));
+        case 'add': return memory.toolWriteReceipt(await addMemoryEntry(opts.uid, scope, String(params.content || ''), writeOpts));
+        case 'replace': return memory.toolWriteReceipt(await replaceMemoryEntry(opts.uid, scope, selector, String(params.content || ''), writeOpts));
+        case 'remove': return memory.toolWriteReceipt(await removeMemoryEntry(opts.uid, scope, selector, writeOpts));
+        case 'list': return memory.toolListReceipt(opts.uid, scope);
+        case 'read': return memory.toolReadReceipt(opts.uid, scope, String(params.id || ''));
+        case 'search': return memory.toolSearchReceipt(opts.uid, scope, String(params.query || ''));
       }
     },
   });
 
   if (capabilities.has('project.context.write') && opts.projectId) {
     const pid = opts.projectId;
-    let instructionsSnapshot = readProjectInstructions(opts.uid, pid);
     const workspace = opts.workingDir || getWorkspacePath(opts.uid, pid);
     Object.assign(methods, {
       project_instructions: async (params: Record<string, unknown>) => {
-        if (Object.keys(params).some((key) => key !== 'instructions')
-            || typeof params.instructions !== 'string' || !params.instructions.trim()) throw new Error('instructions is required; no scope overrides are accepted');
-        const previous = await instructionsSnapshot;
-        if (!previous.ok) return previous;
-        const result = await writeProjectInstructionsIfUnchanged(opts.uid, pid, previous.content, params.instructions);
-        if (result.ok) instructionsSnapshot = Promise.resolve({ ...previous, content: params.instructions });
-        return result;
+        // The retired whole-file field reaches the shared validator to be refused.
+        if (Object.keys(params).some((key) => !PROJECT_INSTRUCTIONS_BRIDGE_FIELDS.has(key))) {
+          throw new Error('project_instructions accepts only old_text and new_text; no scope overrides are accepted');
+        }
+        const edit = projectInstructionsEditInput(params);
+        if (edit.ok === false) throw new Error(edit.message);
+        return editProjectInstructions(opts.uid, pid, edit.oldText, edit.newText);
       },
       library_save: async (params: Record<string, unknown>) => {
         const fieldError = librarySaveFieldError(params);
@@ -673,17 +680,19 @@ function _buildMethods(
         const source = path.resolve(workspace, params.source_path.trim());
         if (!isPathAllowed(source, [workspace])) throw new Error('source_path must be inside the current workspace');
         const name = typeof params.name === 'string' ? params.name.trim() : '';
-        const target = name || path.basename(source);
         if (params.action === 'checkout') {
-          if (!name || params.expected_revision !== undefined) throw new Error(!name ? 'name must be a non-empty string for checkout' : 'expected_revision is not accepted for checkout');
+          if (!name || params.expected_revision !== undefined) {
+            throw new Error(!name ? 'name must be a non-empty string for checkout' : 'expected_revision is not accepted for checkout');
+          }
           const result = await projectFiles.checkoutProjectFile(opts.uid, pid, name, source);
           return result.ok ? { ...result, path: result.name } : result;
         }
+        const target = name || path.basename(source);
         if (params.expected_revision !== undefined) {
           const result = await projectFiles.replaceProjectFileFromPath(opts.uid, pid, source, target, params.expected_revision as string);
           return result.ok ? { ...result, path: result.name } : result;
         }
-        const result = await projectFiles.copyProjectEntryFromPath(opts.uid, pid, source, target);
+        const result = await projectFiles.saveProjectEntryFromPath(opts.uid, pid, source, target);
         return result.ok ? { ok: true, path: result.name, bytes: result.bytes } : result;
       },
     });

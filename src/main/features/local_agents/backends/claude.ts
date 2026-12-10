@@ -32,6 +32,7 @@ import {
   LineSplitter,
   levelOrInfo,
   isFileReadToolName,
+  ORKAS_BRIDGE_BROWSER_TOOL,
 } from './base.js';
 
 const log = createLogger('local-agents:claude');
@@ -67,6 +68,7 @@ export const claudeBackend: LocalBackend = {
     const deadlineAt = Math.min(opts.deadlineAt ?? Infinity, startedAt + opts.timeoutMs);
 
     let sessionId: string | undefined;
+    let sessionReported = false;
     let exited = false;
     let closingForTerminal = false;
     let phase: 'foreground' | 'background' = 'foreground';
@@ -473,6 +475,7 @@ export const claudeBackend: LocalBackend = {
               : typeof inputMap.path === 'string'
                 ? inputMap.path
                 : typeof inputMap.url === 'string' ? inputMap.url : undefined,
+            ...claudeMcpPermissionCall(req, inputMap),
           });
         } catch (err) {
           log.warn('claude host permission request failed; denying', { error: logErrorSummary(err) });
@@ -590,6 +593,10 @@ export const claudeBackend: LocalBackend = {
       const hadSession = !!sessionId;
       if (ev?.captureSession && obj.session_id) sessionId = String(obj.session_id);
       if (obj?.session_id && !sessionId) sessionId = String(obj.session_id);
+      if (!sessionReported && ev?.captureSession && typeof obj.session_id === 'string' && obj.session_id) {
+        sessionReported = true;
+        opts.onSessionStarted?.(obj.session_id);
+      }
       if (!hadSession && sessionId) publishActiveIngress(true);
       if (ev?.events) {
         for (const event of ev.events) emit(event);
@@ -635,6 +642,9 @@ export const claudeBackend: LocalBackend = {
           emit({
             type: 'status',
             status: 'background-running',
+            // Task-progress records reuse this status; only this one marks a
+            // completed reply. The host keeps that reply in the turn's body.
+            resultBoundary: true,
             taskId: activeTaskId,
             ...(activeTask?.taskType ? { taskType: activeTask.taskType } : {}),
             ...(activeTask?.message ? { message: activeTask.message } : {}),
@@ -781,6 +791,14 @@ export function buildClaudeArgs(opts: Pick<BackendRunOptions,
   // config (no --strict-mcp-config — their servers must keep working), and
   // tell the agent the bridge exists via an appended system prompt.
   if (opts.bridge) {
+    // Orkas governs its own browser tool, as for Codex (buildCodexBridgeOverrides):
+    // its Agents use it without per-call confirmation, the bridge offers it
+    // only during a browser task, and Orkas's own gate still confirms
+    // high-impact page actions. Without this Claude Code asks on every page
+    // read and click. The rule adds to the user's settings; other Orkas tools
+    // and the user's MCP servers keep Claude Code's approval, and a deny rule
+    // still wins. The flag is variadic; --mcp-config right after it ends the list.
+    args.push('--allowedTools', `mcp__orkas__${ORKAS_BRIDGE_BROWSER_TOOL}`);
     args.push('--mcp-config', opts.bridge.mcpConfigPath);
   }
   const appendedSystemPrompt = [
@@ -807,6 +825,37 @@ export function buildClaudePermissionArgs(
     return ['--permission-mode', 'bypassPermissions', '--dangerously-skip-permissions'];
   }
   return [];
+}
+
+/** The MCP call behind a `can_use_tool` request, for the host prompt. Claude
+ *  Code names MCP tools `mcp__<server>__<tool>`, with characters outside
+ *  `[A-Za-z0-9_-]` in the server name replaced by `_`; 2.1 builds also send
+ *  the configured name in `mcp_server.name` (2.0.0 sends only `tool_name`). */
+export function claudeMcpPermissionCall(
+  request: { tool_name?: unknown; mcp_server?: unknown },
+  input: Record<string, unknown>,
+): { mcpCall?: { server: string; tool: string; input: Record<string, unknown> } } {
+  const name = typeof request?.tool_name === 'string' ? request.tool_name : '';
+  if (!name.startsWith('mcp__')) return {};
+  const qualified = name.slice('mcp__'.length);
+  const configured = request.mcp_server && typeof request.mcp_server === 'object'
+    && typeof (request.mcp_server as { name?: unknown }).name === 'string'
+    ? (request.mcp_server as { name: string }).name
+    : '';
+  const prefix = `${configured.replace(/[^A-Za-z0-9_-]/g, '_')}__`;
+  let server = '';
+  let tool = '';
+  if (configured && qualified.startsWith(prefix)) {
+    server = configured;
+    tool = qualified.slice(prefix.length);
+  } else {
+    const split = qualified.indexOf('__');
+    if (split > 0) {
+      server = qualified.slice(0, split);
+      tool = qualified.slice(split + 2);
+    }
+  }
+  return server && tool ? { mcpCall: { server, tool, input } } : {};
 }
 
 /** Translate one parsed claude stream-json record into our event model.

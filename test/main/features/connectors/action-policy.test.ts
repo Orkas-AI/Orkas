@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { connectorActionRisk, isConnectorActionBlocked } from '../../../../src/main/features/connectors/action_policy';
+import { connectorActionRisk, isConnectorActionBlocked, trustedActionConfirmation } from '../../../../src/main/features/connectors/action_policy';
 import type { ConnectorInstance, ToolSchema } from '../../../../src/main/features/connectors/types';
 
 function risk(id: string, name: string, extra: Partial<ToolSchema> = {}, custom = false) {
@@ -107,6 +107,18 @@ describe('connector operation classification', () => {
     expect(connectorActionRisk(instance, { ...tool, orkas_action_policy: {
       risk: 'D', confirmation: 'destructive', max_batch_size: 25,
     } }, args).risk).toBe('D');
+  });
+
+  it.each([
+    ['box', 'BOX_ADD_SHARED_LINK_TO_FILE', { file_id: 'file-a', access: 'open' }, 'task'],
+    ['box', 'BOX_UPDATE_FOLDER', { folder_id: 'folder-a', shared_link: { access: 'company' } }, undefined],
+    ['wrike', 'WRIKE_MODIFY_FOLDER', { folder_id: 'folder-a', addShareds: ['user-a'] }, 'once'],
+    ['wrike', 'WRIKE_MODIFY_FOLDER', { folder_id: 'folder-a', addAccessRoles: { 'user-a': 'Full' } }, 'task'],
+    ['wrike', 'WRIKE_MODIFY_FOLDER', { folder_id: 'folder-a', removeShareds: ['user-a'] }, undefined],
+    ['youtube', 'YOUTUBE_UPDATE_PLAYLIST', { id: 'playlist-a', status: { privacyStatus: 'public' } }, 'task'],
+    ['youtube', 'YOUTUBE_UPDATE_PLAYLIST', { id: 'playlist-a', status: { privacyStatus: 'private' } }, undefined],
+  ] as const)('only keeps Trusted sharing confirmation for reviewed additions: %s / %s / %j', (id, action, args, expected) => {
+    expect(trustedActionConfirmation(id, action, args)).toBe(expected);
   });
 
   it.each(['FATHOM_GET_RECORDING_SUMMARY', 'FATHOM_GET_RECORDING_TRANSCRIPT'])(

@@ -1,6 +1,7 @@
 export type {
   LLMProvider,
   ProviderContextBudget,
+  ProviderContextImageProjection,
   ProviderFactory,
   CompletionParams,
   CompletionResult,
@@ -12,6 +13,7 @@ export {
   createOpenAIProvider,
   listPiProviders,
   listPiModels,
+  selectAssistantDisplayText,
 } from "./pi-provider.js";
 export { getBuiltinModel as getPiModel } from "@earendil-works/pi-ai/providers/all";
 export { ProviderRegistry } from "./registry.js";

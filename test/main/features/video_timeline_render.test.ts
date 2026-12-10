@@ -1239,6 +1239,82 @@ describe('delivering a file the timeline has moved on from', () => {
     expect(await deliver(p, root)).toMatchObject({ ok: true });
   });
 
+  it('checks a known render without a video id and delivers it after a fresh render', async () => {
+    const root = makeRoot();
+    const p = setup(root);
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    p.writeManifest(reordered());
+    const ship = () => shipVideoFile({ productionDirAbs: p.production, allowedRoots: [root], videoPathAbs: p.output });
+    expect(await ship()).toMatchObject({
+      ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED', issues: [expect.objectContaining({ code: 'DELIVERY_TIMELINE_CHANGED' })],
+    });
+    expect(fs.existsSync(path.join(p.production, 'versions.json'))).toBe(false);
+
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(await ship()).toMatchObject({ ok: true, version: { id: 'v1', video_id: 'main' } });
+    expect(await deliver(p, root)).toMatchObject({ ok: true, version: { id: 'v1', video_id: 'main' } });
+    expect(JSON.parse(fs.readFileSync(path.join(p.production, 'versions.json'), 'utf8')).versions).toHaveLength(1);
+  });
+
+  it('does not publish through an inferred timeline if the source is replaced during delivery', async () => {
+    const root = makeRoot();
+    const p = setup(root);
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+
+    expect(await shipVideoFile({
+      productionDirAbs: p.production, allowedRoots: [root], videoPathAbs: p.output,
+      finalize: async () => { fs.copyFileSync(p.clip, p.output); },
+    })).toMatchObject({
+      ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED', issues: [expect.objectContaining({ code: 'DELIVERY_TIMELINE_CHANGED' })],
+    });
+    expect(fs.existsSync(path.join(p.production, 'versions.json'))).toBe(false);
+    expect(fs.readdirSync(path.join(p.production, 'versions'))).toEqual([]);
+  });
+
+  it.each(['different path', 'different bytes', 'ambiguous records', 'legacy record'] as const)(
+    'keeps standalone delivery when the render identity is uncertain (%s)', async (reason) => {
+      const root = makeRoot();
+      const p = setup(root);
+      expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+      p.writeManifest(reordered());
+      const record = path.join(p.video, '.last-render.json');
+      let videoPathAbs = p.output;
+      if (reason === 'different path') {
+        videoPathAbs = path.join(path.dirname(p.output), 'standalone.mp4');
+        fs.copyFileSync(p.output, videoPathAbs);
+      } else if (reason === 'different bytes') {
+        fs.copyFileSync(p.clip, p.output);
+      } else if (reason === 'ambiguous records') {
+        const sibling = path.join(path.dirname(p.video), 'second');
+        fs.mkdirSync(sibling);
+        fs.copyFileSync(record, path.join(sibling, '.last-render.json'));
+      } else {
+        const { visual_render: _visual, ...legacy } = JSON.parse(fs.readFileSync(record, 'utf8'));
+        fs.writeFileSync(record, JSON.stringify(legacy));
+      }
+      const result = await shipVideoFile({ productionDirAbs: p.production, allowedRoots: [root], videoPathAbs });
+      expect(result).toMatchObject({ ok: true, version: { id: 'v1', sha256: sha(videoPathAbs) } });
+      expect(result.version).not.toHaveProperty('video_id');
+    },
+  );
+
+  it('requires a fresh render when a linked script changes, even during delivery', async () => {
+    const root = makeRoot();
+    const p = setup(root, { page: '<html><head><script src="./look.js"></script></head><body><main data-composition-id="main"><section data-scene-id="a"></section><section data-scene-id="b"></section></main></body></html>' });
+    const script = path.join(p.video, 'look.js');
+    fs.writeFileSync(script, 'window.theme = "red";');
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(await deliver(p, root, { finalize: async () => { fs.writeFileSync(script, 'window.theme = "blue";'); } }))
+      .toMatchObject({ ok: false, issues: [expect.objectContaining({ code: 'DELIVERY_TIMELINE_CHANGED' })] });
+    expect(fs.existsSync(path.join(p.production, 'versions.json'))).toBe(false);
+    expect(findings(await deliver(p, root))).toEqual(['DELIVERY_TIMELINE_CHANGED']);
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(await deliver(p, root)).toMatchObject({ ok: true, version: { id: 'v1' } });
+    expect(await timelineAheadOfDelivery(p.options())).toBe(false);
+    fs.unlinkSync(script);
+    expect(await timelineAheadOfDelivery(p.options())).toBe(true);
+  });
+
   // Review 2026-11-16 S4-8: only development builds from 2026-11-05 to 11-09 hashed the whole
   // product.json, with no prefix. No release wrote it, so such a record says nothing, and the file
   // is rendered again before it goes out.
@@ -1287,13 +1363,44 @@ describe('delivering a file the timeline has moved on from', () => {
     expect(findings(await deliver(p, root))).toEqual(['DELIVERY_TIMELINE_CHANGED']);
   });
 
-  it('delivers it when the user chose to keep the file as it is', async () => {
+  it.each(['first delivery', 'repeat delivery'])('keeps the edited timeline pending when the user delivers the old file (%s)', async (mode) => {
+    const { videoUpToDate } = await import('../../../src/main/features/video_canvas');
+    const { productChangesSinceDelivery } = await import('../../../src/main/features/video_timeline_render');
     const root = makeRoot();
     const p = setup(root);
-    await renderVideoTimeline(p.options());
+    // Use direct cuts so the old and new scene orders produce distinct video bytes.
+    ffmpeg(['-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=30:d=2`, '-vf', 'setsar=1',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-colorspace', 'bt709',
+      '-color_primaries', 'bt709', '-color_trc', 'bt709', p.clip]);
+    electronFake.state.failScene = 'a';
+    const writePrice = (text: string) => fs.writeFileSync(path.join(p.production, 'product.json'), JSON.stringify({
+      name: 'Lamp', facts: [{ id: 'price', text, source: 'user' }], images: [],
+    }));
+    writePrice('$29');
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    const originalHash = sha(p.output);
+    if (mode === 'repeat delivery') {
+      expect(await deliver(p, root)).toMatchObject({ ok: true, version: { id: 'v1', sha256: originalHash } });
+      expect(await videoUpToDate(p.production, 'main')).toBe(true);
+    }
     p.writeManifest(reordered());
+    writePrice('$19');
     const kept = await deliver(p, root, { override: { codes: ['DELIVERY_TIMELINE_CHANGED'], reason: 'keep the old order for now' } });
-    expect(kept).toMatchObject({ ok: true, version: { override: { codes: ['DELIVERY_TIMELINE_CHANGED'] } } });
+    expect(kept).toMatchObject({ ok: true, accepted_issues: [expect.objectContaining({ code: 'DELIVERY_TIMELINE_CHANGED' })],
+      version: { id: 'v1', sha256: originalHash },
+    });
+    const oldVersion = path.resolve(p.production, (kept.version as { path: string }).path);
+    expect(sha(oldVersion)).toBe(originalHash);
+    expect(JSON.parse(fs.readFileSync(path.join(p.video, 'manifest.json'), 'utf8'))).toEqual(reordered());
+    expect(await videoUpToDate(p.production, 'main')).toBe(false);
+    expect(await productChangesSinceDelivery(p.options())).toEqual(mode === 'repeat delivery'
+      ? [{ before: '$29', after: '$19' }] : []);
+
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(sha(p.output)).not.toBe(originalHash);
+    expect(await deliver(p, root)).toMatchObject({ ok: true, version: { id: 'v2', sha256: sha(p.output) } });
+    expect(sha(oldVersion)).toBe(originalHash);
+    expect(await videoUpToDate(p.production, 'main')).toBe(true);
   });
 
   it('does not judge a file that did not come from the last render, such as one made from it with ffmpeg', async () => {

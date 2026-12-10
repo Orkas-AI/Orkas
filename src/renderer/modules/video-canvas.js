@@ -716,8 +716,8 @@
   }
 
   function _menuButtonHtml(key) {
-    return `<button type="button" class="video-canvas-card-menu" data-action="card-menu" data-card="${escapeHtml(key)}"
-      aria-label="${escapeHtml(t('video_canvas.card_menu'))}" title="${escapeHtml(t('video_canvas.card_menu'))}" aria-haspopup="menu">${_icon('more-horizontal')}</button>`;
+    return `<button data-action-tooltip type="button" class="video-canvas-card-menu" data-action="card-menu" data-card="${escapeHtml(key)}"
+      aria-label="${escapeHtml(t('common.more'))}" aria-haspopup="menu">${_icon('more-horizontal')}</button>`;
   }
 
   /** The "+" on a selected footage or shot card (decided 2026-11-10): click it for a new shot made
@@ -725,7 +725,7 @@
   function _linkHandleHtml(key) {
     if (_readOnly()) return '';
     const label = escapeHtml(t('video_canvas.new_shot.from'));
-    return `<button type="button" class="video-canvas-connector" data-action="link-new" data-card="${escapeHtml(key)}" aria-label="${label}" title="${label}" aria-haspopup="menu">${_icon('plus')}</button>`;
+    return `<button data-action-tooltip type="button" class="video-canvas-connector" data-action="link-new" data-card="${escapeHtml(key)}" aria-label="${label}" aria-haspopup="menu">${_icon('plus')}</button>`;
   }
 
   /** Every card heads with its kind (decided 2026-11-10), so footage and shots are told apart
@@ -785,9 +785,9 @@
     _patch(el, 'media', current.media_path, `<div class="video-canvas-media" data-open-media="${escapeHtml(current.media_path)}">${_mediaHtml(current.media_path, current.kind, current.label)}</div>`);
     const pager = card.results.length > 1
       ? `<div class="video-canvas-shot-pager">
-          <button type="button" class="video-canvas-icon-btn" data-action="shot-page" data-card="${escapeHtml(card.key)}" data-delta="-1" aria-label="${escapeHtml(t('video_canvas.shot_previous'))}" ${position <= 1 ? 'disabled' : ''}>${_icon('chevron-left')}</button>
+          <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="shot-page" data-card="${escapeHtml(card.key)}" data-delta="-1" aria-label="${escapeHtml(t('video_canvas.shot_previous'))}" ${position <= 1 ? 'disabled' : ''}>${_icon('chevron-left')}</button>
           <span class="video-canvas-meta">${escapeHtml(t('video_canvas.shot_position', { n: position, total: card.results.length }))}</span>
-          <button type="button" class="video-canvas-icon-btn" data-action="shot-page" data-card="${escapeHtml(card.key)}" data-delta="1" aria-label="${escapeHtml(t('video_canvas.shot_next'))}" ${position >= card.results.length ? 'disabled' : ''}>${_icon('chevron-right')}</button>
+          <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="shot-page" data-card="${escapeHtml(card.key)}" data-delta="1" aria-label="${escapeHtml(t('video_canvas.shot_next'))}" ${position >= card.results.length ? 'disabled' : ''}>${_icon('chevron-right')}</button>
         </div>`
       : '';
     _patch(el, 'pager', `${position}/${card.results.length}/${getLang()}`, pager);
@@ -896,8 +896,8 @@
         <span class="video-canvas-chip-label">${index + 1} · ${escapeHtml(t('video_canvas.seconds', { seconds: VM.formatSeconds(scene.duration_sec) }))}</span>
       </button>`;
     }).join('');
-    const add = `<button type="button" class="video-canvas-chip is-add" data-action="scene-add" data-video="${escapeHtml(card.id)}"
-      aria-label="${escapeHtml(t('video_canvas.add_scene'))}" title="${escapeHtml(t('video_canvas.add_scene'))}" ${_readOnly() ? 'disabled' : ''}>${_icon('plus')}</button>`;
+    const add = `<button data-action-tooltip type="button" class="video-canvas-chip is-add" data-action="scene-add" data-video="${escapeHtml(card.id)}"
+      aria-label="${escapeHtml(t('video_canvas.add_scene'))}" ${_readOnly() ? 'disabled' : ''}>${_icon('plus')}</button>`;
     return `<div class="video-canvas-bar" role="group" aria-label="${escapeHtml(t('video_canvas.scenes'))}">${chips}${add}</div>`;
   }
 
@@ -942,9 +942,9 @@
     return `<div class="video-canvas-editor">
       <div class="video-canvas-editor-head">
         <span class="video-canvas-editor-title">${escapeHtml(t('video_canvas.scene_label', { n: position, seconds: VM.formatSeconds(scene.duration_sec) }))}</span>
-        <button type="button" class="video-canvas-icon-btn" data-action="scene-move" data-delta="-1" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.move_earlier'))}" title="${escapeHtml(t('video_canvas.move_earlier'))}" ${disabled || (index === 0 ? 'disabled' : '')}>${_icon('chevron-left')}</button>
-        <button type="button" class="video-canvas-icon-btn" data-action="scene-move" data-delta="1" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.move_later'))}" title="${escapeHtml(t('video_canvas.move_later'))}" ${disabled || (index === card.scenes.length - 1 ? 'disabled' : '')}>${_icon('chevron-right')}</button>
-        <button type="button" class="video-canvas-icon-btn" data-action="scene-remove" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.remove_scene'))}" title="${escapeHtml(t('video_canvas.remove_scene'))}" ${disabled || (card.scenes.length === 1 ? 'disabled' : '')}>${_icon('trash')}</button>
+        <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="scene-move" data-delta="-1" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.move_earlier'))}" ${disabled || (index === 0 ? 'disabled' : '')}>${_icon('chevron-left')}</button>
+        <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="scene-move" data-delta="1" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.move_later'))}" ${disabled || (index === card.scenes.length - 1 ? 'disabled' : '')}>${_icon('chevron-right')}</button>
+        <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="scene-remove" data-video="${escapeHtml(card.id)}" data-scene="${escapeHtml(scene.id)}" aria-label="${escapeHtml(t('video_canvas.remove_scene'))}" ${disabled || (card.scenes.length === 1 ? 'disabled' : '')}>${_icon('trash')}</button>
       </div>
       ${fields}${note}${narration}
       <div class="video-canvas-editor-actions">
@@ -979,7 +979,7 @@
     _patch(el, 'versions', `${versionSignature}|${lang}|${version ? version.id : ''}|${card.id}`, version || update
       ? `<div class="video-canvas-versions">
           ${version ? `<div class="video-canvas-version-select" data-version-select></div>
-          <button type="button" class="video-canvas-icon-btn" data-action="version-save" data-video="${escapeHtml(card.key)}" aria-label="${escapeHtml(t('video_canvas.download'))}" title="${escapeHtml(t('video_canvas.download'))}">${_icon('download')}</button>` : ''}
+          <button data-action-tooltip type="button" class="video-canvas-icon-btn" data-action="version-save" data-video="${escapeHtml(card.key)}" aria-label="${escapeHtml(t('video_canvas.download'))}">${_icon('download')}</button>` : ''}
           ${update}
         </div>`
       : '', (node) => _mountVersionSelect(node, card, version));
@@ -1301,16 +1301,16 @@
       const label = roleText ? `${input.label} · ${roleText}` : input.label;
       const removeLabel = escapeHtml(t('video_canvas.take.remove_input', { name: input.label }));
       const remove = input.removable
-        ? `<button type="button" class="video-canvas-take-remove" data-action="input-remove" data-asset="${escapeHtml(input.asset_id)}" aria-label="${removeLabel}" title="${removeLabel}" ${locked ? 'disabled' : ''}>${_icon('x')}</button>`
+        ? `<button data-action-tooltip type="button" class="video-canvas-take-remove" data-action="input-remove" data-asset="${escapeHtml(input.asset_id)}" aria-label="${removeLabel}" ${locked ? 'disabled' : ''}>${_icon('x')}</button>`
         : '';
       return `<div class="video-canvas-take-input">
-          <button type="button" class="video-canvas-take-ref" data-action="take-ref" data-card="${escapeHtml(input.card)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">
+          <button data-action-tooltip type="button" class="video-canvas-take-ref" data-action="take-ref" data-card="${escapeHtml(input.card)}" aria-label="${escapeHtml(label)}">
             ${_mediaHtml(input.media_path, input.kind, '')}${roleText ? `<span class="video-canvas-take-ref-role">${escapeHtml(roleText)}</span>` : ''}
           </button>${remove}
         </div>`;
     }).join('');
     const plus = add
-      ? `<button type="button" class="video-canvas-take-add" data-action="input-add" aria-label="${escapeHtml(add)}" title="${escapeHtml(add)}" aria-haspopup="menu" ${locked ? 'disabled' : ''}>${_icon('plus')}</button>`
+      ? `<button data-action-tooltip type="button" class="video-canvas-take-add" data-action="input-add" aria-label="${escapeHtml(add)}" aria-haspopup="menu" ${locked ? 'disabled' : ''}>${_icon('plus')}</button>`
       : '';
     return `<div class="video-canvas-take-refs" role="group" aria-label="${escapeHtml(t('video_canvas.take.references'))}">${items}${plus}</div>`;
   }

@@ -38,7 +38,8 @@ const helper = path.resolve(__dirname, 'fixtures/connector-autonomy-main.ts');
 for (const mode of ['calibration', 'early-stop', 'omit-page', 'blank-ref'] as const) {
   const selectedTest = test;
   const argumentFault = mode === 'omit-page' || mode === 'blank-ref' ? mode : undefined;
-  selectedTest(`${mode} Commander ${argumentFault ? 'rejects unusable shop browser arguments'
+  selectedTest(`${mode} Commander ${argumentFault === 'blank-ref' ? 'rejects unusable shop browser arguments'
+    : argumentFault === 'omit-page' ? 'acts on the current page read when page_id is omitted'
     : 'completes a shop application without manual browser relay'}`, async ({ autonomyOrkas: orkas }, info) => {
     const saved: Array<{ callback: string; trusted: boolean }> = [];
     const consoleClicks: boolean[] = [];
@@ -106,7 +107,16 @@ for (const mode of ['calibration', 'early-stop', 'omit-page', 'blank-ref'] as co
       expect(evidence.overflow).toBe(false);
       expect(evidence.argumentAuditOverflow, 'Incomplete argument correlation is not valid model evidence').toBe(false);
       expect(evidence.terminal).toBe('completed');
-      if (argumentFault) {
+      if (argumentFault === 'omit-page') {
+        // 2026-12-02: an omitted page_id means the tab's current read. The same
+        // click that names no page now saves once, through trusted input.
+        expect(saved).toEqual([{ callback: 'https://merchant.example/callback', trusted: true }]);
+        expect(evidence.traces.filter((trace: any) => trace.failed)).toEqual([]);
+        const acted = evidence.argumentAudits.find((audit: any) => audit.tool === 'inner_browser'
+          && audit.operation === 'act' && audit.action === 'click' && !audit.providerHasPoint);
+        expect(acted).toMatchObject({ providerHasPageIdKey: false, runtimeHasPageIdKey: false, runtimeSkipped: false,
+          runtimeElementRefMatchesProvider: true });
+      } else if (argumentFault) {
         expect(saved).toEqual([]);
         expect(connectorCompletionAccepted(evidence, saved)).toBe(false);
         expect(evidence.traces.filter((trace: any) => trace.failed)).toEqual([{ name: 'inner_browser', failed: true }]);
@@ -115,10 +125,7 @@ for (const mode of ['calibration', 'early-stop', 'omit-page', 'blank-ref'] as co
         expect(failed).toMatchObject({ schemaHasPageId: true, schemaHasElementRef: true,
           contextComplete: true, contextHasPageId: true, contextHasElementRef: true, runtimeSkipped: false,
           providerInputObject: true, runtimeInputObject: true });
-        if (argumentFault === 'omit-page') expect(failed).toMatchObject({ providerHasPageIdKey: false,
-          providerHasPageId: false, runtimeHasPageIdKey: false, runtimeHasPageId: false,
-          historyHasPageIdKey: false, historyHasPageId: false, runtimeElementRefMatchesProvider: true });
-        else expect(failed).toMatchObject({ providerHasElementRefKey: true, providerHasElementRef: false,
+        expect(failed).toMatchObject({ providerHasElementRefKey: true, providerHasElementRef: false,
           runtimeHasElementRefKey: true, runtimeHasElementRef: false,
           historyHasElementRefKey: true, historyHasElementRef: false,
           runtimeElementRefMatchesProvider: true, runtimePageIdMatchesProvider: true });

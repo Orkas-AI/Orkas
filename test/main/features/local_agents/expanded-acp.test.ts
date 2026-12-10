@@ -23,6 +23,7 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
       const mode = ${JSON.stringify(mode)};
       const assert = require('node:assert/strict');
       const send = record => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...record}) + '\n');
+      process.stderr.write('Error: HTTP 401 CLI diagnostic only\n');
       let opened = false;
       require('node:readline').createInterface({input:process.stdin}).on('line', line => {
         const msg = JSON.parse(line);
@@ -93,6 +94,28 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
     } else {
       expect(events.at(-1)).toMatchObject({ status: 'completed', sessionId: 'bound', output: 'Current reply' });
     }
+    if (['init-error', 'session-error', 'prompt-error', 'auth-required'].includes(mode)) {
+      expect(events.at(-1)?.stderrTail).toContain('CLI diagnostic only');
+    } else if (mode !== 'unacknowledged') {
+      expect(events.at(-1)).not.toHaveProperty('stderrTail');
+    }
+  },
+);
+
+it.each([kimiBackend, dshBackend, traecliBackend, copilotBackend, cursorBackend, antigravityBackend])(
+  'retains a bounded terminal diagnostic when an expanded CLI exits before its protocol result (%#)', async backend => {
+    const events: LocalEvent[] = [];
+    await backend.run({
+      binPath: `fixture:process.stderr.write('x'.repeat(70000) + '\\nNo inference provider configured.\\n', () => process.exit(17))`,
+      cwd: process.cwd(), prompt: 'Finish the task', signal: new AbortController().signal,
+      timeoutMs: 3000, onEvent: event => events.push(event),
+    });
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toHaveLength(1);
+    expect(done[0]).toMatchObject({ status: 'failed', error: 'cli exited with code 17' });
+    expect(String(done[0].stderrTail ?? '').length).toBeLessThanOrEqual(64 * 1024);
+    expect(done[0].stderrTail).toMatch(/No inference provider configured\.\n$/);
+    expect(events.some(event => event.type === 'stderr-line' || event.type === 'raw-line')).toBe(false);
   },
 );
 

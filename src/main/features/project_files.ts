@@ -7,7 +7,7 @@
  * file tools get read-only access to this directory.
  */
 
-import { readTextPreview } from '../util/text-preview';
+import { FILE_EDIT_CONFLICT, TEXT_EDIT_TOO_LARGE, readEditableText, readTextPreview } from '../util/text-preview';
 import { fileFailureKind, type FileFailureKind } from '../util/app-error';
 import type { BeforeLocalEntryDelete } from '../util/file-import';
 import * as fs from 'node:fs';
@@ -19,11 +19,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Semaphore } from 'async-mutex';
 
 import { projectFilesDir } from '../paths';
-import { writeBytesAtomicSync, writeTextAtomicSync } from '../storage';
+import { replaceTextAtomic, writeBytesAtomicSync } from '../storage';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
 import { invalidateFileCache } from './file_indexer';
 import { projectExists } from './projects';
+import { getActiveUserId } from './users';
 import * as projectLibraryIndexer from './project_library_indexer';
 import {
   officePreviewKindForExt,
@@ -36,9 +37,11 @@ import {
   copyLocalEntryExclusiveSync,
   inspectLocalImportSource,
   isUtf8File,
+  moveLocalEntryToAvailablePathSync,
   withLocalImportLock,
 } from '../util/file-import';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
+import { numberedWritePathCandidates } from '../util/uniquify-path';
 
 const log = createLogger('project_files');
 
@@ -157,13 +160,15 @@ function relPathFor(root: string, absPath: string): string {
   return path.relative(path.resolve(root), path.resolve(absPath)).split(path.sep).join('/');
 }
 
-async function resolveUnder(root: string, relPath: string): Promise<string> {
+async function resolveUnder(root: string, relPath: string, createOnly = false): Promise<string> {
   const base = path.resolve(root);
   const abs = path.resolve(base, relPath);
   const rel = path.relative(base, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('forbidden');
   try {
-    await assertLocalImportTarget(base, abs);
+    // The create-only mutation never follows an occupied leaf.
+    const checked = createOnly ? path.dirname(abs) : abs;
+    if (!createOnly || checked !== base) await assertLocalImportTarget(base, checked);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'E_IMPORT_TARGET_SYMLINK') {
       throw new Error('symlink_not_supported');
@@ -706,12 +711,77 @@ async function validateProjectCopySource(sourceAbs: string): Promise<Result<{ fi
 
 /** Copy a trusted internal entry into a project Library and refresh the
  * project tree/index state. Existing targets are never overwritten. */
-export async function copyProjectEntryFromPath(
+export function copyProjectEntryFromPath(
   userId: string,
   projectId: string,
   sourceAbs: string,
   targetName: string,
   onCopied?: (absolutePath: string) => void,
+  numberConflicts = false,
+): Promise<Result<{ name: string; fileCount: number; bytes: number }>> {
+  return copyProjectEntry(userId, projectId, sourceAbs, targetName, { onCopied, numberConflicts });
+}
+
+const LIBRARY_ERRNO_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EBUSY', 'ENOSPC', 'EISDIR', 'ENOTDIR',
+  'EEXIST', 'EMFILE', 'ENAMETOOLONG', 'EXDEV', 'EROFS', 'EIO']);
+
+/** Bounded telemetry code for a failed Library save. The returned errors mix
+ * codes, prose, a localized message and raw filesystem text with paths; none
+ * of that leaves the device. `unsupported_destination` is split into the type
+ * and size limits it stands for, which reads only the source's own stat. */
+export function libraryFailureCode(error: unknown, sourceAbs?: string, targetName?: string): string {
+  const text = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+  if (text === 'unsupported_destination' && sourceAbs) {
+    try {
+      const st = fs.lstatSync(sourceAbs);
+      if (st.isFile() && !ALLOWED_EXTENSIONS.has(path.extname(sourceAbs).toLowerCase())) return 'unsupported_type';
+      if (st.isFile() && st.size > maxBytesFor(sourceAbs)) return 'file_too_large';
+    } catch { /* keep the coarse code */ }
+  }
+  if (/^[a-z][a-z0-9_]{0,63}$/.test(text)) return text;
+  const prefix = /^([a-z][a-z0-9_]{0,63}):/.exec(text);
+  if (prefix) return prefix[1];
+  if (text === 'invalid filename' || text === 'invalid folder') return 'invalid_name';
+  if (/name too long$/.test(text)) return 'name_too_long';
+  const errno = /^(E[A-Z]{2,15})\b/.exec(text);
+  if (errno) return LIBRARY_ERRNO_CODES.has(errno[1]) ? errno[1] : 'unknown';
+  // The unsupported-extension refusal is localized; recognize it by the target.
+  const ext = targetName ? path.extname(targetName).toLowerCase() : '';
+  if (ext && !ALLOWED_EXTENSIONS.has(ext)) return 'unsupported_type';
+  return 'unknown';
+}
+
+/** Save an Agent deliverable under the first available numbered name. */
+export function saveProjectEntryFromPath(
+  userId: string, projectId: string, sourceAbs: string, targetName: string,
+): Promise<Result<{ name: string; fileCount: number; bytes: number }>> {
+  return copyProjectEntry(userId, projectId, sourceAbs, targetName, { numberConflicts: true });
+}
+
+function numberedProjectBasename(stem: string, suffix: string, ext: string): string {
+  const tail = suffix + ext;
+  const head = stem.slice(0, MAX_FILENAME_LEN - tail.length).replace(/[\uD800-\uDBFF]$/, '');
+  // POSIX filesystems can bound the native component by bytes as well as the Library's character limit.
+  if (process.platform === 'win32' || Buffer.byteLength(head + tail) <= 255) return head + tail;
+  let remaining = 255 - Buffer.byteLength(tail);
+  let length = 0;
+  for (const character of head) {
+    remaining -= Buffer.byteLength(character);
+    if (remaining < 0) break;
+    length += character.length;
+  }
+  return head.slice(0, length) + tail;
+}
+
+function numberedProjectPaths(target: string, directory: boolean): Iterable<string> {
+  return numberedWritePathCandidates(target, (stem, suffix, ext) => directory
+    ? numberedProjectBasename(stem + ext, suffix, '')
+    : numberedProjectBasename(stem, suffix, ext));
+}
+
+async function copyProjectEntry(
+  userId: string, projectId: string, sourceAbs: string, targetName: string,
+  { onCopied, numberConflicts = false }: { onCopied?: (absolutePath: string) => void; numberConflicts?: boolean },
 ): Promise<Result<{ name: string; fileCount: number; bytes: number }>> {
   let pid: string;
   let root: string;
@@ -721,41 +791,59 @@ export async function copyProjectEntryFromPath(
     root = await ensureProjectFilesDir(userId, pid);
     sourceStat = fs.lstatSync(sourceAbs);
   } catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (sourceStat.isSymbolicLink() || (!sourceStat.isFile() && !sourceStat.isDirectory())) {
+  const isDirectory = sourceStat.isDirectory();
+  if (sourceStat.isSymbolicLink() || (!sourceStat.isFile() && !isDirectory)) {
     return { ok: false, error: 'unsupported_destination' };
   }
 
   let safeTarget: string;
-  try { safeTarget = sourceStat.isDirectory() ? safeDirPath(targetName) : safeFileName(targetName); }
+  try { safeTarget = isDirectory ? safeDirPath(targetName) : safeFileName(targetName); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   let targetAbs: string;
-  try { targetAbs = await resolveUnder(root, safeTarget); }
+  try { targetAbs = await resolveUnder(root, safeTarget, numberConflicts); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
+  if (!numberConflicts && fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
   try {
     if (!fs.statSync(path.dirname(targetAbs)).isDirectory()) return { ok: false, error: 'not_found' };
   } catch { return { ok: false, error: 'not_found' }; }
   const checked = await validateProjectCopySource(sourceAbs);
   if (checked.ok === false) return { ok: false, error: checked.error };
   // Validation streams may yield; do not delete a concurrent winner in copy rollback.
-  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
+  if (!numberConflicts && fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
 
-  try {
-    copyLocalEntryExclusiveSync(sourceAbs, targetAbs, sourceStat.isDirectory());
-    onCopied?.(targetAbs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return { ok: false, error: code === 'EEXIST' || code === 'ERR_FS_CP_EEXIST'
-      ? 'target_exists' : (err as Error).message };
+  const candidates = numberConflicts
+    ? numberedProjectPaths(targetAbs, isDirectory)
+    : [targetAbs];
+  let savedPath: string | undefined;
+  for (const candidate of candidates) {
+    try {
+      if (numberConflicts) {
+        const occupied = await fsp.lstat(candidate).then(() => true, (err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return false;
+          throw err;
+        });
+        if (occupied) continue;
+        await resolveUnder(root, relPathFor(root, candidate), true);
+      }
+      copyLocalEntryExclusiveSync(sourceAbs, candidate, isDirectory);
+      onCopied?.(candidate);
+      savedPath = candidate;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST' || code === 'ERR_FS_CP_EEXIST') continue;
+      return { ok: false, error: (err as Error).message };
+    }
   }
+  if (!savedPath) return { ok: false, error: 'target_exists' };
 
-  const copiedFiles = await filesUnderEntry(targetAbs, root);
+  const copiedFiles = await filesUnderEntry(savedPath, root);
   for (const file of copiedFiles) {
     enqueueCommittedProjectSource(userId, pid, file.relPath, 'upsert');
     try { invalidateFileCache(userId, file.path); } catch { /* new path; best effort */ }
   }
   _notifyDirty(userId, pid);
-  return { ok: true, name: safeTarget, fileCount: checked.fileCount, bytes: checked.bytes };
+  return { ok: true, name: relPathFor(root, savedPath), fileCount: checked.fileCount, bytes: checked.bytes };
 }
 
 function projectFileRevision(userId: string, projectId: string, name: string, abs: string): string {
@@ -772,6 +860,7 @@ function projectFileRevision(userId: string, projectId: string, name: string, ab
 /** Materialize the exact source bytes for editing, without overwriting workspace files. */
 export async function checkoutProjectFile(
   userId: string, projectId: string, name: string, destination: string,
+  onCopied?: () => void,
 ): Promise<Result<{ name: string; bytes: number; revision: string }>> {
   const resolved = await resolveProjectFileAbsPath(userId, projectId, name);
   if (resolved.ok === false) return resolved;
@@ -781,6 +870,8 @@ export async function checkoutProjectFile(
     // No await between the copy and receipt: renderer and bridge writes cannot
     // interleave. Hash the copy so the receipt always describes the bytes read.
     fs.copyFileSync(resolved.absPath, destination, fs.constants.COPYFILE_EXCL);
+    // The exclusive copy is committed even if the subsequent revision read fails.
+    try { onCopied?.(); } catch { /* Observation must not change the checkout outcome. */ }
     return {
       ok: true, name, bytes: checked.bytes,
       revision: projectFileRevision(userId, projectId, safeFileName(name), destination),
@@ -846,7 +937,7 @@ export async function readProjectTextFile(
   projectId: string,
   name: string,
   preview = false,
-): Promise<Result<{ content: string; name: string; truncated?: boolean }>> {
+): Promise<Result<{ content: string; name: string; truncated?: boolean; editRevision?: string }>> {
   const r = await resolveProjectFileAbsPath(userId, projectId, name);
   if (!r.ok) return { ok: false, error: (r as { error?: string }).error || 'not_found' };
   if (r.kind !== 'text') return { ok: false, error: 'binary file cannot be read as text' };
@@ -855,17 +946,16 @@ export async function readProjectTextFile(
   catch { return { ok: false, error: 'not_found' }; }
   if (preview && /\.(csv|tsv)$/i.test(name)) {
     try {
-      const result = readTextPreview(r.absPath);
-      return { ok: true, content: result.text, name, truncated: result.truncated };
+      const { text, truncated, editRevision } = readTextPreview(r.absPath, true);
+      return { ok: true, content: text, name, truncated, editRevision };
     } catch (err) { return { ok: false, error: (err as Error).message }; }
   }
   if (st.size > MAX_BYTES_TEXT) {
     return { ok: false, error: t('errors.file_too_large_mb', { mb: Math.round(MAX_BYTES_TEXT / 1024 / 1024) }) };
   }
   try {
-    let content = fs.readFileSync(r.absPath, 'utf8');
-    if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
-    return { ok: true, content, name };
+    const { text, editRevision } = readEditableText(r.absPath, MAX_BYTES_TEXT);
+    return { ok: true, content: text, name, editRevision };
   } catch (err) { return { ok: false, error: (err as Error).message }; }
 }
 
@@ -874,25 +964,31 @@ export async function updateProjectTextFile(
   projectId: string,
   name: string,
   content: string,
-): Promise<Result<{ name: string }>> {
+  editRevision: string,
+): Promise<Result<{ name: string; editRevision: string }>> {
   const r = await resolveProjectFileAbsPath(userId, projectId, name);
-  if (!r.ok) return { ok: false, error: (r as { error?: string }).error || 'not_found' };
+  if (r.ok === false) {
+    return { ok: false, error: r.error === 'not_found' ? FILE_EDIT_CONFLICT : r.error };
+  }
   if (r.kind !== 'text') return { ok: false, error: 'binary file cannot be edited as text' };
   const body = typeof content === 'string' ? content : '';
   const bytes = Buffer.byteLength(body, 'utf8');
   if (bytes > MAX_BYTES_TEXT) {
     return { ok: false, error: t('errors.file_too_large_mb', { mb: Math.round(MAX_BYTES_TEXT / 1024 / 1024) }) };
   }
-  try {
-    fs.accessSync(r.absPath, fs.constants.W_OK);
-    writeTextAtomicSync(r.absPath, body, 'utf8', { mode: fs.statSync(r.absPath).mode & 0o777 });
+  let savedRevision: string;
+  try { savedRevision = await replaceTextAtomic(r.absPath, body, editRevision, MAX_BYTES_TEXT); }
+  catch (err) {
+    const error = (err as Error).message;
+    return { ok: false, error: error === TEXT_EDIT_TOO_LARGE
+      ? t('errors.file_too_large_mb', { mb: Math.round(MAX_BYTES_TEXT / 1024 / 1024) })
+      : error };
   }
-  catch (err) { return { ok: false, error: (err as Error).message }; }
   try { invalidateFileCache(userId, r.absPath); }
   catch (err) { log.warn('project file cache invalidation failed', { path: logPathRef(r.absPath), error: logErrorSummary(err) }); }
   enqueueCommittedProjectSource(userId, projectId, name, 'upsert');
   _notifyDirty(userId, projectId);
-  return { ok: true, name };
+  return { ok: true, name, editRevision: savedRevision };
 }
 
 export async function renameProjectFile(
@@ -900,6 +996,7 @@ export async function renameProjectFile(
   projectId: string,
   oldName: string,
   nextName: string,
+  numberConflicts = false,
 ): Promise<Result<{ oldName: string; name: string; type: 'file' | 'dir'; info?: ProjectFileInfo }>> {
   let safeOld: string;
   let pid: string;
@@ -930,12 +1027,23 @@ export async function renameProjectFile(
   if (type === 'dir' && safeNext.startsWith(`${safeOld}/`)) return { ok: false, error: 'forbidden' };
 
   let dst: string;
-  try { dst = await resolveUnder(root, safeNext); }
+  try { dst = await resolveUnder(root, safeNext, numberConflicts); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(dst)) return { ok: false, error: 'target_exists' };
+  if (!numberConflicts && fs.existsSync(dst)) return { ok: false, error: 'target_exists' };
   if (!fs.existsSync(path.dirname(dst))) return { ok: false, error: 'not_found' };
   const movedFiles = await filesUnderEntry(src, root);
-  try { fs.renameSync(src, dst); }
+  try {
+    if (numberConflicts) {
+      await resolveUnder(root, safeNext, true);
+      if (getActiveUserId() !== userId) return { ok: false, error: 'account_changed' };
+      const moved = moveLocalEntryToAvailablePathSync(src, numberedProjectPaths(dst, type === 'dir'), type === 'dir');
+      if (!moved) return { ok: false, error: 'target_exists' };
+      dst = moved;
+      safeNext = relPathFor(root, moved);
+    } else {
+      fs.renameSync(src, dst);
+    }
+  }
   catch (err) { return { ok: false, error: (err as Error).message }; }
 
   for (const file of movedFiles) {

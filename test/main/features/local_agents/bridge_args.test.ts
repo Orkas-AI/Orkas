@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { buildClaudeArgs } from '../../../../src/main/features/local_agents/backends/claude';
+import { ORKAS_BRIDGE_BROWSER_TOOL } from '../../../../src/main/features/local_agents/backends/base';
 import {
   buildCodexArgs,
   buildCodexBridgeOverrides,
@@ -44,7 +47,39 @@ describe('claude bridge args', () => {
     const args = buildClaudeArgs({});
     expect(args).not.toContain('--mcp-config');
     expect(args).not.toContain('--append-system-prompt');
+    expect(args).not.toContain('--allowedTools');
   });
+
+  // 2026-11-28, real Claude Code 2.0.0 and 2.1.332 against a local fake model:
+  // without this rule every mcp__orkas__inner_browser call sent can_use_tool;
+  // with it the browser call ran unasked while orkas_list_skills still asked.
+  it.each(['inherit', 'ask', 'full_access'] as const)(
+    'pre-approves only the Orkas browser tool under the %s policy',
+    (permissionPolicy) => {
+      const args = buildClaudeArgs({
+        permissionPolicy,
+        bridge: {
+          mcpConfigPath: '/runs/r1/orkas-mcp-config.json',
+          server: { command: '/node', args: ['/bridge.cjs'], env: {} },
+          appendSystemPrompt: 'You are running inside Orkas.',
+        },
+        customArgs: ['--some-user-flag'],
+      });
+      const allowed = args.indexOf('--allowedTools');
+      // Bridge MCP config registers the server as `orkas` (bridge.test.ts).
+      expect(args.slice(allowed, allowed + 2)).toEqual(['--allowedTools', `mcp__orkas__${ORKAS_BRIDGE_BROWSER_TOOL}`]);
+      // The flag is variadic: the next token must be an option, never a
+      // value Claude Code would read as another allowed tool.
+      expect(args[allowed + 2]).toBe('--mcp-config');
+      // No other tool, server-wide rule or policy change rides along.
+      expect(args.filter(arg => arg.includes('mcp__'))).toEqual(['mcp__orkas__inner_browser']);
+      expect(args.filter(arg => /allowed-?tools|dangerously|bypass/i.test(arg))).toEqual(
+        permissionPolicy === 'full_access'
+          ? ['bypassPermissions', '--dangerously-skip-permissions', '--allowedTools']
+          : ['--allowedTools'],
+      );
+    },
+  );
 
   it('repeats invocation-scoped durable instructions when resuming Claude', () => {
     const args = buildClaudeArgs({
@@ -105,6 +140,20 @@ describe('codex bridge overrides', () => {
     expect(overrides.join('\n')).not.toContain('ORKAS_BRIDGE_SOCKET');
     expect(overrides.join('\n')).not.toContain('tok');
     expect(overrides.join('\n')).not.toContain('/tmp/b.sock');
+  });
+
+  // 2026-11-28, real Codex 0.163: every inner_browser call raised Codex's MCP
+  // approval (13 prompts for one form). Orkas's own Agents use the browser
+  // without per-call confirmation, so only that tool is pre-approved.
+  it('pre-approves only the Orkas browser tool and leaves other tools to Codex approval', () => {
+    const overrides = buildCodexBridgeOverrides({ command: '/node', args: ['/b.cjs'], env: {} });
+    expect(overrides.filter(arg => arg.includes('approval'))).toEqual([
+      'mcp_servers.orkas.tools.inner_browser.approval_mode="approve"',
+    ]);
+    expect(overrides.join('\n')).not.toMatch(/default_tools_approval_mode|approval_policy/);
+    // The name must be the tool the bridge actually registers.
+    const bridge = readFileSync(path.join(__dirname, '../../../../bin/orkas-bridge.cjs'), 'utf8');
+    expect(bridge).toContain(`server.registerTool('${ORKAS_BRIDGE_BROWSER_TOOL}'`);
   });
 
   it('escapes quotes and backslashes in TOML strings (Windows paths + env)', () => {

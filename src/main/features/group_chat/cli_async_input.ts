@@ -5,6 +5,7 @@
 import type { LocalActiveRunIngress, LocalCliAsyncQuestion } from '../local_agents/backends/base';
 import type { GroupMessage } from './visibility';
 import { createLogger } from '../../logger';
+import { notifyCliQuestionsChanged, type LiveCliQuestion } from '../../util/cli-question-updates';
 
 const log = createLogger('group_chat.cli_async_input');
 
@@ -30,21 +31,34 @@ export type AsyncInputResult =
   | { ok: true; message: GroupMessage }
   | { ok: false; error: 'expired' | 'invalid_answers' | 'delivery_failed' | 'save_failed' | 'already_answered' | 'cancelled' };
 
-const entries = new Map<string, Entry>();
+const entries = new Map<string, Entry & { at: number }>();
 const key = (uid: string, cid: string, messageId: string) => JSON.stringify([uid, cid, messageId]);
 
 export function registerCliAsyncInput(entry: Entry): void {
-  entries.set(key(entry.uid, entry.cid, entry.messageId), entry);
+  entries.set(key(entry.uid, entry.cid, entry.messageId), { ...entry, at: Date.now() });
+  notifyCliQuestionsChanged(entry.uid);
+}
+
+export function listLiveCliAsyncQuestions(uid: string): LiveCliQuestion[] {
+  const rows: LiveCliQuestion[] = [];
+  for (const entry of entries.values()) {
+    if (entry.uid !== uid || entry.saved || entry.cancelled || entry.closed || !entry.ingress()) continue;
+    rows.push({ cid: entry.cid, at: entry.at, question: entry.questions[0]?.title });
+  }
+  return rows;
 }
 
 export function closeCliAsyncInputs(uid: string, cid: string, turnId?: string): void {
+  let changed = false;
   for (const [id, entry] of entries) {
     if (entry.uid !== uid || entry.cid !== cid || (turnId && entry.turnId !== turnId)) continue;
+    changed = true;
     // Accepted answers whose persistence is still pending may only retry that
     // write. Ordinary questions become expired when the owning turn ends.
     if (turnId && entry.accepted && !entry.saved) continue;
     entries.delete(id);
   }
+  if (changed) notifyCliQuestionsChanged(uid);
 }
 
 /** Finish accepted history writes before publishing the terminal reply. */
@@ -97,6 +111,7 @@ export async function answerCliAsyncInput(
     }
     try {
       entry.saved = await entry.save(entry.accepted.text, entry.accepted.answers, entry.inputId);
+      notifyCliQuestionsChanged(uid);
       return { ok: true, message: entry.saved };
     } catch {
       return { ok: false, error: 'save_failed' };
@@ -125,6 +140,7 @@ export async function cancelCliAsyncInput(
   entry.cancelling = (async (): Promise<AsyncInputResult> => {
     try {
       entry.cancelled = await entry.saveCancelled();
+      notifyCliQuestionsChanged(uid);
       return { ok: true, message: entry.cancelled };
     } catch {
       log.warn('question cancellation save failed');

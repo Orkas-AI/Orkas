@@ -7,7 +7,6 @@
  */
 
 import { createLogger } from '../../logger';
-import { projectGoalAndRecapEnabled } from '../../util/project-feature-flags';
 
 const log = createLogger('tool-catalog');
 
@@ -68,7 +67,7 @@ export interface ToolCatalogEntry {
   /** False for Commander-only tools that share a loadable group with tools a
    * named Agent may declare. Defaults to true when the group is eligible. */
   agentAssignable?: boolean;
-  /** Compatibility executor available to existing run_program calls only. */
+  /** Exclude from direct model calls; programmatic admission is separate. */
   programmaticOnly?: boolean;
   /** Execution permission; loading never grants it. */
   permission?: 'localExec';
@@ -159,7 +158,7 @@ export const TOOL_GROUP_ALIASES: Readonly<Record<string, ToolGroupId>> = Object.
 
 export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'read_files', loadGroups: ['workspace.read'], programmatic: { mode: 'allow' }, summary: 'Read one or more files, ranges, images, or prepared document metadata.' },
-  { name: 'list_files', loadGroups: ['workspace.read'], programmatic: { mode: 'allow' }, summary: 'List the workspace directory tree.' },
+  { name: 'list_files', loadGroups: ['workspace.read'], programmatic: { mode: 'allow' }, summary: 'List direct children of a directory.' },
   { name: 'search_files', loadGroups: ['workspace.read'], programmatic: { mode: 'allow' }, summary: 'Find files by name or glob.' },
   { name: 'grep_files', loadGroups: ['workspace.read'], programmatic: { mode: 'allow' }, summary: 'Search text across workspace and attachment files.' },
 
@@ -188,7 +187,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'create_pptx', loadGroups: ['office.presentation'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Create a PowerPoint deck.' },
   { name: 'office_read', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Inspect an Office document with editable paths.' },
   { name: 'edit_office', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Edit an existing Word, Excel, or PowerPoint file; optionally returns a first-page PNG with preview:true.' },
-  { name: 'office_review', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Validate and render an Office file for review.' },
+  { name: 'office_review', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Validate or render an Office file, or verify Excel append recalculation.' },
 
   { name: 'library', loadGroups: ['library'], programmatic: { mode: 'allow' }, summary: 'List, search, or read the user Library.' },
   { name: 'research_verify_citations', loadGroups: ['web'], ownerAgent: [...DEEP_RESEARCH_AGENT_IDS], programmatic: { mode: 'conditional', policy: 'network-read' }, summary: 'Verify research claims against fetched source text.' },
@@ -207,7 +206,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'add_custom_connector', loadGroups: ['connectors'], agentAssignable: false, summary: 'Submit complete user-provided non-secret MCP configuration for installation confirmation.' },
   { name: 'connector_setup', loadGroups: ['connectors'], agentAssignable: false, summary: 'Setup/reconnect any built-in.' },
 
-  { name: 'chat_history', loadGroups: ['context'], programmatic: { mode: 'allow' }, summary: 'Search or read prior conversation messages.' },
+  { name: 'chat_history', loadGroups: ['context'], programmatic: { mode: 'allow' }, summary: 'Search or read prior conversation messages; reads include recorded run timings.' },
   { name: 'manage_execution_plan', loadGroups: ['context'], summary: 'Manage the durable current-task execution plan.' },
   { name: 'cross_session_memory', loadGroups: ['context'], summary: 'Read or update cross-session memory.' },
   { name: 'metacognition', loadGroups: ['context'], summary: 'Read or update agent competence and strategies.' },
@@ -216,10 +215,11 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   // Commander-only: it relocates this conversation, which is an orchestration
   // decision, and `run_program` gets no access to that side effect.
   { name: 'project_setup', loadGroups: ['management.projects'], agentAssignable: false,
-    summary: `Create or rename projects, ${projectGoalAndRecapEnabled() ? 'manage goals, ' : ''}add existing Agents, or move this conversation.` },
+    summary: 'Create or rename projects, manage goals, add existing Agents, or move this conversation.' },
 
   { name: 'dispatch_to', loadGroups: ['orchestration'], summary: 'Delegate visible work and continue the commander turn.' },
   { name: 'hand_off_to', loadGroups: ['orchestration'], summary: 'Transfer terminal ownership to another Agent.' },
+  { name: 'manage_dispatched_task', loadGroups: ['orchestration'], summary: 'Change or cancel a task the commander dispatched.' },
   { name: 'run_worker', loadGroups: ['orchestration'], summary: 'Run an anonymous private worker.' },
 
   { name: 'skill_search', loadGroups: ['management.skills'], programmatic: { mode: 'conditional', policy: 'catalog-read' }, summary: 'Search available non-System, non-private Skills.' },
@@ -231,7 +231,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'open_app_view', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Stage a click-to-open navigation card to an app surface.' },
   { name: 'list_apps', loadGroups: ['apps'], agentAssignable: false, summary: 'Discover built-in and saved applications with exact per-app navigation targets.' },
   { name: 'save_app', loadGroups: ['apps'], agentAssignable: false, summary: 'Inspect a task application destination; save, update, or copy it without publishing.' },
-  { name: 'app_health', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Read-only Orkas diagnosis: model, connectors, knowledge base, and running conversation status.' },
+  { name: 'app_health', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Read-only Orkas diagnosis: saved model configs, connectors, knowledge base, running conversation status, and external Agent status.' },
 
   { name: 'tool_load', loadGroups: ['runtime'], summary: 'Activate one or more loadable tool groups.' },
   { name: 'tool_result', loadGroups: ['runtime'], programmatic: { mode: 'allow' }, summary: 'Search, aggregate, page, or materialize a persisted oversized tool result.' },
@@ -448,7 +448,7 @@ export function getLoadableToolGroupsSystemPromptBlock(input: {
     '',
     purpose !== 'agent-authoring'
       ? (purpose === 'agent-runtime'
-        ? 'Fallback only: if the current tools cannot complete an in-domain request, load the smallest sufficient groups in one call. Loads last for this user turn only.'
+        ? 'Fallback only: if the current tools cannot complete an in-domain request, load the smallest sufficient groups. Loads last for this user turn only.'
         : 'Load the smallest sufficient groups; a parent includes all child groups.')
       : 'Use these exact group ids when authoring an Agent\'s built-in tool dependencies. This directory does not change the current session\'s tool surface.',
     '',

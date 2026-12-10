@@ -511,8 +511,8 @@ describe('system skill contracts', () => {
 
   it('pins skill-creator import behavior to explicit intent and faithful restoration', () => {
     const md = packagedSystemSkillBundle('skill-creator');
-    expect(md).toContain('Explicit creation intent required');
-    expect(md).toContain('Do **not** consult this skill for a plain "install this URL');
+    expect(md).toContain('Standalone Skills, including a repository with multiple independent Skills, default to custom import');
+    expect(md).toContain('A failed or unavailable import is not evidence');
     expect(md).toContain('read the relevant source contents before authoring');
     expect(md).toContain('a filename plus a short request is not enough');
     expect(md).toContain('emit one `<skill>` container per source skill');
@@ -524,6 +524,13 @@ describe('system skill contracts', () => {
     expect(md).toContain('Do **not** show source provenance by default');
     expect(md).toContain('`import_skill_package`');
     expect(md).toContain('Do not re-emit unchanged package files');
+  });
+
+  it('requires a real CLI for inferred external-package installations', () => {
+    const installer = packagedSystemSkillBundle('package-installer');
+    expect(installer).toContain('install <git-url> --require-cli');
+    expect(installer).toContain('only for an explicitly requested whole external package');
+    expect(installer).toContain('package_cli_required');
   });
 
   it('keeps skill-creator descriptions complete without a minimum length or padding', () => {
@@ -565,6 +572,17 @@ describe('system skill contracts', () => {
     expect(md).toContain('concrete target before the current request');
     expect(md).toContain('not from the meta act of creating an Agent');
     expect(md).not.toContain('Both are required');
+  });
+
+  // Custom Agents have no delegation tool (bus.ts named-Agent extraTools). A user
+  // built a coordinating Agent whose workflow only prepared hand-off messages and
+  // then relayed them to each Agent by hand (U005, 2026-11).
+  it('tells the user only Commander delegates when a requested Agent would coordinate others', () => {
+    const md = packagedSystemSkillBundle('agent-creator');
+    expect(md).toContain('**Only Commander delegates.**');
+    expect(md).toContain('A custom Agent cannot hand work to another Agent or receive its result.');
+    expect(md).toContain("say so before the container, offer to put the coordination rules in the Project's Rules for Commander");
+    expect(md).toContain('author no relay or waiting steps');
   });
 
   it('routes product facts in questions and execution requests to truthful Orkas guidance', () => {

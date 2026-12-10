@@ -492,6 +492,15 @@ successful retry. With the delivery evidence removed, the error stays
 unresolved. The historical audio result still fails for unwanted gain change.
 [Original assessment and waveform evidence](voice-studio-objective-recheck-20261121.retained.json).
 
+For a `probe` that received the media file instead of a request JSON, recovery
+requires the precise pre-execution invalid-JSON receipt, an attested request
+write naming that same media source inside the project, and the same actor's
+successful probe with complete audio metadata. A single literal absolute path
+or the literal POSIX `$(pwd)/` prefix can be bound to the recorded workspace.
+Other shell expansions, unrelated commands, missing receipts and different
+sources remain unresolved. The original error remains visible; independent
+audio acceptance and provider-usage completeness are unchanged.
+
 ### Source channels for single recorded segments (2026-11-21)
 
 VoiceStudio 1.0.37 uses the source channel count for a single mono or stereo
@@ -567,3 +576,28 @@ Replaying the retained de-essing trace passes the execution gate and preserves
 the original failure, its diagnostic warning and the independent waveform
 checks. Removing the host write receipt makes the same trace fail again.
 [Retained replay and calibration evidence](voice-studio-probe-recovery-20261121.retained.json).
+
+### VoiceStudio project-path diagnostics (2026-12-07)
+
+VoiceStudio 1.0.38 distinguishes a request JSON file from the saved project
+JSON file and its containing directory. Invalid or missing project file paths
+return actionable `E_INPUT`; a directory passed as the request file returns
+`E_REQUEST`. The existing file-size stat is reused before reading; valid
+paths, saved revision names, containment, audio processing and publication
+remain unchanged. No automatically selected project, new question, retry,
+model call or billable operation is introduced.
+
+The December 5 B2 trace shows that the first probe supplied the project
+directory in `project`, receiving `EISDIR` and a misleading storage message.
+The next probe supplied the actual JSON file and measured 8.76725 seconds.
+The original model task remained incomplete at its request limit. The separate
+[offline replay](voice-studio-project-path-20261207.retained.json) uses the
+original project and recording bytes: the directory is rejected with the
+specific correction, the corrected probe succeeds, and the original saved
+two-second trim renders a verified 6.76725-second WAV. Source/project hashes
+remain unchanged; no online service or new model attempt is involved.
+
+ImageStudio already diagnoses request-file reads and validates document/media
+file types. VideoStudio uses a different argument and media-file contract,
+with explicit file checks for media; it does not consume VoiceStudio's
+`project` JSON field. No cross-Studio path handling is changed.

@@ -12,7 +12,9 @@ Use the bundled Office tools as the default path. Do not install OfficeCLI or do
 
 - Use `read_files` with one `paths` item for broad text inspection; use `metadata_only:true` when only prepared metadata is needed.
 - Use `create_docx` for a new `.docx`.
+- When the user supplies a `.docx` template for a new document, pass the template to `edit_office` with `output_path` set to the new file name and fill it there; do not rebuild it with `create_docx`, which drops its styles, numbering, headers/footers and page setup.
 - Use `office_read` to discover stable element paths before a precise edit.
+- For requested native footnotes, create the new document body first (or inspect the existing document), then add each note with `edit_office`: `{"action":"add","parent":"/body/p[2]","type":"footnote","props":{"text":"Source or budget basis"}}`. Use the actual cited paragraph path returned by `office_read`, including the paragraph inside a table cell. Verify the notes via `office_read` on the final edited document; publish that revision, not the initial body or inline substitutes.
 - Pass the pre-existing source to `edit_office`; it creates the separate
   `-edited` working copy automatically. Never copy or edit the user's only
   source yourself.
@@ -25,14 +27,14 @@ path-targeted text replacement, use this exact shape after `office_read`:
 
 ```json
 {
-  "path": "contract-reviewed.docx",
+  "path": "proposal.docx",
   "operations": [
     {
       "action": "set",
-      "path": "/body/p[2]",
+      "path": "/body/p[5]",
       "props": {
-        "find": "旧辰科技有限公司",
-        "replace": "星河科技有限公司"
+        "find": "2025 年度",
+        "replace": "2026 年度"
       }
     }
   ]
@@ -52,6 +54,8 @@ acceptable.
 4. Treat tracked changes, comments, fields, and complex layout as fidelity-sensitive. If the exposed tool contract cannot express the requested operation safely, report the limitation instead of falling back to an unreviewed package or raw XML rewrite.
 
 ## Delivery Check
+
+For reports with derived numerical facts, use `run_program` to compute them from the source values before authoring, reconciling record keys, units and totals. After the final change, read the document and verify its figures against those computed results; correct discrepancies before delivery and label any values that cannot be verified instead of presenting them as established facts. Structural and layout checks alone do not verify calculations.
 
 Check content completeness, schema/issue results, numbering stability, stale fields, revision/comment integrity, headers/footers, table overflow, pagination, fonts, and the final output path. A rendered preview is evidence for visible layout, not proof of identical behavior in every Word or WPS version.
 

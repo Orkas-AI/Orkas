@@ -61,6 +61,36 @@ test.describe('recycle-bin recovery', () => {
     expect(readFileSync(metaFile, 'utf8')).toBe(original);
   });
 
+  test('reports no restore when a newer project already exists at the destination', async ({ orkas, appPage }) => {
+    const created = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Original project' });
+    const projectId = created.project.project_id;
+    await orkas.invoke('projects.delete', { projectId });
+    const { batches } = await orkas.invoke<{
+      batches: Array<{ id: string; items: Array<{ path: string }> }>;
+    }>('recycle.list');
+    const batch = batches.find(candidate => candidate.items.some(item => item.path === `cloud/projects/${projectId}/project.json`));
+    if (!batch) throw new Error('project recycle batch was not created');
+
+    expect(await orkas.invoke('recycle.restore', { id: batch.id })).toMatchObject({ restored: 1, changed: 1 });
+    await orkas.invoke('projects.rename', { projectId, name: 'Newer project' });
+    expect.soft(await orkas.invoke('recycle.restore', { id: batch.id })).toMatchObject({
+      restored: 0, skipped: 1, reactivated: 0, changed: 0,
+    });
+
+    await appPage.evaluate(async () => { await (window as any).setLang('en'); });
+    await appPage.locator('#settings-btn').click();
+    await appPage.locator('[data-settings-tab="data"]').click();
+    await appPage.locator(`[data-recycle-restore="${batch.id}"]`).click();
+    await appPage.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
+    const notice = appPage.locator('.ui-toast-message').filter({ hasText: /^(Restored \d+ files|Nothing was restored)/ });
+    await expect(notice).toBeVisible();
+    expect.soft(await notice.innerText()).toMatch(/^Nothing was restored/);
+    const { projects } = await orkas.invoke<{
+      projects: Array<{ project_id: string; name: string }>;
+    }>('projects.list');
+    expect(projects).toContainEqual(expect.objectContaining({ project_id: projectId, name: 'Newer project' }));
+  });
+
   test('a corrupt snapshot reports failure without recreating an empty project', async ({ orkas }) => {
     const created = await orkas.invoke<{
       project: { project_id: string };

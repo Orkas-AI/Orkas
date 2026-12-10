@@ -4,8 +4,8 @@
  *
  * The goal block sits in the stable prefix right after the project
  * instructions; Commander also gets how to use it and a named Agent the facts
- * only. The "since the user was last here" block rides the turn tail of the
- * project Commander replying to the user, once per run, and never on a turn
+ * only. The current updates block rides the turn tail of the project
+ * Commander replying to the user and never on a turn
  * the host started to run a to-do. Real buildRunner wiring and stores; no
  * model or network call.
  */
@@ -45,7 +45,6 @@ async function fixture() {
   const chats = await import('../../../src/main/features/chats');
   const goals = await import('../../../src/main/features/project_goal');
   const tasks = await import('../../../src/main/features/project_tasks');
-  const recap = await import('../../../src/main/features/project_recap');
   const { buildRunner } = await import('../../../src/main/model/core-agent/runner');
   const created = await projects.createProject(uid, '店铺运营');
   if (!created.ok) throw new Error('project fixture failed');
@@ -56,11 +55,36 @@ async function fixture() {
     sessionId: extra.agentId ? `gmember-${cid}-${extra.agentId}` : `gconv-${cid}`,
     userId: uid, cid, projectId: pid, ...extra,
   });
-  return { projects, chats, goals, tasks, recap, pid, here, elsewhere, build };
+  return { projects, chats, goals, tasks, pid, here, elsewhere, build };
 }
 
 describe('project continuity › real runner assembly', () => {
-  it('withholds an existing goal from new Commander and named Agent turns while keeping project rules', async () => {
+  // Requester-confirmed 2026-11-27: a named Agent in a project may look
+  // through this project's other conversations; it defaults to the current
+  // one and gets neither all projects nor the list action.
+  it('scopes chat_history per actor: named Agent current+project, Commander unchanged, outside a project current only', async () => {
+    const { here, build } = await fixture();
+    const historyOf = async (built: any) => (built.runner as any).tools.get('chat_history');
+    const named = await historyOf(await build(here, { agentId: 'a_writer' }));
+    expect(named.inputSchema.properties.scope.enum).toEqual(['current', 'project']);
+    expect(named.inputSchema.properties.scope.description).toBe("Default current. Use project for this project's earlier conversations.");
+    expect(named.inputSchema.properties.action.enum).not.toContain('list');
+
+    const commander = await historyOf(await build(here));
+    expect(commander.inputSchema.properties.scope.enum).toEqual(['current', 'project', 'all']);
+    expect(commander.inputSchema.properties.action.enum).toContain('list');
+
+    const chats = await import('../../../src/main/features/chats');
+    const { buildRunner } = await import('../../../src/main/model/core-agent/runner');
+    const loose = (await chats.createConversation(uid, { title: '项目外' })).conversation_id;
+    const outside = await historyOf(await buildRunner({ sessionId: `gmember-${loose}-a_writer`, userId: uid, cid: loose, agentId: 'a_writer' }));
+    expect(outside.inputSchema.properties.scope.enum).toEqual(['current']);
+  });
+
+  // 2026-12-07: a goal saved in the Goal tab was withheld from Commander
+  // because a launch-time environment opt-in stayed off, so Commander invented
+  // a goal when asked to break the project's goal down. Saving it is enough.
+  it('gives a goal saved in the Goal tab to new Commander and named Agent turns without a launch opt-in', async () => {
     vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', undefined);
     const { projects, goals, pid, here, build } = await fixture();
     expect((await projects.writeProjectInstructions(uid, pid, 'Keep applying this project rule.')).ok).toBe(true);
@@ -68,13 +92,13 @@ describe('project continuity › real runner assembly', () => {
     for (const options of [{}, { agentId: 'a_writer' }]) {
       const built = await build(here, options);
       expect(built.resolvedSystemPrompt).toContain('Keep applying this project rule.');
-      expect(built.resolvedSystemPrompt + built.turnEphemeral).not.toContain('Previously saved project objective');
+      expect(built.resolvedSystemPrompt).toContain('Goal: Previously saved project objective');
     }
-    expect(await goals.readProjectGoal(uid, pid)).toMatchObject({ goal: 'Previously saved project objective' });
+    expect((await build(here)).turnEphemeral).toContain('## Closing the project goal');
+    expect((await build(here, { agentId: 'a_writer' })).turnEphemeral).not.toContain('## Closing the project goal');
   });
 
   it('puts the goal right after the project instructions: Commander with how to use it, a named Agent the facts only', async () => {
-    vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', '1');
     const { projects, goals, pid, here, build } = await fixture();
     expect((await projects.writeProjectInstructions(uid, pid, '报表金额一律用人民币元。')).ok).toBe(true);
     expect((await goals.saveProjectGoal(uid, pid, {
@@ -89,47 +113,91 @@ describe('project continuity › real runner assembly', () => {
     expect(commander.slice(goal)).toMatch(/^## Project goal \(user-set\)\n\nGoal: 三个月内把店铺月销 做到 10 万\n/);
     expect(commander).toContain('Success criteria: 1) 月销连续两个月不低于 10 万; 2) 退货率不高于 5%\nStatus: active\n\n'
       + "- Plan, prioritize and report the project's work against this goal.\n"
-      + '- When the evidence shows the goal is reached (every success criterion met, if any are set), propose marking it achieved and cite the evidence; mark it achieved only after the user agrees.');
-    // The goal is stable configuration, never this turn's volatile tail.
-    expect((await build(here)).turnEphemeral).not.toContain('## Project goal');
+      + '- Mark the goal achieved with `project_setup` `set_goal` when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient. Your own assessment alone is not enough. The goal is not part of the project rules.');
+    // The goal is stable configuration, never this turn's volatile tail; the
+    // offer to close it rides the tail of the turn Commander delivers.
+    const commanderTurn = (await build(here)).turnEphemeral;
+    expect(commanderTurn).not.toContain('## Project goal');
+    expect(commanderTurn).toContain('## Closing the project goal');
+    expect(commanderTurn).toContain('asking whether to mark it achieved');
+    expect(commander).not.toContain('## Closing the project goal');
 
-    const agent = (await build(here, { agentId: 'a_writer' })).resolvedSystemPrompt;
+    const agentBuilt = await build(here, { agentId: 'a_writer' });
+    const agent = agentBuilt.resolvedSystemPrompt;
     expect(agent).toContain('Goal: 三个月内把店铺月销 做到 10 万');
     expect(agent).toContain('Status: active');
-    expect(agent).not.toContain('propose marking it achieved');
+    expect(agent).not.toContain('Mark the goal achieved with `project_setup` `set_goal`');
     expect(agent).not.toContain("against this goal");
+    expect(agentBuilt.turnEphemeral).not.toContain('## Closing the project goal');
 
     expect((await goals.saveProjectGoal(uid, pid, { success_criteria: [], status: 'achieved' }, 'ui')).ok).toBe(true);
-    expect((await build(here)).resolvedSystemPrompt).toContain('Success criteria: none set\nStatus: achieved');
+    const achieved = await build(here);
+    expect(achieved.resolvedSystemPrompt).toContain('Success criteria: none set\nStatus: achieved');
+    expect(achieved.turnEphemeral).not.toContain('## Closing the project goal');
     expect((await goals.saveProjectGoal(uid, pid, { goal: '' }, 'ui')).ok).toBe(true);
     expect((await build(here)).resolvedSystemPrompt).not.toContain('## Project goal');
   });
 
-  it('tells the Commander the project news once per run, and never on a turn the host started to run a to-do', async () => {
-    const { tasks, recap, pid, here, elsewhere, build } = await fixture();
+  it('provides current updates on each user-facing Commander turn without saving view state', async () => {
+    const { tasks, pid, here, elsewhere, build } = await fixture();
+    const heading = '## Current project updates';
+    const { projectLocalDir } = await import('../../../src/main/paths');
     const created = await tasks.createTask(uid, pid, { content: 'Q4 新品清单' });
     if (!created.ok) throw new Error(created.error);
     await tasks.recordTaskExecution(uid, pid, created.task.id, elsewhere);
     expect((await tasks.updateTask(uid, pid, created.task.id, { status: 'review', note: '清单在资料库 q4-list.xlsx', note_kind: 'result' })).ok).toBe(true);
+    const legal = await tasks.createTask(uid, pid, { content: '续约条款由法务审核' });
+    if (!legal.ok) throw new Error(legal.error);
+    await tasks.recordTaskExecution(uid, pid, legal.task.id, elsewhere);
+    const blocker = '法务需要你提供最新签字版合同';
+    expect((await tasks.updateTask(uid, pid, legal.task.id, { status: 'progress', note: blocker, note_kind: 'blocker' })).ok).toBe(true);
     // A digest covers the whole seconds before it; the user comes back in the next one.
     await new Promise((resolve) => setTimeout(resolve, 1020 - (Date.now() % 1000)));
 
-    // A to-do run the host started may have no reader: no news, nothing recorded.
     const hostRun = await build(here, { hostTodoRun: true });
-    expect(hostRun.turnEphemeral).not.toContain('## Since the user was last here');
-    expect(recap.recapShownInCurrentRun(uid, here)).toBe(false);
-    // A named Agent gets its work from the dispatch, not the news.
-    expect((await build(here, { agentId: 'a_writer', outputDelivery: 'final' })).turnEphemeral).not.toContain('## Since the user was last here');
+    expect(hostRun.turnEphemeral).not.toContain(heading);
+    expect((await build(here, { agentId: 'a_writer', outputDelivery: 'final' })).turnEphemeral).not.toContain(heading);
 
     const commander = await build(here);
-    expect(commander.turnEphemeral).toContain('## Since the user was last here');
+    expect(commander.turnEphemeral).toContain(heading);
     expect(commander.turnEphemeral).toContain(`- Awaiting the user's review (1): ${created.task.id} "Q4 新品清单"`);
     expect(commander.turnEphemeral).toContain('note: "清单在资料库 q4-list.xlsx"');
-    expect(commander.resolvedSystemPrompt).not.toContain('## Since the user was last here');
-    expect(recap.recapShownInCurrentRun(uid, here)).toBe(true);
-    // A later Commander turn of the same run has already told the user.
-    expect((await build(here)).turnEphemeral).not.toContain('## Since the user was last here');
-    // The record has not moved yet: that waits for the run to deliver.
-    expect(await recap.readSeenAt(uid, pid, 'commander')).toBeNull();
+    expect(commander.turnEphemeral).toContain(`- Stuck (1): ${legal.task.id} "续约条款由法务审核", note: "${blocker}"`);
+    expect(commander.turnEphemeral).toContain('overall project progress or to resume the whole project');
+    expect(commander.turnEphemeral).toContain('including on to-dos owned by others');
+    expect(commander.turnEphemeral).toContain('tell the user directly what they need to do next');
+    expect(commander.resolvedSystemPrompt).not.toContain(heading);
+    expect((await build(here)).turnEphemeral).toContain(heading);
+    expect(fs.existsSync(path.join(projectLocalDir(uid, pid), 'recap-state.json'))).toBe(false);
+  });
+});
+
+describe('project continuity › model memory writes', () => {
+  it('records personal memory provenance and keeps user memory read-only to named Agents', async () => {
+    const { pid, here, build } = await fixture();
+    const memoryTool = (built: Awaited<ReturnType<typeof build>>) => {
+      const tools = (built.runner as any).tools as Map<string, any>;
+      return tools.get('cross_session_memory');
+    };
+    const write = async (built: Awaited<ReturnType<typeof build>>, input: Record<string, unknown>) =>
+      JSON.parse((await memoryTool(built).execute(input, { workingDir: root, state: {} })).content);
+      const commander = await build(here);
+      expect(memoryTool(commander).description).not.toContain('<handback');
+      expect((await write(commander, { action: 'add', target: 'user', content: '汇报一律先给结论。' })).ok).toBe(true);
+      expect((await write(commander, { action: 'add', target: 'project', content: '店铺后台每周一导出订单。' })).ok).toBe(true);
+      const agent = await build(here, { agentId: 'a_writer' });
+      expect(memoryTool(agent).description).toContain('User memory is read-only: what the user tells you about themselves or how you should work is saved from this conversation later; do not hand it back or copy it into project memory.');
+      // Inside a project a named Agent's default scope is the project.
+      expect((await write(agent, { action: 'add', content: '表格先核对行数。' })).ok).toBe(true);
+      // A named Agent may not write user memory: refused before the store.
+      expect((await write(agent, { action: 'add', target: 'user', content: '不该写入。' })).ok).toBe(false);
+      const { readStore } = await import('../../../src/main/features/memory-store');
+      const user = readStore(uid, { kind: 'user' });
+      const project = readStore(uid, { kind: 'project', projectId: pid });
+      expect(user.map(row => [row.author, row.text])).toEqual([['commander', '汇报一律先给结论。']]);
+      expect(project.map(row => row.text)).toEqual(expect.arrayContaining(['表格先核对行数。', '店铺后台每周一导出订单。']));
+      expect(project).toHaveLength(2);
+      expect(project.every(row => row.author === undefined)).toBe(true);
+
   });
 });

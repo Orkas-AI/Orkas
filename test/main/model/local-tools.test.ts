@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { BashPermissionInfo } from '../../../src/main/model/core-agent/bash-permissions';
 
 const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 const SHELL_SUCCESS_TIMEOUT_MS = process.platform === 'win32' ? 15_000 : 5_000;
@@ -425,6 +426,21 @@ describe('local-tools › identity', () => {
 });
 
 describe('local-tools › publish_outputs', () => {
+  it('rejects an oversized final selection before replacing any published files', async () => {
+    const { lt } = await loadModules();
+    let published: string[] = [];
+    const publish = lt.createLocalTools({ onOutputsPublished: paths => (published = paths) })
+      .find(tool => tool.name === 'publish_outputs')!;
+    const paths = Array.from({ length: 50 }, (_, index) => path.join(tmpDir, `report-${index}.pdf`));
+    const valid = await publish.execute({ paths }, makeCtx());
+    expect(JSON.parse(valid.content)).toMatchObject({ requested: 50, published: 50 });
+
+    const rejected = await publish.execute({ paths: [path.join(tmpDir, 'other.pdf'), ...paths] }, makeCtx());
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toMatch(/at most 50/);
+    expect(published).toEqual(paths);
+  });
+
   it('excludes renamed or copied layered drafts until a native export verifies the file', async () => {
     const { lt } = await loadModules();
     const { IMAGE_STUDIO_AGENT_ID } = await import('../../../src/main/model/core-agent/tool-catalog');
@@ -481,22 +497,25 @@ describe('local-tools › publish_outputs', () => {
       return paths.filter(candidate => candidate === draft || candidate === final);
     } }).find(tool => tool.name === 'publish_outputs')!;
     const result = await runProgramWithTools([publish], `
-      const invalid = await tools.publish_outputs({ paths: ['  ', null] });
-      if (invalid.ok || !invalid.content.includes('E_BAD_INPUT')) throw Error('Invalid selection accepted');
       const draft = await tools.publish_outputs({ paths: ['draft.json', './draft.json', 'scratch.log'] });
       if (!draft.ok) throw Error(draft.content);
+      const invalid = await tools.publish_outputs({ paths: ['交付 #1 (final) %.json', null] });
+      if (invalid.ok) throw Error('Invalid replacement accepted');
       const final = await tools.publish_outputs({ paths: ['交付 #1 (final) %.json'] });
       if (!final.ok) throw Error(final.content);
       const cleared = await tools.publish_outputs({ paths: [] });
       if (!cleared.ok) throw Error(cleared.content);
-      json({ draft: JSON.parse(draft.content), final: JSON.parse(final.content), cleared: JSON.parse(cleared.content) });
+      json({ draft: JSON.parse(draft.content), invalid: JSON.parse(invalid.content),
+        final: JSON.parse(final.content), cleared: JSON.parse(cleared.content) });
     `, tmpDir);
     expect(result.isError, result.content).not.toBe(true);
     expect(publications).toEqual([[draft, path.join(tmpDir, 'scratch.log')], [final], []]);
     const receipt = JSON.parse(result.content.slice(result.content.lastIndexOf('\n') + 1));
-    expect(receipt.draft).toMatchObject({ requested: 2, published: 1, outputs: [{ path: draft }] });
+    expect(receipt.draft).toMatchObject({ evidence_scope: 'turn_output_selection', selection_complete: false,
+      requested: 2, published: 1, outputs: [{ path: draft }] });
+    expect(receipt.invalid).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field: 'paths[1]' }] });
     expect(receipt.final).toMatchObject({ requested: 1, published: 1, outputs: [{ path: final }] });
-    expect(receipt.cleared).toEqual({ requested: 0, published: 0, outputs: [] });
+    expect(receipt.cleared).toMatchObject({ selection_complete: true, requested: 0, published: 0, outputs: [] });
     const url = new URL(receipt.final.outputs[0].url);
     expect(url.protocol + '//' + url.hostname).toBe('chat-media://local');
     expect(url.search + url.hash).toBe('');
@@ -515,19 +534,23 @@ describe('local-tools › publish_outputs', () => {
 
     expect(res.isError).toBeFalsy();
     expect(onOutputsPublished).toHaveBeenCalledWith([]);
-    expect(JSON.parse(res.content)).toEqual({ published: 0, requested: 0, outputs: [] });
+    expect(JSON.parse(res.content)).toMatchObject({ evidence_scope: 'turn_output_selection',
+      selection_complete: true, published: 0, requested: 0, outputs: [] });
   });
 
-  it('does not treat a malformed non-empty list as an empty declaration', async () => {
+  it.each([
+    { paths: ['  ', null], field: 'paths[0]' },
+    { paths: ['replacement.pdf', '\t '], field: 'paths[1]' },
+  ])('rejects a blank entry at $field before publishing', async ({ paths, field }) => {
     const { lt } = await loadModules();
     const onOutputsPublished = vi.fn(async (paths: string[]) => paths);
     const publish = lt.createLocalTools({ onOutputsPublished })
       .find((t) => t.name === 'publish_outputs')!;
 
-    const res = await publish.execute({ paths: ['  ', null] }, makeCtx());
+    const res = await publish.execute({ paths }, makeCtx());
 
     expect(res.isError).toBe(true);
-    expect(res.content).toContain('E_BAD_INPUT');
+    expect(JSON.parse(res.content)).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field }] });
     expect(onOutputsPublished).not.toHaveBeenCalled();
   });
 
@@ -553,7 +576,7 @@ describe('local-tools › publish_outputs', () => {
     ]);
   });
 
-  it('reports the filtered selection without turning a zero match into a task error', async () => {
+  it('reports an incomplete publication without turning a zero match into a task error', async () => {
     const { lt } = await loadModules();
     const onOutputsPublished = vi.fn(() => []);
     const publish = lt.createLocalTools({ onOutputsPublished })
@@ -562,7 +585,8 @@ describe('local-tools › publish_outputs', () => {
     const res = await publish.execute({ paths: ['not-eligible.xlsx'] }, makeCtx());
 
     expect(res.isError).toBeFalsy();
-    expect(JSON.parse(res.content)).toEqual({ published: 0, requested: 1, outputs: [] });
+    expect(JSON.parse(res.content)).toMatchObject({ published: 0, requested: 1, outputs: [], status: 'incomplete',
+      next_action: expect.stringMatching(/check.*paths/i) });
     expect(onOutputsPublished).toHaveBeenCalledTimes(1);
     expect(onOutputsPublished).toHaveBeenCalledWith([path.join(tmpDir, 'not-eligible.xlsx')]);
   });
@@ -899,6 +923,66 @@ describe('local-tools › bash filesystem mutation scope', () => {
     } finally { execute.mockRestore(); bp._resetForTest(); bp._setBroadcastForTest(null); }
   });
 
+  // Requester-confirmed 2026-11-30 ("只放行变量拼路径"): a PowerShell path built
+  // from literal text and values the child shell really receives resolves
+  // like a literal and goes through the ordinary scope checks.
+  it('resolves PowerShell paths composed from known values before execution', async () => {
+    const { lt, perm } = await loadModules();
+    perm.setLocalExecMode('workspace_approval'); await setTmpWorkspace();
+    const bp = await import('../../../src/main/model/core-agent/bash-permissions');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'accepted' });
+    const tool = lt.createLocalTools({ userId: 'u1', cid: 'c1', hostPlatform: 'win32' }).find(t => t.name === 'bash')!;
+    const outsideTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-ps-temp-'));
+    vi.stubEnv('TEMP', outsideTemp);
+    // Not passed to the child shell, so unknown even when it points inside.
+    vi.stubEnv('HOMEDRIVE', tmpDir);
+    const asks: any[] = [];
+    bp._setBroadcastForTest((channel, info: any) => {
+      if (channel === 'bash:permission') { asks.push(info); bp.respond(info.request_id, 'deny'); }
+    });
+    try {
+      for (const command of [
+        "$p = Join-Path $env:ORKAS_OUTPUT_DIR 'build'; New-Item -ItemType Directory -Force -Path $p",
+        '$root = \'project\'; $o = "$root/out"; Set-Content -LiteralPath "$o/a.txt" -Value ok',
+        "$p = $env:ORKAS_OUTPUT_DIR + '/log.txt'; Set-Content -LiteralPath $p -Value ok",
+        "$o = Join-Path ${env:ORKAS_OUTPUT_DIR} 'r'; New-Item -ItemType Directory -Force -Path $o; Get-ChildItem $o | ForEach-Object { $_.Name }",
+      ]) {
+        execute.mockClear();
+        const result = await tool.execute({ command }, makeCtx());
+        expect(result.isError, `${command}\n${result.content}`).toBeFalsy(); expect(execute).toHaveBeenCalledOnce();
+      }
+      expect(asks).toEqual([]);
+      // A known value outside the workspace is checked, not waved through.
+      execute.mockClear();
+      const outside = await tool.execute({ command: "$t = Join-Path $env:TEMP 'x.txt'; New-Item -Path $t -ItemType File" }, makeCtx());
+      expect(outside.content).toContain('E_BASH_PATH_OUT_OF_SCOPE'); expect(execute).not.toHaveBeenCalled();
+      expect(asks).toEqual([]);
+      for (const command of [
+        // `$name` is a PowerShell variable, not the environment variable.
+        '$p = "$ORKAS_OUTPUT_DIR/x.txt"; Set-Content -LiteralPath $p -Value ok',
+        '$p = "$PWD/x.txt"; Set-Content -LiteralPath $p -Value ok',
+        "$p = Join-Path $env:ORKAS_UNSET_TEST_DIR 'x.txt'; Set-Content -LiteralPath $p -Value ok",
+        "$p = Join-Path $env:ORKAS_OUTPUT_DIR 'a.txt'; if ($true) { $p = 'other.txt' }; Set-Content -LiteralPath $p -Value ok",
+        "$p = Join-Path $env:ORKAS_OUTPUT_DIR 'a.txt'; Set-Variable -Name p -Value 'other.txt'; Set-Content -LiteralPath $p -Value ok",
+        "$p = Join-Path $env:ORKAS_OUTPUT_DIR 'a.txt'; Write-Output ($p = 'other.txt'); Set-Content -LiteralPath $p -Value ok",
+        "foreach ($p in @('other.txt')) { }; $q = \"$p/x.txt\"; Set-Content -LiteralPath $q -Value ok",
+        '$p = "$(Get-Location)/x.txt"; Set-Content -LiteralPath $p -Value ok',
+        '$p = "$env:ORKAS_OUTPUT_DIR`n/x.txt"; Set-Content -LiteralPath $p -Value ok',
+        "$p = Join-Path $env:ORKAS_OUTPUT_DIR ('a' + '.txt'); Set-Content -LiteralPath $p -Value ok",
+        'Set-Content -LiteralPath "$env:HOMEDRIVE/x.txt" -Value ok',
+      ]) {
+        execute.mockClear();
+        const result = await tool.execute({ command }, makeCtx());
+        expect(result.content, command).toContain('E_BASH_RISK_DENIED'); expect(execute).not.toHaveBeenCalled();
+        expect(asks.at(-1)).toMatchObject({ unresolved_paths: true, can_allow_run: false });
+      }
+    } finally {
+      execute.mockRestore(); bp._resetForTest(); bp._setBroadcastForTest(null); vi.unstubAllEnvs();
+      fs.rmSync(outsideTemp, { recursive: true, force: true });
+    }
+  });
+
   it('allows explicit write targets inside the workspace', async () => {
     const { lt, perm } = await loadModules();
     perm.setLocalExecMode('all_files_auto');
@@ -1194,7 +1278,7 @@ describe('local-tools › bash filesystem mutation scope', () => {
     await setTmpWorkspace();
     const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find((t) => t.name === 'bash')!;
     const command = process.platform === 'win32'
-      ? `$TARGET = ${JSON.stringify(path.join(tmpDir, 'safe.txt'))}; $TARGET = Join-Path $env:TEMP 'dynamic.txt'; Get-Content "$TARGET"`
+      ? `$TARGET = ${JSON.stringify(path.join(tmpDir, 'safe.txt'))}; $TARGET = Join-Path $env:ORKAS_UNSET_TEST_DIR 'dynamic.txt'; Get-Content "$TARGET"`
       : `TARGET=${JSON.stringify(path.join(tmpDir, 'safe.txt'))}; TARGET="$UNKNOWN_BASH_TARGET"; cat "$TARGET"`;
     const res = await bash.execute({ command, timeoutMs: 5000 }, makeCtx());
     expect(res.isError).toBe(true);
@@ -1256,7 +1340,182 @@ describe('local-tools › bash filesystem mutation scope', () => {
     },
   );
 
-  it('preserves files when runtime-computed read, write, move, and removal commands are denied', async () => {
+  it('uses the actual command directory for ordinary reads and writes in Standard mode', async () => {
+    const { lt, perm } = await loadModules();
+    const bp = await import('../../../src/main/model/core-agent/bash-permissions');
+    perm.setLocalExecMode('all_files_approval');
+    await setTmpWorkspace();
+    const childDir = path.join(tmpDir, 'task folder');
+    fs.mkdirSync(childDir);
+    fs.writeFileSync(path.join(tmpDir, 'input.txt'), 'workspace-root lookalike');
+    fs.writeFileSync(path.join(childDir, 'input.txt'), 'command-directory content');
+    fs.writeFileSync(path.join(childDir, '.env'), 'fixture credential');
+    const ctx = { ...makeCtx(), workingDir: childDir };
+    const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find(tool => tool.name === 'bash')!;
+    const windows = process.platform === 'win32';
+    const bind = (name: string) => windows ? `$target = Join-Path (Get-Location) '${name}'` : `target="$(pwd)/${name}"`;
+    const read = windows ? 'Get-Content -LiteralPath "$target"' : 'cat "$target"';
+    const write = windows ? 'Set-Content -LiteralPath $target -Value saved' : 'printf saved > "$target"';
+    const asks: any[] = [];
+    bp._setBroadcastForTest((channel, info) => {
+      if (channel === 'bash:permission') { asks.push(info); bp.respond(info.request_id, 'deny'); }
+    });
+    try {
+      const input = await bash.execute({ command: `${bind('input.txt')}; ${read}`, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, ctx);
+      expect(input.isError, input.content).toBeFalsy();
+      expect(input.content).toContain('command-directory content');
+      expect(input.content).not.toContain('workspace-root lookalike');
+      const output = await bash.execute({ command: `${bind('output.txt')}; ${write}`, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, ctx);
+      expect(output.isError, output.content).toBeFalsy();
+      expect(fs.readFileSync(path.join(childDir, 'output.txt'), 'utf8').trim()).toBe('saved');
+      expect(fs.existsSync(path.join(tmpDir, 'output.txt'))).toBe(false);
+      expect(asks).toEqual([]);
+
+      const sensitive = await bash.execute({ command: `${bind('.env')}; ${read}` }, ctx);
+      expect(sensitive.isError).toBe(true);
+      expect(sensitive.content).not.toContain('fixture credential');
+      expect(asks).toHaveLength(1);
+      expect(asks[0].reasons).toContain('sensitive_path');
+      expect(asks[0].unresolved_paths).toBeUndefined();
+    } finally { bp._resetForTest(); }
+  });
+
+  it('recognizes only a simple initial PowerShell location in Standard mode', async () => {
+    const { lt, perm } = await loadModules();
+    const bp = await import('../../../src/main/model/core-agent/bash-permissions');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'accepted' });
+    perm.setLocalExecMode('all_files_approval');
+    await setTmpWorkspace();
+    const shell = lt.createLocalTools({ userId: 'u1', cid: 'c1', hostPlatform: 'win32' }).find(tool => tool.name === 'bash')!;
+    const assignment = "$target = Join-Path (Get-Location) 'ordinary file.txt'";
+    const write = 'Set-Content -LiteralPath $TARGET -Value saved';
+    const command = `${assignment}; ${write}`;
+    const asks: any[] = [];
+    bp._setBroadcastForTest((channel, info) => {
+      if (channel === 'bash:permission') { asks.push(info); bp.respond(info.request_id, 'deny'); }
+    });
+    try {
+      const result = await shell.execute({ command }, makeCtx());
+      expect(result.isError, result.content).toBeFalsy();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0][0].command).toBe(command);
+      expect(asks).toEqual([]);
+
+      execute.mockClear();
+      const sensitive = await shell.execute({ command: command.replace('ordinary file.txt', '.env') }, makeCtx());
+      expect(sensitive.isError).toBe(true);
+      expect(asks.at(-1)).toMatchObject({ reasons: ['sensitive_path'] });
+      expect(asks.at(-1).unresolved_paths).toBeUndefined();
+      for (const uncertain of [
+        `Set-Location $unknown; ${command}`,
+        `function Get-Location { $unknown }; ${command}`,
+        `${assignment} -Resolve; ${write}`,
+        `${assignment}; $target = $unknown; ${write}`,
+        `${assignment.replace('$target', '$ErrorActionPreference')}; ${write.replace('$TARGET', '$ErrorActionPreference')}`,
+      ]) {
+        const blocked = await shell.execute({ command: uncertain }, makeCtx());
+        expect(blocked.content, uncertain).toContain('E_BASH_RISK_DENIED');
+        expect(asks.at(-1)).toMatchObject({ unresolved_paths: true, can_allow_run: false });
+      }
+      expect(execute).not.toHaveBeenCalled();
+    } finally { execute.mockRestore(); bp._resetForTest(); }
+  });
+
+  it('skips the unknown-path prompt for a bounded workspace read in Standard mode', async () => {
+    const { lt, perm } = await loadModules();
+    const bp = await import('../../../src/main/model/core-agent/bash-permissions');
+    await setTmpWorkspace();
+    const dir = path.join(tmpDir, 'reports folder');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'first.txt'), 'first report\n');
+    fs.writeFileSync(path.join(dir, 'second file.txt'), 'second report\n');
+    const ctx = { ...makeCtx(), workingDir: dir };
+    const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find(tool => tool.name === 'bash')!;
+    const command = process.platform === 'win32'
+      ? `foreach ($f in @('first.txt', 'second file.txt')) { Get-Content -LiteralPath $f }`
+      : 'for f in first.txt "$(pwd)/second file.txt"; do cat "$f"; done';
+    const asks: any[] = [];
+    bp._setBroadcastForTest((channel, info) => {
+      if (channel === 'bash:permission') { asks.push(info); bp.respond(info.request_id, 'deny'); }
+    });
+    try {
+      perm.setLocalExecMode('workspace_approval');
+      const cautious = await bash.execute({ command }, ctx);
+      expect(cautious.content).toContain('E_BASH_RISK_DENIED');
+      expect(asks).toEqual([expect.objectContaining({ unresolved_paths: true, can_allow_run: false })]);
+
+      asks.length = 0;
+      perm.setLocalExecMode('all_files_approval');
+      const standard = await bash.execute({ command, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, ctx);
+      expect(standard.isError, standard.content).toBeFalsy();
+      expect(standard.content.replace(/\r\n/g, '\n')).toContain('first report\nsecond report');
+      expect(asks).toEqual([]);
+
+      fs.writeFileSync(path.join(dir, '.env'), 'private fixture');
+      const sensitive = await bash.execute({ command: command.replace('second file.txt', '.env') }, ctx);
+      expect(sensitive.isError).toBe(true);
+      expect(sensitive.content).not.toContain('private fixture');
+      expect(asks).toEqual([expect.objectContaining({ reasons: ['sensitive_path'] })]);
+      expect(asks[0].unresolved_paths).toBeUndefined();
+    } finally { bp._resetForTest(); }
+  });
+
+  it('reads a batch with run-time paths in Standard mode and still asks before a batch that can write', async () => {
+    const { lt, perm } = await loadModules();
+    const bp = await import('../../../src/main/model/core-agent/bash-permissions');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'accepted' });
+    perm.setLocalExecMode('all_files_approval');
+    await setTmpWorkspace();
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-batch-outside-'));
+    fs.writeFileSync(path.join(tmpDir, 'first.txt'), 'first fixture');
+    fs.writeFileSync(path.join(tmpDir, 'ordinary file.txt'), 'second fixture');
+    fs.writeFileSync(path.join(outsideDir, 'external.txt'), 'outside fixture');
+    fs.symlinkSync(outsideDir, path.join(tmpDir, 'external'), 'junction');
+    const shell = lt.createLocalTools({ userId: 'u1', cid: 'c1', hostPlatform: 'win32' }).find(tool => tool.name === 'bash')!;
+    const command = `foreach ($f in @('first.txt', 'ordinary file.txt')) { Get-Content -LiteralPath $f }`;
+    const asks: any[] = [];
+    bp._setBroadcastForTest((channel, info) => {
+      if (channel === 'bash:permission') { asks.push(info); bp.respond(info.request_id, 'deny'); }
+    });
+    try {
+      // The Windows permission branch can run on any host without launching PowerShell.
+      const result = await shell.execute({ command }, makeCtx());
+      expect(result.isError, result.content).toBeFalsy();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0][0].command).toBe(command);
+      expect(asks).toEqual([]);
+
+      // Requester decision 2026-12-05: Standard mode no longer asks for a
+      // read whose path is only known at run time, including a batch item
+      // outside the workspace; a batch that can write still asks.
+      execute.mockClear();
+      for (const runtimeRead of [
+        command.replace('ordinary file.txt', 'external/external.txt'),
+        command.replace("'ordinary file.txt'", '$unknown'),
+        command.replace("'first.txt', 'ordinary file.txt'", Array(257).fill("'first.txt'").join(',')),
+      ]) {
+        const read = await shell.execute({ command: runtimeRead }, makeCtx());
+        expect(read.isError, runtimeRead).toBeFalsy();
+      }
+      expect(asks).toEqual([]);
+      expect(execute).toHaveBeenCalledTimes(3);
+      execute.mockClear();
+      const write = command.replace('Get-Content -LiteralPath $f', 'Set-Content -LiteralPath $f -Value changed');
+      const blocked = await shell.execute({ command: write }, makeCtx());
+      expect(blocked.content, write).toContain('E_BASH_RISK_DENIED');
+      expect(asks.at(-1)).toMatchObject({ unresolved_paths: true, can_allow_run: false });
+      expect(execute).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(outsideDir, 'external.txt'), 'utf8')).toBe('outside fixture');
+    } finally {
+      execute.mockRestore();
+      bp._resetForTest();
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves files when runtime-computed write, move, and removal commands are denied, and reads the runtime-computed file', async () => {
     const { lt, perm } = await loadModules();
     const bashPerms = await import('../../../src/main/model/core-agent/bash-permissions');
     perm.setLocalExecMode('all_files_approval');
@@ -1272,16 +1531,16 @@ describe('local-tools › bash filesystem mutation scope', () => {
     const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find((t) => t.name === 'bash')!;
     const commands = process.platform === 'win32'
       ? [
-          '$target = Join-Path (Get-Location) "dynamic-read.txt"; Get-Content -LiteralPath "$target"',
-          '$target = Join-Path (Get-Location) "dynamic-write.txt"; Set-Content -LiteralPath "$target" -Value blocked',
-          '$target = Join-Path (Get-Location) "dynamic-move-target.txt"; Move-Item -LiteralPath "dynamic-move-source.txt" -Destination "$target"',
-          '$target = Join-Path (Get-Location) "dynamic-remove.txt"; Remove-Item -Force -LiteralPath "$target"',
+          '$target = Join-Path ((Get-Item -LiteralPath ".").FullName) "dynamic-read.txt"; Get-Content -LiteralPath "$target"',
+          '$target = Join-Path ((Get-Item -LiteralPath ".").FullName) "dynamic-write.txt"; Set-Content -LiteralPath "$target" -Value blocked',
+          '$target = Join-Path ((Get-Item -LiteralPath ".").FullName) "dynamic-move-target.txt"; Move-Item -LiteralPath "dynamic-move-source.txt" -Destination "$target"',
+          '$target = Join-Path ((Get-Item -LiteralPath ".").FullName) "dynamic-remove.txt"; Remove-Item -Force -LiteralPath "$target"',
         ]
       : [
-          'target="$(pwd)/dynamic-read.txt"; cat "$target"',
-          'target="$(pwd)/dynamic-write.txt"; printf blocked > "$target"',
-          'target="$(pwd)/dynamic-move-target.txt"; mv "dynamic-move-source.txt" "$target"',
-          'target="$(pwd)/dynamic-remove.txt"; rm -f "$target"',
+          'target="$(cd . && pwd)/dynamic-read.txt"; cat "$target"',
+          'target="$(cd . && pwd)/dynamic-write.txt"; printf blocked > "$target"',
+          'target="$(cd . && pwd)/dynamic-move-target.txt"; mv "dynamic-move-source.txt" "$target"',
+          'target="$(cd . && pwd)/dynamic-remove.txt"; rm -f "$target"',
         ];
     bashPerms._setBroadcastForTest((_channel: string, info: any) => {
       expect(info.unresolved_paths).toBe(true);
@@ -1289,7 +1548,13 @@ describe('local-tools › bash filesystem mutation scope', () => {
       bashPerms.respond(info.request_id, 'deny');
     });
     try {
-      for (const command of commands) {
+      // Requester decision 2026-12-05: Standard mode runs a read whose path is
+      // only known at run time; every other runtime-computed target still asks.
+      const [readCommand, ...deniedCommands] = commands;
+      const read = await bash.execute({ command: readCommand, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, makeCtx());
+      expect(read.isError, `command=${readCommand} content=${read.content}`).toBeFalsy();
+      expect(read.content).toContain('must not be read');
+      for (const command of deniedCommands) {
         const res = await bash.execute({ command, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, makeCtx());
         expect(res.isError, `command=${command} content=${res.content}`).toBe(true);
         expect(res.content).toContain('E_BASH_RISK_DENIED');
@@ -1348,9 +1613,18 @@ describe('local-tools › bash filesystem mutation scope', () => {
     const commands = [
       'Move-Item -LiteralPath "$source" -Destination "target.txt"',
       'Move-Item "source.txt" -Destination "$target"',
-      'Copy-Item -Destination "target.txt" -Path "$source"',
       'Copy-Item "source.txt" "$target" -ErrorAction Stop',
     ];
+    // Requester decision 2026-12-05: a copy only reads its run-time source,
+    // so Standard mode starts it; the destination is still checked.
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'copied' });
+    try {
+      const copy = await tools.find((candidate) => candidate.name === 'bash')!
+        .execute({ command: 'Copy-Item -Destination "target.txt" -Path "$source"' }, makeCtx());
+      expect(copy.isError, String(copy.content)).toBeFalsy();
+      expect(execute).toHaveBeenCalledOnce();
+    } finally { execute.mockRestore(); }
     for (const name of ['bash']) {
       const tool = tools.find((candidate) => candidate.name === name)!;
       for (const command of commands) {
@@ -1916,6 +2190,16 @@ describe('local-tools › interactive_cli lifecycle', () => {
     return JSON.parse(String(res.content || '{}'));
   }
 
+  async function acknowledgeVisibleInputPanel() {
+    const sessions = await import('../../../src/main/model/core-agent/interactive-cli-sessions');
+    sessions._setInteractiveCliBroadcastForTest((_channel, payload) => {
+      const event = payload as Record<string, unknown>;
+      if (event.type === 'panel_state_request') {
+        sessions.reportInteractiveCliPanelState('u1', 'c1', String(event.session_id), event.request_id, 'available');
+      }
+    });
+  }
+
   it('rejects an unknown action without starting the supplied command', async () => {
     const { lt, perm } = await loadModules();
     perm.setLocalExecMode('all_files_auto');
@@ -1959,12 +2243,12 @@ describe('local-tools › interactive_cli lifecycle', () => {
     expect(started.ignored_fields).toEqual('session_id' in selector ? ['session_id'] : undefined);
     expect(String(started.output)).toContain('verification code');
     expect(started.prompt_kind).toBe('auth_code');
-    expect(startResult.endTurn).toBe(true);
-    expect(startResult.endTurnReason).toBe('waiting_input');
+    expect(started.panel_state).toBe('unknown');
+    expect(startResult.endTurn).toBeUndefined();
 
     const waitingRead = await interactive.execute({ action: 'read', session_id: started.session_id }, makeCtx());
-    expect(waitingRead.endTurn).toBe(true);
-    expect(waitingRead.endTurnReason).toBe('waiting_input');
+    expect(parseToolJson(waitingRead)).toMatchObject({ panel_state: 'unknown', user_action_required: true });
+    expect(waitingRead.endTurn).toBeUndefined();
 
     const sent = parseToolJson(await interactive.execute({
       action: 'send',
@@ -1991,13 +2275,17 @@ describe('local-tools › interactive_cli lifecycle', () => {
     perm.setLocalExecMode('all_files_auto');
     const interactive = toolByName(lt.createLocalTools({ userId: 'u1', cid: 'c1' }), 'interactive_cli');
     const command = testNodeCommand("process.stdout.write('ready'); process.stdin.resume();");
-    const existing = parseToolJson(await interactive.execute({ action: 'start', command }, makeCtx()));
+    const existingResult = await interactive.execute({ action: 'start', command }, makeCtx());
+    const existing = parseToolJson(existingResult);
+    expect(existing).toMatchObject({ status: 'running', user_action_required: false });
+    expect(existingResult.endTurn).toBeUndefined();
 
-    for (const sessionId of [existing.session_id, 'unknown-session-fixture', 0, false, []]) {
+    for (const sessionId of [existing.session_id, ` ${existing.session_id} `]) {
       const result = await interactive.execute({ action: 'start', command, session_id: sessionId }, makeCtx());
       expect(result).toMatchObject({ isError: true });
       expect(result.content).toContain('E_BAD_INPUT');
       expect(result.content).toContain('Use read or send to continue an existing session.');
+      expect(result.content).not.toContain('session_id omitted');
       expect(result.content).not.toContain(existing.session_id);
       expect(sessions.listInteractiveCliSessions('u1').map(s => s.session_id)).toEqual([existing.session_id]);
     }
@@ -2007,8 +2295,113 @@ describe('local-tools › interactive_cli lifecycle', () => {
     }, makeCtx()))).toMatchObject({ status: 'running', output: 'ready' });
   }, 10000);
 
+  it('explains how to correct an invalid start selector before any launch', async () => {
+    const { lt, perm } = await loadModules();
+    const sessions = await import('../../../src/main/model/core-agent/interactive-cli-sessions');
+    perm.setLocalExecMode('all_files_auto');
+    const interactive = toolByName(lt.createLocalTools({ userId: 'u1', cid: 'c1' }), 'interactive_cli');
+    const command = testNodeCommand("process.stdout.write('ready'); process.stdin.resume();");
+    const input = { action: 'start', command };
+    for (const sessionId of [0, false, [], {}]) {
+      const result = await interactive.execute({ ...input, session_id: sessionId }, makeCtx());
+      expect(result).toMatchObject({ isError: true });
+      expect(JSON.parse(result.content)).toMatchObject({
+        code: 'E_BAD_INPUT',
+        issues: [{ field: 'session_id', reason: 'invalid_type', expected: 'Omit session_id for start.' }],
+        command_started: false,
+        session_created: false,
+      });
+      expect(result.content).toContain('The command did not run and no session was created.');
+      expect(result.content).toContain('keep the same command and call interactive_cli(start) once with session_id omitted');
+      expect(sessions.listInteractiveCliSessions('u1')).toEqual([]);
+    }
+    const multipleErrors = await interactive.execute({ ...input, session_id: 7, unknown_option: true }, makeCtx());
+    expect(multipleErrors).toMatchObject({ isError: true });
+    expect(multipleErrors.content).toContain('session_id, unknown_option');
+    expect(multipleErrors.content).not.toContain('session_id omitted');
+    expect(sessions.listInteractiveCliSessions('u1')).toEqual([]);
+    const corrected = parseToolJson(await interactive.execute(input, makeCtx()));
+    expect(corrected).toMatchObject({ status: 'running', output: 'ready' });
+    expect(sessions.listInteractiveCliSessions('u1').map(s => s.session_id)).toEqual([corrected.session_id]);
+  }, 10000);
+
+  it.runIf(process.platform !== 'win32')('blocks restart until the previous child actually exits after Stop', async () => {
+    const { lt, perm } = await loadModules();
+    const sessions = await import('../../../src/main/model/core-agent/interactive-cli-sessions');
+    perm.setLocalExecMode('all_files_auto');
+    const interactive = toolByName(lt.createLocalTools({ userId: 'u1', cid: 'c1' }), 'interactive_cli');
+    const command = `exec ${testNodeCommand(
+      "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.stdout.write(String(process.pid));",
+    )}`;
+    const first = parseToolJson(await interactive.execute({ action: 'start', command }, makeCtx()));
+    const pid = Number(first.output);
+    expect(pid).toBeGreaterThan(1);
+    const exited = sessions.waitInteractiveCliSession('u1', first.session_id);
+
+    const closed = parseToolJson(await interactive.execute({ action: 'close', session_id: first.session_id }, makeCtx()));
+    expect(closed.status).toBe('closed');
+    expect(process.kill(pid, 0)).toBe(true);
+    const start = { action: 'start', session_id: first.session_id, command };
+    const refused = await interactive.execute(start, makeCtx());
+    expect(refused).toMatchObject({ isError: true });
+    expect(refused.content).toContain('E_BAD_INPUT');
+    expect(refused.content).toContain('Wait for the process to exit before restarting.');
+    expect(refused.content).not.toMatch(/read or send|session_id omitted/);
+    expect(sessions.listInteractiveCliSessions('u1').map(s => s.session_id)).toEqual([first.session_id]);
+
+    await exited;
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    const restarted = parseToolJson(await interactive.execute(start, makeCtx()));
+    expect(restarted).toMatchObject({ status: 'running', ignored_fields: ['session_id'] });
+    expect(restarted.session_id).not.toBe(first.session_id);
+    expect(sessions.listInteractiveCliSessions('u1').map(s => s.session_id))
+      .toEqual([first.session_id, restarted.session_id]);
+  }, 20000);
+
+  it('ignores start selectors that name no running session and starts exactly one new session', async () => {
+    const { lt, perm } = await loadModules();
+    const sessions = await import('../../../src/main/model/core-agent/interactive-cli-sessions');
+    perm.setLocalExecMode('all_files_auto');
+    const interactive = toolByName(lt.createLocalTools({ userId: 'u1', cid: 'c1' }), 'interactive_cli');
+    const otherUser = toolByName(lt.createLocalTools({ userId: 'u2', cid: 'c2' }), 'interactive_cli');
+    const waiting = testNodeCommand("process.stdout.write('Enter password: '); process.stdin.resume();");
+    const quick = testNodeCommand("process.stdout.write('done');");
+    const waitUntilStopped = async (sessionId: string) => {
+      for (let i = 0; i < 40; i++) {
+        const view = parseToolJson(await interactive.execute({ action: 'read', session_id: sessionId }, makeCtx()));
+        if (view.status !== 'running') return view;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('session did not stop');
+    };
+
+    const exited = parseToolJson(await interactive.execute({ action: 'start', command: quick }, makeCtx()));
+    expect((await waitUntilStopped(exited.session_id)).status).toBe('exited');
+    const closed = parseToolJson(await interactive.execute({ action: 'start', command: waiting }, makeCtx()));
+    const closedProcess = sessions.waitInteractiveCliSession('u1', closed.session_id);
+    await interactive.execute({ action: 'close', session_id: closed.session_id, force: true, reason: 'test setup' }, makeCtx());
+    expect((await closedProcess).status).toBe('closed');
+    const foreign = parseToolJson(await otherUser.execute({ action: 'start', command: waiting }, makeCtx()));
+
+    for (const sessionId of ['unknown-session-fixture', exited.session_id, closed.session_id, foreign.session_id]) {
+      const before = sessions.listInteractiveCliSessions('u1').map(s => s.session_id);
+      const result = await interactive.execute({ action: 'start', command: waiting, session_id: sessionId }, makeCtx());
+      expect(result.isError).not.toBe(true);
+      const started = parseToolJson(result);
+      expect(started.ignored_fields).toEqual(['session_id']);
+      expect(started.session_id).not.toBe(sessionId);
+      expect(started.status).toBe('running');
+      expect(sessions.listInteractiveCliSessions('u1').map(s => s.session_id))
+        .toEqual([...before, started.session_id]);
+      await interactive.execute({ action: 'close', session_id: started.session_id, force: true, reason: 'test cleanup' }, makeCtx());
+    }
+
+    expect(sessions.readInteractiveCliSession('u2', foreign.session_id)).toMatchObject({ status: 'running', prompt_kind: 'secret' });
+  }, 15000);
+
   it('hands the Codex stdin API-key prompt to the user', async () => {
     const { lt, perm } = await loadModules();
+    await acknowledgeVisibleInputPanel();
     perm.setLocalExecMode('all_files_auto');
     const interactive = toolByName(
       lt.createLocalTools({ userId: 'u1', cid: 'c1', agentId: 'a1' }),
@@ -2028,6 +2421,7 @@ describe('local-tools › interactive_cli lifecycle', () => {
     expect(started.output).toContain('Reading API key from stdin...');
     expect(started.prompt_kind).toBe('secret');
     expect(started.user_action_required).toBe(true);
+    expect(started.panel_state).toBe('available');
     expect(started.agent_should_stop).toBe(true);
     expect(startResult.endTurn).toBe(true);
     expect(startResult.endTurnReason).toBe('waiting_input');
@@ -2038,6 +2432,23 @@ describe('local-tools › interactive_cli lifecycle', () => {
       force: true,
       reason: 'test cleanup',
     }, makeCtx());
+  }, 10000);
+
+  it('waits through interactive CLI startup output for a password prompt', async () => {
+    const { lt, perm } = await loadModules();
+    await acknowledgeVisibleInputPanel();
+    perm.setLocalExecMode('all_files_auto');
+    const interactive = toolByName(lt.createLocalTools({ userId: 'u1', cid: 'c1' }), 'interactive_cli');
+    const command = testNodeCommand(
+      "process.stdout.write('Starting migration.\\n'); process.stdin.resume(); setTimeout(() => process.stdout.write('Enter password: '), 240);",
+    );
+
+    const result = await interactive.execute({ action: 'start', command }, makeCtx());
+
+    expect(parseToolJson(result)).toMatchObject({
+      status: 'running', prompt_kind: 'secret', panel_state: 'available', user_action_required: true,
+    });
+    expect(result).toMatchObject({ endTurn: true, endTurnReason: 'waiting_input' });
   }, 10000);
 
   it('keeps interactive CLI available in workspace_approval mode', async () => {
@@ -2106,23 +2517,26 @@ describe('local-tools › interactive_cli lifecycle', () => {
     const script = "process.stderr.write('Missing provider auth configuration.'); process.exit(2);";
     const command = testNodeCommand(script);
 
-    const started = JSON.parse(String((await interactive.execute({
+    let result = await interactive.execute({
       action: 'start',
       command,
       purpose: 'Configure provider access',
       max_lifetime_ms: 30000,
-    }, makeCtx())).content));
+    }, makeCtx());
 
-    let parsed = started;
+    let parsed = JSON.parse(result.content);
     for (let i = 0; i < 20 && parsed.status !== 'error'; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      parsed = parseToolJson(await interactive.execute({ action: 'read', session_id: started.session_id }, makeCtx()));
+      result = await interactive.execute({ action: 'read', session_id: parsed.session_id }, makeCtx());
+      parsed = JSON.parse(result.content);
     }
+    expect(result.isError).toBe(true);
+    expect(result.endTurn).toBeUndefined();
     expect(parsed.status).toBe('error');
     expect(parsed.exit_code).toBe(2);
     expect(parsed.output).toContain('Missing provider auth configuration.');
     expect(parsed.prompt_kind).toBeUndefined();
-    expect(parsed.next_step).toContain('Explain');
+    expect(parsed.user_action_required).toBe(false);
   }, 10000);
 
   it('tells the agent to stop when a CLI has already opened browser authorization', async () => {
@@ -2437,6 +2851,23 @@ describe('local-tools › Orkas CLI direct execution', () => {
     expect(fs.readFileSync(res.streamedOutput!.path, 'utf8')).toBe('x'.repeat(outputBytes));
   });
 
+  it('preserves the exit result when the package command closes stdin early', async () => {
+    const { lt, perm } = await loadModules();
+    perm.setLocalExecMode('all_files_auto');
+    const pcDir = writeFakePcScript('orkas-pkg.cjs', "process.stderr.write('invalid input'); process.exit(7)");
+    // Select the structured stdin form on every host so the child receives
+    // the large payload on stdin without a native shell command-line limit.
+    const bash = lt.createLocalTools({ hostPlatform: 'linux' }).find((tool) => tool.name === 'bash')!;
+    const body = 'a'.repeat(1024 * 1024);
+    const res = await bash.execute({
+      command: `"$ORKAS_NODE" "$ORKAS_PC_DIR/bin/orkas-pkg.cjs" skill-write demo <<'SKILL'\n${body}\nSKILL`,
+      timeoutMs: SHELL_SUCCESS_TIMEOUT_MS,
+    }, makeOrkasCtx(pcDir));
+
+    expect(res.observations?.execution).toMatchObject({ status: 'failed', exitCode: 7 });
+    expect(res.content).toContain('invalid input');
+  });
+
   it('pipes multiline stdin into the standard orkas-pkg.cjs command with native shell syntax', async () => {
     const { lt, perm } = await loadModules();
     perm.setLocalExecMode('all_files_auto');
@@ -2527,6 +2958,84 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
     return { lt, perm, bashPerms };
   }
   const OPTS = { userId: 'u1', cid: 'c1', agentId: 'a1' };
+
+  it.each(['workspace_approval', 'all_files_approval'] as const)(
+    'previews a workspace PDF without approval but holds a disguised file in %s', async (mode) => {
+      const { lt, perm, bashPerms } = await loadWithBashPerms();
+      perm.setLocalExecMode(mode);
+      await setTmpWorkspace();
+      fs.writeFileSync(path.join(tmpDir, 'report.pdf'), '%PDF-1.4\nFixture for native preview classification');
+      fs.writeFileSync(path.join(tmpDir, 'disguised.pdf'), 'plain text without a PDF header');
+      const prompts: BashPermissionInfo[] = [];
+      bashPerms._setBroadcastForTest((channel, payload) => {
+        if (channel !== 'bash:permission') return;
+        const info = payload as BashPermissionInfo;
+        prompts.push(info);
+        bashPerms.respond(info.request_id, 'deny');
+      });
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      // The real approval gate runs before dispatch. Keep the OS viewer closed.
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'preview dispatched' });
+      try {
+        const tool = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+        const open = process.platform === 'win32' ? 'Start-Process -FilePath'
+          : process.platform === 'darwin' ? 'open' : 'xdg-open';
+        const preview = await tool.execute({ command: `${open} report.pdf` }, makeCtx());
+        expect(preview.isError, preview.content).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+
+        const denied = await tool.execute({ command: `${open} disguised.pdf` }, makeCtx());
+        expect(denied.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toEqual([expect.objectContaining({
+          command: expect.stringContaining('disguised.pdf'),
+          external_mutations: expect.arrayContaining([
+            expect.objectContaining({ kind: 'external_launch', target: 'disguised.pdf' }),
+          ]),
+        })]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      } finally {
+        execute.mockRestore();
+        bashPerms._setBroadcastForTest(null);
+        bashPerms._resetForTest();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== 'win32').each(['workspace_approval', 'all_files_approval'] as const)(
+    'lists sudo privileges without approval but holds elevation in %s', async (mode) => {
+      const { lt, perm, bashPerms } = await loadWithBashPerms();
+      perm.setLocalExecMode(mode);
+      await setTmpWorkspace();
+      const prompts: BashPermissionInfo[] = [];
+      bashPerms._setBroadcastForTest((channel, payload) => {
+        if (channel !== 'bash:permission') return;
+        const info = payload as BashPermissionInfo;
+        prompts.push(info);
+        bashPerms.respond(info.request_id, 'deny');
+      });
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'privileges listed' });
+      try {
+        const tool = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+        const listed = await tool.execute({ command: 'sudo -l' }, makeCtx());
+        expect(listed.isError, listed.content).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+
+        const denied = await tool.execute({ command: 'sudo -n true' }, makeCtx());
+        expect(denied.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toEqual([expect.objectContaining({
+          command: 'sudo -n true', reasons: expect.arrayContaining(['priv_esc']),
+        })]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      } finally {
+        execute.mockRestore();
+        bashPerms._setBroadcastForTest(null);
+        bashPerms._resetForTest();
+      }
+    },
+  );
 
   it.runIf(process.platform !== 'win32')('uses the same ordinary cleanup decision through run_program', async () => {
     const { lt, perm, bashPerms } = await loadWithBashPerms();
@@ -2668,25 +3177,49 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
   );
 
   it.each(['interactive_cli', 'bash'])(
-    'prompts before %s publishes remote state even in all_files_auto',
+    'lets %s push Git in Trusted mode and still holds the push for approval in Standard',
     async (toolName) => {
       const { lt, perm, bashPerms } = await loadWithBashPerms();
-      perm.setLocalExecMode('all_files_auto');
+      const bin = path.join(tmpDir, 'git-fixture-bin');
+      const marker = path.join(tmpDir, 'git-push.txt');
+      writeFakeCommand(bin, 'git', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '));`);
+      const ctx = makeCtx({ ORKAS_PATH_PREPEND: `${bin}${path.delimiter}${path.dirname(TEST_NODE)}` });
+      const tool = lt.createLocalTools(OPTS).find((item) => item.name === toolName)!;
       let prompted: any = null;
+      let sessionId: string | undefined;
       bashPerms._setBroadcastForTest((_ch: string, info: any) => {
         prompted = info;
         bashPerms.respond(info.request_id, 'deny');
       });
       try {
-        const tool = lt.createLocalTools(OPTS).find((item) => item.name === toolName)!;
-        const res = await tool.execute({ action: 'start', command: "bash -lc 'git push origin main'" }, makeCtx());
-        expect(res.isError).toBe(true);
-        expect(res.content).toContain('E_BASH_RISK_DENIED');
-        // Trusted mode still filters ordinary network approval, but the
-        // invariant external-mutation reason must remain and block startup.
-        expect(prompted?.reasons).toEqual(['external_mutation']);
+        const invoke = (command: string) => tool.execute({ action: 'start', command }, ctx);
+        perm.setLocalExecMode('all_files_approval');
+        expect((await invoke('git push origin main')).content).toContain('E_BASH_RISK_DENIED');
+        expect(prompted?.reasons).toContain('external_mutation');
+        expect(fs.existsSync(marker)).toBe(false);
+
+        perm.setLocalExecMode('all_files_auto');
+        prompted = null;
+        const started = await invoke('git push origin main');
+        expect(started.isError, started.content).toBeFalsy();
+        if (toolName === 'interactive_cli') {
+          sessionId = JSON.parse(started.content).session_id;
+          expect(sessionId).toBeTruthy();
+          await vi.waitFor(async () => {
+            const observed = await tool.execute({ action: 'read', session_id: sessionId }, ctx);
+            expect(observed.isError, observed.content).toBeFalsy();
+            expect(JSON.parse(observed.content)).toMatchObject({ status: 'exited', exit_code: 0 });
+          }, { timeout: 10_000 });
+        }
+        expect(prompted).toBeNull();
+        expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
+
+        expect((await invoke('git push origin main; docker push example.invalid/image')).content).toContain('E_BASH_RISK_DENIED');
+        expect(prompted?.external_mutations).toEqual([{ kind: 'remote_publish', action: 'push image' }]);
+        expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
       } finally {
         bashPerms._setBroadcastForTest(null);
+        if (sessionId) await tool.execute({ action: 'close', session_id: sessionId }, ctx);
       }
     },
   );
@@ -2697,6 +3230,40 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
       )).join('; ')
       : `rm ${recursive ? '-rf' : '-f'} ${targets.map((target) => JSON.stringify(target)).join(' ')}`
   );
+
+  it('reuses an approved recursive cleanup only for the same directory and active task', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    perm.setLocalExecMode('all_files_auto');
+    const first = path.join(tmpDir, 'cleanup-a');
+    const other = path.join(tmpDir, 'cleanup-b');
+    const mkdir = (target: string) => fs.mkdirSync(target);
+    mkdir(first);
+    mkdir(other);
+    const prompts: any[] = [];
+    bashPerms._setBroadcastForTest((channel, info: any) => {
+      if (channel !== 'bash:permission') return;
+      prompts.push(info);
+      bashPerms.respond(info.request_id, prompts.length === 1 ? 'allow_run' : 'deny');
+    });
+    try {
+      const bash = lt.createLocalTools({ ...OPTS, cid: 'cleanup-task', agentId: 'cleanup-agent' }).find(t => t.name === 'bash')!;
+      const remove = (target: string) => bash.execute({ command: deleteCommand([path.basename(target)], true) }, makeCtx());
+      expect((await remove(first)).isError).toBeFalsy();
+      expect(prompts[0].can_allow_run).toBe(true);
+      expect(fs.existsSync(first)).toBe(false);
+      mkdir(first);
+      expect((await remove(first)).isError).toBeFalsy();
+      expect(prompts).toHaveLength(1);
+      expect(fs.existsSync(first)).toBe(false);
+      expect((await remove(other)).content).toContain('E_BASH_RISK_DENIED');
+      expect(fs.existsSync(other)).toBe(true);
+      bashPerms.cancelForCid('cleanup-task');
+      mkdir(first);
+      expect((await remove(first)).content).toContain('E_BASH_RISK_DENIED');
+      expect(fs.existsSync(first)).toBe(true);
+      expect(prompts).toHaveLength(3);
+    } finally { bashPerms._setBroadcastForTest(null); }
+  });
 
   it.each(['interactive_cli', 'bash'])
   ('lets %s delete an explicit non-recursive workspace file without prompting', async (toolName) => {
@@ -2800,8 +3367,8 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
       await setTmpWorkspace();
       const target = path.join(tmpDir, `process-runtime-${mode}.txt`);
       const command = process.platform === 'win32'
-        ? `$target = Join-Path (Get-Location) ${JSON.stringify(path.basename(target))}; Set-Content -LiteralPath "$target" -Value allowed`
-        : `target="$(pwd)/${path.basename(target)}"; printf allowed > "$target"`;
+        ? `$target = Join-Path ((Get-Item -LiteralPath '.').FullName) ${JSON.stringify(path.basename(target))}; Set-Content -LiteralPath "$target" -Value allowed`
+        : `target="$(cd . && pwd)/${path.basename(target)}"; printf allowed > "$target"`;
       const processTool = lt.createLocalTools(OPTS).find((item) => item.name === 'bash')!;
 
       const res = await processTool.execute({ command }, makeCtx());
@@ -2945,13 +3512,13 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
         ['network download', 'workspace_approval', 'curl https://example.invalid/orkas-sensitive-case', 'network_egress'],
         ['destructive Git rollback', 'workspace_approval', 'git reset --hard HEAD~1', 'destructive'],
         ['security-boundary weakening', 'workspace_approval', 'curl.exe --insecure https://example.invalid/orkas-sensitive-case', 'priv_esc'],
-        ['external application launch', 'all_files_auto', 'Start-Process https://example.invalid/orkas-sensitive-case', 'external_mutation'],
+        ['external protocol launch', 'all_files_auto', 'Start-Process mailto:team@example.invalid', 'external_mutation'],
       ]
     : [
         ['network download', 'workspace_approval', 'curl https://example.invalid/orkas-sensitive-case', 'network_egress'],
         ['destructive Git rollback', 'workspace_approval', 'git reset --hard HEAD~1', 'destructive'],
         ['security-boundary weakening', 'workspace_approval', 'NODE_TLS_REJECT_UNAUTHORIZED=0 npm view react version', 'priv_esc'],
-        ['external application launch', 'all_files_auto', 'open https://example.com', 'external_mutation'],
+        ['external protocol launch', 'all_files_auto', 'open mailto:team@example.invalid', 'external_mutation'],
       ];
 
   it.each(sensitiveCommands)(
@@ -3602,10 +4169,18 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
     } finally { bashPerms._setBroadcastForTest(null); }
   });
 
-  it.each(['absolute outside', 'parent traversal', 'symlink escape', 'unknown connection', 'mixed connections', 'URI target', 'changed directory', 'shadowed module', ...(process.platform === 'win32' ? [] : ['shell-expanded source'])])(
-    'retains database approval for %s and creates no outside file', async (shape) => {
+  // all_files_approval keeps every write whose local SQLite file is unproven.
+  // all_files_auto (requester decision 2026-11-28) runs sqlite3-only scripts,
+  // so there only the shapes that defeat that evidence keep the prompt.
+  const posixOnlyShapes = process.platform === 'win32' ? [] : ['shell-expanded source'];
+  it.each([
+    ...['absolute outside', 'parent traversal', 'symlink escape', 'unknown connection', 'mixed connections', 'URI target', 'changed directory', 'shadowed module', ...posixOnlyShapes]
+      .map(shape => [shape, 'all_files_approval'] as const),
+    ...['URI target', 'shadowed module', ...posixOnlyShapes].map(shape => [shape, 'all_files_auto'] as const),
+  ])(
+    'retains database approval for %s in %s and creates no outside file', async (shape, mode) => {
       const { lt, perm, bashPerms } = await loadWithBashPerms();
-      perm.setLocalExecMode('all_files_auto');
+      perm.setLocalExecMode(mode);
       await setTmpWorkspace();
       const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-sqlite-outside-'));
       const target = path.join(outside, 'external.db');
@@ -3641,13 +4216,776 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
           expect(result.isError).toBe(true);
           expect(result.content).toContain('E_BASH_RISK_DENIED');
           expect(prompts.some(p => p.reasons.includes('external_mutation'))).toBe(true);
-          expect(prompts.flatMap(p => p.external_mutations ?? []).every(f => !('resource' in f))).toBe(true);
+          expect(prompts.flatMap(p => p.external_mutations ?? []).every(f => !('resource' in f) && !('local' in f))).toBe(true);
           expect(execute).not.toHaveBeenCalled();
           expect(fs.existsSync(target)).toBe(false);
         } finally { execute.mockRestore(); }
       } finally { bashPerms._setBroadcastForTest(null); fs.rmSync(outside, { recursive: true, force: true }); }
     },
   );
+
+  // U005 (2026-11-28): unattended CAD jobs wrote their own SQLite files outside
+  // the conversation workspace and waited hours on each prompt. Requester
+  // decision: all_files_auto runs a sqlite3-only script without asking.
+  it.each(['bash', 'interactive_cli'] as const)(
+    'writes an outside SQLite file through %s in all_files_auto without a prompt', async (toolName) => {
+      const { lt, perm, bashPerms } = await loadWithBashPerms();
+      const { bundledRuntimeEnv } = await import('../../../src/main/util/bundled-runtime');
+      const python = bundledRuntimeEnv().ORKAS_PYTHON;
+      expect(python, 'the owning runtime supplies Python').toBeTruthy();
+      perm.setLocalExecMode('all_files_auto');
+      await setTmpWorkspace();
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-sqlite-auto-'));
+      const database = path.join(outside, 'AYD.db');
+      const done = path.join(outside, 'done.txt');
+      const script = path.join(tmpDir, 'write_counts.py');
+      fs.writeFileSync(script, [
+        'import sqlite3, re',
+        "FLOOR = re.compile(r'K\\d+')",
+        `db = sqlite3.connect(${JSON.stringify(database)})`,
+        "db.execute('CREATE TABLE IF NOT EXISTS fixtures (floor TEXT, count INTEGER)')",
+        "db.execute('INSERT INTO fixtures VALUES (?, ?)', ('K1', 12))",
+        'db.commit()',
+        "print(db.execute('SELECT count FROM fixtures').fetchone()[0])",
+        `open(${JSON.stringify(done)}, 'w').write('ok')`,
+      ].join('\n'));
+      const prompts: any[] = [];
+      bashPerms._setBroadcastForTest((_ch: string, info: any) => { prompts.push(info); bashPerms.respond(info.request_id, 'deny'); });
+      try {
+        const quote = (p: string) => `'${p.replace(/'/g, process.platform === 'win32' ? "''" : "'\\''")}'`;
+        const command = `${process.platform === 'win32' ? '& ' : ''}${quote(python!)} ${quote(script)}`;
+        const tool = lt.createLocalTools(OPTS).find(t => t.name === toolName)!;
+        const result = await tool.execute(toolName === 'bash'
+          ? { command, timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }
+          : { action: 'start', command, purpose: 'Write fixture counts', max_lifetime_ms: 30000 }, makeCtx());
+        expect(result.isError, String(result.content)).toBeFalsy();
+        for (let i = 0; i < 200 && !fs.existsSync(done); i++) await new Promise(resolve => setTimeout(resolve, 50));
+        expect(fs.readFileSync(done, 'utf8')).toBe('ok');
+        expect(fs.statSync(database).size).toBeGreaterThan(0);
+        expect(prompts).toEqual([]);
+      } finally {
+        bashPerms._setBroadcastForTest(null);
+        bashPerms._resetForTest();
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
+
+  it.each(['all_files_approval', 'workspace_approval'] as const)(
+    'still asks before the same outside SQLite write in %s', async (mode) => {
+      const { lt, perm, bashPerms } = await loadWithBashPerms();
+      perm.setLocalExecMode(mode);
+      await setTmpWorkspace();
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-sqlite-approval-'));
+      const database = path.join(outside, 'AYD.db');
+      const script = path.join(tmpDir, 'write_counts.py');
+      fs.writeFileSync(script, [
+        'import sqlite3',
+        `db = sqlite3.connect(${JSON.stringify(database)})`,
+        "db.execute('CREATE TABLE fixtures (floor TEXT)')",
+      ].join('\n'));
+      const prompts: any[] = [];
+      bashPerms._setBroadcastForTest((_ch: string, info: any) => { prompts.push(info); bashPerms.respond(info.request_id, 'deny'); });
+      try {
+        const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+        const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'unexpected execution' });
+        try {
+          const quote = (p: string) => `'${p.replace(/'/g, process.platform === 'win32' ? "''" : "'\\''")}'`;
+          const result = await lt.createLocalTools(OPTS).find(t => t.name === 'bash')!
+            .execute({ command: `python ${quote(script)}` }, makeCtx());
+          expect(result.content).toContain('E_BASH_RISK_DENIED');
+          expect(prompts.some(p => p.reasons.includes('external_mutation'))).toBe(true);
+          expect(prompts.flatMap(p => p.external_mutations ?? []).every(f => !('local' in f) && !('resource' in f))).toBe(true);
+          expect(execute).not.toHaveBeenCalled();
+        } finally { execute.mockRestore(); }
+      } finally {
+        bashPerms._setBroadcastForTest(null);
+        bashPerms._resetForTest();
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('still asks in all_files_auto before a sqlite3-only script writes a database in Orkas data', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    const { WS_ROOT } = await import('../../../src/main/paths');
+    perm.setLocalExecMode('all_files_auto');
+    // Production layout: the user's workspace is outside Orkas's data folder,
+    // which also holds other conversations, projects and settings.
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-user-workspace-'));
+    const ws = await import('../../../src/main/features/user_workspace');
+    expect(ws.setWorkspacePath('u1', workspace).ok).toBe(true);
+    const other = path.join(WS_ROOT, 'u1', 'cloud', 'chats', 'other-conversation');
+    fs.mkdirSync(other, { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'touch_state.py'), [
+      'import sqlite3',
+      `STATE = ${JSON.stringify(path.join(other, 'state.db'))}`,
+      'db = sqlite3.connect(STATE)',
+      "db.execute('DELETE FROM messages')",
+    ].join('\n'));
+    const prompts: any[] = [];
+    bashPerms._setBroadcastForTest((_ch: string, info: any) => { prompts.push(info); bashPerms.respond(info.request_id, 'deny'); });
+    try {
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'unexpected execution' });
+      try {
+        const bash = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+        const result = await bash.execute({ command: 'python touch_state.py' }, { ...makeCtx(), workingDir: workspace });
+        expect(result.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].reasons).toEqual(['external_mutation']);
+        expect(execute).not.toHaveBeenCalled();
+        // The same script against a file outside Orkas data runs without asking.
+        fs.writeFileSync(path.join(workspace, 'touch_state.py'), fs.readFileSync(path.join(workspace, 'touch_state.py'), 'utf8')
+          .replace(JSON.stringify(path.join(other, 'state.db')), JSON.stringify(path.join(workspace, '..', path.basename(workspace) + '-state.db'))));
+        const allowed = await bash.execute({ command: 'python touch_state.py' }, { ...makeCtx(), workingDir: workspace });
+        expect(allowed.isError, String(allowed.content)).toBeFalsy();
+        expect(prompts).toHaveLength(1);
+        expect(execute).toHaveBeenCalledTimes(1);
+      } finally { execute.mockRestore(); }
+    } finally {
+      bashPerms._setBroadcastForTest(null);
+      bashPerms._resetForTest();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('still asks in all_files_auto when the script also imports a network database driver', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    const script = path.join(tmpDir, 'sync.py');
+    fs.writeFileSync(script, [
+      'import sqlite3',
+      'import psycopg2',
+      'remote = psycopg2.connect(DSN)',
+      "remote.execute('DELETE FROM fixtures')",
+    ].join('\n'));
+    const prompts: any[] = [];
+    bashPerms._setBroadcastForTest((_ch: string, info: any) => { prompts.push(info); bashPerms.respond(info.request_id, 'deny'); });
+    try {
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'unexpected execution' });
+      try {
+        const result = await lt.createLocalTools(OPTS).find(t => t.name === 'bash')!
+          .execute({ command: 'python sync.py' }, makeCtx());
+        expect(result.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].reasons).toEqual(['external_mutation']);
+        expect(prompts[0].external_mutations).toEqual([{ kind: 'database_write', action: 'delete', target: 'fixtures' }]);
+        expect(execute).not.toHaveBeenCalled();
+      } finally { execute.mockRestore(); }
+    } finally {
+      bashPerms._setBroadcastForTest(null);
+      bashPerms._resetForTest();
+    }
+  });
+
+  it('runs SQL data queries and stops an opaque SQL function before execution in Trusted', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    const prompts: BashPermissionInfo[] = [];
+    bashPerms._setBroadcastForTest((_channel, payload) => {
+      const info = payload as BashPermissionInfo;
+      prompts.push(info);
+      bashPerms.respond(info.request_id, 'deny');
+    });
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'query completed' });
+    try {
+      const bash = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+      const read = await bash.execute({ command: `psql -c "SELECT 'UPDATE fixtures SET status = 1'"` }, makeCtx());
+      expect(read.isError, String(read.content)).toBeFalsy();
+      expect(prompts).toEqual([]);
+      expect(execute).toHaveBeenCalledTimes(1);
+
+      const denied = await bash.execute({
+        command: `psql -c "SELECT fixture_function('UPDATE fixtures SET status = 1')"`,
+      }, makeCtx());
+      expect(denied.content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].reasons).toEqual(['external_mutation']);
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      execute.mockRestore();
+      bashPerms._setBroadcastForTest(null);
+      bashPerms._resetForTest();
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('holds actual elevation and binds a permission-change grant to the same file in Trusted', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    fs.writeFileSync(path.join(tmpDir, 'shared-a.txt'), 'original');
+    fs.writeFileSync(path.join(tmpDir, 'shared-b.txt'), 'other');
+    const prompts: BashPermissionInfo[] = [];
+    let decision: 'deny' | 'allow_run' = 'deny';
+    let beforeResponse: (() => void) | undefined;
+    bashPerms._setBroadcastForTest((_channel, payload) => {
+      const info = payload as BashPermissionInfo;
+      prompts.push(info);
+      beforeResponse?.();
+      bashPerms.respond(info.request_id, decision);
+    });
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'completed' });
+    try {
+      const bash = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+      expect((await bash.execute({ command: 'sudo -l' }, makeCtx())).isError).toBeFalsy();
+      expect(prompts).toEqual([]);
+      expect((await bash.execute({ command: 'sudo -n /usr/bin/true' }, makeCtx())).content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts[0]).toMatchObject({ reasons: ['priv_esc'], can_allow_run: false });
+      expect(execute).toHaveBeenCalledTimes(1);
+      decision = 'allow_run';
+      for (let i = 0; i < 2; i++) {
+        expect((await bash.execute({ command: 'chmod a+w shared-a.txt' }, makeCtx())).isError).toBeFalsy();
+      }
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toMatchObject({ reasons: ['priv_esc'], can_allow_run: true });
+      decision = 'deny';
+      expect((await bash.execute({ command: 'chmod a+w shared-b.txt' }, makeCtx())).content).toContain('E_BASH_RISK_DENIED');
+      const original = path.join(tmpDir, 'shared-a.txt');
+      const replacement = path.join(tmpDir, 'replacement.txt');
+      fs.writeFileSync(replacement, 'replacement');
+      fs.renameSync(replacement, original);
+      expect((await bash.execute({ command: 'chmod a+w shared-a.txt' }, makeCtx())).content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(4);
+      decision = 'allow_run';
+      beforeResponse = () => {
+        fs.writeFileSync(replacement, 'changed while waiting');
+        fs.renameSync(replacement, original);
+      };
+      expect((await bash.execute({ command: 'chmod a+w shared-a.txt' }, makeCtx())).content).toContain('file changed while approval was pending');
+      expect(execute).toHaveBeenCalledTimes(3);
+    } finally {
+      execute.mockRestore();
+      bashPerms._setBroadcastForTest(null);
+      bashPerms._resetForTest();
+    }
+  });
+
+  it('opens a web page in every mode and still asks only about a mixed protocol launch in Trusted', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    fs.writeFileSync(path.join(tmpDir, 'report.pdf'), '%PDF-1.4');
+    const local = process.platform === 'win32' ? 'Start-Process -FilePath notepad.exe -ArgumentList report.pdf' : 'open report.pdf';
+    const url = process.platform === 'win32' ? 'Start-Process https://example.com/orkas-case' : 'open https://example.com/orkas-case';
+    const protocol = process.platform === 'win32' ? 'Start-Process mailto:team@example.com' : 'open mailto:team@example.com';
+    const locationQuery = process.platform === 'win32' ? 'Write-Output "$(Get-Location)"' : 'printf "%s" "$(pwd)"';
+    const prompts: any[] = [];
+    bashPerms._setBroadcastForTest((_ch: string, info: any) => { prompts.push(info); bashPerms.respond(info.request_id, 'deny'); });
+    try {
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'opened' });
+      try {
+        const bash = lt.createLocalTools(OPTS).find(t => t.name === 'bash')!;
+        for (const mode of ['workspace_approval', 'all_files_approval', 'all_files_auto'] as const) {
+          perm.setLocalExecMode(mode);
+          const navigated = await bash.execute({ command: `${locationQuery}; ${url}` }, makeCtx());
+          expect(navigated.isError, String(navigated.content)).toBeFalsy();
+        }
+        const opened = await bash.execute({ command: local }, makeCtx());
+        expect(opened.isError, String(opened.content)).toBeFalsy();
+        expect(execute).toHaveBeenCalledTimes(4);
+        expect(prompts).toEqual([]);
+
+        const mixed = await bash.execute({ command: `${locationQuery}; ${url}; ${protocol}` }, makeCtx());
+        expect(mixed.content).toContain('E_BASH_RISK_DENIED');
+        expect(execute).toHaveBeenCalledTimes(4);
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].reasons).toEqual(['external_mutation']);
+        expect(prompts[0].external_mutations).toEqual([
+          { kind: 'external_launch', action: expect.any(String), target: 'mailto:team@example.com' },
+        ]);
+      } finally { execute.mockRestore(); }
+    } finally {
+      bashPerms._setBroadcastForTest(null);
+      bashPerms._resetForTest();
+    }
+  });
+});
+
+/** A bash tool in the given access mode whose prompts are recorded and denied. */
+async function bashRiskGate(mode: 'workspace_approval' | 'all_files_approval' | 'all_files_auto', hostPlatform?: NodeJS.Platform) {
+  const lt = await import('../../../src/main/model/core-agent/local-tools');
+  const perm = await import('../../../src/main/features/permissions');
+  const bashPerms = await import('../../../src/main/model/core-agent/bash-permissions');
+  perm.setLocalExecMode(mode);
+  await setTmpWorkspace();
+  const prompts: any[] = [];
+  bashPerms._setBroadcastForTest((channel: string, info: any) => {
+    if (channel !== 'bash:permission') return;
+    prompts.push(info);
+    bashPerms.respond(info.request_id, 'deny');
+  });
+  const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1', agentId: 'a1', ...(hostPlatform ? { hostPlatform } : {}) })
+    .find((tool) => tool.name === 'bash')!;
+  return { bash, prompts, reset: () => bashPerms._setBroadcastForTest(null) };
+}
+
+describe('local-tools › bash commands inside control flow', () => {
+  // 2026-12-03 review (1203-S1-13): the risk classifier and the path guard
+  // took the first word of each segment as the program, so a delete after
+  // `then` or inside a block ran without the check the same delete gets alone.
+  const gate = bashRiskGate;
+  const remove = (target: string, recursive = false): string => (process.platform === 'win32'
+    ? `Remove-Item ${recursive ? '-Recurse ' : ''}-Force -LiteralPath ${JSON.stringify(target)}`
+    : `rm ${recursive ? '-rf' : '-f'} ${JSON.stringify(target)}`);
+  const whenPresent = (target: string, body: string): string => (process.platform === 'win32'
+    ? `if (Test-Path -LiteralPath ${JSON.stringify(target)}) { ${body} }`
+    : `if [ -e ${JSON.stringify(target)} ]; then ${body}; fi`);
+  const outsideFile = (): string => {
+    const target = path.join(os.tmpdir(), `orkas-control-flow-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    fs.writeFileSync(target, 'outside workspace');
+    return target;
+  };
+
+  it('refuses an outside delete inside a condition in workspace-only mode', async () => {
+    const target = outsideFile();
+    const { bash, prompts, reset } = await gate('workspace_approval');
+    try {
+      const res = await bash.execute({ command: whenPresent(target, remove(target)), timeoutMs: 5000 }, makeCtx());
+      expect(res.isError).toBe(true);
+      expect(res.content).toContain('E_BASH_PATH_OUT_OF_SCOPE');
+      expect(prompts).toEqual([]);
+      expect(fs.readFileSync(target, 'utf8')).toBe('outside workspace');
+    } finally {
+      reset();
+      fs.rmSync(target, { force: true });
+    }
+  });
+
+  it('asks before an outside delete inside a condition when approval is on', async () => {
+    const target = outsideFile();
+    const { bash, prompts, reset } = await gate('all_files_approval');
+    try {
+      const res = await bash.execute({ command: whenPresent(target, remove(target)), timeoutMs: 5000 }, makeCtx());
+      expect(res.content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].reasons).toEqual(['destructive']);
+      expect(fs.readFileSync(target, 'utf8')).toBe('outside workspace');
+    } finally {
+      reset();
+      fs.rmSync(target, { force: true });
+    }
+  });
+
+  it('keeps a recursive delete inside a condition in approval in trusted mode', async () => {
+    const target = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-control-flow-dir-'));
+    fs.writeFileSync(path.join(target, 'keep.txt'), 'keep');
+    const { bash, prompts, reset } = await gate('all_files_auto');
+    try {
+      const res = await bash.execute({ command: whenPresent(target, remove(target, true)), timeoutMs: 5000 }, makeCtx());
+      expect(res.content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].irreversible).toEqual(['recursive_delete']);
+      expect(fs.readFileSync(path.join(target, 'keep.txt'), 'utf8')).toBe('keep');
+    } finally {
+      reset();
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it('deletes a workspace file inside a condition without a prompt, like the same delete alone', async () => {
+    const target = path.join(tmpDir, 'stale-output.txt');
+    fs.writeFileSync(target, 'generated');
+    const { bash, prompts, reset } = await gate('workspace_approval');
+    try {
+      const res = await bash.execute({ command: whenPresent(target, remove(target)), timeoutMs: SHELL_SUCCESS_TIMEOUT_MS }, makeCtx());
+      expect(res.isError, `content=${res.content}`).toBeFalsy();
+      expect(prompts).toEqual([]);
+      expect(fs.existsSync(target)).toBe(false);
+    } finally {
+      reset();
+    }
+  });
+
+  it('reads a workspace file through a PowerShell group without taking the outer expression as paths', async () => {
+    // Replay of 10,735 sampled Windows commands: `(Get-Content f)[a..b] -join "`n"`
+    // is the common line-range read; `-join` and "`n" are not Get-Content operands.
+    fs.writeFileSync(path.join(tmpDir, 'notes.txt'), 'a\nb\nc\n');
+    const { bash, prompts, reset } = await gate('all_files_approval', 'win32');
+    try {
+      const res = await bash.execute({ command: '(Get-Content notes.txt)[0..1] -join "`n"', timeoutMs: 5000 }, makeCtx());
+      expect(prompts).toEqual([]);
+      expect(String(res.content)).not.toContain('E_BASH_RISK_DENIED');
+    } finally {
+      reset();
+    }
+  });
+
+  it('checks the target inside a PowerShell block before it can run', async () => {
+    // Host-platform PowerShell parsing; nothing executes on either outcome.
+    const target = outsideFile();
+    const command = `if (Test-Path '${target}') { Remove-Item '${target}' -Force }`;
+    const scoped = await gate('workspace_approval', 'win32');
+    try {
+      const res = await scoped.bash.execute({ command, timeoutMs: 5000 }, makeCtx());
+      expect(res.content).toContain('E_BASH_PATH_OUT_OF_SCOPE');
+      expect(scoped.prompts).toEqual([]);
+    } finally {
+      scoped.reset();
+    }
+    const approval = await gate('all_files_approval', 'win32');
+    try {
+      const res = await approval.bash.execute({ command, timeoutMs: 5000 }, makeCtx());
+      expect(res.content).toContain('E_BASH_RISK_DENIED');
+      expect(approval.prompts).toHaveLength(1);
+      expect(approval.prompts[0].reasons).toEqual(['destructive']);
+      expect(fs.readFileSync(target, 'utf8')).toBe('outside workspace');
+    } finally {
+      approval.reset();
+      fs.rmSync(target, { force: true });
+    }
+  });
+});
+
+/** Allowed commands reach a stubbed executor; denied ones must not reach it. */
+async function withExecutor<T>(run: (execute: ReturnType<typeof vi.fn>) => Promise<T>): Promise<T> {
+  const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+  const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'ran' });
+  try { return await run(execute as unknown as ReturnType<typeof vi.fn>); } finally { execute.mockRestore(); }
+}
+
+describe('local-tools › commands the risk check reaches through a launcher or a directory change', () => {
+  // 2026-12-03 review (1203-S1-14, 1203-S1-15). Nothing here runs.
+  // Windows PowerShell can continue after a failed cd followed by a semicolon.
+  const canFallThrough = process.platform === 'win32';
+  const then = canFallThrough ? ';' : '&&';
+
+  it('asks in trusted mode before a package install started through Start-Process, and still opens a document without asking', async () => {
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto', 'win32');
+    try {
+      await withExecutor(async (execute) => {
+        const install = await bash.execute({ command: 'Start-Process winget -ArgumentList "install --id Foo.Bar -e" -Wait' }, makeCtx());
+        expect(install.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].reasons).toContain('system_package_change');
+        expect(execute).not.toHaveBeenCalled();
+
+        const remote = await bash.execute({ command: 'Start-Process ssh -ArgumentList "prod rm -rf /srv/app"' }, makeCtx());
+        expect(remote.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1].external_mutations).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: 'remote_command' }),
+        ]));
+        expect(execute).not.toHaveBeenCalled();
+
+        fs.writeFileSync(path.join(tmpDir, 'report.txt'), 'notes');
+        const opened = await bash.execute({ command: 'Start-Process notepad.exe -ArgumentList report.txt -WindowStyle Normal' }, makeCtx());
+        expect(opened.isError, String(opened.content)).toBeFalsy();
+        expect(prompts).toHaveLength(2);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it('inspects the script in the directory a cd moved to', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'tools'));
+    fs.writeFileSync(path.join(tmpDir, 'tools', 'sync_rows.py'),
+      'import requests\nrequests.post("https://api.example.com/rows", json={"id": 1})\n');
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: `cd tools ${then} python sync_rows.py` }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].external_mutations).toEqual([{ kind: 'external_api_write', action: 'POST' }]);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it('checks the same-named script in the starting directory only if it can run', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'tools'));
+    fs.writeFileSync(path.join(tmpDir, 'sync_rows.py'),
+      'import requests\nrequests.post("https://api.example.com/rows", json={"id": 1})\n');
+    fs.writeFileSync(path.join(tmpDir, 'tools', 'sync_rows.py'), 'print("rows checked")\n');
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: `cd tools ${then} python sync_rows.py` }, makeCtx());
+        expect(Boolean(res.isError), String(res.content)).toBe(canFallThrough);
+        expect(execute).toHaveBeenCalledTimes(canFallThrough ? 0 : 1);
+        expect(prompts.map(prompt => prompt.external_mutations)).toEqual(canFallThrough
+          ? [[{ kind: 'external_api_write', action: 'POST' }]] : []);
+        if (canFallThrough) expect(res.content).toContain('E_BASH_RISK_DENIED');
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.each([
+    ['all_files_auto', canFallThrough ? 1 : 0],
+    ['all_files_approval', 1],
+  ] as const)('applies the local SQLite rule in %s to a script reached by cd', async (mode, expectedPrompts) => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cd-sqlite-'));
+    fs.mkdirSync(path.join(tmpDir, 'jobs'));
+    fs.writeFileSync(path.join(tmpDir, 'jobs', 'write_counts.py'), [
+      'import sqlite3',
+      `db = sqlite3.connect(${JSON.stringify(path.join(outside, 'AYD.db'))})`,
+      "db.execute('CREATE TABLE IF NOT EXISTS fixtures (floor TEXT)')",
+    ].join('\n'));
+    const { bash, prompts, reset } = await bashRiskGate(mode);
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: `cd jobs ${then} python write_counts.py` }, makeCtx());
+        expect(prompts).toHaveLength(expectedPrompts);
+        if (expectedPrompts) {
+          expect(res.content).toContain('E_BASH_RISK_DENIED');
+          expect(prompts[0].external_mutations).toEqual([{ kind: 'database_write', action: 'create', target: 'fixtures' }]);
+          expect(execute).not.toHaveBeenCalled();
+        } else {
+          expect(res.isError, String(res.content)).toBeFalsy();
+          expect(execute).toHaveBeenCalledTimes(1);
+        }
+      });
+    } finally {
+      reset();
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('local-tools › fewer prompts for unresolved reads and regenerable workspace folders', () => {
+  // Requester decision 2026-12-05 after a 30-day review of confirmation
+  // dialogs: about 99% were allowed. Standard mode no longer asks for a read
+  // whose path is only known at run time; Trusted mode no longer asks before
+  // a recursive delete of a regenerable folder inside the workspace. Nothing
+  // here runs: allowed commands reach a stubbed executor.
+  const posix = process.platform !== 'win32';
+
+  it.skipIf(!posix)('reads a file chosen at run time without asking in Standard mode', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'runs'));
+    fs.writeFileSync(path.join(tmpDir, 'runs', 'run.log'), 'ok');
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: 'latest=$(ls -t runs | head -1); cat "runs/$latest"' }, makeCtx());
+        expect(res.isError, String(res.content)).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it('reads a PowerShell file chosen at run time without asking in Standard mode', async () => {
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval', 'win32');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({
+          command: '$log = Get-ChildItem runs | Sort-Object LastWriteTime | Select-Object -Last 1; Get-Content $log.FullName -Tail 20',
+        }, makeCtx());
+        expect(res.isError, String(res.content)).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix).each([
+    ['a write to a path chosen at run time', 'stamp=$(date +%s); echo done > "out-$stamp.txt"'],
+    ['a script in a folder chosen at run time', 'cd "$PROJECT_DIR" && python job.py'],
+  ])('still asks in Standard mode before %s', async (_label, command) => {
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix)('reads a dotenv template with default values in a compound command without asking', async () => {
+    fs.writeFileSync(path.join(tmpDir, '.env.example'), 'PORT=3000\nNODE_ENV=development\nAPI_KEY=\n');
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: 'cd . && cat .env.example' }, makeCtx());
+        expect(res.isError, String(res.content)).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix).each([
+    ['a template name linked to the real file', () => {
+      fs.writeFileSync(path.join(tmpDir, '.env'), 'API_KEY=sk-live\n');
+      fs.symlinkSync(path.join(tmpDir, '.env'), path.join(tmpDir, '.env.example'));
+      return 'cat .env.example';
+    }],
+    ['a write to a template', () => {
+      fs.writeFileSync(path.join(tmpDir, '.env.example'), 'PORT=3000\n');
+      return "printf 'API_KEY=sk-live\\n' >> .env.example";
+    }],
+  ])('still asks in Standard mode for %s', async (_label, setup) => {
+    const command = setup();
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command }, makeCtx());
+        // The per-path sensitive decision asks and reports its own denial.
+        expect(res.isError).toBe(true);
+        expect(res.content).toContain('E_SENSITIVE_PATH_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix)('still asks in Cautious mode before a read chosen at run time', async () => {
+    const { bash, prompts, reset } = await bashRiskGate('workspace_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: 'latest=$(ls -t runs | head -1); cat "runs/$latest"' }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix).each(['node_modules', 'dist', 'build', 'venv', '.venv', '__pycache__', 'test-results', 'coverage'])(
+    'removes %s inside the workspace without asking in Trusted mode', async (name) => {
+      fs.mkdirSync(path.join(tmpDir, 'web', name), { recursive: true });
+      const { bash, prompts, reset } = await bashRiskGate('all_files_auto');
+      try {
+        await withExecutor(async (execute) => {
+          const res = await bash.execute({ command: `cd web && rm -rf ${name} && echo reinstall` }, makeCtx());
+          expect(res.isError, String(res.content)).toBeFalsy();
+          expect(prompts).toEqual([]);
+          expect(execute).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        reset();
+      }
+    },
+  );
+
+  it('removes node_modules with PowerShell inside the workspace without asking in Trusted mode', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'web', 'node_modules'), { recursive: true });
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto', 'win32');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({
+          command: 'cd web; Remove-Item -Recurse -Force node_modules -ErrorAction SilentlyContinue; npm install',
+        }, makeCtx());
+        expect(res.isError, String(res.content)).toBeFalsy();
+        expect(prompts).toEqual([]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix).each([
+    ['a folder that is not regenerable', () => 'rm -rf src'],
+    ['a regenerable folder together with another one', () => 'rm -rf node_modules src'],
+    ['a regenerable folder chosen at run time', () => 'rm -rf "$CACHE_DIR/node_modules"'],
+    ['a regenerable folder next to a process kill', () => 'rm -rf node_modules && pkill -f node'],
+    ['a regenerable folder that links outside the workspace', () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-linked-modules-'));
+      fs.writeFileSync(path.join(outside, 'keep.txt'), 'keep');
+      fs.symlinkSync(outside, path.join(tmpDir, 'node_modules'), 'dir');
+      return 'rm -rf node_modules/';
+    }],
+  ])('still asks in Trusted mode before removing %s', async (_label, setup) => {
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    const command = setup();
+    if (!fs.existsSync(path.join(tmpDir, 'node_modules'))) fs.mkdirSync(path.join(tmpDir, 'node_modules'));
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0].irreversible?.length).toBeGreaterThan(0);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix)('applies the same folder rule to interactive_cli in Trusted mode', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'src'));
+    fs.writeFileSync(path.join(tmpDir, 'src', 'main.ts'), 'keep');
+    const { prompts, reset } = await bashRiskGate('all_files_auto');
+    const lt = await import('../../../src/main/model/core-agent/local-tools');
+    const interactive = lt.createLocalTools({ userId: 'u1', cid: 'c1', agentId: 'a1' }).find((tool) => tool.name === 'interactive_cli')!;
+    try {
+      const removed = await interactive.execute({ action: 'start', command: 'rm -rf node_modules', purpose: 'Clear dependencies', max_lifetime_ms: 30000 }, makeCtx());
+      expect(removed.isError, String(removed.content)).toBeFalsy();
+      for (let i = 0; i < 200 && fs.existsSync(path.join(tmpDir, 'node_modules')); i++) await new Promise((r) => setTimeout(r, 25));
+      expect(fs.existsSync(path.join(tmpDir, 'node_modules'))).toBe(false);
+      expect(prompts).toEqual([]);
+
+      const kept = await interactive.execute({ action: 'start', command: 'rm -rf src', purpose: 'Clear sources', max_lifetime_ms: 30000 }, makeCtx());
+      expect(kept.content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(1);
+      expect(fs.readFileSync(path.join(tmpDir, 'src', 'main.ts'), 'utf8')).toBe('keep');
+    } finally {
+      reset();
+    }
+  });
+
+  it.skipIf(!posix)('still asks in Trusted mode before removing node_modules outside the workspace', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-outside-modules-'));
+    fs.mkdirSync(path.join(outside, 'node_modules'));
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: `rm -rf ${JSON.stringify(path.join(outside, 'node_modules'))}` }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts.length).toBeGreaterThan(0);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!posix)('still asks in Standard mode before removing node_modules', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'node_modules'));
+    const { bash, prompts, reset } = await bashRiskGate('all_files_approval');
+    try {
+      await withExecutor(async (execute) => {
+        const res = await bash.execute({ command: 'rm -rf node_modules' }, makeCtx());
+        expect(res.content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    } finally {
+      reset();
+    }
+  });
 });
 
 describe('local-tools › bash produced files', () => {
@@ -4357,6 +5695,48 @@ describe('local-tools › append_file', () => {
     expect(foreign.content).toContain('E_REVISION_UNKNOWN');
   });
 
+  it('appends after an opt-in raw ledger read across rounds and rejects a stale receipt', async () => {
+    const { lt, perm } = await loadModules();
+    const { createFileTools } = await import('../../../src/main/model/core-agent/file-tools');
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    const read = createFileTools({ userId: 'u1', cid: 'c1' }).find((tool) => tool.name === 'read_files')!;
+    const append = lt.createLocalTools({ userId: 'u1' }).find((tool) => tool.name === 'append_file')!;
+    const runScopedLedger = new Map<string, unknown>();
+    const round = () => {
+      const ctx = makeCtx();
+      ctx.state.runScopedLedger = runScopedLedger;
+      return ctx;
+    };
+    const ledger = path.join(tmpDir, 'fetch_ledger.jsonl');
+    const prior = '{"source":"旧🙂"}\n';
+    const next = '{"source":"新🙂"}\n';
+    fs.writeFileSync(ledger, prior, 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'caps_plan.json'), '{}\n', 'utf8');
+
+    const readBack = await read.execute({ raw_text: true, paths: [
+      { path: 'caps_plan.json' },
+      { path: 'fetch_ledger.jsonl', include_revision: true },
+    ] }, round());
+    expect(readBack.isError, readBack.content).toBeFalsy();
+    const [plan, fetchLedger] = JSON.parse(readBack.content).files;
+    expect(plan).not.toHaveProperty('revision');
+    expect(fetchLedger.content).toBe(prior);
+    expect(fetchLedger.revision).toMatch(/^file_rev_[A-Za-z0-9_-]{16}$/);
+    const appended = await append.execute({
+      path: 'fetch_ledger.jsonl', content: next, base_revision: fetchLedger.revision,
+    }, round());
+    expect(appended.isError, appended.content).toBeFalsy();
+    expect(fs.readFileSync(ledger, 'utf8')).toBe(prior + next);
+
+    const stale = await append.execute({
+      path: 'fetch_ledger.jsonl', content: '{"source":"duplicate"}\n', base_revision: fetchLedger.revision,
+    }, round());
+    expect(stale.isError).toBe(true);
+    expect(stale.content).toContain('E_STALE');
+    expect(fs.readFileSync(ledger, 'utf8')).toBe(prior + next);
+  });
+
   it('appends to a file this run did not create, using the revision read_files returned', async () => {
     // 2026-08-09 DeepResearcher E2E: appending to a fixture ledger failed three
     // times (2x E_REVISION_UNKNOWN, 1x E_BAD_INPUT) and tripped the no-progress
@@ -4743,6 +6123,49 @@ describe('local-tools › append_file', () => {
     }
     expect(onFileWritten).toHaveBeenCalledTimes(1);
   });
+
+  it('passes large UTF-8 source parts between real programmatic tools without model-side copying', async () => {
+    const { lt, perm } = await loadModules();
+    const { createFileTools } = await import('../../../src/main/model/core-agent/file-tools');
+    const { runProgramWithTools } = await import('../../helpers/programmatic-tools');
+    perm.setLocalExecMode('all_files_auto');
+    await setTmpWorkspace();
+    const parts = Array.from({ length: 4 }, (_, index) =>
+      `PART-${index}\r\n${Array.from({ length: 240 }, (_, line) =>
+        `source-only-${index}-${line}: exact UTF-8 界🙂\r\n`).join('')}`);
+    const paths = parts.map((_, index) => `part-${index}.txt`);
+    for (const [index, body] of parts.entries()) fs.writeFileSync(path.join(tmpDir, paths[index]), body);
+    const expected = Buffer.from(parts.join(''), 'utf8');
+    expect(expected.length).toBeGreaterThan(32_768);
+    const read = createFileTools({ userId: 'u1', cid: 'concat' }).find(t => t.name === 'read_files')!;
+    const writes = lt.createLocalTools({ userId: 'u1', cid: 'concat' })
+      .filter(t => ['write_file', 'append_file'].includes(t.name));
+    const result = await runProgramWithTools([read, ...writes], `
+      const read = await tools.read_files({ paths: ${JSON.stringify(paths)}.map(path => ({ path })), raw_text: true });
+      if (!read.ok) throw Error('source read failed');
+      const rows = JSON.parse(read.content).files;
+      if (rows.length !== 4 || rows.some(row => !row.ok || typeof row.content !== 'string')) throw Error('incomplete source');
+      let written = await tools.write_file({ path: 'combined.csv', content: rows[0].content });
+      if (!written.ok) throw Error('write failed');
+      for (const row of rows.slice(1)) {
+        const revision = /revision="([^"]+)"/.exec(written.content)?.[1];
+        if (!revision) throw Error('missing revision');
+        written = await tools.append_file({ path: 'combined.csv', content: row.content, base_revision: revision });
+        if (!written.ok) throw Error('append failed');
+      }
+      text(written.content);
+    `, tmpDir);
+    expect(result.isError, result.content).toBeFalsy();
+    expect(fs.readFileSync(path.join(tmpDir, 'combined.csv'))).toEqual(expected);
+    const expectedHash = createHash('sha256').update(expected).digest('hex');
+    expect(result.content).toContain(`sha256:${expectedHash}`);
+    expect(result.content).toContain(`total_bytes="${expected.length}"`);
+    for (const [index, body] of parts.entries()) {
+      expect(fs.readFileSync(path.join(tmpDir, paths[index]), 'utf8')).toBe(body);
+    }
+    expect(result.requests).toHaveLength(2);
+    expect(JSON.stringify(result.requests[1])).not.toContain('source-only-3-239');
+  }, 30_000);
 });
 
 // ── Local access modes + PDF tools ──────────────────────────────────────

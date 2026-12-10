@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 
 import type { TaskStatus } from '../../../src/main/features/project_tasks';
 
@@ -20,7 +21,7 @@ vi.mock('../../../src/main/features/chats', () => ({
   createConversation: vi.fn(async () => ({ conversation_id: 'c_run' })),
   deleteConversation: vi.fn(async () => {}),
   // No existing conversation by default: a to-do's link points nowhere.
-  getConversation: vi.fn(async () => null),
+  getBoundTaskConversation: vi.fn(async () => null),
 }));
 vi.mock('../../../src/main/features/group_chat', () => ({
   send: vi.fn(async () => ({ ok: true })),
@@ -58,7 +59,7 @@ import * as config from '../../../src/main/features/config';
 import * as runner from '../../../src/main/features/project_driver_runner';
 import * as projectTasks from '../../../src/main/features/project_tasks';
 import * as driver from '../../../src/main/features/project_driver';
-import { projectDir, userTasksDir } from '../../../src/main/paths';
+import { projectDir, projectTaskAttachmentsDir, projectTaskFile, userTasksDir } from '../../../src/main/paths';
 
 let tmpDir: string;
 let prevWs: string | undefined;
@@ -78,7 +79,7 @@ beforeEach(async () => {
   fs.rmSync(userTasksDir(UID), { recursive: true, force: true });
   vi.mocked(chats.createConversation).mockResolvedValue({ conversation_id: 'c_run' } as never);
   vi.mocked(chats.deleteConversation).mockResolvedValue(undefined as never);
-  vi.mocked(chats.getConversation).mockResolvedValue(null as never);
+  vi.mocked(chats.getBoundTaskConversation).mockResolvedValue(null as never);
   vi.mocked(groupChat.busIsQuiescent).mockReturnValue(true);
   vi.mocked(groupChat.send).mockResolvedValue({ ok: true } as never);
   vi.mocked(groupChat.setFloor).mockResolvedValue({ ok: true } as never);
@@ -90,6 +91,9 @@ beforeEach(async () => {
   vi.mocked(agents.listAgentSummaries).mockResolvedValue([{ agent_id: 'a_owner', name: 'Owner', enabled: true }] as never);
   await driver.writeConfig(UID, PID, { enabled: true });
   await driver.writeConfig(UID, '', { enabled: true });
+  // Driver bookkeeping is machine-local, outside the cleared cloud task roots.
+  await driver.writeState(UID, PID, {});
+  await driver.writeState(UID, '', {});
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -116,6 +120,201 @@ async function seedTask(over: {
 }
 
 describe('project_driver_runner › runTaskNow', () => {
+  it('starts immediately and tells the model which to-do attachment was unavailable', async () => {
+    const task = await seedTask({ title: 'Compare the quote with the signed instructions' });
+    const available = 'quote.txt';
+    const unavailable = 'signed-instructions.txt';
+    for (const name of [available, unavailable]) {
+      expect(await projectTasks.uploadTaskAttachment(UID, PID, task.id, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    const missingFile = path.join(projectTaskAttachmentsDir(UID, PID, task.id), unavailable);
+    fs.unlinkSync(missingFile);
+    expect((await projectTasks.getTask(UID, PID, task.id))?.attachments).toEqual([available, unavailable]);
+
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: true });
+    const sent = vi.mocked(groupChat.send).mock.calls[0][0];
+    expect(sent.attachments).toEqual([available]);
+    expect(sent.model_text).toContain(unavailable);
+    expect(sent.model_text).not.toContain(available);
+    expect(sent.text).toBe(task.content);
+    expect((await projectTasks.getTask(UID, PID, task.id))?.status).toBe('progress');
+
+    fs.writeFileSync(missingFile, 'Now available locally');
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: true });
+    const resumed = vi.mocked(groupChat.send).mock.calls[1][0];
+    expect(resumed.attachments).toEqual([available, unavailable]);
+    expect(resumed.model_text).not.toContain(unavailable);
+  });
+
+  it('skips a to-do awaiting its attachment without spending an advance, then starts it when available', async () => {
+    const waiting = await seedTask({ title: 'Review the contract' });
+    const name = 'contract.txt';
+    expect(await projectTasks.uploadTaskAttachment(UID, PID, waiting.id, name, Buffer.from('Contract'))).toMatchObject({ ok: true });
+    const missingFile = path.join(projectTaskAttachmentsDir(UID, PID, waiting.id), name);
+    fs.unlinkSync(missingFile);
+    let now = Date.now();
+    const tick = () => runner.advanceProjectIfDue(UID, PID, {
+      now: () => now,
+      listTasks: projectTasks.listTasks,
+      isQuiescent: () => true,
+      advance: runner.advance,
+    });
+
+    expect(await tick()).toBe('no_actionable_task');
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect((await driver.readState(UID, PID)).advance_count).toBe(0);
+
+    const ready = await seedTask({ title: 'Summarize the meeting' });
+    expect(await tick()).toBe('advanced');
+    expect(vi.mocked(groupChat.send).mock.calls[0][0].text).toBe(ready.content);
+    expect((await projectTasks.getTask(UID, PID, waiting.id))?.status).toBe('todo');
+    expect((await driver.readState(UID, PID)).advance_count).toBe(1);
+
+    fs.writeFileSync(missingFile, 'Contract now present');
+    now += driver.MIN_ADVANCE_INTERVAL_MS + 1;
+    expect(await tick()).toBe('advanced');
+    expect(vi.mocked(groupChat.send).mock.calls[1][0]).toMatchObject({ text: waiting.content, attachments: [name] });
+    expect((await projectTasks.getTask(UID, PID, waiting.id))?.status).toBe('progress');
+    expect((await driver.readState(UID, PID)).advance_count).toBe(2);
+  });
+
+  it('skips a missing Agent and a rejected send, advances the next task, and later picks up recovered work', async () => {
+    const missing = await seedTask({ title: 'Assigned work', ownerId: 'a_owner' });
+    const rejected = await seedTask({ title: 'Temporarily rejected work' });
+    const ready = await seedTask({ title: 'Ready work' });
+    for (const [task, date] of [[missing, '2026-09-01'], [rejected, '2026-09-02'], [ready, '2026-09-03']] as const) {
+      expect((await projectTasks.updateTask(UID, PID, task.id, { due_at: date })).ok).toBe(true);
+    }
+    vi.mocked(agents.listAgentSummaries).mockResolvedValue([]);
+    vi.mocked(groupChat.send).mockResolvedValueOnce({ ok: false, error: 'recovery_write_failed', admission_rejected: true });
+    let now = Date.now();
+    const tick = () => runner.advanceProjectIfDue(UID, PID, {
+      now: () => now, listTasks: projectTasks.listTasks, isQuiescent: () => true, advance: runner.advance,
+    });
+    expect(await tick()).toBe('advanced');
+    expect(vi.mocked(groupChat.send).mock.calls.map(([input]) => input.text)).toEqual([rejected.content, ready.content]);
+    expect(groupChat.setFloor).not.toHaveBeenCalled();
+    expect(await projectTasks.getTask(UID, PID, missing.id)).toMatchObject({ status: 'todo', owner_agent_id: 'a_owner' });
+    expect(await projectTasks.getTask(UID, PID, rejected.id)).toMatchObject({ status: 'todo' });
+    expect(await projectTasks.getTask(UID, PID, ready.id)).toMatchObject({ status: 'progress' });
+    expect((await driver.readState(UID, PID)).advance_count).toBe(1);
+    vi.mocked(agents.listAgentSummaries).mockResolvedValue([{ agent_id: 'a_owner', name: 'Owner', enabled: true }] as never);
+    now += driver.MIN_ADVANCE_INTERVAL_MS + 1;
+    expect(await tick()).toBe('advanced');
+    expect(groupChat.setFloor).toHaveBeenCalledWith(UID, 'c_run', 'a_owner');
+    expect(vi.mocked(groupChat.send).mock.calls[2][0].text).toBe(missing.content);
+    expect((await driver.readState(UID, PID)).advance_count).toBe(2);
+  });
+
+  it('does not substitute Commander for a disabled Agent that is no longer in the project', async () => {
+    const task = await seedTask({ ownerId: 'a_owner' });
+    vi.mocked(agents.listAgentSummaries).mockResolvedValue([{ agent_id: 'a_owner', name: 'Owner', enabled: false }] as never);
+    vi.mocked(projects.getBindings).mockResolvedValue({ agents: [], skills: [] } as never);
+    expect((await runner.advance(UID, PID, task)).ok).toBe(false);
+    expect(groupChat.setFloor).not.toHaveBeenCalled();
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'todo', owner_agent_id: 'a_owner' });
+  });
+
+  it('continues the backlog when reading one task attachment fails before dispatch', async () => {
+    const first = await seedTask({ title: 'Review the document' });
+    const ready = await seedTask({ title: 'Review the plan' });
+    expect((await projectTasks.updateTask(UID, PID, first.id, { due_at: '2026-09-01' })).ok).toBe(true);
+    expect(await projectTasks.uploadTaskAttachment(UID, PID, first.id, 'brief.txt', Buffer.from('brief'))).toMatchObject({ ok: true });
+    const lookup = vi.spyOn(projectTasks, 'resolveTaskAttachmentPath').mockRejectedValueOnce(new Error('Injected attachment read failure'));
+    try {
+      expect(await runner.advanceProjectIfDue(UID, PID, {
+        now: Date.now, listTasks: projectTasks.listTasks, isQuiescent: () => true, advance: runner.advance,
+      })).toBe('advanced');
+      expect(groupChat.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: ready.content }));
+      expect(await projectTasks.getTask(UID, PID, first.id)).toMatchObject({ status: 'todo' });
+      expect((await driver.readState(UID, PID)).advance_count).toBe(1);
+    } finally { lookup.mockRestore(); }
+  });
+
+  // Requester decision 2026-11-30: Process now, like auto-advance, waits until
+  // the to-dos this one depends on are done.
+  it('refuses to start a to-do whose dependencies are not done, then starts it once they are', async () => {
+    const first = await seedTask({ title: 'Run the stage tests' });
+    const created = await projectTasks.createTask(UID, PID, {
+      title: 'Approve the stage', created_by: 'user', depends_on: [first.id],
+    });
+    if (!created.ok) throw new Error('seed failed');
+    expect(await runner.runTaskNow(UID, PID, created.task.id)).toEqual({ ok: false, error: 'dependencies_open' });
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect((await projectTasks.getTask(UID, PID, created.task.id))?.status).toBe('todo');
+    await projectTasks.updateTask(UID, PID, first.id, { status: 'done' });
+    expect((await runner.runTaskNow(UID, PID, created.task.id)).ok).toBe(true);
+    expect(groupChat.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['todo', 'done'] as const)('checks a dependency omitted by a transient read error before automatic execution (%s)', async status => {
+    const first = await seedTask({ title: 'Prepare the inputs', status });
+    const created = await projectTasks.createTask(UID, PID, { content: 'Use the prepared inputs', depends_on: [first.id] });
+    if (!created.ok) throw new Error('seed failed');
+    const file = projectTaskFile(UID, PID, first.id);
+    const read = fs.promises.readFile.bind(fs.promises);
+    let reads = 0;
+    const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation((...args: any[]) => {
+      if (args[0] === file && ++reads === 1) return Promise.reject(Object.assign(new Error('controlled read failure'), { code: 'EIO' }));
+      return (read as any)(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const tick = () => runner.advanceProjectIfDue(UID, PID, {
+        now: () => Date.now(), listTasks: projectTasks.listTasks, isQuiescent: () => true, advance: runner.advance,
+      });
+      expect(await tick()).toBe(status === 'done' ? 'advanced' : 'no_actionable_task');
+      expect(reads).toBe(2);
+      expect(vi.mocked(groupChat.send).mock.calls.map(([input]) => input.text)).toEqual(status === 'done' ? [created.task.content] : []);
+      expect((await projectTasks.getTask(UID, PID, created.task.id))?.status).toBe(status === 'done' ? 'progress' : 'todo');
+    } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  });
+
+  it('keeps manual processing available when automatic processing belongs to another device', async () => {
+    const machine = await import('../../../src/main/features/machine_device_id');
+    vi.spyOn(machine, 'getDeviceId').mockReturnValue('other-installation');
+    const task = await seedTask();
+    expect((await runner.advance(UID, PID, task)).ok).toBe(false);
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect((await projectTasks.getTask(UID, PID, task.id))?.status).toBe('todo');
+    expect((await runner.runTaskNow(UID, PID, task.id)).ok).toBe(true);
+    expect(groupChat.send).toHaveBeenCalledTimes(1);
+    expect((await projectTasks.getTask(UID, PID, task.id))?.status).toBe('progress');
+  });
+
+  it.each(['disable', 'rebind'])('cancels an unsent automatic run after %s during preparation and preserves retry', async action => {
+    const task = await seedTask({ ownerId: 'a_owner' });
+    const original = projectTasks.updateTask;
+    const prepare = vi.spyOn(projectTasks, 'updateTask');
+    // The real status write has completed; this models a cloud config arriving
+    // before browser preparation and enqueue, without mocking the rollback.
+    prepare.mockImplementationOnce(async (...args) => {
+      const result = await original(...args);
+      if (action === 'disable') await driver.writeConfig(UID, PID, { enabled: false });
+      else {
+        const machine = await import('../../../src/main/features/machine_device_id');
+        const current = machine.getDeviceId();
+        const identity = vi.spyOn(machine, 'getDeviceId');
+        identity.mockReturnValue('other-installation');
+        await driver.writeConfig(UID, PID, { enabled: true });
+        identity.mockReturnValue(current);
+      }
+      return result;
+    });
+    expect((await runner.advance(UID, PID, task)).ok).toBe(false);
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_run', PID);
+    expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'todo' });
+    expect((await projectTasks.getTask(UID, PID, task.id))?.origin_cid).toBeUndefined();
+    await driver.writeConfig(UID, PID, { enabled: true });
+    expect((await runner.advance(UID, PID, task)).ok).toBe(true);
+    expect(groupChat.send).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { mode: 'manual', pid: PID, owned: true },
     { mode: 'manual', pid: PID, owned: false },
@@ -142,6 +341,7 @@ describe('project_driver_runner › runTaskNow', () => {
     // Both are the host's runs of a to-do: the turn learns its reply may have
     // no reader, while attribution stays an ordinary send.
     expect(sent.host_todo_run).toBe(true);
+    expect(sent.automatic_todo).toBe(mode === 'automatic' ? true : undefined);
     expect(sent).not.toHaveProperty('entry_point');
     expect((await projectTasks.getTask(UID, pid, created.task.id))?.status).toBe('progress');
   });
@@ -555,7 +755,7 @@ describe('project_driver_runner › runTaskNow', () => {
 
 describe('project_driver_runner › runTaskNow in the to-do\'s own conversation', () => {
   it('runs a to-do in the conversation it belongs to instead of starting a new one', async () => {
-    vi.mocked(chats.getConversation).mockResolvedValue({ conversation_id: 'c_origin', title: 'Novel', project_id: PID } as never);
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', title: 'Novel', project_id: PID } as never);
     const task = await seedTask({ originCid: 'c_origin' });
     const res = await runner.runTaskNow(UID, PID, task.id);
 
@@ -567,18 +767,50 @@ describe('project_driver_runner › runTaskNow in the to-do\'s own conversation'
     expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'progress', origin_cid: 'c_origin' });
   });
 
+  it('preserves a linked to-do on a temporary origin lookup failure and retries the same conversation', async () => {
+    const task = await seedTask({ originCid: 'c_origin' });
+    vi.mocked(chats.getBoundTaskConversation).mockRejectedValueOnce(Object.assign(new Error('temporary index read failed'), { code: 'EIO' }));
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
+
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: false, error: 'origin_unavailable' });
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(chats.deleteConversation).not.toHaveBeenCalled();
+    expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'todo', origin_cid: 'c_origin' });
+
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: true, cid: 'c_origin', reused: true });
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(groupChat.send).toHaveBeenCalledTimes(1);
+    expect(groupChat.send).toHaveBeenCalledWith(expect.objectContaining({ cid: 'c_origin' }));
+    expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'progress', origin_cid: 'c_origin' });
+  });
+
+  it('preserves the existing to-do and conversation when selecting Commander fails', async () => {
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
+    vi.mocked(groupChat.setFloor).mockResolvedValue({ ok: false, error: 'selection failed' } as never);
+    const task = await seedTask({ originCid: 'c_origin' });
+
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: false, error: 'owner_not_bound' });
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(chats.deleteConversation).not.toHaveBeenCalled();
+    expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ status: 'todo', origin_cid: 'c_origin' });
+
+    vi.mocked(groupChat.setFloor).mockResolvedValue({ ok: true } as never);
+    expect(await runner.runTaskNow(UID, PID, task.id)).toMatchObject({ ok: true, cid: 'c_origin', reused: true });
+  });
+
   it('starts a new conversation when the original one no longer exists', async () => {
     const task = await seedTask({ originCid: 'c_deleted' });
     const res = await runner.runTaskNow(UID, PID, task.id);
 
     expect(res).toMatchObject({ ok: true, cid: 'c_run', reused: false });
-    expect(chats.getConversation).toHaveBeenCalledWith(UID, 'c_deleted');
+    expect(chats.getBoundTaskConversation).toHaveBeenCalledWith(UID, 'c_deleted', PID);
     expect(chats.createConversation).toHaveBeenCalledTimes(1);
     expect(await projectTasks.getTask(UID, PID, task.id)).toMatchObject({ origin_cid: 'c_run' });
   });
 
   it('never deletes the original conversation when the send fails', async () => {
-    vi.mocked(chats.getConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
     vi.mocked(groupChat.send).mockResolvedValue({ ok: false, error: 'no_model' } as never);
     const task = await seedTask({ originCid: 'c_origin' });
     const res = await runner.runTaskNow(UID, PID, task.id);
@@ -596,7 +828,7 @@ describe('project_driver_runner › runTaskNow in the to-do\'s own conversation'
     // A conversation whose project filing failed, was undone, or that moved
     // into a project afterwards cannot reach this to-do with todo_tasks.
     const pid = scope === 'project' ? PID : '';
-    vi.mocked(chats.getConversation).mockResolvedValue({
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({
       conversation_id: 'c_origin', title: 'Novel', ...(originProject ? { project_id: originProject } : {}),
     } as never);
     const created = await projectTasks.createTask(UID, pid, { title: 'Ship the thing', created_by: 'user', origin_cid: 'c_origin' });
@@ -611,7 +843,7 @@ describe('project_driver_runner › runTaskNow in the to-do\'s own conversation'
   });
 
   it('runs a global to-do in its original conversation outside any project', async () => {
-    vi.mocked(chats.getConversation).mockResolvedValue({ conversation_id: 'c_origin', title: 'Novel' } as never);
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', title: 'Novel' } as never);
     const created = await projectTasks.createTask(UID, '', { title: 'Ship the thing', created_by: 'user', origin_cid: 'c_origin' });
     if (!created.ok) throw new Error('seed failed');
     const res = await runner.runTaskNow(UID, '', created.task.id);
@@ -622,7 +854,7 @@ describe('project_driver_runner › runTaskNow in the to-do\'s own conversation'
   });
 
   it('reports a busy original conversation instead of starting a second run', async () => {
-    vi.mocked(chats.getConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
     vi.mocked(groupChat.busIsQuiescent).mockImplementation((_uid: string, cid: string) => cid !== 'c_origin');
     const task = await seedTask({ originCid: 'c_origin' });
     const res = await runner.runTaskNow(UID, PID, task.id);
@@ -631,6 +863,38 @@ describe('project_driver_runner › runTaskNow in the to-do\'s own conversation'
     expect(groupChat.send).not.toHaveBeenCalled();
     expect(chats.createConversation).not.toHaveBeenCalled();
     expect((await projectTasks.getTask(UID, PID, task.id))?.status).toBe('todo');
+  });
+
+  it('keeps another to-do out of the same conversation until its pending start has finished preparing', async () => {
+    vi.mocked(chats.getBoundTaskConversation).mockResolvedValue({ conversation_id: 'c_origin', project_id: PID } as never);
+    const first = await seedTask({ title: 'Check the previous decision', originCid: 'c_origin', ownerId: 'a_owner' });
+    const second = await seedTask({ title: 'Write the next update', originCid: 'c_origin', ownerId: 'a_owner' });
+    let entered!: () => void;
+    let release!: () => void;
+    const preparing = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(groupChat.setFloor).mockImplementationOnce(async () => {
+      entered();
+      await gate;
+      return { ok: true } as never;
+    });
+    const firstStart = runner.runTaskNow(UID, PID, first.id);
+    await preparing;
+    try {
+      expect(await runner.runTaskNow(UID, PID, second.id)).toMatchObject({
+        ok: false, error: 'conversation_busy', cid: 'c_origin',
+      });
+      expect(groupChat.setFloor).toHaveBeenCalledOnce();
+      expect(groupChat.send).not.toHaveBeenCalled();
+      expect((await projectTasks.getTask(UID, PID, second.id))?.status).toBe('todo');
+    } finally {
+      release();
+      await firstStart;
+    }
+    expect(await firstStart).toMatchObject({ ok: true, cid: 'c_origin' });
+    expect(await runner.runTaskNow(UID, PID, second.id)).toMatchObject({ ok: true, cid: 'c_origin' });
+    expect(groupChat.send).toHaveBeenCalledTimes(2);
+    expect(chats.createConversation).not.toHaveBeenCalled();
   });
 });
 

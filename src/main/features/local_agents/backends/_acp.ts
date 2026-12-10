@@ -166,6 +166,12 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       const splitter = new LineSplitter();
       let modelSetTimer: NodeJS.Timeout | undefined;
       let promptSent = false;
+      let sessionReported = false;
+      const reportStartedSession = () => {
+        if (!def.resume || !promptSent || !sessionId || sessionReported) return;
+        sessionReported = true;
+        opts.onSessionStarted?.(sessionId);
+      };
       if (opts.signal.aborted) cancelAndReap();
       else opts.signal.addEventListener('abort', cancelAndReap, { once: true });
       const sendPrompt = (id: string) => {
@@ -420,6 +426,9 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           onSessionReady(requestedResumeId);
           return;
         }
+        if (env.method === 'session/update' && env.params?.sessionId === sessionId
+          && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']
+            .includes(env.params?.update?.sessionUpdate)) reportStartedSession();
         if (negotiate && env.method === 'session/update') {
           if (!promptSent || env.params?.sessionId !== sessionId) return;
           const update = env.params.update;
@@ -472,6 +481,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
             items: media.items,
           }),
           onPromptResult: r => {
+            if (r.ok) reportStartedSession();
             resultStatus = r.ok ? 'completed' : 'failed';
             if (r.ok && r.text) resultText = r.text;
             if (!r.ok) resultError = r.error;
@@ -522,8 +532,11 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       child.stderr.on('data', chunk => {
         if (exited) return;
         diagnostics.bytes('stderr');
-        if (negotiate) return;
+        // Negotiated adapters keep the same bounded terminal diagnostic as
+        // the legacy adapter, without exposing live stderr or interpreting it
+        // as a protocol or recovery signal.
         tail.push(chunk);
+        if (negotiate) return;
         stderrLines.push(chunk, stderrLine);
         // Preserve the existing error-hint interpretation on received chunks.
         for (const line of chunk.split(/\r?\n/)) {
@@ -564,7 +577,8 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
             type: 'done',
             status,
             durationMs: Date.now() - startedAt,
-            sessionId,
+            sessionId: (def.resume ? sessionReported : promptSent) ? sessionId : undefined,
+            ...(!promptSent ? { executionNotStarted: true } : {}),
             ...extra,
             ...(pendingText ? { output: pendingText.output() } : {}),
           });

@@ -4,6 +4,8 @@
 
 Short ads need a bed unless the user said otherwise: use a licensed track the user supplies. When no music can be had this turn, do not deliver a silent ad unless the user asked for none. Otherwise give it a short voice-over made with `generate_speech` instead (see Narration), using a configured speech service within the user's spending authority, and say in the reply that it has no music. Never synthesize music in code: it sounds like test tones. A recorded track must allow commercial use (CC0 or CC BY); name its source and license in your reply, and add it to `assets.json`.
 
+For ordinary non-ad music, including talking-head edits and explainers, start with a suitable licensed track already available. If the brief requires music and no suitable track is available, ask for a source or permission for a supported configured option. Keep attribution and verify the resulting mix.
+
 Put it on `tracks` with `"volume"` about 0.3, `"fade_out": 1`, and `"duck": true` when there is speech. It plays from 0s and stops at the end of the video. Keep the original recording.
 
 ## Narration

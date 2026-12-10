@@ -65,11 +65,17 @@ type TaskFile = { path: string; name: string; bytes: number; mtime: number; rela
 type OutputRoots = { workspace: string; appRoot: string | null };
 type SelectedFile = TaskFile & { published?: boolean };
 // Only archive consumes this selection. Absolute paths never enter the SDK response or durable receipt.
-const outputSelections = new WeakMap<TaskInspection, { files: SelectedFile[]; workspace: string; unavailableDelivery: boolean }>();
+const outputSelections = new WeakMap<TaskInspection, { files: SelectedFile[]; workspace: string; unavailableDelivery: boolean; retryableDeliveryError?: unknown }>();
 
 function unavailableSource(error: unknown): boolean {
     if (error instanceof AppError) return ['E_FILE', 'E_LIMIT'].includes(error.code);
-    return ['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES', 'EPERM', 'ELOOP'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+    return ['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+}
+function retryableFileError(error: unknown): boolean {
+    return ['EIO', 'EBUSY'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+}
+function optionalFileUnavailable(error: unknown): boolean {
+    return unavailableSource(error) || retryableFileError(error);
 }
 function relativeInside(root: string, file: string): string | undefined {
     const relative = path.relative(root, file);
@@ -88,34 +94,52 @@ async function declaredOutput(file: string, relative: string, roots: OutputRoots
     if (!st.isFile() || st.nlink !== 1 || st.size > MAX_TEXT_FILE_BYTES) throw new AppError('E_FILE');
     return { path: file, relative, name: path.basename(file), bytes: st.size, mtime: st.mtimeMs };
 }
-/** General inventory for filling a receipt and resolving live outputs. */
-async function allOutputs(uid: string, cid: string): Promise<OutputRoots & { files: TaskFile[] }> {
-    const { listConversationOutputs } = await import('../conversation_outputs');
-    const result = await listConversationOutputs(uid, cid);
-    const files: TaskFile[] = result.items.filter(item => item.path && item.origin === 'workspace').map(v => ({ path: v.path!, name: v.name, bytes: v.bytes, mtime: v.mtime, relative: v.relPath }));
+async function outputRoots(uid: string, cid: string): Promise<OutputRoots> {
     const appRoot = appConversationRoot(uid, cid);
+    return { appRoot, workspace: appRoot ? path.join(appRoot, 'workspace')
+        : (await (await import('../group_chat/conv_workspace')).resolveConversationWorkspace(uid, cid)).directory };
+}
+/** General inventory for filling a receipt and resolving live outputs. */
+async function allOutputs(uid: string, cid: string, roots?: OutputRoots): Promise<OutputRoots & { files: TaskFile[] }> {
+    roots ??= await outputRoots(uid, cid);
+    const { appRoot } = roots;
+    const { listConversationOutputs } = await import('../conversation_outputs');
+    const files: TaskFile[] = [];
+    try {
+        const result = await listConversationOutputs(uid, cid, undefined, { includeArtifactSummaries: false });
+        files.push(...result.items.filter(item => item.path && item.origin === 'workspace').map(v => ({ path: v.path!, name: v.name, bytes: v.bytes, mtime: v.mtime, relative: v.relPath })));
+    } catch (error) {
+        if (!optionalFileUnavailable(error)) throw error;
+    }
     if (appRoot) {
         const artifactRoot = path.join(appRoot, 'artifacts');
-        let artifacts = 0;
+        let artifacts = 0, directories = 0;
         const walk = async (dir: string, depth: number) => {
-            if (depth > MAX_ARTIFACT_DEPTH) throw new AppError('E_LIMIT');
-            for (const entry of await fs.readdir(dir, { withFileTypes: true }).catch(e => { if (e.code === 'ENOENT') return []; throw e; })) {
+            if (depth > MAX_ARTIFACT_DEPTH || artifacts >= MAX_ARTIFACT_FILES || directories >= MAX_ARTIFACT_FILES + 1) return;
+            directories++;
+            let entries: import('node:fs').Dirent[];
+            try { await guard(dir, appRoot); entries = await fs.readdir(dir, { withFileTypes: true }); }
+            catch (error) { if (!optionalFileUnavailable(error)) throw error; return; }
+            for (const entry of entries) {
                 if (artifacts >= MAX_ARTIFACT_FILES) return;
                 if (entry.name === '__orkas-meta.json') continue;
                 const file = path.join(dir, entry.name);
-                await guard(file, appRoot);
-                if (entry.isDirectory()) await walk(file, depth + 1);
-                else {
-                    if (!entry.isFile()) throw new AppError('E_LIMIT');
-                    const st = await fs.lstat(file);
-                    artifacts++;
-                    files.push({ path: file, name: entry.name, bytes: st.size, mtime: st.mtimeMs, relative: 'artifacts/' + path.relative(artifactRoot, file).split(path.sep).join('/') });
-                }
+                try {
+                    if (entry.isDirectory()) await walk(file, depth + 1);
+                    else {
+                        artifacts++;
+                        if (!entry.isFile()) continue;
+                        await guard(file, appRoot);
+                        const st = await fs.lstat(file);
+                        if (!st.isFile() || st.nlink !== 1) continue;
+                        files.push({ path: file, name: entry.name, bytes: st.size, mtime: st.mtimeMs, relative: 'artifacts/' + path.relative(artifactRoot, file).split(path.sep).join('/') });
+                    }
+                } catch (error) { if (!optionalFileUnavailable(error)) throw error; }
             }
         };
         await walk(artifactRoot, 0);
     }
-    return { files, workspace: result.root, appRoot };
+    return { ...roots, files };
 }
 /** The files a receipt carries. A run that leaves more, such as VideoStudio
  *  frames and test renders, keeps the files its reply delivered, then the
@@ -127,28 +151,34 @@ function receiptFiles(files: TaskFile[], delivered: readonly string[] | undefine
     // An unpublished intermediate that cannot be read by the output API must
     // not prevent archival of the reply and its explicitly delivered files.
     const candidates = files.filter(file => file.bytes <= MAX_TEXT_FILE_BYTES || isDelivered(file));
-    if (candidates.length <= MAX_RECEIPT_FILES) return candidates;
-    const others = candidates.filter(file => !isDelivered(file)).sort((a, b) => b.mtime - a.mtime);
+    const others = candidates.filter(file => !isDelivered(file));
+    if (candidates.length > MAX_RECEIPT_FILES) others.sort((a, b) => b.mtime - a.mtime);
     return [...candidates.filter(isDelivered), ...others].slice(0, MAX_RECEIPT_FILES);
 }
 async function selectOutputs(uid: string, cid: string, delivered: readonly string[] | undefined) {
-    const inventory = await allOutputs(uid, cid);
-    const scanned = new Set(inventory.files.map(file => file.path));
+    const roots = await outputRoots(uid, cid);
+    const files: TaskFile[] = [];
     let unavailableDelivery = false;
-    // Resolve exact declarations that the general scans could not see.
+    let retryableDeliveryError: unknown;
+    // Exact declared deliveries do not depend on the optional inventory.
     const declarations = new Set(delivered?.slice(0, MAX_RECEIPT_FILES).filter(file => path.isAbsolute(file)).map(file => path.resolve(file)));
     for (const file of declarations) {
-        if (scanned.has(file)) continue;
-        const relative = declaredOutputRelative(file, inventory);
-        if (!relative) continue;
-        try { inventory.files.push(await declaredOutput(file, relative, inventory)); }
+        const relative = declaredOutputRelative(file, roots);
+        if (!relative) {
+            if (roots.appRoot && path.basename(file) !== '__orkas-meta.json' && relativeInside(path.join(roots.appRoot, 'artifacts'), file)) unavailableDelivery = true;
+            continue;
+        }
+        try { files.push(await declaredOutput(file, relative, roots)); }
         catch (error) {
-            if (!unavailableSource(error)) throw error;
-            unavailableDelivery = true;
+            if (retryableFileError(error)) retryableDeliveryError ??= error;
+            else if (unavailableSource(error)) unavailableDelivery = true;
+            else throw error;
         }
     }
+    const inventory = await allOutputs(uid, cid, roots);
+    files.push(...inventory.files.filter(file => !declarations.has(file.path)));
     const { markPublishedOutputs } = await import('./task-output');
-    return { workspace: inventory.workspace, unavailableDelivery, files: markPublishedOutputs(receiptFiles(inventory.files, delivered), delivered) };
+    return { workspace: roots.workspace, unavailableDelivery, retryableDeliveryError, files: markPublishedOutputs(receiptFiles(files, delivered), delivered) };
 }
 async function pendingMedia(uid: string, cid: string): Promise<boolean> {
     const root = appConversationRoot(uid, cid);
@@ -300,14 +330,16 @@ export const taskService = new AppTaskService({
         const root = await ownedRoot(uid, cid);
         const selection = outputSelections.get(result);
         if (!selection && result.files.length) throw new AppError('E_FILE');
+        if (selection?.retryableDeliveryError) throw selection.retryableDeliveryError;
         let unavailableDelivery = selection?.unavailableDelivery ?? false;
         const archived: TaskInspection['files'] = [];
+        let skippedWrite: unknown;
         for (const file of selection?.files ?? []) {
             if (uid !== getActiveUserId()) throw new AppError('E_CLOSED');
             let bytes: Buffer;
             try { bytes = await regularFile(file.path, root || selection!.workspace, file); }
             catch (error) {
-                if (!unavailableSource(error)) throw error;
+                if (!unavailableSource(error) && (file.published || !retryableFileError(error))) throw error;
                 if (file.published) unavailableDelivery = true;
                 continue;
             }
@@ -316,8 +348,18 @@ export const taskService = new AppTaskService({
                 : `${id.slice(0, 16)}-${version.slice(0, 16)}${path.extname(file.name).slice(0, 16)}`;
             const appPath = `results/${hash(requestId)}/${relative}`;
             const destination = path.join(webAppSandboxRoot(uid, scope.key, 'cloud'), 'files', ...appPath.split('/'));
-            await guard(destination, userCloudRoot(uid));
-            await writeBytesAtomic(destination, bytes, { shouldCommit: () => getActiveUserId() === uid });
+            try {
+                await guard(destination, userCloudRoot(uid));
+                await writeBytesAtomic(destination, bytes, { shouldCommit: () => getActiveUserId() === uid });
+            } catch (error) {
+                // An explicit delivery must remain recoverable on storage failure.
+                // Unannounced files are best effort unless needed to satisfy the
+                // requested delivery kind (checked below against saved bytes).
+                if (file.published || (!optionalFileUnavailable(error) && !['ENOSPC', 'EDQUOT', 'EROFS', 'EEXIST'].includes((error as NodeJS.ErrnoException)?.code ?? ''))) throw error;
+                if (deliverable && bytes.length && (await import('./task-output')).matchesAppDeliverableExtension(file.name, deliverable)) skippedWrite ??= error;
+                continue;
+            }
+            if (uid !== getActiveUserId()) throw new AppError('E_CLOSED');
             const published = file.published;
             archived.push({ id, version, name: file.name, bytes: bytes.length, path: appPath, ...(published !== undefined ? { published } : {}) });
         }
@@ -327,7 +369,7 @@ export const taskService = new AppTaskService({
             result.error = { code: 'E_OUTPUT_SAVE_FAILED' };
         }
         if (result.status === 'completed' && deliverable && (deliverable !== 'text' || output?.format)) {
-            const { isAppDeliverable, isAppTextDeliverable, AppOutputUnverifiedError } = await import('./task-output');
+            const { isAppDeliverable, isAppTextDeliverable, AppOutputUnverifiedError, matchesAppDeliverableExtension } = await import('./task-output');
             const validation = AbortSignal.timeout(30000);
             // Aspect, format and duration are creative preferences, never completion gates.
             let found = deliverable === 'text' && isAppTextDeliverable(result.text);
@@ -348,10 +390,17 @@ export const taskService = new AppTaskService({
             }
             for (const file of archived) {
                 if (found || validation.aborted) break;
+                if (!matchesAppDeliverableExtension(file.name, deliverable)) continue;
                 try {
                     if (await isAppDeliverable(path.join(webAppSandboxRoot(uid, scope.key, 'cloud'), 'files', ...file.path!.split('/')), deliverable, validation)) { found = true; break; }
-                } catch (error) { if (!(error instanceof AppOutputUnverifiedError)) throw error; unverified = true; }
+                } catch (error) {
+                    if (!(error instanceof AppOutputUnverifiedError) && (file.published || !optionalFileUnavailable(error))) throw error;
+                    unverified = true;
+                }
             }
+            // If a skipped destination could contain the only matching output,
+            // keep the source and retry storage instead of finalizing a failure.
+            if (!found && skippedWrite) throw skippedWrite;
             if (!found) { result.status = 'failed'; result.error = { code: validation.aborted || unverified ? 'E_OUTPUT_UNVERIFIED' : 'E_OUTPUT_MISSING' }; }
         }
         // Interaction payloads and forms are execution context, not receipts.

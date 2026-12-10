@@ -44,6 +44,7 @@ afterEach(() => {
     else process.env[key] = previous[key];
   }
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -74,5 +75,59 @@ describe('speech.capabilities pace', () => {
     const all = await capabilities({});
     expect(all).toMatchObject({ ok: true });
     expect(all).not.toHaveProperty('pace');
+  });
+});
+
+describe('measured pace across equivalent speech selections', () => {
+  const cases = [
+    { language: 'zh-CN', alias: 'zh_CN', text: '今天介绍轻松工作', measured: 2.6, repeat: false, fits: false },
+    { language: 'en-US', alias: 'en_US', text: 'A clear update for everyone', measured: 2.6, repeat: false, fits: false },
+    { language: 'ja-JP', alias: 'ja_jp', text: 'きょうのごあんない', measured: 2.6, repeat: false, fits: false },
+    { language: 'zh-CN', alias: 'zh_CN', text: '今天介绍轻松工作', measured: 1.05, repeat: true, fits: true },
+  ];
+  it.each(cases)('uses the same calibration for $language (fits: $fits)', async ({ language, alias, text, measured, repeat, fits }) => {
+    process.env.ORKAS_TTS_VOICE = 'fixture-voice';
+    const { listTtsCapabilities } = await import('../../../../src/main/features/tts_capabilities');
+    const { wrapPcm16MonoWav } = await import('../../../../src/main/features/tts');
+    const { createGenerateSpeechTool } = await import('../../../../src/main/model/core-agent/generate-speech-tool');
+    const wav = wrapPcm16MonoWav(Buffer.alloc(Math.round(measured * 24000) * 2));
+    const fetch = vi.fn(async () => new Response(new Uint8Array(wav), { headers: { 'Content-Type': 'audio/wav' } }));
+    vi.stubGlobal('fetch', fetch);
+
+    const [route] = await listTtsCapabilities();
+    const tool = createGenerateSpeechTool({ userId: UID });
+    const ctx = { workingDir: workspace, state: {} } as any;
+    const explicit = { route_ref: route.routeRef, voice_ref: route.defaultVoiceRef, language };
+    const equivalent = { voice: 'fixture-voice', language: alias };
+    const opening = await tool.execute({ ...explicit, text, output_path: 'opening.wav', target_duration: 2.6 }, ctx);
+    expect(opening.isError).toBeFalsy();
+    expect(opening.content).toContain(`measured_duration_sec: ${measured.toFixed(2)}`);
+
+    const nextText = repeat ? `${text} ${text}` : text;
+    const check = { action: 'preflight', lines: [{ text: nextText, target_duration: 2.2 }] };
+    const checked = JSON.parse((await tool.execute({ ...check, ...explicit }, ctx)).content as string);
+    expect(checked).toMatchObject({ ok: fits, calibrated: true, synthesis_sent: false });
+    if (!fits) expect(checked.lines).toMatchObject([{ estimated_sec: 2.6, over_by_sec: 0.4 }]);
+    const aliasCheck = JSON.parse((await tool.execute({ ...check, ...equivalent }, ctx)).content as string);
+    expect(aliasCheck).toEqual(checked);
+    if (language === 'en-US') {
+      const otherLocale = JSON.parse((await tool.execute({ ...check, ...equivalent, language: 'en-GB' }, ctx)).content as string);
+      expect(otherLocale).toMatchObject({ ok: true, calibrated: false, synthesis_sent: false });
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    for (const [index, settings] of [explicit, equivalent].entries()) {
+      const generated = await tool.execute({ ...settings, text: nextText, output_path: `next-${index}.wav`, target_duration: 2.2 }, ctx);
+      expect(!!generated.isError).toBe(!fits);
+      if (!fits) {
+        expect(generated.content).toContain('2.6s for a 2.2s target (0.4s over)');
+        expect(generated.content).toContain('No speech request was sent and no credits were consumed.');
+      }
+    }
+    expect(fetch).toHaveBeenCalledTimes(fits ? 3 : 1);
+
+    process.env.ORKAS_TTS_MODEL = 'replacement-model';
+    const otherModel = JSON.parse((await tool.execute({ ...check, ...equivalent }, ctx)).content as string);
+    expect(otherModel).toMatchObject({ ok: !fits, calibrated: false, synthesis_sent: false });
   });
 });

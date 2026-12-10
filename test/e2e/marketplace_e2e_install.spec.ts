@@ -146,3 +146,64 @@ test.describe('Marketplace install lifecycle', () => {
     await marketplaceOrkas.acknowledgeInvokeFailures('quality.readSkillReport', 1);
   });
 });
+
+test('keeps an open-source category search pending until its remote results arrive', async ({ marketplaceOrkas }, testInfo) => {
+  const app = marketplaceOrkas;
+  const page = app.page!;
+  await app.electronApp!.evaluate(({ ipcMain }) => {
+    const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+    if (typeof original !== 'function') throw new Error('Marketplace fixture requires the desktop IPC handler');
+    const categories = [{ code: 'office', name_en: 'Office', name_zh: '办公' }];
+    const project = (id: string, name: string) => ({ id, name, category: 'office', repo: 'example/reports' });
+    const initial = { ok: true, source: 'server', list: [project('initial-reports', 'Initial Reports')], categories };
+    const filtered = { ok: true, source: 'server', list: [project('filtered-reports', 'Filtered Reports')], categories };
+    const state = {
+      received: 0,
+      release: null as null | (() => void),
+      restore() {
+        ipcMain.removeHandler('orkas.invoke');
+        ipcMain.handle('orkas.invoke', original);
+      },
+    };
+    (globalThis as any).__ossFilterFixture = state;
+    ipcMain.removeHandler('orkas.invoke');
+    ipcMain.handle('orkas.invoke', (event, request) => {
+      if (request?.channel !== 'marketplace.listProjects') return original(event, request);
+      const payload = request.payload || {};
+      if (payload.local_only) return { ok: true, source: 'bundled', list: [], categories };
+      if (payload.category !== 'office' || payload.q !== 'reports') return initial;
+      state.received++;
+      return new Promise(resolve => { state.release = () => resolve(filtered); });
+    });
+  });
+  try {
+    await openSidebarEntry(page, '#agents-btn');
+    await page.locator('#agents-more-btn').click();
+    await page.locator('[data-mp-tab="oss"]').click();
+    const panel = page.locator('#panel-marketplace');
+    const body = panel.locator('[data-mp-body]');
+    await expect(body.getByText('Initial Reports', { exact: true })).toBeVisible();
+    const search = panel.locator('[data-mp-search]');
+    await search.fill('reports');
+    await search.press('Enter');
+    await expect(panel.locator('[data-mp-search-btn]')).toBeEnabled();
+    await expect(body.getByText('Initial Reports', { exact: true })).toBeVisible();
+    await body.locator('[data-oss-cat="office"]').click();
+    await expect.poll(() => app.electronApp!.evaluate(() => (globalThis as any).__ossFilterFixture.received)).toBe(1);
+    await expect(body.locator('.marketplace-detail-loading')).toBeVisible();
+    await expect(body.locator('.empty')).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath('open-source-filter-pending.png') });
+    await app.electronApp!.evaluate(() => (globalThis as any).__ossFilterFixture.release());
+    await expect(body.getByText('Filtered Reports', { exact: true })).toBeVisible();
+    await expect(body.locator('[data-oss-cat="office"]')).toHaveClass(/\bis-active\b/);
+    await expect(body.locator('.marketplace-detail-loading')).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath('open-source-filter-results.png') });
+  } finally {
+    await app.electronApp!.evaluate(() => {
+      const state = (globalThis as any).__ossFilterFixture;
+      state.release?.();
+      state.restore();
+      delete (globalThis as any).__ossFilterFixture;
+    });
+  }
+});
