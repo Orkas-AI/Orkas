@@ -622,7 +622,10 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
 
     // Keep one native gesture pressed across a refresh, all the way to the persisted reorder.
     const dragHandle = row('queued second revision.').locator('.chat-queue-drag');
-    await dragHandle.scrollIntoViewIfNeeded();
+    // Runtime repaint can replace the row while the fixture scrolls it into view.
+    await expect(async () => {
+      await dragHandle.scrollIntoViewIfNeeded({ timeout: 1000 });
+    }).toPass({ timeout: 5000 });
     const expectedTask = await row('queued second revision.').getAttribute('data-task-id');
     const geometry: { bounds: Awaited<ReturnType<typeof dragHandle.boundingBox>> } = { bounds: null };
     await expect.poll(async () => {

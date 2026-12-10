@@ -1594,3 +1594,77 @@ for (const scope of ['global', 'project'] as const) {
     await expect(page.locator(`#todos-content .project-todo-item[data-tid="${taskId}"]`)).toContainText('Authorized revised requirement');
   });
 }
+
+test('keeps the to-do Agent label clear of the remove action on both boards', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const agentName = 'ReleaseReviewAnalyst';
+  const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+    name: agentName, description: 'Review progress', category: 'general',
+  });
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+    name: 'Release checklist',
+  });
+  const pid = project.project_id;
+  await orkas.invoke('projects.bindings.add', { projectId: pid, kind: 'agent', id: agent.agent_id });
+  const { task } = await orkas.invoke<{ task: { id: string } }>('projects.tasks.create', {
+    projectId: pid, content: 'Confirm release ownership', owner_agent_id: agent.agent_id,
+  });
+
+  for (const [scope, lang, width, height] of [
+    ['account', 'en', 1440, 900],
+    ['project', 'zh', 1024, 650],
+    ['project', 'ar', 1024, 650],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(locale => (window as any).setLang(locale), lang);
+    if (lang === 'ar') await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+    if (scope === 'account') {
+      await openSidebarEntry(page, '#todos-btn');
+      await page.locator(`#todos-content .todo-scope-chip[data-pid="${pid}"]`).click();
+    } else {
+      await page.evaluate(async id => (window as any).setView('project', id), pid);
+      await page.locator('[data-project-tab="todo"]').click();
+    }
+    const host = scope === 'account' ? '#todos-content' : '#project-todo-list';
+    const card = page.locator(`${host} [data-tid="${task.id}"]`);
+    const chip = card.locator('.project-todo-assignee');
+    const label = chip.locator('.project-todo-assign-name');
+    const clear = chip.locator('[data-action="todo-unassign"]');
+    await expect(label).toHaveText(agentName);
+    const assign = chip.locator('[data-action="todo-assign"]');
+    await expect(assign).toHaveAttribute('aria-label', new RegExp(agentName));
+    await expect(assign).toHaveAttribute('title', new RegExp(agentName));
+    await chip.hover();
+    await expect(clear).toHaveCSS('opacity', '1');
+    await clear.focus();
+    await expect(clear).toBeFocused();
+    const layout = await chip.evaluate(element => {
+      const name = element.querySelector<HTMLElement>('.project-todo-assign-name')!;
+      const icon = element.querySelector('.project-todo-agent-icon')!.getBoundingClientRect();
+      const remove = element.querySelector('[data-action="todo-unassign"]')!.getBoundingClientRect();
+      const label = name.getBoundingClientRect();
+      const ltr = getComputedStyle(name).direction === 'ltr';
+      return {
+        clipped: name.scrollWidth > name.clientWidth + 1,
+        overlaps: ltr ? label.right > remove.left + 1 : label.left < remove.right - 1,
+        gap: ltr ? label.left - icon.right : icon.left - label.right,
+        visibleLabelWidth: name.clientWidth,
+      };
+    });
+    await card.screenshot({ path: testInfo.outputPath(`todo-assignee-${scope}-${lang}.png`) });
+    expect(layout.overlaps).toBe(false);
+    // Narrow project cards may ellipsize; the complete name stays available on the control.
+    if (width >= 1440) expect(layout.clipped).toBe(false);
+    expect(layout.visibleLabelWidth).toBeGreaterThan(24);
+    expect(layout.gap).toBeGreaterThanOrEqual(0);
+    expect(layout.gap).toBeLessThanOrEqual(8);
+    if (lang === 'ar') {
+      await clear.press('Enter');
+      await expect(chip).not.toHaveClass(/is-assigned/);
+      const { tasks } = await orkas.invoke<{ tasks: Array<{ id: string; owner_agent_id?: string }> }>(
+        'projects.tasks.list', { projectId: pid },
+      );
+      expect(tasks.find(item => item.id === task.id)?.owner_agent_id).toBeFalsy();
+    }
+  }
+});

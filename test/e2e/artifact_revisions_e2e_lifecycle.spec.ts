@@ -4,14 +4,15 @@ import { openSidebarEntry, expect, test } from './fixtures/orkas';
 declare const currentCid: string;
 
 
-test('keeps an active chat app playable when its reply is reordered', async ({ orkas }) => {
-  const page = orkas.page;
+test('keeps an active chat app playable when its reply is reordered', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
   const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
     'conversations.create', { title: 'Play while chat updates' },
   );
   const cid = conversation.conversation_id;
+  const uid = await page.evaluate<string>('currentUserId');
   const artifact = await orkas.electronApp!.evaluate(async (_electron, input) =>
-    (process as any).mainModule.require(input.module).createArtifact('account-e2e', input.cid, 'commander', {
+    (process as any).mainModule.require(input.module).createArtifact(input.uid, input.cid, 'commander', {
       title: 'Score game', files: [
         { path: 'index.html', content: `<!doctype html>
           <button type="button" id="score-point" disabled>Score a point</button><output id="score">0</output>
@@ -22,13 +23,14 @@ test('keeps an active chat app playable when its reply is reordered', async ({ o
               document.querySelector('#score').textContent = String(++score);
             };
             scorePointButton.disabled = false;
+            window.parent.postMessage({ __orkasArtifact: true, type: 'resize', height: 100 }, '*');
           </script>` },
         { path: 'orkas-app.json', content: JSON.stringify({ sdkVersion: 1, capabilities: [] }) },
       ],
-    }), { module: path.resolve('src/main/features/chat_artifacts.ts'), cid });
+    }), { module: path.resolve('src/main/features/chat_artifacts.ts'), uid, cid });
   expect(artifact.ok).toBe(true);
 
-  const transcript = path.join(orkas.workspaceRoot, 'account-e2e', 'cloud', 'chats', `${cid}.jsonl`);
+  const transcript = path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', `${cid}.jsonl`);
   const messages = [
     { id: 'game-reply', from: 'commander', to: ['user'], ts: new Date(1000).toISOString(), text: 'Play in this reply.',
       artifacts: [{ id: artifact.artifactId, title: 'Score game', agent_id: 'commander', revision: 1 }] },
@@ -73,6 +75,7 @@ test('keeps an active chat app playable when its reply is reordered', async ({ o
   await expect(score).toHaveText('2');
   await scorePoint();
   await expect(score).toHaveText('3');
+  await history.locator('.chat-artifact-card').screenshot({ path: testInfo.outputPath('active-app-after-reorder.png') });
 });
 
 test('a program reads an edit source and delivers one working application that survives reopening', async ({ modelOrkas: orkas }, info) => {

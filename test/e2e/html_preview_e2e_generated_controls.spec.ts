@@ -6,6 +6,29 @@ import { test } from './fixtures/web-app-eval';
 import { expect } from './fixtures/orkas';
 import type { HtmlPreviewDesignEvidence } from '../../src/main/features/html_preview';
 
+for (const visibleFocus of [true, false]) {
+  test(`checks a transparent radio through its associated label focus indicator (${visibleFocus})`, async ({ sdkOrkas: orkas }) => {
+    const style = visibleFocus ? 'input:focus-visible + label' : 'label';
+    const entry = orkas.createWorkspaceFile('native-choice-focus/index.html', `<!doctype html>
+      <style>input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}
+        .choice{position:relative;width:12rem;margin:1rem}.choice label{display:block;padding:1rem}
+        ${style}{outline:3px solid #082645}button:focus-visible{outline:2px solid #082645}</style>
+      <div class="choice"><input type="radio" name="room" id="cedar"><label for="cedar">Cedar room</label></div>
+      <button type="button">Continue</button>`);
+    const result = await orkas.electronApp!.evaluate(async (_, args) => {
+      const owner = (process as any).mainModule.require(args.modulePath);
+      return (await owner.renderInteractiveHtmlSmoke(args.entry)).evidence.interactions.keyboard;
+    }, { entry, modulePath: path.resolve(__dirname, '../../src/main/features/html_preview.ts') });
+    if (visibleFocus) {
+      expect(result.sequence).toEqual(['Cedar room', 'Continue']);
+      expect(result.visibleFocusIndicators).toBe(2);
+      expect(result.failures).toEqual([]);
+    } else {
+      expect(result.failures).toContain('Tab reached a non-visible control: room');
+    }
+  });
+}
+
 for (const broken of [false, true]) {
   test(`audits fragment links by exact element ID when the targets are ${broken ? 'broken' : 'valid'}`, async ({ sdkOrkas: orkas }) => {
     const entry = orkas.createWorkspaceFile('fragment-audit/index.html', `<!doctype html>
@@ -65,29 +88,6 @@ for (const [variant, submitStyle, indicators] of [
     expect(focusWarnings).toEqual(indicators === 1
       ? ['Tab reached Send form without an observed visible focus indicator'] : []);
     expect(evidence.ok).toBe(true);
-  });
-}
-
-for (const visibleFocus of [true, false]) {
-  test(`checks a transparent radio through its associated label focus indicator (${visibleFocus})`, async ({ sdkOrkas: orkas }) => {
-    const style = visibleFocus ? 'input:focus-visible + label' : 'label';
-    const entry = orkas.createWorkspaceFile('native-choice-focus/index.html', `<!doctype html>
-      <style>input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}
-        .choice{position:relative;width:12rem;margin:1rem}.choice label{display:block;padding:1rem}
-        ${style}{outline:3px solid #082645}button:focus-visible{outline:2px solid #082645}</style>
-      <div class="choice"><input type="radio" name="room" id="cedar"><label for="cedar">Cedar room</label></div>
-      <button type="button">Continue</button>`);
-    const result = await orkas.electronApp!.evaluate(async (_, args) => {
-      const owner = (process as any).mainModule.require(args.modulePath);
-      return (await owner.renderInteractiveHtmlSmoke(args.entry)).evidence.interactions.keyboard;
-    }, { entry, modulePath: path.resolve(__dirname, '../../src/main/features/html_preview.ts') });
-    if (visibleFocus) {
-      expect(result.sequence).toEqual(['Cedar room', 'Continue']);
-      expect(result.visibleFocusIndicators).toBe(2);
-      expect(result.failures).toEqual([]);
-    } else {
-      expect(result.failures).toContain('Tab reached a non-visible control: room');
-    }
   });
 }
 

@@ -24,9 +24,9 @@ import * as path from 'node:path';
 
 import {
   userAgentsDir, userSkillsDir, userAgentChatDir, userSessionFile,
-  agentDir, agentDefinitionFile, agentRuntimeStatsFile,
+  agentDir, agentDefinitionFile, agentRuntimeStatsFile, packagedBuiltinMarketplaceAgentsDir,
   userMarketplaceAgentsDir, userMarketplaceAgentDir, userMarketplaceSkillsDir,
-  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile, packagedBuiltinMarketplaceAgentsDir,
+  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile,
 } from '../paths';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
 import { evictSession } from '../model/core-agent/session-store';

@@ -1238,7 +1238,7 @@ async function _mpLoadOss(opts = {}) {
   }
   const myGen = (state._ossLoadGen || 0) + 1;
   state._ossLoadGen = myGen;
-  state.ossLoading = true;
+  state.ossLoading = !state.ossProjects.length || state.ossLoadKey !== loadKey;
   state.ossLoadFailed = false;
   state.ossSearchBusy = !!opts.searchBusy;
   if (state.tab === 'oss') _mpRender();

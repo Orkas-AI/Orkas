@@ -2794,7 +2794,7 @@ describe('group_chat bus integration › failure taxonomy', () => {
     expect(hostErrorLog).not.toHaveBeenCalled();
   }, 10_000);
 
-  it.each(['', '\n'])('records post-tool terminal text %j as an empty-answer failure and recovers on user retry', async (terminalText) => {
+  it.each(['', '\n \t'])('records post-tool terminal text %j as an empty-answer failure and recovers on user retry', async (terminalText) => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');

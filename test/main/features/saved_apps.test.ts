@@ -181,6 +181,39 @@ describe('saved_apps › saveFromArtifact', () => {
     expect.soft(await save()).toMatchObject({ok:true,id:saved.id});
   });
 
+  it('rejects an implicit save from a missing legacy edit target and resumes when it returns', async () => {
+    const { savedApps, chatArtifacts } = await mods();
+    const original = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Original plan'));
+    if (!original.ok) throw new Error(original.error);
+    const edit = await savedApps.openForEditing(UID, original.id);
+    if (!edit.ok) throw new Error(edit.error);
+    const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+    const draft = await chatArtifacts.createArtifact(UID, cid, 'helper', {
+      title: 'Updated plan', files: [{ path: 'index.html', content: '<h1>Updated plan</h1>' }],
+    });
+    if (!draft.ok) throw new Error(draft.error);
+    const contextPath = path.join(tmpDir, UID, 'local', 'app-edits', cid, 'context.json');
+    const { appType, ...legacy } = JSON.parse(fs.readFileSync(contextPath, 'utf8'));
+    expect(appType).toBe('local');
+    fs.writeFileSync(contextPath, JSON.stringify(legacy));
+    const originalDir = path.join(APPS_ROOT(), original.id);
+    const parkedDir = path.join(tmpDir, 'temporarily-unavailable-app');
+    const source = { artifactId: draft.artifactId };
+    const save = () => savedApps.saveFromArtifact(UID, cid, draft.artifactId, 'auto');
+
+    fs.renameSync(originalDir, parkedDir);
+    try {
+      expect(await savedApps.getSaveTargetForDisplay(UID, cid, source)).toBeNull();
+      expect.soft(await save()).toEqual({ ok: false, error: 'app_edit_target_missing' });
+      expect.soft(savedApps.listSavedApps(UID)).toEqual([]);
+      expect(fs.readFileSync(path.join(parkedDir, 'index.html'), 'utf8')).toContain('Original plan');
+    } finally { fs.renameSync(parkedDir, originalDir); }
+
+    expect(await save()).toMatchObject({ ok: true, id: original.id });
+    expect(savedApps.listSavedApps(UID).map(app => app.id)).toEqual([original.id]);
+    expect(fs.readFileSync(path.join(originalDir, 'index.html'), 'utf8')).toContain('Updated plan');
+  });
+
   it('preserves the editing destination after a short context refresh write and recovers the next update', async () => {
     const { savedApps, chatArtifacts } = await mods();
     const saved = await savedApps.saveFromArtifact(UID, CID, await makeArtifact('Original'));

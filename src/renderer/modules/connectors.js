@@ -1230,11 +1230,12 @@ function _renderCatalogCard(entry, instance, previousCard) {
   const installError = _localCliInstallErrors.get(e.id) || null;
   const launchAttempt = _oauthLaunchAttempts.get(e.id) || null;
   // Persisted/listed status can survive a restart; it is not proof of an active user attempt.
-  const isConnecting = _connectorsState.connecting.has(e.id) || _oauthCallbackAttempts.has(e.id);
+  // Only the current launch, matched authorization callback, or explicit retry owns busy feedback.
+  const isConnecting = (_connectorsState.connecting && _connectorsState.connecting.has(e.id))
+    || _oauthCallbackAttempts.has(e.id);
   const stale = instance?.status?.kind === 'degraded' && instance.status.message
     ? _formatLastVerified(instance.status.last_verified_at) : '';
-  // An unchanged card keeps its hover, keyboard focus and menu. Include the full records
-  // because the card's action handlers also capture setup and connection data.
+  // The action handlers capture the catalog and instance records as well as the displayed state.
   const lang = typeof getLang === 'function' ? getLang() : 'en';
   const renderKey = JSON.stringify([lang, e, instance, installPhase, installError, launchAttempt?.throttled, isConnecting, stale]);
   if (previousCard && _connectorCardRenderKeys.get(previousCard) === renderKey) return previousCard;
@@ -1481,6 +1482,7 @@ function _openCardMenu(anchorBtn, entry, instance) {
   document.addEventListener('mousedown', onOutside, true);
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('scroll', close, true);
+  _closeConnectorCardMenu = close;
 
   pop.querySelectorAll('[data-act]').forEach((item) => {
     item.addEventListener('click', () => {

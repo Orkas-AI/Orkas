@@ -494,7 +494,7 @@ describe('renderer task board › agent groups and queued drag order', () => {
     )))).toBeNull();
   });
 
-  it('keeps the pressed drag row through a refresh and paints the latest tasks after release', () => {
+  it.each(['pointerup', 'pointercancel'])('keeps a pressed drag row through a refresh and paints after %s', (releaseEvent) => {
     const { context, list, board } = boardHarness();
     const listEvents = new Map<string, (event: unknown) => void>();
     const documentEvents = new Map<string, (event: unknown) => void>();
@@ -513,7 +513,9 @@ describe('renderer task board › agent groups and queued drag order', () => {
     expect(list.innerHTML).toContain('First title');
     expect(list.innerHTML).not.toContain('Updated title');
 
-    documentEvents.get('pointerup')?.({ pointerId: 1 });
+    documentEvents.get(releaseEvent)?.({ pointerId: 2 });
+    expect(list.innerHTML).not.toContain('Updated title');
+    documentEvents.get(releaseEvent)?.({ pointerId: 1 });
     expect(list.innerHTML).toContain('Updated title');
     expect(list.innerHTML).toContain('Queued draft');
   });

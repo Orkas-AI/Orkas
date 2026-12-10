@@ -91,7 +91,7 @@ describe('conversation header › project name link', () => {
       conv: { conversation_id: 'c1', title: 'T', project_id: 'p1' },
       projectName: 'Iterate Orkas',
     });
-    expect(html).toMatch(/<svg class="[^"]*\bis-folder"/);
+    expect(html).toMatch(/<svg class="[^"]*\bchat-header-meta-project-icon\b[^"]*\bis-folder\b/);
   });
 
   it('renders the project name as a keyboard-reachable button carrying the project id', () => {

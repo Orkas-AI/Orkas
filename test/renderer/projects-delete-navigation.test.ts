@@ -16,6 +16,7 @@ function loadProjectsRenderer(options: {
   const invokeCalls: any[] = [];
   const alerts: any[] = [];
   const context: any = {
+    AbortController,
     console,
     setTimeout,
     clearTimeout,

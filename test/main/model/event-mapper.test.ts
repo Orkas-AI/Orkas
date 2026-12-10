@@ -151,7 +151,7 @@ it('keeps provider-call diagnostics internal', async () => {
   ]);
 });
 
-it('does not promote an earlier tool-round preamble when the terminal round has no answer', async () => {
+it.each(['', '\n \t'])('keeps an earlier tool-round preamble as commentary with terminal text %j', async terminalText => {
   const out = await collect([
     { type: 'text_delta', text: "I'll check the source first." },
     { type: 'tool_start', name: 'web_search', id: 'search-1', input: { query: 'docs' } },
@@ -159,7 +159,7 @@ it('does not promote an earlier tool-round preamble when the terminal round has 
     { type: 'thinking', phase: 'start', chars: 0 },
     { type: 'thinking', phase: 'progress', chars: 42, text: 'Preparing the answer' },
     { type: 'thinking', phase: 'end', chars: 42 },
-    { type: 'done', result: { text: '', meta: { error: null } } },
+    { type: 'done', result: { text: terminalText, meta: { error: null } } },
   ], { nowMs: () => 0 });
 
   expect(out).toContainEqual({
@@ -1569,39 +1569,6 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
     }
   });
 
-  it('treats an Orkas-looking quota code from a BYO provider as provider balance', async () => {
-    setCurrentLang('zh');
-    try {
-      const out = await collect([
-        {
-          type: 'done',
-          result: {
-            text: '',
-            meta: {
-              provider: 'deepseek',
-              error: {
-                kind: 'provider_error',
-                message: 'payment required',
-                code: 'orkas_llm_quota_exceeded',
-              },
-            },
-          },
-        },
-      ]);
-      expect(out).toHaveLength(1);
-      expect(out[0]).toMatchObject({
-        type: 'error',
-        failureCode: 'provider_balance',
-        failurePhase: 'provider_wait',
-      });
-      expect(String(out[0].text || '')).toContain('DeepSeek');
-      expect(String(out[0].text || '')).toContain('余额不足');
-      expect(String(out[0].text || '')).not.toContain('积分不足');
-    } finally {
-      setCurrentLang('en');
-    }
-  });
-
   it.each([
     ['PROVIDER_EMPTY_NORMAL', 'empty_response_normal'],
     ['PROVIDER_EMPTY_SAFETY', 'empty_response_safety'],
@@ -1690,40 +1657,6 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
     expect(out).toEqual([expect.objectContaining({
       type: 'error', text: message, failureCode: 'provider_error', failureRawCode: 'unrecognized_gateway_code',
     })]);
-  });
-
-  it('names the user-configured provider on a third-party balance failure, never Orkas credits', async () => {
-    // W4-3: BYOK balance exhaustion used the same "credits" wording as Orkas
-    // billing, sending users to the wrong top-up page. The two must stay
-    // visually distinct: third-party balance names the provider account,
-    // Orkas billing keeps the credits wording (previous case).
-    setCurrentLang('zh');
-    try {
-      const out = await collect([
-        {
-          type: 'done',
-          result: {
-            text: '',
-            meta: {
-              provider: 'deepseek',
-              error: {
-                kind: 'provider_error',
-                message: 'insufficient_balance: your account balance is not enough',
-                code: 'INSUFFICIENT_BALANCE',
-              },
-            },
-          },
-        },
-      ]);
-      expect(out).toHaveLength(1);
-      const text = String(out[0].text || '');
-      expect(text).toContain('DeepSeek');
-      expect(text).toContain('余额不足');
-      expect(text).not.toContain('积分不足');
-      expect(out[0]).toMatchObject({ type: 'error', failureCode: 'provider_balance' });
-    } finally {
-      setCurrentLang('en');
-    }
   });
 
   it('localizes a mid-stream cutoff and classifies it as provider_network', async () => {

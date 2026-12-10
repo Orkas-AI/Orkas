@@ -2041,8 +2041,8 @@ html[dir="rtl"] .project-driver-toggle[aria-pressed="true"] .project-driver-swit
 .project-todo-assign.is-empty:hover { color: var(--primary); border-color: transparent; background: transparent; }
 .project-todo-assign.btn[aria-expanded="true"] { border-color: var(--primary); background: var(--primary-soft); }
 .project-todo-assign.btn:disabled { cursor: default; opacity: 1; }
-.project-todo-assignee { flex: 0 1 auto; position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
-/* Reserve the clear action's space even while hidden, so it never covers the name. */
+.project-todo-assignee { order: 1; flex: 0 1 auto; position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
+/* Keep the label clear of the remove action even before hover or focus. */
 .project-todo-assignee:has(> .project-todo-assign-clear) .project-todo-assign.btn { padding-inline-end: 24px; }
 .project-todo-assign-clear {
   --orkas-ui-layer: chrome;
@@ -6309,6 +6309,7 @@ html[dir="rtl"] .home-row-action-icon { transform: scaleX(-1); }
 .chat-recipient-chip.is-task-link .ui-icon { width: 14px; height: 14px; color: #60a5fa; }
 .chat-recipient-chip.is-task-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 .chat-recipient-chip.is-task-link:disabled { opacity: 0.6; cursor: wait; }
+
 .chat-header-meta-project-icon { flex: 0 0 auto; }
 .chat-header-meta-sep {
   flex: 0 0 auto;
@@ -8725,6 +8726,11 @@ button.ci-attach-row-open { cursor: pointer; }
   line-height: 1.25;
   box-shadow: 0 6px 16px rgba(15, 23, 42, 0.22);
   pointer-events: none;
+}
+.web-assist-button-tooltip {
+  width: max-content;
+  max-width: min(300px, calc(100% - 16px));
+  overflow-wrap: anywhere;
 }
 .action-tooltip[popover] {
   position: fixed;

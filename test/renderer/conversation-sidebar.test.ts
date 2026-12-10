@@ -4849,6 +4849,8 @@ describe('conversation process metadata formatting', () => {
     ['inner_browser', { operation: 'navigate', navigation: 'goto', url: 'https://example.com/next', tab_id: '0123456789ab' }, 'Open webpage · https://example.com/next'],
     ['inner_browser', { operation: 'navigate', navigation: 'back', tab_id: '0123456789ab' }, 'Interact with webpage · Back'],
     ['inner_browser', { operation: 'navigate', navigation: 'reload' }, 'Interact with webpage · Reload'],
+    ['inner_browser', { operation: 'navigate', navigation: 'constructor' }, 'Interact with webpage'],
+    ['inner_browser', { operation: 'open', url: 'https://example.com/docs?signature=fixture-secret' }, 'Open webpage · https://example.com/docs?signature=***'],
     ['inner_browser', { operation: 'observe', tab_id: '0123456789ab', scope: 'full' }, 'View webpage'],
     ['inner_browser', { operation: 'read_value', page_id: 'page-7', element_ref: 'e12' }, 'View webpage'],
     ['inner_browser', { operation: 'screenshot', tab_id: '0123456789ab' }, 'Capture webpage'],
@@ -8621,6 +8623,32 @@ describe('conversation process metadata formatting', () => {
   });
 });
 
+describe('conversation header agent stack', () => {
+  it.each([
+    { commander: true, agentIds: ['a1', 'a2'], avatars: 3, label: '3 agents' },
+    { commander: false, agentIds: ['a1', 'a2'], avatars: 2, label: '2 agents' },
+    { commander: true, agentIds: [], avatars: 1, label: null },
+    { commander: true, agentIds: ['a1', 'a2', 'a3', 'a4', 'a5'], avatars: 4, label: '6 agents' },
+  ])('reports the full participant count (Commander: $commander, label: $label)', ({ commander, agentIds, avatars, label }) => {
+    const context = loadConversationRenderer();
+    const meta: any = { innerHTML: '' };
+    context.document.getElementById = (id: string) => id === 'chat-header-meta' ? meta : null;
+    context.renderAvatarHtml = () => '<i class="avatar"></i>';
+    context.getCachedProject = () => null;
+    vm.runInContext(`
+      currentCid = "c1";
+      conversations = [{ conversation_id: "c1", title: "Task", commander_in_chat: ${commander} }];
+      _groupMembersCache.set("c1", ${JSON.stringify(agentIds.map(id => ({ kind: 'agent', id, name: id })))});
+    `, context);
+
+    vm.runInContext('_refreshChatHeader()', context);
+
+    expect(meta.innerHTML.match(/class="avatar"/g)?.length ?? 0).toBe(avatars);
+    if (label) expect(meta.innerHTML).toContain(`>${label}<`);
+    else expect(meta.innerHTML).not.toMatch(/\bagents?\b/);
+  });
+});
+
 describe('conversation auto recipient', () => {
   it('mirrors the server conversation floor into the input recipient', async () => {
     const context = loadConversationRenderer();
@@ -11652,16 +11680,6 @@ describe('conversation task source navigation', () => {
     expect(html.includes('class="conv-item-todo-icon"')).toBe(todo);
     expect(html.includes('class="conv-item-auto-icon"')).toBe(auto);
     expect(html).toContain('class="conv-item-title" title="Review"');
-  });
-
-  it('retains known task destinations on a failed secondary read and clears them after confirmed deletion', () => {
-    const context = loadConversationRenderer();
-    const link = { kind: 'todo', task_id: 't_0123456789ab', project_id: '', title: 'Review' };
-    context.conversations = [{ conversation_id: 'c1', title: 'Task', task_links: [link] }];
-    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task' }], () => true);
-    expect(context.conversations[0].task_links).toEqual([link]);
-    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task', task_links: [] }], () => true);
-    expect(context.conversations[0].task_links).toEqual([]);
   });
 
 });

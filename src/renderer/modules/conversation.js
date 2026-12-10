@@ -730,7 +730,11 @@ function _processGenericToolPresentation(name, input, resourceTarget = '') {
 
 const _PROCESS_BROWSER_CLICKS = new Set(['click', 'double_click', 'right_click']);
 const _PROCESS_BROWSER_FIELDS = new Set(['fill', 'select', 'check', 'uncheck']);
-const _PROCESS_BROWSER_HISTORY = { back: 'web_assist.back', forward: 'web_assist.forward', reload: 'web_assist.reload' };
+const _PROCESS_BROWSER_HISTORY = new Map([
+  ['back', 'web_assist.back'],
+  ['forward', 'web_assist.forward'],
+  ['reload', 'web_assist.reload'],
+]);
 // todo_tasks / auto_tasks actions that only read; any other action changes them.
 const _PROCESS_RECORD_READ_ACTIONS = new Set(['list', 'get', 'list_members', 'list_projects']);
 
@@ -744,7 +748,8 @@ function _processBrowserPresentation(input) {
     return action('action_open_web', _processDisplayWebTarget(_processFirstText(input, ['url'])));
   }
   if (operation === 'navigate') {
-    return action('action_interact_web', _PROCESS_BROWSER_HISTORY[navigation] ? t(_PROCESS_BROWSER_HISTORY[navigation]) : '');
+    const label = _PROCESS_BROWSER_HISTORY.get(navigation);
+    return action('action_interact_web', label ? t(label) : '');
   }
   if (['observe', 'read_value', 'options'].includes(operation)) return action('action_view_web');
   if (operation === 'screenshot') return action('action_capture_web');
@@ -2837,7 +2842,7 @@ function _refreshChatHeader() {
     // Project icon + name (when conv belongs to a project). The name is a
     // link to the project page; activation is delegated from
     // `_bindChatHeaderActions` so the innerHTML repaint needs no rebinding.
-    const project = getCachedProject(conv?.project_id);
+    const project = typeof getCachedProject === 'function' ? getCachedProject(conv?.project_id) : null;
     if (project?.name) {
       parts.push(uiIconHtml(projectIconName(project), 'chat-header-meta-project-icon'));
       parts.push(`<span class="chat-header-meta-text chat-header-meta-project-link" data-header-project-id="${escapeHtml(project.project_id)}" role="button" tabindex="0">${escapeHtml(project.name)}</span>`);
@@ -2848,8 +2853,8 @@ function _refreshChatHeader() {
     // `seedReservedActors` so it's not a usable signal). Dispatched
     // agents (kind==='agent') stack after it. Same `renderAvatarHtml`
     // path as the sidebar conv row + chat-msg avatar — uniform icon
-    // style across surfaces. The trailing "N agents" count includes
-    // Commander when it participated.
+    // style across surfaces. Count all participants, including Commander
+    // when present. A Commander-only task shows just its avatar.
     const members = _groupMembersCache.get(cid) || [];
     const agents = members.filter((a) => a && a.id && a.kind === 'agent');
     const slots = [];
@@ -13097,6 +13102,17 @@ function _placeChatMessage(container, msg, before) {
     container.moveBefore(msg, before);
   } else {
     container.insertBefore(msg, before);
+  }
+}
+
+function _placeChatMessage(container, msg, before) {
+  // Moving a mounted row without detaching it keeps its embedded apps running.
+  if (msg.parentElement === container && typeof container.moveBefore === 'function') {
+    container.moveBefore(msg, before);
+  } else if (before) {
+    container.insertBefore(msg, before);
+  } else {
+    container.appendChild(msg);
   }
 }
 

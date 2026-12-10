@@ -647,7 +647,7 @@ function setView(view, cid, opts = {}) {
     const entry = typeof primeProjectDetailShell === 'function'
       ? primeProjectDetailShell(cid || '', opts.projectTab) : null;
     _deferSidebarNavWork('project-tab-load', () => {
-      if (!_isProjectSelected(cid || '')) return;
+      if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
       _loadViewFeature('project', 'project', () => {
         if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
         entry?.controller.abort();

@@ -133,8 +133,11 @@ describe('embedding model staged installation', () => {
       fs.copyFileSync(path.join(source, path.basename(output)), output);
     });
 
-    await ensureEmbeddingModel({ destination, downloadArchive, downloadFile, log: vi.fn(), warn: vi.fn() });
+    const log = vi.fn();
+    await ensureEmbeddingModel({ destination, downloadArchive, downloadFile, log, warn: vi.fn() });
 
+    expect(log).toHaveBeenCalledWith(`[embedding-model] fetching ${EMBEDDING_MODEL_CONTRACT.id}`);
+    expect(log.mock.calls.flat().join(' ')).not.toContain('https://');
     expect(verifyEmbeddingModelRoot(destination)).toBe('resource:embedding-model:fast-bge-small-zh-v1.5');
     expect(downloadArchive).not.toHaveBeenCalled();
     expect(downloadFile.mock.calls.map(([url]) => url)).toEqual(

@@ -313,13 +313,12 @@ function writeLinuxFiles(archiveFile, tempDir, target) {
   )));
   fs.mkdirSync(extractDir, { recursive: true });
   try {
-    tar.x({
+    tar.extractSync({
       cwd: extractDir,
       file: archiveFile,
       filter: entryPath => archivePaths.has(safeArchivePath(entryPath)),
       preservePaths: false,
       strict: true,
-      sync: true,
     });
     for (const [relativePath, expected] of Object.entries(target.files)) {
       const source = rel(extractDir, safeArchivePath(expected.archivePath));

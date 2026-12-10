@@ -79,7 +79,7 @@ function wavBytes(): Buffer {
 
 test.describe.configure({ timeout: 120_000 });
 
-test('reopens a VideoStudio preview from the task workspace in a mixed Agent conversation', async ({ orkas }) => {
+test('reopens legacy media from native and VideoStudio authors after reload', async ({ orkas }) => {
   const page = orkas.page!;
   const { conversation: { conversation_id: cid } } = await orkas.invoke<any>('conversations.create', {
     title: 'Mixed Agent video task',
@@ -92,7 +92,7 @@ test('reopens a VideoStudio preview from the task workspace in a mixed Agent con
   writeFileSync(path.join(taskDir, 'main-v6.mp4'), readFileSync(path.join(__dirname, 'fixtures/content-workbench-preview.mp4')));
   writeFileSync(path.join(codingDir, 'main-v6.mp4'), 'unrelated file with the same name');
 
-  const { uid, videoStudioId } = await orkas.electronApp!.evaluate(async (_electron, input) => {
+  const { uid, videoStudioId, nativeId } = await orkas.electronApp!.evaluate(async (_electron, input) => {
     const require = (process as any).mainModule.require.bind((process as any).mainModule);
     const uid = require(`${input.root}/features/users.ts`).getActiveUserId();
     const workspace = require(`${input.root}/features/user_workspace.ts`);
@@ -100,24 +100,36 @@ test('reopens a VideoStudio preview from the task workspace in a mixed Agent con
     await require(`${input.root}/features/group_chat/state.ts`).setWorkspaceDirOnce(uid, input.cid, 'promo');
     require(`${input.root}/features/local_agents/project-directory.ts`).writeCodingDirectory(uid, input.cid, input.codingDir, true);
     const { VIDEO_STUDIO_AGENT_ID } = require(`${input.root}/model/core-agent/tool-catalog.ts`);
-    return { uid, videoStudioId: VIDEO_STUDIO_AGENT_ID };
+    const native = await require(`${input.root}/features/agents.ts`).createCustomAgent({ name: 'MediaAuthor', description_en: 'Creates media' });
+    if (!native) throw new Error('Could not create the native media author');
+    return { uid, videoStudioId: VIDEO_STUDIO_AGENT_ID, nativeId: native.agent_id };
   }, { root: path.resolve(__dirname, '../../src/main'), cid, taskRoot, codingDir });
   const history = path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', `${cid}.jsonl`);
-  appendFileSync(history, JSON.stringify({
-    id: 'legacy-video-reply', ts: '2026-11-26T15:34:26', from: videoStudioId, to: ['user'],
+  const authors = [videoStudioId, nativeId, 'commander'];
+  const records = authors.map((from, index) => JSON.stringify({
+    id: `legacy-video-reply-${index}`, ts: '2026-11-26T15:34:26', from, to: ['user'],
     text: 'A revised cut is pending. [Original v6](main-v6.mp4) is still available.',
-  }) + '\n');
+  }));
+  appendFileSync(history, records.join('\n') + '\n');
 
   await page.evaluate(async id => {
     await (window as any).loadConversations();
     await (window as any).setView('conversation', id);
   }, cid);
-  const reply = page.locator('#chat-history .chat-message[data-msg-id="legacy-video-reply"]');
-  const video = reply.locator('video');
   const expectPlayable = async () => {
-    await expect(video).toHaveCount(1);
-    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
-    await expect(reply.locator('.chat-md-video-load-failure, .chat-md-video-missing')).toHaveCount(0);
+    for (const index of authors.keys()) {
+      const reply = page.locator(`#chat-history .chat-message[data-msg-id="legacy-video-reply-${index}"]`);
+      const video = reply.locator('video');
+      await expect(video).toHaveCount(1);
+      await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
+      await video.evaluate(async (el: HTMLVideoElement) => {
+        el.muted = true;
+        await el.play();
+      });
+      await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(0);
+      await video.evaluate((el: HTMLVideoElement) => el.pause());
+      await expect(reply.locator('.chat-md-video-load-failure, .chat-md-video-missing')).toHaveCount(0);
+    }
   };
   await expectPlayable();
   await page.reload();
@@ -189,6 +201,7 @@ test.describe('task file availability', () => {
     expect(inventory.items.map(row => row.relPath)).toEqual(expect.arrayContaining(['result.txt', 'src/main.ts']));
     await page.evaluate(async id => {
       const win = window as any;
+      await win.setLang('en');
       await win.loadConversations();
       await win.setView('conversation', id);
     }, cid);

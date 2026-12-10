@@ -436,6 +436,47 @@ test.describe('projects', () => {
     }
   });
 
+  test('opens the last tab chosen while entering a project for the first time', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+      name: 'Deferred tab choice',
+    });
+    await page.evaluate(() => (window as any).loadProjects(true));
+    const gate = await page.evaluateHandle(() => {
+      const w = window as any;
+      const defer = w._deferSidebarNavWork;
+      let pending: (() => void) | undefined;
+      w._deferSidebarNavWork = (key: string, run: () => void, delay: number) => {
+        if (key === 'project-tab-load') pending = () => defer(key, run, delay);
+        else defer(key, run, delay);
+      };
+      return {
+        resume() {
+          w._deferSidebarNavWork = defer;
+          pending?.();
+          pending = undefined;
+        },
+      };
+    });
+
+    try {
+      await page.locator(`.project-row[data-pid="${project.project_id}"]`).click();
+      await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'true');
+      await page.locator('[data-project-tab="auto"]').click();
+      await page.locator('[data-project-tab="todo"]').click();
+    } finally {
+      await gate.evaluate(state => state.resume());
+      await gate.dispose();
+    }
+
+    await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'false');
+    await expect(page.locator('[data-project-tab="todo"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('[data-project-panel="todo"]')).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('deferred-project-tab.png') });
+    await page.locator('[data-project-tab="tasks"]').click();
+    await expect(page.locator('[data-project-panel="tasks"]')).toBeVisible();
+  });
+
   test('keeps member invitation visible as a commercial download guide', async ({ orkas }, testInfo) => {
     const projectName = 'E2E Invite Guide';
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');

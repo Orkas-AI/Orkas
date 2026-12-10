@@ -625,6 +625,39 @@ describe('connector category browsing', () => {
     expect(connected.children[1]).toBe(notion);
   });
 
+  it('keeps an open menu across refresh and closes it when its card is filtered out', () => {
+    const ctx = loadConnectorsRenderer();
+    const grid = mountCategoryGrid(ctx);
+    const entry = { id: 'notion', display_name: 'Notion' };
+    const instance = { id: 'notion', status: { kind: 'connected' } };
+    ctx.__setCatalog([entry]);
+    ctx.__setInstances([instance]);
+    ctx._renderConnectorsGrid();
+    const card = grid.elements.get('connectors-grid-connected').children[0];
+    const pop = makeElement('div');
+    pop.remove = vi.fn();
+    pop.getBoundingClientRect = () => ({ width: 160, height: 120 });
+    const menuButton = {
+      closest: () => card,
+      setAttribute: vi.fn(),
+      getBoundingClientRect: () => ({ right: 300, bottom: 100, top: 70 }),
+    };
+    const makeCard = ctx.document.createElement;
+    ctx.document.createElement = () => pop;
+    ctx.document.querySelector = () => null;
+    const removeListener = vi.spyOn(ctx.window, 'removeEventListener');
+    ctx._openCardMenu(menuButton, entry, instance);
+    ctx.document.createElement = makeCard;
+
+    ctx._renderConnectorsGrid();
+    expect(card.classList.contains('is-menu-open')).toBe(true);
+    expect(pop.remove).not.toHaveBeenCalled();
+    grid.search('missing connector');
+    expect(grid.cards('connected')).toEqual([]);
+    expect(pop.remove).toHaveBeenCalledOnce();
+    expect(removeListener).toHaveBeenCalledWith('scroll', expect.any(Function), true);
+  });
+
   it('reuses painted cards for repeated navigation in All without rebuilding the list or reloading data', async () => {
     const invoke = vi.fn(async () => ({ ok: true }));
     const ctx = loadConnectorsRenderer(invoke);

@@ -108,44 +108,49 @@
 
   function bindButtonTooltip(root) {
     const tooltip = root.querySelector('.web-assist-button-tooltip');
+    const page = root.querySelector('.web-assist-page');
+    const controls = ':is(.web-assist-tabbar, .web-assist-toolbar, .web-assist-find, .web-assist-info, .web-assist-activity-header) button[aria-label]';
     let trigger = null;
 
     function show(button) {
       const bounds = root.contains(button) ? button.getBoundingClientRect() : null;
-      trigger = bounds?.width && bounds.height ? button : null;
+      const copy = bounds?.width && bounds.height ? button.getAttribute('aria-label') : '';
+      trigger = copy ? button : null;
       tooltip.hidden = !trigger;
       if (!trigger) return;
 
-      tooltip.textContent = trigger.getAttribute('aria-label');
+      tooltip.textContent = copy;
       const chrome = root.getBoundingClientRect();
       const width = tooltip.offsetWidth;
+      const height = tooltip.offsetHeight;
+      const bottom = page.getBoundingClientRect().top - chrome.top;
+      if (height > bottom) {
+        tooltip.hidden = true;
+        return;
+      }
       const centered = bounds.left - chrome.left + (bounds.width - width) / 2;
+      const offset = trigger.closest('.web-assist-tabbar')
+        ? bounds.bottom + 4 : bounds.top - height - 4;
       tooltip.style.left = `${Math.max(8, Math.min(centered, root.clientWidth - width - 8))}px`;
-      // The tab row has room below it. Buttons farther down need the space
-      // above them, so their hints never overlap the native page.
-      const top = trigger.closest('.web-assist-tabbar')
-        ? bounds.bottom + 4 : bounds.top - tooltip.offsetHeight - 4;
-      tooltip.style.top = `${top - chrome.top}px`;
+      tooltip.style.top = `${Math.max(0, Math.min(offset - chrome.top, bottom - height))}px`;
     }
 
     root.addEventListener('pointerover', event => {
       if (event.pointerType === 'touch') return;
-      const button = event.target.closest('button[aria-label]');
+      const button = event.target.closest(controls);
       if (button && !button.contains(event.relatedTarget)) show(button);
     });
     root.addEventListener('pointerout', event => {
       if (trigger?.contains(event.target) && !trigger.contains(event.relatedTarget)) show(null);
     });
     root.addEventListener('focusin', event => {
-      if (event.target.matches('button[aria-label]:focus-visible')) show(event.target);
+      if (event.target.matches(controls) && event.target.matches(':focus-visible')) show(event.target);
     });
-    root.addEventListener('focusout', event => {
-      if (event.target === trigger) show(null);
-    });
+    root.addEventListener('focusout', event => { if (event.target === trigger) show(null); });
     root.addEventListener('click', () => show(null), true);
     root.addEventListener('scroll', () => show(null), true);
     root.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !event.isComposing) show(null);
+      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) show(null);
     });
     return () => { if (trigger) show(trigger); };
   }

@@ -1,4 +1,4 @@
-import { appendFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expectComposerText } from './fixtures/composer';
 import { reopenCompletedConversation } from './fixtures/conversation-completion';
@@ -1359,6 +1359,89 @@ test('updates the original untyped app from preview without resolving its displa
   expect((await orkas.invoke<any>('savedApps.list', { localOnly: true })).apps.map((app: any) => app.id)).toEqual([state.appId]);
   expect(JSON.parse(readFileSync(path.join(root, state.appId, '__orkas-meta.json'), 'utf8')).appType).toBe('local');
   await orkas.closePreview(preview);
+});
+
+test('keeps a renamed app title when an older draft saves updated HTML', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const entry = orkas.createWorkspaceFile('equipment-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Original checkout</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry });
+  expect(original.ok).toBe(true);
+  const edit = await orkas.invoke<any>('savedApps.openForEditing', { appId: original.id });
+  expect(edit.ok).toBe(true);
+  await openSidebarEntry(page, '#apps-btn');
+  const card = page.locator(`.app-card[data-app-id="${original.id}"]`);
+  await card.hover();
+  await card.locator('[data-app-more]').click();
+  await page.locator('.app-row-menu [data-action="rename"]').click();
+  const prompt = page.locator('.ui-dialog-overlay:visible');
+  await prompt.locator('.ui-dialog-input').fill('Volunteer equipment');
+  await prompt.locator('[data-act="ok"]').click();
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+
+  const revisedEntry = orkas.createWorkspaceFile('revised-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Updated checkout</h1>');
+  const result = await orkas.electronApp!.evaluate(async (_, args) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const userId = load(args.root + '/users.ts').getActiveUserId();
+    const { saveApplication } = load(args.root + '/app_save.ts');
+    const scope = { userId, cid: args.cid, workspace: args.workspace, roots: [args.workspace], isActive: () => true };
+    const inspected = await saveApplication(scope, { action: 'inspect', path: args.entry });
+    if (!inspected.ok) throw new Error('App inspection failed: ' + inspected.code);
+    if (inspected.status !== 'ready' || !inspected.target) throw new Error('App edit target unavailable');
+    const saved = await saveApplication(scope, {
+      path: args.entry, mode: 'update', app_id: inspected.target.app_id, expected_revision: inspected.target.revision,
+    });
+    return { inspected: inspected.target.title, saved };
+  }, { root: path.resolve(__dirname, '../../src/main/features'), cid: edit.conversation.conversation_id,
+    entry: revisedEntry, workspace: path.dirname(path.dirname(revisedEntry)) });
+  expect(result).toMatchObject({
+    inspected: 'Volunteer equipment', saved: { ok: true, action: 'updated', app: { id: original.id, title: 'Volunteer equipment' } },
+  });
+  await page.evaluate(() => (window as any).loadSavedApps(true, { localOnly: true }));
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+  const preview = await orkas.openPreview(() => card.click());
+  await expect(preview.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Updated checkout' })).toBeVisible();
+  await orkas.closePreview(preview);
+  await page.screenshot({ path: testInfo.outputPath('edited-app-keeps-title.png') });
+  expect(orkas.modelRequests).toHaveLength(0);
+});
+
+test('an older app draft cannot implicitly save a copy while the original is missing', async ({ orkas }) => {
+  const entry = orkas.createWorkspaceFile('missing-original/index.html', '<h1>Original app</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry });
+  expect(original.ok).toBe(true);
+  const edit = await orkas.invoke<any>('savedApps.openForEditing', { appId: original.id });
+  expect(edit.ok).toBe(true);
+  const cid = edit.conversation.conversation_id;
+  const artifact = await orkas.electronApp!.evaluate(async (_, args) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const userId = load(args.root + '/users.ts').getActiveUserId();
+    const result = await load(args.root + '/chat_artifacts.ts').createArtifact(userId, args.cid, 'commander', {
+      title: 'Updated app', files: [{ path: 'index.html', content: '<h1>Updated draft</h1>' }],
+    });
+    return { userId, result };
+  }, { root: path.resolve(__dirname, '../../src/main/features'), cid });
+  expect(artifact.result.ok).toBe(true);
+  const userRoot = path.join(orkas.workspaceRoot, artifact.userId);
+  const context = path.join(userRoot, 'local', 'app-edits', cid, 'context.json');
+  const { appType, ...legacy } = JSON.parse(readFileSync(context, 'utf8'));
+  expect(appType).toBe('local');
+  writeFileSync(context, JSON.stringify(legacy));
+  const originalDir = path.join(userRoot, 'cloud', 'saved_apps', original.id);
+  const parkedDir = path.join(orkas.workspaceRoot, 'temporarily-unavailable-app');
+  const params = { cid, artifactId: artifact.result.artifactId, mode: 'auto' };
+  renameSync(originalDir, parkedDir);
+  try {
+    const refused = await orkas.invoke('conversations.artifacts.save', params);
+    expect.soft(refused).toEqual({ ok: false, code: 'app_edit_target_missing' });
+    expect.soft((await orkas.invoke<any>('savedApps.list')).apps).toEqual([]);
+    expect(readFileSync(path.join(parkedDir, 'index.html'), 'utf8')).toContain('Original app');
+  } finally { renameSync(parkedDir, originalDir); }
+  expect(await orkas.invoke('conversations.artifacts.save', params)).toMatchObject({ ok: true, id: original.id });
+  expect(readFileSync(path.join(originalDir, 'index.html'), 'utf8')).toContain('Updated draft');
+  expect((await orkas.invoke<any>('savedApps.list')).apps.map((app: any) => app.id)).toEqual([original.id]);
+  expect(orkas.modelRequests).toHaveLength(0);
 });
 
 test('renames, opens and updates the same app through a detached file preview', async ({ orkas }, testInfo) => {
