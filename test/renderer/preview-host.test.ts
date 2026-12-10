@@ -184,3 +184,48 @@ describe('saved app window readiness and failure recovery', () => {
     expect(invoke.mock.invocationCallOrder[close]).toBeGreaterThan(context.uiAlert.mock.invocationCallOrder[0]);
   });
 });
+
+// 2026-11-30: an HTML file previewed from a task opens in that task's browser.
+// The preview asks main, which hands the request to the main window.
+describe('opening a previewed page in the Orkas browser', () => {
+  it('asks main without naming a file and reports only a confirmed open', async () => {
+    const { api, invoke } = host();
+    invoke.mockResolvedValueOnce({ ok: true });
+    expect(await api.openInBrowser()).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith('previewWindows.requestOwner', { kind: 'open-browser' });
+    invoke.mockResolvedValueOnce({ ok: false });
+    expect(await api.openInBrowser()).toBe(false);
+    invoke.mockResolvedValueOnce({ ok: true, items: [] }).mockRejectedValueOnce(new Error('ipc'));
+    expect(await api.openInBrowser()).toBe(true);
+    expect(await api.openInBrowser()).toBe(false);
+  });
+
+  it('switches the main window to the file\'s task before opening it there', async () => {
+    const handlers = new Map<string, (payload: any) => Promise<void>>();
+    const calls: string[] = [];
+    const invoke = vi.fn(async () => ({}));
+    const context: any = {
+      currentCid: 'other-task',
+      setView: vi.fn(async (_view: string, cid: string) => { calls.push(`view:${cid}`); context.currentCid = cid; }),
+      window: {
+        orkas: { invoke, onPushEvent: (event: string, handler: any) => handlers.set(event, handler) },
+        WebAssist: { openLocalPage: vi.fn(async (file: string) => { calls.push(`open:${file}`); return true; }) },
+      },
+    };
+    vm.runInNewContext(readFileSync(path.resolve(__dirname, '../../src/renderer/modules/preview-windows.js'), 'utf8'), context);
+    const source = { kind: 'file', path: '/work/site/index.html', title: 'index.html', options: { cid: 'design-task' } };
+    await handlers.get('preview-windows:owner-request')!({ requestId: 'r1', kind: 'open-browser', source });
+    expect(calls).toEqual(['view:design-task', 'open:/work/site/index.html']);
+    expect(invoke).toHaveBeenLastCalledWith('previewWindows.resolveOwner', { requestId: 'r1', result: { ok: true } });
+    // The task could not be shown (deleted, another account): nothing opens.
+    context.setView = vi.fn(async () => {});
+    context.currentCid = 'other-task';
+    await handlers.get('preview-windows:owner-request')!({ requestId: 'r2', kind: 'open-browser', source });
+    expect(context.window.WebAssist.openLocalPage).toHaveBeenCalledOnce();
+    expect(invoke).toHaveBeenLastCalledWith('previewWindows.resolveOwner', { requestId: 'r2', result: { ok: false } });
+    context.setView = vi.fn(async (_view: string, cid: string) => { context.currentCid = cid; });
+    context.window.WebAssist.openLocalPage.mockResolvedValueOnce(false);
+    await handlers.get('preview-windows:owner-request')!({ requestId: 'r3', kind: 'open-browser', source });
+    expect(invoke).toHaveBeenLastCalledWith('previewWindows.resolveOwner', { requestId: 'r3', result: { ok: false } });
+  });
+});

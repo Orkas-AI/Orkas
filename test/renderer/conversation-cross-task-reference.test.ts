@@ -157,7 +157,8 @@ describe('conversation cross-task message reference UI', () => {
     expect(projectDetailSource).toContain('const references = (typeof _referenceSnapshotsForQuotes === \'function\')');
     expect(projectDetailSource).toContain('...(references.length ? { references } : {})');
     expect(projectDetailSource).toMatch(/const titleText = \(typeof transformChatUseTokens === 'function'\)[\s\S]*?transformChatUseTokens\(titleSeed\)/);
-    expect(projectDetailSource).toContain('if (titleText) {');
+    expect(projectDetailSource).toMatch(/if \(titleText\) \{[^}]*conv\.title = \(typeof _autoTitle === 'function'\) \? _autoTitle\(titleText\) : titleText;/);
+    expect(projectDetailSource).toContain('title_text: titleText,');
     expect(indexSource).toContain('id="new-chat-quote-preview"');
     expect(indexSource).toContain('id="project-chat-quote-preview"');
     expect(draftSource).toContain('function _persistQuoteDraft(cid)');
@@ -173,8 +174,7 @@ describe('conversation cross-task message reference UI', () => {
     expect(styleSource).toContain('.chat-reference-file.is-attachment');
   });
 
-  it('renders references as a static quote block and limits source titles to cross-task references', () => {
-    expect(conversationSource).toContain('function _renderMessageReferencesHtml(references, targetCid)');
+  it('retains the existing quote block when allowing cross-task references to expand', () => {
     expect(conversationSource).toContain('_renderMessageReferencesHtml(message.references, messageCid)');
     expect(conversationSource).toContain('_quotePreviewAttribution(ref, targetCid)');
     expect(conversationSource).toContain('class="chat-reference-author"');

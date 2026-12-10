@@ -84,6 +84,7 @@ function _lightboxSetCurrentFile(fileOpts) {
   } : null;
   if (_lightboxAddLibraryBtn) _lightboxAddLibraryBtn.hidden = !_lightboxCanAddToLibrary(_lightboxCurrentFile);
   if (_lightboxRevealBtn) _lightboxRevealBtn.hidden = !_lightboxCurrentFile;
+  const region=_lightboxEl?.querySelector('.region-question-open');if(region)region.hidden=!_lightboxCurrentFile?.cid;
 }
 
 async function _lightboxResolveAttachment(src, sequence) {
@@ -363,7 +364,6 @@ function _updateLightboxNavigation() {
     button.disabled = !visible || !!gallery?.busy || (direction === 'previous'
       ? index === 0 && !earlier : index === items.length - 1);
     button.setAttribute('aria-label', t(key));
-    button.title = t(key);
   }
 }
 
@@ -397,7 +397,7 @@ function _createLightboxGallery(source, src, opts) {
 
 async function _navigateLightbox(direction) {
   const gallery = _lightboxGallery;
-  if (!gallery || gallery.busy || !_isOpen()) return;
+  if (!gallery || gallery.busy || !_isOpen() || window.RegionQuestions?.isEditing()) return;
   const active = () => _lightboxGallery === gallery && _isOpen() && (gallery.items || (gallery.root.isConnected
     && (gallery.root.id !== 'chat-history' || typeof currentCid === 'undefined' || currentCid === gallery.cid)));
   if (!active()) return;
@@ -468,27 +468,30 @@ function _ensureLightbox() {
     <div class="chat-lightbox-backdrop"></div>
     <div class="chat-lightbox-stage">
       <div class="chat-lightbox-title"></div>
-      <button type="button" class="chat-lightbox-nav chat-lightbox-previous" hidden>${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('chevron-left', 'ui-icon') : ''}</button>
-      <button type="button" class="chat-lightbox-nav chat-lightbox-next" hidden>${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('chevron-right', 'ui-icon') : ''}</button>
+      <button data-action-tooltip type="button" class="chat-lightbox-nav chat-lightbox-previous" hidden>${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('chevron-left', 'ui-icon') : ''}</button>
+      <button data-action-tooltip type="button" class="chat-lightbox-nav chat-lightbox-next" hidden>${typeof window.uiIconHtml === 'function' ? window.uiIconHtml('chevron-right', 'ui-icon') : ''}</button>
       <div class="chat-lightbox-loading" role="status" aria-live="polite" hidden>
         <span class="chat-file-viewer-loading-spinner" aria-hidden="true"></span>
         <span class="chat-lightbox-loading-label">${_lightboxEscapeHtml(_lightboxLoadingLabel())}</span>
       </div>
       <img class="chat-lightbox-img" alt="" draggable="false" />
       <div class="chat-lightbox-actions">
-        <button type="button" class="chat-lightbox-add-library" aria-label="${addLabel}" title="${addLabel}" hidden>
+        <button data-action-tooltip type="button" class="chat-lightbox-ask-selection region-question-open" hidden>
+          ${window.uiIconHtml?.('message-circle-more', 'chat-lightbox-ask-selection-icon') || ''}
+        </button>
+        <button data-action-tooltip type="button" class="chat-lightbox-add-library" aria-label="${addLabel}" hidden>
           ${libraryIcon}
         </button>
-        <button type="button" class="chat-lightbox-reveal" aria-label="${revealLabel}" title="${revealLabel}" hidden>
+        <button data-action-tooltip type="button" class="chat-lightbox-reveal" aria-label="${revealLabel}" hidden>
           ${folderIcon}
         </button>
-        <button type="button" class="modal-close-btn chat-lightbox-close" aria-label="${closeLabel}" title="${closeLabel}">${closeIcon}</button>
+        <button data-action-tooltip type="button" class="modal-close-btn chat-lightbox-close" aria-label="${closeLabel}">${closeIcon}</button>
       </div>
     </div>
     <div class="chat-lightbox-zoom">
-      <button type="button" class="chat-lightbox-zoom-out">${window.uiIconHtml?.('minus', 'ui-icon') || '−'}</button>
-      <button type="button" class="chat-lightbox-zoom-reset"><span class="chat-lightbox-zoom-level">100%</span></button>
-      <button type="button" class="chat-lightbox-zoom-in">${window.uiIconHtml?.('plus', 'ui-icon') || '+'}</button>
+      <button data-action-tooltip type="button" class="chat-lightbox-zoom-out">${window.uiIconHtml?.('minus', 'ui-icon') || '−'}</button>
+      <button data-action-tooltip type="button" class="chat-lightbox-zoom-reset"><span class="chat-lightbox-zoom-level">100%</span></button>
+      <button data-action-tooltip type="button" class="chat-lightbox-zoom-in">${window.uiIconHtml?.('plus', 'ui-icon') || '+'}</button>
     </div>
   `;
   document.body.appendChild(root);
@@ -498,29 +501,30 @@ function _ensureLightbox() {
   // language switch without leaking listeners.
   window.addEventListener('i18n-change', () => {
     if (!_lightboxEl) return;
+    _lightboxEl.querySelector('.region-question-open').setAttribute('aria-label', t('region_questions.title'));
     const btn = _lightboxEl.querySelector('.chat-lightbox-close');
     if (btn) {
       const label = t('chat.lightbox_close_title');
       btn.setAttribute('aria-label', label);
-      btn.setAttribute('title', label);
     }
     const add = _lightboxEl.querySelector('.chat-lightbox-add-library');
     if (add) {
       const label = t('chat.preview_add_library_title');
       add.setAttribute('aria-label', label);
-      add.setAttribute('title', label);
     }
     const reveal = _lightboxEl.querySelector('.chat-lightbox-reveal');
     if (reveal) {
       const label = t('chat.preview_reveal_title');
       reveal.setAttribute('aria-label', label);
-      reveal.setAttribute('title', label);
     }
     const loading = _lightboxEl.querySelector('.chat-lightbox-loading-label');
     if (loading) loading.textContent = _lightboxLoadingLabel();
     _labelLightboxZoom();
     _updateLightboxNavigation();
   });
+  const region = root.querySelector('.region-question-open');
+  region.setAttribute('aria-label', t('region_questions.title'));
+  region.addEventListener('click',()=>{if(_lightboxCurrentFile?.cid)void window.RegionQuestions.mount(root,{cid:_lightboxCurrentFile.cid,path:_lightboxCurrentFile.absPath,onEditing:dirty=>{_viewerDirty=dirty;window.OrkasPreviewHost?.setDirty(dirty);}});});
   _lightboxEl = root;
   _lightboxImg = root.querySelector('.chat-lightbox-img');
   _lightboxAddLibraryBtn = root.querySelector('.chat-lightbox-add-library');
@@ -531,7 +535,7 @@ function _ensureLightbox() {
   root.querySelector('.chat-lightbox-zoom-reset').addEventListener('click', _resetZoom);
 
   // × closes; backdrop clicks are ignored to avoid accidental dismissals.
-  root.querySelector('.chat-lightbox-close').addEventListener('click', closeChatImageLightbox);
+  root.querySelector('.chat-lightbox-close').addEventListener('click',async()=>{if(await _confirmDiscardViewerEdits())closeChatImageLightbox();});
   root.querySelector('.chat-lightbox-previous').addEventListener('click', () => { void _navigateLightbox(-1); });
   root.querySelector('.chat-lightbox-next').addEventListener('click', () => { void _navigateLightbox(1); });
   _lightboxAddLibraryBtn.addEventListener('click', _onLightboxAddLibrary);
@@ -561,7 +565,6 @@ function _labelLightboxZoom() {
     const button = _lightboxEl.querySelector(`.chat-lightbox-zoom-${action}`);
     const label = t(`chat.lightbox_zoom_${action}`);
     button.setAttribute('aria-label', label);
-    button.title = label;
   }
 }
 
@@ -629,6 +632,7 @@ async function _onLightboxAddLibrary(e) {
 
 function openChatImageLightbox(src, alt, opts) {
   if (!src) return;
+  if(window.RegionQuestions?.isEditing()){void uiAlert(t('region_questions.finish_edit'));return;}
   if (window.OrkasPreviewWindows) return window.OrkasPreviewWindows.image(src, alt, opts);
   const wasOpen = _isOpen();
   if (!wasOpen) _lightboxPreviousFocus = document.activeElement;
@@ -643,6 +647,7 @@ function openChatImageLightbox(src, alt, opts) {
   _lightboxAddLibraryBtn.disabled = false;
   _lightboxAddLibraryBtn.innerHTML = typeof window.uiIconHtml === 'function' ? window.uiIconHtml('database', 'chat-lightbox-library-icon') : '';
   _lightboxRevealBtn.disabled = false;
+  if(window.RegionQuestions?.isMounted(_lightboxEl))window.RegionQuestions.dispose();
   _lightboxLoadSeq += 1;
   const loadSeq = _lightboxLoadSeq;
   _clearLightboxLoadListeners();
@@ -652,6 +657,7 @@ function openChatImageLightbox(src, alt, opts) {
   _lightboxImg.alt = alt || '';
   const title = el.querySelector('.chat-lightbox-title');
   if (title) title.textContent = alt || '';
+  if(window.RegionQuestions?.isMounted(_lightboxEl))window.RegionQuestions.dispose();
   if (window.OrkasPreviewHost) document.title = alt || 'Orkas';
   _setLightboxLoading(true);
   _releaseLightboxImage(_lightboxImg);
@@ -680,9 +686,10 @@ function openChatImageLightbox(src, alt, opts) {
   _updateLightboxNavigation();
   if (!_lightboxKeyHandler) {
     _lightboxKeyHandler = (e) => {
-      if (!_isOpen() || e.isComposing || e.keyCode === 229) return;
+      if (!_isOpen() || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       // A nested dialog owns keys even before its deferred autofocus runs.
       if (document.querySelector('.modal-overlay.open, .ui-dialog-overlay.open')) return;
+      if(e.target?.closest?.('input,textarea,select,[contenteditable="true"]'))return;
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         if (e.target?.closest?.('input, textarea, select, [contenteditable="true"], [role="dialog"]')) return;
         e.preventDefault();
@@ -715,6 +722,7 @@ function _releaseLightboxImage(image) {
 
 function closeChatImageLightbox(opts) {
   if (!_lightboxEl) return;
+  if(window.RegionQuestions?.isMounted(_lightboxEl))window.RegionQuestions.dispose();
   _lightboxLoadSeq += 1;
   _clearLightboxLoadListeners();
   _setLightboxLoading(false);

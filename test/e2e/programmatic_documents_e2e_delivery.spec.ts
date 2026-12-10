@@ -3,6 +3,7 @@ import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import AdmZip from 'adm-zip';
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
+import { installNonModelLibraryEmbedding } from './fixtures/project-library-embedding';
 
 /** Final text can precede produced-file commitment. Await the real turn owner
  * using this build's active local identity, without a hosted account fixture. */
@@ -15,6 +16,60 @@ async function waitForOutputPublication(app: OrkasTestApp): Promise<void> {
     const uid = req('./src/main/features/users.ts').getActiveUserId();
     return req('./src/main/features/group_chat/bus.ts').isQuiescent(uid, conversationId);
   }, cid), { timeout: 20_000 }).toBe(true);
+}
+
+for (const coverage of ['complete', 'partial'] as const) {
+  test(`the delivered JSON holds the program's exact results with ${coverage} source coverage`, async ({ modelOrkas: app }) => {
+    const input = path.join(app.userWorkspaceRoot, 'orders.json');
+    const output = path.join(app.userWorkspaceRoot, 'orders-check.json');
+    const source = {
+      observedFrom: '2026-11-01T00:00:00Z',
+      pages: [
+        { orderIds: ['a-13', 'a-75'], nextCursor: 'second' },
+        ...(coverage === 'complete' ? [{ orderIds: ['b-06', 'b-10', 'b-92'], nextCursor: null }] : []),
+      ],
+    };
+    writeFileSync(input, JSON.stringify(source));
+    let invoked = false;
+    app.setModelRequestScript((_request, tools) => {
+      if (!tools.has('read_files') || !tools.has('write_file') || !tools.has('publish_outputs')) {
+        return { calls: [{ callId: 'load-report-tools', name: 'tool_load', args: { groups: ['workspace.read', 'workspace.write.output'] } }] };
+      }
+      if (invoked) return { text: 'The coverage check is in the JSON file.' };
+      invoked = true;
+      return { calls: [{ callId: 'compute-and-deliver', name: 'run_program', args: { code: `
+        const sourceRead = await tools.read_files({ paths: [{ path: ${JSON.stringify(input)} }], raw_text: true });
+        if (!sourceRead.ok) throw Error(sourceRead.content);
+        const { observedFrom, pages } = JSON.parse(JSON.parse(sourceRead.content).files[0].content);
+        const complete = pages[pages.length - 1].nextCursor === null;
+        const coveredOrders = pages.reduce((sum, page) => sum + page.orderIds.length, 0);
+        const result = {
+          missingAtStartMinutes: (Date.parse(observedFrom) - Date.parse('2026-11-01T00:00:00+08:00')) / 60000,
+          coveredOrders,
+          exactTotal: complete ? coveredOrders : null,
+          coverage: complete ? 'complete' : 'partial',
+        };
+        const file = await tools.write_file({ path: ${JSON.stringify(output)}, content: JSON.stringify(result) });
+        if (!file.ok) throw Error(file.content);
+        const receipt = await tools.publish_outputs({ paths: [${JSON.stringify(output)}] });
+        if (!receipt.ok) throw Error(receipt.content);
+        json(result);
+      ` } }] };
+    });
+
+    const page = app.page!;
+    await page.locator('#new-chat-input').fill('Using orders.json, report the gap from the start of November in Beijing and the exact order total if all pages are available. Deliver orders-check.json.');
+    await page.locator('#new-chat-send-btn').click();
+    await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]')).toContainText('The coverage check is in the JSON file.', { timeout: 60000 });
+    await waitForOutputPublication(app);
+    const files = page.locator('#chat-history .chat-msg-produced-item');
+    await expect(files).toHaveCount(1);
+    await expect(files).toContainText('orders-check.json');
+    expect(JSON.parse(readFileSync(output, 'utf8'))).toEqual(coverage === 'complete'
+      ? { missingAtStartMinutes: 480, coveredOrders: 5, exactTotal: 5, coverage: 'complete' }
+      : { missingAtStartMinutes: 480, coveredOrders: 2, exactTotal: null, coverage: 'partial' });
+    expect(JSON.parse(readFileSync(input, 'utf8'))).toEqual(source);
+  });
 }
 
 test('a program-created Word file reaches the next model request with a real native preview', async ({ modelOrkas: app }, info) => {
@@ -33,6 +88,9 @@ test('a program-created Word file reaches the next model request with a real nat
     return { calls: [{ callId: 'program-word', name: 'run_program', args: { code: `
       const report = await tools.create_docx({ path: ${JSON.stringify(output)}, locale: 'en-US', paragraphs: [{ text: 'Quarterly report 42', font: 'Arial' }] });
       if (!report.ok) throw Error(report.content);
+      const [artifact] = report.artifacts;
+      if (report.artifacts.length !== 1 || !artifact.exists || artifact.operation !== 'create' || !artifact.hash || artifact.bytes <= 0) throw Error('Missing Word artifact identity');
+      json(artifact);
       text('The editable Word report was created.');
     ` } }] };
   });
@@ -62,6 +120,7 @@ test('a program-created Word file reaches the next model request with a real nat
 });
 
 test('a program creates and edits a PDF, saves it in the project and delivers only the selected file plus a navigation card', async ({ modelOrkas: app }, info) => {
+  await installNonModelLibraryEmbedding(app);
   const page = app.page!;
   const created = await app.invoke<any>('projects.create', { name: 'Program documents' });
   const projectId = created.project.project_id;
@@ -80,13 +139,17 @@ test('a program creates and edits a PDF, saves it in the project and delivers on
     return { calls: [{ callId: 'program-documents', name: 'run_program', args: { code: `
       const draft = await tools.create_pdf({ path: ${JSON.stringify(draft)}, source_type: 'markdown', content: '# Quarterly report\\n\\nRevenue 42.' });
       if (!draft.ok) throw Error(draft.content);
-      const firstSelection = await tools.publish_outputs({ paths: [${JSON.stringify(draft)}] });
+      const [draftFile] = draft.artifacts;
+      if (draft.artifacts.length !== 1 || !draftFile.exists || draftFile.operation !== 'create' || draftFile.bytes <= 0) throw Error('Missing generated PDF identity');
+      const firstSelection = await tools.publish_outputs({ paths: [draftFile.path] });
       if (!firstSelection.ok) throw Error(firstSelection.content);
-      const edited = await tools.edit_pdf({ action: 'rotate_pages', input_path: ${JSON.stringify(draft)}, output_path: ${JSON.stringify(final)}, degrees: 90 });
+      const edited = await tools.edit_pdf({ action: 'rotate_pages', input_path: draftFile.path, output_path: ${JSON.stringify(final)}, degrees: 90 });
       if (!edited.ok) throw Error(edited.content);
-      const saved = await tools.library_save({ source_path: ${JSON.stringify(final)}, name: 'Final report.pdf' });
+      const [editedFile] = edited.artifacts;
+      if (edited.artifacts.length !== 1 || !editedFile.exists || editedFile.operation !== 'create' || editedFile.bytes <= 0) throw Error('Missing edited PDF identity');
+      const saved = await tools.library_save({ source_path: editedFile.path, name: 'Final report.pdf' });
       if (!saved.ok) throw Error(saved.content);
-      const selected = await tools.publish_outputs({ paths: [${JSON.stringify(final)}] });
+      const selected = await tools.publish_outputs({ paths: [editedFile.path] });
       if (!selected.ok) throw Error(selected.content);
       const unknown = await tools.open_app_view({ surface_id: 'not-a-surface' });
       if (unknown.ok || !JSON.parse(unknown.content).error.includes('unknown surface_id')) throw Error('Unknown navigation accepted');

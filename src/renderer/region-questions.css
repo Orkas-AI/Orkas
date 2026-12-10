@@ -1,0 +1,46 @@
+.region-question-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px; }
+.region-question-highlight { position: absolute; --orkas-ui-layer: chrome; border: 2px solid var(--primary); background: rgba(91,87,214,.12); color: var(--primary-text); font-size: 14px; font-weight: 600; box-sizing: border-box; }
+.region-question-highlight.is-target { border-width: 4px; border-style: double; }
+.region-question-scope { font-size: 12.5px; line-height: 1.5; color: var(--text-2); text-wrap: pretty; }
+.region-question-message { color: var(--warn-text); font-size: 13.5px; line-height: 1.5; }
+.region-question-form textarea { width: 100%; resize: vertical; min-height: 96px; box-sizing: border-box; }
+.region-question-links { margin-block-start: 12px; border-block-start: 1px solid var(--border); font-size: 13.5px; }
+.region-question-progress { padding: 12px; color: var(--text-2); }
+.region-inline-root { position: fixed; --orkas-ui-layer: overlay; inset: 0; pointer-events: none; z-index: 10; color: var(--text); }
+.region-inline-overlay, .region-inline-marks { position: fixed; --orkas-ui-layer: chrome; }
+.region-inline-marks { overflow: hidden; pointer-events: none; }
+.region-inline-marks .region-question-highlight > .btn { pointer-events: auto; padding: 2px 8px; background: var(--primary); color: white; }
+.region-inline-marks .is-active { pointer-events: auto; cursor: move; }
+.region-inline-marks .is-active.is-fixed { cursor: default; }
+.region-inline-marks .is-active.is-text { pointer-events: none; cursor: text; border-width: 1px; }
+.region-inline-marks.is-browsing .is-active { pointer-events: none; cursor: default; }
+.region-inline-marks.is-browsing .region-inline-resize { display: none; }
+.region-inline-resize { position: absolute; --orkas-ui-layer: chrome; right: -4px; bottom: -4px; width: 12px; height: 12px; border: 2px solid var(--surface); background: var(--primary); cursor: nwse-resize; pointer-events: auto; }
+.region-inline-form { position: fixed; --orkas-ui-layer: chrome; pointer-events: auto; padding: 16px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); box-shadow: 0 4px 24px rgba(15,18,24,.04); box-sizing: border-box; max-height: calc(100vh - 16px); overflow: auto; }
+.region-inline-heading { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 8px; }
+.region-inline-heading label { flex: 1; min-width: 0; margin: 0; }
+.region-inline-heading .btn { color: var(--text-2); background: transparent; }
+.region-inline-form .form-row { margin: 0; }
+.region-inline-form label { display: block; font-size: 13px; font-weight: 500; color: var(--text-2); }
+.region-capturing .chat-file-viewer-body ::selection { background: transparent; color: inherit; }
+.region-inline-form textarea { display: block; font: inherit; font-size: 13.5px; line-height: 1.5; max-height: 240px; }
+.region-inline-form textarea:focus-visible { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }
+.region-inline-form .region-question-message:empty { display: none; }
+.region-inline-form .region-question-message:not(:empty) { margin-top: 8px; }
+.region-inline-form .modal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.region-inline-bar { position: absolute; --orkas-ui-layer: chrome; bottom: 12px; left: 50%; transform: translateX(-50%); pointer-events: auto; max-width: calc(100% - 24px); width: max-content; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); box-shadow: 0 4px 24px rgba(15,18,24,.04); font-size: 12.5px; }
+.region-inline-count { display: flex; align-items: center; gap: 6px; padding-inline: 4px 12px; color: var(--text-2); white-space: nowrap; }
+.region-inline-count-value { min-width: 24px; padding: 2px 6px; box-sizing: border-box; border-radius: 6px; background: var(--primary-soft); color: var(--primary-text); font-family: var(--font-mono); font-weight: 600; text-align: center; }
+.region-inline-count.is-empty .region-inline-count-value { background: var(--surface-2); color: var(--text-2); }
+.region-inline-batch-actions, .region-inline-mode-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.region-inline-mode-actions { border-inline-start: 1px solid var(--border-strong); padding-inline-start: 8px; }
+.region-inline-bar .btn { white-space: nowrap; }
+.region-inline-bar .region-inline-discard { color: var(--danger); }
+.region-inline-bar .region-inline-discard:not(:disabled):hover { color: var(--danger-hover); }
+.region-inline-root [hidden] { display: none !important; }
+.region-inline-root :focus-visible, .region-question-open:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.region-question-links :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* Keep transient notices out of the saved document evidence. */
+.region-capturing .ui-toast-host,
+.region-capturing .region-inline-root, .region-capturing .chat-file-viewer-header, .region-capturing .chat-file-viewer-actions, .region-capturing .chat-lightbox-actions, .region-capturing .chat-lightbox-title, .region-capturing .chat-lightbox-nav, .region-capturing .chat-lightbox-zoom { visibility: hidden !important; opacity: 0 !important; transition: none !important; animation: none !important; }

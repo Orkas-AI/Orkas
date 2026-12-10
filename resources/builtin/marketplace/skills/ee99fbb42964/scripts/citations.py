@@ -216,6 +216,77 @@ def _inline_markdown(value) -> str:
     return _WS_RE.sub(" ", str(value or "")).strip()
 
 
+_ANALYSIS_REF_RE = re.compile(
+    r"(?P<literal>(?P<ticks>`+)(?!`)[^\r\n]*?(?<!`)(?P=ticks)(?!`)|https?://[^\s<>]+)"
+    r"|(?P<ref>\[[^\[\]\r\n]+\]|\([^\[\]()\r\n]+\)|（[^\[\]（）\r\n]+）)"
+)
+_ANALYSIS_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_EVIDENCE_NUMBER_RE = re.compile(r"E([0-9]{1,9})")
+_EVIDENCE_RANGE_RE = re.compile(r"(E[0-9]{1,9})\s*[-–—]\s*(E[0-9]{1,9})")
+
+
+def _annotate_unverified_analysis_refs(analysis: str, data: dict) -> str:
+    """Disclose unresolved explicit ledger references, without judging prose.
+
+    Only verifier-known claim IDs are recognized. The same quote-matched
+    evidence rows that support comparison cells determine verified IDs.
+    """
+    known = {row["id"] for row in data.get("claims", [])}
+    verified = {row["evidence_id"] for row in data.get("evidence_rows", [])}
+    unresolved = known - verified
+    if not unresolved:
+        return analysis
+    numbered = sorted((int(match.group(1)), key) for key in unresolved
+                      if (match := _EVIDENCE_NUMBER_RE.fullmatch(key)))
+
+    def annotate_line(line: str) -> str:
+        def annotate(match):
+            ref = match.group("ref")
+            if not ref:
+                return match.group(0)
+            before = line[match.start() - 1:match.start()] if match.start() else ""
+            after = line[match.end():match.end() + 1]
+            # Leave escaped text, Markdown link labels/destinations and
+            # reference definitions untouched rather than altering markup.
+            if before in ("\\", "!", "]") or (ref.startswith("[") and after in ("(", "[", ":")):
+                return ref
+            missing = []
+            for token in re.split(r"\s*[,，、;；]\s*", ref[1:-1].strip()):
+                if token in known:
+                    if token in unresolved:
+                        missing.append(token)
+                    continue
+                span = _EVIDENCE_RANGE_RE.fullmatch(token)
+                if not span or not all(key in known for key in span.groups()):
+                    return ref
+                lo, hi = (int(key[1:]) for key in span.groups())
+                if lo > hi:
+                    return ref
+                missing.extend(key for number, key in numbered if lo <= number <= hi)
+            if not missing:
+                return ref
+            marker = " (Not verified: {})".format(", ".join(dict.fromkeys(missing)))
+            return ref if line.startswith(marker, match.end()) else ref + marker
+
+        return _ANALYSIS_REF_RE.sub(annotate, line)
+
+    lines = []
+    fence = None
+    for line in analysis.splitlines(keepends=True):
+        marker = _ANALYSIS_FENCE_RE.match(line.rstrip("\r\n"))
+        if fence is not None:
+            lines.append(line)
+            if (marker and marker.group(1)[0] == fence[0]
+                    and len(marker.group(1)) >= len(fence) and not marker.group(2).strip()):
+                fence = None
+        elif marker:
+            fence = marker.group(1)
+            lines.append(line)
+        else:
+            lines.append(annotate_line(line))
+    return "".join(lines)
+
+
 def _render_evidence_markdown(rows: list) -> str:
     """Render claim-level evidence while emitting source metadata only once.
 
@@ -1280,8 +1351,8 @@ def main(argv):
             raise ValueError("--report-out requires non-empty compact_landscape.analysis_markdown")
         parts = ["# {}".format(title)]
         if boundary:
-            parts.append(boundary)
-        parts.append(analysis)
+            parts.append(_annotate_unverified_analysis_refs(boundary, data))
+        parts.append(_annotate_unverified_analysis_refs(analysis, data))
         for key in ("comparison_markdown", "evidence_markdown"):
             value = str(data.get(key) or "").strip()
             if value:
@@ -1312,14 +1383,26 @@ def _cli_stdout(result: dict, argv: list[str]) -> dict:
     data = result.get("data") if isinstance(result, dict) else None
     data = data if isinstance(data, dict) else {}
     summary = data.get("summary")
+    compact_claims = (
+        data.get("claims") or []
+        if (data.get("compact_landscape_expansion") or {}).get("enabled")
+        else []
+    )
 
     def compact_details(items: Any) -> list[dict]:
         keys = ("claim", "citation", "row", "candidate", "field", "issue")
-        return [
-            {key: item[key] for key in keys if key in item}
-            for item in (items or [])[:12]
-            if isinstance(item, dict)
-        ]
+        details = []
+        for item in (items or [])[:12]:
+            if not isinstance(item, dict):
+                continue
+            detail = {key: item[key] for key in keys if key in item}
+            index = item.get("claim")
+            # Compact verification orders claims by candidate and field.
+            # Return the stable ledger ID as well as the original audit index.
+            if isinstance(index, int) and 0 <= index < len(compact_claims):
+                detail["evidence_id"] = compact_claims[index]["id"]
+            details.append(detail)
+        return details
 
     coverage = []
     for item in (data.get("comparison_coverage") or [])[:12]:

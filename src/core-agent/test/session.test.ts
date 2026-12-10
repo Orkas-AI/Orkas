@@ -19,6 +19,40 @@ import {
 } from "../src/agent/session.js";
 
 describe("Session", () => {
+  it("checkpoints earlier tool rounds when retained reasoning fills the active budget", () => {
+    const session = new Session();
+    const budget = { ...DEFAULT_CONTEXT_BUDGET, activeProcessTrigger: 4_000, activeRetainTokens: 1_000 };
+    session.beginUserTurn([{ type: "text", text: "Verify the report" }]);
+    const reasoning = "host reasoning ".repeat(2_000);
+    session.addAssistantMessage([
+      { type: "thinking", thinking: reasoning },
+      { type: "tool_use", id: "first", name: "read_files", input: {} },
+    ]);
+    session.addToolResult("first", "First source verified");
+    expect(session.getPendingActiveCheckpoint(budget)).toBeNull();
+
+    session.addAssistantMessage([
+      { type: "thinking", thinking: "latest signed reasoning", thinkingSignature: "latest-signature" },
+      { type: "tool_use", id: "second", name: "read_files", input: {} },
+      { type: "tool_use", id: "third", name: "read_files", input: {} },
+    ]);
+    session.addToolResult("second", "Second source verified");
+    session.addToolResult("third", "Third source verified");
+    const checkpoint = session.getPendingActiveCheckpoint(budget);
+    expect(checkpoint?.groups).toHaveLength(1);
+    const input = JSON.stringify(checkpoint?.messages);
+    expect(input).toContain("First source verified");
+    expect(input).not.toContain(reasoning);
+    expect(input).not.toContain("Second source verified");
+    session.applyActiveCheckpointSummary("First source verified", checkpoint!.checkpointThroughMessageIndex);
+    const outgoing = JSON.stringify(session.getMessagesForModel());
+    expect(outgoing).not.toContain(reasoning);
+    expect(outgoing).toContain("latest-signature");
+    expect(outgoing).toContain("Second source verified");
+    expect(outgoing).toContain("Third source verified");
+    expect(session.getPendingActiveCheckpoint(budget)).toBeNull();
+  });
+
   it("keeps transport identity through active work but not completion, reset or persistence reload", () => {
     const session = new Session();
     expect(session.getProviderTurnContext()).toBeUndefined();
@@ -1695,6 +1729,45 @@ describe("Session", () => {
     }
     expect(session.estimateActiveProcessTokens()).toBeLessThan(3 * IMAGE_BLOCK_ESTIMATE_TOKENS);
     expect(session.getPendingActiveCheckpoint()).toBeNull();
+  });
+
+  it.each([
+    { limit: "single result", single: 1_400, tail: 30_000 },
+    { limit: "retained tail", single: 30_000, tail: 1_800 },
+  ])("keeps a receipt within the $limit limit after its capture expires", ({ single, tail }) => {
+    const session = new Session();
+    const imagePolicy = "openai-auto-original";
+    const budget = {
+      ...DEFAULT_CONTEXT_BUDGET, activeProcessTrigger: 1_500,
+      activeSingleStepMaxTokens: single, activeRetainTokens: tail,
+    };
+    const capture = { mediaType: "image/png", data: Buffer.from(
+      "89504e470d0a1a0a0000000d4948445200001000000010000806000000", "hex",
+    ).toString("base64") };
+    const exactReceipt = "Verified invoice balance: 701.29";
+    session.beginUserTurn([{ type: "text", text: "Reconcile the figures from the report." }]);
+    session.addAssistantMessage([{ type: "tool_use", id: "old", name: "read", input: {} }]);
+    session.addToolResult("old", "Raw report detail " + "a".repeat(10_000));
+    session.addAssistantMessage([{ type: "tool_use", id: "invoice", name: "capture", input: {} }]);
+    session.addToolResult("invoice", exactReceipt, [capture]);
+    session.addAssistantMessage([{ type: "tool_use", id: "notes", name: "read", input: {} }]);
+    session.addToolResult("notes", "First cross-check");
+
+    const select = () => session.selectPendingActiveCheckpoint(budget, undefined, undefined, true, imagePolicy).candidate!;
+    expect(JSON.stringify(session.getMessagesForModel())).toContain(capture.data);
+    expect(select().groups).toHaveLength(2);
+
+    session.addAssistantMessage([{ type: "tool_use", id: "latest", name: "read", input: {} }]);
+    session.addToolResult("latest", "Second cross-check");
+    expect(JSON.stringify(session.getMessagesForModel())).not.toContain(capture.data);
+    const checkpoint = select();
+    expect(checkpoint.groups).toHaveLength(1);
+    expect(JSON.stringify(checkpoint.messages)).toContain("Raw report detail");
+    session.applyActiveCheckpointSummary("Reviewed the initial report", checkpoint.checkpointThroughMessageIndex);
+    const modelView = JSON.stringify(session.getMessagesForModel());
+    expect(modelView).toContain(exactReceipt);
+    expect(modelView).toContain("Second cross-check");
+    expect(modelView).not.toContain("Raw report detail");
   });
 
   // Persistent-block shrink: the overflow-recovery lever for the one part of

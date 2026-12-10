@@ -52,7 +52,7 @@ export function expectedBrowserDenialIndices(
   } else if (request.kind === 'cors-preflight' || request.kind === 'cors-scheme') {
     const reason = request.kind === 'cors-preflight'
       ? "Response to preflight request doesn't pass access control check: No 'Access-Control-Allow-Origin' header is present on the requested resource."
-      : 'Cross origin requests are only supported for protocol schemes: chat-media, chrome, chrome-extension, chrome-untrusted, data, http, https.';
+      : 'Cross origin requests are only supported for protocol schemes: chat-media, chrome, chrome-extension, chrome-untrusted, data, http, https, orkas-page.';
     messages = [
       `Access to fetch at '${request.url}' from origin '${request.origin}' has been blocked by CORS policy: ${reason}`,
       'Failed to load resource: net::ERR_FAILED',

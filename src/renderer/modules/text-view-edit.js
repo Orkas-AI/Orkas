@@ -53,6 +53,7 @@ function mountTextViewEdit(opts) {
     actionsEl,
     actionIconOnly: opts.actionIconOnly === true,
     content: typeof opts.initialContent === 'string' ? opts.initialContent : '',
+    editRevision: opts.initialEditRevision,
     draft: '',
     mode: opts.initialMode === 'edit' ? 'edit' : 'view',
     destroyed: false,
@@ -81,7 +82,7 @@ function mountTextViewEdit(opts) {
     else _tveRenderView(state);
   }
   async function refreshContent() {
-    if (state.destroyed) return;
+    if (state.destroyed || isDirty()) return;
     await _tveLoadAndRender(state);
   }
 
@@ -112,6 +113,7 @@ async function _tveLoadAndRender(state) {
       return;
     }
     state.content = String(res.text || '');
+    state.editRevision = res.editRevision;
     state.draft = state.content;
     if (state.callbacks.onContentLoaded) {
       try { state.callbacks.onContentLoaded(state.content); }
@@ -148,11 +150,19 @@ function _tveRenderView(state) {
 }
 
 function _tveEnterEdit(state) {
-  if (!state.caps.edit) return;
-  state.mode = 'edit';
-  state.draft = state.content;
-  _tveRenderEditor(state);
-  _tveEmitDirty(state);
+  if (!state.caps.edit || state.destroyed || state.enteringEdit) return;
+  const enter = () => {
+    if (state.destroyed) return;
+    state.mode = 'edit';
+    state.draft = state.content;
+    _tveRenderEditor(state);
+    _tveEmitDirty(state);
+  };
+  if (!state.callbacks.beforeEnterEdit) return enter();
+  state.enteringEdit = true;
+  return Promise.resolve().then(() => state.callbacks.beforeEnterEdit()).then(allowed => {
+    if (allowed) enter();
+  }).finally(() => { state.enteringEdit = false; });
 }
 
 function _tveRenderEditor(state) {
@@ -216,26 +226,30 @@ async function _tveSave(state) {
   state.saving = true;
   _tveSetSavingUi(state, true);
   const operation = (async () => {
+    let res;
     try {
       const payload = { path: state.source.absPath, content: next };
+      if (state.editRevision !== undefined) payload.editRevision = state.editRevision;
       if (state.source.cid) payload.cid = state.source.cid;
       if (state.source.projectId) payload.projectId = state.source.projectId;
-      const res = await window.orkas.invoke('produced.writeText', payload);
-      if (state.destroyed) return;
-      if (!res || !res.ok) {
-        await uiAlert(_tveLabel('contexts.save_failed', 'Save failed. Please try again.'));
-        return;
-      }
+      res = await window.orkas.invoke('produced.writeText', payload);
     } catch (err) {
       if (state.destroyed) return;
       await uiAlert(_tveLabel('contexts.save_failed', 'Save failed. Please try again.'));
       return;
     }
-    state.content = next;
-    state.draft = next;
+    if (state.destroyed) return;
+    if (!res?.ok) {
+      if (res?.error === 'file_edit_conflict') await _showTextEditConflict(next);
+      else await uiAlert(_tveLabel('contexts.save_failed', 'Save failed. Please try again.'));
+      return;
+    }
+    state.content = res.text ?? next;
+    state.draft = state.content;
+    state.editRevision = res.editRevision;
     _tveRenderView(state);
     if (state.callbacks.onSaved) {
-      try { state.callbacks.onSaved(next); }
+      try { state.callbacks.onSaved(state.content); }
       catch (err) { _tveLog.warn('onSaved threw', err); }
     }
   })();
@@ -258,7 +272,7 @@ function _tveActionButton(state, action, labelKey, iconName, extraClass) {
   const icon = (typeof window !== 'undefined' && typeof window.uiIconHtml === 'function')
     ? window.uiIconHtml(iconName, 'ui-icon ctx-viewer-action-icon')
     : escapeHtml(label);
-  return `<button type="button" class="${cls}" data-tve-action="${action}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${icon}</button>`;
+  return `<button data-action-tooltip type="button" class="${cls}" data-tve-action="${action}" aria-label="${escapeHtml(label)}">${icon}</button>`;
 }
 
 function _tveEmitDirty(state) {

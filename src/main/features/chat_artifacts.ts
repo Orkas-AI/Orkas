@@ -36,6 +36,7 @@ import * as fsp from 'node:fs/promises';
 import { setImmediate as yieldToHost } from 'node:timers/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import type ZipArchive from 'adm-zip';
 
 import {
   artifactDirForConversation,
@@ -49,6 +50,7 @@ import { logErrorSummary, maskId } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
 import { writeTextAtomicSync } from '../storage';
 import { replaceDirectoryAtomically } from '../util/atomic-directory-replace';
+import { copyLocalFileAtomic } from '../util/file-import';
 import { fileEditLock } from '../util/locks';
 
 const log = createLogger('chat_artifacts');
@@ -75,6 +77,12 @@ const META_FILENAME = '__orkas-meta.json';
 // bridge script), never read from disk; `create_artifact` rejects files under
 // it so an artifact can't shadow the real bridge.
 export const RESERVED_PREFIX = '__orkas/';
+
+/** Host-owned names have the same identity on case-insensitive filesystems. */
+export function isReservedArtifactAsset(relative: string): boolean {
+  const name = relative.normalize('NFC').toLowerCase();
+  return name === META_FILENAME || name.startsWith(META_FILENAME + '/') || name.startsWith(RESERVED_PREFIX);
+}
 export const BRIDGE_RELPATH = '__orkas/bridge.js';
 export const BRIDGE_SCRIPT_TAG = `<script src="${BRIDGE_RELPATH}"></script>`;
 
@@ -414,7 +422,7 @@ export async function createArtifact(
     let rel: string;
     try { rel = safeRelPath(f.path); }
     catch (err) { return { ok: false, error: `file path ${JSON.stringify((raw as { path?: unknown }).path)}: ${(err as Error).message}` }; }
-    if (rel === META_FILENAME || rel.startsWith(RESERVED_PREFIX)) {
+    if (isReservedArtifactAsset(rel)) {
       return { ok: false, error: `file path "${rel}" is reserved` };
     }
     const lc = rel.toLowerCase();
@@ -803,6 +811,82 @@ export function resolveArtifactFilePath(
 /** Remove every artifact for a conversation (`chat_artifacts/<cid>/`). Returns
  *  the number of artifact directories removed. Called from
  *  `chats.deleteConversation` next to `chat_attachments.purgeByCid`. */
+function listArtifactFilesRel(dir: string, prefix = ''): string[] {
+  const out: string[] = [];
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(path.join(dir, prefix), { withFileTypes: true }); }
+  catch { return out; }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...listArtifactFilesRel(dir, rel));
+    else if (entry.isFile()) out.push(rel);
+  }
+  return out;
+}
+
+type ArtifactSnapshotAsset = {
+  rel: string; source: string; size: number; dev: number; ino: number; mtimeMs: number; ctimeMs: number;
+};
+
+async function artifactSnapshotAssets(root: string, resolve: (rel: string) => string | undefined, limit: number,
+  onSizeLimit?: () => void): Promise<ArtifactSnapshotAsset[] | null> {
+  const entries: ArtifactSnapshotAsset[] = [];
+  let size = 0;
+  for (const rel of listArtifactFilesRel(root)) {
+    if (isReservedArtifactAsset(rel)) continue;
+    const source = resolve(rel);
+    if (!source) continue;
+    const info = await fsp.lstat(source);
+    if (!info.isFile()) return null;
+    if (size + info.size > limit) {
+      onSizeLimit?.();
+      return null;
+    }
+    const { dev, ino, mtimeMs, ctimeMs } = info;
+    size += info.size;
+    entries.push({ rel, source, size: info.size, dev, ino, mtimeMs, ctimeMs });
+  }
+  return entries.some(entry => entry.rel === 'index.html') ? entries : null;
+}
+
+async function prepareArtifactSnapshot(uid: string, cid: string, id: string, revision: number | undefined, limit: number,
+  onSizeLimit?: () => void, shouldCommit?: () => boolean) {
+  const dir = resolveArtifactDir(uid, cid, id);
+  const stillCurrent = () => (readArtifactMeta(uid, cid, id)?.revision ?? 1) === (revision ?? 1)
+    && (shouldCommit?.() ?? true);
+  if (!dir.ok || !stillCurrent()) return null;
+  const entries = await artifactSnapshotAssets(dir.dirPath, rel => {
+    const file = resolveArtifactFilePath(uid, cid, id, rel);
+    return file.ok ? file.absPath : undefined;
+  }, limit, onSizeLimit);
+  return entries && stillCurrent() ? { entries, stillCurrent } : null;
+}
+
+class ArtifactSnapshotChanged extends Error {}
+
+/** Preserve the requested assets for a local quote without compressing them. */
+export async function snapshotArtifactRevision(uid: string, cid: string, id: string, revision: number | undefined, limit: number,
+  destination: string, onSizeLimit?: () => void, shouldCommit?: () => boolean): Promise<boolean> {
+  const source = await prepareArtifactSnapshot(uid, cid, id, revision, limit, onSizeLimit, shouldCommit);
+  if (!source) return false;
+  try {
+    await replaceDirectoryAtomically(destination, async staged => {
+      for (const entry of source.entries) {
+        await copyLocalFileAtomic(entry.source, path.join(staged, entry.rel), { bytes: entry.size, mtimeMs: entry.mtimeMs },
+          fs.constants.COPYFILE_FICLONE);
+        const stat = await fsp.lstat(entry.source);
+        if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino || stat.size !== entry.size
+            || stat.mtimeMs !== entry.mtimeMs || stat.ctimeMs !== entry.ctimeMs) throw new ArtifactSnapshotChanged();
+      }
+    }, undefined, { assertReady: () => { if (!source.stillCurrent()) throw new ArtifactSnapshotChanged(); } });
+  } catch (error) {
+    if (error instanceof ArtifactSnapshotChanged) return false;
+    throw error;
+  }
+  return true;
+}
+
 export async function purgeByCid(userId: string, cid: string): Promise<number> {
   let safeConvId: string;
   try { safeConvId = safeCid(cid); }

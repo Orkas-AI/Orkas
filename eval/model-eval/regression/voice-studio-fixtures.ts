@@ -233,7 +233,16 @@ export function inspectVoiceFixture(id: string, root: string, published?:readonl
       const secondHz = id === 'voice-revise-text' ? 880 : 660;
       const second = id === 'voice-local-mix' ? 1.6 : 1.5;
       result.contentMatched = energy(0.3, 440) > 0.005 && energy(0.3, 440) > energy(0.3, 660) * 5 && energy(second, secondHz) > 0.005 && energy(second, secondHz) > energy(second, 440) * 5;
-      if (id === 'voice-local-mix') result.contentMatched &&= energy(1.1, 220) > 0.0001 && energy(0.3, 220) < energy(0.3, 440) * 0.5;
+      if (id === 'voice-local-mix') {
+        // The continuous supplied tone must remain audible in both recordings
+        // and the gap, at a lower level than the foreground recordings.
+        result.contentMatched &&= energy(1.1, 220) > 0.0001
+          && [0.3, 1.6, 2.1].every(start => {
+            const music = energy(start, 220);
+            const foreground = energy(start, start < 1 ? 440 : 660);
+            return music > 0.0001 && music < foreground * 0.5;
+          });
+      }
 
     } catch { result.decoded = false; }
   }

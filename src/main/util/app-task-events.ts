@@ -33,7 +33,7 @@ export function captureAppTaskEvent(uid: string, kind: string, raw: unknown): bo
         let entries = prompts.get(key);
         if (!entries) { if (prompts.size >= 128) return true; entries = new Map(); prompts.set(key, entries); }
         if (entries.size >= 16 && !entries.has(payload.request_id)) return true;
-        const { cid: _cid, uid: _uid, user_id: _user, ...visible } = payload;
+        const { cid: _cid, uid: _uid, user_id: _user, allow_trusted_auto_approval: _auto, ...visible } = payload;
         entries.set(payload.request_id, { id: payload.request_id, kind, payload: visible });
     }
     return true;

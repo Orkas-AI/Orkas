@@ -100,6 +100,143 @@ rl.on('line', (line) => {
 }
 
 test.describe('connectors', () => {
+test('offers Square browser sign-in and the existing personal token setup on one card', async ({ orkas }) => {
+    const page = orkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    const card = page.locator('.connector-card[data-id="square"]');
+    await expect(card).toBeVisible();
+    await expect(page.locator('.connector-card[data-id="square-oauth"]')).toHaveCount(0);
+    await card.getByRole('button', { name: 'Connect', exact: true }).click();
+    const choice = page.getByRole('dialog', { name: 'Choose how to connect Square' });
+    await expect(choice.getByRole('button', { name: 'Sign in with Square' })).toBeVisible();
+    await choice.getByRole('button', { name: 'Use a personal access token' }).click();
+    const tokenSetup = page.getByRole('dialog', { name: 'Connect Square' });
+    await expect(tokenSetup.locator('.form-row label')).toContainText('Personal Access Token');
+    await expect(tokenSetup.locator('input[type="password"]')).toBeVisible();
+  });
+
+  test('shows WhatsApp Business when the server supplies its hosted OAuth catalog entry', async ({ connectorOrkas }, testInfo) => {
+    const page = connectorOrkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    await page.locator('#connectors-search-input').fill('WhatsApp');
+    const card = page.locator('#connectors-grid-available .connector-card[data-id="whatsapp"]');
+    await expect(card).toHaveCount(0);
+
+    await connectorOrkas.electronApp!.evaluate((_electron, immediate) => {
+      const { clientConfig } = (process as any).mainModule.require("./src/main/features/client_config.ts");
+      clientConfig.applyServerPayload({ immediate }, "connector-test-fixture");
+    }, {
+      'connectors.catalog': [{
+        id: 'whatsapp', display_name: 'WhatsApp Business', category: 'communication',
+        description_en: 'View business numbers and templates, and send WhatsApp messages. Requires Cloud API.',
+        description_zh: '查看已开通 Cloud API 的商家号码和模板，发送 WhatsApp 消息。',
+        auth_mode: 'composio', composio: { toolkit: 'whatsapp', auth_config_id: 'ac_whatsapp_fixture' },
+      }],
+    });
+    await page.evaluate(() => (window as any).loadConnectors());
+    await expect(card.getByText('WhatsApp Business', { exact: true })).toBeVisible();
+    await expect(card.locator('.connector-card-desc')).toContainText('Requires Cloud API.');
+    await expect(card.locator('[data-act="connect"]')).toBeEnabled();
+
+    await page.setViewportSize({ width: 760, height: 640 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await expect(card.locator('.connector-card-desc')).toContainText('已开通 Cloud API');
+    await expect(card.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+    await card.screenshot({ path: testInfo.outputPath('whatsapp-card-zh-narrow.png') });
+  });
+
+  test('shows the new official connectors and enables Zoho only with the Server capability', async ({
+    connectorOrkas,
+  }, testInfo) => {
+    const page = connectorOrkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    const search = page.locator('#connectors-search-input');
+    const cardFor = (id: string) => page.locator(`#connectors-grid-available .connector-card[data-id="${id}"]`);
+    for (const [id, name, action] of [
+      ['resend', 'Resend', 'connect'],
+      ['posthog', 'PostHog', 'connect'],
+      ['vercel', 'Vercel', 'connect'],
+      ['zoho-desk', 'Zoho Desk', 'unsupported-connect'],
+      ['zoho-books', 'Zoho Books', 'unsupported-connect'],
+    ]) {
+      await search.fill(name);
+      const card = cardFor(id);
+      await expect(card.getByText(name, { exact: true })).toBeVisible();
+      await expect(card.locator('.connector-card-icon svg')).toBeVisible();
+      await expect(card.locator(`[data-act="${action}"]`)).toBeVisible();
+    }
+    await connectorOrkas.electronApp!.evaluate((_electron, immediate) => {
+      const { clientConfig } = (process as any).mainModule.require("./src/main/features/client_config.ts");
+      clientConfig.applyServerPayload({ immediate }, "connector-test-fixture");
+    }, {
+      'connectors.zoho_available': true,
+      'connectors.catalog': [{
+        id: 'meta-ads', display_name: 'Meta Ads', category: 'commerce',
+        description_en: 'Read Meta ad accounts and performance reports.',
+        auth_mode: 'composio', composio: { toolkit: 'metaads', auth_config_id: 'ac_metaads_fixture' },
+      }],
+    });
+    await page.evaluate(() => (window as any).loadConnectors());
+    await search.fill('Meta Ads');
+    await expect(cardFor('meta-ads').locator('[data-act="connect"]')).toBeEnabled();
+    for (const [id, name] of [['meta-ads', 'Meta Ads'], ['tiktok-ads', 'TikTok Ads']]) {
+      await search.fill(name);
+      const card = cardFor(id);
+      await expect(card.locator('.connector-card-desc')).toContainText('create paused drafts, and edit targeting and creatives');
+      await expect(card.locator('[data-act="connect"]')).toBeEnabled();
+      await card.screenshot({ path: testInfo.outputPath(`${id}-card-en.png`) });
+    }
+
+    await page.setViewportSize({ width: 760, height: 640 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    for (const [id, name] of [['meta-ads', 'Meta Ads'], ['tiktok-ads', 'TikTok Ads']]) {
+      await search.fill(name);
+      const card = cardFor(id);
+      await expect(card.locator('.connector-card-desc')).toContainText('创建暂停的广告草稿，编辑定向和素材');
+      await expect(card.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+      await card.screenshot({ path: testInfo.outputPath(`${id}-card-zh-narrow.png`) });
+    }
+    for (const [id, name, description] of [
+      ['zoho-desk', 'Zoho Desk', '客服工单'],
+      ['zoho-books', 'Zoho Books', '发票'],
+    ]) {
+      await search.fill(name);
+      const card = cardFor(id);
+      await expect(card.locator('.connector-card-desc')).toContainText(description);
+      await expect(card.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+      await card.screenshot({ path: testInfo.outputPath(`${id}-card-zh-narrow.png`) });
+    }
+  });
+
+  test('finds the three official connectors and honors SharePoint release availability', async ({ connectorOrkas }, testInfo) => {
+    const page = connectorOrkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    const search = page.locator('#connectors-search-input');
+    for (const [id, name, description, action] of [
+      ['tiktok-ads', 'TikTok Ads', 'ad accounts and performance', 'connect'],
+      ['sharepoint', 'SharePoint', 'SharePoint sites', 'unsupported-connect'],
+      ['wps365', 'WPS 365', 'enterprise account', 'connect'],
+    ]) {
+      await search.fill(name);
+      const card = page.locator(`#connectors-grid-available .connector-card[data-id="${id}"]`);
+      await expect(card).toBeVisible();
+      await expect(card.getByText(name, { exact: true })).toBeVisible();
+      await expect(card.locator('.connector-card-desc')).toContainText(description);
+      await expect(card.locator('.connector-card-icon svg')).toBeVisible();
+      if (id === 'tiktok-ads') {
+        await expect(card.locator('.connector-card-icon svg path')).toHaveCSS('fill', 'rgb(0, 0, 0)');
+      }
+      await expect(card.locator(`[data-act="${action}"]`)).toBeVisible();
+      await card.screenshot({ path: testInfo.outputPath(`${id}-card.png`) });
+    }
+    await page.setViewportSize({ width: 760, height: 640 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    const wps = page.locator('.connector-card[data-id="wps365"]');
+    await expect(wps.locator('.connector-card-desc')).toContainText('企业账号');
+    await expect(wps.locator('[data-act="connect"]')).toBeVisible();
+    await wps.screenshot({ path: testInfo.outputPath('wps365-card-zh-narrow.png') });
+  });
+
   test('finds OpenSEO with the bundled official brand icon', async ({ connectorOrkas }, testInfo) => {
     const page = connectorOrkas.page!;
     await openSidebarEntry(page, '#connectors-btn');
@@ -118,6 +255,56 @@ test.describe('connectors', () => {
     await expect(card).toContainText('部分操作消耗 OpenSEO 额度');
     await expect(card.getByRole('button', { name: '连接', exact: true })).toBeVisible();
     await card.screenshot({ path: testInfo.outputPath('openseo-card-zh-narrow.png') });
+  });
+
+  test('keeps the connector action highlighted under a stationary pointer during status refresh', async ({ connectorOrkas }, testInfo) => {
+    const page = connectorOrkas.page!;
+    await openSidebarEntry(page, '#connectors-btn');
+    await page.locator('#connectors-search-input').fill('OpenSEO');
+    const card = page.locator('.connector-card[data-id="openseo"]');
+    const action = card.locator('[data-act="connect"]');
+
+    for (const [lang, width, height] of [['en', 1280, 800], ['zh', 760, 640]] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(async lang => {
+        const app = window as any;
+        await app.loadConnectors();
+        await app.setLang(lang);
+      }, lang);
+      await page.mouse.move(1, 1);
+      await expect(action).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      const filled = await action.evaluate(el => getComputedStyle(el).color);
+      await card.hover();
+      await expect(action).toHaveCSS('background-color', filled);
+
+      const afterRefresh = await page.evaluate(async () => {
+        const selector = '.connector-card[data-id="openseo"] [data-act="connect"]';
+        const colors: string[] = [];
+        const sample = () => colors.push(getComputedStyle(document.querySelector(selector)!).backgroundColor);
+        const app = window as any;
+        const loading = app.loadConnectors();
+        sample();
+        await loading;
+        sample();
+        await app.verifyConnectors();
+        sample();
+        await new Promise<void>(resolve => requestAnimationFrame(() => { sample(); resolve(); }));
+        return colors;
+      });
+      expect(afterRefresh).toEqual(Array(4).fill(filled));
+      await card.screenshot({ path: testInfo.outputPath(`connector-hover-${lang}.png`) });
+
+      await page.mouse.move(1, 1);
+      await expect(action).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      await action.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      await expect(action).toBeFocused();
+      await expect(action).toHaveCSS('background-color', filled);
+      await page.evaluate(() => (window as any).loadConnectors());
+      await expect(action).toBeFocused();
+      await expect(action).toHaveCSS('background-color', filled);
+    }
   });
 
   test('browses available connectors by category with localized chips and a narrow layout', async ({ connectorOrkas }, testInfo) => {
@@ -416,8 +603,8 @@ test.describe('connectors', () => {
     // Inspecting the details never approves or sends the operation.
     expect(JSON.parse(readFileSync(callStatePath, 'utf8'))).toEqual([]);
     await expect(actionConfirmation.locator('[data-act="cancel"]')).toBeVisible();
-    await expect(actionConfirmation.locator('[data-id="allow_run"]')).toBeVisible();
-    await actionConfirmation.locator('[data-id="allow_run"]').click();
+    await expect(actionConfirmation.locator('[data-id="allow_run"]')).toHaveCount(0);
+    await actionConfirmation.locator('[data-id="allow_once"]').click();
     await expect(actionConfirmation).toHaveCount(0);
     await page.evaluate(() => (window as any).setLang('en'));
     await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]', {
@@ -426,7 +613,7 @@ test.describe('connectors', () => {
     expect(JSON.parse(readFileSync(callStatePath, 'utf8'))).toEqual([{ name: 'e2e_echo', arguments: { text: 'roundtrip' } }]);
   });
 
-  test('connects to a real local MCP server and expires task approval before the next task', async ({ modelOrkas }) => {
+  test('requires fresh one-time approval for an unclassified local MCP action', async ({ modelOrkas }) => {
     const { page, instance, callStatePath, startConnectorChat } = await connectLocalMcp(modelOrkas);
     await startConnectorChat();
 
@@ -438,7 +625,8 @@ test.describe('connectors', () => {
     const actionConfirmation = page.locator('.bash-permission-dialog');
     await expect(actionConfirmation).toBeVisible();
     expect(JSON.parse(readFileSync(callStatePath, 'utf8'))).toEqual([]);
-    await actionConfirmation.locator('[data-id="allow_run"]').click();
+    await expect(actionConfirmation.locator('[data-id="allow_run"]')).toHaveCount(0);
+    await actionConfirmation.locator('[data-id="allow_once"]').click();
     await expect(actionConfirmation).toHaveCount(0);
     await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]', {
       hasText: 'E2E connector tool round trip completed.',
@@ -449,8 +637,7 @@ test.describe('connectors', () => {
       name: 'e2e_echo',
       arguments: { text: 'roundtrip' },
     }]);
-    // Task approval leaves global permissions unchanged and expires at task
-    // completion. A new task must ask again without changing global trust.
+    // One-time approval preserves global permissions and never approves the next task.
     expect(await modelOrkas.invoke('permissions.getLocalExec')).toMatchObject({ mode: 'all_files_approval' });
     await startConnectorChat();
     modelOrkas.setConnectorToolScenario(instance.id);
@@ -458,7 +645,7 @@ test.describe('connectors', () => {
     await page.locator('#new-chat-send-btn').click();
     await expect(actionConfirmation).toBeVisible();
     expect(JSON.parse(readFileSync(callStatePath, 'utf8'))).toHaveLength(1);
-    await actionConfirmation.locator('[data-id="allow_run"]').click();
+    await actionConfirmation.locator('[data-id="allow_once"]').click();
     await expect(actionConfirmation).toHaveCount(0);
     await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]', {
       hasText: 'E2E connector tool round trip completed.',

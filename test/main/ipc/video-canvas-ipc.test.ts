@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -309,6 +310,49 @@ describe('a change to a video', () => {
     expect(read.jobs).toEqual([]);
     expect(renders.signals).toHaveLength(0);
   });
+
+  it('updates after delivering the old cut and skips a second update after the new version ships', async () => {
+    const { cid, video } = await seeded(false);
+    const production = path.resolve(video, '../..');
+    const output = path.join(production, 'render', 'main.mp4');
+    const manifest = path.join(video, 'manifest.json');
+    const { renderVideoTimeline, videoTimelineSourceHash } = await import('../../../src/main/features/video_timeline_render');
+    const { shipVideoFile } = await import('../../../src/main/features/video_timeline_ship');
+    const { bundledFfmpegPaths } = await import('../../../src/main/util/bundled-runtime');
+    const { sha256OfFileStream } = await import('../../../src/main/util/sha256');
+    const putRender = (file: string, color: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      execFileSync(bundledFfmpegPaths().ffmpeg!, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+        '-i', `color=c=${color}:s=64x64:r=10:d=1`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+      fs.writeFileSync(path.join(video, '.last-render.json'), JSON.stringify({
+        output: path.relative(production, file),
+        source_sha256: videoTimelineSourceHash({ manifest: fs.readFileSync(manifest, 'utf8'), page: '', product: '' }),
+      }));
+    };
+    putRender(output, 'red');
+    const originalHash = await sha256OfFileStream(output);
+    expect(await setWords(cid, 'Light your desk')).toMatchObject({ ok: true });
+    const retained = await shipVideoFile({
+      productionDirAbs: production, videoDirAbs: video, videoPathAbs: output, allowedRoots: [production],
+      override: { codes: ['DELIVERY_TIMELINE_CHANGED'], reason: 'Keep the previous cut for now.' },
+    });
+    expect(retained).toMatchObject({ ok: true, version: { id: 'v1', sha256: originalHash } });
+
+    vi.mocked(renderVideoTimeline).mockImplementationOnce(async ({ outputAbsPath }) => {
+      expect(JSON.parse(fs.readFileSync(manifest, 'utf8')).scenes[0].text.headline.value).toBe('Light your desk');
+      putRender(outputAbsPath, 'blue');
+      return { ok: true, op: 'video.render' };
+    });
+    expect(await update(cid)).toEqual({ ok: true });
+    const { videoUpToDate } = await import('../../../src/main/features/video_canvas');
+    await vi.waitFor(async () => expect(await videoUpToDate(production, 'main')).toBe(true));
+    expect(await update(cid)).toEqual({ ok: true, unchanged: true });
+    expect(renderVideoTimeline).toHaveBeenCalledTimes(1);
+    const { versions } = JSON.parse(fs.readFileSync(path.join(production, 'versions.json'), 'utf8'));
+    expect(versions.map((version: { id: string }) => version.id)).toEqual(['v1', 'v2']);
+    expect(versions[1].sha256).not.toBe(originalHash);
+    expect(await sha256OfFileStream(path.resolve(production, versions[0].path))).toBe(originalHash);
+  }, 15_000);
 
   it('renders a video that never went out', async () => {
     const { cid } = await seeded(false);

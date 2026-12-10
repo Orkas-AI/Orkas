@@ -3,6 +3,40 @@ import path from 'node:path';
 import { test, expect } from './fixtures/orkas';
 
 test.describe('inline historical task cleanup', () => {
+  test('shows pending history in the settings description size', async ({ orkas }, testInfo) => {
+    await orkas.electronApp!.evaluate(({ ipcMain }) => {
+      const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', async (event, request) => {
+        if (request.channel === 'conversations.cleanup.preview') {
+          ipcMain.removeHandler('orkas.invoke');
+          ipcMain.handle('orkas.invoke', original);
+          await new Promise<void>(resolve => ipcMain.once('cleanup-preview-resume', () => resolve()));
+        }
+        return original(event, request);
+      });
+    });
+    const page = orkas.page!;
+    await page.locator('#settings-btn').click();
+    await page.locator('[data-settings-tab="data"]').click();
+    const section = page.locator('#settings-task-cleanup');
+    try {
+      for (const [lang, width, height, label] of [
+        ['en', 1280, 800, 'Loading…'],
+        ['zh', 680, 700, '加载中…'],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate(async lang => { await (window as any).setLang(lang); }, lang);
+        await expect(section.getByRole('status')).toHaveText(label);
+        await section.screenshot({ path: testInfo.outputPath(`cleanup-loading-${lang}-${width}.png`) });
+        await expect(section.getByText(label, { exact: true })).toHaveCSS('font-size', '12px');
+      }
+    } finally {
+      await orkas.electronApp!.evaluate(({ ipcMain }) => { ipcMain.emit('cleanup-preview-resume'); });
+    }
+    await expect(section.getByRole('status')).toHaveText('暂无可清理任务');
+  });
+
   test('shows remaining history after cleanup and requires a new selection', async ({ orkas }, testInfo) => {
     const cids: string[] = [];
     for (const title of ['Selected history', 'History left for review']) {
@@ -345,11 +379,14 @@ test.describe('inline historical task cleanup', () => {
       root.apiFetch = observedFetch;
       root.__cleanupLifetimeEvidence = { rows, get overflow() { return overflow; }, restore() {
         if (root.apiFetch === observedFetch) root.apiFetch = apiFetch;
-        for (const method of ['probe', 'notifyTurnEnd']) if (video?.[method] === wrappers[method]) video[method] = originals[method as keyof typeof originals];
+        for (const method of ['probe', 'notifyTurnEnd'] as const) {
+          if (video && wrappers[method] && video[method] === wrappers[method]) video[method] = originals[method];
+        }
       } };
     }, cid);
     const markStage = (stage: 'cleanup' | 'absence-check' | 'restore' | 'recovered') =>
       app.electronApp!.evaluate((_electron, stage) => { (globalThis as any).__cleanupLifetimeEvidence.state.stage = stage; }, stage);
+    const historyDiagnosticCheckpoint = app.rendererDiagnosticCheckpoint();
     let evidence: any;
     try {
       await section.locator('[data-cleanup-action="confirm"]').click();
@@ -412,6 +449,7 @@ test.describe('inline historical task cleanup', () => {
     expect(absenceCalls.length).toBeGreaterThan(0);
     expect(absenceCalls.every((row: any) => row.settled && !row.ok && row.knownMissing)).toBe(true);
     expect(historyCalls.some((row: any) => row.startStage === 'recovered' && row.settled && row.ok)).toBe(true);
+    await app.acknowledgeInvokeFailures('conversations.history', failures.length, historyDiagnosticCheckpoint);
   });
   for (const inProject of [false, true]) test(`previews, cancels, excludes, cleans and restores ${inProject ? 'project' : 'personal'} history using real IPC and storage`, async ({ orkas }, testInfo) => {
     if (inProject) test.setTimeout(120_000);

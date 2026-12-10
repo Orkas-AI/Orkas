@@ -12,6 +12,27 @@ const skillBody = (name: string): string => readFileSync(
 );
 
 describe('UIDesigner shipped source-authority contracts', () => {
+  it('observes the requested viewport and reached state while checking preserved components', () => {
+    const executor = skillBody('ui-design-executor');
+    const source = skillBody('ui-design-source');
+    expect(executor).toMatch(/explicitly requested width[^\n]*receipt reports that width/i);
+    expect(executor).toMatch(/layout-changing state[^.]*capture_after_steps:true/i);
+    expect(executor).toMatch(/retire superseded feedback and actions/i);
+    expect(executor).toMatch(/preserved structure, styles, and existing interactions/i);
+    expect(source).toMatch(/visible geometry[^.]*region edges/i);
+    expect(source).toMatch(/anchors at the same visual scale/i);
+  });
+
+  it('makes primary-flow outcome triggers available in the default executor without duplicating specialist guidance', () => {
+    const executor = skillBody('ui-design-executor');
+    const controls = skillBody('ui-controls-accessibility');
+    expect(executor).toMatch(/both outcomes reachable through the primary control flow/i);
+    expect(executor).toContain('documented sample inputs or a deterministic local mock resolver');
+    expect(executor).toMatch(/must not be the only route to an ordinary product failure state/i);
+    expect(executor).toMatch(/Static navigation or presentation screens do not need artificial data-fetch states/i);
+    expect(controls).not.toContain('documented sample inputs or a deterministic local mock resolver');
+  });
+
 it('keeps repo source read-only until the user asks for code changes', () => {
     expect(shippedAgent.workflow).toMatch(
       /repo source is read-only unless the user explicitly asked for code changes/i,
@@ -205,7 +226,7 @@ it('keeps only UIDesigner routing boundaries resident and delegates source mecha
 
     const revisionPrompt = promptWith('ui-design-executor', 'ui-artifact-workspace');
     expect(revisionPrompt).toMatch(/desktop plus mobile evidence only when the user explicitly requests/i);
-    expect(revisionPrompt).toMatch(/otherwise omit target for desktop/i);
+    expect(revisionPrompt).toMatch(/target:"desktop"` by default/i);
     expect(revisionPrompt).toMatch(/screenshots:true.*final visual review/i);
     expect(revisionPrompt).toMatch(/follow-up[\s\S]*baseline revision N[\s\S]*exactly once to N\+1/i);
 

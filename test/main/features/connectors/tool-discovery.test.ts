@@ -7,6 +7,24 @@ const tool = (name: string, description = 'Read a fixture'): ToolSchema => ({ na
 const visible = (tools: ToolSchema[], id = 'custom-fixture', name = 'Fixture') => [{ instance: { id, display_name: name } as any, tools }];
 
 describe('bounded connector discovery', () => {
+  it('returns the current per-action batch limit with the full schema', () => {
+    const discover = createConnectorToolDiscovery();
+    const governed: ToolSchema = {
+      ...tool('read_reports'), orkas_action_policy: { risk: 'R', confirmation: 'none', max_batch_size: 25 },
+    };
+    const ungoverned = tool('read_status');
+    for (const params of [{ tool_name: governed.name }, { query: 'reports' }, {}]) {
+      const result = discover(visible([governed, ungoverned]), { connector_id: 'custom-fixture', ...params });
+      expect(result.tools?.find(entry => entry.name === governed.name)).toMatchObject({
+        input_schema: governed.input_schema, max_batch_size: 25,
+      });
+    }
+    const current = { ...governed, orkas_action_policy: { ...governed.orkas_action_policy!, max_batch_size: 10 } };
+    const all = discover(visible([current, ungoverned]), { connector_id: 'custom-fixture' });
+    expect(all.tools?.[0].max_batch_size).toBe(10);
+    expect(all.tools?.[1]).not.toHaveProperty('max_batch_size');
+  });
+
   it('uses browsing/search defaults for out-of-range counts and preserves exact-schema conflicts', () => {
     const discover = createConnectorToolDiscovery();
     const scoped = visible(Array.from({ length: 40 }, (_, i) => tool(`report_${i}`, 'Read report')));
@@ -175,6 +193,12 @@ describe('bounded connector discovery', () => {
   });
 
   it.each([
+    [{ connector_id: '' }, 'connector_id must be a non-empty string', 'invalid_connector_id'],
+    [{ connector_id: ' ' }, 'connector_id must be a non-empty string', 'invalid_connector_id'],
+    [{ tool_name: '' }, 'tool_name must be a non-empty string', 'invalid_tool_name'],
+    [{ tool_name: ' ' }, 'tool_name must be a non-empty string', 'invalid_tool_name'],
+    [{ connector_id: 'x', tool_name: 'read', offset: 0 }, 'tool_name cannot be combined', 'conflicting_fields'],
+    [{ connector_id: 'x', tool_name: 'read', limit: 8 }, 'tool_name cannot be combined', 'conflicting_fields'],
     [{ connector_id: 4 }, 'connector_id must be a non-empty string', 'invalid_connector_id'],
     [{ tool_name: false }, 'tool_name must be a non-empty string', 'invalid_tool_name'],
     [{ query: '' }, 'query must be a non-empty string', 'invalid_query'],

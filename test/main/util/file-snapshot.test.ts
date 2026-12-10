@@ -56,6 +56,23 @@ describe('source-validated derived file snapshots', () => {
     expect(await cache.read(file, async () => 'again')).toBe('again');
   });
 
+  it('does not reuse a read started before explicit invalidation', async () => {
+    const file = fixture();
+    const cache = new FileSnapshotCache<string>(value => value.length);
+    const started = Promise.withResolvers<void>();
+    const old = Promise.withResolvers<string>();
+    const reading = cache.read(file, () => {
+      started.resolve();
+      return old.promise;
+    });
+    await started.promise;
+    cache.clear();
+    old.resolve('first');
+    await reading;
+    expect(await cache.read(file, async () => 'recovered')).toBe('recovered');
+    expect(await cache.read(file, async () => 'wrong')).toBe('recovered');
+  });
+
   it('keeps cold source reads bounded without losing input order', async () => {
     let active = 0, peak = 0;
     const values = await mapFileSnapshots(Array.from({ length: 40 }, (_, index) => index), async index => {

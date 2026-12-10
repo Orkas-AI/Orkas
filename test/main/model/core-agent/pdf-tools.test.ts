@@ -18,6 +18,7 @@ vi.mock('../../../../src/main/features/permissions', async (importOriginal) => (
 }));
 
 import { createPdfTools } from '../../../../src/main/model/core-agent/pdf-tools';
+import { _resetForTest, _setBroadcastForTest, respond, type BashPermissionInfo } from '../../../../src/main/model/core-agent/bash-permissions';
 import { runProgramWithTools } from '../../../helpers/programmatic-tools';
 
 let root = '';
@@ -63,14 +64,28 @@ describe('PDF built-in tools', () => {
     const result = await runProgramWithTools([tool('edit_pdf')], `
       const result = await tools.edit_pdf({ action: 'extract_pages', input_path: 'source.pdf', output_path: 'final.pdf', pages: [2] });
       if (!result.ok) throw Error(result.content);
-      text('PDF edited.');
+      if (result.artifacts.length !== 1) throw Error('Missing edited PDF');
+      json(result.artifacts[0]);
     `, root);
     expect(result.isError).not.toBe(true);
     expect(written).toEqual([path.join(root, 'final.pdf')]);
+    expect(result.content).toContain(JSON.stringify({ path: 'final.pdf', operation: 'create', exists: true, bytes: fs.statSync(written[0]).size }));
+    expect(result.content).toContain('"changed_files":{"total":1');
     const final = await PDFDocument.load(fs.readFileSync(written[0]));
     expect(final.getPageCount()).toBe(1);
     expect(final.getPage(0).getWidth()).toBe(400);
     expect(fs.readFileSync(source)).toEqual(original);
+  });
+
+  it('preserves the committed PDF observation if a later callback fails', async () => {
+    await makePdf(path.join(root, 'source.pdf'));
+    const edit = createPdfTools({ extraRoots: [root], onFileWritten: () => { throw Error('registration failed'); } })
+      .find(entry => entry.name === 'edit_pdf')!;
+    const result = await edit.execute({ action: 'extract_pages', input_path: 'source.pdf', output_path: 'final.pdf', pages: [1] }, context());
+    const output = path.join(root, 'final.pdf');
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('registration failed');
+    expect(result.observations?.fileChanges).toEqual([{ operation: 'create', sourcePath: output, beforeExists: false, afterExists: true, afterBytes: fs.statSync(output).size, binary: true, coverage: 'partial' }]);
   });
 
   it('uses the default render scale for out-of-range values without changing the selected page', async () => {
@@ -116,6 +131,31 @@ describe('PDF built-in tools', () => {
     expect(createPdfTools({}).map((entry) => entry.name)).toEqual(['edit_pdf', 'pdf_render']);
   });
 
+  it('asks before rendering an in-scope sensitive PDF in Cautious mode', async () => {
+    access.mode = 'workspace_approval';
+    const directory = path.join(root, '.ssh');
+    const source = path.join(directory, 'document.pdf');
+    fs.mkdirSync(directory);
+    await makePdf(source);
+    const prompts: BashPermissionInfo[] = [];
+    _setBroadcastForTest((_channel, payload) => {
+      const prompt = payload as BashPermissionInfo;
+      prompts.push(prompt);
+      respond(prompt.request_id, 'deny');
+    });
+    try {
+      const result = await tool('pdf_render').execute({ path: source, page: 1 }, context());
+      expect(result.content).toContain('E_SENSITIVE_PATH_DENIED');
+      expect(result.images).toBeUndefined();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toMatchObject({ subject: source, reasons: ['sensitive_path'] });
+    } finally {
+      access.mode = null;
+      _setBroadcastForTest(null);
+      _resetForTest();
+    }
+  });
+
   it('advertises action requirements and rejects fields from another PDF action', async () => {
     const edit = tool('edit_pdf');
     const schema = edit.inputSchema as any;
@@ -132,6 +172,22 @@ describe('PDF built-in tools', () => {
     }, context());
     expect(rejected).toMatchObject({ isError: true });
     expect(rejected.content).toContain('edit_pdf(overlay_text) does not accept: input_paths');
+  });
+
+  it('advertises required PDF page selections and the overlay text limit', async () => {
+    const edit = tool('edit_pdf');
+    const schema = edit.inputSchema as any;
+    expect(schema.properties.pages.description).toMatch(/required for extract_pages and delete_pages/i);
+    expect(schema.properties.text).toMatchObject({ maxLength: 2000 });
+    await makePdf(path.join(root, 'source.pdf'), [300, 400]);
+    for (const args of [{ action: 'extract_pages' }, { action: 'delete_pages' },
+      { action: 'overlay_text', text: 'x'.repeat(2001) }]) {
+      const result = await edit.execute({ input_path: 'source.pdf', output_path: 'output.pdf', ...args }, context());
+      expect(result.isError).toBe(true);
+      expect(result.content).toMatch(/non-empty integer array|text exceeds 2000/);
+    }
+    expect(written).toEqual([]);
+    expect(fs.existsSync(path.join(root, 'output.pdf'))).toBe(false);
   });
 
   it.each([undefined, 'not-an-action'])('reports allowed PDF actions before writing for %s', async action => {
@@ -230,6 +286,29 @@ describe('PDF built-in tools', () => {
     expect(rendered.images).toHaveLength(1);
     expect(Buffer.from(rendered.images![0].data, 'base64').subarray(0, 8))
       .toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  });
+
+  it('creates a visibly changed overlay copy without removing extractable underlying text', async () => {
+    const source = path.join(root, 'source.pdf');
+    await makePdf(source);
+    const original = fs.readFileSync(source);
+    const beforeRender = await tool('pdf_render').execute({ path: source, page: 1, scale: 1 }, context());
+    expect(beforeRender.isError).toBeUndefined();
+    const result = await tool('edit_pdf').execute({
+      action: 'overlay_text', input_path: source, output_path: 'overlay.pdf', pages: [1],
+      text: 'Replacement', x: 16, y: 96, width: 125, height: 26, background_color: '#ffffff',
+    }, context());
+    expect(result.isError).toBeUndefined();
+    expect(result.content).toContain('does not remove or redact underlying PDF text');
+    const output = path.join(root, 'overlay.pdf');
+    expect(written).toEqual([output]);
+    expect(fs.readFileSync(source)).toEqual(original);
+    const { pdfBufferToPages } = await import('../../../../src/main/util/extract-pdf');
+    expect(await pdfBufferToPages(fs.readFileSync(output))).toEqual(['page-1']);
+    const afterRender = await tool('pdf_render').execute({ path: output, page: 1, scale: 1 }, context());
+    expect(afterRender.isError).toBeUndefined();
+    expect(afterRender.images?.[0]?.data).toBeTruthy();
+    expect(afterRender.images?.[0]?.data).not.toEqual(beforeRender.images?.[0]?.data);
   });
 
   it('fills text and checkbox form fields', async () => {

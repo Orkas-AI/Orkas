@@ -123,6 +123,25 @@ describe('project_setup › add_agents', () => {
     expect((await projects.getBindings('other-account', foreign.project.project_id)).agents).toEqual([]);
   });
 
+  // Commander's project directory names these (2026-12-02); each must be
+  // one this action adds, and nothing it would refuse or skip.
+  it('names exactly the Agents add_agents would add, in a local project', async () => {
+    const projects = await import('../../../src/main/features/projects');
+    const chats = await import('../../../src/main/features/chats');
+    const { addableProjectAgents } = await import('../../../src/main/features/project_setup_tool');
+    const created = await projects.createProject(UID, 'Private');
+    if (!created.ok) throw new Error('project fixture failed');
+    const pid = created.project.project_id;
+    expect((await projects.addAgentBinding(UID, pid, 'draft-fixture')).ok).toBe(true);
+    const ids = async (projectId: string) => (await addableProjectAgents(UID, projectId)).map(agent => agent.agent_id);
+    expect(await ids(pid)).toEqual(['review-fixture', 'review-copy', 'draft-copy', 'platform-fixture']);
+    const cid = (await chats.createConversation(UID, { projectId: pid })).conversation_id;
+    const added = await call(cid, { action: 'add_agents', agents: await ids(pid) });
+    expect(added.body.results.map((row: { status: string }) => row.status)).toEqual(['added', 'added', 'added', 'added']);
+    expect(await ids(pid)).toEqual([]);
+
+    expect(await addableProjectAgents(UID, 'p_missing')).toEqual([]);
+  });
   it('reports a built-in Agent as already present without writing membership', async () => {
     const projects = await import('../../../src/main/features/projects');
     const chats = await import('../../../src/main/features/chats');
@@ -140,6 +159,62 @@ describe('project_setup › add_agents', () => {
 });
 
 describe('project_setup › create', () => {
+  it.each([false, true])('creates independent projects from a conversation (already in project=%s)', async inProject => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const filing = await import('../../../src/main/features/conversation_filing');
+    const tasks = await import('../../../src/main/features/project_tasks');
+    const existing = await projects.createProject(UID, 'Existing');
+    if (!existing.ok) throw new Error('project fixture failed');
+    const original = inProject ? existing.project.project_id : null;
+    const { conversation_id: cid } = await chats.createConversation(UID, { projectId: original });
+    const notify = vi.fn();
+    (await import('../../../src/main/features/project_setup_tool')).onStandaloneProjectCreated(notify);
+    const first = await call(cid, { action: 'create', name: 'Design', todos: ['Review design'] }, original);
+    const second = await call(cid, { action: 'create', name: 'Research', archive_current_task: false }, original);
+    expect(first.body).toMatchObject({ ok: true, project_name: 'Design', applies: 'now', todos_created: 1 });
+    expect(second.body).toMatchObject({ ok: true, project_name: 'Research', applies: 'now' });
+    expect(notify.mock.calls.map(([event]) => event)).toEqual([
+      { userId: UID, projectId: first.body.project_id },
+      { userId: UID, projectId: second.body.project_id },
+    ]);
+    expect(filing.hasPendingConversationFiling(UID, cid)).toBe(false);
+    await filing.drainConversationFiling(UID, cid);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id || null).toBe(original);
+    expect((await projects.listProjects(UID)).map(project => project.name).sort()).toEqual(['Design', 'Existing', 'Research']);
+    expect((await projects.getBindings(UID, first.body.project_id)).agents).toEqual([]);
+    expect((await tasks.listTasks(UID, first.body.project_id)).map(task => task.content)).toEqual(['Review design']);
+    expect(await tasks.listTasks(UID, '')).toEqual([]);
+  });
+
+  it('preserves a requested filing while creating an additional independent project', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const filing = await import('../../../src/main/features/conversation_filing');
+    const { conversation_id: cid } = await chats.createConversation(UID, {});
+    const filed = await call(cid, { action: 'create', name: 'Current work', archive_current_task: true });
+    const independent = await call(cid, { action: 'create', name: 'Separate work' });
+    expect(filed.body).toMatchObject({ ok: true, applies: 'when_this_turn_ends', archive_current_task: true });
+    expect(independent.body).toMatchObject({ ok: true, applies: 'now', archive_current_task: false });
+    expect(filing.hasPendingConversationFiling(UID, cid)).toBe(true);
+    await filing.drainConversationFiling(UID, cid);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBe(filed.body.project_id);
+    expect((await projects.listProjects(UID)).map(project => project.name).sort()).toEqual(['Current work', 'Separate work']);
+  });
+
+  it('rejects an archive option on another action before moving or writing', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const filing = await import('../../../src/main/features/conversation_filing');
+    const { conversation_id: cid } = await chats.createConversation(UID, {});
+    const project = await projects.createProject(UID, 'Existing');
+    if (!project.ok) throw new Error('project fixture failed');
+    expect((await call(cid, { action: 'move_conversation', target_project: project.project.project_id,
+      archive_current_task: false })).raw.isError).toBe(true);
+    expect(filing.hasPendingConversationFiling(UID, cid)).toBe(false);
+    expect((await projects.listProjects(UID)).map(p => p.name)).toEqual(['Existing']);
+  });
+
   it.each([false, true])('reports retained setup after filing fails and retries into the same project (with todos=%s)', async (withTodos) => {
     const chats = await import('../../../src/main/features/chats');
     const projects = await import('../../../src/main/features/projects');
@@ -158,7 +233,7 @@ describe('project_setup › create', () => {
     // successful writes, not the requested backlog or the existing project.
     if (withTodos) vi.spyOn(tasks, 'createTask').mockResolvedValueOnce({ ok: false, error: 'write_failed' } as never);
     const { body } = await call(cid, {
-      action: 'create', name: 'Weekly report',
+      action: 'create', archive_current_task: true, name: 'Weekly report',
       ...(withTodos ? { todos: ['Unwritten item', 'Retained item'] } : {}),
     });
     const pid = body.project_id;
@@ -198,7 +273,7 @@ describe('project_setup › create', () => {
     const failures = vi.fn();
     filing.onConversationFilingFailed(failures);
     const conv = await chats.createConversation(UID, { title: 'normal terminal' });
-    const { body } = await call(conv.conversation_id, { action: 'create', name: 'Normal' });
+    const { body } = await call(conv.conversation_id, { action: 'create', archive_current_task: true, name: 'Normal' });
     await filing.drainConversationFiling(UID, conv.conversation_id, cancelled);
     expect(failures).not.toHaveBeenCalled();
     expect((await chats.getConversationMetadata(UID, conv.conversation_id))?.project_id || '')
@@ -212,7 +287,7 @@ describe('project_setup › create', () => {
     const cid = conv.conversation_id;
 
     const { body } = await call(cid, {
-      action: 'create',
+      action: 'create', archive_current_task: true,
       name: 'Competitor tracking',
       todos: ['List the competitors worth watching', 'Agree the weekly check scope'],
     });
@@ -234,7 +309,7 @@ describe('project_setup › create', () => {
     await projects.createProject(UID, 'Weekly report');
     const conv = await chats.createConversation(UID, { title: 'second weekly' });
 
-    const { body } = await call(conv.conversation_id, { action: 'create', name: 'Weekly report' });
+    const { body } = await call(conv.conversation_id, { action: 'create', archive_current_task: true, name: 'Weekly report' });
 
     // A reply that named the project the model asked for would be wrong.
     expect(body.ok).toBe(true);
@@ -248,7 +323,7 @@ describe('project_setup › create', () => {
     const conv = await chats.createConversation(UID, { title: 'mid-turn' });
     const cid = conv.conversation_id;
 
-    const { body } = await call(cid, { action: 'create', name: 'Deferred' });
+    const { body } = await call(cid, { action: 'create', archive_current_task: true, name: 'Deferred' });
 
     expect(body.ok).toBe(true);
     // The relocation refuses while this turn holds the session files open, so
@@ -266,7 +341,7 @@ describe('project_setup › create', () => {
     const conv = await chats.createConversation(UID, { title: 'already filed' });
     expect((await chats.moveConversationToProject(UID, conv.conversation_id, pid)).ok).toBe(true);
 
-    const { raw, body } = await call(conv.conversation_id, { action: 'create', name: 'Second home' }, pid);
+    const { raw, body } = await call(conv.conversation_id, { action: 'create', archive_current_task: true, name: 'Second home' }, pid);
 
     expect({ isError: raw.isError, ok: body.ok, error: body.error })
       .toEqual({ isError: true, ok: false, error: 'already_in_project' });
@@ -289,17 +364,19 @@ describe('project_setup › create', () => {
     const chats = await import('../../../src/main/features/chats');
     const projects = await import('../../../src/main/features/projects');
     const conv = await chats.createConversation(UID, { title: 'project recovery' });
-    const created = await call(conv.conversation_id, { action: 'create', name: 'Launch plan', todos: ['Draft the brief'] });
+    const created = await call(conv.conversation_id, { action: 'create', archive_current_task: true, name: 'Launch plan', todos: ['Draft the brief'] });
     expect(created.body.ok).toBe(true);
 
     const existing = await projects.createProject(UID, 'Existing');
     const filed = await chats.createConversation(UID, { title: 'already filed' });
     const pid = (existing as { project: { project_id: string } }).project.project_id;
     expect((await chats.moveConversationToProject(UID, filed.conversation_id, pid)).ok).toBe(true);
-    const refused = await call(filed.conversation_id, { action: 'create', name: 'Second home' }, pid);
+    const refused = await call(filed.conversation_id, { action: 'create', archive_current_task: true, name: 'Second home' }, pid);
     expect(refused.body).toMatchObject({ ok: false, error: 'already_in_project' });
     // Validation errors and undoing are not creations.
     await call(conv.conversation_id, { action: 'create' });
+    await call(conv.conversation_id, { action: 'create', name: 'X', target_project: 'Existing' });
+    await call(conv.conversation_id, { action: 'create', name: 'X', agents: ['Review Agent'] });
     await call(conv.conversation_id, { action: 'remove_conversation' });
 
     expect(await projects.listProjects(UID)).toHaveLength(2);
@@ -315,7 +392,7 @@ describe('project_setup › create', () => {
     projects.onProjectInstructionsChanged((event) => { rulesChanged.push(event.projectId); });
     const conv = await chats.createConversation(UID, { title: 'goal' });
     const { body } = await call(conv.conversation_id, {
-      action: 'create', name: 'Launch plan', todos: ['Draft the brief'],
+      action: 'create', archive_current_task: true, name: 'Launch plan', todos: ['Draft the brief'],
       goal: '  三个月内把 Lumen 的上线邮件、定价页和发布会物料全部准备好。  ',
     });
     expect(body.ok).toBe(true);
@@ -330,14 +407,14 @@ describe('project_setup › create', () => {
 
     // No goal means no instructions, not an empty placeholder.
     const plain = await chats.createConversation(UID, { title: 'plain' });
-    const noGoal = await call(plain.conversation_id, { action: 'create', name: 'Plain' });
+    const noGoal = await call(plain.conversation_id, { action: 'create', archive_current_task: true, name: 'Plain' });
     expect(noGoal.body.ok).toBe(true);
     expect(noGoal.body).not.toHaveProperty('goal_saved');
     expect((await projects.readProjectInstructions(UID, noGoal.body.project_id) as { content?: string }).content || '').toBe('');
 
     // A goal past the bound is refused before any project exists.
     const over = await chats.createConversation(UID, { title: 'over' });
-    const refused = await call(over.conversation_id, { action: 'create', name: 'Too long', goal: 'x'.repeat(401) });
+    const refused = await call(over.conversation_id, { action: 'create', archive_current_task: true, name: 'Too long', goal: 'x'.repeat(401) });
     expect(refused.raw.isError).toBe(true);
     expect((await projects.listProjects(UID)).map((project) => project.name)).not.toContain('Too long');
   });
@@ -348,7 +425,7 @@ describe('project_setup › create', () => {
     const conv = await chats.createConversation(UID, { title: 'too many' });
 
     const { raw, body } = await call(conv.conversation_id, {
-      action: 'create',
+      action: 'create', archive_current_task: true,
       name: 'Bounded',
       todos: Array.from({ length: 11 }, (_unused, index) => `item ${index}`),
     });
@@ -432,7 +509,7 @@ describe('project_setup › move_conversation', () => {
     expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBeFalsy();
     // A conflicting operation cannot replace the reserved destination.
     expect((await call(cid, { action: 'remove_conversation' })).raw.isError).toBe(true);
-    expect((await call(cid, { action: 'create', name: 'Unrequested project' })).raw.isError).toBe(true);
+    expect((await call(cid, { action: 'create', archive_current_task: true, name: 'Unrequested project' })).raw.isError).toBe(true);
     await filing.drainConversationFiling(UID, cid);
     expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBe(pid);
     expect(fs.readFileSync(path.join(tmpDir, UID, 'cloud', 'projects', pid, 'chats', `${cid}.jsonl`), 'utf8'))
@@ -588,7 +665,7 @@ describe('project_setup › rename', () => {
     const filing = await import('../../../src/main/features/conversation_filing');
     const conv = await chats.createConversation(UID, { title: 'Create then correct the name' });
     const cid = conv.conversation_id;
-    const { body: created } = await call(cid, { action: 'create', name: 'Draft' });
+    const { body: created } = await call(cid, { action: 'create', archive_current_task: true, name: 'Draft' });
     const failures = vi.fn();
     filing.onConversationFilingFailed(failures);
     const { body } = await call(cid, { action: 'rename', name: 'Approved plan' });
@@ -634,7 +711,7 @@ describe('project_setup › rename', () => {
 // ORKAS.md. Goal and success criteria are both optional, because not every
 // project has a clear, measurable target.
 describe('project_setup › project goal', () => {
-  it('hides stored goal operations and rejects stale goal writes before creating or changing a project', async () => {
+  it('keeps Goal operations available with the old rollout variable unset', async () => {
     vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', undefined);
     const chats = await import('../../../src/main/features/chats');
     const projects = await import('../../../src/main/features/projects');
@@ -642,23 +719,15 @@ describe('project_setup › project goal', () => {
     const project = await projects.createProject(UID, 'Existing project');
     if (!project.ok) throw new Error('project fixture failed');
     const pid = project.project.project_id;
-    await goals.saveProjectGoal(UID, pid, { goal: 'Previously saved' }, 'ui');
-    const outside = (await chats.createConversation(UID, { title: 'Outside' })).conversation_id;
     const inside = (await chats.createConversation(UID, { title: 'Inside', projectId: pid })).conversation_id;
-    const { properties } = (await tool(outside)).inputSchema as { properties: { action: { enum: string[] } } };
-    expect(properties.action.enum).not.toContain('set_goal');
-    for (const field of ['goal', 'success_criteria', 'status']) expect(properties).not.toHaveProperty(field);
-    for (const request of [
-      { action: 'create', name: 'Blocked project', goal: 'Invisible goal' },
-      { action: 'create', name: 'Blocked project', success_criteria: ['Invisible criterion'] },
-    ]) {
-      expect((await call(outside, request)).body).toMatchObject({ ok: false, code: 'E_PROJECT_GOAL_DISABLED' });
-    }
-    expect((await projects.listProjectNameRows(UID)).map(row => row.name)).toEqual(['Existing project']);
-    expect((await call(inside, { action: 'set_goal', goal: '' }, pid)).body)
-      .toMatchObject({ ok: false, code: 'E_PROJECT_GOAL_DISABLED' });
-    expect(await goals.readProjectGoal(UID, pid)).toMatchObject({ goal: 'Previously saved' });
-    expect((await call(outside, { action: 'create', name: 'Ordinary project', todos: ['First task'] })).body.ok).toBe(true);
+    const { properties } = (await tool(inside, pid)).inputSchema as { properties: { action: { enum: string[] }; status: { description: string } } };
+    expect(properties.action.enum).toContain('set_goal');
+    for (const field of ['goal', 'success_criteria', 'status']) expect(properties).toHaveProperty(field);
+    // User confirmation of every agreed criterion authorizes closure; an actor's own assessment does not.
+    expect(properties.status.description).toContain("the user confirms every criterion (including approval of all required results)");
+    expect(properties.status.description).toContain('Your own assessment alone is not enough');
+    expect((await call(inside, { action: 'set_goal', goal: 'Ship the launch', success_criteria: ['Three posts approved'] }, pid)).body.ok).toBe(true);
+    expect(await goals.readProjectGoal(UID, pid)).toMatchObject({ goal: 'Ship the launch', success_criteria: ['Three posts approved'] });
   });
   async function readGoal(pid: string): Promise<Record<string, unknown> | null> {
     const { projectDir } = await import('../../../src/main/paths');
@@ -671,7 +740,7 @@ describe('project_setup › project goal', () => {
     const projects = await import('../../../src/main/features/projects');
     const conv = await chats.createConversation(UID, { title: 'goal' });
     const { body } = await call(conv.conversation_id, {
-      action: 'create', name: 'Launch plan', todos: ['Draft the brief'],
+      action: 'create', archive_current_task: true, name: 'Launch plan', todos: ['Draft the brief'],
       goal: '  三个月内把 Lumen 的上线邮件、定价页和发布会物料全部准备好。  ',
       success_criteria: ['上线邮件发给全部老客户', '定价页上线'],
     });
@@ -689,7 +758,7 @@ describe('project_setup › project goal', () => {
     const chats = await import('../../../src/main/features/chats');
     const projects = await import('../../../src/main/features/projects');
     const conv = await chats.createConversation(UID, { title: 'no goal' });
-    const { body } = await call(conv.conversation_id, { action: 'create', name: 'Client files', todos: ['Collect the contracts'] });
+    const { body } = await call(conv.conversation_id, { action: 'create', archive_current_task: true, name: 'Client files', todos: ['Collect the contracts'] });
     expect(body.ok).toBe(true);
     expect(body).not.toHaveProperty('goal_saved');
     expect(await readGoal(body.project_id)).toBeNull();
@@ -701,7 +770,7 @@ describe('project_setup › project goal', () => {
     const projects = await import('../../../src/main/features/projects');
     const create = async (name: string, extra: Record<string, unknown>) => {
       const conv = await chats.createConversation(UID, { title: name });
-      return call(conv.conversation_id, { action: 'create', name, goal: '把店铺月销做到 10 万', ...extra });
+      return call(conv.conversation_id, { action: 'create', archive_current_task: true, name, goal: '把店铺月销做到 10 万', ...extra });
     };
     const open = await create('Open goal', {});
     expect(open.body.ok).toBe(true);

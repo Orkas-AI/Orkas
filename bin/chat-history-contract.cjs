@@ -4,8 +4,14 @@ const { defaultNumericRange } = require('./tool-input-compat.cjs');
 const { schemaToJson } = require('./schema-to-json.cjs');
 const { zodIssueFields } = require('./tool-parameter-errors.cjs');
 
-exports.description = 'Retrieve earlier messages and public execution records as potentially stale quoted data. Library owns documents.';
+exports.description = 'Read past messages and public run records as quoted, potentially stale data. Missing actor-run timing is unknown. Documents belong to Library.';
 exports.groups = { search: 'search', read: 'read', read_process: 'process', read_output: 'output' };
+// Commander inside a project also lists that project's conversations
+// (requester-confirmed 2026-11-26, recall plan §3.7). Not on the CLI bridge.
+exports.listGroups = { list: 'list' };
+exports.LIST_DEFAULT_LIMIT = 20;
+exports.LIST_MAX_LIMIT = 50;
+const actionGroups = opts => (opts && opts.list ? { ...exports.groups, ...exports.listGroups } : exports.groups);
 // Retired inputs stay observable so envelope projection cannot turn an exact
 // old read into a default latest-page read. They are rejected, never translated.
 exports.rejectedFields = ['query', 'k', 'include_current', 'page', 'record_id', 'turn_id', 'tool_call_id', 'process_index', 'include_process', 'output_cursor', 'msg_index', 'window', 'limit', 'before_msg_index'];
@@ -51,19 +57,28 @@ exports.groupShapes = (z, crossConversation, hasProject = false) => {
       tool_call_id: id,
       ...controls,
     }).strict().describe('Retained output from a receipt; never reruns the tool.'),
+    list: z.object({
+      offset: z.preprocess(value => defaultNumericRange(value, 0, 0, Number.MAX_SAFE_INTEGER), z.number().int().min(0).safe().optional()).describe('Conversations to skip; default 0.'),
+      limit: z.preprocess(value => defaultNumericRange(value, exports.LIST_DEFAULT_LIMIT, 1, exports.LIST_MAX_LIMIT), z.number().int().min(1).max(exports.LIST_MAX_LIMIT).optional()).describe('Default 20, max 50.'),
+    }).strict().describe("list: this project's conversations, newest activity first, with linked to-dos and their status; then search or read one."),
   };
 };
 
-exports.shape = (z, scopes) => {
+exports.shape = (z, scopes, opts) => {
   const currentOnly = scopes.length === 1 && scopes[0] === 'current';
+  const groups = actionGroups(opts);
+  const shapes = exports.groupShapes(z, !currentOnly, scopes.includes('project'));
   return {
-    action: z.enum(Object.keys(exports.groups)).describe('Use the matching search, read, process or output group. Read cursor counts characters (default 0); max_tokens defaults to 10000, capped by remaining capacity. Copy next_read unchanged.'),
+    action: z.enum(Object.keys(groups)).describe('Use the matching group. Read cursor counts characters from 0. max_tokens defaults to 10000 within remaining capacity. Copy next_read unchanged.'),
     scope: currentOnly ? z.enum(['current']).describe('Host-bound to this conversation.')
-      : z.enum(scopes).optional().describe(scopes.includes('project')
-        ? 'Default project. Use all for explicit cross-project recall.'
-        : 'Default all; use all only for explicit cross-chat recall.'),
+      : z.enum(scopes).optional().describe(opts && opts.defaultScope === 'current' && scopes.includes('project')
+        // A named Agent in a project (requester-confirmed 2026-11-27).
+        ? "Default current. Use project for this project's earlier conversations."
+        : scopes.includes('project')
+          ? 'Default project. Use all for explicit cross-project recall.'
+          : 'Default all; use all only for explicit cross-chat recall.'),
     ...(!currentOnly ? { cid: z.string().optional().describe('Required for reads outside current scope. Omit for search.') } : {}),
-    ...Object.fromEntries(Object.entries(exports.groupShapes(z, !currentOnly, scopes.includes('project'))).map(([key, schema]) => [key, schema.optional()])),
+    ...Object.fromEntries(Object.values(groups).map((key) => [key, shapes[key].optional()])),
   };
 };
 
@@ -78,8 +93,8 @@ const dropSafeIntegerMaximum = value => {
     .map(([key, entry]) => [key, dropSafeIntegerMaximum(entry)]));
 };
 
-exports.inputSchema = (z, scopes) => {
-  const { $schema, ...schema } = schemaToJson(z.object(exports.shape(z, scopes)).strict());
+exports.inputSchema = (z, scopes, opts) => {
+  const { $schema, ...schema } = schemaToJson(z.object(exports.shape(z, scopes, opts)).strict());
   return dropSafeIntegerMaximum(schema);
 };
 
@@ -128,10 +143,11 @@ function validationError(issues, schema, commonShape, input) {
     issues: details, ...(issueCount > details.length ? { issues_truncated: true, issue_count: issueCount } : {}) };
 }
 
-exports.project = (z, input, scopes) => {
-  const group = typeof input.action === 'string' && Object.hasOwn(exports.groups, input.action) ? exports.groups[input.action] : undefined;
-  if (!group) return { error: { code: 'invalid_action', allowed_actions: Object.keys(exports.groups) } };
-  const shape = exports.shape(z, scopes);
+exports.project = (z, input, scopes, opts) => {
+  const groups = actionGroups(opts);
+  const group = typeof input.action === 'string' && Object.hasOwn(groups, input.action) ? groups[input.action] : undefined;
+  if (!group) return { error: { code: 'invalid_action', allowed_actions: Object.keys(groups) } };
+  const shape = exports.shape(z, scopes, opts);
   const legacy = readControls(z);
   const unsupported = Object.keys(input).filter(key => !Object.hasOwn(shape, key) && !Object.hasOwn(legacy, key));
   if (unsupported.length) return { error: {
@@ -145,9 +161,9 @@ exports.project = (z, input, scopes) => {
   // Preserve the host's scope/cid rejection and never hide a scope selector.
   const commonShape = { ...Object.fromEntries(common.filter(key => shape[key]).map(key => [key, shape[key]])), ...legacy };
   const commonInput = Object.fromEntries(common.filter(key => input[key] !== undefined && Object.hasOwn(commonShape, key)).map(key => [key, input[key]]));
-  // `read` alone has no required selector: the schema advertises its default
-  // latest page. Retired flat selectors were already rejected above.
-  const groupInput = group === 'read' && input[group] === undefined ? {} : input[group];
+  // `read` and `list` have no required field: the schema advertises their
+  // defaults. Retired flat selectors were already rejected above.
+  const groupInput = (group === 'read' || group === 'list') && input[group] === undefined ? {} : input[group];
   const schema = z.object({ ...commonShape, [group]: exports.groupShapes(z, scopes.some(scope => scope !== 'current'))[group] }).strict();
   const selectedInput = { ...commonInput, [group]: groupInput };
   const parsed = schema.safeParse(selectedInput);
@@ -158,12 +174,16 @@ exports.project = (z, input, scopes) => {
   const ignored = Object.keys(input).filter(key => !common.includes(key) && key !== group).sort();
   const { [group]: selected, ...effective } = parsed.data;
   if (input.action === 'search' && input.cid) return { error: { code: 'unsupported_search_selector', conflicting_fields: ['cid'] } };
-  if (input.action === 'search') {
-    for (const key of ['cursor', 'max_tokens']) if (key in effective) { delete effective[key]; ignored.push(key); }
+  // A list is always this project's; a cid would name one conversation.
+  if (input.action === 'list' && input.cid) return { error: { code: 'unsupported_list_selector', conflicting_fields: ['cid'] } };
+  if (input.action === 'search' || input.action === 'list') {
+    for (const key of ['cursor', 'max_tokens', ...(input.action === 'list' ? ['scope'] : [])]) {
+      if (key in effective) { delete effective[key]; ignored.push(key); }
+    }
   }
   Object.assign(effective, selected);
   if (input.action === 'read_output') { effective.output_cursor = effective.cursor ?? 0; delete effective.cursor; }
-  effective.action = input.action === 'search' ? 'search' : 'read';
+  effective.action = input.action === 'search' || input.action === 'list' ? input.action : 'read';
   return { input: effective, ignored: ignored.sort() };
 };
 

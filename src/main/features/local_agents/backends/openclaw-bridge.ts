@@ -11,19 +11,24 @@ export class OpenClawSetupError extends Error {
   }
 }
 
-/** Forward only the native global profile selectors to the read-only config command. */
-function profileArgs(args: readonly string[]): string[] {
+/** Forward only native profile selectors to read-only OpenClaw commands. */
+export function openclawProfileArgs(args: readonly string[]): string[] {
   const result: string[] = [];
-  for (let i = 0; i < args.length; i++) {
+  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
     if (args[i] === '--dev' || args[i].startsWith('--profile=')) result.push(args[i]);
-    else if (args[i] === '--profile' && args[i + 1]) result.push(args[i], args[++i]);
+    else if (args[i] === '--profile') {
+      const name = args[i + 1];
+      // An incomplete selector must stay invalid after a command is appended.
+      if (!name || name.startsWith('-')) result.push('--profile=');
+      else result.push('--profile', args[++i]);
+    }
   }
   return result;
 }
 
 async function configPathForRun(opts: BackendRunOptions): Promise<string> {
   if (opts.signal.aborted) throw new Error('OpenClaw tool setup cancelled.');
-  const child = spawnCli(opts.binPath, [...profileArgs(opts.customArgs || []), 'config', 'file'], opts.cwd);
+  const child = spawnCli(opts.binPath, [...openclawProfileArgs(opts.customArgs || []), 'config', 'file'], opts.cwd);
   const detach = bindAbort(child, opts.signal);
   child.stdin.end();
   let stdout = '';

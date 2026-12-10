@@ -961,6 +961,31 @@ describe('file_indexer › rich-document source revisions', () => {
     } finally { spy.mockRestore(); }
     expect(fs.readFileSync(abs)).toEqual(current);
   });
+  it('identifies missing PDF text from an existing page map without re-extracting the source', async () => {
+    const m = await loadMod();
+    const abs = writeWorkspaceFile('cached-mixed.pdf', makeMinimalPdf(['Before', '', 'After', '']));
+    await m.statFile(UID, abs);
+    const metaPath = path.join(cacheDir(abs), 'meta.json');
+    const cached = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    expect(cached.pageMap).toHaveLength(4);
+    expect(cached.pdfPagesWithoutText).toBeUndefined();
+    // Start the reader again with only the legacy on-disk format available.
+    vi.resetModules();
+    const reader = await loadMod();
+    const spy = vi.spyOn(fs.promises, 'readFile');
+    try {
+      const metadata = await reader.statFile(UID, abs, { includePdfTextCoverage: true });
+      expect(metadata.pdfPagesWithoutText).toEqual({ ranges: '2,4', truncated: false });
+      const result = await reader.readRange(UID, abs);
+      expect(result.meta.pdfPagesWithoutText).toEqual({ ranges: '2,4', truncated: false });
+      expect(result.content).toContain('After');
+      expect(spy.mock.calls.some(([file]) => String(file) === abs)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(metaPath, 'utf8')).pageMap).toEqual(cached.pageMap);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it.each(formats)('rebuilds a legacy %s cache once, without invalidating other source files', async ext => {
     const m = await loadMod();
     const abs = writeWorkspaceFile(`legacy.${ext}`, fixture(ext, 'Alpha'));

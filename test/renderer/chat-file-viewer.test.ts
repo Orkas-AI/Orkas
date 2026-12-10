@@ -9,12 +9,13 @@ import * as vm from 'node:vm';
 import { describe, it, expect, vi } from 'vitest';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const viewer = require('../../src/renderer/modules/chat-file-viewer.js');
-const { _kindOf, _extOf, _chatMediaLocalUrl, _viewerAbsPathFromChatMediaLocalUrl, _viewerCanAddToLibrary, _viewerVideoPlaybackOptions, _viewerVideoSeekTarget, _htmlCanvasDimensions, _htmlCanvasWidthFit } = viewer as {
+const { _kindOf, _extOf, _chatMediaLocalUrl, _viewerAbsPathFromChatMediaLocalUrl, _viewerCanAddToLibrary, _viewerCanOpenInBrowser, _viewerVideoPlaybackOptions, _viewerVideoSeekTarget, _htmlCanvasDimensions, _htmlCanvasWidthFit } = viewer as {
   _kindOf: (name: string) => string;
   _extOf: (name: string) => string;
   _chatMediaLocalUrl: (abs: string) => string;
   _viewerAbsPathFromChatMediaLocalUrl: (src: string) => string;
   _viewerCanAddToLibrary: (name: string, options?: { projectScoped?: boolean }) => boolean;
+  _viewerCanOpenInBrowser: (kind: string, cid: string | null, previewHost: unknown) => boolean;
   _viewerVideoPlaybackOptions: (opts?: { autoplay?: boolean; startTime?: number; duration?: number; ended?: boolean }) => { autoplay: boolean; startTime: number };
   _viewerVideoSeekTarget: (startTime: number, duration?: number) => number;
   _htmlCanvasDimensions: (layout: unknown) => { width: number; height: number } | null;
@@ -414,5 +415,24 @@ describe('chat-file-viewer › generic fixed-canvas HTML layout', () => {
 
   it('does not upscale a canvas narrower than the viewer', () => {
     expect(_htmlCanvasWidthFit(800, 600, 1200)).toEqual({ scale: 1, renderedHeight: 600 });
+  });
+});
+
+// 2026-11-30: "Open in Orkas browser" shows in a preview window for an HTML
+// file opened from a task; the browser belongs to that task.
+describe('chat-file-viewer › open in the Orkas browser', () => {
+  const host = { openInBrowser: vi.fn() };
+  it('offers the task browser only for an HTML file from a task, inside a preview window', () => {
+    expect(_viewerCanOpenInBrowser(_kindOf('index.html'), 'task-a', host)).toBe(true);
+    expect(_viewerCanOpenInBrowser(_kindOf('PAGE.HTM'), 'task-a', host)).toBe(true);
+    // Project files and search results have no task to open it in.
+    expect(_viewerCanOpenInBrowser('html', null, host)).toBe(false);
+    expect(_viewerCanOpenInBrowser('html', '', host)).toBe(false);
+    for (const name of ['notes.md', 'report.pdf', 'index.html.txt', 'logo.svg']) {
+      expect(_viewerCanOpenInBrowser(_kindOf(name), 'task-a', host), name).toBe(false);
+    }
+    // The main window's in-page viewer has no preview host.
+    expect(_viewerCanOpenInBrowser('html', 'task-a', null)).toBe(false);
+    expect(_viewerCanOpenInBrowser('html', 'task-a', { close: vi.fn() })).toBe(false);
   });
 });

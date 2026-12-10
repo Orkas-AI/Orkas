@@ -54,6 +54,18 @@ afterEach(() => {
 });
 
 describe('generate_image tool in the open build', () => {
+  it('rejects five combined image references before dispatching generation', async () => {
+    const tool = createImageGenTool({ userId: 'user-a' });
+    const result = await tool.execute({
+      prompt: 'A reference image', output_path: 'out.png',
+      reference_images: ['missing.png'],
+      reference_image_urls: Array.from({ length: 4 }, (_, i) => `https://example.com/reference-${i}.png`),
+    }, { workingDir: root } as any);
+    expect(result.isError).toBe(true);
+    expect(result.content).toMatch(/at most 4 reference images/i);
+    expect(h.generateImage).not.toHaveBeenCalled();
+  });
+
   it('dispatches a configured BYO provider and publishes the generated path', async () => {
     const published: string[] = [];
     const tool = createImageGenTool({

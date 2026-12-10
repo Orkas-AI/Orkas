@@ -372,6 +372,40 @@ function saveCredentials(uid: string, entry: CatalogEntry, credentials: Record<s
   )}\n`, 'utf8', { mode: 0o600 });
 }
 
+function readWooCommerceGrant(uid: string, entry: CatalogEntry) {
+  if (entry.local_api?.provider !== 'woocommerce' || !hasLocalApiAuthorization(uid, entry)) {
+    throw new Error('WooCommerce authorization is unavailable');
+  }
+  const codec = require(path.join(pcDirForChild(), 'bin/local-api-credential-codec.cjs'));
+  const file = credentialFile(uid, entry.id);
+  const key = credentialKey(uid, entry.id);
+  const credentials: Record<string, unknown> = codec.readCredentialFile(file, key);
+  if (credentials.provider !== 'woocommerce') throw new Error('WooCommerce authorization does not match the connector');
+  return { codec, file, key, credentials };
+}
+
+export function wooCommerceManagementEnabled(uid: string, entry: CatalogEntry, storeUrl?: string): boolean {
+  if (!storeUrl) return false;
+  try {
+    return readWooCommerceGrant(uid, entry).credentials.merchant_management_store === storeUrl;
+  } catch {
+    return false;
+  }
+}
+
+export function setWooCommerceManagement(uid: string, entry: CatalogEntry, storeUrl: string, enabled: boolean): void {
+  if (!storeUrl) throw new Error('WooCommerce store binding is unavailable');
+  const { codec, file, key, credentials } = readWooCommerceGrant(uid, entry);
+  if (enabled) {
+    if (credentials.merchant_management_store === storeUrl) return;
+    credentials.merchant_management_store = storeUrl;
+  } else {
+    if (!Object.hasOwn(credentials, 'merchant_management_store')) return;
+    delete credentials.merchant_management_store;
+  }
+  codec.writeCredentialFile(file, key, credentials);
+}
+
 export function localApiStoredTransport(uid: string, entry: CatalogEntry): Transport {
   requireLocalApi(entry);
   const runtime = resolveBackgroundNodeRuntime();

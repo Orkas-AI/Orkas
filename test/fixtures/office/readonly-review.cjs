@@ -37,12 +37,17 @@ app.on('browser-window-created', (_event, win) => {
   win.webContents.on('console-message', details => {
     owner?.browserLogs.push({ level: details.level, message: details.message });
   });
-  if (owner?.id === 'xlsx-render') {
+  if (owner?.id === 'xlsx-render' || owner?.id === 'ppt-native-chart-font-options') {
     owner.captures ||= [];
     const capture = win.webContents.capturePage.bind(win.webContents);
+    const inspect = owner.id === 'xlsx-render'
+      ? `Array.from(document.querySelectorAll('.sheet-content'))
+        .filter(el => el.offsetParent !== null).map(el => ({ index: el.dataset.sheet, text: el.textContent }))`
+      : `Object.fromEntries(Array.from(document.querySelectorAll('svg text'))
+        .filter(el => el.matches('.chart-data-label') || ['Q1', 'Q2'].includes(el.textContent))
+        .map(el => [el.textContent, Number(el.getAttribute('font-size'))]))`;
     win.webContents.capturePage = async rect => {
-      owner.captures.push(await win.webContents.executeJavaScript(`Array.from(document.querySelectorAll('.sheet-content'))
-        .filter(el => el.offsetParent !== null).map(el => ({ index: el.dataset.sheet, text: el.textContent }))`));
+      owner.captures.push(await win.webContents.executeJavaScript(inspect));
       return capture(rect);
     };
   }
@@ -54,7 +59,15 @@ require.cache[enginePath].exports = {
   runOfficeCli: async (args, opts) => {
     const started = performance.now();
     const result = await engine.runOfficeCli(args, opts);
-    active?.commands.push({ verb: args[0], ...(args[0] === 'get' ? { target: args[2] } : {}), code: result.code, stderr: result.stderr, stdoutChars: result.stdout.length, elapsedMs: performance.now() - started });
+    const verb = args[0];
+    active?.commands.push({
+      verb, ...(verb === 'get' ? { target: args[2] } : {}),
+      ...(['create', 'batch', 'validate'].includes(verb) ? { file: path.relative(root, args[1]) } : {}),
+      code: result.code, stderr: result.stderr, stdoutChars: result.stdout.length,
+      residentPipeBusy: result.code === 3 && (result.stderr.includes('main pipe busy or unresponsive')
+        || result.stdout.includes('main pipe busy or unresponsive')),
+      elapsedMs: performance.now() - started,
+    });
     if (active?.cancel && args[0] === 'view' && args[2] === 'issues') active.cancel.abort();
     return result;
   },
@@ -177,7 +190,7 @@ app.whenReady().then(async () => {
   } finally { probeWindow.destroy(); active = undefined; }
   const rows = [];
   const scenarioIds = ['combined-review', 'partial-page-retry', 'cancel-after-check', 'invalid-document', 'edit-then-review', 'xlsx-render', 'pptx-render', 'edit-10-paragraphs', 'edit-1000-paragraphs', 'create-centered-footer', 'read-notes-foot', 'read-notes-end', 'read-notes-both', 'read-notes-none', 'read-notes-many', 'creation-recovery-pptx', 'ppt-crop-percentages', 'ppt-parameter-recovery', 'saved-before-record-docx', 'saved-before-record-xlsx', 'saved-before-record-pptx', 'ppt-native-production', 'ppt-native-recovery', 'ppt-unit-contract', 'ppt-native-append', 'create-docx-heading-outline'];
-  scenarioIds.push('read-tables', 'ppt-image-format-preflight', 'ppt-layered-contrast');
+  scenarioIds.push('read-tables', 'ppt-image-format-preflight', 'ppt-layered-contrast', 'ppt-native-mermaid-line-break-recovery', 'ppt-native-chart-font-options', 'xlsx-append-verification');
   const selectedCases = process.argv[4] === undefined ? scenarioIds : JSON.parse(process.argv[4]);
   assert(Array.isArray(selectedCases) && selectedCases.length > 0
     && new Set(selectedCases).size === selectedCases.length
@@ -210,20 +223,80 @@ app.whenReady().then(async () => {
     } else fs.writeFileSync(file, original);
     const before = fs.readFileSync(file);
     const mtime = fs.statSync(file, { bigint: true }).mtimeNs;
-    const writtenBefore = written.length;
+    let writtenBefore = written.length;
     try {
-      if (id === 'ppt-layered-contrast') {
+      if (id === 'xlsx-append-verification') {
+        const workbook = path.join(root, 'appendable-inventory.xlsx');
+        const create = tools.find(tool => tool.name === 'create_xlsx');
+        const created = await create.execute({ path: workbook, preview: false, sheets: [
+          { name: 'Detail', rows: [['ID', 'Added', 'Used', 'Balance helper'],
+            [{ value: '(empty)', type: 'string' }, 100, 40, { formula: 'B2-C2' }],
+            [null, { format: '0.00' }]] },
+          { name: 'Rollup', rows: [['Group', 'Balance', 'Fixed helper total', 'Text formula'],
+            ['Stock', { formula: 'SUM(Detail!B2:B10)-SUM(Detail!C2:C10)' }, { formula: 'SUM(Detail!D2:D10)' },
+              { formula: 'IF(Detail!B3>0,"105","60")' }],
+          ], charts: [{ type: 'column', dataRange: 'Rollup!B1:B2', categories: 'Rollup!A2:A2' }] },
+        ] }, context);
+        assert(!created.isError, created.content);
+        const bytes = fs.readFileSync(workbook);
+        const revision = hash(bytes).slice(7, 23);
+        writtenBefore = written.length;
+        const request = {
+          action: 'verify_append', path: workbook, append_probe: { artifact_revision: revision,
+            cells: [{ cell: '/Detail/A3', value: '00456' }, { cell: '/Detail/B3', value: 75 }, { cell: '/Detail/C3', value: 30 }],
+            checks: [{ cell: '/Rollup/B2', expected_delta: 45, chart_source: true }],
+          },
+        };
+        const pass = await review.execute(request, context);
+        assert(!pass.isError, pass.content);
+        const verified = JSON.parse(pass.content);
+        assert.equal(verified.status, 'passed');
+        assert.equal(verified.artifact_revision, revision);
+        assert.deepEqual(verified.checks.map(check => [check.before, check.after, check.actual_delta, check.chart_source]), [[60, 105, 45, true]]);
+        const reject = await review.execute({ ...request, append_probe: { ...request.append_probe,
+          checks: [{ cell: '/Rollup/C2', expected_delta: 45 }] } }, context);
+        assert(!reject.isError, reject.content);
+        const mismatch = JSON.parse(reject.content);
+        assert.equal(mismatch.status, 'failed');
+        assert.deepEqual(mismatch.checks.map(check => [check.after, check.actual_delta]), [[60, 0]]);
+        const text = await review.execute({ ...request, append_probe: { ...request.append_probe,
+          checks: [{ cell: '/Rollup/D2', expected_delta: 45 }] } }, context);
+        const unverifiable = JSON.parse(text.content);
+        assert.equal(unverifiable.status, 'unverified');
+        assert.equal(unverifiable.reason, 'numeric_formula_not_verified');
+        assert.deepEqual(unverifiable.checks.map(check => [check.before, check.after, check.actual_delta]), [[null, null, null]]);
+        const occupied = await review.execute({ ...request, append_probe: { ...request.append_probe,
+          cells: [{ cell: '/Detail/A2', value: 'other-id' }] } }, context);
+        assert.deepEqual(JSON.parse(occupied.content), { status: 'unverified', reason: 'input_cells_not_blank', cells: ['/Detail/A2'], artifact_revision: revision });
+        const beforeBadBinding = row.commands.length;
+        const badBinding = await review.execute({ ...request, append_probe: { ...request.append_probe,
+          checks: [{ cell: '/Rollup/C2', expected_delta: 45, chart_source: true }] } }, context);
+        assert.deepEqual(JSON.parse(badBinding.content), { status: 'unverified', reason: 'chart_sources_not_verified', artifact_revision: revision, cells: ['/Rollup/C2'] });
+        assert.equal(row.commands.length, beforeBadBinding);
+        assert.equal(written.length, writtenBefore);
+        assert.deepEqual(fs.readFileSync(workbook), bytes);
+        assert.equal(row.renderErrors.length, 0);
+        const privateCopies = row.commands.filter(cmd => cmd.verb === 'batch' && path.basename(cmd.file) === 'verify.xlsx')
+          .map(cmd => path.resolve(root, cmd.file));
+        assert(privateCopies.length > 0);
+        assert(privateCopies.every(candidate => !fs.existsSync(candidate)), 'probe copies were cleaned');
+      } else if (id === 'ppt-layered-contrast') {
         const result = await review.execute({ action: 'check_and_render', path: file, pages: ['1', '4'] }, context);
         assert(!result.isError, result.content);
         const receipt = checkReceipt(result, before);
-        assert.deepEqual(receipt.issue_severity_counts, { blocker: 2, warning: 4, info: 0, unknown: 0 });
+        assert.deepEqual(receipt.issue_severity_counts, { blocker: 2, warning: 3, info: 0, unknown: 0 });
         const issues = receipt.issues.data.issues;
         assert(issues.some(issue => /hidden behind overlapping shape/.test(issue.message)), 'preserve the native occlusion warning');
         const contrastIssues = issues.filter(issue => issue.subtype === 'low_contrast' || issue.subtype === 'contrast_needs_visual_review')
-          .map(({ path, subtype, severity, contrast_ratio }) => ({ slide: path.split('/')[1], subtype, severity, contrast_ratio }));
+          .map(({ path, slides, subtype, severity, contrast_ratio }) => ({ slide: path ? path.split('/')[1] : slides, subtype, severity, contrast_ratio }));
         assert.deepEqual(contrastIssues, [
           ...[2, 3].map(page => ({ slide: `slide[${page}]`, subtype: 'low_contrast', severity: 'blocker', contrast_ratio: 1 })),
-          ...[4, 5, 6].map(page => ({ slide: `slide[${page}]`, subtype: 'contrast_needs_visual_review', severity: 'warning', contrast_ratio: undefined })),
+          // Slide 5: the backing covers only part of the title, so the rest sits on
+          // the dark slide background; a measured reminder (requester decisions
+          // 2026-12-05 and 2026-12-06: low_contrast, never a blocker).
+          { slide: 'slide[5]', subtype: 'low_contrast', severity: 'warning', contrast_ratio: 1 },
+          // Slides 4 and 6 cannot be measured and share one reminder (2026-12-06).
+          { slide: [4, 6], subtype: 'contrast_needs_visual_review', severity: 'warning', contrast_ratio: undefined },
         ]);
         assert.equal(receipt.structural_review_status, 'blockers_found');
         assert.equal(result.images.length, 2);
@@ -337,16 +410,20 @@ app.whenReady().then(async () => {
         checkImage(checked.images[0]);
         row.measurement = { inputOnlyRefusal: true, preservedRawEmu: true, renderedPages: 1 };
         await noResident(target);
-      } else if (id === 'ppt-native-production' || id === 'ppt-native-recovery') {
-        const recovery = id === 'ppt-native-recovery';
+      } else if (['ppt-native-production', 'ppt-native-recovery', 'ppt-native-mermaid-line-break-recovery'].includes(id)) {
+        const lineBreakRecovery = id === 'ppt-native-mermaid-line-break-recovery';
+        const recovery = id !== 'ppt-native-production';
         const target = path.join(root, `${id}-created.pptx`);
         const create = tools.find(tool => tool.name === 'create_pptx');
         const rect = { x: '0.5in', y: '1in', width: '9in', height: '4in' };
+        const flowStatement = 'A[Input] --> B[Action] --> C[Result]';
+        const labelStatement = 'A["C:\\new"] --> B[Action] --> C[Result]';
         const input = { path: target, preview: false,
           canvas: recovery ? { width: '12in', height: '7in' } : { size: 'standard' },
           theme: { bodyFont: 'Arial', headingFont: 'Arial', accent1: '#7C3AED' },
           slides: [
-            { diagrams: [{ ...rect, mermaid: recovery ? 'pie title Unsupported; "A": 1' : 'flowchart LR; A[Input] --> B[Action] --> C[Result]' }],
+            { diagrams: [{ ...rect, mermaid: lineBreakRecovery ? 'flowchart LR\\n' + labelStatement
+              : recovery ? 'pie title Unsupported; "A": 1' : 'flowchart LR; ' + flowStatement }],
               shapes: [{ text: 'Custom annotation', x: '0.5in', y: '0.3in', width: '8in', height: '0.5in', size: '24pt', color: '#FF5500' }] },
             { diagrams: [{ ...rect, mermaid: 'sequenceDiagram\nAlice->>Bob: Request\nBob-->>Alice: Result' }] },
           ],
@@ -354,12 +431,18 @@ app.whenReady().then(async () => {
         if (recovery) {
           const rejected = await create.execute(input, context);
           assert.equal(rejected.isError, true, rejected.content);
+          if (lineBreakRecovery) {
+            assert(rejected.content.includes('slides[0].diagrams[0].mermaid'), 'feedback must name the failed field');
+            assert(rejected.content.includes('actual line breaks between Mermaid statements'));
+          } else {
+            assert(!rejected.content.includes('actual line breaks between Mermaid statements'), 'unrelated rejections keep their own error');
+          }
           const receipt = JSON.parse(rejected.content.match(/<office-creation>(.+)<\/office-creation>/)[1]);
           assert.equal(receipt.retry_available, true, rejected.content);
           assert.equal(fs.existsSync(target), false, 'an unsupported graph must not publish a partially built deck');
           assert.equal(written.length, writtenBefore);
           input.retry_of = receipt.operation_id;
-          input.slides[0].diagrams[0].mermaid = 'flowchart LR; A[Input] --> B[Action] --> C[Result]';
+          input.slides[0].diagrams[0].mermaid = lineBreakRecovery ? 'flowchart LR\n' + labelStatement : 'flowchart LR; ' + flowStatement;
         }
         const created = await create.execute(input, context);
         assert(!created.isError, created.content);
@@ -374,7 +457,7 @@ app.whenReady().then(async () => {
         const sequence = zip.readAsText('ppt/slides/slide2.xml');
         assert.equal((flow.match(/<p:cxnSp>/g) || []).length, 2);
         assert.equal((flow.match(/<p:sp>/g) || []).length, 4);
-        for (const text of ['Input', 'Action', 'Result', 'Custom annotation']) assert(flow.includes(text));
+        for (const text of [lineBreakRecovery ? 'C:\\new' : 'Input', 'Action', 'Result', 'Custom annotation']) assert(flow.includes(text));
         assert.match(flow, /val="FF5500"/, 'explicit annotation color must override shared theme styling');
         for (const text of ['Alice', 'Bob', 'Request', 'Result']) assert(sequence.includes(text));
         for (const xml of [flow, sequence]) {
@@ -555,6 +638,46 @@ app.whenReady().then(async () => {
           assert.deepEqual(written.slice(writtenBefore), [target]);
         }
         await noResident(target);
+      } else if (id === 'ppt-native-chart-font-options') {
+        const target = path.join(root, 'chart-fonts.pptx');
+        const create = tools.find(tool => tool.name === 'create_pptx');
+        const chart = { type: 'column', data: 'Shipments:1200,2400', categories: 'Q1,Q2',
+          dataLabels: 'value', legend: 'none', x: '0.8in', y: '1.5in', width: '10in', height: '4in' };
+        const result = await create.execute({ path: target, preview: false, slides: [
+          { charts: [{ ...chart, axisfont: '18', labelfont: '16:333333:Arial' }] },
+          { charts: [chart] },
+        ] }, context);
+        assert(!result.isError, result.content);
+        assert.deepEqual(written.slice(writtenBefore), [target]);
+        const bytes = fs.readFileSync(target);
+        const mtime = fs.statSync(target, { bigint: true }).mtimeNs;
+        const zip = new AdmZip(bytes);
+        const charts = zip.getEntries().map(entry => entry.entryName)
+          .filter(name => /^ppt\/(?:slides\/)?charts\/chart\d+\.xml$/.test(name)).sort();
+        assert.equal(charts.length, 2, 'both charts must be editable');
+        const parser = new XMLParser({ ignoreAttributes: false });
+        const [styled, defaults] = charts.map(name => parser.parse(zip.readAsText(name))['c:chartSpace']['c:chart']['c:plotArea']);
+        const font = element => element['c:txPr']?.['a:p']['a:pPr']['a:defRPr'];
+        for (const axis of ['c:catAx', 'c:valAx']) {
+          assert.equal(font(styled[axis])['@_sz'], '1800');
+          assert.equal(font(defaults[axis]), undefined);
+        }
+        const dataFont = font(styled['c:barChart']['c:dLbls']);
+        assert.equal(dataFont['@_sz'], '1600');
+        assert.equal(dataFont['a:solidFill']['a:srgbClr']['@_val'], '333333');
+        assert.equal(dataFont['a:latin']['@_typeface'], 'Arial');
+        assert.equal(font(defaults['c:barChart']['c:dLbls']), undefined);
+        const checked = await review.execute({ path: target, action: 'check_and_render', pages: ['1', '2'] }, context);
+        assert(!checked.isError, checked.content);
+        assert.equal(checkReceipt(checked, bytes).valid, true);
+        assert.equal(checked.images.length, 2);
+        checked.images.forEach(checkImage);
+        assert.deepEqual(row.captures, [
+          { Q1: 18, Q2: 18, 1200: 16, 2400: 16 },
+          { Q1: 9, Q2: 9, 1200: 8, 2400: 8 },
+        ]);
+        preserved(target, bytes, mtime);
+        await noResident(target);
       } else if (id === 'creation-recovery-pptx') {
         const tool = () => createOfficeTools({ userId: 'readonly-fixture', extraRoots: [root],
           creationStateDir: path.join(root, 'creation-history'), onFileWritten: file => written.push(file),
@@ -598,25 +721,19 @@ app.whenReady().then(async () => {
       } else if (id === 'ppt-image-format-preflight') {
         const target = path.join(root, 'same-output.pptx');
         const pixels = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+        // Requester decision 2026-12-05 ("产品自动处理"): PNG bytes named .jpg are
+        // embedded from a private correctly named copy instead of being refused.
         const wrong = path.join(root, 'sample.jpg');
-        const correct = path.join(root, 'sample.png');
         fs.writeFileSync(wrong, pixels);
-        fs.writeFileSync(correct, pixels);
         const create = tools.find(tool => tool.name === 'create_pptx');
-        const createWith = src => create.execute({ path: target, preview: false,
-          slides: [{ title: 'Image format fixture', images: [{ src }] }] }, context);
-        const commandsBefore = row.commands.length;
-        const rejected = await createWith(wrong);
-        assert.equal(rejected.isError, true);
-        assert.match(rejected.content, /E_OFFICE_IMAGE/);
-        assert.equal(row.commands.length, commandsBefore);
-        assert.equal(fs.existsSync(target), false);
-        assert.equal(written.length, writtenBefore);
-        const result = await createWith(correct);
+        const result = await create.execute({ path: target, preview: false,
+          slides: [{ title: 'Image format fixture', images: [{ src: wrong }] }] }, context);
         assert(!result.isError, result.content);
+        assert.deepEqual(fs.readFileSync(wrong), pixels);
         const deck = new AdmZip(fs.readFileSync(target));
         const embedded = deck.getEntries().filter(entry => entry.entryName.startsWith('ppt/media/') && !entry.isDirectory);
         assert.equal(embedded.length, 1);
+        assert.match(embedded[0].entryName, /\.png$/i);
         assert.deepEqual(embedded[0].getData(), pixels);
         assert.deepEqual(written.slice(writtenBefore), [target]);
         await noResident(target);
@@ -798,18 +915,46 @@ app.whenReady().then(async () => {
           assert(!result.isError, result.content);
           assert.equal(result.images.length, 1);
           checkImage(result.images[0]);
+        } else if (id === 'partial-page-retry') {
+          // The one-page document has page 1 only: review it and warn about 99.
+          assert(!result.isError, result.content);
+          assert.equal(result.images.length, 1);
+          checkImage(result.images[0]);
+          assert.match(result.content, /<office-render page="1">\nRendered page=1 /);
+          assert(!result.content.includes('<office-render page="99"'), 'an absent page is a warning, not a page block');
+          assert(!result.content.includes('E_OFFICE_RENDER_FAILED'), result.content);
+          assert.match(result.content, /<office-review-note>Not rendered: page\(s\) 99 \(E_OFFICE_RENDER_PAGE_UNAVAILABLE: /);
+          preserved(file, before, mtime);
+          await noResident(file);
+          // With no requested page present, the review still fails per page.
+          const absent = await review.execute({ action: 'render', path: file, pages: ['2', '99'] }, context);
+          assert.equal(absent.isError, true);
+          assert.equal(absent.images?.length || 0, 0);
+          assert(!absent.content.includes('<office-review-note>'), absent.content);
+          const diagnostics = [...absent.content.matchAll(/<office-render-error>(.*?)<\/office-render-error>/g)].map(match => JSON.parse(match[1]));
+          assert.deepEqual(diagnostics.map(({ page, source_code }) => ({ page, source_code })), ['2', '99'].map(page => ({
+            page, source_code: 'E_OFFICE_RENDER_PAGE_UNAVAILABLE',
+          })));
+          for (const diagnostic of diagnostics) {
+            assert.equal(diagnostic.artifact_revision, hash(before).slice(7, 23));
+            assert(diagnostic.message.includes(diagnostic.source_code), 'retain the actual renderer error');
+          }
+          preserved(file, before, mtime);
+          await noResident(file);
+          const retry = await review.execute({ action: 'render', path: file, pages: ['1'] }, context);
+          assert(!retry.isError, retry.content);
+          assert.equal(retry.images.length, 1);
+          checkImage(retry.images[0]);
         } else {
           assert.equal(result.isError, true);
           assert.match(result.content, /E_OFFICE_RENDER_FAILED/);
           const diagnostic = JSON.parse(result.content.match(/<office-render-error>(.*?)<\/office-render-error>/)[1]);
-          assert.equal(diagnostic.page, id === 'partial-page-retry' ? '99' : '1');
+          assert.equal(diagnostic.page, '1');
           assert.equal(diagnostic.artifact_revision, hash(before).slice(7, 23));
-          assert.equal(diagnostic.source_code, id === 'partial-page-retry'
-            ? 'E_OFFICE_RENDER_PAGE_UNAVAILABLE' : 'E_OFFICE_ABORTED');
+          assert.equal(diagnostic.source_code, 'E_OFFICE_ABORTED');
           assert(diagnostic.message.includes(diagnostic.source_code), 'retain the actual renderer error');
           assert.equal(diagnostic.exit_code, undefined, 'do not invent a process exit code');
-          assert.equal(result.images?.length || 0, id === 'partial-page-retry' ? 1 : 0);
-          if (result.images?.length) checkImage(result.images[0]);
+          assert.equal(result.images?.length || 0, 0);
           if (signal) assert.equal(signal.aborted, true, 'cancellation must occur after the real issue scan');
           preserved(file, before, mtime);
           await noResident(file);

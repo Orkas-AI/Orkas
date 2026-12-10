@@ -74,6 +74,66 @@ describe('VoiceStudio audio project journeys', () => {
     expect(await fs.readFile(project)).toEqual(before);
     expect((await fs.readdir(root)).sort()).toEqual(['request.json', 'voice-project.json']);
   });
+  it('rejects a media path in the probe request slot without modifying files and probes the same media after correction', async () => {
+    await save({ schema_version: 1, roles: {}, segments: [] });
+    const source = path.join(root, 'recording.wav'), bytes = tone(2);
+    await fs.writeFile(source, bytes);
+    const original = await fs.readFile(project);
+    const before = (await fs.readdir(root)).sort();
+    expect(await audio.default({ args: ['probe', source] })).toMatchObject({ ok: false, code: 'E_REQUEST' });
+    expect((await fs.readdir(root)).sort()).toEqual(before);
+    const request = path.join(root, 'probe.json');
+    await fs.writeFile(request, JSON.stringify({ project, input_path: 'recording.wav' }));
+    expect(await audio.default({ args: ['probe', request] })).toMatchObject({
+      ok: true, duration_sec: 2, sample_rate: 48000, channels: 1,
+    });
+    expect((await fs.readdir(root)).sort()).toEqual([...before, 'probe.json'].sort());
+    expect(await fs.readFile(project)).toEqual(original);
+    expect(await fs.readFile(source)).toEqual(bytes);
+  });
+  it('identifies a directory passed as project, then probes and renders the actual saved revision without changing sources', async () => {
+    const source = tone(2);
+    await fs.mkdir(path.join(root, 'sources'));
+    await fs.writeFile(path.join(root, 'sources', 'recording.wav'), source);
+    // A real project can have several revisions: never infer a file from its directory.
+    await save({ schema_version: 2, roles: {}, segments: [] });
+    const revision = path.join(root, 'voice-project-2.json');
+    await fs.writeFile(revision, JSON.stringify({ schema_version: 2, roles: {}, segments: [{ id: 'recording', path: 'sources/recording.wav', start_sec: 0.5 }], export: { format: 'wav' } }));
+    const original = await fs.readFile(project), edited = await fs.readFile(revision);
+    const requestFile = path.join(root, 'probe.json');
+    const request = { project: root, input_path: 'sources/recording.wav' };
+    await fs.writeFile(requestFile, JSON.stringify(request));
+    const before = (await fs.readdir(root)).sort();
+    const error = await audio.default({ args: ['probe', requestFile] });
+    expect(error).toMatchObject({ ok: false, code: 'E_INPUT', message: expect.stringMatching(/project.*JSON file.*directory/i) });
+    expect(error.message).not.toContain(root);
+    await expect(audio.execute('render', request)).rejects.toMatchObject({ code: 'E_INPUT' });
+    expect((await fs.readdir(root)).sort()).toEqual(before);
+    expect(await fs.readFile(project)).toEqual(original);
+    expect(await fs.readFile(revision)).toEqual(edited);
+    // Correct only the malformed field; the original project and file stay intact.
+    await fs.writeFile(requestFile, JSON.stringify({ ...request, project: revision }));
+    expect(await audio.default({ args: ['probe', requestFile] })).toMatchObject({ ok: true, duration_sec: 2, channels: 1 });
+    const output = await audio.default({ args: ['render', requestFile] });
+    expect(output).toMatchObject({ ok: true, project_path: revision });
+    expect(output.duration_sec).toBeCloseTo(1.5, 1);
+    expect((await fs.readFile(output.absolute_files.find((file: string) => file.endsWith('.wav')))).subarray(0, 4).toString()).toBe('RIFF');
+    expect(await fs.readFile(project)).toEqual(original);
+    expect(await fs.readFile(revision)).toEqual(edited);
+    expect(await fs.readFile(path.join(root, 'sources', 'recording.wav'))).toEqual(source);
+  });
+
+  it('distinguishes both missing project and directory request paths without creating a project', async () => {
+    await save({ schema_version: 1, roles: {}, segments: [] });
+    const before = await fs.readFile(project);
+    const requestFile = path.join(root, 'request.json');
+    expect(await audio.default({ args: ['status', root] })).toMatchObject({ ok: false, code: 'E_REQUEST', message: expect.stringMatching(/request.*JSON file/i) });
+    await fs.writeFile(requestFile, JSON.stringify({ project: path.join(root, 'missing.json') }));
+    expect(await audio.default({ args: ['status', requestFile] })).toMatchObject({ ok: false, code: 'E_INPUT', message: expect.stringMatching(/project.*JSON file/i) });
+    expect((await fs.readdir(root)).sort()).toEqual(['request.json', 'voice-project.json']);
+    expect(await fs.readFile(project)).toEqual(before);
+  });
+
   it.each([null, [], {}, { schema_version: 1, segments: [] }, { project: 42 }, { project: '' }].map(request => ({ request })))('reports an invalid request as an input problem without touching the saved project: $request', async ({ request }) => {
     await save({ schema_version: 1, roles: {}, segments: [] });
     const before = await fs.readFile(project);

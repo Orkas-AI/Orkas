@@ -29,6 +29,7 @@ interface CooldownEntry {
   cooledUntil: number;
   kind: Exclude<KeyFailureKind, 'network'>;
   reason: string;
+  providerWait?: true;
 }
 
 const state = new Map<string, CooldownEntry>();
@@ -60,6 +61,7 @@ export function markCooldown(
   kind: KeyFailureKind,
   reason: string,
   durationMs?: number,
+  providerWait?: true,
 ): void {
   if (!profileId) return;
   if (kind === 'network') {
@@ -72,8 +74,12 @@ export function markCooldown(
     return;
   }
   const ms = durationMs ?? DEFAULT_COOLDOWN_MS;
-  const cooledUntil = Date.now() + Math.max(0, ms);
-  state.set(profileId, { cooledUntil, kind, reason });
+  const now = Date.now();
+  const cooledUntil = now + Math.max(0, ms);
+  const current = state.get(profileId);
+  if (current?.providerWait && current.cooledUntil > now
+    && (!providerWait || current.cooledUntil >= cooledUntil)) return;
+  state.set(profileId, { cooledUntil, kind, reason, ...(providerWait ? { providerWait } : {}) });
   log.info('profile cooldown set', {
     profile_id: maskId(profileId),
     kind,

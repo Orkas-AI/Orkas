@@ -88,6 +88,32 @@ class SymbolAndDataTests(unittest.TestCase):
         with self.assertRaisesRegex(stock.StockError, "high"):
             stock.normalize_bars(broken, as_of="2026-01-02")
 
+    def test_ohlc_tolerance_absorbs_vendor_noise_but_rejects_corrupt_bars(self):
+        def bar(date, open_, high, low, close):
+            return {"date": date, "open": open_, "high": high, "low": low, "close": close, "volume": 1_000}
+
+        # Sina HK raw stores a close that equals the high as float32 (0700.HK, 2021-08-31).
+        noise = [bar("2021-08-30", 470.0, 472.0, 465.0, 468.0), bar("2021-08-31", 462.8, 481.2, 447.2, 481.20001)]
+        result = stock.normalize_bars(noise, as_of="2021-08-31")
+        self.assertNotIn("ohlc_range_widened", result["quality"]["flags"])
+        self.assertNotIn("ohlc_widened", result["quality"])
+        self.assertEqual(result["bars"][1]["close"], 481.20001)
+        self.assertGreaterEqual(result["bars"][1]["high"], result["bars"][1]["close"])
+
+        # A close 0.7% under the session low (1299.HK, 2026-09-04) is widened and reported.
+        auction = [bar("2026-09-03", 78.0, 79.0, 77.8, 78.5), bar("2026-09-04", 78.5, 78.8, 78.05, 77.5)]
+        result = stock.normalize_bars(auction, as_of="2026-09-04")
+        self.assertIn("ohlc_range_widened", result["quality"]["flags"])
+        widened = result["quality"]["ohlc_widened"]
+        self.assertEqual((widened["count"], widened["bars"][0]["date"]), (1, "2026-09-04"))
+        self.assertAlmostEqual(widened["max_relative_gap"], 0.55 / 78.8, places=6)
+        self.assertEqual((result["bars"][1]["low"], result["bars"][1]["close"]), (77.5, 77.5))
+
+        # A 3% gap (0700.HK, 2006-06-13) is corrupt data, not vendor noise.
+        corrupt = [bar("2006-06-12", 16.5, 16.8, 16.2, 16.4), bar("2006-06-13", 16.3, 17.3, 16.799, 16.3)]
+        with self.assertRaisesRegex(stock.StockError, r"bar 1 \(2006-06-13\) low is above"):
+            stock.normalize_bars(corrupt, as_of="2006-06-13")
+
     def test_analyze_universe_selects_canonical_symbol_without_losing_evidence(self):
         universe = {"securities": [
             {"symbol": "600519.SH", "bars": bars([900, 901])},

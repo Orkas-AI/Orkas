@@ -176,3 +176,10 @@ process.env.ORKAS_WORKSPACE_ROOT = tmpRoot;
 // which a crash mid-test would take with it. Tests that need the real
 // resolution order unset this themselves.
 process.env.CORE_AGENT_AUTH_DIR = path.join(tmpRoot, 'core-agent-auth');
+
+// Do not inherit development endpoint or profile overrides from the desktop.
+// Test cases that exercise one of these settings set their own value.
+for (const name of [
+  'ORKAS_ENV', 'ORKAS_PROFILE', 'ORKAS_ACCEPT_LANGUAGE',
+  'ORKAS_API_BASE_URL', 'ORKAS_WEB_BASE_URL', 'ORKAS_VOICE_API_BASE',
+]) delete process.env[name];

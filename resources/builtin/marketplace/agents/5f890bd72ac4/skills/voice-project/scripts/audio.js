@@ -48,9 +48,11 @@ async function source(root, name, field = 'input_path') {
     throw err;
   }
 }
-async function json(file, withIdentity = false) {
+async function json(file, withIdentity = false, requireRegularFile = false) {
   const maxBytes = 4 * 1024 * 1024;
-  if ((await fs.stat(file)).size > maxBytes) fail('E_SIZE', 'Project metadata exceeds 4 MB.');
+  const info = await fs.stat(file);
+  if (requireRegularFile && !info.isFile()) fail('E_FILE_TYPE', 'Expected a regular JSON file.');
+  if (info.size > maxBytes) fail('E_SIZE', 'Project metadata exceeds 4 MB.');
   const bytes = await fs.readFile(file);
   if (bytes.length > maxBytes) fail('E_SIZE', 'Project metadata exceeds 4 MB.');
   const data = JSON.parse(bytes.toString('utf8'));
@@ -445,9 +447,20 @@ async function execute(operation, request, signal) {
     fail('E_INPUT', 'The request JSON must contain a non-empty project file path.');
   }
   const projectFile = path.resolve(request.project);
-  const root = await fs.realpath(path.dirname(projectFile));
-  const projectPath = await local(root, path.basename(projectFile));
-  const plan = validate(await json(projectPath));
+  let root, projectPath, projectData;
+  try {
+    root = await fs.realpath(path.dirname(projectFile));
+    projectPath = await local(root, path.basename(projectFile));
+    projectData = await json(projectPath, false, true);
+  } catch (error) {
+    // Preserve containment and other runtime errors; diagnose only the
+    // supplied project locator, before any audio work or state mutation.
+    if (['ENOENT', 'ENOTDIR', 'EISDIR', 'E_FILE_TYPE'].includes(error.code)) {
+      fail('E_INPUT', 'project must name the existing saved project JSON file, not its directory. Use the actual saved file path.');
+    }
+    throw error;
+  }
+  const plan = validate(projectData);
   if (operation === 'probe') return { ok: true, ...await probe(await source(root, request.input_path), signal) };
   if (operation === 'transcribe') {
     const result = await (request.granularity === 'word'
@@ -528,7 +541,7 @@ async function entry(args) {
     if (args.length === 1 && operation === '--help'
       || args.length === 2 && OPERATIONS.includes(operation) && requestFile === '--help') {
       return { ok: true, usage: USAGE, operations: OPERATIONS,
-        request: 'Write a workspace JSON request file before invoking the script. It must contain an absolute project path; operation-specific fields are documented in this Skill references/.',
+        request: 'Write a workspace JSON request file before invoking the script. Its project field must contain the absolute path of the saved project JSON file, not its directory; operation-specific fields are documented in this Skill references/.',
         preflight: 'audio -- preflight checks bundled capabilities without a request file.' };
     }
     if (operation !== undefined && !OPERATIONS.includes(operation)) fail('E_OPERATION', USAGE);
@@ -536,9 +549,10 @@ async function entry(args) {
       || operation !== 'preflight' && (typeof requestFile !== 'string' || !requestFile.trim())) fail('E_USAGE', USAGE);
     let request = {};
     if (requestFile) {
-      try { request = await json(path.resolve(requestFile)); }
+      try { request = await json(path.resolve(requestFile), false, true); }
       catch (error) {
-        if (error.code === 'ENOENT') fail('E_REQUEST', 'The request JSON file was not found. Write it with workspace file tools before invoking the operation.');
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) fail('E_REQUEST', 'The request JSON file was not found. Write it with workspace file tools before invoking the operation.');
+        if (['EISDIR', 'E_FILE_TYPE'].includes(error.code)) fail('E_REQUEST', 'The request path must name a regular JSON file, not a directory. Use the actual request file path.');
         if (error instanceof SyntaxError) fail('E_REQUEST', 'The request file must contain valid JSON. Correct it before invoking the operation.');
         throw error;
       }

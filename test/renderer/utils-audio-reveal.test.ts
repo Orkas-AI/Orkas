@@ -87,11 +87,11 @@ describe('inline audio file menu', () => {
   it.each(['en', 'zh', 'ja', 'pt'])('uses the existing %s action label and language-refresh attributes', lang => {
     const runtime = loadAudio(lang);
     const html = runtime.render('[Listen](/tmp/clip.mp3)');
-    expect(html).toContain(`aria-label="${locales[lang]['contexts.menu.more_actions']}"`);
+    expect(html).toContain(`aria-label="${locales[lang]['common.more']}"`);
     expect(html).toContain('aria-haspopup="menu"');
     expect(html).not.toContain('data-chat-md-audio-reveal');
-    expect(html).toContain('data-i18n-aria-label="contexts.menu.more_actions"');
-    expect(html).toContain('data-i18n-title="contexts.menu.more_actions"');
+    expect(html).toContain('data-i18n-aria-label="common.more"');
+    expect(html).toContain('data-action-tooltip');
   });
 
   it('stops and releases audio only after the shared deletion flow confirms success', async () => {

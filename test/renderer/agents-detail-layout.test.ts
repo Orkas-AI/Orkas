@@ -45,6 +45,16 @@ describe('external CLI Agent detail layout', () => {
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 
+  it('localizes the unsupported saved permission without referring to a specific CLI', () => {
+    const locales = fs.readdirSync(path.join(rendererRoot, 'locales')).filter(name => name.endsWith('.json'));
+    for (const locale of locales) {
+      const table = JSON.parse(fs.readFileSync(path.join(rendererRoot, 'locales', locale), 'utf8'));
+      expect(table['agents.cli_permission_unsupported_saved'], locale).toBeTruthy();
+      expect(table['agents.cli_permission_unsupported_saved'], locale).not.toMatch(/OpenClaw|OpenCode|Codex|Claude|Hermes/);
+      expect(table['agents.cli_permission_managed'], locale).toBeUndefined();
+    }
+  });
+
   it('shows only the controls on a healthy CLI runtime section', () => {
     const html = fs.readFileSync(path.join(rendererRoot, 'index.html'), 'utf8');
     const source = fs.readFileSync(path.join(rendererRoot, 'modules/agents.js'), 'utf8');
@@ -160,7 +170,10 @@ describe('external CLI Agent detail layout', () => {
     expect(settings).toContain("if (!thinkingOptions.some(option => option.value === ''))");
     expect(settings).toContain("thinkingOptions.unshift({ value: '', label: t('agents.cli_default') })");
     expect(settings).toContain('data-role="permission"');
-    expect(settings).toContain("const hidePermissionControl = String(info.fixed_permission_policy || '') === 'full_access'");
+    expect(settings).toContain("const hidePermissionControl = !!info.fixed_permission_policy");
+    expect(settings).toContain("|| (info.can_select_permission === false && !currentPermission)");
+    expect(settings).toContain("label: t('agents.cli_permission_unsupported_saved')");
+    expect(settings).not.toContain("agents.cli_permission_managed");
     expect(settings).toContain("${hidePermissionControl ? '' : `<div class=\"agents-detail-cli-field\">");
     expect(settings).toContain('if (!hidePermissionControl)');
     expect(settings).toContain("await saveRuntime({ permission_policy: next })");

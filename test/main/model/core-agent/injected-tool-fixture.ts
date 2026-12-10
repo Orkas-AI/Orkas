@@ -78,16 +78,17 @@ export function enumerateAllInjectedTools(): AgentTool[] {
     clear: () => {},
   }));
   tools.push(createCrossSessionMemoryTool({
-    batch: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
-    add: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
-    replace: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
-    remove: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
-    list: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
+    batch: () => ({ ok: true, usage: { entries: 0 } }),
+    add: () => ({ ok: true, usage: { entries: 0 } }),
+    replace: () => ({ ok: true, usage: { entries: 0 } }),
+    remove: () => ({ ok: true, usage: { entries: 0 } }),
+    list: () => ({ ok: true, entries: [], total: 0 }),
+    read: () => ({ ok: false, error: 'memory entry not found' }),
+    search: () => ({ ok: true, hits: [], total: 0 }),
   }));
   tools.push(createMetacognitionTool({
-    read: () => ({ ok: true, content: '', usage: { current: 0, limit: 1 } }),
-    write: () => ({ ok: true, usage: { current: 0, limit: 1 } }),
-  }, { competence: 3000, strategies: 2500 }));
+    write: () => ({ ok: true, usage: { current: 0, limit: 7000 } }),
+  }, 7000));
   tools.push(...createLocalTools({
     userId,
     cid,
@@ -144,6 +145,7 @@ export function enumerateAllInjectedToolNames(): Set<string> {
     'marketplace_request_install',
     'dispatch_to',
     'hand_off_to',
+    'manage_dispatched_task',
     'run_worker',
     'open_app_view',
     'list_apps',

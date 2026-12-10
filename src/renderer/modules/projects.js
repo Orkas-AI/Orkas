@@ -69,6 +69,7 @@ let _projectsLoadRequestId = 0;
 // Navigation is eager; the detail module may still be loading or showing the
 // previous project. Keep sidebar selection independent of its loaded data.
 let _projectSidebarPid = '';
+let _projectTabEntry = null;
 let _projectSidebarRevealPid = '';
 
 // Per-project expand/collapse state, persisted across sessions so the user's
@@ -298,7 +299,7 @@ function _renderProjectRow(p, convs) {
   const folderIcon = expanded
     ? _projectUiIconHtml('folder-open', 'project-folder-icon')
     : _projectUiIconHtml('folder', 'project-folder-icon');
-  const moreTitle = escapeHtml(t('project.menu.more_actions'));
+  const moreLabel = escapeHtml(t('common.more'));
   const safeName = escapeHtml(p.name || '');
   const renameErrorClass = editing && _projectsInlineRenameError ? ' is-error' : '';
   const renameSubmittingState = editing && _projectsInlineRenameSubmitting
@@ -330,9 +331,9 @@ function _renderProjectRow(p, convs) {
       <span class="project-icon">${folderIcon}</span>
       ${nameWithUnread}
       ${runningChip}
-      <button type="button" class="ctx-row-menu-btn project-row-menu-btn" data-project-menu
+      <button data-action-tooltip type="button" class="ctx-row-menu-btn project-row-menu-btn" data-project-menu
               data-pid="${escapeHtml(p.project_id)}"
-              title="${moreTitle}" aria-label="${moreTitle}">⋯</button>
+              aria-label="${moreLabel}">⋯</button>
     </div>
   `;
   if (expanded) {
@@ -364,9 +365,12 @@ function _isProjectSelected(pid) {
 /** Paint cached identity before the deferred project-detail script is parsed.
  * The panel markup is already eager, so first click can acknowledge the target
  * in the same frame instead of showing an anonymous blank surface. */
-function primeProjectDetailShell(pid) {
+function primeProjectDetailShell(pid, projectTab) {
   _projectSidebarPid = pid;
   _projectSidebarRevealPid = pid;
+  if (typeof _projectChatDraftCid === 'function' && typeof _chatAttachRenderChips === 'function') {
+    _chatAttachRenderChips(_projectChatDraftCid(pid));
+  }
   const project = Array.isArray(_projectsCache)
     ? _projectsCache.find((item) => item && item.project_id === pid)
     : null;
@@ -377,6 +381,19 @@ function primeProjectDetailShell(pid) {
   if (content) {
     content.setAttribute('aria-busy', 'true');
   }
+
+  // Tabs paint before the detail module loads. Remember the latest choice for
+  // this entry, including when the previous project's handlers are still bound.
+  _projectTabEntry?.controller.abort();
+  const entry = { tab: projectTab, controller: new AbortController() };
+  _projectTabEntry = entry;
+  content?.querySelector('.project-detail-tab-group')?.addEventListener('click', event => {
+    const tab = event.target.closest?.('[data-project-tab]');
+    if (!tab || !_isProjectSelected(pid)) return;
+    entry.tab = tab.dataset.projectTab;
+    event.stopPropagation();
+  }, { capture: true, signal: entry.controller.signal });
+  return entry;
 }
 
 // ── Event wiring ────────────────────────────────────────────────────────
@@ -936,15 +953,18 @@ async function _confirmDeleteProject(pid, source = 'sidebar') {
 // Empty-state composer no longer carries a project chip — new conversations
 // from the commander tab are always orphan. Project membership is bound
 // only via the per-project page. This resolver is kept because the
-// conversation header + workspace chip tooltip still need a pid → name
-// lookup for already-bound conversations.
+// conversation header and workspace chip tooltip still use cached project
+// metadata for already-bound conversations.
+
+function getCachedProject(pid) {
+  if (!pid || !Array.isArray(_projectsCache)) return null;
+  return _projectsCache.find((project) => project?.project_id === pid) || null;
+}
 
 /** Resolve a project id to its display name from the cache. Returns empty
  *  string when the pid is unknown (e.g. just deleted). */
 function getCommanderProjectIdName(pid) {
-  if (!pid || !Array.isArray(_projectsCache)) return '';
-  const p = _projectsCache.find((x) => x && x.project_id === pid);
-  return (p && p.name) || '';
+  return getCachedProject(pid)?.name || '';
 }
 
 // Commander navigation uses the same sidebar/create/detail workflows as a
@@ -956,7 +976,6 @@ window.openProjectsSurface = async function openProjectsSurface(request) {
   const toggle = document.getElementById('projects-section-toggle');
   if (!toggle) return false;
   if (toggle.getAttribute('aria-expanded') === 'false') toggle.click();
-
   if (action === 'open') {
     toggle.scrollIntoView?.({ block: 'nearest' });
     toggle.focus?.();
@@ -1010,6 +1029,9 @@ async function _applyHostProjectRename(payload) {
 document.addEventListener('DOMContentLoaded', () => {
   if (window.orkas && typeof window.orkas.onPushEvent === 'function') {
     window.orkas.onPushEvent('projects:renamed', _applyHostProjectRename);
+    window.orkas.onPushEvent('projects:created', (payload) => {
+      if (typeof currentUserId !== 'undefined' && payload?.userId === currentUserId) return loadProjects(true);
+    });
   }
   // `+` button on the section header.
   const addBtn = document.getElementById('projects-add-btn');

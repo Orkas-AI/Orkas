@@ -86,8 +86,8 @@ const MANIFESTS = Object.freeze({
     verify: ['auth', 'status', '--format', 'json'],
   }),
   xero: Object.freeze({
-    package: '@xeroapi/xero-command-line@0.0.7',
-    integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==',
+    package: '@xeroapi/xero-command-line@0.0.8',
+    integrity: 'sha512-M4hxz6uSUWg2RZ1wdZMjq0Ox51oYzNMsEvt+VrXy4NiY/ZKhdaASnVF6W8rCJBdOFzYjULvb/MgzNSSMejBIZw==',
     executable: 'xero',
     domains: Object.freeze([
       'accounts', 'bank-transactions', 'contact-groups', 'contacts', 'credit-notes',

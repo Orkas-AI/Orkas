@@ -194,6 +194,27 @@ describe('packaged-entrypoint-gate', () => {
       .toEqual(gate.requiredPackagedEntrypointVerificationEntries());
   });
 
+  it.each(['is-unsafe', 'anynum'])('requires the XML parser dependency %s in the unpacked payload', (name) => {
+    const pcRoot = packagedFixture();
+    fs.rmSync(path.join(pcRoot, 'node_modules', name), { recursive: true, force: true });
+    expect(() => gate.verifyPackagedEntrypointPayload(pcRoot, { projectRoot: process.cwd() }))
+      .toThrow(new RegExp('missing ' + name));
+  });
+
+  it('loads the real unpacked XML parser through its ESM entry and parses numeric content', () => {
+    const pcRoot = packagedRuntimeFixture();
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+      "import { XMLParser } from 'fast-xml-parser'; console.log(JSON.stringify(new XMLParser().parse('<root>42</root>')));"], {
+      cwd: pcRoot,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '', NODE_OPTIONS: '' },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ root: 42 });
+  });
+
   it('accepts the XML parser dependency nested beside a different hoisted strnum version', () => {
     const pcRoot = packagedFixture();
     const root = path.join(pcRoot, 'node_modules', 'strnum');

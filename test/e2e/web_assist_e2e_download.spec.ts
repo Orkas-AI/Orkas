@@ -6,6 +6,8 @@ import { expect, test } from './fixtures/orkas';
 
 for (const kind of ['blob', 'data']) {
   test(`page-generated ${kind} CSV stays out of user messages until explicitly selected, including restart`, async ({ modelOrkas: orkas }, testInfo) => {
+    // Exercise a second Electron launch and message delivery after restoring the draft.
+    test.setTimeout(120_000);
     const csv = 'url,status\nhttps://example.com/report,indexed\n';
     const server = createServer((_req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -40,7 +42,7 @@ for (const kind of ['blob', 'data']) {
       }, nativeId);
       const details = () => page.locator('#conversation-info-panel');
       const attachmentsTab = () => details().locator('[data-info-tab="attachments"]');
-      const downloadedRow = () => details().locator('.ci-attach-row[data-attachment-name="site-export.csv"]');
+      const downloadedRow = () => details().getByRole('button', { name: 'site-export.csv', exact: true });
       if (kind === 'data') await attachmentsTab().click();
       await expect(page.locator('#conversation-info-tab-count-attachments')).toBeEmpty();
       await trigger();
@@ -71,6 +73,7 @@ for (const kind of ['blob', 'data']) {
       const notes = orkas.createFixtureFile('my-notes.txt', 'user draft');
       await orkas.selectFilesOnNextDialog([notes, file.path]);
       await page.locator('#chat-attach-btn').click();
+      await expect(page.locator('#chat-attachments .chat-attach-chip')).toHaveCount(2);
       const selected = (await orkas.invoke<any>('conversations.attachments.list', { cid })).items.map((item: any) => item.name);
       expect(selected).toHaveLength(2);
       expect(selected).toContain('my-notes.txt');

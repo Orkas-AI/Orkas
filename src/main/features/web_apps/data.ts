@@ -1,10 +1,27 @@
 /** Bounded application-owned worker connection; never exposes path/SQL to pages. */
 import { Worker } from 'node:worker_threads';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
+import Database from 'better-sqlite3';
 import { SRC_ROOT } from '../../paths';
 import { dataDefinitionSchema, type DataDefinition } from './data-contract';
 const fail=(code:string)=>Object.assign(new Error(code),{code});
 export function dataWorkerPath(root=SRC_ROOT){return path.join(root,'main/features/web_apps/data-worker.js').replace(/([\\/])app\.asar([\\/])/g,'$1app.asar.unpacked$2');}
+
+/** Recovery only. Read one indexed value without initializing or migrating a database. */
+export function readAppDataMigrationId(file: string, boundary: string): string | undefined {
+  for (let dir = path.dirname(file); dir !== boundary; dir = path.dirname(dir)) {
+    if (dir === path.dirname(dir) || !fs.lstatSync(dir).isDirectory()) throw fail('E_FILE');
+  }
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw fail('E_FILE');
+  const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 0 });
+  try {
+    const row = db.prepare("SELECT value FROM _meta WHERE key='save_migration_id'").get() as { value: string } | undefined;
+    return row?.value;
+  } finally { db.close(); }
+}
+
 export class LocalAppData {
   private worker:Worker;
   private sequence=0;

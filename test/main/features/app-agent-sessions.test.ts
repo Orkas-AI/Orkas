@@ -7,7 +7,31 @@ import { drainMainRuntimeForTest } from '../../helpers/drain-main-runtime';
 import type { TaskDependencies } from '../../../src/main/features/web_apps/tasks';
 
 let root: string, previous: string | undefined;
-const runs = vi.hoisted(() => ({ calls: [] as any[], frames: 0, artifactDelivery: '', oversizedIntermediate: false, textOnly: false, hold: false, unresolved: false, pending: [] as Array<{stateAbsPath:string;transactionId:string}>, question: false, form: false, formFile: false, failure:false, fixture: undefined as undefined | {name:string;bytes:string;text:string}, release: undefined as undefined | (() => void) }));
+const runs = vi.hoisted(() => ({ calls: [] as any[], frames: 0, deepIntermediate: false, failArtifactScan: false, scanFaults: 0, failIntermediateRead: false, deliveryFault: '' as '' | 'read' | 'stat', readFaults: 0, artifactDelivery: '', oversizedIntermediate: false, textOnly: false, hold: false, unresolved: false, pending: [] as Array<{stateAbsPath:string;transactionId:string}>, question: false, form: false, formFile: false, failure:false, fixture: undefined as undefined | {name:string;bytes:string;text:string}, release: undefined as undefined | (() => void) }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof fs>();
+  const normalizedPath = (value: unknown) => String(value).replaceAll('\\', '/');
+  return { ...actual, readdir: async (...args: Parameters<typeof fs.readdir>) => {
+    if (runs.failArtifactScan && normalizedPath(args[0]).endsWith('/artifacts/drafts')) {
+      runs.scanFaults++;
+      throw Object.assign(new Error('fixture directory unavailable'), { code: 'EIO' });
+    }
+    return Reflect.apply(actual.readdir, actual, args);
+  }, lstat: async (...args: Parameters<typeof fs.lstat>) => {
+    if (runs.deliveryFault === 'stat' && normalizedPath(args[0]).endsWith('/workspace/final.mp4')) {
+      throw Object.assign(new Error('fixture final metadata temporarily unavailable'), { code: 'EIO' });
+    }
+    return Reflect.apply(actual.lstat, actual, args);
+  }, open: async (...args: Parameters<typeof fs.open>) => {
+    const file = normalizedPath(args[0]);
+    if ((runs.failIntermediateRead && file.endsWith('/frame-000.png'))
+        || (runs.deliveryFault === 'read' && file.endsWith('/workspace/final.mp4'))) {
+      runs.readFaults++;
+      throw Object.assign(new Error('fixture file I/O failure'), { code: 'EIO' });
+    }
+    return actual.open(...args);
+  } };
+});
 vi.mock('../../../src/main/model/client', () => ({
   async *streamChatWithModel(opts: any) {
     runs.calls.push({ cid: opts.cid, message: opts.message, workingDir: opts.workingDir, systemPrompt: opts.systemPrompt });
@@ -34,6 +58,13 @@ vi.mock('../../../src/main/model/client', () => ({
       await fs.writeFile(file, runs.fixture ? Buffer.from(runs.fixture.bytes, 'base64') : 'video-' + runs.calls.length);
       await opts.onFileWritten?.(file);
     }
+    if (runs.deepIntermediate) {
+      const artifacts = path.join(path.dirname(opts.workingDir), 'artifacts');
+      const deep = path.join(artifacts, ...Array(10).fill('drafts'));
+      await fs.mkdir(deep, { recursive: true });
+      await fs.writeFile(path.join(deep, 'scratch.txt'), 'intermediate');
+      await fs.writeFile(path.join(artifacts, 'notes.txt'), 'readable notes');
+    }
     if (runs.oversizedIntermediate) {
       const { MAX_TEXT_FILE_BYTES } = await import('../../../src/main/util/file-size-limits');
       const draft = path.join(opts.workingDir, 'preview-intermediate.mov');
@@ -57,7 +88,7 @@ beforeEach(async () => {
   previous = process.env.ORKAS_WORKSPACE_ROOT;
   process.env.ORKAS_WORKSPACE_ROOT = root;
   vi.resetModules();
-  runs.calls = []; runs.frames = 0; runs.artifactDelivery = ''; runs.oversizedIntermediate = false; runs.textOnly = false; runs.hold = false; runs.unresolved = false; runs.pending = []; runs.question = false; runs.form = false; runs.formFile = false; runs.failure=false; runs.fixture=undefined; runs.release = undefined;
+  runs.calls = []; runs.frames = 0; runs.deepIntermediate = false; runs.failArtifactScan = false; runs.scanFaults = 0; runs.failIntermediateRead = false; runs.deliveryFault = ''; runs.readFaults = 0; runs.artifactDelivery = ''; runs.oversizedIntermediate = false; runs.textOnly = false; runs.hold = false; runs.unresolved = false; runs.pending = []; runs.question = false; runs.form = false; runs.formFile = false; runs.failure=false; runs.fixture=undefined; runs.release = undefined;
   (await import('../../../src/main/features/users')).activateUser(uid);
 });
 afterEach(async () => {
@@ -224,6 +255,91 @@ it('returns and archives a declared file past one thousand artifact entries', as
   expect(Buffer.from(downloaded.base64, 'base64').toString()).toBe('published artifact');
   expect(runs.calls).toHaveLength(1);
 }, 60_000);
+
+it.each([
+  { textOnly: false, failScan: false }, { textOnly: true, failScan: false }, { textOnly: false, failScan: true },
+])('settles despite an unavailable optional artifact subtree (%j)', async ({ textOnly, failScan }) => {
+  runs.deepIntermediate = true; runs.textOnly = textOnly; runs.failArtifactScan = failScan;
+  const host = await import('../../../src/main/features/web_apps/task-host');
+  const signal = new AbortController().signal, requestId = 'deep-drafts';
+  await host.appTaskCall(uid, key, 'tasks.start', {
+    requestId, title: 'Review', prompt: 'Return the result', agentId: 'commander', files: [],
+  }, signal);
+  await finish(host, requestId);
+  const saved = await host.appTaskCall(uid, key, 'tasks.get', { requestId }, signal);
+  expect(saved).toMatchObject({ status: 'completed', saved: true, text: textOnly ? 'I still need the source footage.' : 'Saved video 1' });
+  expect(saved.files.map((file: any) => file.name).sort()).toEqual(textOnly ? ['notes.txt'] : ['final.mp4', 'notes.txt']);
+  if (failScan) expect(runs.scanFaults).toBeGreaterThan(0);
+  if (!textOnly) {
+    const final = saved.files.find((file: any) => file.name === 'final.mp4');
+    expect(final.published).toBe(true);
+    expect(await host.appTaskCall(uid, key, 'tasks.output', { requestId, outputId: final.id }, signal))
+      .toMatchObject({ base64: Buffer.from('video-1').toString('base64') });
+  }
+  expect(runs.calls).toHaveLength(1);
+});
+
+it.each([
+  { operation: 'read', deliverable: undefined }, { operation: 'write', deliverable: undefined }, { operation: 'write', deliverable: 'audio' },
+])('settles final delivery independently of intermediate I/O (%j)', async ({ operation, deliverable }) => {
+  runs.frames = 2;
+  const host = await import('../../../src/main/features/web_apps/task-host');
+  const storage = await import('../../../src/main/storage');
+  const signal = new AbortController().signal, requestId = 'draft-io';
+  const { deps } = host.taskService as unknown as { deps: TaskDependencies };
+  const archive = deps.archive!;
+  let hits = 0;
+  const mutation = vi.spyOn(deps, 'archive').mockImplementation(async (...args) => {
+    const write = storage.writeBytesAtomic;
+    runs.failIntermediateRead = operation === 'read';
+    const fault = operation === 'write' ? vi.spyOn(storage, 'writeBytesAtomic').mockImplementation(async (...params) => {
+      if (Buffer.from(params[1]).toString() === 'frame-0') { hits++; throw Object.assign(new Error('fixture file I/O failure'), { code: 'EIO' }); }
+      return write(...params);
+    }) : undefined;
+    try { return await archive(...args); } finally { runs.failIntermediateRead = false; fault?.mockRestore(); }
+  });
+  try {
+    await host.appTaskCall(uid, key, 'tasks.start', { requestId, title: 'Clip', prompt: 'Deliver the final clip', agentId: 'commander', files: [], ...(deliverable ? { deliverable } : {}) }, signal);
+    await finish(host, requestId);
+    const saved = await host.appTaskCall(uid, key, 'tasks.get', { requestId }, signal);
+    expect(operation === 'read' ? runs.readFaults : hits).toBeGreaterThan(0);
+    expect(saved).toMatchObject({ status: deliverable ? 'failed' : 'completed', saved: true, text: 'Saved video 1',
+      ...(deliverable ? { error: { code: 'E_OUTPUT_MISSING' } } : {}) });
+    expect(saved.files.map((file: any) => file.name).sort()).toEqual(['final.mp4', 'frame-001.png']);
+    expect(await host.appTaskCall(uid, key, 'tasks.output', { requestId, outputId: saved.files.find((file: any) => file.name === 'final.mp4').id }, signal))
+      .toMatchObject({ base64: Buffer.from('video-1').toString('base64') });
+    expect(runs.calls).toHaveLength(1);
+  } finally { mutation.mockRestore(); }
+});
+
+it.each(['write', 'read', 'stat'] as const)('retains the original run on a transient final-file %s failure and retries storage only', async operation => {
+  const host = await import('../../../src/main/features/web_apps/task-host');
+  const storage = await import('../../../src/main/storage');
+  const signal = new AbortController().signal, requestId = 'final-storage';
+  const { deps } = host.taskService as unknown as { deps: TaskDependencies };
+  const write = storage.writeBytesAtomic;
+  const fault = vi.spyOn(storage, 'writeBytesAtomic').mockImplementation(async (...args) => {
+    if (operation === 'write' && Buffer.from(args[1]).toString() === 'video-1') throw Object.assign(new Error('fixture destination unavailable'), { code: 'EIO' });
+    return write(...args);
+  });
+  const watch = vi.spyOn(deps, 'watch').mockImplementation(async () => {});
+  try {
+    await host.appTaskCall(uid, key, 'tasks.start', { requestId, title: 'Clip', prompt: 'Deliver the final clip', agentId: 'commander', files: [] }, signal);
+    await finish(host, requestId);
+    if (operation !== 'write') runs.deliveryFault = operation;
+    const get = () => host.appTaskCall(uid, key, 'tasks.get', { requestId }, signal);
+    await vi.waitFor(async () => expect(await get()).toMatchObject({ status: 'saving', storageError: true, text: 'Saved video 1' }), { timeout: 5000 });
+    expect(await fs.readFile(path.join(runs.calls[0].workingDir, 'final.mp4'), 'utf8')).toBe('video-1');
+    runs.deliveryFault = '';
+    fault.mockRestore();
+    await finish(host, requestId);
+    const saved = await get();
+    expect(saved).toMatchObject({ status: 'completed', saved: true, text: 'Saved video 1' });
+    expect(await host.appTaskCall(uid, key, 'tasks.output', { requestId, outputId: saved.files[0].id }, signal))
+      .toMatchObject({ base64: Buffer.from('video-1').toString('base64') });
+    expect(runs.calls).toHaveLength(1);
+  } finally { runs.deliveryFault = ''; watch.mockRestore(); fault.mockRestore(); }
+});
 
 it.each(['removed', 'replaced'])('keeps the reply and other files if a declared file is %s before archive', async change => {
   const host = await import('../../../src/main/features/web_apps/task-host');

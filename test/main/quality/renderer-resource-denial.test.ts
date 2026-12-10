@@ -58,7 +58,7 @@ describe('expected CORS/CSP denial receipts', () => {
       `Access to fetch at '${target}' from origin '${origin}' has been blocked by CORS policy: Response to preflight request doesn't pass access control check: No 'Access-Control-Allow-Origin' header is present on the requested resource.`,
       'Failed to load resource: net::ERR_FAILED'],
     ['cors-scheme',
-      `Access to fetch at '${target}' from origin '${origin}' has been blocked by CORS policy: Cross origin requests are only supported for protocol schemes: chat-media, chrome, chrome-extension, chrome-untrusted, data, http, https.`,
+      `Access to fetch at '${target}' from origin '${origin}' has been blocked by CORS policy: Cross origin requests are only supported for protocol schemes: chat-media, chrome, chrome-extension, chrome-untrusted, data, http, https, orkas-page.`,
       'Failed to load resource: net::ERR_FAILED'],
     ['csp-connect',
       `Connecting to '${target}' violates the following Content Security Policy directive: "connect-src 'self' http: https: ws: wss:". The action has been blocked.`,

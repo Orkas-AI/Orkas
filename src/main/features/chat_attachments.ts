@@ -48,7 +48,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isPathAllowed } from '../util/path-sandbox';
+import { isFolderTooBroadToShare, isPathAllowed } from '../util/path-sandbox';
 
 import { chatAttachmentDir, chatAttachmentDraftDir, userChatAttachmentsDir } from '../paths';
 import {
@@ -57,11 +57,12 @@ import {
   conversationMessageReadFile,
 } from '../util/project-layout';
 import { createLogger } from '../logger';
-import { linkWithRetry, renameWithRetry, writeJsonSync } from '../storage';
+import { linkWithRetry, readJsonlPageWithOffsets, renameWithRetry, writeJsonSync } from '../storage';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { t } from '../i18n';
 import { toCompressedJpeg } from '../util/image-transform';
 import { activeUserAttachmentNames } from './group_chat/task_board';
+import { listQueuedMessageRecoveries } from './group_chat/queued-message-recovery';
 import {
   invalidateFileCache,
   purgeFileCacheByCid,
@@ -155,6 +156,11 @@ export interface AttachmentInfo {
   bytes: number;
   kind: AttachmentKind;
   mtime: number;      // epoch seconds
+}
+
+interface AttachmentInventory {
+  items: AttachmentInfo[];
+  readIncomplete?: true;
 }
 
 type AttachmentErrorCode = 'invalid_attachment' | 'file_too_large'
@@ -390,19 +396,25 @@ export function recordGeneratedAttachment(userId: string, cid: string, absPath: 
   saveGeneratedAttachmentNames(userId, safeConvId, names);
 }
 
-function uniqueTarget(dir: string, name: string): string {
+function attachmentNameKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+function uniqueTarget(dir: string, name: string, reserved?: ReadonlySet<string>): string {
+  const available = (candidate: string) => !reserved?.has(attachmentNameKey(path.basename(candidate)))
+    && !fs.existsSync(candidate);
   const target = path.join(dir, name);
-  if (!fs.existsSync(target)) return target;
+  if (available(target)) return target;
   const ext = path.extname(name);
   const stem = name.slice(0, name.length - ext.length);
   const now = new Date();
   const pad = (v: number) => String(v).padStart(2, '0');
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const stamped = path.join(dir, `${stem}-${stamp}${ext}`);
-  if (!fs.existsSync(stamped)) return stamped;
+  if (available(stamped)) return stamped;
   for (let copy = 2; ; copy += 1) {
     const candidate = path.join(dir, `${stem}-${stamp}-${copy}${ext}`);
-    if (!fs.existsSync(candidate)) return candidate;
+    if (available(candidate)) return candidate;
   }
 }
 
@@ -430,7 +442,9 @@ async function withAttachmentWriteLock<T>(
 }
 
 /** Publish complete selected bytes, or reuse an existing validated duplicate. */
-async function publishSelectedAttachment(dir: string, name: string, stage: (temp: string) => Promise<string | void>): Promise<string> {
+async function publishSelectedAttachment(
+  dir: string, name: string, reserved: ReadonlySet<string>, stage: (temp: string) => Promise<string | void>,
+): Promise<string> {
   // A short basename also supports valid near-limit Unicode attachment names.
   const temp = path.join(dir, `.attachment-import-${crypto.randomUUID()}.tmp`);
   let staged = false;
@@ -442,7 +456,7 @@ async function publishSelectedAttachment(dir: string, name: string, stage: (temp
     // Reuse Library import's exclusive inode publication: neither an app
     // producer nor another filesystem writer can replace the winning name.
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const target = uniqueTarget(dir, name);
+      const target = uniqueTarget(dir, name, reserved);
       try { await linkWithRetry(temp, target); return target; }
       catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; }
     }
@@ -724,7 +738,9 @@ export async function uploadAttachment(
     // Reuse only files that are still pending. Reusing a file already
     // referenced by history would make this new selection indistinguishable
     // from the old send, so listPendingAttachments would drop it on restart.
-    const pending = listPendingAttachments(userId, safeConvId);
+    const publication = await readAttachmentPublicationState(userId, safeConvId);
+    if (publication.ok === false) return publication;
+    const { pending, reserved } = publication;
     const pendingNames = new Set(pending.map((item) => item.name));
     const duplicate = await findDuplicateByHash(dir, buf.length, incomingHash, pendingNames);
     if (duplicate) {
@@ -748,7 +764,7 @@ export async function uploadAttachment(
     try {
       // Materialize legacy composer ownership before publishing the new file.
       const selected = selectedAttachmentNames(userId, safeConvId);
-      target = await publishSelectedAttachment(dir, safeName, temp => fs.promises.writeFile(temp, buf, { flag: 'wx' }));
+      target = await publishSelectedAttachment(dir, safeName, reserved, temp => fs.promises.writeFile(temp, buf, { flag: 'wx' }));
       selected.add(path.basename(target));
       saveSelectedAttachmentNames(userId, safeConvId, selected);
     }
@@ -824,7 +840,9 @@ export async function importAttachmentFromPath(
 
     // Match uploadAttachment: a historical file needs a new pool entry so
     // the newly-selected pending item can be reconstructed after restart.
-    const pending = listPendingAttachments(userId, safeConvId);
+    const publication = await readAttachmentPublicationState(userId, safeConvId);
+    if (publication.ok === false) return publication;
+    const { pending, reserved } = publication;
     const pendingNames = new Set(pending.map((item) => item.name));
     let duplicate = await findDuplicateByHash(dir, sourceStat.size, incomingHash, pendingNames);
     if (duplicate) {
@@ -846,7 +864,7 @@ export async function importAttachmentFromPath(
     try {
       const selected = selectedAttachmentNames(userId, safeConvId);
       // Keep in-flight and failed copies out of the public attachment pool.
-      target = await publishSelectedAttachment(dir, safeName, async temp => {
+      target = await publishSelectedAttachment(dir, safeName, reserved, async temp => {
         await fs.promises.copyFile(absSource, temp, fs.constants.COPYFILE_EXCL);
         const copied = await fs.promises.stat(temp);
         if (copied.size > cap) {
@@ -900,16 +918,19 @@ export async function importAttachmentFromPath(
   });
 }
 
-export function listAttachments(userId: string, cid: string): AttachmentInfo[] {
+export function readAttachmentInventory(userId: string, cid: string): AttachmentInventory {
   let safeConvId: string;
   try { safeConvId = safeCid(cid); }
-  catch { return []; }
+  catch { return { items: [] }; }
   const dir = attachmentDirForCid(userId, safeConvId);
   let items: fs.Dirent[];
   try { items = fs.readdirSync(dir, { withFileTypes: true }); }
-  catch { return []; }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { items: [] } : { items: [], readIncomplete: true };
+  }
   items.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
   const out: AttachmentInfo[] = [];
+  let readIncomplete = false;
   for (const e of items) {
     if (!e.isFile()) continue;
     if (e.name.startsWith('.')) continue;  // skip any lingering legacy sibling
@@ -923,9 +944,15 @@ export function listAttachments(userId: string, cid: string): AttachmentInfo[] {
         kind: kindOf(ext),
         mtime: Math.floor(st.mtimeMs / 1000),
       });
-    } catch { /* skip unreadable */ }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readIncomplete = true;
+    }
   }
-  return out;
+  return { items: out, ...(readIncomplete ? { readIncomplete: true } : {}) };
+}
+
+export function listAttachments(userId: string, cid: string): AttachmentInfo[] {
+  return readAttachmentInventory(userId, cid).items;
 }
 
 /**
@@ -936,70 +963,144 @@ export function listAttachments(userId: string, cid: string): AttachmentInfo[] {
  * not yet sent" pool on app restart — without also re-chiping files that
  * already belong to prior messages.
  */
-export function listPendingAttachments(userId: string, cid: string): AttachmentInfo[] {
+function readPendingAttachmentInventory(userId: string, cid: string, knownCommitted?: ReadonlySet<string>): AttachmentInventory {
   let safeConvId: string;
   try { safeConvId = safeCid(cid); }
-  catch { return []; }
+  catch { return { items: [] }; }
+  const inventory = readAttachmentInventory(userId, safeConvId);
+  if (!inventory.items.length) return inventory;
   const generated = generatedAttachmentNames(userId, safeConvId);
   const selected = selectedAttachmentNames(userId, safeConvId);
   const active = activeUserAttachmentNames(userId, safeConvId);
-  const all = listAttachments(userId, safeConvId).filter(item => selected.has(item.name)
+  const candidates = inventory.items.filter(item => selected.has(item.name)
     && !generated.has(item.name) && !active.has(item.name));
-  if (!all.length) return all;
+  if (!candidates.length || isDraftAttachmentCid(safeConvId)) return { ...inventory, items: candidates };
+  let committed = knownCommitted;
+  if (!committed) {
+    try {
+      const raw = fs.readFileSync(conversationMessageReadFile(userId, safeConvId), 'utf8');
+      committed = committedAttachmentNames(userId, safeConvId, raw);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT'
+        ? { ...inventory, items: candidates } : { items: [], readIncomplete: true };
+    }
+  }
+  return { ...inventory, items: candidates.filter(item => !committed.has(item.name)) };
+}
 
-  const jsonlPath = conversationMessageReadFile(userId, safeConvId);
-  let raw: string;
-  try { raw = fs.readFileSync(jsonlPath, 'utf8'); }
-  catch { return all; }
-  const committed = committedAttachmentNames(userId, safeConvId, raw);
+export function listPendingAttachments(userId: string, cid: string): AttachmentInfo[] {
+  return readPendingAttachmentInventory(userId, cid).items;
+}
 
-  return all.filter((a) => !committed.has(a.name));
+async function readQueuedAttachmentNames(userId: string, cid: string): Promise<Set<string>> {
+  const { listQueuedMessageRecoveries } = await import('./group_chat/queued-message-recovery');
+  const names = new Set<string>();
+  for (const { message } of await listQueuedMessageRecoveries(userId, cid)) {
+    for (const name of message.attachments || []) names.add(name);
+  }
+  return names;
+}
+
+export async function readComposerAttachmentInventory(userId: string, cid: string): Promise<AttachmentInventory> {
+  const inventory = readPendingAttachmentInventory(userId, cid);
+  if (!inventory.items.length || inventory.readIncomplete) return inventory;
+  const owned = await readQueuedAttachmentNames(userId, cid);
+  return { items: inventory.items.filter(({ name }) => !owned.has(name)) };
+}
+
+async function readAttachmentPublicationState(userId: string, cid: string): Promise<Result<{
+  pending: AttachmentInfo[]; reserved: ReadonlySet<string>;
+}>> {
+  try {
+    const committed = await readHistoricalAttachmentNames(userId, cid);
+    const inventory = readPendingAttachmentInventory(userId, cid, committed);
+    if (inventory.readIncomplete) return { ok: false, error: 'Could not read attachments', error_code: 'read_failed' };
+    const owned = await readQueuedAttachmentNames(userId, cid);
+    const reserved = new Set([...committed, ...activeUserAttachmentNames(userId, cid), ...owned].map(attachmentNameKey));
+    return { ok: true, pending: inventory.items.filter(item => !owned.has(item.name)), reserved };
+  } catch (error) {
+    log.warn('attachment publication inventory unavailable', { error: logErrorSummary(error) });
+    return { ok: false, error: 'Could not read attachments', error_code: 'read_failed', failure_kind: fileFailureKind(error) };
+  }
 }
 
 /** Shared structured attachment-reference parser; preserves the composer contract. */
 function committedAttachmentNames(userId: string, safeConvId: string, raw: string): Set<string> {
   const committed = new Set<string>();
+  const root = path.resolve(attachmentDirForCid(userId, safeConvId));
   for (const line of raw.split('\n')) {
     const s = line.trim();
     if (!s) continue;
     try {
-      const rec = JSON.parse(s) as { attachments?: unknown; produced?: unknown; text?: unknown };
-      if (Array.isArray(rec.attachments)) {
-        for (const name of rec.attachments) {
-          if (typeof name === 'string') committed.add(name);
-        }
-      }
-      // Native CLI image generation is materialized into this same synced
-      // pool, but belongs to the assistant's `produced` output rather than a
-      // future composer upload. Mark only exact files under this cid root as
-      // committed so a restart cannot resurrect them as unsent user chips.
-      if (Array.isArray(rec.produced)) {
-        const root = path.resolve(attachmentDirForCid(userId, safeConvId));
-        for (const raw of rec.produced) {
-          if (typeof raw !== 'string' || !path.isAbsolute(raw)) continue;
-          const abs = path.resolve(raw);
-          const rel = path.relative(root, abs);
-          if (rel && !rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel) && path.dirname(rel) === '.') {
-            committed.add(path.basename(abs));
-          }
-        }
-      }
-      // A synced assistant row retains the portable cid URL even when its
-      // absolute `produced` path belongs to another device. Recover the
-      // committed filename from that URL so restored generated media never
-      // reappears as a local composer draft.
-      if (typeof rec.text === 'string') {
-        for (const match of rec.text.matchAll(/chat-media:\/\/cid\/([^/\s)]+)\/([^\s)#?]+)/g)) {
-          try {
-            const referencedCid = decodeURIComponent(match[1]);
-            const referencedName = safeAttachmentName(decodeURIComponent(match[2]));
-            if (referencedCid === safeConvId) committed.add(referencedName);
-          } catch { /* ignore malformed/non-attachment media URLs */ }
-        }
-      }
+      collectCommittedAttachmentNames(JSON.parse(s), safeConvId, root, committed);
     } catch { /* skip malformed line */ }
   }
 
+  return committed;
+}
+
+type AttachmentHistoryRecord = { attachments?: unknown; produced?: unknown; text?: unknown; references?: unknown };
+
+function collectCommittedAttachmentNames(
+  rec: AttachmentHistoryRecord | null, cid: string, root: string, committed: Set<string>,
+): void {
+  if (!rec) return;
+  if (Array.isArray(rec.attachments)) {
+    for (const name of rec.attachments) if (typeof name === 'string') committed.add(name);
+  }
+  // CLI media is committed only when its produced path names a direct file
+  // in this conversation's attachment pool.
+  if (Array.isArray(rec.produced)) {
+    for (const value of rec.produced) {
+      if (typeof value !== 'string' || !path.isAbsolute(value)) continue;
+      const rel = path.relative(root, value);
+      if (rel && rel !== '..' && !path.isAbsolute(rel) && path.dirname(rel) === '.') committed.add(rel);
+    }
+  }
+  // Synced replies can carry a portable cid URL and another device's path.
+  if (typeof rec.text === 'string') {
+    for (const match of rec.text.matchAll(/chat-media:\/\/cid\/([^/\s)]+)\/([^\s)#?]+)/g)) {
+      try {
+        if (decodeURIComponent(match[1]) === cid) committed.add(safeAttachmentName(decodeURIComponent(match[2])));
+      } catch { /* ignore malformed/non-attachment media URLs */ }
+    }
+  }
+}
+
+async function readHistoricalAttachmentNames(userId: string, cid: string): Promise<Set<string>> {
+  const committed = new Set<string>();
+  if (isDraftAttachmentCid(cid)) return committed;
+  const root = path.resolve(attachmentDirForCid(userId, cid));
+  const file = conversationMessageReadFile(userId, cid);
+  const fields = new Set(['attachments', 'produced', 'text', 'references']);
+  let cursor: number | null | undefined;
+  do {
+    const page = await readJsonlPageWithOffsets<AttachmentHistoryRecord>(file, 256, cursor, {
+      strict: true, skipInvalidRecords: true,
+      project: {
+        fields,
+        record: value => value && typeof value === 'object' ? value as AttachmentHistoryRecord : undefined,
+      },
+    }).catch(error => {
+      if (cursor === undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!page) return committed;
+    for (const { record } of page.entries) {
+      collectCommittedAttachmentNames(record, cid, root, committed);
+      // Quotes in this task can still refer to an attachment after the
+      // original message or its file has been removed.
+      if (!Array.isArray(record.references)) continue;
+      for (const ref of record.references) {
+        if (ref?.source_cid !== cid || !Array.isArray(ref.attachments)) continue;
+        for (const attachment of ref.attachments) {
+          const name = typeof attachment === 'string' ? attachment : attachment?.name;
+          if (typeof name === 'string') committed.add(name);
+        }
+      }
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
   return committed;
 }
 
@@ -1410,14 +1511,6 @@ type PreviewAssetResult =
   | { ok: true; absPath: string; kind: 'asset' }
   | { ok: false; code: 'bad_input' | 'not_found' | 'forbidden'; error: string };
 
-function previewAssetRootTooBroad(rootReal: string): boolean {
-  if (rootReal === path.parse(rootReal).root) return true;
-  let home = os.homedir();
-  try { home = fs.realpathSync(home); } catch { /* keep the unresolved home */ }
-  // The home folder, or anything above it, would expose every project below it.
-  return !!home && isPathAllowed(home, [rootReal]);
-}
-
 /** Let the HTML page at `htmlAbsPath` load assets from its own folder tree. */
 export function grantLocalHtmlPreviewAssets(
   htmlAbsPath: string,
@@ -1432,7 +1525,7 @@ export function grantLocalHtmlPreviewAssets(
   let root: string;
   try { root = fs.realpathSync(path.dirname(doc.absPath)); }
   catch { return { ok: false, code: 'not_found', error: 'not found' }; }
-  if (previewAssetRootTooBroad(root)) {
+  if (isFolderTooBroadToShare(root)) {
     return { ok: false, code: 'forbidden', error: 'folder is too broad to share with a preview' };
   }
   previewAssetRoots.delete(root);
@@ -1532,15 +1625,27 @@ export async function adoptDraftAttachments(
   const [first, second] = [srcSafe, dstSafe].sort();
   return withAttachmentWriteLock(userId, first, () => withAttachmentWriteLock(userId, second, async () => {
     const src = attachmentDirForCid(userId, srcSafe);
-    if (!fs.existsSync(src)) return { ok: true, count: 0, items: [] };
+    // The receipt must describe the files moved. If the draft cannot be read,
+    // leave it in place so discarding the new conversation cannot delete it.
+    let sourceNames: string[];
+    try {
+      sourceNames = fs.readdirSync(src);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, count: 0, items: [] };
+      log.warn('draft attachment inventory read failed', {
+        user_id: maskId(userId), from_cid: maskId(srcSafe), to_cid: maskId(dstSafe),
+        error: logErrorSummary(err),
+      });
+      return { ok: false, error: 'attachment_adopt_read_failed' };
+    }
+
     const dst = chatAttachmentDirForConversation(userId, dstSafe);
+    const publication = await readAttachmentPublicationState(userId, dstSafe);
+    if (publication.ok === false) return publication;
     const sourceGenerated = generatedAttachmentNames(userId, srcSafe);
     const sourceSelected = selectedAttachmentNames(userId, srcSafe);
     const destinationSelected = selectedAttachmentNames(userId, dstSafe);
     const destinationGenerated = generatedAttachmentNames(userId, dstSafe);
-    let sourceNames: string[] = [];
-    try { sourceNames = fs.readdirSync(src).filter((n) => !n.startsWith('.')); }
-    catch { /* ignore */ }
     let movedNames: Array<{ source: string; target: string }> = [];
     const movedPaths: Array<{ from: string; target: string }> = [];
     let generatedOwnershipChanged = false;
@@ -1548,15 +1653,17 @@ export async function adoptDraftAttachments(
     try {
       // Convert legacy dedicated drafts before a whole-directory rename.
       if (sourceSelected.size) saveSelectedAttachmentNames(userId, srcSafe, sourceSelected);
-      if (!fs.existsSync(dst)) {
+      if (!fs.existsSync(dst) && !sourceNames.some(name => publication.reserved.has(attachmentNameKey(name)))) {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         await renameWithRetry(src, dst);
-        movedNames = sourceNames.map((name) => ({ source: name, target: name }));
+        movedNames = sourceNames.filter((name) => !name.startsWith('.'))
+          .map((name) => ({ source: name, target: name }));
       } else {
-        for (const name of fs.readdirSync(src)) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const name of sourceNames) {
           if (name === GENERATED_ATTACHMENTS_FILE || name === SELECTED_ATTACHMENTS_FILE) continue;
           const from = path.join(src, name);
-          const target = uniqueTarget(dst, name);
+          const target = uniqueTarget(dst, name, publication.reserved);
           await moveDraftEntry(from, target);
           movedPaths.push({ from, target });
           if (!name.startsWith('.')) {
@@ -1709,6 +1816,7 @@ export interface BuildConversationAttachmentIndexOpts {
   excludeNames?: readonly string[];
   /** Max files listed in the lightweight conversation-wide index. */
   maxFiles?: number;
+  /** Earlier peer attachments resolved and verified for this shared task by the host. */
 }
 
 /**
@@ -1876,9 +1984,9 @@ export async function buildConversationAttachmentIndex(
   catch { return ''; }
 
   const dir = attachmentDirForCid(userId, safeConvId);
-  let dirents: fs.Dirent[];
+  let dirents: fs.Dirent[] = [];
   try { dirents = fs.readdirSync(dir, { withFileTypes: true }); }
-  catch { return ''; }
+  catch { /* a shared task can have peer attachments but no local uploads */ }
 
   const excluded = new Set<string>();
   for (const rawName of opts.excludeNames || []) {
@@ -1887,18 +1995,18 @@ export async function buildConversationAttachmentIndex(
   }
 
   const maxFiles = Math.max(1, Math.min(200, opts.maxFiles ?? MAX_CONVERSATION_ATTACHMENT_INDEX_FILES));
-  const files = dirents
-    .filter((d) => d.isFile() && !d.name.startsWith('.') && !excluded.has(d.name))
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const files = [...new Set([
+    ...dirents.filter((d) => d.isFile() && !excluded.has(d.name)).map(d => path.join(dir, d.name)),
+  ])].filter(file => !path.basename(file).startsWith('.'))
+    .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true }));
 
   if (!files.length) return '';
 
   const entries: string[] = [];
-  for (const d of files.slice(0, maxFiles)) {
+  for (const abs of files.slice(0, maxFiles)) {
     let nm: string;
-    try { nm = safeAttachmentName(d.name); }
+    try { nm = safeAttachmentName(path.basename(abs)); }
     catch { continue; }
-    const abs = path.join(dir, nm);
     let st: fs.Stats;
     try { st = fs.statSync(abs); }
     catch { continue; }

@@ -27,7 +27,7 @@ export const CLI_HISTORY_MAX_TOKENS = 30_000;
 
 export interface CliHistoryTurn {
   id: string;
-  messages: string[];
+  messages: Array<string | { id: string; text: string }>;
 }
 
 export interface CliContextPlan {
@@ -134,35 +134,47 @@ export function buildCliConversationContext(input: {
   turns: CliHistoryTurn[];
   mode: 'recovery' | 'incremental';
 }): string {
+  return projectCliConversationContext(input).text;
+}
+
+export function projectCliConversationContext(input: {
+  turns: CliHistoryTurn[];
+  mode: 'recovery' | 'incremental';
+  olderTurns?: number;
+}): { text: string; messageIds: string[] } {
   const allTurns = input.turns
     .map((turn) => ({
       id: String(turn.id || '').trim() || 'unknown',
       messages: turn.messages
-        .map((message) => projectHistoryMediaText(String(message || '').trim()))
-        .filter(Boolean),
+        .map(message => {
+          const record = typeof message === 'string' ? { text: message } : message;
+          return { ...record, text: projectHistoryMediaText(String(record.text || '').trim()) };
+        })
+        .filter(message => message.text),
     }))
     .filter((turn) => turn.messages.length > 0);
-  if (allTurns.length === 0) return '';
+  if (allTurns.length === 0) return { text: '', messageIds: [] };
 
   const kept = allTurns.slice(-CLI_HISTORY_MAX_TURNS);
   const title = input.mode === 'incremental'
     ? '## Conversation updates since the previous CLI turn'
     : '## Conversation context recovered by Orkas';
-  const entries = kept.flatMap((turn, turnIndex) => turn.messages.map((text, messageIndex) => ({ text, turnIndex, messageIndex })));
-  return fitHistoryTextSuffix(entries.map(entry => entry.text), CLI_HISTORY_MAX_TOKENS, (first, boundaryText) => {
+  const entries = kept.flatMap((turn, turnIndex) => turn.messages.map((message, messageIndex) => ({ ...message, turnIndex, messageIndex })));
+  const context = fitHistoryTextSuffix(entries.map(entry => entry.text), CLI_HISTORY_MAX_TOKENS, (first, boundaryText) => {
     const boundary = entries[first];
     const firstTurn = boundary?.turnIndex ?? kept.length;
-    const omitted = allTurns.length - kept.length + firstTurn;
+    const omitted = (input.olderTurns || 0) + allTurns.length - kept.length + firstTurn;
     const marker = omitted > 0 ? `\n[${omitted} older turn${omitted === 1 ? '' : 's'} omitted]` : '';
     const body = kept.slice(firstTurn).map((turn, offset) => {
       const messages = offset === 0 && boundary
-        ? turn.messages.slice(boundary.messageIndex).map((text, index) => index === 0 ? boundaryText ?? text : text)
-        : turn.messages;
+        ? turn.messages.slice(boundary.messageIndex).map(({ text }, index) => index === 0 ? boundaryText ?? text : text)
+        : turn.messages.map(message => message.text);
       return `### Turn ${turn.id}\n${messages.join('\n')}`;
     }).join('\n\n');
     const status = '[History window: this block contains recent dialogue and references, not a full execution transcript. Earlier dialogue and public tool records may be available via chat_history.]';
-    return `${title}${marker}\n${status}\n${body}`;
-  }, estimateBudgetTokens, '');
+    return { text: `${title}${marker}\n${status}\n${body}`, first };
+  }, value => estimateBudgetTokens(value.text), { text: '', first: entries.length });
+  return { text: context.text, messageIds: entries.slice(context.first).flatMap(entry => 'id' in entry && entry.id ? [entry.id] : []) };
 }
 
 export function createCliContextPlan(input: {

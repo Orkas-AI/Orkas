@@ -145,13 +145,18 @@ test('creates an app and previews its ID with a working host bridge and no works
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>body{font:18px sans-serif;padding:24px;color:#173453;background:#f2f6fc}
         button{font:inherit;padding:12px;background:#173453;color:white}
-        button:focus-visible{outline:3px solid #d24f00;outline-offset:3px}</style>
+        #send:focus-visible{outline:3px solid #d24f00;outline-offset:3px}
+        #reset{appearance:none;border:2px solid #173453;outline:none;box-shadow:none}
+        #reset:focus-visible{outline:none}</style>
         <h1>Artifact preview</h1><p id="status">Ready</p><button id="send">Send update</button>
+        <button id="reset">Reset status</button>
         <script src="__orkas/bridge.js"></script><script>
         document.getElementById('send').onclick=()=>{
           window.orkasArtifact.send('Preview checked');
           document.getElementById('status').textContent='Bridge worked';
-        };</script>` }],
+        };
+        document.getElementById('reset').onclick=()=>{document.getElementById('status').textContent='Reset';};
+        </script>` }],
     }, context);
     const entry = artifacts.resolveArtifactFilePath(uid, cid, artifactId, 'index.html');
     const before = entry.ok ? fs.readFileSync(entry.absPath, 'utf8') : '';
@@ -160,7 +165,7 @@ test('creates an app and previews its ID with a working host bridge and no works
     }, context);
     const other = createLocalTools({ userId: uid, cid: 'other-conversation' });
     const rejected = await other.find((t: any) => t.name === 'html_preview').execute({ artifact_id: artifactId }, context);
-    return { createdError: created.isError, artifactId, preview, rejected,
+    return { createdError: created.isError, createdContent: created.content, artifactId, preview, rejected,
       sourceUnchanged: entry.ok && fs.readFileSync(entry.absPath, 'utf8') === before,
       workspaceCopy: fs.existsSync(path.join(context.workingDir, 'index.html')),
       bridgeOnDisk: entry.ok && fs.existsSync(path.join(path.dirname(entry.absPath), '__orkas', 'bridge.js')) };
@@ -168,12 +173,16 @@ test('creates an app and previews its ID with a working host bridge and no works
   writeFileSync(info.outputPath('artifact-preview.json'), JSON.stringify({ ...result,
     preview: { ...result.preview, images: undefined } }, null, 2));
   expect(result.createdError).toBeUndefined();
+  const missingFocus = 'Tab reached Reset status without an observed visible focus indicator';
+  expect(result.createdContent).toContain(missingFocus);
   expect(result.preview.isError, result.preview.content).toBeUndefined();
   const evidence = JSON.parse(result.preview.content);
   expect(evidence).toMatchObject({ ok: true, artifact_id: result.artifactId, blockedResourceCount: 0 });
   expect(evidence).not.toHaveProperty('entryPath');
   expect(evidence.interactions.artifactMessagesObserved).toBeGreaterThan(0);
   expect(evidence.interactions.stateChangesObserved).toBeGreaterThan(0);
+  expect(evidence.interactions.stateTransitionControls).toContain('Reset status');
+  expect(evidence.warnings).toContain(missingFocus);
   expect(result.preview.images).toHaveLength(2);
   result.preview.images.forEach((image: { data: string }, index: number) =>
     writeFileSync(info.outputPath(`artifact-${index}.webp`), Buffer.from(image.data, 'base64')));

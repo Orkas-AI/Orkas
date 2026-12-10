@@ -92,6 +92,7 @@ function createHarness(options: {
   const invoke = vi.fn(async (channel: string) => {
     if (channel === 'savedApps.inspectBundleFromPath') return { ok: true, canSave: false };
     if (channel === 'library.importProduced') return options.importResult;
+    if (channel === 'workspace.prepareDeletePath') return { ok: true, kind: 'file', deleteRevision: 'selected-file-revision' };
     if (channel === 'workspace.revealPath' || channel === 'workspace.deletePath') {
       return options.fileActionResult || { ok: true };
     }
@@ -337,9 +338,12 @@ describe('shared file actions for inline audio', () => {
     const harness = createHarness({ importResult: {}, confirmDelete: true, fileActionResult: { ok: false, error: 'not_found' } });
     const onDeleted = vi.fn();
     await (await harness.openFileMenu(filePath, onDeleted)).click('delete');
-    expect(harness.invoke).toHaveBeenCalledWith('workspace.deletePath', { path: filePath, cid: 'conversation-1' });
+    expect(harness.invoke).toHaveBeenCalledWith('workspace.deletePath', {
+      path: filePath, cid: 'conversation-1', deleteRevision: 'selected-file-revision',
+    });
     expect(onDeleted).not.toHaveBeenCalled();
     const retry = await harness.openFileMenu(filePath, onDeleted);
+    harness.invoke.mockResolvedValueOnce({ ok: true, kind: 'file', deleteRevision: 'next-file-revision' });
     harness.invoke.mockResolvedValueOnce({ ok: true });
     await retry.click('delete');
     expect(onDeleted).toHaveBeenCalledExactlyOnceWith(filePath);

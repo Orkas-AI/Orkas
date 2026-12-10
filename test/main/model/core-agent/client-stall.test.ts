@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
   runStreamCalls: 0,
   sessionStoreCalls: [] as string[],
   providerId: 'mock-provider',
+  failureTrackingScope: null as null | object,
   logEntries: [] as Array<{ level: string; message: string; data?: Record<string, unknown> }>,
 }));
 
@@ -52,7 +53,7 @@ vi.mock('../../../../src/main/model/core-agent/runner', () => ({
       h.lastRunStreamParams = runParams;
       return h.makeStream!();
     } },
-    failureTrackingScope: {},
+    failureTrackingScope: h.failureTrackingScope ?? {},
     resolvedSystemPrompt: 'sys',
     entryId: 'e1',
     profileId: 'p1',
@@ -115,6 +116,7 @@ beforeEach(() => {
   h.lastRunStreamParams = null;
   h.logEntries = [];
   h.providerId = 'mock-provider';
+  h.failureTrackingScope = null;
 });
 afterEach(() => {
   vi.clearAllTimers();
@@ -494,6 +496,45 @@ describe('streamChatWithModel — phase-aware idle watchdog (Phase 1)', () => {
     ]);
     expect(events.at(-1)?.type).toBe('done');
     expect((h.lastRunStreamParams?.signal as AbortSignal).aborted).toBe(true);
+  });
+
+  it.each([
+    ['custom', undefined, true],
+    ['openai', undefined, false],
+    ['openai', 'custom', true],
+    ['custom', 'openai', false],
+  ] as const)('uses the served model for advice after a second %s no-progress stop (candidate %s)', async (providerId, servedProviderId, advises) => {
+    // 2026-11-19 sample: a self-hosted custom model hit the 30-minute stop twice
+    // in one conversation; the user saw only the generic retry text.
+    await import('../../../../src/main/model/core-agent/client');
+    const { resetCustomEndpointFailureTracking } = await import('../../../../src/main/model/core-agent/event-mapper');
+    resetCustomEndpointFailureTracking();
+    h.providerId = providerId;
+    h.failureTrackingScope = {};
+    vi.useFakeTimers();
+    const stalledRun = async () => {
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
+      h.makeStream = () => (async function* () {
+        if (servedProviderId) {
+          const report = h.lastBuildRunnerParams!.onCandidateChosen as (candidate: { providerId: string; modelId: string; profileId: string }) => void;
+          report({ providerId: servedProviderId, modelId: 'served-fixture', profileId: 'fixture-profile' });
+        }
+        started();
+        await new Promise(() => {});
+      })();
+      const result = drain({});
+      await ready;
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      const { events } = await result;
+      const errors = events.filter(e => e.type === 'error');
+      expect(errors).toEqual([expect.objectContaining({ failureCode: 'idle_timeout' })]);
+      return String((errors[0] as { text?: string }).text || '');
+    };
+    expect(await stalledRun()).not.toContain('stronger model');
+    const second = await stalledRun();
+    expect(second.includes('stronger model')).toBe(advises);
+    resetCustomEndpointFailureTracking();
   });
 
   it('allows active work beyond two hours, stops at 24 hours, and permits a fresh user continuation', async () => {

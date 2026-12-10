@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createProjectTasksTool } from '../src/tools/project-tasks-tool';
-import { TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS } from '../src/tools/base';
+import { SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS, TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS, toToolDefinition } from '../src/tools/base';
 import { estimateTextTokens } from '../src/shared/token-estimate';
 import type { ProjectTasksToolHandler, ProjectTasksProjectSelector } from '../src/tools/project-tasks-tool';
 
@@ -202,12 +202,21 @@ describe('todo_tasks tool', () => {
     expect(statusValues).toEqual(['todo', 'progress', 'review', 'done']);
   });
 
-  it('distinguishes localized status prose from fixed tool values in every scope', () => {
+  it('retains status decisions and localized prose within the shared field budget in every scope', () => {
     const { handler } = stubHandler();
     for (const options of [{}, { globalScope: true }, { readOnly: true }, { globalScope: true, readOnly: true }]) {
       const status = (createProjectTasksTool(handler, options).inputSchema as any).properties.status;
-      expect(status.description).toContain('Describe statuses in the response language');
-      expect(status.description).toContain('keep enum values unchanged in tool arguments');
+      expect(status.description).toMatch(/list.*filter|list\s+filter/i);
+      expect(status.description).toMatch(/omit(?:ted)?.*(?:all|includes all)/i);
+      expect(status.description).toMatch(/run.*target status/i);
+      expect(status.description).toMatch(/todo.*(?:unstarted|not yet started)|(?:unstarted|not yet started).*todo/i);
+      expect(status.description).toMatch(/only todo auto-advances|auto-advance runs only todo/i);
+      expect(status.description).toMatch(/done.*verified delivery/i);
+      expect(status.description).toMatch(/review.*human approval/i);
+      expect(status.description).toMatch(/failed.*unverified.*open/i);
+      expect(status.description).toMatch(/status(?:es| prose)?.*response language/i);
+      expect(status.description).toMatch(/enum values unchanged/i);
+      expect(estimateTextTokens(status.description)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
       expect(status.enum).toEqual(['todo', 'progress', 'review', 'done']);
     }
   });
@@ -566,15 +575,17 @@ it('validates only effective task parameters, preserving the bound target', asyn
 // §3.5): a to-do moved to review or done can carry one short result note, or a
 // blocker note saying what the user must provide.
 describe('todo_tasks tool › result notes', () => {
-  it('exposes an optional note with its kind and forwards both on update and complete', async () => {
+  it('advertises the note limit before calls and forwards result notes on update and complete', async () => {
     const { handler, calls } = stubHandler();
     handler.complete = (async (id: string, extras?: unknown) => {
       calls.push(['complete', id, extras]);
       return { ok: true, task: { id, content: 'x', status: 'done' } };
     }) as typeof handler.complete;
     const tool = createProjectTasksTool(handler);
-    const properties = (tool.inputSchema as any).properties;
-    expect(properties.note).toMatchObject({ type: 'string', maxLength: 300 });
+    const properties = (toToolDefinition(tool).inputSchema as any).properties;
+    expect(properties.note).toMatchObject({
+      type: 'string', maxLength: 300, description: expect.stringMatching(/\b300 characters\b/i),
+    });
     expect(properties.note_kind.enum).toEqual(['result', 'blocker']);
     const updated = await tool.execute({
       action: 'update', task_id: 't_a', status: 'review', note: '清单在资料库 q4-list.xlsx', note_kind: 'result',
@@ -606,6 +617,21 @@ describe('todo_tasks tool › result notes', () => {
     expect(calls).toEqual([
       ['update', 't_a', expect.objectContaining({ note: 'x'.repeat(300) })],
       ['update', 't_a', expect.objectContaining({ note: '' })],
+    ]);
+  });
+
+  it('forwards explicit blocker notes and keeps ordinary notes separate even when they mention permissions', async () => {
+    const { handler, calls } = stubHandler();
+    const tool = createProjectTasksTool(handler);
+    const blocker = '执行账号打不开《门店库存表》。请给执行账号开通查看权限。';
+    const result = '已核对共享权限，明细在《账号权限清单》。';
+    for (const [kind, note] of [['blocker', blocker], ['result', result]] as const) {
+      const receipt = await tool.execute({ action: 'update', task_id: 't_a', note, note_kind: kind }, ctx);
+      expect(receipt.isError).toBe(false);
+    }
+    expect(calls).toEqual([
+      ['update', 't_a', expect.objectContaining({ note: blocker, note_kind: 'blocker' })],
+      ['update', 't_a', expect.objectContaining({ note: result, note_kind: 'result' })],
     ]);
   });
 

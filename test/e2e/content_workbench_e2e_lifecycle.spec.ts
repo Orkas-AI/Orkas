@@ -575,7 +575,12 @@ test('keeps history in each media tab with cancellable individual deletion',asyn
  let{preview,frame}=await open(orkas);for(const[kind,title]of [['image','海报一'],['image','海报二'],['audio','配音记录']]){await frame.locator('#nav-'+kind).click();await reset(frame);await frame.locator('#brief').fill(title);await legacyDraft(frame);await expect(frame.locator('#save-state')).toHaveText('已保存');}
  await expect(frame.locator('#works-list .history-row')).toHaveCount(1);await expect(frame.locator('#works-list')).toContainText('配音记录');await showRecords(frame,'image');await expect(frame.locator('#works-list .history-row')).toHaveCount(2);
  await expect(frame.getByRole('button',{name:'重命名',exact:true})).toHaveCount(0);await expect(frame.locator('#rename-dialog,#rename-title')).toHaveCount(0);await expect(frame.locator('#records > .section-head h2')).toHaveText('历史记录');await expect(frame.locator('#work-search,#select-all,#delete-selected,.history-select')).toHaveCount(0);const row=frame.locator('.history-row').filter({hasText:'海报一'});await recordAction(frame,'删除',await row.getAttribute('data-id')); await frame.locator('#confirm [value="cancel"]').click();expect((await index(frame)).works).toHaveLength(3);await recordAction(frame,'删除',await row.getAttribute('data-id')); await frame.locator('#confirm [value="confirm"]').click();await expect(frame.locator('#works-list .history-row')).toHaveCount(1);await expect(frame.locator('#works-list')).toContainText('海报二');await showRecords(frame,'audio');await expect(frame.locator('#works-list')).toContainText('配音记录');await preview.screenshot({path:info.outputPath('content-history-zh.png')});await orkas.closePreview(preview);
- ({preview,frame}=await open(orkas));await showRecords(frame,'audio');await frame.locator('#works-list .record-summary').click();await expect(frame.locator('#record-brief')).toHaveText('配音记录');expect(orkas.modelRequests).toHaveLength(0);await orkas.closePreview(preview);
+ ({preview,frame}=await open(orkas));
+ await showRecords(frame,'audio');
+ await frame.locator('#works-list .record-summary').click();
+ await expect(frame.locator('#brief')).toHaveValue('配音记录');
+ expect(orkas.modelRequests).toHaveLength(0);
+ await orkas.closePreview(preview);
 });
 
 test('keeps a history record and its files after failed deletion and retries without task execution',async({modelOrkas:orkas})=>{

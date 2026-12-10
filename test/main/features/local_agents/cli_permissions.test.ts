@@ -120,6 +120,53 @@ describe('local_agents/cli_permissions', () => {
     await expect(pending).resolves.toBe('deny');
   });
 
+  it('forwards the MCP call behind a request as bounded data', async () => {
+    const delivered: any[] = [];
+    permissions._setBroadcastForTest((_channel, payload) => { delivered.push(payload); });
+    const ask = (mcpCall?: any) => {
+      const pending = permissions.requestPermission({
+        uid: 'u1', cid: 'c1', runId: 'run-mcp', agentId: 'a1', agentName: 'Agent', cli: 'codex',
+        request: { tool: 'mcp_tool', description: 'Allow the orkas MCP server to run tool "x"?', command: '{}', subject: 'orkas', mcpCall },
+      });
+      permissions.respond(delivered.at(-1).request_id, 'deny');
+      return pending;
+    };
+
+    await ask({ server: 'orkas', tool: 'orkas_run_skill', input: { skill: 'pdf-tools', args: ['a.pdf', 2, true, null] } });
+    expect(delivered.at(-1).mcp_call).toEqual({
+      server: 'orkas', tool: 'orkas_run_skill', input: { skill: 'pdf-tools', args: ['a.pdf', 2, true, null] },
+    });
+    // The CLI's own fields are still delivered for existing consumers.
+    expect(delivered.at(-1)).toMatchObject({ tool: 'mcp_tool', command: '{}', subject: 'orkas' });
+
+    const deep: any = {};
+    let cursor = deep;
+    for (let n = 0; n < 10; n += 1) { cursor.next = {}; cursor = cursor.next; }
+    await ask({
+      server: `s${'v'.repeat(300)}`,
+      tool: 'bulk',
+      input: {
+        ...Object.fromEntries(Array.from({ length: 100 }, (_, n) => [`k${n}`, 'x'.repeat(2000)])),
+        list: Array.from({ length: 1000 }, (_, n) => n),
+        deep,
+      },
+    });
+    const bounded = delivered.at(-1).mcp_call;
+    expect(bounded.server).toHaveLength(161);
+    expect(JSON.stringify(bounded.input).length).toBeLessThan(6000);
+    expect(Object.keys(bounded.input).length).toBeLessThanOrEqual(40);
+    expect(Object.values(bounded.input).every((value: any) => typeof value !== 'string' || value.length <= 801)).toBe(true);
+
+    await ask({ server: 'github', input: { q: 'x' } });
+    expect(delivered.at(-1).mcp_call).toEqual({ server: 'github', input: { q: 'x' } });
+    await ask({ server: 'github', tool: 'search', input: ['not', 'an', 'object'] });
+    expect(delivered.at(-1).mcp_call).toEqual({ server: 'github', tool: 'search' });
+    await ask({ server: '  ', tool: 'search', input: {} });
+    expect(delivered.at(-1)).not.toHaveProperty('mcp_call');
+    await ask(undefined);
+    expect(delivered.at(-1)).not.toHaveProperty('mcp_call');
+  });
+
   it('auto-allows later requests in the same task without granting the native CLI session', async () => {
     const requestIds: string[] = [];
     permissions._setBroadcastForTest((_channel, payload) => {

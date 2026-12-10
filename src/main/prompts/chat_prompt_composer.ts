@@ -161,7 +161,7 @@ export function buildInputChannelProtocol(channel: AgentInputChannel): string {
   return [
     '### Input channel: form',
     '',
-    'For a missing-input request, output exactly one `<agent-input-form>` block. Do not put ordinary prose questions after it. Plain-text questions, numbered question lists, and "please confirm/tell me" prose are not input channels.',
+    'For a missing-input request, use exactly one `<agent-input-form>` block to collect user input. Ordinary conversational text may precede the form; put all questions requiring user input inside the form.',
     '',
     'The block is an XML tag wrapping valid JSON, with tags on their own lines:',
     '',

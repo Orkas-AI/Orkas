@@ -10,7 +10,7 @@
  * sandbox layer that catches the rest.
  *
  * Scope:
- *   - 'script' files (scripts/<file>.{py,sh,ts,js,mjs,rb,bash,ps1,cmd,bat})
+ *   - 'script' files (scripts/<file>.{py,sh,ts,js,mjs,cjs,rb,bash,ps1,cmd,bat})
  *   - 'skill_md' embedded fenced code blocks (```bash / ```sh / ```python)
  *   - 'agent_json' path-string fields
  *   Prose in SKILL.md is NOT scanned — false-positive rate is too high

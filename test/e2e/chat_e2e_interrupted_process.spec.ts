@@ -55,6 +55,56 @@ for (const [language, width, timingLabel, audioLabel, done] of [
   });
 }
 
+for (const [language, width, labels, done] of [
+  ['en', 1280, ['Open webpage · https://shop.example/admin/items', 'View webpage', 'Fill in webpage', 'Click on webpage'], 'Done'],
+  ['zh', 760, ['打开网页 · https://shop.example/admin/items', '查看网页', '填写网页', '点击网页'], '完成'],
+] as const) {
+  test(`names saved task browser steps by their action (${language})`, async ({ orkas }, testInfo) => {
+    await orkas.invoke('config.setLanguage', { language });
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: 'Browser steps' });
+    const cid = conversation.conversation_id;
+    const file = path.join(orkas.workspaceRoot, 'account-e2e', 'cloud', 'chats', `${cid}.jsonl`);
+    const step = (id: string, args: Record<string, unknown>) => [
+      { type: 'event', event: { stream: 'tool', data: { name: 'inner_browser', id, phase: 'start', arguments: args } } },
+      { type: 'event', event: { stream: 'tool', data: { name: 'inner_browser', id, phase: 'end', end_to_end_duration_ms: 400 } } },
+    ];
+    const saved = [
+      { id: 'browser-user', from: 'user', to: ['commander'], ts: '2026-11-27T10:00:00Z', text: 'Update the item price.' },
+      { id: 'browser-reply', from: 'commander', to: ['user'], ts: '2026-11-27T10:00:09Z', text: 'The price is updated.',
+        turn_id: 'browser-turn', source_message_id: 'browser-user', seg: 0,
+        process: [
+          ...step('browser-open', { operation: 'open', url: 'https://shop.example/admin/items' }),
+          ...step('browser-read', { operation: 'observe', tab_id: '0123456789ab', scope: 'full' }),
+          ...step('browser-fill', { operation: 'act', page_action: 'fill', page_id: 'page-7', element_ref: 'e12', text: 'private-price-1999' }),
+          ...step('browser-click', { operation: 'act', page_action: 'click', page_id: 'page-7', element_ref: 'e13' }),
+        ] },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n';
+    writeFileSync(file, saved);
+
+    const page = await orkas.relaunch();
+    await page.setViewportSize({ width, height: 800 });
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const rail = page.locator('#chat-history .chat-message.assistant', { hasText: 'The price is updated.' }).locator('.stream-process');
+    await expect(rail).toBeVisible();
+    if (!await rail.evaluate((element: HTMLDetailsElement) => element.open)) {
+      await rail.locator('.stream-process-summary').click();
+    }
+    const rows = ['browser-open', 'browser-read', 'browser-fill', 'browser-click']
+      .map(id => rail.locator(`[data-process-call-id="tool:${id}"]`));
+    if (!await rows[0].isVisible()) await rail.locator('.stream-process-compact-summary').click();
+    for (const [index, row] of rows.entries()) {
+      await expect(row).toBeVisible();
+      await expect(row).toContainText(`${labels[index]} · ${done}`);
+    }
+    // The rail names actions; it never exposes the tool, refs or typed values.
+    await expect(rail).not.toContainText('inner_browser');
+    await expect(rail).not.toContainText('private-price-1999');
+    await expect(rail).not.toContainText('e12');
+    await page.screenshot({ path: testInfo.outputPath(`browser-process-${language}.png`) });
+  });
+}
+
 for (const [language, width] of [['en', 1280], ['zh', 760]] as const) {
   test(`shows a cancelled CLI notice and same-second elapsed time after reopening (${language})`, async ({ orkas }, testInfo) => {
     test.setTimeout(120_000);

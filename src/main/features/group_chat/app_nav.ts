@@ -112,7 +112,7 @@ export function validateAppNavRequest(input: {
         error: `target_id requires action configure for ${surface.id}; retry with action configure and the same target_id`,
       };
     }
-    return { ok: false, error: `target_id is not supported for ${surface.id}/${action}` };
+    return { ok: false, error: `target_id is not supported for ${surface.id}/${action}; retry without target_id` };
   }
   return {
     ok: true,

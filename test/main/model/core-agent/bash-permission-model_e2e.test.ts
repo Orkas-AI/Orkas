@@ -538,7 +538,14 @@ describe('bash permission journey — deterministic native execution', () => {
       command: `if cd "$UNKNOWN_DIRECTORY"; then :; fi; printf '%s' cd; printf changed > report.txt`,
     }, context());
     expect(result.content).toContain('E_BASH_RISK_DENIED');
-    expect(requests[0].path_diagnostics).toMatchObject({ cause: 'working_directory' });
+    // The redirect cannot be placed once the directory may have changed. Since
+    // 2026-12-05 the `cd` target inside the condition is checked as it is on
+    // its own, so the same prompt also names that unknown target.
+    expect(requests[0].key_facts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ operation: 'redirection', unresolved: true }),
+      expect.objectContaining({ operation: 'cd', unresolved: true }),
+    ]));
+    expect(requests[0].path_diagnostics).toEqual({ operation: 'mixed', cause: 'mixed', count: 2 });
     expect(fs.existsSync(path.join(workspace, 'report.txt'))).toBe(false);
   });
 
@@ -963,6 +970,38 @@ describe('bash permission journey — deterministic native execution', () => {
     expect(fs.readFileSync(outside, 'utf8')).toBe('keep\n');
   });
 
+  // Requester-confirmed 2026-11-30 ("只放行变量拼路径"): Orkas-set values the
+  // child shell receives compose paths, and the recognition continues past
+  // shell options and ordinary commands that cannot rebind a variable.
+  it.runIf(process.platform !== 'win32')('writes through a path composed from an Orkas-set value across later commands without approval', async () => {
+    pendingDecision = 'deny';
+    const result = await bash.execute({ command: [
+      'set -eu',
+      'PROJECT="$ORKAS_OUTPUT_DIR/video production"',
+      'mkdir -p "$PROJECT/staging"',
+      'grep alpha input-a.txt > "$PROJECT/staging/summary.txt"',
+    ].join('\n') }, context());
+    expect(result.observations?.execution).toMatchObject({ status: 'succeeded', exitCode: 0 });
+    expect(requests).toHaveLength(0);
+    expect(fs.readFileSync(path.join(workspace, 'video production', 'staging', 'summary.txt'), 'utf8')).toBe('alpha\n');
+  });
+
+  it.runIf(process.platform !== 'win32')('checks a path composed from HOME before anything is written outside the workspace', async () => {
+    expectedMainWarnings.push('bash filesystem mutation scope reject');
+    const home = path.join(root, 'home');
+    fs.mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    try {
+      pendingDecision = 'allow_once';
+      const result = await bash.execute({
+        command: 'OUT="$HOME/composed.txt"; printf changed > "$OUT"',
+      }, context());
+      expect(result.content).toContain('E_BASH_PATH_OUT_OF_SCOPE');
+      expect(requests).toHaveLength(0);
+      expect(fs.existsSync(path.join(home, 'composed.txt'))).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.runIf(process.platform !== 'win32')('retains sensitive-path approval for a composed workspace path', async () => {
     expectedMainWarnings.push('bash filesystem mutation scope reject');
     const sensitive = path.join(workspace, '.env');
@@ -1099,6 +1138,17 @@ describe('bash permission journey — deterministic native execution', () => {
     ['case-mismatched variable', 'base=.; output="$base/assets.json"; printf changed > "$Output"'],
     ['loop that can change the target', 'base=.; output="$base/assets.json"; while cat > "$output"; do output=other.json; done'],
     ['expansion that can change the target', 'base=.; output="$base/assets.json"; printf %s "$((output=1))" > "$output"'],
+    // 2026-11-30: values the child shell does not receive, and builtins that can rebind.
+    ['value the shell does not receive', 'output="$TMPDIR/assets.json"; printf changed > "$output"'],
+    ['working-directory variable', 'output="$PWD/assets.json"; printf changed > "$output"'],
+    ['read that can rebind the target', 'output="$ORKAS_OUTPUT_DIR/assets.json"; read output < input-a.txt; printf changed > "$output"'],
+    ['eval that can rebind the target', "output=\"$ORKAS_OUTPUT_DIR/assets.json\"; eval 'output=other.json'; printf changed > \"$output\""],
+    ['case-mismatched environment value', 'output="$orkas_output_dir/assets.json"; printf changed > "$output"'],
+    // 2026-11-30: a POSIX shell matches names exactly, receives only the
+    // sandbox environment, and expands no PowerShell or cmd variable syntax.
+    ['case-mismatched literal variable', 'output=./assets.json; printf changed > "$Output"'],
+    ['host value the shell does not receive', 'printf changed > "$TMPDIR/orkas-assets.json"'],
+    ['PowerShell variable syntax', 'printf changed > "$env:HOME/orkas-assets.json"'],
   ])('preserves one-time approval for %s', async (_scenario, command) => {
     pendingDecision = 'deny';
     const result = await bash.execute({ command }, context());

@@ -130,7 +130,9 @@ function loadConversationRenderer(onPushEvent?: (channel: string, handler: Funct
     Number,
     RegExp,
     currentCid: '',
+    currentUserId: '',
     conversations: [],
+    getCachedProject: () => null,
     pendingConvs,
     groupBusyConvs,
     isGroupConversationBusy: (cid: string) => groupBusyConvs.has(cid),
@@ -147,6 +149,7 @@ function loadConversationRenderer(onPushEvent?: (channel: string, handler: Funct
       'chat.conv_unpin_title': 'Unpin',
       'chat.conv_rename_title': 'Rename',
       'chat.conv_del_title': 'Delete',
+      'common.more': 'More',
       'project.menu.more_actions': 'More actions',
       'project.todo.status_blocked': 'Blocked',
       'chat.status.failed_short': 'Failed',
@@ -188,6 +191,18 @@ function loadConversationRenderer(onPushEvent?: (channel: string, handler: Funct
       'chat.process.action_search_files': 'Search files',
       'chat.process.action_search_web': 'Search the web',
       'chat.process.action_view_web': 'View webpage',
+      'chat.process.action_open_web': 'Open webpage',
+      'chat.process.action_capture_web': 'Capture webpage',
+      'chat.process.action_click_web': 'Click on webpage',
+      'chat.process.action_fill_web': 'Fill in webpage',
+      'chat.process.action_upload_web': 'Upload to webpage',
+      'chat.process.action_interact_web': 'Interact with webpage',
+      'chat.process.action_wait_web': 'Wait for webpage',
+      'chat.process.web_steps': `${params?.n} steps`,
+      'chat.process.action_browser_tabs': 'Manage browser tabs',
+      'web_assist.back': 'Back',
+      'web_assist.forward': 'Forward',
+      'web_assist.reload': 'Reload',
       'chat.process.action_view_reference': 'View reference',
       'chat.process.action_search_reference': 'Search references',
       'chat.process.action_view_conversation': 'View conversation',
@@ -210,6 +225,13 @@ function loadConversationRenderer(onPushEvent?: (channel: string, handler: Funct
       'chat.process.action_add_connector': 'Add connector',
       'chat.process.action_call_agent': 'Call agent',
       'chat.process.action_handoff_commander': 'Hand off to Commander',
+      'chat.process.action_deliver_files': 'Deliver files',
+      'chat.process.action_view_todos': 'View to-dos',
+      'chat.process.action_update_todos': 'Update to-dos',
+      'chat.process.action_view_automations': 'View automations',
+      'chat.process.action_update_automations': 'Update automations',
+      'chat.process.action_update_project_instructions': 'Update project instructions',
+      'chat.process.action_save_to_library': 'Save to Library',
       'chat.process.action_execute': 'Run action',
       'chat.process.action_start_agent': 'Start agent',
       'chat.process.action_background_task': 'Background task',
@@ -1202,11 +1224,14 @@ describe('conversation history response ordering', () => {
   it.each([null, 'project-old'])('hydrates the title and project of history outside the sidebar slice (%s)', async projectId => {
     const s = setup();
     const title = { textContent: '', hidden: false };
-    const meta = { innerHTML: '' };
+    const meta = { innerHTML: '', querySelector: () => null };
     const getElement = s.context.document.getElementById;
     s.context.document.getElementById = (id: string) => id === 'chat-header-title' ? title
       : id === 'chat-header-meta' ? meta : getElement(id);
-    s.context.getCommanderProjectIdName = () => 'Archived project';
+    s.context.getCachedProject = (pid: string) => pid === 'project-old'
+      ? { project_id: pid, name: 'Archived project' } : null;
+    s.context.projectIconName = () => 'folder';
+    s.context.uiIconHtml = () => '';
     s.context.conversations = [{ conversation_id: 'other', title: 'Unrelated task' }];
     const loading = s.context.loadConversationHistory('c1');
     s.resolve(response([question, answer], { conversation: {
@@ -1436,6 +1461,29 @@ describe('conversation sidebar task row actions', () => {
     expect(html).toContain('data-hide-pin="1"');
   });
 
+  it.each([
+    [[], false, false],
+    [[{ kind: 'todo' }], true, false],
+    [[{ kind: 'automation' }], false, true],
+    [[{ kind: 'todo' }, { kind: 'automation' }], true, true],
+  ])('shows each associated source beside its conversation title (%#)', (task_links, todo, auto) => {
+    const context = loadConversationRenderer();
+    const html = context._renderConversationSidebarItem({ conversation_id: 'c1', title: 'Review', task_links });
+    expect(html.includes('class="conv-item-todo-icon"')).toBe(todo);
+    expect(html.includes('class="conv-item-auto-icon"')).toBe(auto);
+    expect(html).toContain('class="conv-item-title" title="Review"');
+  });
+
+  it('retains known task destinations on a failed secondary read and clears them after confirmed deletion', () => {
+    const context = loadConversationRenderer();
+    const link = { kind: 'todo', task_id: 't_0123456789ab', project_id: '', title: 'Review' };
+    context.conversations = [{ conversation_id: 'c1', title: 'Task', task_links: [link] }];
+    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task' }], () => true);
+    expect(context.conversations[0].task_links).toEqual([link]);
+    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task', task_links: [] }], () => true);
+    expect(context.conversations[0].task_links).toEqual([]);
+  });
+
   it('shows background completion without scheduling a conversation task-link reload', () => {
     const handlers = new Map<string, Function>();
     const context = loadConversationRenderer((channel, handler) => handlers.set(channel, handler));
@@ -1631,14 +1679,16 @@ describe('conversation sidebar task row actions', () => {
     context._startConversationInlineRename = (cid: string, opts: any) => { renameCalls.push([cid, opts]); };
     context.conversations.push({ conversation_id: 'c1', title: 'Task' });
     const menuItems: any[] = [];
-    const menu: any = {
+    const menu = Object.assign(createProcessTestElement(), {
       id: 'conversation-action-menu',
       style: { display: 'none' },
       dataset: {},
+      setAttribute: vi.fn(),
+      querySelector: (selector: string) => selector === '.ctx-row-menu-item:not(.is-disabled)' ? menuItems[0] : null,
       innerHTML: '',
       getBoundingClientRect: () => ({ width: 120, height: 90 }),
       querySelectorAll: (selector: string) => (selector === '.ctx-row-menu-item' ? menuItems : []),
-    };
+    });
     context.document.getElementById = (id: string) => (id === 'conversation-action-menu' ? menu : null);
     context.document.querySelectorAll = () => [];
     context.window.innerWidth = 1200;
@@ -1648,6 +1698,7 @@ describe('conversation sidebar task row actions', () => {
       closest: (selector: string) => (selector === '[id]' ? { id: 'today-list' } : null),
     };
     const anchorBtn = {
+      focus: vi.fn(),
       closest: (selector: string) => (selector === '.conv-item' ? row : null),
       getBoundingClientRect: () => ({ left: 100, right: 160, top: 300, bottom: 320 }),
     };
@@ -1655,7 +1706,7 @@ describe('conversation sidebar task row actions', () => {
       set(value: string) {
         menuItems.length = 0;
         for (const match of value.matchAll(/data-action="([^"]+)" data-action-idx="(\d+)"/g)) {
-          const item: any = { dataset: { action: match[1], actionIdx: match[2] }, listeners: {} as any };
+          const item: any = { dataset: { action: match[1], actionIdx: match[2] }, listeners: {} as any, focus: vi.fn() };
           item.addEventListener = (type: string, fn: any) => { item.listeners[type] = fn; };
           menuItems.push(item);
         }
@@ -1664,9 +1715,11 @@ describe('conversation sidebar task row actions', () => {
     });
 
     context._openConversationActionMenu(anchorBtn, 'c1', { hidePin: false });
+    expect(menu.setAttribute).toHaveBeenCalledWith('role', 'menu');
+    expect(menuItems[0].focus).toHaveBeenCalledOnce();
     const rename = menuItems.find((item) => item.dataset.action === 'rename');
     rename.listeners.click({ stopPropagation() {} });
-
+    expect(anchorBtn.focus).toHaveBeenCalledOnce();
     expect(renameCalls).toEqual([['c1', expect.objectContaining({ anchorListId: 'today-list', hidePin: false })]]);
   });
 
@@ -4791,8 +4844,30 @@ describe('conversation execution plan presentation', () => {
 
 describe('conversation process metadata formatting', () => {
   const orkasBridgeCases: Array<[string, Record<string, unknown>, string, string?]> = [
-    ['inner_browser', { operation: 'open', url: 'https://example.com/docs' }, 'Run action · inner_browser · open · https://example.com/docs'],
-    ['publish_outputs', { paths: ['reports/result.md'] }, 'Run action · publish_outputs · reports/result.md', 'Publish tool call ended'],
+    // Browser steps name the user-visible action, never the tool, refs or typed values.
+    ['inner_browser', { operation: 'open', url: 'https://example.com/docs' }, 'Open webpage · https://example.com/docs'],
+    ['inner_browser', { operation: 'navigate', navigation: 'goto', url: 'https://example.com/next', tab_id: '0123456789ab' }, 'Open webpage · https://example.com/next'],
+    ['inner_browser', { operation: 'navigate', navigation: 'back', tab_id: '0123456789ab' }, 'Interact with webpage · Back'],
+    ['inner_browser', { operation: 'navigate', navigation: 'reload' }, 'Interact with webpage · Reload'],
+    ['inner_browser', { operation: 'navigate', navigation: 'constructor' }, 'Interact with webpage'],
+    ['inner_browser', { operation: 'open', url: 'https://example.com/docs?signature=fixture-secret' }, 'Open webpage · https://example.com/docs?signature=***'],
+    ['inner_browser', { operation: 'observe', tab_id: '0123456789ab', scope: 'full' }, 'View webpage'],
+    ['inner_browser', { operation: 'read_value', page_id: 'page-7', element_ref: 'e12' }, 'View webpage'],
+    ['inner_browser', { operation: 'screenshot', tab_id: '0123456789ab' }, 'Capture webpage'],
+    ['inner_browser', { operation: 'act', page_action: 'click', page_id: 'page-7', element_ref: 'e12' }, 'Click on webpage'],
+    ['inner_browser', { operation: 'act', page_action: 'right_click', page_id: 'page-7', point: [10, 20] }, 'Click on webpage'],
+    ['inner_browser', { operation: 'act', page_action: 'fill', page_id: 'page-7', element_ref: 'e3', text: 'private-password-123' }, 'Fill in webpage'],
+    ['inner_browser', { operation: 'act', steps: [{ element_ref: 'e3', page_action: 'fill', text: 'private-password-123' }, { element_ref: 'e4', page_action: 'check' }] }, 'Fill in webpage · 2 steps'],
+    ['inner_browser', { operation: 'act', steps: [{ element_ref: 'e5', page_action: 'click' }] }, 'Click on webpage'],
+    ['inner_browser', { operation: 'act', steps: [{ element_ref: 'e3', page_action: 'fill', text: 'private-password-123' }, { element_ref: 'e5', page_action: 'click' }, { page_action: 'press', keys: 'Enter' }] }, 'Interact with webpage · 3 steps'],
+    ['inner_browser', { operation: 'act', page_action: 'select', page_id: 'page-7', element_ref: 'e4', values: ['private-choice'] }, 'Fill in webpage'],
+    ['inner_browser', { operation: 'act', page_action: 'upload', page_id: 'page-7', element_ref: 'e5', file_paths: ['/Users/user/report.pdf'] }, 'Upload to webpage'],
+    ['inner_browser', { operation: 'act', page_action: 'press', page_id: 'page-7', keys: 'Enter' }, 'Interact with webpage · Enter'],
+    ['inner_browser', { operation: 'act', page_action: 'scroll', page_id: 'page-7', direction: 'down' }, 'Interact with webpage'],
+    ['inner_browser', { operation: 'wait', wait_condition: 'text', text: 'private-wait-text' }, 'Wait for webpage'],
+    ['inner_browser', { operation: 'tabs' }, 'Manage browser tabs'],
+    ['inner_browser', { operation: 'close', tab_id: '0123456789ab' }, 'Manage browser tabs'],
+    ['publish_outputs', { paths: ['reports/result.md'] }, 'Deliver files · reports/result.md', 'Publish tool call ended'],
     ['orkas_list_skills', {}, 'View skill'],
     ['orkas_read_skill', { id: 'pdf' }, 'View skill · pdf'],
     ['orkas_run_skill', { skill: 'pdf' }, 'Use skill · pdf'],
@@ -4805,14 +4880,23 @@ describe('conversation process metadata formatting', () => {
     ['library', { action: 'list' }, 'View reference'],
     ['library', { action: 'search', query: 'launch plan' }, 'Search references · launch plan'],
     ['library', { action: 'read', path: 'plans/launch.md' }, 'View reference · plans/launch.md'],
-    [
-      'library_save',
-      { action: 'save', source_path: 'reports/summary.md' },
-      'Run action · library_save · save · reports/summary.md',
-    ],
-    ['project_instructions', { instructions: 'private project instructions' }, 'Run action · project_instructions'],
-    ['auto_tasks', { action: 'list' }, 'Run action · auto_tasks · list'],
-    ['todo_tasks', { action: 'list' }, 'Run action · todo_tasks · list'],
+    // Reads and changes are named apart: a permission prompt for these must
+    // say whether the Agent only looks or also writes. Instructions and to-do
+    // text are user content and never shown; an automation's title names it.
+    ['library_save', { action: 'save', source_path: 'reports/summary.md' }, 'Save to Library · reports/summary.md'],
+    ['library_save', { source_path: '/Users/user/work/summary.md', name: 'plans/summary.md' }, 'Save to Library · plans/summary.md'],
+    ['library_save', { action: 'checkout', source_path: 'draft.md', name: 'plans/launch.md' }, 'View reference · plans/launch.md'],
+    ['project_instructions', { instructions: 'private project instructions' }, 'Update project instructions'],
+    ['todo_tasks', { action: 'list' }, 'View to-dos'],
+    ['todo_tasks', { action: 'get', task_id: 'task-1' }, 'View to-dos'],
+    ['todo_tasks', { action: 'create', content: 'private to-do text', due_at: '2026-12-01' }, 'Update to-dos'],
+    ['todo_tasks', { action: 'complete', task_id: 'task-1', note: 'private note' }, 'Update to-dos'],
+    ['todo_tasks', { action: 'delete', task_id: 'task-1' }, 'Update to-dos'],
+    ['todo_tasks', {}, 'Update to-dos'],
+    ['auto_tasks', { action: 'list' }, 'View automations'],
+    ['auto_tasks', { action: 'get', task_id: 'at_0123abcd' }, 'View automations'],
+    ['auto_tasks', { action: 'create', title: 'Weekly sales summary', content: 'private instruction' }, 'Update automations · Weekly sales summary'],
+    ['auto_tasks', { action: 'disable', task_id: 'at_0123abcd' }, 'Update automations'],
     ['chat_history', { action: 'search', query: 'release checklist', scope: 'current' }, 'Search conversation · release checklist'],
     ['chat_history', { action: 'read', scope: 'current', page: { mode: 'latest', count: 10 } }, 'View conversation'],
     ['cross_session_memory', { action: 'list', target: 'agent' }, 'View memory · agent'],
@@ -6992,12 +7076,13 @@ describe('conversation process metadata formatting', () => {
     }
   });
 
-  it('leaves user messages content-sized up to the shared 80% cap', () => {
+  it('leaves outgoing messages content-sized up to the shared 80% cap', () => {
     const style = fs.readFileSync(path.join(__dirname, '../../src/renderer/style.css'), 'utf8');
     const genericMessage = onlyCssDeclarations(style, '.chat-message');
     const genericBubble = onlyCssDeclarations(style, '.chat-bubble');
-    const userMessage = onlyCssDeclarations(style, '.chat-message.user');
-    const userBubble = onlyCssDeclarations(style, '.chat-message.user .chat-bubble');
+    const outgoing = '.chat-message.user';
+    const userMessage = onlyCssDeclarations(style, outgoing);
+    const userBubble = onlyCssDeclarations(style, `${outgoing} .chat-bubble`);
 
     expect(genericMessage['max-width']).toBe('80%');
     expect(genericMessage).not.toHaveProperty('width');
@@ -7005,8 +7090,8 @@ describe('conversation process metadata formatting', () => {
     expect(userMessage).not.toHaveProperty('width');
     expect(userBubble).not.toHaveProperty('width');
     expect(cssDeclarationsForSelector(style, '.chat-history > .chat-message')).toEqual([]);
-    expect(cssDeclarationsForSelector(style, '.chat-history > .chat-message.user')).toEqual([]);
-    expect(cssDeclarationsForSelector(style, '.chat-history > .chat-message.user > .chat-bubble')).toEqual([]);
+    expect(cssDeclarationsForSelector(style, `.chat-history > ${outgoing}`)).toEqual([]);
+    expect(cssDeclarationsForSelector(style, `.chat-history > ${outgoing} > .chat-bubble`)).toEqual([]);
   });
 
   it('lays expanded process content out fully without an internal viewport', () => {
@@ -8538,6 +8623,32 @@ describe('conversation process metadata formatting', () => {
   });
 });
 
+describe('conversation header agent stack', () => {
+  it.each([
+    { commander: true, agentIds: ['a1', 'a2'], avatars: 3, label: '3 agents' },
+    { commander: false, agentIds: ['a1', 'a2'], avatars: 2, label: '2 agents' },
+    { commander: true, agentIds: [], avatars: 1, label: null },
+    { commander: true, agentIds: ['a1', 'a2', 'a3', 'a4', 'a5'], avatars: 4, label: '6 agents' },
+  ])('reports the full participant count (Commander: $commander, label: $label)', ({ commander, agentIds, avatars, label }) => {
+    const context = loadConversationRenderer();
+    const meta: any = { innerHTML: '' };
+    context.document.getElementById = (id: string) => id === 'chat-header-meta' ? meta : null;
+    context.renderAvatarHtml = () => '<i class="avatar"></i>';
+    context.getCachedProject = () => null;
+    vm.runInContext(`
+      currentCid = "c1";
+      conversations = [{ conversation_id: "c1", title: "Task", commander_in_chat: ${commander} }];
+      _groupMembersCache.set("c1", ${JSON.stringify(agentIds.map(id => ({ kind: 'agent', id, name: id })))});
+    `, context);
+
+    vm.runInContext('_refreshChatHeader()', context);
+
+    expect(meta.innerHTML.match(/class="avatar"/g)?.length ?? 0).toBe(avatars);
+    if (label) expect(meta.innerHTML).toContain(`>${label}<`);
+    else expect(meta.innerHTML).not.toMatch(/\bagents?\b/);
+  });
+});
+
 describe('conversation auto recipient', () => {
   it('mirrors the server conversation floor into the input recipient', async () => {
     const context = loadConversationRenderer();
@@ -9176,7 +9287,7 @@ describe('conversation auto recipient', () => {
     expect(clearedDrafts).toEqual(['conversation-a']);
   });
 
-  it('sends directly to the backend while busy (queue absorption) with attachments cleared', async () => {
+  it.each(['accepted', 'rejected'] as const)('handles a busy send with attachments when admission is %s', async outcome => {
     // Queue absorption: a busy conversation's new message goes straight to
     // /send (the scheduler queues it as a visible board task) instead of
     // parking in the renderer-local queue.
@@ -9185,6 +9296,7 @@ describe('conversation auto recipient', () => {
     const queued: any[] = [];
     const cleared: string[] = [];
     const sent: any[] = [];
+    const alerts: string[] = [];
     context.performance = { now: () => 10 };
     context.currentCid = 'c1';
     context.messageQueues = new Map();
@@ -9194,7 +9306,7 @@ describe('conversation auto recipient', () => {
     context._chatAttachClear = (cid: string) => cleared.push(cid);
     context._clearDraft = () => {};
     context.autoGrow = () => {};
-    context.uiAlert = async () => {};
+    context.uiAlert = async (text: string) => { alerts.push(text); };
     context.transformWithChatUse = (t: string) => t;
     context.apiFetch = async (url: string, opts: any) => {
       if (url.endsWith('/attachments')) {
@@ -9207,7 +9319,9 @@ describe('conversation auto recipient', () => {
         }) };
       }
       sent.push({ url, body: JSON.parse(opts.body) });
-      return { json: async () => ({ ok: true }) };
+      return { json: async () => outcome === 'accepted'
+        ? { ok: true, msg: { id: 'queued-message', persisted: false } }
+        : { ok: false, error: 'The selected Agent is disabled.', admission_rejected: true } };
     };
     vm.runInContext(`
       _chatAttachments.set("c1", [
@@ -9225,8 +9339,9 @@ describe('conversation auto recipient', () => {
     expect(sent[0].body.content).toBe('review this');
     expect(sent[0].body.attachments).toEqual(['brief.pdf', 'chart.png']);
     expect(sent[0].body.steer_active_turn).toBeUndefined(); // default send never steers
-    expect(cleared).toEqual(['c1']);
-    expect(input.value).toBe('');
+    expect(cleared).toEqual(outcome === 'accepted' ? ['c1'] : []);
+    expect(input.value).toBe(outcome === 'accepted' ? '' : 'review this');
+    expect(alerts).toHaveLength(outcome === 'accepted' ? 0 : 1);
   });
 
 });
@@ -9571,8 +9686,8 @@ describe('conversation controller settlement', () => {
     let focusCalls = 0;
     const sendButton = {
       disabled: false,
-      title: '',
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
     };
     const input = { disabled: false, placeholder: '', focus() { focusCalls += 1; } };
     const searchInput = { id: 'global-search-input' };
@@ -9734,6 +9849,8 @@ describe('conversation controller settlement', () => {
       const classes = new Set<string>();
       return {
         dataset: {},
+        attributes: {} as Record<string, string>,
+        setAttribute(name: string, value: string) { this.attributes[name] = value; },
         classList: {
           contains: (name: string) => classes.has(name),
           remove: (name: string) => classes.delete(name),
@@ -9755,7 +9872,7 @@ describe('conversation controller settlement', () => {
       };
     };
     const input = makeTarget({ value: '', placeholder: 'Describe changes' });
-    const sendButton = makeTarget({ title: '', disabled: false });
+    const sendButton = makeTarget({ disabled: false });
     context.localStorage = {
       getItem: (key: string) => stored.get(key) ?? null,
       setItem: (key: string, value: string) => stored.set(key, value),
@@ -9786,7 +9903,7 @@ describe('conversation controller settlement', () => {
     });
 
     expect(input.value).toBe('second, in progress');
-    expect(sendButton.title).toBe('chat.queue_save');
+    expect(sendButton.attributes['aria-label']).toBe('chat.queue_save');
 
     input.value = 'second, revised';
     input.dispatch('input');
@@ -10695,12 +10812,16 @@ describe('new chat quick-start scenarios', () => {
     expect(alerts).toEqual(['new_chat.quick.task_required']);
   });
 
-  it('recovers a main-process-only draft attachment and sends the adopted name', async () => {
+  it('recovers a saved draft selection with an empty attachment list and sends the adopted name', async () => {
     const context = loadConversationRenderer();
     const requests: string[] = [];
     const sends: any[] = [];
     const input = { value: 'Describe this image', style: {}, dataset: {} };
     const button = { disabled: false };
+    context.currentUserId = 'draft-owner';
+    context.localStorage.getItem = (key: string) => (
+      key === 'attachment_order:["draft-owner","main_chat"]' ? '["image.png"]' : null
+    );
     context.performance = performance;
     context.window.orkas = { invoke: async () => ({ ok: true }) };
     context.document.getElementById = (id: string) => {
@@ -11559,16 +11680,6 @@ describe('conversation task source navigation', () => {
     expect(html.includes('class="conv-item-todo-icon"')).toBe(todo);
     expect(html.includes('class="conv-item-auto-icon"')).toBe(auto);
     expect(html).toContain('class="conv-item-title" title="Review"');
-  });
-
-  it('retains known task destinations on a failed secondary read and clears them after confirmed deletion', () => {
-    const context = loadConversationRenderer();
-    const link = { kind: 'todo', task_id: 't_0123456789ab', project_id: '', title: 'Review' };
-    context.conversations = [{ conversation_id: 'c1', title: 'Task', task_links: [link] }];
-    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task' }], () => true);
-    expect(context.conversations[0].task_links).toEqual([link]);
-    context._replaceConversationSlice([{ conversation_id: 'c1', title: 'Task', task_links: [] }], () => true);
-    expect(context.conversations[0].task_links).toEqual([]);
   });
 
 });

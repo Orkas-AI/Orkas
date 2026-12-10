@@ -48,8 +48,9 @@ export type SkillSelectionSource = 'marketplace' | 'custom' | 'external' | 'glob
 export interface SkillSelectionRef {
   id: string;
   name?: string;
-  /** Omitted only by legacy persisted selections. */
   source?: SkillSelectionSource;
+  /** Registry identity for an explicitly selected external package. */
+  package_name?: string;
 }
 export type SkillSelectionInput = string | SkillSelectionRef;
 
@@ -716,9 +717,8 @@ type PackageSkillMeta = {
   package_enabled?: boolean;
 };
 
-function packageMetaForSkillDir(uid: string, skillDir: string): PackageSkillMeta {
+function packageMetaForSkillDir(uid: string, skillDir: string, registry = readPackagesRegistry(uid)): PackageSkillMeta {
   const resolved = path.resolve(skillDir);
-  const registry = readPackagesRegistry(uid);
   for (const pkg of registry.packages) {
     const pkgRoot = path.resolve(userPackageDir(uid, pkg.name));
     if (resolved === pkgRoot || resolved.startsWith(pkgRoot + path.sep)) {
@@ -735,6 +735,23 @@ function packageMetaForSkillDir(uid: string, skillDir: string): PackageSkillMeta
     if (pkg) return { package_name: pkg.name, package_kind: pkg.kind, package_enabled: pkg.enabled !== false };
   }
   return {};
+}
+
+function listExternalPackageSkills(uid: string, dirs: readonly string[], SkillLoader: SkillLoaderCtor) {
+  const registry = readPackagesRegistry(uid);
+  const rows = new Map<string, { spec: SkillSpec; meta: PackageSkillMeta }>();
+  for (const dir of dirs) {
+    // SkillLoader deduplicates by id. Load each root independently so a
+    // package can be selected even when another package uses the same id.
+    for (const spec of new SkillLoader({ dirs: [dir] }).list()) {
+      if (spec.ownerAgent) continue;
+      const meta = packageMetaForSkillDir(uid, spec.dir, registry);
+      if (!meta.package_name) continue;
+      const key = `${meta.package_name}:${spec.id}`;
+      if (!rows.has(key)) rows.set(key, { spec, meta });
+    }
+  }
+  return rows;
 }
 
 function _computeOpenTierDirs(uid: string): OpenTierDirs {
@@ -1093,13 +1110,15 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     if (!id) continue;
     const name = typeof raw?.name === 'string' ? raw.name.trim() : '';
     const source = raw?.source;
-    const key = `${source || ''}:${id}`;
+    const packageName = source === 'external' && typeof raw.package_name === 'string' ? raw.package_name.trim() : '';
+    const key = JSON.stringify([source, packageName, id]);
     if (forcedSelectionSeen.has(key)) continue;
     forcedSelectionSeen.add(key);
     forcedSkillSelections.push({
       id,
       ...(name ? { name } : {}),
       ...(source ? { source } : {}),
+      ...(packageName ? { package_name: packageName } : {}),
     });
   }
 
@@ -1123,9 +1142,15 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     // combined open loader intentionally applies first-id-wins dedupe; using it
     // here would erase a selected global same-id row behind an external package.
     const loaderMod = await import('#core-agent');
+    const packageSkills = forcedSkillSelections.some((selection) => selection.package_name)
+      ? listExternalPackageSkills(uid, externalRoots, loaderMod.SkillLoader)
+      : null;
+    const needsLegacyExternal = forcedSkillSelections.some((selection) => !selection.source
+      || (selection.source === 'external' && !selection.package_name));
+    const needsGlobal = forcedSkillSelections.some((selection) => !selection.source || selection.source === 'global');
     const selectableOpenSpecs = [
-      ...(externalRoots.length ? new loaderMod.SkillLoader({ dirs: externalRoots }).list() : []),
-      ...(globalRoots.length ? new loaderMod.SkillLoader({ dirs: globalRoots }).list() : []),
+      ...(needsLegacyExternal && externalRoots.length ? new loaderMod.SkillLoader({ dirs: externalRoots }).list() : []),
+      ...(needsGlobal && globalRoots.length ? new loaderMod.SkillLoader({ dirs: globalRoots }).list() : []),
     ].filter((s) => {
         const root = path.resolve(s.source);
         if (!externalSet.has(root) && !globalSet.has(root)) return false;
@@ -1155,9 +1180,13 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     );
     const selectedPhysical = new Set<string>();
     for (const selection of forcedSkillSelections) {
-      const scoped = selection.source
-        ? selectableSpecs.filter((s) => selectedSourceOf(s) === selection.source)
-        : selectableSpecs;
+      const packageSkill = selection.package_name
+        ? packageSkills?.get(`${selection.package_name}:${selection.id}`)
+        : undefined;
+      if (selection.package_name && (!packageSkill?.meta.package_enabled || disabled?.has(selection.id))) continue;
+      const scoped = packageSkill ? [packageSkill.spec] : selectableSpecs.filter((s) => (
+        !selection.source || selectedSourceOf(s) === selection.source
+      ));
       let matches = scoped.filter((s) => s.id === selection.id);
       // Source-aware selections carry the stable id written by the picker.
       // Falling back to a display name here could silently bind a different
@@ -1415,9 +1444,8 @@ export interface OpenTierListing {
  * surface for the CLI bridge), this returns external packages and global
  * folders as TWO independent groups and does NOT dedupe a global skill away
  * just because an external package ships the same id/name — the panel shows
- * both so the user can see each provenance. Each group is built from its own
- * loader, so within-group id collisions still resolve first-dir-wins (the
- * SkillLoader's own behavior); only the cross-tier shadow is dropped.
+ * both so the user can see each provenance. External packages also retain
+ * distinct rows when they use the same id.
  */
 export async function listOpenSkillsByTier(uid: string): Promise<OpenTierListing> {
   const dirs = _computeOpenTierDirs(uid);
@@ -1434,30 +1462,19 @@ export async function listOpenSkillsByTier(uid: string): Promise<OpenTierListing
   const lang = descriptionLang(getLanguage());
   const pick = await getPickDescription();
   const m = await import('#core-agent');
-  const build = (dirList: string[], source: 'external' | 'global'): BridgeSkillRow[] => {
-    if (!dirList.length) return [];
-    const loader = new m.SkillLoader({ dirs: dirList });
-    const rows: BridgeSkillRow[] = [];
-    for (const s of loader.list()) {
-      const packageMeta = source === 'external' ? packageMetaForSkillDir(uid, s.dir) : {};
-      // When "." roots map to the packages dir, SkillLoader can see sibling
-      // package dirs too. Keep the UI listing registry-backed only.
-      if (source === 'external' && !packageMeta.package_name) continue;
-      rows.push({
-        id: s.id,
-        name: s.name || s.id,
-        description: compactPromptDescription(pick(s, lang)),
-        source,
-        dir: s.dir,
-        skillFile: s.skillFile,
-        ...packageMeta,
-      });
-    }
-    return rows;
-  };
+  const toRow = (spec: SkillSpec, source: 'external' | 'global', meta: PackageSkillMeta = {}): BridgeSkillRow => ({
+    id: spec.id,
+    name: spec.name || spec.id,
+    description: compactPromptDescription(pick(spec, lang)),
+    source,
+    dir: spec.dir,
+    skillFile: spec.skillFile,
+    ...meta,
+  });
   return {
-    external: build(uiExternal, 'external'),
-    global: build(dirs.global, 'global'),
+    external: Array.from(listExternalPackageSkills(uid, uiExternal, m.SkillLoader).values(),
+      ({ spec, meta }) => toRow(spec, 'external', meta)),
+    global: new m.SkillLoader({ dirs: dirs.global }).list().map((spec) => toRow(spec, 'global')),
   };
 }
 

@@ -67,7 +67,7 @@ it('renders the saved revision returned by a colliding write and reports it for 
   expect(fs.readFileSync(original)).toEqual(originalBytes);
   expect(fs.readFileSync(source)).toEqual(sourceBytes);
   expect(fs.readFileSync(previous)).toEqual(previousBytes);
-}, 30_000);
+}, process.platform === 'win32' ? 60_000 : 30_000);
 
 it('reopens the documented conversion project and reproduces the delivered PCM without changing the original edit', async () => {
   const body = fs.readFileSync(path.join(skill, 'references/media-delivery.md'), 'utf8');

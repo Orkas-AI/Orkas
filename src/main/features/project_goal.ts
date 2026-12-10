@@ -16,12 +16,11 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { projectGoalFile } from '../paths';
-import { nowIso, writeJson } from '../storage';
+import { nowIso, retryFileRead, writeJson } from '../storage';
 import { prompts } from '../prompts/loader';
 import * as projects from './projects';
 import { createLogger } from '../logger';
 import { logErrorSummary, maskId } from '../util/log-redact';
-import { projectGoalAndRecapEnabled } from '../util/project-feature-flags';
 
 const log = createLogger('project-goal');
 
@@ -53,6 +52,7 @@ export type GoalError =
   | 'criteria_too_many'
   | 'criterion_too_long'
   | 'status_invalid'
+  | 'goal_read_failed'
   | 'write_failed';
 
 export interface GoalPatch {
@@ -102,21 +102,29 @@ function _parse(text: string): Record<string, unknown> | null {
   }
 }
 
-async function _readRaw(uid: string, pid: string): Promise<Record<string, unknown> | null> {
+/** Editing needs an authoritative read. Background guidance remains best-effort. */
+async function _readRaw(uid: string, pid: string, strict = false): Promise<Record<string, unknown> | null> {
   let text: string;
   try {
-    text = await fsp.readFile(projectGoalFile(uid, pid), 'utf8');
+    const file = projectGoalFile(uid, pid);
+    const read = () => fsp.readFile(file, 'utf8');
+    text = strict ? await retryFileRead(read) : await read();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log.warn('goal unreadable', { pid: maskId(pid), error: logErrorSummary(error) });
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    log.warn('goal unreadable', { pid: maskId(pid), error: logErrorSummary(error) });
+    if (strict) throw new Error('goal_read_failed');
     return null;
   }
   const raw = _parse(text);
   if (!raw) log.warn('goal file is not a JSON object', { pid: maskId(pid) });
+  // A present but invalid record is not evidence that the project has no
+  // goal. Preserve its bytes and any fields a different version wrote.
+  if (strict && !_normalise(raw)) throw new Error('goal_read_failed');
   return raw;
 }
 
-export async function readProjectGoal(uid: string, pid: string): Promise<ProjectGoal | null> {
-  return _normalise(await _readRaw(uid, pid));
+export async function readProjectGoal(uid: string, pid: string, opts?: { strict?: boolean }): Promise<ProjectGoal | null> {
+  return _normalise(await _readRaw(uid, pid, opts?.strict));
 }
 
 /** Synchronous read for prompt assembly, which reads the instructions the same way. */
@@ -137,7 +145,6 @@ export function readProjectGoalSync(uid: string, pid: string): ProjectGoal | nul
  * Agents get the facts only (plan C13). Empty without a goal.
  */
 export function formatProjectGoalForSystemPrompt(uid: string, pid: string, opts: { usage: boolean }): string {
-  if (!projectGoalAndRecapEnabled()) return '';
   const goal = readProjectGoalSync(uid, pid);
   if (!goal) return '';
   const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
@@ -214,7 +221,9 @@ export async function saveProjectGoal(
     }
     const status = patch.status as ProjectGoalStatus | undefined;
 
-    const raw = await _readRaw(uid, pid);
+    let raw: Record<string, unknown> | null;
+    try { raw = await _readRaw(uid, pid, true); }
+    catch { return fail('goal_read_failed', criteria?.length || 0); }
     const previous = _normalise(raw);
     const file = projectGoalFile(uid, pid);
     if (goalText === '') {

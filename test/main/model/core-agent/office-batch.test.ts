@@ -448,6 +448,32 @@ describe('buildPptxBatch', () => {
     ]);
   });
 
+  it('binds an unambiguous category-labelled series to the explicit category order', () => {
+    const charts = [
+      { type: 'column', data: '使用率:东工位:75,西工位:35,北工位:90', categories: '东工位,西工位,北工位' },
+      { type: 'line', data: '利用:第三:30,第一:10,第二:20', categories: '第一,第二,第三' },
+      { type: 'column', data: '营收:32,48,66;利润:8,14,21', categories: 'Q1,Q2,Q3' },
+      { type: 'line', data: '比率:10,,30', categories: 'Q1,Q2,Q3' },
+      { type: 'column', data: 'Dept:Revenue:20,Cost:8' },
+    ];
+    const ops = buildPptxBatch([{ charts }]);
+    expect(ops.filter(op => op.type === 'chart').map(op => op.props?.data)).toEqual([
+      '使用率:75,35,90', '利用:10,20,30', charts[2].data, charts[3].data, charts[4].data,
+    ]);
+    // Compilation must not mutate the caller's data or change normal series.
+    expect(charts[0].data).toBe('使用率:东工位:75,西工位:35,北工位:90');
+  });
+
+  it('uses the same labelled-category mapping for added PPTX charts and rejects ambiguous inputs', () => {
+    const props = { chartType: 'column', data: '比率:B:20,A:10', categories: 'A,B' };
+    expect(buildEditBatch([{ action: 'add', parent: '/slide[1]', type: 'chart', props }], { pptx: true }))
+      .toEqual([{ command: 'add', parent: '/slide[1]', type: 'chart', props: { ...props, data: '比率:10,20' } }]);
+    expect(() => buildEditBatch([{ action: 'add', parent: '/slide[1]', type: 'chart',
+      props: { ...props, data: '比率:A:10,A:20' } }], { pptx: true })).toThrow(OfficeEditInputError);
+    expect(buildEditBatch([{ action: 'add', parent: '/sheet[1]', type: 'chart', props }]))
+      .toEqual([{ command: 'add', parent: '/sheet[1]', type: 'chart', props }]);
+  });
+
   it('passes advanced picture and table styling props through', () => {
     const ops = buildPptxBatch([{
       images: [{ src: '/abs/hero.png', crop: 'cover', opacity: 92, alt: '产品界面' }],

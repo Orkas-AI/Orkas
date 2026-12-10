@@ -109,8 +109,12 @@ describe('file action ownership after replacement', () => {
   it('resets completed action icons and disabled buttons when opening the next file', async () => {
     const h = viewer();
     h.context.window.uiIconHtml = (name: string) => name;
+    h.context.t = (key: string) => key;
+    h.context.shell = new Element();
+    h.context.regionButton = new Element();
     vm.runInContext(`
-      _viewerEl = body; _ensureViewer = () => body; _viewerTitle = {};
+      shell.querySelector = selector => selector === '.region-question-open' ? regionButton : null;
+      _viewerEl = shell; _ensureViewer = () => shell; _viewerTitle = {};
       _viewerAddLibraryBtn = { innerHTML: 'check', disabled: true };
       _viewerSaveAppBtn = { innerHTML: 'check' };
       _refreshSaveAppButton = async () => {};

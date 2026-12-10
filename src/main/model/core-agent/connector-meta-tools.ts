@@ -28,7 +28,7 @@
  * extraction / CLI dispatch / reflect / anon stay free of connector exposure.
  */
 import type { AgentTool, ToolResult } from '#core-agent';
-import { createConnectorToolDiscovery, validateDiscoveryParams, ConnectorDiscoveryError } from '../../features/connectors/tool-discovery';
+import { connectorActionBatchLimit, createConnectorToolDiscovery, validateDiscoveryParams, ConnectorDiscoveryError } from '../../features/connectors/tool-discovery';
 
 import * as manager from '../../features/connectors/manager';
 import {
@@ -114,10 +114,14 @@ function _jsonStringify(value: unknown): string {
   }
 }
 
+function _renderBatchLimit(limit: number | undefined): string {
+  return limit === undefined ? '' : `\nArray arguments: max ${limit} items each.`;
+}
+
 function _renderSingleToolSchema(cid: string, tool: ToolSchema): string {
   return [
     `Action on connector "${cid}": ${tool.name}`,
-    tool.description || '(no description)',
+    (tool.description || '(no description)') + _renderBatchLimit(connectorActionBatchLimit(tool)),
     '',
     'Invoke via:',
     `\`call_connector_tool({connector_id: "${cid}", tool_name: "${tool.name}", args: {…}})\``,
@@ -301,7 +305,7 @@ function createListConnectorToolsTool(opts: ConnectorMetaToolsOpts): AgentTool {
         ? JSON.stringify(result, null, 2)
         : [
           `Actions on connector "${cid}". Invoke via call_connector_tool; args must match input_schema.`,
-          ...result.tools!.map(tool => `### ${tool.name}\n${tool.description || '(no description)'}\n\nInput schema:\n\`\`\`json\n${_jsonStringify(tool.input_schema)}\n\`\`\`\n`),
+          ...result.tools!.map(tool => `### ${tool.name}\n${tool.description || '(no description)'}${_renderBatchLimit(tool.max_batch_size)}\n\nInput schema:\n\`\`\`json\n${_jsonStringify(tool.input_schema)}\n\`\`\`\n`),
         ].join('\n');
       return { content };
     },
@@ -422,6 +426,11 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
             sensitiveOperation: actionRisk.sensitive_operation,
             args: normalizedArgs,
             signal: ctx.signal,
+            onWaiting: elapsedMs => ctx.emitProgress?.({
+              phase: 'permission',
+              message: 'Waiting for user approval for the connector action',
+              data: { heartbeat: true, userAction: true, elapsedMs, timeoutMs: elapsedMs + 60_000 },
+            }),
           });
           if (!approved) {
             return errResult(

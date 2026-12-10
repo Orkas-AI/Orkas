@@ -158,6 +158,8 @@ function _aiSelectMount(el, config) {
       </div>
       <div class="ai-select-results" id="${escapeHtml(listboxId)}" role="listbox"></div>
       <div class="ai-select-empty ai-select-no-match" role="status" hidden></div>
+    </div>` : state.popupHeader ? `<div class="ai-select-popover" hidden>
+      <div class="ai-select-results" id="${escapeHtml(listboxId)}" role="listbox" aria-labelledby="${escapeHtml(triggerId)}"></div>
     </div>` : `<div class="ai-select-popover" id="${escapeHtml(listboxId)}"
       role="listbox" aria-labelledby="${escapeHtml(triggerId)}" hidden></div>`;
   el.innerHTML = triggerHtml + popoverHtml;
@@ -168,7 +170,8 @@ function _aiSelectMount(el, config) {
   const input = searchConfig ? popover.querySelector('input') : null;
   const clearSearch = searchConfig ? popover.querySelector('.ai-select-search-clear') : null;
   const noMatch = searchConfig ? popover.querySelector('.ai-select-no-match') : null;
-  const listbox = searchConfig ? popover.querySelector('.ai-select-results') : popover;
+  const listbox = popover.querySelector('.ai-select-results') || popover;
+  if (state.popupHeader) popover.prepend(state.popupHeader);
   if (externalTrigger && !searchConfig) {
     listbox.removeAttribute('aria-labelledby');
     listbox.setAttribute('aria-label', accessibleName());
@@ -213,7 +216,7 @@ function _aiSelectMount(el, config) {
       ? (selected.length ? { label: selected.map(o => o.label).join(t('ai_select.separator')) } : null)
       : state.options.find(o => o.value === state.value);
     if (opt) {
-      renderOptionLabel(labelEl, opt);
+      renderOptionLabel(labelEl, state.formatTriggerLabel ? { ...opt, label: state.formatTriggerLabel(opt) } : opt);
       labelEl.classList.remove('placeholder');
     } else {
       renderOptionLabel(labelEl, null);
@@ -388,6 +391,7 @@ function _aiSelectMount(el, config) {
     popover.style.maxHeight = Math.min(260, placement.availableHeight) + 'px';
     popover.dataset.placement = placement.openAbove ? 'top' : 'bottom';
     popover.style.zIndex = String(_aiSelectPopoverZIndexFor(trigger));
+    state.onReposition?.();
   };
   const open = () => {
     if (state.open || trigger.disabled) return;
@@ -418,6 +422,7 @@ function _aiSelectMount(el, config) {
     window.addEventListener('scroll', reposition, true);
     window.addEventListener('resize', reposition, true);
     if (input || externalTrigger) focusOwner.focus({ preventScroll: true });
+    state.onOpen?.();
   };
 
   const close = (restoreFocus = false) => {
@@ -474,8 +479,18 @@ function _aiSelectMount(el, config) {
     if (e.isComposing || e.keyCode === 229) return;
     if (input && !popover.contains(e.target) && e.target !== trigger) return;
     if (externalTrigger && !input && e.target !== trigger) return;
+    const inHeader = state.popupHeader?.contains(e.target);
+    if (e.key === 'Tab' && e.target === trigger && !e.shiftKey && state.popupHeader) {
+      const button = state.popupHeader.hidden ? null : state.popupHeader.querySelector('[aria-pressed="true"]');
+      if (button) {
+        e.preventDefault();
+        button.focus();
+      }
+      return;
+    }
+    if (inHeader && e.key !== 'Escape') return;
     if (e.key === 'Escape') {
-      close(Boolean(input || state.allowMultiple));
+      close(Boolean(input || state.allowMultiple || inHeader));
       e.preventDefault();
       if (input) e.stopPropagation();
     }
@@ -590,6 +605,7 @@ function _aiSelectMount(el, config) {
     onChange(fn) { state.onChange = typeof fn === 'function' ? fn : () => {}; },
     open,
     close,
+    reposition,
   };
 
   renderTrigger();

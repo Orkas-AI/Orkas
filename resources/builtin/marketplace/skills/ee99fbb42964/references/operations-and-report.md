@@ -83,6 +83,11 @@ pages to synthesis.
 
 ### Verification hygiene
 
+Give each source in the citations input the fetched text its quotes come from;
+a source without it verifies nothing. A flagged citation is not support: correct
+it from text you read, or mark that claim `Not verified` where the report states
+it and base no recommendation on it.
+
 Before citation verification, reject mojibake, replacement characters, or
 visibly corrupted multilingual text from `citations_input.json`; select a clean
 exact quote from the same fetched official source or mark the affected field
@@ -178,9 +183,11 @@ claims, citing decisive Evidence IDs and retaining their conditions. Label
 inferences and explain how the cited facts support the choice. Do not add unsupported
 capabilities or privacy guarantees while summarizing, or call a candidate best,
 easiest, or most complete without comparative evidence. Keep useful supported
-choices when other facts remain unknown. The script preserves this prose
-unchanged and appends the comparison and evidence tables; it never generates
-recommendations. Correct invalid citations when a material gap can be resolved;
+choices when other facts remain unknown. The script preserves the prose and
+appends the comparison and evidence tables; explicit references to verifier-known
+Evidence IDs without matched quotes are annotated `Not verified` at the citation.
+It never rewrites claims, judges their meaning, or generates recommendations.
+Correct invalid citations when a material gap can be resolved;
 otherwise retain the supported subset and disclose the gap. Do not rewrite the
 payload merely to remove non-material warnings.
 
@@ -197,8 +204,8 @@ carries a name a reader can recognise in the file list. The command refuses an
 existing target: a second research run in the same conversation is a new report,
 not a revision of the earlier one, and must never overwrite it.
 
-The report contains the supplied title and boundary, then your unchanged
-analysis, the only systematic comparison table, and the final Evidence used section. Do not
+The report contains the supplied title and boundary, then your analysis with
+citation-status annotations, the only systematic comparison table, and the final Evidence used section. Do not
 reconstruct or rewrite it.
 
 Keep the report compact with one short boundary and one retained evidence row
@@ -224,5 +231,3 @@ compaction happens after the write, publish the already-known path and give a
 concise handoff instead of reading the full report merely to reproduce it. The
 persisted report is incomplete if either non-empty verifier Markdown field is
 absent. Shorten narrative prose rather than the table or Evidence used section.
-If verification fails, label the claim unverified and do not use it as an
-evidence-backed recommendation.

@@ -58,6 +58,16 @@ import { killProcessTree } from '../../core-agent/src/sandbox/executor';
 
 const log = createLogger('packages');
 
+/** Inspect a downloaded repository without installing it or running its code. */
+export function repositoryCliNames(root: string, executablePaths: ReadonlySet<string>): string[] {
+  const { scanPackage } = require(path.join(PC_ROOT, 'bin', 'orkas-pkg.cjs')) as {
+    scanPackage(dir: string, options: { archiveExecutables: ReadonlySet<string>; requireCli: boolean }): {
+      binEntries: Array<{ name: string }>;
+    };
+  };
+  return [...new Set(scanPackage(root, { archiveExecutables: executablePaths, requireCli: true }).binEntries.map((entry) => entry.name))];
+}
+
 export interface PackageBinEntry {
   name: string;
   target: string;
@@ -201,7 +211,11 @@ export function buildEnvSummaryLine(uid: string): string {
     for (const pkg of readPackagesRegistry(uid).packages) {
       if (!pkg.enabled) continue;
       if (companionSkillFileExists(uid, pkg.name)) continue;
-      for (const b of pkg.bin_entries) names.push(b.name);
+      for (const b of pkg.bin_entries) {
+        if (b.runtime === 'node' && b.target.startsWith('npm/')
+          && !isFile(path.join(userPackagesBinDir(uid), b.name))) continue;
+        names.push(b.name);
+      }
     }
     if (!names.length) return `${BUILTIN_RUNTIME_LINE}\nNo external package CLIs installed.`;
     names.sort((a, b) => a.localeCompare(b));

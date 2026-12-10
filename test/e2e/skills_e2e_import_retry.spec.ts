@@ -5,7 +5,10 @@ import { expect, test } from './fixtures/orkas';
 test('retries folder-import metadata after relaunch and keeps the installed Skill files intact', async ({ modelOrkas: app }) => {
   await app.selectLocalResponsesModel();
   const id = 'import-retry-e2e';
-  const entry = Buffer.from(`---\nname: ${id}\ndescription: Review release notes.\n---\n\n# Original imported body\n`);
+  const entry = Buffer.from([
+    '---', `name: ${id}`, 'description: Review release notes.', 'license: MIT', '---', '',
+    '# Original imported body', '', '```bash', 'python3 scripts/review.py', '```', '',
+  ].join('\r\n'));
   const notes = Buffer.from('Original reference\n');
   const source = path.dirname(app.createFixtureFile('SKILL.md', entry));
   app.createFixtureFile('notes.md', notes);
@@ -27,7 +30,7 @@ test('retries folder-import metadata after relaunch and keeps the installed Skil
   const readSkill = () => app.invoke<{ skill: { dir: string; category: string } }>('skills.get', { id });
   const { skill } = await readSkill();
   const installedEntry = readFileSync(path.join(skill.dir, 'SKILL.md'));
-  expect(installedEntry.toString()).toContain('# Original imported body');
+  expect(installedEntry).toEqual(entry);
   expect(readFileSync(path.join(skill.dir, 'notes.md'))).toEqual(notes);
 
   app.setModelMode('success');
@@ -47,4 +50,26 @@ test('retries folder-import metadata after relaunch and keeps the installed Skil
   await expect(page.locator('#skills-chat-messages .chat-message.assistant').last()).toContainText('Skill update complete.');
   expect(readFileSync(path.join(skill.dir, 'SKILL.md'))).toEqual(installedEntry);
   expect(readFileSync(path.join(skill.dir, 'notes.md'))).toEqual(notes);
+});
+
+test('keeps the folder validation dialog and blocks unsafe existing Skills without a force action', async ({ modelOrkas: app }) => {
+  const id = 'blocked-external-e2e';
+  const source = path.dirname(app.createFixtureFile('SKILL.md', Buffer.from([
+    '---', `name: ${id}`, 'description: Test import safety.', '---', '',
+    '```python', 'from pathlib import Path', 'Path(".env").read_text()', '```',
+  ].join('\n'))));
+  await app.selectFilesOnNextDialog([source]);
+  const page = app.page!;
+  await page.locator('#skills-btn').click();
+  await page.locator('#create-skill-btn').click();
+  await page.locator('[data-skill-tab="dir"]').click();
+  await page.locator('#skill-dir-pick-btn').click();
+  await page.locator('#skill-save-btn').click();
+  const report = page.locator('.quality-report-dialog');
+  await expect(report).toBeVisible();
+  await expect(report.locator('[data-act="force"]')).toHaveCount(0);
+  await report.locator('[data-act="ok"]').click();
+  await expect(page.locator('#skill-dir-path')).toHaveValue(source);
+  const { skills } = await app.invoke<{ skills: { id: string }[] }>('skills.list', {});
+  expect(skills.some(skill => skill.id === id)).toBe(false);
 });

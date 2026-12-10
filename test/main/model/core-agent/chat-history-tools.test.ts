@@ -58,6 +58,7 @@ async function createChatHistoryActions(opts: {
   currentMessageId?: string;
   projectId?: string;
   allowedScopes?: readonly ('current' | 'project' | 'all')[];
+  defaultScope?: 'current' | 'project' | 'all';
 }, indexReady = true) {
   // Retrieval cases start with a built index. Cold/partial search no longer
   // rebuilds synchronously; its dedicated recovery case opts out below.
@@ -1066,6 +1067,63 @@ describe('chat-history-tools › shape', () => {
     expect((chatHistory.inputSchema as any).required).toEqual(['action', 'scope']);
   });
 
+  // Requester-confirmed 2026-11-27: inside a project a named Agent may also
+  // search and read this project's other conversations; it defaults to the
+  // current conversation, never sees all projects and gets no list action.
+  it('gives a named Agent in a project this project\'s other conversations, defaulting to current', async () => {
+    writeConversation('current', 'Current request', [
+      { id: 'm0', ts: '2026-03-01T00:00:00Z', from: 'user', text: 'namedscopeword in this conversation' },
+      { id: 'now', ts: '2026-03-01T00:01:00Z', from: 'user', text: 'plan the next batch' },
+    ], 'project-a');
+    writeConversation('sibling', 'Landing page review', [
+      { id: 'm0', ts: '2026-02-01T00:00:00Z', from: 'commander', text: 'namedscopeword comparison pages 312 clicks' },
+    ], 'project-a');
+    writeConversation('foreign', 'Other project', [
+      { id: 'm0', ts: '2026-02-02T00:00:00Z', from: 'commander', text: 'namedscopeword foreign result' },
+    ], 'project-b');
+    const [chatSearch, chatRead, tool] = await createChatHistoryActions({
+      userId: TEST_UID, currentCid: 'current', currentMessageId: 'now', projectId: 'project-a',
+      allowedScopes: ['current', 'project'], defaultScope: 'current',
+    });
+    const properties = tool.inputSchema.properties as any;
+    expect(properties.scope.enum).toEqual(['current', 'project']);
+    expect(properties.scope.description).toBe("Default current. Use project for this project's earlier conversations.");
+    expect(properties.action.enum).not.toContain('list');
+    expect(properties).toHaveProperty('cid');
+
+    const unscoped = await chatSearch.execute({ query: 'namedscopeword' }, ctxFor());
+    expect(unscoped.isError, unscoped.content).toBeFalsy();
+    expect(unscoped.content).not.toContain('cid=sibling');
+    expect(unscoped.content).not.toContain('cid=foreign');
+
+    const project = await chatSearch.execute({ query: 'namedscopeword', scope: 'project' }, ctxFor());
+    expect(project.isError, project.content).toBeFalsy();
+    expect(project.content).toContain('cid=sibling');
+    expect(project.content).not.toContain('cid=foreign');
+
+    const read = await chatRead.execute({ scope: 'project', cid: 'sibling' }, ctxFor());
+    expect(read.isError, read.content).toBeFalsy();
+    expect(read.content).toContain('312 clicks');
+
+    const otherProject = await chatRead.execute({ scope: 'project', cid: 'foreign' }, ctxFor());
+    expect(otherProject.isError).toBe(true);
+    expect(otherProject.content).toMatch(/outside this project context/);
+    expect(otherProject.content).not.toContain('foreign result');
+
+    const all = await tool.execute({ action: 'search', scope: 'all', search: { query: 'namedscopeword' } }, ctxFor());
+    expect(all.isError).toBe(true);
+    expect(all.content).not.toContain('foreign result');
+
+    const list = await tool.execute({ action: 'list' }, ctxFor());
+    expect(list.isError).toBe(true);
+    expect(list.content).toContain('invalid_action');
+  });
+
+  it('keeps Commander\'s project default when no default is given', async () => {
+    const [, , tool] = await createChatHistoryActions({ userId: TEST_UID, currentCid: 'current', projectId: 'project-a' });
+    expect((tool.inputSchema.properties as any).scope.description).toBe('Default project. Use all for explicit cross-project recall.');
+  });
+
   it('rejects a missing action and cross-action search locators', async () => {
     const [, , chatHistory] = await createChatHistoryActions({ userId: TEST_UID });
     const missingAction = await chatHistory.execute({ query: 'x' }, ctxFor());
@@ -1114,6 +1172,73 @@ describe('chat-history-tools › shape', () => {
 });
 
 describe('historical execution retrieval and exact paging', () => {
+  it.each([false, true])('pages the exact handed-off record past the turn boundary (files: %s)', async includeProduced => {
+    const cid = 'predecessor-history';
+    const original = '交接内容<&>🧾'.repeat(350) + '\nRequired acceptance criterion.';
+    const produced = Array.from({ length: 41 }, (_, i) => `Exports/班次 ${i + 1} & 回执.txt`);
+    const prior = { id: 'delivery', from: 'worker', task_id: 'draft', text: original,
+      produced, attachments: [{ name: 'WORKER_PRIVATE_ATTACHMENT.txt' }],
+      process: [{ type: 'progress', text: 'PRIVATE_TO_THIS_WORKER_PROCESS' },
+        { type: 'event', event: { stream: 'runtime', data: { phase: 'end', duration_ms: 4000, provider_ms: 3000 } } }] };
+    const rows = [
+      { id: 'old', from: 'user', text: 'Earlier question about the required acceptance criterion.' },
+      { id: 'now', from: 'user', text: 'Merge the results' },
+      prior,
+      { id: 'unrelated', from: 'worker', text: 'UNRELATED_FUTURE_WORK' },
+    ];
+    writeConversation(cid, 'Predecessor delivery', rows);
+    const { createChatHistoryTool } = await import('../../../../src/main/model/core-agent/chat-history-tools');
+    const opts = { userId: TEST_UID, currentCid: cid, currentMessageId: 'now',
+      predecessorHistoryRecords: [{ messageId: 'delivery', taskId: 'draft', actorId: 'worker',
+        ...(includeProduced ? { includeProduced: true as const } : {}) }] };
+    const tool = createChatHistoryTool(opts);
+    const exact = { action: 'read', scope: 'current', read: { record_id: 'delivery', max_tokens: 850 } };
+    const decode = (value: string) => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    let recovered = '';
+    let input = exact;
+    for (let page = 0; page < 30; page++) {
+      const result = await tool.execute(input, ctxFor());
+      expect(result.isError).toBeFalsy();
+      expect(result.content).not.toMatch(/<process_read>|<output_read>|UNRELATED_FUTURE_WORK|PRIVATE_TO_THIS_WORKER|WORKER_PRIVATE_ATTACHMENT|runtime_duration_ms/);
+      const match = /<msg[^>]* id="delivery"[^>]* covered="(\d+)-\d+"[^>]*>\n([\s\S]*?)\n<\/msg>/.exec(result.content)!;
+      expect(Number(match[1])).toBe(recovered.length);
+      recovered += decode(match[2]);
+      const next = decode(/<next_read>([\s\S]*?)<\/next_read>/.exec(result.content)![1]);
+      if (next === 'done') break;
+      input = JSON.parse(next);
+      expect(input).toMatchObject({ action: 'read', scope: 'current', read: { record_id: 'delivery' } });
+      expect(input.read).not.toHaveProperty('page');
+    }
+    expect(recovered).toBe(includeProduced ? `${original}\nproduced: ${JSON.stringify(produced)}` : original);
+
+    for (const request of [
+      { ...exact, read: { record_id: 'unrelated' } },
+      { ...exact, scope: 'all', cid },
+      { ...exact, read: { record_id: 'delivery', page: { mode: 'from', index: 2, count: 2 } } },
+      { ...exact, read: { record_id: 'delivery', include_process: true } },
+      { action: 'read_process', scope: 'current', process: { record_id: 'delivery', process_index: 0 } },
+      { action: 'read_output', scope: 'current', output: { record_id: 'delivery', tool_call_id: 'fixture-call' } },
+    ]) {
+      expect((await tool.execute(request, ctxFor())).isError).toBe(true);
+    }
+    const latest = await tool.execute({ action: 'read', scope: 'current', read: { page: { mode: 'latest' } } }, ctxFor());
+    expect(latest.content).toContain('Earlier question');
+    expect(latest.content).not.toContain('id="delivery"');
+    const [search] = await createChatHistoryActions({ userId: TEST_UID, currentCid: cid, currentMessageId: 'now' });
+    const found = await search.execute({ scope: 'current', query: 'Required acceptance criterion' }, ctxFor());
+    expect(found.isError).toBeFalsy();
+    expect(found.content).toContain('record_id="old"');
+    expect(found.content).not.toContain('record_id="delivery"');
+    expect((await createChatHistoryTool({ ...opts, currentMessageId: 'absent' }).execute(exact, ctxFor())).isError).toBe(true);
+    expect((await createChatHistoryTool({ ...opts, predecessorHistoryRecords: [] }).execute(exact, ctxFor())).isError).toBe(true);
+    for (const changed of [{ ...prior, from: 'other-worker' }, { ...prior, task_id: 'other-task' },
+      { ...prior, deleted_at: '2026-12-03T12:00:00Z' }]) {
+      writeConversation(cid, 'Predecessor delivery', [rows[0], rows[1], changed, rows[3]]);
+      expect((await tool.execute(exact, ctxFor())).isError).toBe(true);
+    }
+  });
+
   it('continues partial multi-record pages forward without dropping or repeating content', async () => {
     const originals = ['<&订单🧾>'.repeat(1_000), 'SECOND exact record', '第三条'.repeat(600),
       ...Array.from({ length: 35 }, (_, i) => `Actor reply ${i}: exact recorded outcome`)];
@@ -1183,6 +1308,81 @@ describe('historical execution retrieval and exact paging', () => {
     const future = await read.execute({ scope: 'current', record_id: 'future' }, ctxFor());
     expect(future.isError).toBe(true);
     expect(future.content).not.toContain('FUTURE_NEEDLE_42');
+  });
+
+  it('returns recorded actor-run timing without reading private process contents or counting intermediate segments', async () => {
+    const runtime = (data: Record<string, unknown>) => ({ type: 'event', event: { stream: 'runtime', data } });
+    const terminal = runtime({ phase: 'end', duration_ms: 2237000, provider_ms: 2119000, tool_ms: 81427,
+      compaction_ms: 35937, retry_wait_ms: 0, other_ms: 636, bubble_duration_ms: 500,
+      internal_error: 'PRIVATE_RUNTIME_DETAIL' });
+    writeConversation('timing-history', 'Runtime history', [
+      { id: 'complete', from: 'commander', text: 'Finished report', process: [
+        runtime({ phase: 'segment_end', duration_ms: 1500 }),
+        { type: 'event', event: { stream: 'reasoning', data: { text: 'PRIVATE_REASONING' } } }, terminal, terminal,
+      ] },
+      { id: 'partial', from: 'commander', text: 'Older run', process: [runtime({ phase: 'end', duration_ms: 5000, provider_ms: 4000, tool_ms: null, other_ms: -3 })] },
+      { id: 'duration-only', from: 'commander', text: 'Legacy run', process: [runtime({ phase: 'end', duration_ms: 7000 })] },
+      { id: 'conflicting', from: 'commander', text: 'Ambiguous run', process: [runtime({ phase: 'end', duration_ms: 10 }), runtime({ phase: 'end', duration_ms: 20 })] },
+      { id: 'segment', from: 'commander', text: 'Intermediate segment', process: [runtime({ phase: 'segment_end', duration_ms: 3000 })] },
+      { id: 'plain', from: 'user', text: 'No authoritative runtime', process: [terminal] },
+      { id: 'now', from: 'user', text: 'Why did the report take so long?' },
+    ]);
+    const [, read] = await createChatHistoryActions({ userId: TEST_UID, currentCid: 'timing-history', currentMessageId: 'now', allowedScopes: ['current'] });
+    const get = async (id: string) => (await read.execute({ scope: 'current', record_id: id }, ctxFor())).content;
+    const complete = await get('complete');
+    expect(complete).toContain('runtime_scope="actor_run"');
+    expect(complete).toContain('runtime_duration_ms="2237000"');
+    expect(complete).toContain('runtime_model_request_ms="2119000"');
+    expect(complete).toContain('runtime_tool_ms="81427"');
+    expect(complete).toContain('runtime_compaction_ms="35937"');
+    expect(complete).toContain('runtime_retry_wait_ms="0"');
+    expect(complete).toContain('runtime_other_ms="636"');
+    expect(complete).toContain('runtime_phase_timing_quality="complete"');
+    expect(complete.match(/runtime_duration_ms=/g)).toHaveLength(1);
+    expect(complete).not.toMatch(/PRIVATE_|runtime_duration_ms="1500"|bubble_duration_ms/);
+    const partial = await get('partial');
+    expect(partial).toContain('runtime_duration_ms="5000"');
+    expect(partial).toContain('runtime_model_request_ms="4000"');
+    expect(partial).toContain('runtime_phase_timing_quality="partial"');
+    expect(partial).not.toMatch(/runtime_tool_ms|runtime_other_ms|runtime_compaction_ms/);
+    const legacy = await get('duration-only');
+    expect(legacy).toContain('runtime_duration_ms="7000"');
+    expect(legacy).toContain('runtime_phase_timing_quality="unavailable"');
+    const conflict = await get('conflicting');
+    expect(conflict).toContain('runtime_phase_timing_quality="unavailable"');
+    expect(conflict).not.toContain('runtime_duration_ms=');
+    expect(await get('segment')).not.toContain('runtime_scope=');
+    expect(await get('plain')).not.toContain('runtime_scope=');
+    const { createChatHistoryTool } = await import('../../../../src/main/model/core-agent/chat-history-tools');
+    const tool = createChatHistoryTool({ userId: TEST_UID, currentCid: 'timing-history', currentMessageId: 'now', allowedScopes: ['current'] });
+    const rawRuntime = await tool.execute({ action: 'read_process', scope: 'current', process: { record_id: 'complete', process_index: 2 } }, ctxFor());
+    expect(rawRuntime.isError).toBe(true);
+    expect(rawRuntime.content).not.toContain('PRIVATE_RUNTIME_DETAIL');
+  });
+
+  it('keeps historical timing metadata outside exact paged message contents and within the output budget', async () => {
+    const original = 'Completed historical report with retained details.\n'.repeat(170);
+    writeConversation('timing-page', 'Timing page', [
+      { id: 'old', from: 'commander', text: original, process: [
+        { type: 'event', event: { stream: 'runtime', data: { phase: 'end', duration_ms: 8000, provider_ms: 7500 } } },
+      ] }, { id: 'now', from: 'user', text: 'Recall the earlier result' },
+    ]);
+    const [, read] = await createChatHistoryActions({ userId: TEST_UID, currentCid: 'timing-page', currentMessageId: 'now', allowedScopes: ['current'] });
+    const { estimateToolResultTokens } = await import('../../../../src/main/util/tool-result-cap');
+    let cursor = 0, recovered = '', pages = 0;
+    for (; pages < 30; pages++) {
+      const result = await read.execute({ scope: 'current', record_id: 'old', cursor, max_tokens: 850 }, ctxFor());
+      expect(result.isError).toBeFalsy();
+      expect(estimateToolResultTokens(result.content)).toBeLessThanOrEqual(850);
+      expect(result.content).toContain('runtime_duration_ms="8000"');
+      const match = /covered="(\d+)-(\d+)" next_cursor="(\d+|done)">\n([\s\S]*?)\n<\/msg>/.exec(result.content)!;
+      expect(Number(match[1])).toBe(cursor);
+      recovered += match[4];
+      if (match[3] === 'done') break;
+      cursor = Number(match[3]);
+    }
+    expect(pages).toBeGreaterThan(0);
+    expect(recovered).toBe(original);
   });
 
   it('pages an oversized historical input exactly without generating spill references', async () => {
@@ -1498,4 +1698,95 @@ describe('chat history discovery and evidence recovery', () => {
     expect(body).toBe(record.text);
   });
 
+});
+
+describe('chat_history list (Commander in a project)', () => {
+  // Requester-confirmed 2026-11-26 (recall plan §3.7): Commander inside a
+  // project lists that project's conversations; nobody else can.
+  async function listTool(opts: { projectId?: string; listProjectConversations?: boolean; allowedScopes?: readonly ('current' | 'project' | 'all')[] } = {}) {
+    const { createChatHistoryTool } = await import('../../../../src/main/model/core-agent/chat-history-tools');
+    return createChatHistoryTool({ userId: TEST_UID, currentCid: 'c-now', allowedScopes: ['current', 'project', 'all'], ...opts });
+  }
+  function setActivity(projectId: string, cid: string, iso: string, extra: Record<string, unknown> = {}): void {
+    const indexFile = path.join(tmpDir, TEST_UID, 'cloud', 'projects', projectId, 'chats', '_index.json');
+    const rows = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    for (const row of rows) if (row.conversation_id === cid) Object.assign(row, { created_at: iso, updated_at: iso }, extra);
+    fs.writeFileSync(indexFile, JSON.stringify(rows));
+  }
+
+  it('lists this project\'s conversations newest first with their to-dos, automation and paging', async () => {
+    const message = (text: string) => ({ id: `m-${text}`, from: 'user', text, ts: '2026-11-01T00:00:00Z' });
+    writeConversation('c-old', 'Comparison pages', [message('old')], 'p_gtm');
+    writeConversation('c-new', 'Glossary pages\nsecond line', [message('new')], 'p_gtm');
+    writeConversation('c-mid', 'Weekly report', [message('mid')], 'p_gtm');
+    writeConversation('c-other', 'Another project', [message('other')], 'p_other');
+    writeConversation('c-global', 'Outside any project', [message('global')]);
+    setActivity('p_gtm', 'c-old', '2026-11-01T00:00:00Z');
+    setActivity('p_gtm', 'c-mid', '2026-11-10T00:00:00Z', { origin_auto_task_id: 'a_weekly' });
+    setActivity('p_gtm', 'c-new', '2026-11-20T00:00:00Z');
+    const projectTasks = await import('../../../../src/main/features/project_tasks');
+    const created = await projectTasks.createTask(TEST_UID, 'p_gtm', { content: 'Rewrite glossary pages\nwith examples', origin_cid: 'c-new' } as any);
+    expect(created.ok).toBe(true);
+    await projectTasks.createTask(TEST_UID, 'p_gtm', { content: 'Unlinked to-do' } as any);
+    const autoTasks = await import('../../../../src/main/features/auto_tasks');
+    vi.spyOn(autoTasks, 'listTaskSearchRows').mockResolvedValue([{ id: 'a_weekly', title: 'Weekly SEO report', content: '', enabled: true, project_id: 'p_gtm' }] as any);
+
+    const tool = await listTool({ projectId: 'p_gtm', listProjectConversations: true });
+    expect((tool.inputSchema as any).properties.action.enum).toContain('list');
+    expect((tool.inputSchema as any).properties.list.description)
+      .toBe("list: this project's conversations, newest activity first, with linked to-dos and their status; then search or read one.");
+    const first = JSON.parse((await tool.execute({ action: 'list', list: { limit: 2 } }, ctxFor())).content);
+    expect(first.conversations.map((row: any) => row.cid)).toEqual(['c-new', 'c-mid']);
+    expect(first).toMatchObject({ total: 3, next_offset: 2 });
+    expect(first.conversations[0]).toEqual({
+      cid: 'c-new', title: 'Glossary pages', started: '2026-11-20', last_active: '2026-11-20',
+      todos: [{ text: 'Rewrite glossary pages', status: (created as any).task.status }],
+    });
+    expect(first.conversations[1]).toMatchObject({ cid: 'c-mid', automation: 'Weekly SEO report' });
+    const second = JSON.parse((await tool.execute({ action: 'list', list: { offset: 2 } }, ctxFor())).content);
+    expect(second.conversations.map((row: any) => row.cid)).toEqual(['c-old']);
+    expect(second).not.toHaveProperty('next_offset');
+    expect(JSON.stringify([first, second])).not.toMatch(/c-other|c-global|Unlinked/);
+  });
+
+  it('marks a running conversation and defaults to 20 rows, at most 50', async () => {
+    for (let i = 0; i < 25; i++) writeConversation(`c-${String(i).padStart(2, '0')}`, `Task ${i}`, [], 'p_big');
+    const chats = await import('../../../../src/main/features/chats');
+    const real = chats.listConversations;
+    vi.spyOn(chats, 'listConversations').mockImplementation(async (...args: any[]) =>
+      (await (real as any)(...args)).map((conv: any) => conv.conversation_id === 'c-03' ? { ...conv, processing: true } : conv));
+    const tool = await listTool({ projectId: 'p_big', listProjectConversations: true });
+    const page = JSON.parse((await tool.execute({ action: 'list' }, ctxFor())).content);
+    expect(page.conversations).toHaveLength(20);
+    expect(page).toMatchObject({ total: 25, next_offset: 20 });
+    expect(page.conversations.find((row: any) => row.cid === 'c-03')).toMatchObject({ running: true });
+    // Out of range falls back to the default, like search.k.
+    const tooMany = JSON.parse((await tool.execute({ action: 'list', list: { limit: 80 } }, ctxFor())).content);
+    expect(tooMany.conversations).toHaveLength(20);
+    const most = JSON.parse((await tool.execute({ action: 'list', list: { limit: 50 } }, ctxFor())).content);
+    expect(most.conversations).toHaveLength(25);
+  });
+
+  it('rejects a cid, ignores a scope and offers no list outside a project or to other callers', async () => {
+    writeConversation('c-1', 'One', [], 'p_gtm');
+    const tool = await listTool({ projectId: 'p_gtm', listProjectConversations: true });
+    const withCid = await tool.execute({ action: 'list', cid: 'c-1' }, ctxFor());
+    expect(withCid.isError).toBe(true);
+    expect(JSON.parse(withCid.content)).toMatchObject({ code: 'unsupported_list_selector' });
+    const withScope = await tool.execute({ action: 'list', scope: 'all' }, ctxFor());
+    expect(withScope.isError).toBeFalsy();
+    expect(withScope.content.startsWith('ignored_fields: ["scope"]')).toBe(true);
+    for (const opts of [
+      { projectId: 'p_gtm' },
+      { listProjectConversations: true },
+      { projectId: 'p_gtm', listProjectConversations: false, allowedScopes: ['current'] as const },
+    ]) {
+      const other = await listTool(opts);
+      expect((other.inputSchema as any).properties.action.enum).not.toContain('list');
+      expect((other.inputSchema as any).properties).not.toHaveProperty('list');
+      const refused = await other.execute({ action: 'list' }, ctxFor());
+      expect(refused.isError).toBe(true);
+      expect(JSON.parse(refused.content)).toMatchObject({ code: 'invalid_action' });
+    }
+  });
 });

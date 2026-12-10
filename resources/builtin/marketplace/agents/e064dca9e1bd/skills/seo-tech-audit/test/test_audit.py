@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
-from audit import audit, _norm_url  # noqa: E402
+from audit import audit, _norm_alternate_url, _norm_url  # noqa: E402
 
 
 def crawl(page, site=None):
@@ -278,6 +278,171 @@ class LocalFileEvidenceTest(unittest.TestCase):
         self.assertEqual(http["dimension_scores"]["security"], 75)
         self.assertIn("not_https", {f["id"] for f in http["findings"]})
         self.assertEqual(http["not_assessed"], [])
+
+
+class RedirectTest(unittest.TestCase):
+    def _ids(self, chain, final="https://x.com/"):
+        return {f["id"] for f in audit(crawl({**GOOD_PAGE, "final_url": final, "redirect_chain": chain}))["findings"]}
+
+    def test_one_permanent_hop_is_clean(self):
+        ids = self._ids([{"url": "http://x.com/", "status": 301, "location": "https://x.com/"}])
+        self.assertFalse(ids & {"redirect_chain", "redirect_https_downgrade", "redirect_temporary"})
+
+    def test_two_hops_form_a_chain(self):
+        ids = self._ids([{"url": "https://x.com/", "status": 301, "location": "/index.html"},
+                         {"url": "https://x.com/index.html", "status": 301, "location": "https://y.com/"}], "https://y.com/")
+        self.assertIn("redirect_chain", ids)
+        self.assertNotIn("redirect_https_downgrade", ids)
+
+    def test_https_to_http_hop_is_a_downgrade(self):
+        ids = self._ids([{"url": "https://x.com/", "status": 301, "location": "http://y.com/"}], "http://y.com/")
+        self.assertIn("redirect_https_downgrade", ids)
+        # Upgrading, or a relative location on https, is not a downgrade.
+        self.assertNotIn("redirect_https_downgrade", self._ids([{"url": "http://x.com/", "status": 301, "location": "https://x.com/"}]))
+        self.assertNotIn("redirect_https_downgrade", self._ids([{"url": "https://x.com/a", "status": 301, "location": "/"}]))
+
+    def test_temporary_hop_flagged_permanent_not(self):
+        self.assertIn("redirect_temporary", self._ids([{"url": "https://x.com/a", "status": 302, "location": "/"}]))
+        self.assertIn("redirect_temporary", self._ids([{"url": "https://x.com/a", "status": 307, "location": "/"}]))
+        self.assertNotIn("redirect_temporary", self._ids([{"url": "https://x.com/a", "status": 308, "location": "/"}]))
+
+    def test_unmeasured_chain_is_not_judged(self):
+        ids = {f["id"] for f in audit(crawl({**GOOD_PAGE, "redirect_chain": None}))["findings"]}
+        self.assertFalse(ids & {"redirect_chain", "redirect_https_downgrade", "redirect_temporary"})
+
+
+class DescriptionRepeatsTitleTest(unittest.TestCase):
+    def _ids(self, title, desc):
+        return {f["id"] for f in audit(crawl({**GOOD_PAGE, "title": title, "title_length": len(title), "meta_description": desc}))["findings"]}
+
+    def test_equal_or_contained_description_flagged(self):
+        title = "联想_lenovo笔记本电脑_平板电脑_手机_台式机_服务器_外设数码_联想官网A"
+        self.assertIn("meta_desc_repeats_title", self._ids(title, "联想_lenovo笔记本电脑_平板电脑_手机_台式机_服务器_外设数码_联想官网"))
+        self.assertIn("meta_desc_repeats_title", self._ids("Acme Widgets — Home", "acme widgets home"))
+
+    def test_distinct_or_short_description_not_flagged(self):
+        self.assertNotIn("meta_desc_repeats_title", self._ids("Acme Widgets — Home",
+                         "Acme makes steel widgets for factories and ships them worldwide within two days."))
+        # Too short to judge as a repeat.
+        self.assertNotIn("meta_desc_repeats_title", self._ids("Acme", "Acme"))
+
+
+class HreflangTest(unittest.TestCase):
+    def test_alternate_query_normalization_does_not_change_canonical_identity(self):
+        url = "https://x.com/?utm_source=a&lang=ja"
+        self.assertEqual(_norm_url(url), url)
+        self.assertEqual(_norm_alternate_url(url), "https://x.com/?lang=ja")
+        self.assertEqual(_norm_alternate_url("https://x.com/?utm_source=a"), "https://x.com/")
+
+    def _ids(self, tags, final="https://x.com/jp/"):
+        return {f["id"] for f in audit(crawl({**GOOD_PAGE, "final_url": final, "canonical": final, "hreflang_tags": tags}))["findings"]}
+
+    def test_set_without_this_page_flagged(self):
+        self.assertIn("hreflang_no_self", self._ids([{"hreflang": "en", "href": "https://x.com/"},
+                                                      {"hreflang": "ja", "href": "https://x.com/ja/"}]))
+
+    def test_set_with_this_page_absolute_or_relative_is_clean(self):
+        self.assertNotIn("hreflang_no_self", self._ids([{"hreflang": "en", "href": "https://x.com/"},
+                                                         {"hreflang": "ja", "href": "https://x.com/jp"}]))
+        self.assertNotIn("hreflang_no_self", self._ids([{"hreflang": "ja", "href": "/jp/"}]))
+        self.assertNotIn("hreflang_no_self", self._ids([]))
+
+    # Query-routed locales (orkas.ai/?lang=es) share one path across every
+    # language; a path-only comparison found every page in every set.
+    QUERY_SET = [{"hreflang": "en", "href": "https://x.com/"},
+                 {"hreflang": "es", "href": "https://x.com/?lang=es"},
+                 {"hreflang": "x-default", "href": "https://x.com/"}]
+
+    def _findings(self, tags, final, lang):
+        page = {**GOOD_PAGE, "final_url": final, "canonical": final, "lang": lang, "hreflang_tags": tags}
+        return {f["id"]: f for f in audit(crawl(page))["findings"]}
+
+    def test_query_routed_locale_is_compared_with_its_query(self):
+        self.assertNotIn("hreflang_no_self", self._findings(self.QUERY_SET, "https://x.com/?lang=es", "es"))
+        self.assertIn("hreflang_no_self", self._findings(self.QUERY_SET, "https://x.com/?lang=fr", "fr"))
+        # Tracking parameters on the crawled URL do not make the page a stranger.
+        self.assertNotIn("hreflang_no_self",
+                         self._findings(self.QUERY_SET, "https://x.com/?utm_source=a&lang=es", "es"))
+
+    def test_unsupported_page_locale_is_not_told_to_list_itself(self):
+        # 2026-12-08: the es-419 page of a site that had deliberately dropped the
+        # unsupported es-419 value was told to add itself back to the set.
+        found = self._findings(self.QUERY_SET, "https://x.com/?lang=es-419", "es-419")
+        self.assertNotIn("hreflang_no_self", found)
+        rec = found["hreflang_unsupported_page_locale"]["recommendation"]
+        self.assertIn("es-MX", rec)
+        self.assertIn("Do not add the unsupported code back", rec)
+        self.assertNotIn("List this exact URL in its own hreflang set", rec)
+
+    def test_supported_page_locale_still_needs_a_self_reference(self):
+        found = self._findings(self.QUERY_SET, "https://x.com/?lang=pt", "pt-BR")
+        self.assertIn("hreflang_no_self", found)
+        self.assertNotIn("hreflang_unsupported_page_locale", found)
+
+    def test_unsupported_values_flagged_supported_ones_clean(self):
+        def ids(codes):
+            tags = [{"hreflang": code, "href": "https://x.com/jp/"} for code in codes]
+            return self._ids(tags)
+        for code in ("es-419", "en-UK", "en_US", "fil", "es-EU", "en-USA"):
+            self.assertIn("hreflang_invalid_code", ids([code]), code)
+        self.assertNotIn("hreflang_invalid_code",
+                         ids(["en", "en-GB", "pt-BR", "zh-Hant", "zh-Hans-US", "ES-mx", "x-default"]))
+
+    def test_invalid_code_evidence_names_the_replacement(self):
+        tags = [{"hreflang": "en-UK", "href": "https://x.com/jp/"}, {"hreflang": "es-419", "href": "https://x.com/jp/"}]
+        page = {**GOOD_PAGE, "final_url": "https://x.com/jp/", "canonical": "https://x.com/jp/", "hreflang_tags": tags}
+        finding = next(f for f in audit(crawl(page))["findings"] if f["id"] == "hreflang_invalid_code")
+        self.assertIn("use GB", finding["evidence"])
+        self.assertIn("es-419", finding["evidence"])
+
+
+class RobotsTest(unittest.TestCase):
+    def _result(self, robots, final="https://x.com/"):
+        return audit(crawl({**GOOD_PAGE, "final_url": final}, site={"origin": "https://x.com", "robots": robots}))
+
+    def _ids(self, robots, final="https://x.com/"):
+        return {f["id"] for f in self._result(robots, final)["findings"]}
+
+    def test_status_classes(self):
+        self.assertIn("robots_unreachable", self._ids({"status": 503, "exists": False, "sitemaps": [], "text": ""}))
+        self.assertIn("robots_unreachable", self._ids({"status": 429, "exists": False, "sitemaps": [], "text": ""}))
+        client = self._ids({"status": 418, "exists": False, "sitemaps": [], "text": ""})
+        self.assertIn("robots_client_error", client)
+        self.assertNotIn("robots_missing", client)
+        missing = self._ids({"status": 404, "exists": False, "sitemaps": [], "text": ""})
+        self.assertIn("robots_missing", missing)
+        self.assertNotIn("robots_client_error", missing)
+
+    def test_fetch_failure_is_not_assessed(self):
+        result = self._result({"status": None, "error": "timed out", "exists": False, "sitemaps": [], "text": ""})
+        ids = {f["id"] for f in result["findings"]}
+        self.assertFalse(ids & {"robots_missing", "robots_unreachable", "robots_client_error"})
+        self.assertIn({"dimension": "crawlability", "check": "robots", "reason": "robots.txt could not be fetched"}, result["not_assessed"])
+        self.assertIsNone(result["dimension_scores"]["crawlability"])
+
+    def _rules(self, text, final="https://x.com/"):
+        return self._ids({"status": 200, "exists": True, "sitemaps": ["https://x.com/s.xml"], "text": text}, final)
+
+    def test_disallow_all_blocks_the_page(self):
+        self.assertIn("robots_blocks_page", self._rules("User-agent: *\nDisallow: /\n"))
+        # Stacked user agents share the group.
+        self.assertIn("robots_blocks_page", self._rules("User-agent: foo\nUser-agent: *\nDisallow: /\n"))
+        self.assertIn("robots_blocks_page", self._rules("User-agent: *\nDisallow: /*?\n", "https://x.com/?a=1"))
+
+    def test_rules_that_leave_the_page_open(self):
+        self.assertNotIn("robots_blocks_page", self._rules("User-agent: *\nDisallow: /private\n"))
+        self.assertNotIn("robots_blocks_page", self._rules("User-agent: *\nDisallow:\n"))
+        # The longer allow wins over the shorter disallow.
+        self.assertNotIn("robots_blocks_page", self._rules("User-agent: *\nDisallow: /\nAllow: /$\n"))
+        # AI-crawler groups are geo-score's concern, not a search-crawler block.
+        self.assertNotIn("robots_blocks_page", self._rules("User-agent: GPTBot\nDisallow: /\n"))
+
+    def test_a_crawler_with_its_own_group_ignores_star(self):
+        result = self._result({"status": 200, "exists": True, "sitemaps": ["https://x.com/s.xml"],
+                               "text": "User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nAllow: /\n"})
+        finding = next(f for f in result["findings"] if f["id"] == "robots_blocks_page")
+        self.assertIn("Bingbot", finding["evidence"])
+        self.assertNotIn("Googlebot", finding["evidence"])
 
 
 if __name__ == "__main__":

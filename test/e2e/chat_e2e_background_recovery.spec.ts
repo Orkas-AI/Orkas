@@ -65,6 +65,82 @@ test('shows an unconfirmed composer send inline without sending it again', async
   await page.screenshot({ path: testInfo.outputPath('chat-send-unconfirmed-en-narrow.png') });
 });
 
+test('routes unchanged queued text to the Commander after the user changes its recipient', async ({ modelOrkas }) => {
+  test.setTimeout(90_000);
+  const page = modelOrkas.page!;
+  const name = 'QueueReceiptAgent';
+  const { agent } = await modelOrkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+    name, description: 'Agent for testing queued sends.', category: 'general',
+  });
+  const agentChoice = page.locator(`#agent-picker [data-kind="agent"][data-id="${agent.agent_id}"]`);
+  modelOrkas.setModelMode('controlled-slow');
+  try {
+    await page.locator('#new-chat-btn').click();
+    await page.evaluate(async () => {
+      const app = window as any;
+      await app.loadRendererFeature('agents');
+      await app.loadAgents(true);
+    });
+    await page.locator('#new-chat-recipient-chip').click();
+    await agentChoice.click();
+    await page.keyboard.press('Escape');
+    const newInput = page.locator('#new-chat-input');
+    await newInput.fill(`${await composerText(newInput)}Review the original task.`);
+    await page.locator('#new-chat-send-btn').click();
+    await expect.poll(() => modelOrkas.modelRequests.length, { timeout: 30_000 }).toBe(1);
+    const cid = await page.evaluate<string>('currentCid');
+    await expect(page.locator('#chat-recipient-name')).toHaveText(name);
+
+    // Admit the real queue item through IPC and hide only its receipt.
+    await page.evaluate(cid => {
+      const app = window as any;
+      const fetch = app.apiFetch;
+      app.apiFetch = async (url: string, options: unknown) => {
+        if (url !== `/api/conversations/${cid}/send`) return fetch(url, options);
+        app.apiFetch = fetch;
+        const response = await fetch(url, options);
+        const result = await response.json();
+        if (!result.ok) throw new Error('Expected the original queue item to be admitted');
+        return new Response(JSON.stringify({ ok: false, send_receipt: 'unconfirmed' }));
+      };
+    }, cid);
+    const input = page.locator('#chat-input');
+    const followup = 'Check the updated figures.';
+    await input.fill(followup);
+    await input.press('Enter');
+    await expect(page.locator('#chat-task-board-list .chat-queue-item', { hasText: followup })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any)._chatAttachIsSending((window as any).currentCid))).toBe(false);
+    expect(await composerText(input)).toBe(followup);
+
+    await page.locator('#chat-recipient-chip').click();
+    await agentChoice.click();
+    await page.keyboard.press('Escape');
+    await expect.poll(() => page.evaluate(() => (window as any).getChatRecipient('conversation').kind)).toBe('commander');
+    expect(await composerText(input)).toBe(followup);
+    await input.press('Enter');
+    await expect(input).toHaveText('');
+
+    modelOrkas.setModelMode('success');
+    modelOrkas.releaseControlledModelChunk();
+    modelOrkas.finishControlledModelStream();
+    type UserMessage = { from: string; to: string[]; text: string; client_msg_id?: string };
+    const followups = async () => {
+      const { history } = await modelOrkas.invoke<{ history: UserMessage[] }>('conversations.history', { cid });
+      return history.filter(row => row.from === 'user' && row.text.includes(followup));
+    };
+    await expect.poll(async () => (await followups()).flatMap(row => row.to).sort(), { timeout: 15_000 })
+      .toEqual([agent.agent_id, 'commander'].sort());
+    const submissions = (await followups()).map(row => row.client_msg_id);
+    expect(submissions.every(Boolean)).toBe(true);
+    expect(new Set(submissions).size).toBe(2);
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    expect(modelOrkas.modelRequests).toHaveLength(3);
+  } finally {
+    modelOrkas.releaseControlledModelChunk();
+    modelOrkas.finishControlledModelStream();
+  }
+});
+
 test('clears the sidebar after host settlement while the reply stream is still open', async ({ modelOrkas }, testInfo) => {
   const page = modelOrkas.page!;
   modelOrkas.setModelMode('controlled-slow');

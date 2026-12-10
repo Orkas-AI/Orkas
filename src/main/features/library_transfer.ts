@@ -127,12 +127,13 @@ async function copyInto(
   destination: LibraryRef,
   sourceAbs: string,
   targetRel: string,
+  numberConflicts: boolean,
   onCopied?: (absolutePath: string) => void,
-): Promise<{ ok: true; fileCount: number; bytes: number } | { ok: false; error: string }> {
+): Promise<{ ok: true; destination: string; fileCount: number; bytes: number } | { ok: false; error: string }> {
   if (destination.scope === 'global') {
-    const copied = contexts.copyContextEntryFromPath(sourceAbs, targetRel, userId, onCopied);
+    const copied = contexts.copyContextEntryFromPath(sourceAbs, targetRel, userId, onCopied, numberConflicts);
     if (copied.ok === false) return { ok: false, error: copied.error };
-    return { ok: true, fileCount: copied.fileCount, bytes: copied.bytes };
+    return { ok: true, destination: copied.path, fileCount: copied.fileCount, bytes: copied.bytes };
   }
   const copied = await projectFiles.copyProjectEntryFromPath(
     userId,
@@ -140,9 +141,10 @@ async function copyInto(
     sourceAbs,
     targetRel,
     onCopied,
+    numberConflicts,
   );
   if (copied.ok === false) return { ok: false, error: copied.error };
-  return { ok: true, fileCount: copied.fileCount, bytes: copied.bytes };
+  return { ok: true, destination: copied.name, fileCount: copied.fileCount, bytes: copied.bytes };
 }
 
 async function deleteFrom(
@@ -157,9 +159,15 @@ async function moveWithin(
   ref: LibraryRef,
   sourceRel: string,
   targetRel: string,
-): Promise<{ ok: boolean; error?: string }> {
-  if (ref.scope === 'global') return contexts.renameContextEntry(sourceRel, targetRel, userId);
-  return projectFiles.renameProjectFile(userId, ref.projectId!, sourceRel, targetRel);
+): Promise<{ ok: true; destination: string } | { ok: false; error: string }> {
+  if (ref.scope === 'global') {
+    const moved = contexts.renameContextEntry(sourceRel, targetRel, userId, true);
+    if (moved.ok === false) return moved;
+    return { ok: true, destination: moved.dst };
+  }
+  const moved = await projectFiles.renameProjectFile(userId, ref.projectId!, sourceRel, targetRel, true);
+  if (moved.ok === false) return moved;
+  return { ok: true, destination: moved.name };
 }
 
 function normalizeError(error: string | undefined): string {
@@ -205,7 +213,7 @@ export async function transferLibraryEntries(
   for (const sourceRel of deduped.paths) {
     const base = path.posix.basename(sourceRel);
     const targetRel = targetDir ? `${targetDir}/${base}` : base;
-    const resultBase = { source: sourceRel, destination: targetRel };
+    let resultBase = { source: sourceRel, destination: targetRel };
     if (!isActiveAccount(userId)) {
       results.push({ ...resultBase, ok: false, error: 'account_changed' });
       continue;
@@ -217,8 +225,8 @@ export async function transferLibraryEntries(
 
     if (mode === 'move' && sameLibrary) {
       const moved = await moveWithin(userId, source, sourceRel, targetRel);
-      results.push(moved.ok
-        ? { ...resultBase, ok: true }
+      results.push(moved.ok === true
+        ? { ...resultBase, destination: moved.destination, ok: true }
         : { ...resultBase, ok: false, error: normalizeError(moved.error) });
       continue;
     }
@@ -242,7 +250,7 @@ export async function transferLibraryEntries(
       continue;
     }
     let destinationRevision: LocalEntryRevision | undefined;
-    const copied = await copyInto(userId, destination, resolved.absPath, targetRel,
+    const copied = await copyInto(userId, destination, resolved.absPath, targetRel, mode === 'move',
       mode === 'move' ? absolute => { destinationRevision = captureLocalEntryRevisionSync(absolute, revision); } : undefined);
     if (copied.ok === false) {
       const error = normalizeError(copied.error);
@@ -250,6 +258,7 @@ export async function transferLibraryEntries(
         ...(error === 'invalid_source_encoding' ? { message: t('errors.not_utf8') } : {}) });
       continue;
     }
+    resultBase = { ...resultBase, destination: copied.destination };
     if (mode === 'move') {
       const large = copied.bytes > SYNC_REVISION_BYTES || (revision?.entries.length ?? 0) > SYNC_REVISION_ENTRIES;
       const beforeRemove = (deletingSource: boolean): BeforeLocalEntryDelete => () => {
@@ -265,7 +274,7 @@ export async function transferLibraryEntries(
       if (!isActiveAccount(userId)) {
         let rollback: { ok: boolean; error?: string };
         try {
-          rollback = await deleteFrom(userId, destination, targetRel, beforeRemove(false));
+          rollback = await deleteFrom(userId, destination, copied.destination, beforeRemove(false));
         } catch {
           rollback = { ok: false, error: 'rollback_failed' };
         }
@@ -285,7 +294,7 @@ export async function transferLibraryEntries(
       if (!removed.ok) {
         let rollback: { ok: boolean; error?: string };
         try {
-          rollback = await deleteFrom(userId, destination, targetRel, beforeRemove(false));
+          rollback = await deleteFrom(userId, destination, copied.destination, beforeRemove(false));
         } catch {
           rollback = { ok: false, error: 'rollback_failed' };
         }

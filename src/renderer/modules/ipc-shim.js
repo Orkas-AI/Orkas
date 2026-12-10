@@ -22,6 +22,7 @@ let _ipcErrorSentCount = 0;
 //   - opts.stream: boolean (this call yields an SSE-style stream)
 //   - opts.wrapAsUpdates: wrap the whole body under `updates` key
 const _IPC_ROUTES = [
+  ['POST', '/api/region-questions', 'regionQuestions.call'],
   ['GET', '/api/desktop/startup', 'desktop.getStartup'],
   ['POST', '/api/desktop/startup', 'desktop.setStartup'],
   ['POST', '/api/desktop/startup/prompt/claim', 'desktop.claimStartupPrompt'],

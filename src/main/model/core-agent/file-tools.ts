@@ -42,15 +42,17 @@ import {
   getExtractedText,
   getCachedMeta,
   kindOf,
+  NON_TEXT_FILE_EXTENSIONS,
   NoTextError,
   resolveTextEncoding,
   TextEncodingMismatchError,
   UnsupportedFileKindError,
+  type FileMeta,
 } from '../../features/file_indexer';
 import { userMarketplaceSkillsDir, userSkillsDir } from '../../paths';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
-import { getWorkspacePath } from '../../features/user_workspace';
-import { isPathAllowed } from '../../util/path-sandbox';
+import { getWorkspacePath, workspaceAccessError } from '../../features/user_workspace';
+import { isPathAllowed, resolveSandboxRoot } from '../../util/path-sandbox';
 import { localAccessAllowsOutsideWorkspace, localAccessRequiresSensitiveApproval } from '../../features/permissions';
 import { locationOnlyRead, sensitivePathReasons } from '../../features/local_access_policy';
 import { requestBashDecision } from './bash-permissions';
@@ -60,7 +62,7 @@ import { isSkillEnabled } from '../../features/component_enabled';
 import { recordRead } from './read-tracker';
 import { issueFileRevision } from './file-revision';
 import { formatSearchFileResults, type SearchFileHit } from './search-file-result';
-import { formatGrepFileResults, type GrepHit } from './grep-file-result';
+import { formatGrepFileResults, formatGrepSnippet, type GrepHit } from './grep-file-result';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
 import {
   estimateToolResultTokens,
@@ -75,8 +77,10 @@ import {
   fallbackDirectoryExcluded,
   fallbackFileExcluded,
   grepRepository,
+  collectRepositoryGlobPaths,
   visitRepositoryFiles,
   createRepositorySearchBudget,
+  createRepositoryRegexMatcher,
   readIgnoreScope,
   createDirectoryIgnoreMatcher,
   type IgnoreScope,
@@ -91,6 +95,10 @@ const MAX_EXTRACT_FILES = 2000;
 
 /** Max results returned by search_files per call. */
 const MAX_SEARCH_RESULTS = 200;
+// Filename search counts matches beyond its top-K display. Bound the extra
+// identity memory required only by overlapping roots (approximate JS storage,
+// not the native walk's independent time budget).
+const MAX_SEARCH_PATH_TRACKING_BYTES = 24 * 1024 * 1024;
 
 /** Max matches returned by grep_files per call. */
 const MAX_GREP_MATCHES = 200;
@@ -299,6 +307,16 @@ export function isPortableSkillDocumentPath(absPath: string): boolean {
   }
 }
 
+function pdfExtractionAttributes(meta: FileMeta | null): string[] {
+  const attrs = meta?.extractionEmpty ? ['extraction="empty_pages"'] : [];
+  const coverage = meta?.pdfPagesWithoutText;
+  if (coverage) {
+    attrs.push(`no_text_pages="${coverage.ranges}"`, 'visual_tool="pdf_render"');
+    if (coverage.truncated) attrs.push('no_text_pages_truncated="true"');
+  }
+  return attrs;
+}
+
 /** Prefix each line with its 1-based absolute line number + tab (compact
  *  `cat -n` style; no padding, to keep it token-cheap). `startLine` is the
  *  number of the slice's first line, so a mid-file slice still shows true line
@@ -353,14 +371,13 @@ function permissionWaitProgress(ctx: ToolContext | undefined, operation: string)
 
 function guardPath(opts: FileToolsOpts, abs: string): string | null {
   const roots = allowedRoots(opts);
-  if (roots.length && isPathAllowed(abs, roots)) return null;
-  if (!localAccessAllowsOutsideWorkspace()) {
+  if (!(roots.length && isPathAllowed(abs, roots)) && !localAccessAllowsOutsideWorkspace()) {
     return errText(
       'E_PATH_OUT_OF_SCOPE',
       `path is outside the current workspace/attachment scope and the current access mode only allows workspace files: ${abs}.`,
     );
   }
-  return null;
+  return workspaceAccessError(opts.userId, opts.projectId, opts.cid, abs);
 }
 
 async function gateSensitivePathAccess(
@@ -382,6 +399,7 @@ async function gateSensitivePathAccess(
     command: '',
     operation,
     subject: abs,
+    taskTarget: resolveSandboxRoot(abs),
     reasons,
     ...(folderRead ? { folderRead } : {}),
     onWaiting: permissionWaitProgress(ctx, operation),
@@ -431,6 +449,22 @@ function guardDisabledSkillAccess(opts: FileToolsOpts, abs: string): string | nu
   );
 }
 
+function isPersistedToolResultPath(opts: FileToolsOpts, abs: string): boolean {
+  return !!opts.toolResultsRoot && isInsideRoot(opts.toolResultsRoot, abs);
+}
+
+/** Non-interactive eligibility for the existing generic read-tool hint.
+ * Reuse the actual read scope and deterministic exclusions, without requesting
+ * sensitive-path approval or promising that a later file access will succeed. */
+export function canRecommendGenericFileRead(opts: FileToolsOpts, abs: string): boolean {
+  try {
+    return !guardPath(opts, abs) && !guardDisabledSkillAccess(opts, abs) && !isPersistedToolResultPath(opts, abs);
+  } catch (err) {
+    log.warn('generic file-read hint scope unavailable', { user_id: maskId(opts.userId), error: logErrorRef(err) });
+    return false;
+  }
+}
+
 /** Build the host-owned reader for run_program(path). It intentionally reuses
  * the exact file-tool scope, sensitive-path, disabled-Skill, and persisted
  * result guards instead of letting the isolated runtime read the filesystem. */
@@ -449,7 +483,7 @@ export function createProgramSourceLoader(opts: FileToolsOpts): ProgramSourceLoa
     if (disabledSkillError) {
       return { status: 'denied', code: 'E_PROGRAM_SOURCE_DENIED', reason: disabledSkillError };
     }
-    if (opts.toolResultsRoot && isInsideRoot(opts.toolResultsRoot, abs)) {
+    if (isPersistedToolResultPath(opts, abs)) {
       return {
         status: 'denied',
         code: 'E_PROGRAM_SOURCE_DENIED',
@@ -679,7 +713,7 @@ function createReadFileTool(
         log.warn('read_files disabled skill reject', { user_id: maskId(opts.userId), path: logPathRef(abs) });
         return { content: disabledSkillErr, isError: true };
       }
-      if (opts.toolResultsRoot && isInsideRoot(opts.toolResultsRoot, abs)) {
+      if (isPersistedToolResultPath(opts, abs)) {
         return {
           content: errText(
             'E_TOOL_RESULT_REF_REQUIRED',
@@ -697,28 +731,18 @@ function createReadFileTool(
           : '';
         const detail = `${displayPath}: ${displayErrorMessage(err, abs, displayPath)}`;
         if (osCode === 'ENOENT' || osCode === 'ENOTDIR') {
-          const siblings = osCode === 'ENOENT' ? findUniquifySiblings(abs) : [];
           log.warn('read_files not found', {
             user_id: maskId(opts.userId),
             path: logPathRef(abs),
             os_code: osCode,
-            sibling_count: siblings.length,
             error: logErrorRef(err),
           });
-          let content = errText('E_NOT_FOUND', detail);
-          content +=
-            '\n\n<missing-file-recovery>\n'
-            + 'Do not infer this file\'s contents. If the user supplied this exact path, ask for the correct accessible path or an attachment. '
+          const content = errText('E_NOT_FOUND', detail)
+            + '\n\n<missing-file-recovery>\n'
+            + 'Do not infer this file\'s contents. For your own earlier write, use its confirmed saved path from the successful tool result. '
+            + 'If the user supplied this exact path, ask for the correct accessible path or an attachment. '
             + 'If you inferred the path, use search_files to locate the source before asking the user.\n'
             + '</missing-file-recovery>';
-          if (siblings.length) {
-            content +=
-              '\n\n<file-renamed-earlier>\n'
-              + 'This name was uniquified earlier in this conversation. Existing variants in the same directory:\n'
-              + siblings.map((b) => `  - ${b}`).join('\n')
-              + '\nUse one of those paths instead — the original requested name was never written.\n'
-              + '</file-renamed-earlier>';
-          }
           return { content, isError: true };
         }
         if (osCode === 'EACCES' || osCode === 'EPERM') {
@@ -756,7 +780,7 @@ function createReadFileTool(
             return {
               content: errText(
                 'E_RAW_TEXT_UNSUPPORTED',
-                `${displayPath}: raw_text supports UTF-8 text files only; use ordinary read_files for kind=${kind}.`,
+                `${displayPath}: raw_text supports plain-text files only (kind=${kind}). For PDF and Office documents, omit raw_text.`,
               ),
               isError: true,
             };
@@ -802,10 +826,14 @@ function createReadFileTool(
             };
           }
           const sourceHash = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+          const revision = input.includeRevision === true
+            ? issueFileRevision(ctx, abs, bytes.length, sourceHash)
+            : undefined;
           recordRead(ctx, abs, undefined, sourceHash);
           return {
             content: JSON.stringify({
               path: displayPath,
+              ...(revision ? { revision } : {}),
               content,
               total_chars: content.length,
               file_hash: sourceHash,
@@ -826,14 +854,16 @@ function createReadFileTool(
             ? null
             : kind === 'text'
               ? await statFile(opts.userId, abs)
-              : await withReadFilesExtractionSlot(() => statFile(opts.userId, abs));
+              : await withReadFilesExtractionSlot(ctx.signal, () => statFile(opts.userId, abs, {
+                includePdfTextCoverage: kind === 'pdf',
+              }));
           const sourceBytes = meta?.bytes ?? sourceStat.size;
           const attrs = [
             `path="${displayPath}"`,
             `kind="${kind}"`,
             `bytes="${sourceBytes}"`,
             ...(meta?.totalChars !== undefined ? [`total_chars="${meta.totalChars}"`] : []),
-            ...(meta?.extractionEmpty ? ['extraction="empty_pages"'] : []),
+            ...pdfExtractionAttributes(meta),
           ];
           log.info('read_files metadata loaded', {
             user_id: maskId(opts.userId),
@@ -864,6 +894,11 @@ function createReadFileTool(
           };
         }
 
+        const supportsTextPage = kind !== 'audio' && kind !== 'video' && kind !== 'legacy_office';
+        if (supportsTextPage && sourceStat.isFile()
+            && readFilesInlineTokenBudget(ctx, portableSkillDocument) === 0) {
+          return readFilesBudgetError(input.multiFileBatch === true);
+        }
         const appliesDefaultCharLimit = !hasLineRange
           && address.charStart === undefined
           && address.charEnd === undefined
@@ -873,7 +908,7 @@ function createReadFileTool(
         // same tool call. This removes the model-visible stat/read handshake
         // while retaining file_indexer's cache and extraction implementation.
         if (kind !== 'text') {
-          await withReadFilesExtractionSlot(() => statFile(opts.userId, abs));
+          await withReadFilesExtractionSlot(ctx.signal, () => statFile(opts.userId, abs));
         }
         const result = await readRange(opts.userId, abs, {
           // The shared estimator charges at least one token per four UTF-16
@@ -930,8 +965,11 @@ function createReadFileTool(
           executionReadPrelude,
           result.notUtf8 ? READ_NOT_UTF8_RECOVERY : '',
         ].filter(Boolean).join('\n\n');
+        const extractionAttrs = pdfExtractionAttributes(result.meta);
         const renderPage = (body: string, includePrelude = true) => {
           const ce = cs + body.length;
+          const requestComplete = ce === requestedPageEnd;
+          const readStatus = requestComplete ? 'complete' : body.length === 0 ? 'unread' : 'partial';
           // Resume a clipped Skill request within the same requested range;
           // its next result will be bounded by the then-current allowance.
           const nextEnd = portableSkillDocument && ce < requestedPageEnd
@@ -945,7 +983,8 @@ function createReadFileTool(
             `total_chars="${total}"`,
             `covered="${cs}-${ce}"`,
             `lines="${result.startLine}-${lastLine}"`,
-            `request_complete="${ce === requestedPageEnd}"`,
+            `request_complete="${requestComplete}"`,
+            `read_status="${readStatus}"`,
             ...(ce < requestedPageEnd
               ? [`remaining_request_range="char:${ce}-${requestedPageEnd}"`]
               : []),
@@ -956,7 +995,7 @@ function createReadFileTool(
             ...(result.sourceHash ? [`file_hash="${result.sourceHash}"`] : []),
             ...(revision ? [`revision="${revision}"`] : []),
             ...(result.encoding ? [`encoding="${result.encoding}"`] : []),
-            ...(result.meta.extractionEmpty ? ['extraction="empty_pages"'] : []),
+            ...extractionAttrs,
           ];
           const header = `<file ${attrs.join(' ')}>`;
           const fileBlock = `${header}\n${numberedContent}\n</file>`;
@@ -1026,6 +1065,16 @@ function createReadFileTool(
                 ...(result.sourceHash ? { hash: result.sourceHash } : {}),
                 charRange: [cs, ce],
                 lineRange: [result.startLine, lastLine],
+                ...(!resolvedPath.skillRef && ce > cs ? {
+                  pagination: {
+                    sourceVersion: result.sourceVersion,
+                    displayPath,
+                    totalChars: total,
+                    requestedEnd: requestedPageEnd,
+                    pageChars: READ_FILES_DEFAULT_SLICE_CHARS,
+                    ...(result.encoding ? { encoding: result.encoding } : {}),
+                  },
+                } : {}),
               }],
             },
           };
@@ -1052,10 +1101,7 @@ function createReadFileTool(
                 && result.content.charCodeAt(low) >= 0xDC00 && result.content.charCodeAt(low) <= 0xDFFF) low--;
               if (low === 0) {
                 if (receiptTokens <= maxTokens) return minimum;
-                return {
-                  content: errText('E_READ_BUDGET', 'Insufficient inline space for a file receipt. Retry in a later call or read fewer files.'),
-                  isError: true,
-                };
+                return readFilesBudgetError(input.multiFileBatch === true);
               }
               const body = result.content.slice(0, low);
               return finishPage(body, renderPage(body));
@@ -1063,6 +1109,7 @@ function createReadFileTool(
           },
         };
       } catch (err) {
+        ctx.signal?.throwIfAborted();
         if (err instanceof TextEncodingMismatchError) {
           log.info('read_files encoding rejected', { user_id: maskId(opts.userId), path: logPathRef(abs), encoding: err.encoding });
           return textEncodingMismatch(displayPath, err.encoding);
@@ -1093,21 +1140,49 @@ const READ_FILES_MAX_ITEMS = 12;
 const READ_FILES_DEFAULT_SLICE_CHARS = 24_000;
 const READ_FILES_EXTRACT_CONCURRENCY = 2;
 let readFilesActiveExtractions = 0;
-const readFilesExtractionWaiters: Array<() => void> = [];
+const readFilesExtractionWaiters = new Set<() => void>();
 
-async function withReadFilesExtractionSlot<T>(work: () => Promise<T>): Promise<T> {
+async function withReadFilesExtractionSlot<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
   if (readFilesActiveExtractions >= READ_FILES_EXTRACT_CONCURRENCY) {
-    await new Promise<void>((resolve) => readFilesExtractionWaiters.push(resolve));
+    await new Promise<void>((resolve, reject) => {
+      const admit = () => {
+        signal?.removeEventListener('abort', cancel);
+        resolve();
+      };
+      const cancel = () => {
+        readFilesExtractionWaiters.delete(admit);
+        reject(signal?.reason);
+      };
+      readFilesExtractionWaiters.add(admit);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
   } else {
     readFilesActiveExtractions++;
   }
   try {
-    return await work();
+    signal?.throwIfAborted();
+    const result = await work();
+    signal?.throwIfAborted();
+    return result;
   } finally {
-    const next = readFilesExtractionWaiters.shift();
-    if (next) next();
-    else readFilesActiveExtractions--;
+    const next = readFilesExtractionWaiters.values().next().value;
+    if (next) {
+      readFilesExtractionWaiters.delete(next);
+      next();
+    } else {
+      readFilesActiveExtractions--;
+    }
   }
+}
+
+function readFilesBudgetError(multiFileBatch: boolean): ToolResult {
+  return {
+    content: errText('E_READ_BUDGET', multiFileBatch
+      ? 'Insufficient inline space for a file receipt. Retry in a later call or read fewer files.'
+      : 'The file receipt does not fit in the remaining context. If it still does not fit after context preparation, use a model with a larger context window.'),
+    isError: true,
+  };
 }
 
 function readFilesInlineTokenBudget(ctx: ToolContext, verbatimDocument = false): number {
@@ -1135,7 +1210,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'read_files',
     executionMode: 'parallel',
     description:
-      'Read one or more visible files; use ranges to inspect structure or samples. PDF and Office files are prepared automatically. For text pages, request_complete means the requested/default page reached its end (clamped to EOF); remaining_request_range identifies budget-clipped content. has_more/next_range describe file pagination, not missing requested content. Use metadata_only for metadata; use raw_text when complete original text is needed.',
+      'Read one or more visible files; use ranges to inspect structure or samples. PDF and Office files are prepared automatically when raw_text is omitted. For text, read_status marks the requested page as unread, partial, or complete (clamped to EOF). Use remaining_request_range to finish an unread or partial page; has_more/next_range paginate the file. Use metadata_only for metadata.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1144,6 +1219,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
           type: 'array',
           minItems: 1,
           maxItems: READ_FILES_MAX_ITEMS,
+          description: `At most ${READ_FILES_MAX_ITEMS} files per call. Split larger input sets into separate batches.`,
           items: {
             type: 'object',
             additionalProperties: false,
@@ -1151,6 +1227,10 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
               path: { type: 'string', minLength: 1, description: 'Path relative to the working directory, a visible absolute path, or @skill/<read-ref>[/relative-path] for a Skill advertised in this run.' },
               range: taggedReadRangeSchema(),
               encoding: { type: 'string', minLength: 1, description: 'Decode a non-UTF-8 text file with this encoding label, such as gb18030, big5, shift_jis or utf-16le. Fails if the bytes are invalid for it.' },
+              include_revision: {
+                type: 'boolean',
+                description: 'With raw_text on a UTF-8 file, include its run-scoped revision for append_file.base_revision. Omit for read-only use.',
+              },
             },
             required: ['path'],
           },
@@ -1161,7 +1241,9 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         },
         raw_text: {
           type: 'boolean',
-          description: 'Return complete text as JSON {files:[{requested_path,ok,path,content,total_chars,...}|{requested_path,ok:false,error}]}. UTF-8 results include file_hash; decoded results include encoding instead. Cannot combine with ranges/metadata_only. Large direct results may be persisted.',
+          description: 'Plain text only. Full text as JSON files[] with requested_path, ok. '
+            + 'Success adds path, content, total_chars, file_hash (UTF-8, sha256:<64 lowercase hex>) or encoding (decoded). '
+            + 'Failure adds error. Omit range/metadata_only. May save large results.',
         },
       },
       required: ['paths'],
@@ -1219,7 +1301,11 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         if (encoding === null) {
           return invalid(`unknown encoding ${JSON.stringify(request.encoding)?.slice(0, 80)}. Use a label such as gb18030, big5, shift_jis or utf-16le.`);
         }
-        const item = { path: request.path, ...(encoding ? { encoding } : {}) };
+        const item = {
+          path: request.path,
+          ...(encoding ? { encoding } : {}),
+          ...(rawText && request.include_revision === true ? { includeRevision: true } : {}),
+        };
         const hasLineRange = address.lineStart !== undefined || address.lineEnd !== undefined;
         if (hasLineRange) {
           const lineStart = address.lineStart !== undefined && Number.isFinite(address.lineStart)
@@ -1321,6 +1407,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         itemErrors[index] ?? readFile.execute({
           ...request,
           metadataOnly: input.metadata_only === true,
+          multiFileBatch: normalized.length > 1,
         }, ctx)
       )));
       const hasSkill = prepared.some(result => !result.isError && result.verbatimDocument);
@@ -1336,16 +1423,24 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         result.textPage?.minimumTokens ?? estimateToolResultTokens(result.content)
       ));
       let reservedTokens = minimumTokens.reduce((sum, tokens) => sum + tokens, 0);
-      let remainingTokens = Math.max(0, inlineBudget - envelopeTokens);
+      let usedTokens = envelopeTokens;
+      let requiredTokens = 0;
       const ordinaryBudget = readFilesInlineTokenBudget(ctx);
       const results = prepared.map((result, index): ToolResult => {
         reservedTokens -= minimumTokens[index];
         const available = Math.min(
           result.verbatimDocument ? inlineBudget : ordinaryBudget,
-          Math.max(0, remainingTokens - reservedTokens),
+          Math.max(0, inlineBudget - usedTokens - reservedTokens),
         );
         const admitted = result.textPage ? result.textPage.render(available) : result;
-        remainingTokens = Math.max(0, remainingTokens - estimateToolResultTokens(admitted.content));
+        if (result.textPage && admitted.isError && minimumTokens[index] > available) {
+          const minimum = usedTokens + reservedTokens + minimumTokens[index];
+          if (minimum > inlineBudget && minimum <= inlineResultTokenBudget(ctx.state, hasSkill, false)
+            && minimumTokens[index] <= inlineResultTokenBudget(ctx.state, !!result.verbatimDocument, false)) {
+            requiredTokens = Math.max(requiredTokens, minimum);
+          }
+        }
+        usedTokens += estimateToolResultTokens(admitted.content);
         return admitted;
       });
       const images = results.flatMap((result) => result.images || []);
@@ -1367,6 +1462,9 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         ...(includesVerbatimDocument ? { verbatimDocument: true } : {}),
         observations: {
           ...readBatchFailure(results, inputFailure),
+          ...(requiredTokens > 0 && {
+            readResultCapacity: { minimumTokens: requiredTokens, availableTokens: inlineBudget },
+          }),
           fileReads: results.flatMap((result) => result.observations?.fileReads ?? []),
           fileReadBatch: fileReadBatchObservation(results.map((result) => ({
             ok: !result.isError,
@@ -1383,41 +1481,11 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
 function compileMatcher(query: string): (target: { abs: string; root: string }) => boolean {
   const q = query.trim();
   if (!q) return () => true;
-  // Path queries use the same root-relative rules as include/exclude globs.
-  // Bare queries retain their existing filename substring/glob behavior.
-  if (q.includes('/')) {
-    const [glob] = compileGrepGlobs(q);
-    return (target) => targetMatchesGrepGlob(target, glob);
+  if (/[/[*?{]/.test(q)) {
+    const glob = compileFileGlob(q);
+    if (glob.hasSlash || glob.hasMagic) return target => targetMatchesGrepGlob(target, glob);
   }
-  if (/[*?[]/.test(q)) {
-    const globSource = (part: string) => part.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-    const literalBrackets = (part: string) => globSource(part).replace(/[[\]]/g, '\\$&');
-    const lastClose = q.lastIndexOf(']');
-    let source = '';
-    let offset = 0;
-    let hasClass = false;
-    // Consume complete classes once. A malformed class is filename text and
-    // does not change any other class or wildcard in the query.
-    for (let open = q.indexOf('['); open >= 0 && open < lastClose; open = q.indexOf('[', offset)) {
-      const close = q.indexOf(']', open + 1);
-      const token = q.slice(open, close + 1);
-      source += literalBrackets(q.slice(offset, open));
-      const candidate = globSource(token);
-      try {
-        new RegExp(candidate);
-        source += candidate;
-        hasClass = true;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-        source += literalBrackets(token);
-      }
-      offset = close + 1;
-    }
-    if (hasClass || /[*?]/.test(q)) {
-      const matcher = new RegExp('^' + source + literalBrackets(q.slice(offset)) + '$', 'i');
-      return target => matcher.test(path.basename(target.abs));
-    }
-  }
+  // Plain names, including unclosed bracket and brace groups, are substrings.
   const lower = q.toLowerCase();
   return (target) => path.basename(target.abs).toLowerCase().includes(lower);
 }
@@ -1428,6 +1496,38 @@ function searchCompletion(reasons: Set<SearchIncompleteReason>): string {
   return reasons.size
     ? `complete=false reasons=${[...reasons].join(',')}. Results cover only the searched scope; narrow root or filters to continue.`
     : 'complete=true';
+}
+
+/** Keep the first root's attribution for identical paths. Nested roots
+ * cannot be collapsed: ignore rules and relative globs may select different
+ * files under each root. */
+function uniqueSearchRoots<T extends { root: string }>(roots: readonly T[]): T[] {
+  const seen = new Set<string>();
+  return roots.filter(({ root }) => {
+    const key = path.resolve(root);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function overlappingSearchRoots(roots: readonly { root: string }[]): Map<string, string[]> {
+  const overlaps = new Map<string, string[]>();
+  const add = (root: string, intersection: string) => {
+    const list = overlaps.get(root) || [];
+    if (!list.includes(intersection)) list.push(intersection);
+    overlaps.set(root, list);
+  };
+  for (let i = 0; i < roots.length; i++) {
+    for (let j = i + 1; j < roots.length; j++) {
+      const a = roots[i].root, b = roots[j].root;
+      const intersection = isInsideRoot(a, b) ? b : isInsideRoot(b, a) ? a : undefined;
+      if (intersection === undefined) continue;
+      add(a, intersection);
+      add(b, intersection);
+    }
+  }
+  return overlaps;
 }
 
 /** Privacy is checked before either backend. No backend may reopen a skipped root. */
@@ -1534,7 +1634,7 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Name substring or glob; patterns with / match root-relative paths. Omit to list everything.' },
-        root: { type: 'string', description: 'Optional file or directory relative to the working directory, visible absolute path, or @skill/<read-ref>[/relative-path]; searches all visible roots when omitted.' },
+        root: { type: 'string', description: 'Optional directory: relative to the working directory, a visible absolute directory, or @skill/<read-ref>[/directory]. Omit to search all visible roots.' },
         include_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional include globs matched against root-relative paths or basenames.' },
         exclude_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional exclude globs.' },
         include_ignored: { type: 'boolean', description: 'Include ignored files when explicitly needed; dependency/build directories remain bounded.' },
@@ -1545,7 +1645,7 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
       const query = String(input.query ?? '');
       const matcher = compileMatcher(query);
       const bareName = query.trim().toLowerCase();
-      const matchesName = bareName && !/[/\\*?\[]/.test(bareName)
+      const matchesName = bareName && !/[/\\*?\[{]/.test(bareName)
         ? (name: string) => name.toLowerCase().includes(bareName) : undefined;
       const roots = allowedRoots(opts);
       if (!roots.length) {
@@ -1586,16 +1686,14 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
           };
         }
         if (!st.isDirectory()) {
-          // Widening to the parent would read siblings this call never gated,
-          // so the refusal stands — but it names the two things the caller
-          // actually meant, because retrying the same shape was the common
-          // next move.
+          // A parent-directory search needs its own scope check.
           return {
             content: errText(
               'E_NOT_DIRECTORY',
               `${requestedRootDisplay}: not a directory. `
-              + `To find files near it, pass root="${path.dirname(requestedRootDisplay)}". `
-              + 'To search inside this one file, use grep_files with the same path as root, or read_file.',
+              + `To find nearby file names, use the parent directory as root (${path.dirname(requestedRootDisplay)}). `
+              + 'To search within this file, use grep_files with the same path as root. '
+              + 'To read it, use read_files with the path in paths[].path.',
             ),
             isError: true,
           };
@@ -1615,9 +1713,16 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
       const reasons = new Set<SearchIncompleteReason>();
       const backends = new Set<string>();
       const budget = createRepositorySearchBudget(ctx.signal);
+      const scanRoots = uniqueSearchRoots(rootKinds);
+      const overlapping = overlappingSearchRoots(scanRoots);
+      const matchedPaths = new Set<string>();
+      let trackedBytes = 0;
+      let trackingLimit = false;
       let total = 0;
       try {
-        for (const { root, source } of rootKinds) {
+        for (const { root, source } of scanRoots) {
+          const intersections = overlapping.get(root) || [];
+          const trackWholeRoot = intersections.includes(root);
           const stopReason = budget.reason();
           if (stopReason) { reasons.add(stopReason); break; }
           const scan = await visitFiles(root, async (abs) => {
@@ -1628,9 +1733,21 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
             if (!matcher(target)) return false;
             if (includeGlobs.length && !includeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
             if (excludeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
+            const trackPaths = trackWholeRoot || intersections.some(dir => isInsideRoot(dir, abs));
+            const key = trackPaths ? path.resolve(abs) : '';
+            if (trackPaths && matchedPaths.has(key)) return false;
             let st: fs.Stats;
             try { st = await fileSystemForPath(abs).promises.stat(abs); }
             catch { reasons.add('io_error'); return false; }
+            if (trackPaths) {
+              trackedBytes += key.length * 2 + 64;
+              if (trackedBytes > MAX_SEARCH_PATH_TRACKING_BYTES) {
+                trackingLimit = true;
+                reasons.add('result_limit');
+                return true;
+              }
+              matchedPaths.add(key);
+            }
             const hit: SearchFileHit = {
               root: requestedRootResolution?.skillRef ? requestedRootDisplay : root,
               path: requestedRootResolution?.skillRef ? displayDescendantPath(abs, requestedRoot, requestedRootDisplay) : abs,
@@ -1655,6 +1772,7 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
           backends.add(scan.backend);
           if (scan.skippedReason) reasons.add('protected_scope');
           if (scan.error) reasons.add('io_error');
+          if (trackingLimit) break;
           const reason = budget.reason();
           if (reason) { reasons.add(reason); break; }
         }
@@ -1680,15 +1798,54 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
 
 // ── grep_files ───────────────────────────────────────────────────────────
 
-/** Minimal glob → RegExp for grep_files scoping. `*` = a run of non-slash
- *  chars, `**` = any directories, `?` = one non-slash char. A glob WITHOUT
- *  `/` is matched against the basename at any depth (e.g. `*.ts`); a glob WITH
- *  `/` is matched against the path relative to its root (e.g. `src/**`). */
-function grepGlobToRegExp(glob: string): RegExp {
+type CompiledGrepGlob = { raw: string; hasSlash: boolean; hasMagic: boolean; matcher: RegExp };
+
+/** Compile a file filter once for name search or local content search. Patterns
+ * containing `/` match root-relative paths, and other patterns match basenames. */
+function compileFileGlob(glob: string): CompiledGrepGlob {
+  const groups: Array<{ prefix: string; alternatives: string[] }> = [];
   let re = '';
+  let hasMagic = false;
   for (let index = 0; index < glob.length; index++) {
     const char = glob[index];
+    if (char === '[') {
+      const negated = glob[index + 1] === '!' || glob[index + 1] === '^';
+      const start = index + (negated ? 2 : 1);
+      const end = glob.indexOf(']', start + (glob[start] === ']' ? 1 : 0));
+      if (end > start) {
+        const contents = glob.slice(start, end).replace(/[\\\[\]^]/g, '\\$&');
+        const source = `[${negated ? '^' : ''}${contents}]`;
+        try {
+          // Reject malformed ranges such as [z-a] without losing neighboring
+          // wildcards or treating the characters as regexp operators.
+          new RegExp(source);
+          re += `(?=[^/])${source}`;
+          hasMagic = true;
+          index = end;
+          continue;
+        } catch { /* keep a malformed class literal */ }
+      }
+    }
+    if (char === '{') {
+      groups.push({ prefix: re, alternatives: [] });
+      re = '';
+      continue;
+    }
+    const group = groups.at(-1);
+    if (char === ',' && group) {
+      group.alternatives.push(re);
+      re = '';
+      continue;
+    }
+    if (char === '}' && group) {
+      groups.pop();
+      const alternatives = [...group.alternatives, re].filter(Boolean);
+      re = group.prefix + (alternatives.length ? `(?:${alternatives.join('|')})` : '');
+      hasMagic = true;
+      continue;
+    }
     if (char === '*') {
+      hasMagic = true;
       if (glob[index + 1] === '*') {
         index++;
         if (glob[index + 1] === '/') {
@@ -1703,27 +1860,33 @@ function grepGlobToRegExp(glob: string): RegExp {
       continue;
     }
     if (char === '?') {
+      hasMagic = true;
       re += '[^/]';
       continue;
     }
     re += /[.+^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
   }
-  return new RegExp(`^${re}$`, 'i');
+  while (groups.length) {
+    const { prefix, alternatives } = groups.pop()!;
+    re = `${prefix}\\{${[...alternatives, re].join(',')}`;
+  }
+  return { raw: glob, hasSlash: glob.includes('/'), hasMagic, matcher: new RegExp(`^${re}$`, 'i') };
 }
 
-type CompiledGrepGlob = { raw: string; hasSlash: boolean; matcher: RegExp };
+function decodeGrepText(bytes: Buffer): string | null {
+  // Match ripgrep's BOM handling before checking for binary NUL bytes.
+  const bom = bytes.length >= 2 ? bytes.readUInt16BE(0) : 0;
+  if (bom === 0xFFFE) return new TextDecoder('utf-16le').decode(bytes);
+  if (bom === 0xFEFF) return new TextDecoder('utf-16be').decode(bytes);
+  return bytes.includes(0) ? null : new TextDecoder().decode(bytes);
+}
 
 function compileGrepGlobs(values: unknown): CompiledGrepGlob[] {
   const raw = Array.isArray(values) ? values : typeof values === 'string' ? [values] : [];
   return raw
     .filter((value): value is string => typeof value === 'string' && !!value.trim())
     .slice(0, 16)
-    .map((value) => value.trim())
-    .map((value) => ({
-      raw: value,
-      hasSlash: value.includes('/'),
-      matcher: grepGlobToRegExp(value),
-    }));
+    .map(value => compileFileGlob(value.trim()));
 }
 
 function targetMatchesGrepGlob(
@@ -1740,19 +1903,18 @@ function grepHitFromLines(
   target: { abs: string },
   lines: readonly string[],
   index: number,
-  matcher: RegExp,
+  columnIndex: number,
+  matchLength: number,
   contextLines: number,
   includeContent: boolean,
-): GrepHit | null {
-  const match = matcher.exec(lines[index]);
-  if (!match) return null;
+): GrepHit {
   const beforeStart = Math.max(0, index - contextLines);
   const afterEnd = Math.min(lines.length, index + contextLines + 1);
   return {
     path: target.abs,
     line: index + 1,
-    column: match.index + 1,
-    snippet: includeContent ? snippetFromLine(lines[index], match) : '',
+    column: columnIndex + 1,
+    snippet: includeContent ? formatGrepSnippet(lines[index], columnIndex, matchLength) : '',
     before: lines.slice(beforeStart, index).map((text, offset) => ({
       line: beforeStart + offset + 1,
       text: text.slice(0, 240),
@@ -1902,39 +2064,106 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
       }
 
       const includeIgnored = input.include_ignored === true;
+      // Positive ripgrep glob overrides can supersede both repository ignores
+      // and built-in exclusions. Intersect their paths with the search scope.
+      const filterVisibleFilesFirst = !singleFileTarget && includeGlobs.length > 0;
+      const useNativeGlobFilter = filterVisibleFilesFirst
+        || (!singleFileTarget && useRegex && (includeGlobs.length > 0 || excludeGlobs.length > 0));
       const reasons = new Set<SearchIncompleteReason>();
       const budget = createRepositorySearchBudget(ctx.signal);
+      const regexMatcher = useRegex ? createRepositoryRegexMatcher(matcher, budget.signal) : undefined;
       const backends = new Set<string>();
       const hits: GrepHit[] = [];
+      // Both grep backends return the first match on each matching line.
+      // File-only mode has the stronger identity of one result per path.
+      const hitKeys = new Set<string>();
+      const hitPaths = new Set<string>();
+      // Extracted-document line numbers address a different text view from
+      // native source lines. Preserve that pre-existing distinction.
+      const hitKey = (file: string, line: number, view: 'source' | 'extracted' = 'source') =>
+        filesMode ? file : `${file}\0${view}\0${line}`;
+      const skipMatch = (file: string, line: number) => hitKeys.has(hitKey(file, line));
+      const appendHit = (hit: GrepHit, view: 'source' | 'extracted' = 'source') => {
+        const key = hitKey(hit.path, hit.line, view);
+        if (hitKeys.has(key)) return;
+        hitKeys.add(key);
+        hitPaths.add(hit.path);
+        hits.push(hit);
+      };
       const extractTargets: Array<{ abs: string }> = [];
+      const extractPaths = new Set<string>();
       let scanned = 0, skipped = 0, extracted = 0, candidates = 0;
+      let searchError: string | undefined;
+      const recordSearchError = (message: string) => {
+        reasons.add('io_error');
+        searchError ??= message;
+      };
       const shouldStop = () => {
         const reason = budget.reason();
         if (reason) reasons.add(reason);
         if (hits.length >= maxResults) reasons.add('result_limit');
         return !!reason || hits.length >= maxResults;
       };
-      const collectMatches = (target: { abs: string }, body: string) => {
+      const collectMatches = async (target: { abs: string }, body: string, view: 'source' | 'extracted' = 'source') => {
+        if (shouldStop()) return;
+        if (filesMode && hitPaths.has(target.abs)) return;
+        const alreadyMatched = (line: number) => hitKeys.has(hitKey(target.abs, line, view));
+        if (regexMatcher) {
+          // A repeated file may have already contributed matches. Scan far
+          // enough to reach any new lines within the unique-result budget.
+          const matches = await regexMatcher.scan(body, filesMode ? 1
+            : hitPaths.has(target.abs) ? maxResults : maxResults - hits.length);
+          if (!matches.length || shouldStop()) return;
+          const lines = body.split('\n');
+          for (const match of matches) {
+            if (shouldStop()) break;
+            if (!alreadyMatched(match.lineIndex + 1)) {
+              appendHit(grepHitFromLines(target, lines, match.lineIndex, match.index, match.length, contextLines, includeContent), view);
+            }
+          }
+          return;
+        }
         const lines = body.split('\n');
         for (let i = 0; i < lines.length && hits.length < maxResults; i++) {
           if (i % GREP_YIELD_EVERY === 0 && shouldStop()) break;
-          const hit = grepHitFromLines(target, lines, i, matcher, contextLines, includeContent);
-          if (hit) {
-            hits.push(hit);
+          const match = matcher.exec(lines[i]);
+          if (match && !alreadyMatched(i + 1)) {
+            appendHit(grepHitFromLines(target, lines, i, match.index, match[0].length, contextLines, includeContent), view);
             if (filesMode) break;
           }
         }
       };
       try {
-        for (const root of roots) {
+        for (const { root } of uniqueSearchRoots(roots.map(root => ({ root })))) {
           if (shouldStop()) break;
           // A single file never opens its parent. Directory privacy applies before rg.
           if (!singleFileTarget && macosTccSensitivePath(path.resolve(root), { recursive: true })) {
             reasons.add('protected_scope');
             continue;
           }
+          let matchedPaths: Set<string> | undefined;
+          if (useNativeGlobFilter) {
+            try {
+              if (!(await fileSystemForPath(root).promises.stat(root)).isDirectory()) continue;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reasons.add('io_error');
+              continue;
+            }
+            const selected = await collectRepositoryGlobPaths(
+              root, includeGlobs.map(glob => glob.raw), excludeGlobs.map(glob => glob.raw), budget.signal, includeIgnored,
+            );
+            if (selected.error) recordSearchError(selected.error);
+            if (selected.capped) reasons.add('result_limit');
+            if (shouldStop()) break;
+            if (selected.backend === 'rg') {
+              matchedPaths = selected.paths;
+              if (!matchedPaths.size) continue;
+            }
+          }
           let nativeHandled = false;
-          if (!singleFileTarget) {
+          // Keep ripgrep's literal fast path. RegExp syntax and character
+          // classes must match the single-file and rich-document paths.
+          if (!singleFileTarget && !regexMatcher && !filterVisibleFilesFirst) {
             try {
               if (!(await fileSystemForPath(root).promises.stat(root)).isDirectory()) continue;
             } catch (error) {
@@ -1942,42 +2171,49 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
               continue;
             }
             const result = await grepRepository(root, {
-              pattern, regex: useRegex, caseSensitive, contextLines, filesOnly: filesMode,
+              pattern, regex: false, caseSensitive, contextLines, filesOnly: filesMode, includeContent,
               maxResults: maxResults - hits.length,
+              skipMatch,
+              excludeExtensions: NON_TEXT_FILE_EXTENSIONS,
               includeGlobs: includeGlobs.map(glob => glob.raw),
               excludeGlobs: excludeGlobs.map(glob => glob.raw),
               includeIgnored, signal: budget.signal,
             });
             if (result.available) {
-              if (result.error) {
-                return { content: errText('E_GREP_FAILED', requestedRootResolution?.skillRef
-                  ? displayErrorMessage(result.error, requestedRoot, requestedRootDisplay) : result.error), isError: true };
-              }
+              if (result.error) recordSearchError(result.error);
               nativeHandled = true;
               backends.add('rg');
               if (result.capped) reasons.add('result_limit');
-              for (const hit of result.hits) {
-                hits.push({ path: hit.path, line: hit.line, column: hit.column,
-                  snippet: includeContent ? snippetFromLine(hit.text, matcher.exec(hit.text)) : '',
-                  before: hit.before, after: hit.after });
-              }
+              for (const hit of result.hits) appendHit(hit);
               if (shouldStop()) break;
             }
           }
           const visit = async (abs: string): Promise<boolean> => {
             if (shouldStop()) return true;
             const target = { abs, root };
-            if (includeGlobs.length && !includeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
-            if (excludeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
+            if (matchedPaths) {
+              if (!matchedPaths.has(abs)) return false;
+            } else {
+              if (includeGlobs.length && !includeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
+              if (excludeGlobs.some(glob => targetMatchesGrepGlob(target, glob))) return false;
+            }
             candidates++;
             const kind = kindOf(abs);
             if (isExtractableRichKind(kind)) {
-              if (extractTargets.length < MAX_EXTRACT_FILES) extractTargets.push(target);
-              else reasons.add('extraction_limit');
+              if (extractPaths.has(abs)) return false;
+              if (extractTargets.length < MAX_EXTRACT_FILES) {
+                extractPaths.add(abs);
+                extractTargets.push(target);
+              } else reasons.add('extraction_limit');
             } else if (kind === 'text') {
               if (!nativeHandled) {
                 scanned++;
-                try { collectMatches(target, await fileSystemForPath(abs).promises.readFile(abs, { encoding: 'utf8', signal: budget.signal })); }
+                try {
+                  const bytes = await fileSystemForPath(abs).promises.readFile(abs, { signal: budget.signal });
+                  const text = decodeGrepText(bytes);
+                  if (text !== null) await collectMatches(target, text);
+                  else skipped++;
+                }
                 catch { if (!budget.reason()) reasons.add('io_error'); }
               }
             } else skipped++;
@@ -1989,7 +2225,7 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
           } else {
             const scan = await visitFiles(root, visit, { includeIgnored, signal: budget.signal });
             backends.add(scan.backend);
-            if (scan.error) reasons.add('io_error');
+            if (scan.error) recordSearchError(scan.error);
             if (scan.skippedReason) reasons.add('protected_scope');
           }
         }
@@ -2002,8 +2238,9 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
             try {
               const { text } = await getExtractedText(opts.userId, target.abs);
               extracted++;
-              if (!shouldStop()) collectMatches(target, text);
+              if (!shouldStop()) await collectMatches(target, text, 'extracted');
             } catch (error) {
+              if (budget.reason()) return;
               reasons.add('io_error');
               log.warn('grep_files extract failed', { user_id: maskId(opts.userId), path: logPathRef(target.abs), error: logErrorRef(error) });
             }
@@ -2016,6 +2253,12 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
         });
         const completion = searchCompletion(reasons);
         if (!hits.length) {
+          if (reasons.has('io_error')) {
+            const message = searchError ?? 'Some files in the selected scope could not be searched.';
+            const detail = requestedRootResolution?.skillRef
+              ? displayErrorMessage(message, requestedRoot, requestedRootDisplay) : message;
+            return { content: `${errText('E_GREP_FAILED', detail)}\n${completion}`, isError: true };
+          }
           if (reasons.has('protected_scope') && reasons.size === 1 && candidates === 0) {
             return { content: `No files were scanned in the privacy-protected workspace. Use an exact path with read_files, or ask the user to attach the file.\n${completion}` };
           }
@@ -2039,40 +2282,12 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
           return { content: `${counts.size} file(s), ${hits.length} match(es)${capped ? ` (capped at ${maxResults})` : ''}${tail}\n${completion}\n${[...counts.entries()].map(([file, count]) => `  ${file}: ${count}`).join('\n')}` };
         }
         return { content: `${hits.length} match(es)${capped ? ` (capped at ${maxResults})` : ''}${tail}\n${completion}\n${formatGrepFileResults(visibleHits)}` };
-      } finally { budget.dispose(); }
+      } finally {
+        budget.dispose();
+        await regexMatcher?.dispose();
+      }
     },
   };
-}
-
-/** Scan `path.parse(absPath).dir` for siblings matching `<name>-N<ext>` —
- *  the shape produced by `util/uniquify-path.uniquifyPath` when an earlier
- *  write hit a collision. Returned newest-first by N. Tolerates a missing
- *  parent dir (returns []). Used by `read_files`' ENOENT branch as a hint
- *  signal so the LLM is reminded of the rename without having to grep its
- *  own tool history. */
-function findUniquifySiblings(absPath: string): string[] {
-  const { dir, name, ext } = path.parse(absPath);
-  if (!dir) return [];
-  let entries: string[];
-  try { entries = fileSystemForPath(dir).readdirSync(dir); }
-  catch { return []; }
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^${esc(name)}-(\\d+)${esc(ext)}$`);
-  const matches: Array<{ basename: string; n: number }> = [];
-  for (const e of entries) {
-    const m = re.exec(e);
-    if (m) matches.push({ basename: e, n: parseInt(m[1], 10) });
-  }
-  matches.sort((a, b) => a.n - b.n);
-  return matches.map((m) => m.basename);
-}
-
-function snippetFromLine(line: string, m: RegExpExecArray | null): string {
-  if (!m) return line.slice(0, 160);
-  const mid = m.index;
-  const lo = Math.max(0, mid - 40);
-  const hi = Math.min(line.length, mid + m[0].length + 40);
-  return (lo > 0 ? '…' : '') + line.slice(lo, hi).replace(/\s+/g, ' ').trim() + (hi < line.length ? '…' : '');
 }
 
 // ── Factory ──────────────────────────────────────────────────────────────
@@ -2088,7 +2303,7 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'list_files',
     executionMode: 'parallel',
     description:
-      'List files and subdirectories in a visible directory. Output lines are "d <name>" for directories and "f <name>" for files.',
+      'List direct children of a visible directory. Output lines are "d <name>" for directories and "f <name>" for files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2129,9 +2344,12 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
         if (code === 'ENOENT' && workingDir && abs === workingDir) {
           return { content: '(empty directory)' };
         }
+        let resultCode = 'E_LIST_FAILED';
+        if (code === 'ENOENT') resultCode = 'E_NOT_FOUND';
+        else if (code === 'ENOTDIR') resultCode = 'E_NOT_DIRECTORY';
         log.warn('list_files failed', { user_id: maskId(opts.userId), path: logPathRef(abs), error: logErrorRef(err) });
         return {
-          content: errText('E_LIST_FAILED', `${displayPath}: ${displayErrorMessage(err, abs, displayPath)}`),
+          content: errText(resultCode, `${displayPath}: ${displayErrorMessage(err, abs, displayPath)}`),
           isError: true,
         };
       }

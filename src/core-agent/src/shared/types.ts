@@ -163,7 +163,7 @@ export type StreamEvent =
   | { type: "thinking_start" }
   | { type: "thinking_delta"; chars: number; text?: string }
   | { type: "thinking_end" }
-  | { type: "retry"; attempt: number; reason: string }
+  | { type: "retry"; attempt: number; reason: string; httpStatus?: number; model?: string; providerId?: string }
   | {
       /** The committed candidate accepts no image input, so every attached
        * image was omitted from the request. Hosts surface this so a
@@ -192,6 +192,7 @@ export type StreamEvent =
       candidateCount?: number;
       fromModel?: string;
       toModel?: string;
+      httpStatus?: number;
       serverFallbackReason?: ServerModelFallbackReason;
     }
   | {

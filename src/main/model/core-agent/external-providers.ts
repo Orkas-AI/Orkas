@@ -37,7 +37,10 @@
  */
 
 import type { LLMProvider } from '#core-agent';
-import type { Model } from '@earendil-works/pi-ai';
+import type { Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
+import { directDeepSeekThinkingMap, resolveCustomThinkingModel } from '../thinking-levels';
+import { createLogger } from '../../logger';
+import { customModelContextWindow } from './custom-model-window';
 import { isBearerTokenHeaderSafe } from '../../util/http-authorization';
 import {
   curatedModelsFor,
@@ -53,6 +56,9 @@ import {
   orkasApiUsageHeaders,
   type OrkasApiUsageContext,
 } from '../../features/orkas_api';
+import { withCustomThinkingFallback } from './custom-thinking-compatibility';
+
+const log = createLogger('model');
 
 // core-agent is an ESM package and the Orkas main process is CJS, so
 // **static import is not allowed**. Reuse the dynamic-import + lazy cache
@@ -430,6 +436,7 @@ export interface CreateDeepSeekProviderConfig {
   apiKey: string;
   modelId: string;
   userCacheKey?: string;
+  thinkingLevel?: ModelThinkingLevel;
 }
 
 export async function createDeepSeekProvider(config: CreateDeepSeekProviderConfig): Promise<LLMProvider> {
@@ -437,6 +444,7 @@ export async function createDeepSeekProvider(config: CreateDeepSeekProviderConfi
   if (!config.modelId) throw new Error('deepseek: modelId required');
   const mod = await ca();
   const model = buildDeepSeekModel(config.modelId);
+  if (config.thinkingLevel) model.thinkingLevelMap = directDeepSeekThinkingMap(config.modelId);
   return mod.createPiProvider({
     provider: 'deepseek',
     apiKey: config.apiKey,
@@ -532,6 +540,9 @@ export interface CreateCustomOpenAICompatibleProviderConfig
   apiKey: string;
   modelId: string;
   userCacheKey?: string;
+  thinkingLevel?: ModelThinkingLevel;
+  /** Window already resolved by the current rotating candidate. */
+  resolvedContextWindow?: number;
 }
 
 export function buildCustomOpenAICompatibleModel(
@@ -549,7 +560,7 @@ export function buildCustomOpenAICompatibleModel(
     // declaration instead of inferring capability from an official model name.
     input: config.supportsVision === false ? ['text'] : ['text', 'image'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.contextWindow,
+    contextWindow: customModelContextWindow(modelId, config.contextWindow, config.maxTokens, config.contextWindowPinned),
     maxTokens: config.maxTokens,
     // The custom contract deliberately targets the broadly supported Chat
     // Completions subset. Provider-specific roles, storage flags, strict tool
@@ -579,7 +590,7 @@ export function buildCustomAnthropicModel(
     reasoning: config.supportsReasoning === true,
     input: config.supportsVision === false ? ['text'] : ['text', 'image'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.contextWindow,
+    contextWindow: customModelContextWindow(modelId, config.contextWindow, config.maxTokens, config.contextWindowPinned),
     maxTokens: config.maxTokens,
   };
 }
@@ -602,21 +613,46 @@ export async function createCustomOpenAICompatibleProvider(
   const isAnthropic = config.protocol === 'anthropic';
   const isResponses = config.protocol === 'responses';
   const compatibility = isAnthropic || isResponses ? null : createCustomOutputLimitCompatibility(config);
-  return mod.createPiProvider({
+  const model = isAnthropic ? buildCustomAnthropicModel(config.modelId, config)
+    : isResponses ? buildCustomResponsesModel(config.modelId, config)
+      : buildCustomOpenAICompatibleModel(config.modelId, config);
+  model.contextWindow = config.resolvedContextWindow ?? model.contextWindow;
+  const defaultOptions = {
     provider: 'custom',
     apiKey: config.apiKey,
     userCacheKey: config.userCacheKey,
-    customModel: isAnthropic
-      ? buildCustomAnthropicModel(config.modelId, config)
-      : isResponses ? buildCustomResponsesModel(config.modelId, config)
-        : buildCustomOpenAICompatibleModel(config.modelId, config),
+    customModel: model,
     normalizeLiteralLeadingThinkText: !isAnthropic && !isResponses,
     ...(compatibility ? {
       onPayload: (payload: unknown) => compatibility.onPayload(repairOpenAICompatiblePayload(payload)),
       wrapFetch: compatibility.wrapFetch,
     } : {}),
     ...(config.reasoningEffort ? { defaultReasoning: config.reasoningEffort } : {}),
-  });
+  };
+  const defaults = mod.createPiProvider(defaultOptions);
+  const level = config.thinkingLevel;
+  if (!level) return defaults;
+  const selected = await resolveCustomThinkingModel(config.modelId, config);
+  if (!selected.levels.includes(level)) return defaults;
+  const thinkingModel = { ...model, reasoning: true };
+  if (selected.thinkingLevelMap) thinkingModel.thinkingLevelMap = selected.thinkingLevelMap;
+  if (thinkingModel.api === 'openai-completions') {
+    thinkingModel.compat = { ...thinkingModel.compat, supportsReasoningEffort: true };
+  }
+  if (thinkingModel.api === 'anthropic-messages' && selected.forceAdaptiveThinking) {
+    thinkingModel.compat = { ...thinkingModel.compat, forceAdaptiveThinking: true };
+  }
+  return withCustomThinkingFallback(config, level, defaults, observe => mod.createPiProvider({
+    ...defaultOptions,
+    customModel: thinkingModel,
+    ...(observe ? { wrapFetch: next => observe(compatibility?.wrapFetch(next) ?? next) } : {}),
+    ...(selected.messagesExplicitOff && level === 'off' ? {
+      onPayload: (payload: unknown) => {
+        const body = payload as Record<string, unknown>;
+        return body.thinking ? body : { ...body, thinking: { type: 'disabled' } };
+      },
+    } : {}),
+  }));
 }
 
 export function buildCustomResponsesModel(
@@ -629,7 +665,8 @@ export function buildCustomResponsesModel(
     reasoning: config.supportsReasoning ?? !!config.reasoningEffort,
     input: config.supportsVision === false ? ['text'] : ['text', 'image'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.contextWindow, maxTokens: config.maxTokens,
+    contextWindow: customModelContextWindow(modelId, config.contextWindow, config.maxTokens, config.contextWindowPinned),
+    maxTokens: config.maxTokens,
     // Responses otherwise normalizes omitted strictness. Keep ordinary tools
     // explicitly non-strict so optional fields retain their executor contract.
     compat: { supportsStrictMode: true, supportsLongCacheRetention: false },

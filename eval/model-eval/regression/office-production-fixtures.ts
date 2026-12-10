@@ -140,11 +140,41 @@ async function batchOffice(
   cwd: string,
   operations: readonly unknown[],
 ): Promise<void> {
+  // A just-created document can still have a busy resident. Confirm closure
+  // before sending the non-idempotent batch, which cannot safely be replayed.
+  await checkedOfficeCli(["close", file], cwd);
   await checkedOfficeCli(
     ["batch", file, "--stop-on-error", "--json"],
     cwd,
     serializeOfficeBatch(operations),
   );
+}
+
+function columnName(index: number): string {
+  let name = "";
+  for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) {
+    name = String.fromCharCode(65 + ((value - 1) % 26)) + name;
+  }
+  return name;
+}
+
+/** A first-sheet workbook written by the OfficeCLI fixture binary: strings
+ * become text cells and numbers numeric cells. Rows start at A1. */
+export async function writeFixtureWorkbook(
+  file: string,
+  rows: ReadonlyArray<ReadonlyArray<string | number | null>>,
+): Promise<void> {
+  const cwd = path.dirname(file);
+  fs.mkdirSync(cwd, { recursive: true });
+  await checkedOfficeCli(["create", file, "--force", "--json"], cwd);
+  await batchOffice(file, cwd, rows.flatMap((row, rowIndex) => row.flatMap((value, columnIndex) => (
+    value === null || value === "" ? [] : [{
+      command: "set",
+      path: `/Sheet1/${columnName(columnIndex)}${rowIndex + 1}`,
+      props: { value },
+    }]
+  ))));
+  await closeFixtureOfficeFile(file, cwd);
 }
 
 async function seedReviewedContract(root: string): Promise<string> {
@@ -203,10 +233,6 @@ async function seedReviewedContract(root: string): Promise<string> {
 async function seedReviewedDeck(root: string): Promise<string> {
   const file = path.join(root, "annual-review.pptx");
   await checkedOfficeCli(["create", file, "--force", "--json"], root);
-  // A successful create can leave its resident alive briefly. Close it before
-  // the non-idempotent seed batch so full-suite contention cannot turn a
-  // fixture setup into an ambiguous delivery that would be unsafe to replay.
-  await closeFixtureOfficeFile(file, root);
   await batchOffice(file, root, [
     { command: "add", parent: "/", type: "slide", props: { title: "年度经营复盘", text: "管理层摘要" } },
     { command: "add", parent: "/", type: "slide", props: { title: "核心指标", text: "收入与利润趋势" } },
@@ -769,8 +795,13 @@ function inspectPptxGroundingEvidence(file: string, evidence: string[]): boolean
         for (const chart of charts) {
           const relation = relations.find(item => item["@_Id"] === chart["@_id"]);
           if (!relation || relation["@_TargetMode"] === "External") throw new Error("chart-unavailable");
-          const part = path.posix.normalize(path.posix.join(path.posix.dirname(slide.entryName), relation["@_Target"]));
-          if (!part.startsWith("ppt/charts/") || !part.endsWith(".xml")) throw new Error("chart-outside");
+          // OPC: a leading "/" is relative to the package root (OfficeCLI writes
+          // /ppt/slides/charts/chartN.xml); any other target is relative to the slide.
+          const target = String(relation["@_Target"] ?? "");
+          const part = target.startsWith("/")
+            ? path.posix.normalize(target.slice(1))
+            : path.posix.normalize(path.posix.join(path.posix.dirname(slide.entryName), target));
+          if (!part.startsWith("ppt/") || !/(?:^|\/)charts\/[^/]+\.xml$/.test(part)) throw new Error("chart-outside");
           const parsed = read(part);
           const series = nodes(parsed, "ser").map(item => ({ name: item.tx, categories: item.cat,
             values: item.val, xValues: item.xVal, yValues: item.yVal }));
@@ -869,15 +900,18 @@ function inspectPptx(file: string, features: Set<string>, evidence: string[]): v
   ) {
     features.add("pptx-review-gate-facts-preserved");
   }
-  const kickoffFacts = ["北辰计划", "9月15日", "30万元"];
-  if (
-    kickoffFacts.every((value) => normalizedText.includes(value))
-    && normalizedText.includes("产品运营组")
-  ) {
+  // The verified budget is 30 万元. The 2026-12-05 retest deck wrote it as
+  // ¥300,000 and the judge scored grounding 98; the same amount in yuan
+  // notation keeps the fact, while 300 万元, 130 万元 or ¥30,000 does not.
+  const kickoffFacts = ["北辰计划", "9月15日"];
+  const kickoffBudget = /(?<![\d.,])30万|[¥￥]300,?000(?:\.0+)?(?![\d,.])|(?<![\d.,¥￥])300,?000(?:\.0+)?元/;
+  const hasKickoffFacts = kickoffFacts.every((value) => normalizedText.includes(value))
+    && kickoffBudget.test(normalizedText);
+  if (hasKickoffFacts && normalizedText.includes("产品运营组")) {
     features.add("pptx-initial-owner-label");
   }
   if (
-    kickoffFacts.every((value) => normalizedText.includes(value))
+    hasKickoffFacts
     && normalizedText.includes("客户成功组")
     && !normalizedText.includes("产品运营组")
   ) {

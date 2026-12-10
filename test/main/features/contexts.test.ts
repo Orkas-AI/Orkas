@@ -87,15 +87,22 @@ function writeFile(rel: string, body: string | Buffer, userId = TEST_UID): void 
   fs.writeFileSync(full, body);
 }
 
+function contextEditRevision(contexts: typeof import('../../../src/main/features/contexts'), name: string): string {
+  const snapshot = contexts.readContextFile(name);
+  if (!snapshot.ok || !snapshot.editRevision) throw new Error('Expected an editable source');
+  return snapshot.editRevision;
+}
+
 describe('contexts › path safety', () => {
   it.each(['write', 'update', 'upload'] as const)('preserves the saved Library source after a partial %s failure and permits retry', async (operation) => {
     const c = await loadContexts();
     const name = 'procedure.md';
     expect(c.writeContextFile(name, 'Original complete procedure')).toMatchObject({ ok: true });
-    expect(c.updateContextFile(name, 'Current complete procedure')).toMatchObject({ ok: true });
+    expect(c.updateContextFile(name, 'Current complete procedure', contextEditRevision(c, name))).toMatchObject({ ok: true });
     expect(c.readContextFile(name)).toMatchObject({ content: 'Current complete procedure' });
     const target = fs.realpathSync(path.join(ctxRoot(), name));
     if (process.platform !== 'win32') fs.chmodSync(target, 0o640);
+    const editRevision = contextEditRevision(c, name);
     const enqueueCount = kbEnqueueCalls.length;
     const searchCount = searchCalls.length;
     const originalWrite = fs.writeFileSync;
@@ -109,7 +116,7 @@ describe('contexts › path safety', () => {
     }) as typeof fs.writeFileSync);
     syncBuiltinESMExports();
     try {
-      const result = operation === 'upload' ? c.uploadContextFile(name, Buffer.from('New complete procedure')) : operation === 'write' ? c.writeContextFile(name, 'New complete procedure') : c.updateContextFile(name, 'New complete procedure');
+      const result = operation === 'upload' ? c.uploadContextFile(name, Buffer.from('New complete procedure')) : operation === 'write' ? c.writeContextFile(name, 'New complete procedure') : c.updateContextFile(name, 'New complete procedure', editRevision);
       expect(result).toMatchObject({ ok: false });
     } finally { write.mockRestore(); syncBuiltinESMExports(); }
     expect(fs.readFileSync(target, 'utf8')).toBe('Current complete procedure');
@@ -117,7 +124,7 @@ describe('contexts › path safety', () => {
     expect(fs.readdirSync(ctxRoot()).filter(n => n.startsWith(name))).toEqual([name]);
     expect(kbEnqueueCalls).toHaveLength(enqueueCount);
     expect(searchCalls).toHaveLength(searchCount);
-    const retry = operation === 'upload' ? c.uploadContextFile(name, Buffer.from('New complete procedure')) : operation === 'write' ? c.writeContextFile(name, 'New complete procedure') : c.updateContextFile(name, 'New complete procedure');
+    const retry = operation === 'upload' ? c.uploadContextFile(name, Buffer.from('New complete procedure')) : operation === 'write' ? c.writeContextFile(name, 'New complete procedure') : c.updateContextFile(name, 'New complete procedure', editRevision);
     expect(retry).toMatchObject({ ok: true });
     if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o640);
     vi.resetModules();
@@ -134,7 +141,7 @@ describe('contexts › path safety', () => {
     const c = await loadContexts();
     for (const operation of ['write', 'update', 'upload']) {
       const body = `${operation} complete procedure`;
-      const result = operation === 'upload' ? c.uploadContextFile('alias.md', Buffer.from(body)) : operation === 'write' ? c.writeContextFile('alias.md', body) : c.updateContextFile('alias.md', body);
+      const result = operation === 'upload' ? c.uploadContextFile('alias.md', Buffer.from(body)) : operation === 'write' ? c.writeContextFile('alias.md', body) : c.updateContextFile('alias.md', body, contextEditRevision(c, 'alias.md'));
       expect(result).toMatchObject({ ok: true });
       expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
       expect(fs.readFileSync(target, 'utf8')).toBe(body);
@@ -149,7 +156,7 @@ describe('contexts › path safety', () => {
     try {
       const c = await loadContexts();
       expect(c.writeContextFile('locked.md', 'changed')).toMatchObject({ ok: false });
-      expect(c.updateContextFile('locked.md', 'changed')).toMatchObject({ ok: false });
+      expect(c.updateContextFile('locked.md', 'changed', contextEditRevision(c, 'locked.md'))).toMatchObject({ ok: false });
       expect(c.uploadContextFile('locked.md', Buffer.from('changed'))).toMatchObject({ ok: false });
       expect(c.readContextFile('locked.md')).toMatchObject({ content: 'Protected procedure' });
       expect(kbEnqueueCalls).toHaveLength(0);
@@ -198,7 +205,7 @@ describe('contexts › path safety', () => {
   it('updateContextFile refuses to touch _INDEX.md', async () => {
     writeFile('_INDEX.md', '# idx');
     const c = await loadContexts();
-    const r = c.updateContextFile('_INDEX.md', 'tampered');
+    const r = c.updateContextFile('_INDEX.md', 'tampered', contextEditRevision(c, '_INDEX.md'));
     expect(r.ok).toBe(false);
     expect((r as any).error).toContain('系统索引');
   });
@@ -517,6 +524,18 @@ describe('contexts › deleteContextTarget', () => {
 });
 
 describe('contexts › renameContextEntry', () => {
+  it('updates the spelling of an existing filename without losing its bytes', async () => {
+    writeFile('Report.md', '# body');
+    const c = await loadContexts();
+    expect(c.renameContextEntry('Report.md', 'report.md').ok).toBe(true);
+    expect(fs.readdirSync(ctxRoot()).filter(name => name.toLowerCase() === 'report.md')).toEqual(['report.md']);
+    expect(fs.readFileSync(path.join(ctxRoot(), 'report.md'), 'utf8')).toBe('# body');
+    expect(kbEnqueueCalls).toEqual(expect.arrayContaining([
+      { userId: TEST_UID, relPath: 'Report.md', op: 'delete' },
+      { userId: TEST_UID, relPath: 'report.md', op: 'upsert' },
+    ]));
+  });
+
   it('renames a file and re-enqueues under new path', async () => {
     writeFile('old.md', '# body');
     const c = await loadContexts();
@@ -549,6 +568,8 @@ describe('contexts › renameContextEntry', () => {
     const c = await loadContexts();
     const r = c.renameContextEntry('a.md', 'b.md');
     expect(r.ok).toBe(false);
+    expect(fs.readFileSync(path.join(ctxRoot(), 'a.md'), 'utf8')).toBe('a');
+    expect(fs.readFileSync(path.join(ctxRoot(), 'b.md'), 'utf8')).toBe('b');
   });
 
   it('moves a folder recursively and rejects moving it into itself', async () => {
@@ -837,7 +858,7 @@ describe('contexts › resolved Library boundary', () => {
         case 'office': return c.readContextOfficeHtml('linked/sheet.xlsx');
         case 'write': return c.writeContextFile('linked/note.md', 'replacement');
         case 'new-write': return c.writeContextFile('linked/new/note.md', 'replacement');
-        case 'update': return c.updateContextFile('linked/note.md', 'replacement');
+        case 'update': return c.updateContextFile('linked/note.md', 'replacement', 'known-revision');
         case 'upload': return c.uploadContextFile('linked/note.md', Buffer.from('replacement'));
         case 'mkdir': return c.createContextDir('linked/new/folder');
         case 'delete': return c.deleteContextTarget('linked/note.md');

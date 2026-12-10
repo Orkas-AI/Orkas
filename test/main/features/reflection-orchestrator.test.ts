@@ -3,14 +3,22 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const loggerMocks = vi.hoisted(() => ({ warn: vi.fn() }));
+const loggerMocks = vi.hoisted(() => ({ warn: vi.fn(), info: vi.fn() }));
 vi.mock('../../../src/main/logger', () => ({
   createLogger: () => ({
     debug: vi.fn(),
-    info: vi.fn(),
+    info: loggerMocks.info,
     warn: loggerMocks.warn,
     error: vi.fn(),
   }),
+}));
+
+// Cycle logic is tested independently of the real activity clock: by default
+// the user counts as away and no task runs. Gate tests override this.
+const idleMocks = vi.hoisted(() => ({ isBootAdmissionIdle: vi.fn((_recentActivityMs?: number) => true) }));
+vi.mock('../../../src/main/util/boot_init', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/main/util/boot_init')>()),
+  isBootAdmissionIdle: idleMocks.isBootAdmissionIdle,
 }));
 
 let tmpDir: string;
@@ -19,6 +27,9 @@ const TEST_UID = 'u1';
 
 beforeEach(async () => {
   loggerMocks.warn.mockReset();
+  loggerMocks.info.mockReset();
+  idleMocks.isBootAdmissionIdle.mockReset();
+  idleMocks.isBootAdmissionIdle.mockImplementation(() => true);
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-orchestrator-'));
   prevWs = process.env.ORKAS_WORKSPACE_ROOT;
   process.env.ORKAS_WORKSPACE_ROOT = tmpDir;
@@ -60,33 +71,59 @@ async function loadModuleWithRunner(opts: {
   observeBudget?: (budget: number) => void;
   capacityExceeded?: boolean;
   duringReflection?: () => Promise<void>;
+  /** Projects the mocked batch labels, and its estimated size. */
+  projectIds?: string[];
+  estimatedTokens?: number;
+  /** Agents in the catalog besides Commander's `_default`. */
+  agents?: string[];
+  /** Display names the catalog reports for those agents. */
+  agentNames?: Record<string, string>;
+  calls?: {
+    transcripts: Array<{ agentId: string; budget: number; opts: any }>;
+    builds: Array<Record<string, unknown>>;
+    prompts: string[];
+  };
 }) {
   vi.resetModules();
+  if (opts.agents) {
+    vi.doMock('../../../src/main/features/agents', () => ({
+      listAgents: async () => opts.agents!.map((id) => ({ agent_id: id, enabled: true,
+        ...(opts.agentNames?.[id] ? { name: opts.agentNames[id] } : {}) })),
+    }));
+  }
   vi.doMock('../../../src/main/features/reflection-transcript', () => ({
-    buildTranscript: async (_uid: string, _agent: string, _since: number, budget: number) => {
+    buildTranscript: async (_uid: string, agentId: string, _since: number, budget: number, transcriptOpts: any) => {
       opts.observeBudget?.(budget);
+      opts.calls?.transcripts.push({ agentId, budget, opts: transcriptOpts });
+      const projectIds = opts.projectIds ?? [];
       return {
         capacityExceeded: opts.capacityExceeded,
-        text: opts.transcriptText ?? 'user did something',
-        stats: { convsIncluded: 1, convsConsidered: 2, estimatedTokens: 42 },
+        text: (opts.transcriptText ?? 'user did something') + projectIds.map((pid) => `\n### c — t (2026-11-20) · project ${pid}`).join(''),
+        // The real builder reports the last conversation the batch covered.
+        through: MOCK_TRANSCRIPT_THROUGH,
+        remaining: 0,
+        projectIds,
+        stats: { convsIncluded: 1, convsConsidered: 2, estimatedTokens: Math.min(budget, opts.estimatedTokens ?? 42) },
       };
     },
     listAgentGmemberFiles: async () => [],
   }));
   vi.doMock('../../../src/main/model/core-agent/runner', () => ({
-    buildRunner: async () => {
+    buildRunner: async (params: Record<string, unknown>) => {
+      opts.calls?.builds.push(params);
       if (opts.buildRunnerError) throw opts.buildRunnerError;
       return {
         runner: {
           getReflectionInputBudget: (_fixed: string) => opts.inputBudget ?? 150000,
           runReflection: async (
-            _prompt: string,
+            prompt: string,
             _signal?: AbortSignal,
             _sandboxEnv?: Record<string, string>,
             _onModelCall?: unknown,
             onDurableWrite?: () => void,
             onFailure?: (failure: { kind: string; error?: unknown }) => void,
           ) => {
+            opts.calls?.prompts.push(prompt);
             await opts.duringReflection?.();
             for (let i = 0; i < opts.writes; i++) onDurableWrite?.();
             if (opts.failure) onFailure?.(opts.failure);
@@ -121,6 +158,8 @@ function writeReflectionState(uid: string, lastReflectedAt: Record<string, strin
 }
 
 const HOUR = 3600 * 1000;
+/** Where the mocked transcript says its batch ended. */
+const MOCK_TRANSCRIPT_THROUGH = { ms: Date.parse('2026-05-21T10:30:00Z'), cid: 'mock-conv' };
 
 // ── pickAgentsForCycle ──────────────────────────────────────────────────
 
@@ -351,9 +390,10 @@ describe('reflection-orchestrator › runOneCycle', () => {
       isDirty: async () => true,
     });
     expect(completed).toBe(0);
-    // Still terminal: the window was read, so the baseline advances.
+    // Still terminal: the batch was read, so the cursor moves to its end.
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID])
-      .toBe(new Date(NOW).toISOString());
+      .toBe(new Date(MOCK_TRANSCRIPT_THROUGH.ms).toISOString());
+    expect(mod.readReflectionState(TEST_UID).lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('mock-conv');
   });
 
   it('counts a reflection once the model actually writes something', async () => {
@@ -447,6 +487,8 @@ describe('reflection-orchestrator › runOneCycle', () => {
 
     expect(seen).toEqual([mod.DEFAULT_AGENT_ID]);
     expect(completed).toBe(1);
+    // Cut short by foreground work: not a success, not a failure.
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 2, failed: 0 }));
     // Deferred agents keep their old baseline, so they lead the next cycle.
     const stamped = mod.readReflectionState(TEST_UID).lastReflectedAt;
     expect(stamped['agent-b']).toBeUndefined();
@@ -502,27 +544,41 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(reflect).not.toHaveBeenCalled();
   });
 
-  it('reports the per-agent deadline as timeout and moves on even when the reflection ignores abort', async () => {
+  it('enforces the default 300-second batch deadline and moves on even when reflection ignores abort', async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const mod = await loadModuleWithAgents(['agent-b']);
     const seen: string[] = [];
-    const reflect = vi.fn(async (_uid: string, agentId: string) => {
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let activeSignal: AbortSignal | undefined;
+    const reflect = vi.fn(async (_uid: string, agentId: string, _sinceMs: number, signal?: AbortSignal) => {
       seen.push(agentId);
       // A provider call that never honors the abort signal: the deadline must
       // still hand the slot to the next agent.
-      if (agentId === mod.DEFAULT_AGENT_ID) return new Promise<'reflected'>(() => {});
+      if (agentId === mod.DEFAULT_AGENT_ID) {
+        activeSignal = signal;
+        markStarted();
+        return new Promise<'reflected'>(() => {});
+      }
       return 'reflected' as const;
     });
 
-    const completed = await mod.runOneCycle(TEST_UID, {
+    const cycle = mod.runOneCycle(TEST_UID, {
       now: () => NOW,
       reflect,
       isDirty: async () => true,
-      perAgentTimeoutMs: 20,
       isIdle: () => true,
     });
 
+    await started;
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(activeSignal?.aborted).toBe(false);
+    expect(seen).toEqual([mod.DEFAULT_AGENT_ID]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(activeSignal?.aborted).toBe(true);
+    expect(await cycle).toBe(1);
     expect(seen).toEqual([mod.DEFAULT_AGENT_ID, 'agent-b']);
-    expect(completed).toBe(1);
+    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'timeout' }));
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();   // window kept
     expect(state.lastAttemptAt?.[mod.DEFAULT_AGENT_ID]).toBe(new Date(NOW).toISOString());
@@ -554,6 +610,7 @@ describe('reflection-orchestrator › runOneCycle', () => {
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(NOW).toISOString());
     expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBeUndefined();
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ failed: 0 }));
   });
 
   it('a failed attempt is stamped and the agent waits out a doubled cooldown before retrying', async () => {
@@ -573,9 +630,10 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(mod.readReflectionState(TEST_UID).failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(2);
   });
 
-  it('gives up the window after MAX_FAILURE_STREAK consecutive failures', async () => {
+  it('skips a batch that failed MAX_FAILURE_STREAK times in a row, using where it would have ended', async () => {
     const mod = await loadModule();
-    const reflect = vi.fn(async () => { throw new Error('provider down'); });
+    const through = { ms: Date.parse('2026-05-21T08:00:00Z'), cid: 'stuck' };
+    const reflect = vi.fn(async () => { throw Object.assign(new Error('provider down'), { reflectionThrough: through }); });
     const isDirty = async () => true;
     const t1 = NOW;
     const t2 = t1 + 9 * HOUR;          // past the 8h cooldown after one failure
@@ -588,10 +646,39 @@ describe('reflection-orchestrator › runOneCycle', () => {
 
     expect(reflect).toHaveBeenCalledTimes(mod.MAX_FAILURE_STREAK);
     const state = mod.readReflectionState(TEST_UID);
-    // The same transcript failed the same way three cycles running: advance
-    // past it rather than hold a cap slot for it forever.
-    expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(t3).toISOString());
+    // The same evidence failed the same way three times: move past exactly
+    // that batch, so later conversations are not held behind it forever.
+    expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(through.ms).toISOString());
+    expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('stuck');
     expect(state.failureStreak).toBeUndefined();
+  });
+
+  it.each(['no selection', 'different batch'])('retains a newly selected batch after prior failures with %s', async previous => {
+    const mod = await loadModule();
+    const entries = [previous === 'no selection' ? undefined : { ms: NOW - HOUR, cid: 'a' },
+      previous === 'no selection' ? undefined : { ms: NOW - HOUR, cid: 'a' }, { ms: NOW - HOUR, cid: 'b' }];
+    for (const [i, through] of entries.entries()) {
+      const reflect = async () => { throw Object.assign(new Error('unavailable'), { reflectionThrough: through }); };
+      await mod.runOneCycle(TEST_UID, { now: () => NOW + i * 70 * HOUR, reflect, isDirty: async () => true });
+    }
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt).toEqual({});
+    expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(3);
+  });
+
+  it('keeps backing off without skipping when a failure happened before any evidence was read', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn(async () => { throw new Error('runner unavailable'); });
+    const isDirty = async () => true;
+    let t = NOW;
+    for (let i = 0; i < mod.MAX_FAILURE_STREAK; i++) {
+      await mod.runOneCycle(TEST_UID, { now: () => t, reflect, isDirty });
+      t += 70 * HOUR; // past even the capped cooldown
+    }
+    const state = mod.readReflectionState(TEST_UID);
+    expect(reflect).toHaveBeenCalledTimes(mod.MAX_FAILURE_STREAK);
+    expect(state.lastReflectedAt).toEqual({});
+    expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(mod.MAX_FAILURE_STREAK);
   });
 
   it('a cycle-level cancel does not count as the agent failing', async () => {
@@ -619,6 +706,7 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(completed).toBe(0);
     expect(reflect).not.toHaveBeenCalled();
     expect(isDirty).not.toHaveBeenCalled();
+    expect(loggerMocks.info).toHaveBeenCalledWith('cycle: every configured model candidate is cooling down, skipping');
     expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
   });
 
@@ -648,30 +736,72 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(fs.existsSync(stateFile)).toBe(true);
   });
 
-  it('passes model-safe capacity into transcript selection', async () => {
+  it('keeps repeated unavailable-model checks idle and eligible for later local reflection', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn(async () => 'reflected' as const);
+    for (const elapsed of [0, HOUR, 13 * HOUR]) {
+      expect(await mod.runOneCycle(TEST_UID, { now: () => NOW + elapsed, reflect,
+        isDirty: async () => true, isModelUsable: () => false })).toBe(0);
+    }
+    expect(reflect).not.toHaveBeenCalled();
+    expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
+    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW + 14 * HOUR, reflect,
+      isDirty: async () => true, isModelUsable: () => true })).toBe(1);
+    expect(reflect).toHaveBeenCalledOnce();
+  });
+
+  it('leaves room for the note and memory tools after Commander\'s evidence', async () => {
     const observeBudget = vi.fn();
     const mod = await loadModuleWithRunner({ writes: 0, inputBudget: 43210, observeBudget });
     await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
-    expect(observeBudget).toHaveBeenCalledWith(43210);
+    // Independent oracle: one full note replacement plus two memory entries
+    // read at the entry limit, in the costliest (CJK) script.
+    const { estimateBudgetTokens } = await import('../../../src/main/util/token-estimate');
+    const { EXPERIENCE_CHAR_LIMIT } = await import('../../../src/main/features/metacognition-state');
+    const { ENTRY_CHAR_LIMIT } = await import('../../../src/main/features/memory-store');
+    const toolRoom = estimateBudgetTokens('\u4e2d'.repeat(EXPERIENCE_CHAR_LIMIT + 2 * ENTRY_CHAR_LIMIT));
+    const budget = observeBudget.mock.calls[0][0] as number;
+    expect(43210 - budget).toBeGreaterThanOrEqual(toolRoom);
+    expect(43210 - budget).toBe(mod.REFLECTION_COMMANDER_TOOL_RESERVE_TOKENS);
+  });
+
+  it('leaves a named Agent room for one note replacement only', async () => {
+    const calls = { transcripts: [] as any[], builds: [] as any[], prompts: [] as string[] };
+    const mod = await loadModuleWithRunner({ writes: 0, inputBudget: 43210, agents: ['writer'], calls });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async (_uid, agentId) => agentId === 'writer' });
+    const { estimateBudgetTokens } = await import('../../../src/main/util/token-estimate');
+    const { EXPERIENCE_CHAR_LIMIT } = await import('../../../src/main/features/metacognition-state');
+    const writer = calls.transcripts.find((c) => c.agentId === 'writer')!;
+    expect(43210 - writer.budget).toBeGreaterThanOrEqual(estimateBudgetTokens('\u4e2d'.repeat(EXPERIENCE_CHAR_LIMIT)));
+    expect(43210 - writer.budget).toBe(mod.REFLECTION_NOTE_TOOL_RESERVE_TOKENS);
+    expect(mod.REFLECTION_NOTE_TOOL_RESERVE_TOKENS).toBeLessThan(mod.REFLECTION_COMMANDER_TOOL_RESERVE_TOKENS);
+  });
+
+  it('gives no evidence room when the note tool alone exceeds capacity', async () => {
+    const observeBudget = vi.fn();
+    const mod = await loadModuleWithRunner({ writes: 0, inputBudget: 1000, observeBudget });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    expect(observeBudget).toHaveBeenCalledWith(0);
   });
 
   it.each([0, 1])('keeps a rejected review window pending despite %i other durable writes and a no-change reply', async writes => {
     const mod = await loadModuleWithRunner({ writes, duringReflection: async () => {
       const notes = await import('../../../src/main/features/metacognition');
-      const file = path.join(tmpDir, TEST_UID, 'cloud', 'agents', '_default', 'meta', 'COMPETENCE.md');
+      const file = path.join(tmpDir, TEST_UID, 'cloud', 'agents', '_default', 'meta', 'EXPERIENCE.md');
       fs.writeFileSync(file, '## Rules\nNEVER publish');
-      expect(notes.writeContentForUser(TEST_UID, '_default', 'competence', '## Rules\nALWAYS publish').ok).toBe(false);
+      expect(notes.writeExperienceForUser(TEST_UID, '_default', '## Rules\nALWAYS publish').ok).toBe(false);
     } });
     const notes = await import('../../../src/main/features/metacognition');
-    notes.writeContentForUser(TEST_UID, '_default', 'competence', '## Rules\nPublish after approval');
+    notes.writeExperienceForUser(TEST_UID, '_default', '## Rules\nPublish after approval');
     // Repeated deferrals must not hit the generic three-failure window discard.
     for (let i = 0; i < 4; i++) {
       expect(await mod.runOneCycle(TEST_UID, { now: () => NOW + i * 5 * HOUR,
         isDirty: async () => true, isIdle: () => true })).toBe(0);
       // Restore the original before the next review to repeat the same race.
-      notes.writeContentForUser(TEST_UID, '_default', 'competence', '## Rules\nPublish after approval');
+      notes.writeExperienceForUser(TEST_UID, '_default', '## Rules\nPublish after approval');
     }
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt).toEqual({});
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ failed: 1 }));
     const review = notes.beginMetacognitionReview(TEST_UID, '_default');
     review.close();
   });
@@ -693,22 +823,24 @@ describe('reflection-orchestrator › runOneCycle', () => {
   it('does not classify fully cropped evidence as a quiet window', async () => {
     const mod = await loadModuleWithRunner({ writes: 0, transcriptText: '', capacityExceeded: true });
     expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true })).toBe(0);
+    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'transcript_unavailable' }));
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();
   });
 
-  it('retains the window when runReflection reports a known failure', async () => {
-    const cases: Array<{ kind: string; error?: unknown }> = [
-      { kind: 'max_loops' },
-      { kind: 'no_provider' },
-      { kind: 'llm_error', error: new Error('rotating-provider: no candidates') },
-      { kind: 'llm_error', error: new Error('400 Bad Request') },
-      { kind: 'empty_output', stopReason: 'end_turn' },
+  it('maps why runReflection came back empty onto bounded codes', async () => {
+    const cases: Array<[{ kind: string; error?: unknown }, string]> = [
+      [{ kind: 'max_loops' }, 'max_loops'],
+      [{ kind: 'no_provider' }, 'no_provider'],
+      [{ kind: 'llm_error', error: new Error('rotating-provider: no candidates') }, 'model_unavailable'],
+      [{ kind: 'llm_error', error: new Error('400 Bad Request') }, 'llm_error'],
+      [{ kind: 'llm_error', error: Object.assign(new Error('Reflection input exceeds safe model capacity'), { code: 'CONTEXT_OVERFLOW' }) }, 'context_overflow'],
+      [{ kind: 'empty_output', stopReason: 'end_turn' }, 'empty_response'],
     ];
-    for (const failure of cases) {
+    for (const [failure, expected] of cases) {
       const mod = await loadModuleWithRunner({ writes: 0, responseText: '', failure });
       const completed = await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
       expect(completed).toBe(0);
-      expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();
+      expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: expected }));
       fs.rmSync(path.join(tmpDir, TEST_UID, 'local', 'config', 'reflection-state.json'), { force: true });
     }
   });
@@ -718,6 +850,7 @@ describe('reflection-orchestrator › runOneCycle', () => {
     const mod = await loadModuleWithRunner({ writes: 0, buildRunnerError: new Error(privateDetail) });
     const completed = await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
     expect(completed).toBe(0);
+    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'runner_unavailable' }));
     expect(loggerMocks.warn).toHaveBeenCalled();
     const logs = JSON.stringify(loggerMocks.warn.mock.calls);
     expect(logs).not.toContain('provider-private-detail');
@@ -847,19 +980,24 @@ describe('reflection-orchestrator › loop lifecycle', () => {
 // ── isAgentDirty (cross-agent dispatch fix) ─────────────────────────────
 
 describe('reflection-orchestrator › isAgentDirty', () => {
-  function writeConvIndex(uid: string, conv: { cid: string; agent_id: string }): void {
+  function writeConvIndex(uid: string, conv: { cid: string; agent_id?: string; agent_ids?: string[]; lastActive: number }): void {
     const idxPath = path.join(tmpDir, uid, 'cloud', 'chats', '_index.json');
     fs.mkdirSync(path.dirname(idxPath), { recursive: true });
     const list = fs.existsSync(idxPath) ? JSON.parse(fs.readFileSync(idxPath, 'utf8')) : [];
+    const at = new Date(conv.lastActive).toISOString();
     list.unshift({
       conversation_id: conv.cid,
       title: `t-${conv.cid}`,
       kind: conv.agent_id ? 'agent_run' : 'normal',
-      agent_id: conv.agent_id,
+      agent_id: conv.agent_id ?? '',
       skill_id: '',
       session_id: `gconv-${conv.cid}`,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: at,
+      updated_at: at,
+      // A fresh participant summary, as written once a turn has run.
+      agent_ids: conv.agent_ids ?? [],
+      commander_in_chat: true,
+      participant_summary_updated_at: at,
     });
     fs.writeFileSync(idxPath, JSON.stringify(list));
   }
@@ -870,41 +1008,64 @@ describe('reflection-orchestrator › isAgentDirty', () => {
     fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   }
 
-  it('detects dispatched-in agent by gmember mtime even when conv.agent_id differs', async () => {
-    // c1 started by "other", commander dispatched "target" via plan_set.
-    // No signals.jsonl entries. Old design's listConversations+filter would
-    // miss this; the new filesystem-scan path catches it.
-    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other' });
+  const now = Date.now();
+
+  it('defers a named agent when membership discovery fails and admits it after recovery', async () => {
+    const now = Date.now();
+    writeConvIndex(TEST_UID, { cid: 'bound', agent_id: 'target', lastActive: now - 2 * HOUR });
+    const sessions = path.join(tmpDir, TEST_UID, 'cloud', 'sessions');
+    const mod = await loadModule();
+    fs.mkdirSync(sessions, { recursive: true });
+    fs.renameSync(sessions, sessions + '-saved');
+    fs.writeFileSync(sessions, '');
+    expect(await mod.isAgentDirty(TEST_UID, 'target', 0, now)).toBe(false);
+    fs.unlinkSync(sessions);
+    fs.renameSync(sessions + '-saved', sessions);
+    expect(await mod.isAgentDirty(TEST_UID, 'target', 0, now)).toBe(true);
+  });
+
+  it('finds a conversation a named agent joined through the synced roster', async () => {
+    // Rounds that ran on another device leave no local member session; the
+    // roster is synced with the conversation.
+    writeConvIndex(TEST_UID, { cid: 'c1', agent_ids: ['target'], lastActive: now - 2 * HOUR });
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, 'target', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'someone-else', 0, now)).toBe(false);
+  });
+
+  it('still finds an older conversation known only from a local member session', async () => {
+    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other', lastActive: now - 2 * HOUR });
     writeSessionFile(TEST_UID, 'gmember-c1-target', [
       { role: 'assistant', content: [{ type: 'text', text: 'hi from target' }], ts: 100 },
     ]);
-
     const mod = await loadModule();
-    expect(await mod.isAgentDirty(TEST_UID, 'target', 0)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'target', 0, now)).toBe(true);
   });
 
-  it('returns false when gmember file mtime is older than sinceMs', async () => {
-    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other' });
-    const file = path.join(tmpDir, TEST_UID, 'cloud', 'sessions', 'gmember-c1-target.jsonl');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, '{"role":"assistant","content":[{"type":"text","text":"old"}],"ts":1}\n');
-    const ancient = Date.now() - 30 * 86400 * 1000;
-    fs.utimesSync(file, ancient / 1000, ancient / 1000);
-
+  it('waits until the conversation has been quiet for the idle window', async () => {
+    writeConvIndex(TEST_UID, { cid: 'c1', lastActive: now - 10 * 60 * 1000 });
     const mod = await loadModule();
-    const since = Date.now() - 86400 * 1000;  // 1 day ago
-    expect(await mod.isAgentDirty(TEST_UID, 'target', since)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, mod.DEFAULT_AGENT_ID, 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, mod.DEFAULT_AGENT_ID, 0, now + mod.CONVERSATION_IDLE_MS)).toBe(true);
   });
 
-  it('returns false when no gmember file exists for the agent', async () => {
-    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other' });
-    writeSessionFile(TEST_UID, 'gmember-c1-other', [
-      { role: 'assistant', content: [{ type: 'text', text: 'other' }], ts: 100 },
-    ]);
-
+  it('admits the next conversation at an already persisted activity timestamp', async () => {
     const mod = await loadModule();
-    // 'target' has no gmember file → not dirty (regardless of c1's existence)
-    expect(await mod.isAgentDirty(TEST_UID, 'target', 0)).toBe(false);
+    const ts = now - 5 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'b', lastActive: ts });
+    mod.writeReflectionState(TEST_UID, { lastReflectedAt: { _default: new Date(ts).toISOString() },
+      lastReflectedCid: { _default: 'a' } });
+    const reflect = vi.fn(async () => 'nothing_to_save' as const);
+    await mod.runOneCycle(TEST_UID, { now: () => now, reflect, isIdle: () => true });
+    expect(reflect).toHaveBeenCalledTimes(1);
+    expect(reflect.mock.calls[0]).toEqual(expect.arrayContaining([expect.objectContaining({ afterCid: 'a' })]));
+  });
+
+  it('ignores conversations whose activity is not after the cursor', async () => {
+    writeConvIndex(TEST_UID, { cid: 'c1', lastActive: now - 3 * HOUR });
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, mod.DEFAULT_AGENT_ID, now - 3 * HOUR, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, mod.DEFAULT_AGENT_ID, now - 4 * HOUR, now)).toBe(true);
   });
 });
 
@@ -974,36 +1135,58 @@ describe('reflection-orchestrator › state persistence', () => {
 });
 
 
-describe('reflection bounded busy retry', () => {
-  it('checks once after ten minutes, then skips to fourteen hours if still busy', async () => {
+describe('reflection scheduling: half-hourly checks while the user is away', () => {
+  const CHECK = 30 * 60 * 1000;
+  const NOW = Date.parse('2026-05-21T12:00:00Z');
+
+  it('starts only when the user is away and nothing runs, then rechecks every half hour', async () => {
     const mod = await loadModuleWithAgents([]);
+    expect(mod.CHECK_INTERVAL_MS).toBe(CHECK);
     vi.useFakeTimers({ now: Date.parse('2026-09-18T09:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    let busy = true;
+    let away = false;
     const reflect = vi.fn(async () => 'reflected' as const);
     const deferred = vi.fn();
     const loop = mod.startReflectionLoop(TEST_UID, { reflect, isDirty: async () => true,
-      isIdle: () => !busy, isModelUsable: () => true, onDeferred: deferred });
+      isIdle: () => away, isModelUsable: () => true, onDeferred: deferred });
     try {
       await vi.advanceTimersByTimeAsync(1);
-      expect(deferred).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000 - 1);
+      await vi.advanceTimersByTimeAsync(CHECK);
+      // No single retry that gives up: every check looks again.
       expect(deferred).toHaveBeenCalledTimes(2);
       expect(reflect).not.toHaveBeenCalled();
-      busy = false;
-      await vi.advanceTimersByTimeAsync(14 * 3600 * 1000 - 1);
-      expect(reflect).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
+      away = true;
+      await vi.advanceTimersByTimeAsync(CHECK);
       expect(reflect).toHaveBeenCalledTimes(1);
+      // The 4h per-agent cooldown, not the check interval, bounds model calls.
+      await vi.advanceTimersByTimeAsync(7 * CHECK);
+      expect(reflect).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(CHECK);
+      expect(reflect).toHaveBeenCalledTimes(2);
     } finally { loop.stop(); }
   });
 
-  it('retries an interrupted inference after ten minutes without recording a failure', async () => {
+  it('requires the user to have been away for USER_IDLE_MS before starting, and only task activity between batches', async () => {
+    const mod = await loadModule();
+    idleMocks.isBootAdmissionIdle.mockImplementation((ms?: number) => (ms ?? 2_000) < mod.USER_IDLE_MS);
+    const reflect = vi.fn(async () => 'reflected' as const);
+    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true })).toBe(0);
+    expect(reflect).not.toHaveBeenCalled();
+    expect(idleMocks.isBootAdmissionIdle).toHaveBeenCalledWith(mod.USER_IDLE_MS);
+
+    idleMocks.isBootAdmissionIdle.mockImplementation(() => true);
+    idleMocks.isBootAdmissionIdle.mockClear();
+    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true })).toBe(1);
+    expect(idleMocks.isBootAdmissionIdle.mock.calls[0]).toEqual([mod.USER_IDLE_MS]);
+    expect(idleMocks.isBootAdmissionIdle.mock.calls.slice(1).every(([ms]) => ms === 0)).toBe(true);
+  });
+
+  it('resumes an interrupted inference at the next check without recording a failure', async () => {
     const mod = await loadModuleWithAgents([]);
     const { yieldReflectionForTask } = await import('../../../src/main/features/reflection-coordination');
     vi.useFakeTimers({ now: Date.parse('2026-09-18T09:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let calls = 0;
     const reflect = vi.fn(async () => {
-      if (++calls === 1) return await new Promise<never>(() => {}); // Deliberately ignores abort.
+      if (++calls <= 2) return await new Promise<never>(() => {}); // Deliberately ignores abort.
       return 'reflected' as const;
     });
     const loop = mod.startReflectionLoop(TEST_UID, { reflect, isDirty: async () => true,
@@ -1014,37 +1197,21 @@ describe('reflection bounded busy retry', () => {
       expect(yieldReflectionForTask(TEST_UID)).toBeUndefined();
       await vi.advanceTimersByTimeAsync(0);
       expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000 - 1);
-      expect(reflect).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
+      // Interrupted again at the next check: still no failure, still retried.
+      await vi.advanceTimersByTimeAsync(CHECK);
       expect(reflect).toHaveBeenCalledTimes(2);
-      expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeTruthy();
-    } finally { loop.stop(); }
-  });
-
-  it('an interruption during the one retry cannot schedule a third attempt', async () => {
-    const mod = await loadModuleWithAgents([]);
-    const { yieldReflectionForTask } = await import('../../../src/main/features/reflection-coordination');
-    vi.useFakeTimers({ now: Date.parse('2026-09-18T09:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    let idle = false;
-    const reflect = vi.fn(async () => new Promise<never>(() => {}));
-    const loop = mod.startReflectionLoop(TEST_UID, { reflect, isDirty: async () => true,
-      isIdle: () => idle, isModelUsable: () => true });
-    try {
-      await vi.advanceTimersByTimeAsync(1);
-      idle = true;
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-      expect(reflect).toHaveBeenCalledTimes(1);
       yieldReflectionForTask(TEST_UID);
       await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(14 * 3600 * 1000 - 1);
-      expect(reflect).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(reflect).toHaveBeenCalledTimes(2);
+      expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
+      await vi.advanceTimersByTimeAsync(CHECK);
+      expect(reflect).toHaveBeenCalledTimes(3);
+      const state = mod.readReflectionState(TEST_UID);
+      expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeTruthy();
+      expect(state.failureStreak).toBeUndefined();
     } finally { loop.stop(); await vi.advanceTimersByTimeAsync(0); }
   });
 
-  it('stopping a pending busy retry leaves no later execution', async () => {
+  it('stopping a pending check leaves no later execution', async () => {
     const mod = await loadModuleWithAgents([]);
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let idle = false;
@@ -1055,5 +1222,305 @@ describe('reflection bounded busy retry', () => {
     idle = true;
     await vi.advanceTimersByTimeAsync(15 * 3600 * 1000);
     expect(reflect).not.toHaveBeenCalled();
+  });
+});
+
+describe('reflection batches and reading position', () => {
+  const NOW = Date.parse('2026-05-21T12:00:00Z');
+  it('reads a backlog in up to MAX_BATCHES_PER_AGENT batches, moving the cursor to each batch end', async () => {
+    const mod = await loadModule();
+    const ends = [{ ms: 1_000, cid: 'a' }, { ms: 2_000, cid: 'b' }, { ms: 3_000, cid: 'c' }, { ms: 4_000, cid: 'd' }];
+    const seen: Array<[number, string | undefined]> = [];
+    let batch = 0;
+    const reflect = vi.fn(async (_uid: string, _agent: string, since: number, _s?: AbortSignal, _w?: () => void,
+      _d?: (pending: boolean) => void, opts?: { afterCid?: string; idleBeforeMs?: number }) => {
+      seen.push([since, opts?.afterCid]);
+      expect(opts?.idleBeforeMs).toBe(NOW - mod.CONVERSATION_IDLE_MS);
+      const through = ends[batch++];
+      return { outcome: 'reflected' as const, through, remaining: 10 - batch, read: 2 };
+    });
+    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true })).toBe(1);
+    expect(reflect).toHaveBeenCalledTimes(mod.MAX_BATCHES_PER_AGENT);
+    // Each batch starts where the previous one ended.
+    expect(seen.slice(1)).toEqual([[1_000, 'a'], [2_000, 'b']]);
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(3_000).toISOString());
+    expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('c');
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 6 }));
+  });
+
+  it('stops once a batch leaves nothing unread', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn(async () => ({ outcome: 'nothing_to_save' as const, through: { ms: 5_000, cid: 'z' }, remaining: 0, read: 1 }));
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true });
+    expect(reflect).toHaveBeenCalledTimes(1);
+    expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(5_000).toISOString());
+  });
+
+  it('preserves the last known backlog if the next transcript cannot be read', async () => {
+    const mod = await loadModuleWithRunner({ writes: 1 });
+    const transcript = await import('../../../src/main/features/reflection-transcript');
+    const stats = { convsConsidered: 1, convsIncluded: 1, convsTruncated: 0, estimatedTokens: 10 };
+    const build = vi.spyOn(transcript, 'buildTranscript')
+      .mockResolvedValueOnce({ text: 'first batch', through: MOCK_TRANSCRIPT_THROUGH, remaining: 2, projectIds: [], stats })
+      .mockResolvedValueOnce({ unavailable: true, text: '', remaining: 0, projectIds: [],
+        stats: { convsConsidered: 0, convsIncluded: 0, convsTruncated: 0, estimatedTokens: 0 } });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    expect(build).toHaveBeenCalledTimes(2);
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 1 }));
+    expect(mod.readReflectionState(TEST_UID).lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe(MOCK_TRANSCRIPT_THROUGH.cid);
+  });
+
+  it('reports a later batch failure even when the same agent already wrote a note', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn().mockResolvedValueOnce({ outcome: 'reflected', through: { ms: 1_000, cid: 'a' }, remaining: 1, read: 1 })
+      .mockRejectedValueOnce(new Error('provider failure'));
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true });
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 0, failed: 1 }));
+    expect(mod.readReflectionState(TEST_UID).lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('a');
+  });
+
+  it('yields between batches when a task starts', async () => {
+    const mod = await loadModule();
+    let idle = true;
+    const reflect = vi.fn(async () => { idle = false; return { outcome: 'reflected' as const, through: { ms: 1_000, cid: 'a' }, remaining: 4, read: 1 }; });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true, isIdle: () => idle });
+    expect(reflect).toHaveBeenCalledTimes(1);
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 1 }));
+    expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(1_000).toISOString());
+  });
+
+  it('keeps the cursor when a real batch selected nothing, so unsettled conversations stay unread', async () => {
+    const mod = await loadModule();
+    writeReflectionState(TEST_UID, { [mod.DEFAULT_AGENT_ID]: new Date(1_000).toISOString() });
+    const reflect = vi.fn(async () => ({ outcome: 'nothing_to_reflect' as const, remaining: 0, read: 0 }));
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true });
+    expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(1_000).toISOString());
+  });
+
+  it('a deadline after durable writes consumes only what the batch had selected', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn(async (_uid: string, _agent: string, _since: number, _signal?: AbortSignal,
+      onWrite?: () => void, _d?: (pending: boolean) => void,
+      opts?: { onSelected?: (selection: { through?: { ms: number; cid?: string }; remaining: number; read: number }) => void }) => {
+      opts?.onSelected?.({ through: { ms: 2_000, cid: 'b' }, remaining: 3, read: 2 });
+      onWrite?.();
+      return await new Promise<never>(() => {});
+    });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true, perAgentTimeoutMs: 20 });
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(2_000).toISOString());
+    expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('b');
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 2 }));
+  });
+
+  it('skips a batch that keeps timing out to the extent it had selected', async () => {
+    const mod = await loadModule();
+    const reflect = vi.fn(async (_uid: string, _agent: string, _since: number, _signal?: AbortSignal,
+      _w?: () => void, _d?: (pending: boolean) => void,
+      opts?: { onSelected?: (selection: { through?: { ms: number; cid?: string }; remaining: number; read: number }) => void }) => {
+      opts?.onSelected?.({ through: { ms: 3_000, cid: 'slow' }, remaining: 2, read: 1 });
+      return await new Promise<never>(() => {});
+    });
+    let t = NOW;
+    for (let i = 0; i < mod.MAX_FAILURE_STREAK; i++) {
+      await mod.runOneCycle(TEST_UID, { now: () => t, reflect, isDirty: async () => true, perAgentTimeoutMs: 20 });
+      expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 1 }));
+      t += 70 * HOUR;
+    }
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(3_000).toISOString());
+    expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('slow');
+    expect(state.failureStreak).toBeUndefined();
+  });
+
+
+});
+
+// ── Tool room in the real reflection loop ──────────────────────────────────
+
+describe('reflection-orchestrator › tool room in a real reflection loop', () => {
+  /** Run the production reflection loop with evidence filling the budget the
+   *  host hands to the transcript builder. A named Agent replaces its note;
+   *  Commander first reads two memory entries at the entry limit and adds one,
+   *  then replaces its note. Everything sits at its limit in the costliest
+   *  (CJK) script, the case the reserve is sized for. */
+  async function runReflectionLoop(reserveTokens: number, commander: boolean) {
+    const { AgentRunner } = await import('../../../src/core-agent/src/agent/runner');
+    const { createConfig } = await import('../../../src/core-agent/src/config/loader');
+    const { ProviderRegistry } = await import('../../../src/core-agent/src/providers/registry');
+    const { createMetacognitionTool } = await import('../../../src/core-agent/src/tools/metacognition-tool');
+    const { createCrossSessionMemoryTool } = await import('../../../src/core-agent/src/tools/memory-tool');
+    const { buildReviewPrompt } = await import('../../../src/core-agent/src/evolution/metacognition');
+    const { EXPERIENCE_CHAR_LIMIT } = await import('../../../src/main/features/metacognition-state');
+    const { ENTRY_CHAR_LIMIT } = await import('../../../src/main/features/memory-store');
+    let note = '经'.repeat(EXPERIENCE_CHAR_LIMIT);
+    const tools = [createMetacognitionTool({
+      write: (content) => { note = content; return { ok: true, usage: { current: content.length, limit: EXPERIENCE_CHAR_LIMIT } }; },
+    }, EXPERIENCE_CHAR_LIMIT)];
+    const added: string[] = [];
+    if (commander) {
+      const fail = () => ({ ok: false, error: 'not offered' });
+      tools.push(createCrossSessionMemoryTool({
+        read: (_tier, id) => ({ ok: true, entry: { id, text: '记'.repeat(ENTRY_CHAR_LIMIT) } }),
+        add: (_tier, content) => { added.push(content); return { ok: true, changed: true, entry: { id: '0123456789', summary: content.slice(0, 40) }, usage: { entries: 3 } }; },
+        replace: fail, remove: fail, list: fail, batch: fail, search: fail,
+      }, { reflectionProjectIds: ['p_gtm'] }));
+    }
+    const tokens = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    const call = (id: string, name: string, input: Record<string, unknown>) => ({ type: 'tool_use' as const, id, name, input });
+    const script = [
+      ...(commander ? [
+        { stopReason: 'tool_use', content: [
+          call('r1', 'cross_session_memory', { action: 'read', target: 'user', id: '0123456789' }),
+          call('r2', 'cross_session_memory', { action: 'read', target: 'project', project_id: 'p_gtm', id: 'abcdef0123' }),
+        ] },
+        { stopReason: 'tool_use', content: [call('a1', 'cross_session_memory',
+          { action: 'add', target: 'project', project_id: 'p_gtm', content: '对比页有效，词汇页无效（截至 2026-11-20）' })] },
+      ] : []),
+      { stopReason: 'tool_use', content: [call('w1', 'metacognition', { content: '新'.repeat(EXPERIENCE_CHAR_LIMIT) })] },
+      { stopReason: 'end_turn', content: [{ type: 'text' as const, text: 'saved' }] },
+    ];
+    let calls = 0;
+    const providers = new ProviderRegistry();
+    providers.registerFactory('mock', () => ({ id: 'mock', name: 'Mock',
+      async complete() { return { model: 'mock-model', usage: tokens, ...script[Math.min(calls++, script.length - 1)] } as never; },
+      async validateAuth() { return true; },
+      async *stream() { /* reflection uses complete() */ },
+    }) as never);
+    const runner = new AgentRunner({
+      config: createConfig({
+        agent: { defaultProvider: 'mock', defaultModel: 'mock-model' }, evolution: { enabled: false },
+        models: { catalog: { 'mock-model': { provider: 'mock', model: 'mock-model', contextWindow: 96_000, maxOutputTokens: 8_000 } } },
+      }),
+      providers, tools,
+    });
+    const memory = commander ? { user: ['- [0123456789] 先说结论'], projects: [{ id: 'p_gtm', lines: ['- [abcdef0123] 对比页 (+)'] }] } : undefined;
+    const fixed = buildReviewPrompt({ experience: note, transcript: '', memory, languageName: 'Chinese (简体中文)' });
+    const evidenceBudget = Math.max(0, runner.getReflectionInputBudget(fixed) - reserveTokens);
+    // Fill the evidence budget the way the transcript builder may: up to it.
+    const transcript = '对'.repeat(Math.floor(evidenceBudget / 1.5));
+    const prompt = buildReviewPrompt({ experience: note, transcript, memory, languageName: 'Chinese (简体中文)' });
+    let writes = 0;
+    const failures: Array<{ kind: string; error?: unknown }> = [];
+    const writesBeforeFailure: number[] = [];
+    const text = await runner.runReflection(prompt, undefined, undefined, undefined,
+      () => { writes += 1; }, (failure) => { failures.push(failure); writesBeforeFailure.push(writes); });
+    return { text, writes, failures, writesBeforeFailure, note, added };
+  }
+
+  it.each([
+    ['a named Agent', false, 'REFLECTION_NOTE_TOOL_RESERVE_TOKENS', 1],
+    ['Commander', true, 'REFLECTION_COMMANDER_TOOL_RESERVE_TOKENS', 2],
+  ] as const)('lets %s finish every write with evidence filling its budget', async (_label, commander, reserveName, expectedWrites) => {
+    const mod = await loadModule();
+    const reserve = mod[reserveName];
+    expect(reserve).toBeGreaterThan(0);
+    const run = await runReflectionLoop(reserve, commander);
+    // Every write lands. The closing answer round may still be refused for
+    // capacity; by then the writes are durable and the host counts the agent
+    // as reflected, so only an overflow after the last write is allowed.
+    expect(run.writes).toBe(expectedWrites);
+    expect(run.note).toBe('新'.repeat(run.note.length));
+    expect(run.added).toHaveLength(commander ? 1 : 0);
+    expect(run.writesBeforeFailure).toEqual(run.failures.length ? [expectedWrites] : []);
+    for (const failure of run.failures) {
+      expect(failure).toEqual({ kind: 'llm_error', error: expect.objectContaining({ code: 'CONTEXT_OVERFLOW' }) });
+    }
+  });
+
+  it('runs out of room for Commander\'s memory reads with only the note reserve (negative control)', async () => {
+    const mod = await loadModule();
+    const run = await runReflectionLoop(mod.REFLECTION_NOTE_TOOL_RESERVE_TOKENS, true);
+    expect(run.writes).toBeLessThan(2);
+    expect(run.failures).toEqual([{ kind: 'llm_error', error: expect.objectContaining({ code: 'CONTEXT_OVERFLOW' }) }]);
+  });
+
+  it('reproduces the overflow without any reserve (negative control)', async () => {
+    // The 2026-11-25 failure: evidence filled the safe capacity, so the round
+    // after the first tool call (here Commander's memory reads) was refused
+    // before inference and nothing was saved.
+    const run = await runReflectionLoop(0, true);
+    expect(run.text).toBe('');
+    expect(run.writes).toBe(0);
+    expect(run.failures).toEqual([{ kind: 'llm_error', error: expect.objectContaining({ code: 'CONTEXT_OVERFLOW' }) }]);
+  });
+});
+
+// ── Commander's memory destinations ────────────────────────────────────────
+
+describe('reflection-orchestrator › Commander writes memory, named Agents do not', () => {
+  const NOW = Date.parse('2026-05-21T12:00:00Z');
+  const newCalls = () => ({ transcripts: [] as any[], builds: [] as any[], prompts: [] as string[] });
+
+  it('offers the restricted memory tool over the batch\'s private projects and lists their entries', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 1, responseText: 'saved', projectIds: ['p_gtm'], calls });
+    const memory = await import('../../../src/main/features/memory');
+    memory.addEntry(TEST_UID, 'user', 'Prefers conclusions first');
+    memory.addEntry(TEST_UID, { project: 'p_gtm' }, 'Comparison pages convert (as of 2026-11-18)');
+    memory.addEntry(TEST_UID, { project: 'p_other' }, 'Unrelated project fact');
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    // Built once to size the evidence, then again with the batch's projects.
+    expect(calls.builds.map((b) => b.reflectionMemoryProjectIds)).toEqual([[], ['p_gtm']]);
+    const prompt = calls.prompts[0];
+    expect(prompt).toContain('**About the user (current entries)**:');
+    expect(prompt).toMatch(/- \[[0-9a-f]{10}\] Prefers conclusions first/);
+    expect(prompt).toContain('Project p_gtm:');
+    expect(prompt).toMatch(/- \[[0-9a-f]{10}\] Comparison pages convert \(as of 2026-11-18\)/);
+    expect(prompt).not.toContain('Unrelated project fact');
+    expect(prompt).toContain('Decide where each lesson holds');
+  });
+
+  it('builds Commander\'s tool once when the batch has no project', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 0, calls });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    expect(calls.builds.map((b) => b.reflectionMemoryProjectIds)).toEqual([[]]);
+    expect(calls.prompts[0]).toContain('**About the user (current entries)**:\n(None yet.)');
+    expect(calls.prompts[0]).not.toContain('**Project memory');
+  });
+
+
+
+  it('gives a named Agent neither the memory tool, the memory lists nor project labels', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 0, agents: ['writer'], calls });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async (_uid, agentId) => agentId === 'writer' });
+    const writerBuild = calls.builds.find((b) => b.agentId === 'writer')!;
+    expect(writerBuild).not.toHaveProperty('reflectionMemoryProjectIds');
+    const writerTranscript = calls.transcripts.find((c) => c.agentId === 'writer')!;
+    expect(writerTranscript.opts).not.toHaveProperty('projectLabel');
+    const prompt = calls.prompts.at(-1)!;
+    expect(prompt).not.toContain('About the user (current entries)');
+    expect(prompt).toContain('When skill_manage is available');
+  });
+
+  it('tells a named Agent its catalog name and the id its turns carry; Commander gets neither', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 0, agents: ['a1b2c3', 'unnamed'], agentNames: { a1b2c3: 'Writer' }, calls });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    expect(calls.prompts).toHaveLength(3);
+    const [commanderPrompt, ...agentPrompts] = calls.prompts;
+    expect(commanderPrompt).toContain('About the user (current entries)');
+    expect(commanderPrompt).not.toContain('You are ');
+    expect(agentPrompts.filter((p) => p.includes('You are Writer; your turns in the transcript are labeled a1b2c3.'))).toHaveLength(1);
+    // A catalog entry without a name gets no identity line rather than a guess.
+    expect(agentPrompts.filter((p) => p.includes('You are '))).toHaveLength(1);
+  });
+
+  it('chooses the batch again without the project lists\' room when they do not fit beside it', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 0, inputBudget: 60_000, projectIds: ['p_gtm'], estimatedTokens: 1_000_000, calls });
+    const memory = await import('../../../src/main/features/memory');
+    for (let i = 0; i < 30; i++) memory.addEntry(TEST_UID, { project: 'p_gtm' }, `Decision ${i}: ${'x'.repeat(150)}`);
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    const commanderCalls = calls.transcripts.filter((c) => c.agentId === '_default');
+    expect(commanderCalls).toHaveLength(2);
+    expect(commanderCalls[1].budget).toBeLessThan(commanderCalls[0].budget);
+    const { estimateBudgetTokens } = await import('../../../src/main/util/token-estimate');
+    const { reflectionMemoryEvidence } = await import('../../../src/main/features/memory');
+    const listsText = reflectionMemoryEvidence(TEST_UID, ['p_gtm']).projects[0].lines.join('\n');
+    expect(commanderCalls[0].budget - commanderCalls[1].budget).toBeGreaterThanOrEqual(estimateBudgetTokens(listsText));
   });
 });

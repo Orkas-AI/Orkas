@@ -24,7 +24,7 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function writeRemoteConfig(value: unknown): Promise<void> {
+async function writeRemoteConfig(value: unknown, sharepoint?: boolean): Promise<void> {
   const users = await import('../../../../src/main/features/users');
   const paths = await import('../../../../src/main/paths');
   const storage = await import('../../../../src/main/storage');
@@ -32,7 +32,10 @@ async function writeRemoteConfig(value: unknown): Promise<void> {
   storage.writeJsonSync(paths.userRemoteConfigFile(TEST_UID), {
     version: 1,
     active: {
-      immediate: { google_connectors: value },
+      immediate: {
+        google_connectors: value,
+        ...(sharepoint === undefined ? {} : { 'connectors.sharepoint_available': sharepoint }),
+      },
       restart: {},
     },
   });
@@ -55,6 +58,15 @@ function connectedInstance(id: string) {
 describe('connector availability gates', () => {
   const releasedComposioGoogleIds = ['gmail'];
   const legacyGoogleIds = ['google-workspace', 'gcal', 'gdocs', 'gsheets', 'gtasks'];
+
+  it('only enables SharePoint on a backend that advertises the released OAuth provider', async () => {
+    const { connectorAvailabilityForId, assertConnectorRuntimeEnabled } = await import('../../../../src/main/features/connectors/availability');
+    expect(connectorAvailabilityForId('sharepoint')).toBe('visible_disabled');
+    expect(() => assertConnectorRuntimeEnabled('sharepoint')).toThrow('connector_unsupported');
+    await writeRemoteConfig(undefined, true);
+    expect(connectorAvailabilityForId('sharepoint')).toBe('enabled');
+    expect(() => assertConnectorRuntimeEnabled('sharepoint')).not.toThrow();
+  });
 
   it('keeps Gmail visible while legacy Google connectors remain disabled by default', async () => {
     const catalog = await import('../../../../src/main/features/connectors/catalog');

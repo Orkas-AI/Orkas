@@ -15,7 +15,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeF
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-import { expect, test } from './fixtures/orkas';
+import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 
 /** A real decodable PNG rather than a pasted blob, so the preview under test
  *  has actual bytes and an intrinsic size. */
@@ -79,7 +79,7 @@ function wavBytes(): Buffer {
 
 test.describe.configure({ timeout: 120_000 });
 
-test('reopens a VideoStudio preview from the task workspace in a mixed Agent conversation', async ({ orkas }) => {
+test('reopens legacy media from native and VideoStudio authors after reload', async ({ orkas }) => {
   const page = orkas.page!;
   const { conversation: { conversation_id: cid } } = await orkas.invoke<any>('conversations.create', {
     title: 'Mixed Agent video task',
@@ -92,7 +92,7 @@ test('reopens a VideoStudio preview from the task workspace in a mixed Agent con
   writeFileSync(path.join(taskDir, 'main-v6.mp4'), readFileSync(path.join(__dirname, 'fixtures/content-workbench-preview.mp4')));
   writeFileSync(path.join(codingDir, 'main-v6.mp4'), 'unrelated file with the same name');
 
-  const { uid, videoStudioId } = await orkas.electronApp!.evaluate(async (_electron, input) => {
+  const { uid, videoStudioId, nativeId } = await orkas.electronApp!.evaluate(async (_electron, input) => {
     const require = (process as any).mainModule.require.bind((process as any).mainModule);
     const uid = require(`${input.root}/features/users.ts`).getActiveUserId();
     const workspace = require(`${input.root}/features/user_workspace.ts`);
@@ -100,24 +100,36 @@ test('reopens a VideoStudio preview from the task workspace in a mixed Agent con
     await require(`${input.root}/features/group_chat/state.ts`).setWorkspaceDirOnce(uid, input.cid, 'promo');
     require(`${input.root}/features/local_agents/project-directory.ts`).writeCodingDirectory(uid, input.cid, input.codingDir, true);
     const { VIDEO_STUDIO_AGENT_ID } = require(`${input.root}/model/core-agent/tool-catalog.ts`);
-    return { uid, videoStudioId: VIDEO_STUDIO_AGENT_ID };
+    const native = await require(`${input.root}/features/agents.ts`).createCustomAgent({ name: 'MediaAuthor', description_en: 'Creates media' });
+    if (!native) throw new Error('Could not create the native media author');
+    return { uid, videoStudioId: VIDEO_STUDIO_AGENT_ID, nativeId: native.agent_id };
   }, { root: path.resolve(__dirname, '../../src/main'), cid, taskRoot, codingDir });
   const history = path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', `${cid}.jsonl`);
-  appendFileSync(history, JSON.stringify({
-    id: 'legacy-video-reply', ts: '2026-11-26T15:34:26', from: videoStudioId, to: ['user'],
+  const authors = [videoStudioId, nativeId, 'commander'];
+  const records = authors.map((from, index) => JSON.stringify({
+    id: `legacy-video-reply-${index}`, ts: '2026-11-26T15:34:26', from, to: ['user'],
     text: 'A revised cut is pending. [Original v6](main-v6.mp4) is still available.',
-  }) + '\n');
+  }));
+  appendFileSync(history, records.join('\n') + '\n');
 
   await page.evaluate(async id => {
     await (window as any).loadConversations();
     await (window as any).setView('conversation', id);
   }, cid);
-  const reply = page.locator('#chat-history .chat-message[data-msg-id="legacy-video-reply"]');
-  const video = reply.locator('video');
   const expectPlayable = async () => {
-    await expect(video).toHaveCount(1);
-    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
-    await expect(reply.locator('.chat-md-video-load-failure, .chat-md-video-missing')).toHaveCount(0);
+    for (const index of authors.keys()) {
+      const reply = page.locator(`#chat-history .chat-message[data-msg-id="legacy-video-reply-${index}"]`);
+      const video = reply.locator('video');
+      await expect(video).toHaveCount(1);
+      await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
+      await video.evaluate(async (el: HTMLVideoElement) => {
+        el.muted = true;
+        await el.play();
+      });
+      await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(0);
+      await video.evaluate((el: HTMLVideoElement) => el.pause());
+      await expect(reply.locator('.chat-md-video-load-failure, .chat-md-video-missing')).toHaveCount(0);
+    }
   };
   await expectPlayable();
   await page.reload();
@@ -164,6 +176,169 @@ test('task attachments include early uploads beyond the history page and survive
   await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveCount(0);
   await page.evaluate(id => (window as any).ConversationInfo.refreshAttachments(id), cid);
   await expect(panel.locator('.ci-attach-row')).toHaveCount(2);
+});
+
+test.describe('task file availability', () => {
+
+
+  test('keeps a task result openable after a large dependency subtree fills the file budget', async ({ orkas }) => {
+    const page = orkas.page!;
+    const { conversation: { conversation_id: cid } } = await orkas.invoke<{
+      conversation: { conversation_id: string };
+    }>('conversations.create', { title: 'Build and test a project' });
+    const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+    const deps = path.join(root, 'node_modules', 'example', 'lib');
+    mkdirSync(deps, { recursive: true });
+    mkdirSync(path.join(root, 'src'), { recursive: true });
+    writeFileSync(path.join(root, 'src', 'main.ts'), 'export const value = 1;');
+    writeFileSync(path.join(root, 'result.txt'), 'Build result is intact.');
+    for (let i = 0; i < 5000; i++) writeFileSync(path.join(deps, `file-${i}.js`), '');
+
+    const inventory = await orkas.invoke<{ count: number; truncated: boolean; items: Array<{ relPath: string }> }>(
+      'conversations.files.list', { cid },
+    );
+    expect(inventory).toMatchObject({ count: 5000, truncated: true });
+    expect(inventory.items.map(row => row.relPath)).toEqual(expect.arrayContaining(['result.txt', 'src/main.ts']));
+    await page.evaluate(async id => {
+      const win = window as any;
+      await win.setLang('en');
+      await win.loadConversations();
+      await win.setView('conversation', id);
+    }, cid);
+    const panel = page.locator('#conversation-info-panel');
+    if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+    const row = panel.locator('.conversation-info-file', { hasText: 'result.txt' });
+    await expect(row).toBeVisible();
+    const preview = await orkas.openPreview(() => row.click());
+    await expect(preview.locator('body')).toContainText('Build result is intact.');
+    await orkas.closePreview(preview);
+  });
+
+  test('opens a current local deliverable when chat history could not refresh', async ({ orkas }, info) => {
+    const page = orkas.page!;
+    const { conversation: { conversation_id: cid } } = await orkas.invoke<{
+      conversation: { conversation_id: string };
+    }>('conversations.create', { title: 'Monthly report delivery' });
+    const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(root, 'original-report.txt'), 'Original report content.');
+    await page.evaluate(async id => {
+      const win = window as any;
+      await win.setLang('en');
+      await win.loadConversations();
+      await win.setView('conversation', id);
+    }, cid);
+    await page.locator('#conversation-info-toggle').click();
+    const panel = page.locator('#conversation-info-panel');
+    const original = panel.locator('.conversation-info-file', { hasText: 'original-report.txt' });
+    await expect(original).toBeVisible();
+
+    const revisionName = 'revised-monthly-planning-report.txt';
+    writeFileSync(path.join(root, revisionName), 'Current report content.');
+    const inventory = await orkas.invoke<{ items: Array<{ name: string }> }>('conversations.files.list', { cid });
+    expect(inventory.items.map(row => row.name).sort()).toEqual(['original-report.txt', revisionName]);
+    const intercepted = await page.evaluate(async id => {
+      const win = window as any;
+      const originalFetch = win.apiFetch;
+      const history = `/api/conversations/${encodeURIComponent(id)}/history`;
+      let failures = 0;
+      win.apiFetch = (url: string, ...args: unknown[]) => {
+        if (!url.startsWith(history)) return originalFetch(url, ...args);
+        failures += 1;
+        return Promise.resolve({ json: async () => ({ ok: false, error: 'Controlled test history failure' }) });
+      };
+      try { await win.ConversationInfo.refresh(id); }
+      finally { win.apiFetch = originalFetch; }
+      return failures;
+    }, cid);
+    expect(intercepted).toBeGreaterThan(0);
+    const revision = panel.locator('.conversation-info-file', { hasText: revisionName });
+    await expect(original).toBeVisible();
+    await expect(revision).toBeInViewport();
+    await expect(panel.locator('.conversation-info-empty.is-error')).toHaveCount(0);
+    await panel.screenshot({ path: info.outputPath('files-after-history-failure-en.png') });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await expect(revision).toBeInViewport();
+    await panel.screenshot({ path: info.outputPath('files-after-history-failure-zh-narrow.png') });
+    const preview = await orkas.openPreview(() => revision.click());
+    await expect(preview.locator('body')).toContainText('Current report content.');
+    await orkas.closePreview(preview);
+  });
+
+  test('keeps confirmed files on a read failure and updates the list after retry', async ({ orkas }, info) => {
+    const page = orkas.page!;
+    const { conversation: { conversation_id: cid } } = await orkas.invoke<{
+      conversation: { conversation_id: string };
+    }>('conversations.create', { title: 'Report delivery' });
+    const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+    const output = path.join(root, 'delivered-report.txt');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(output, 'Confirmed report bytes.');
+    await page.evaluate(async id => {
+      const win = window as any;
+      await win.setLang('en');
+      await win.loadConversations();
+      await win.setView('conversation', id);
+    }, cid);
+
+    const failNextRead = async () => {
+      await orkas.electronApp!.evaluate(({ ipcMain }, input) => {
+        const require = (process as any).mainModule.require.bind((process as any).mainModule);
+        const fs = require('node:fs/promises');
+        const sync = require('node:module').syncBuiltinESMExports;
+        const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+        ipcMain.removeHandler('orkas.invoke');
+        ipcMain.handle('orkas.invoke', async (event, packet) => {
+          if (packet.channel !== 'conversations.files.list' || packet.payload?.cid !== input.cid) return original(event, packet);
+          ipcMain.removeHandler('orkas.invoke');
+          ipcMain.handle('orkas.invoke', original);
+          const stat = fs.stat;
+          fs.stat = async (target: unknown, ...args: unknown[]) => {
+            if (target === input.root) throw Object.assign(new Error('Controlled workspace read failure'), { code: 'EIO' });
+            return stat(target, ...args);
+          };
+          sync();
+          try { return await original(event, packet); }
+          finally { fs.stat = stat; sync(); }
+        });
+      }, { cid, root });
+    };
+    const panel = page.locator('#conversation-info-panel');
+    const file = panel.locator('.conversation-info-file', { hasText: 'delivered-report.txt' });
+    const empty = panel.locator('.conversation-info-empty', { hasText: 'No files yet' });
+    const retry = panel.getByRole('button', { name: 'Refresh', exact: true });
+    await failNextRead();
+    await page.locator('#conversation-info-toggle').click();
+    await expect(panel.getByRole('status')).toContainText('Could not load the full file list.');
+    await expect(empty).toBeHidden();
+    await retry.focus();
+    await page.keyboard.press('Enter');
+    await expect(file).toBeVisible();
+
+    await failNextRead();
+    await page.evaluate(id => (window as any).ConversationInfo.refreshFiles(id, { silent: true }), cid);
+    await expect(panel.getByRole('status')).toContainText('Could not load the full file list.');
+    await expect(file).toBeVisible();
+    expect(readFileSync(output, 'utf8')).toBe('Confirmed report bytes.');
+    await panel.screenshot({ path: info.outputPath('file-refresh-error-en.png') });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await expect(panel.getByRole('status')).toContainText('无法完整加载文件列表。');
+    await expect(panel.getByRole('button', { name: '刷新', exact: true })).toBeInViewport();
+    await panel.screenshot({ path: info.outputPath('file-refresh-error-zh-narrow.png') });
+    await page.evaluate(() => (window as any).setLang('en'));
+    await retry.click();
+    await expect(panel.getByRole('status')).toHaveCount(0);
+    const preview = await orkas.openPreview(() => file.click());
+    await expect(preview.locator('body')).toContainText('Confirmed report bytes.');
+    await orkas.closePreview(preview);
+
+    unlinkSync(output);
+    await page.evaluate(id => (window as any).ConversationInfo.refreshFiles(id, { silent: true }), cid);
+    await expect(file).toHaveCount(0);
+    await expect(empty).toBeVisible();
+  });
 });
 
 test('task inventory keeps new files and attachments across full and partial refresh races', async ({ orkas }, testInfo) => {
@@ -315,6 +490,98 @@ test('task details remembers open and closed panels and each selected tab across
   await expect(panel).toBeHidden();
 });
 
+async function waitForOutputPublication(app: OrkasTestApp): Promise<void> {
+  const cid = await app.page!.evaluate<string>('currentCid');
+  expect(typeof cid).toBe('string');
+  expect(cid).not.toBe('');
+  await expect.poll(() => app.electronApp!.evaluate((_electron, conversationId) => {
+    const req = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid = req('./src/main/features/users.ts').getActiveUserId();
+    return req('./src/main/features/group_chat/bus.ts').isQuiescent(uid, conversationId);
+  }, cid), { timeout: 20_000 }).toBe(true);
+}
+
+test.describe('mixed-format delivery', () => {
+  for (const { explicit, outside } of [
+    { explicit: false, outside: false },
+    { explicit: true, outside: false },
+    { explicit: false, outside: true },
+  ]) {
+    test(`opens both weekly report formats with ${explicit ? 'explicit' : 'automatic'} delivery in the ${outside ? 'workspace root' : 'task folder'}`, async ({ modelOrkas: app }, testInfo) => {
+      test.setTimeout(120_000);
+      const page = app.page!;
+      const files = [
+        { path: 'weekly-report.md', content: '# Weekly report\n\nPlanning starts on Monday.' },
+        { path: 'weekly-report.html', content: '<!doctype html><title>Weekly report</title><h1>Weekly report</h1><p>Planning starts on Monday.</p>' },
+      ];
+      const toolPath = (name: string) => outside ? path.join(app.userWorkspaceRoot, name) : name;
+      app.setModelRequestScript((request, tools) => {
+        const messages = request.messages as Array<{ role: string; tool_call_id?: string }>;
+        const receipt = (id: string) => messages.find(row => row.role === 'tool' && row.tool_call_id === id);
+        if (!tools.has('write_file')) {
+          return { calls: [{ callId: 'load-output', name: 'tool_load', args: { groups: ['workspace.write.output'] } }] };
+        }
+        for (const [i, file] of files.entries()) {
+          if (!receipt(`write-${i}`)) return { calls: [{ callId: `write-${i}`, name: 'write_file', args: { ...file, path: toolPath(file.path) } }] };
+        }
+        if (explicit && !receipt('deliver-both')) {
+          return { calls: [{ callId: 'deliver-both', name: 'publish_outputs', args: { paths: files.map(file => toolPath(file.path)) } }] };
+        }
+        return { text: 'The weekly report is ready in Markdown and HTML.' };
+      });
+      await page.locator('#new-chat-input').fill('Create a short weekly report about Monday planning and deliver it in both editable Markdown and HTML.');
+      await page.locator('#new-chat-send-btn').click();
+      const response = page.locator('#chat-history .chat-message.assistant').filter({ hasText: 'The weekly report is ready in Markdown and HTML.' });
+      await expect(response).toHaveCount(1);
+      await waitForOutputPublication(app);
+      const cid = await page.evaluate<string>('currentCid');
+      const listing = await app.invoke<{ root: string; items: Array<{ name: string }> }>('conversations.files.list', { cid });
+      for (const file of files) {
+        expect(readFileSync(path.join(outside ? app.userWorkspaceRoot : listing.root, file.path), 'utf8')).toBe(file.content);
+      }
+      const chips = response.locator('.chat-msg-produced-label');
+      await expect(chips).toHaveText(explicit ? ['weekly-report.md', 'weekly-report.html'] : ['weekly-report.html', 'weekly-report.md']);
+      expect(listing.items.map(item => item.name).sort()).toEqual(['weekly-report.html', 'weekly-report.md']);
+
+      const markdown = await app.openPreview(() => response.getByRole('button', { name: 'weekly-report.md', exact: true }).click());
+      await expect(markdown.locator('.chat-file-viewer')).toContainText('Planning starts on Monday.');
+      await app.closePreview(markdown);
+
+      const html = await app.openPreview(() => response.getByRole('button', { name: 'weekly-report.html', exact: true }).click());
+      await expect(html.frameLocator('.chat-file-viewer iframe').locator('p')).toHaveText('Planning starts on Monday.');
+      await app.closePreview(html);
+
+      const panel = page.locator('#conversation-info-panel');
+      if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+      await panel.locator('[data-info-tab="files"]').click();
+      const rows = panel.locator('.conversation-info-file');
+      await expect(rows).toHaveCount(2);
+      await expect(rows.filter({ hasText: 'weekly-report.html' })).toBeVisible();
+      const markdownRow = rows.filter({ hasText: 'weekly-report.md' });
+      const listedPreview = await app.openPreview(() => markdownRow.click());
+      await expect(listedPreview.locator('.chat-file-viewer')).toContainText('Planning starts on Monday.');
+      await app.closePreview(listedPreview);
+
+      if (outside) {
+        const group = panel.locator('.conversation-info-group');
+        const title = group.locator('.conversation-info-group-title');
+        for (const [locale, width, height] of [['en', 1440, 900], ['zh', 800, 600]] as const) {
+          await page.setViewportSize({ width, height });
+          await page.evaluate(lang => (window as any).setLang(lang), locale);
+          await expect(title).toBeInViewport();
+          await panel.screenshot({ path: testInfo.outputPath(`first-file-group-${locale}.png`) });
+          await expect(group).toHaveCSS('border-top-width', '0px');
+          await expect.poll(async () => {
+            const tabs = (await panel.locator('.conversation-info-tabs').boundingBox())!;
+            const heading = (await title.boundingBox())!;
+            return heading.y - (tabs.y + tabs.height);
+          }).toBeCloseTo(0);
+        }
+      }
+    });
+  }
+});
+
 test('lists nothing for a conversation that has not run, whatever else is in the workspace', async ({ orkas }) => {
   const page = orkas.page!;
   orkas.createWorkspaceFile('another-conversation/report.md', '# Not this one\n');
@@ -333,6 +600,46 @@ test('lists nothing for a conversation that has not run, whatever else is in the
     await (window as any).ConversationTurnNav.open({ cid: id,
       loadPage: (before: number | null) => (window as any)._loadConversationTurnNavigationPage(id, before) });
   }, cid);
+});
+
+test.describe('long-running task files', () => {
+
+  test('keeps an early delivery openable after a long conversation and restart', async ({ orkas }) => {
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: 'Long-running delivery' },
+    );
+    const cid = conversation.conversation_id;
+    const transcript = path.join(orkas.workspaceRoot, 'account-e2e', 'cloud', 'chats', `${cid}.jsonl`);
+    const file = orkas.createFixtureFile('First delivery.md', '# First report is intact\n');
+    const gone = orkas.createFixtureFile('Removed delivery.md', '# Removed\n');
+    const encode = (id: string, from: string, text: string, produced?: string[]) =>
+      JSON.stringify({ id, from, to: [from === 'user' ? 'commander' : 'user'], text, produced, ts: new Date().toISOString() }) + '\n';
+    const original = encode('initial-output', 'commander', 'First checkpoint report.', [file, gone]);
+    writeFileSync(transcript, original);
+    expect(await orkas.invoke('conversations.files.list', { cid })).toMatchObject({ count: 2, truncated: false });
+
+    const followups = Array.from({ length: 2200 }, (_, index) =>
+      encode(`followup-${index}`, 'user', 'Another project update with no file changes.'));
+    appendFileSync(transcript, followups.join('') + encode('repeated-output', 'commander', 'Earlier file again.', [gone]));
+    unlinkSync(gone);
+    const page = await orkas.relaunch();
+    await page.evaluate(async id => {
+      await (window as any).loadConversations();
+      await (window as any).setView('conversation', id);
+    }, cid);
+    await page.locator('#conversation-info-toggle').click();
+    const panel = page.locator('#conversation-info-panel');
+    const row = panel.locator('.conversation-info-file', { hasText: 'First delivery.md' });
+    await expect(row).toBeVisible();
+    await expect(panel.locator('.conversation-info-file')).toHaveCount(1);
+    const preview = await orkas.openPreview(() => row.click());
+    await expect(preview.locator('body')).toContainText('First report is intact');
+    await orkas.closePreview(preview);
+    unlinkSync(file);
+    await page.evaluate(id => (window as any).ConversationInfo.refreshFiles(id, { silent: true }), cid);
+    await expect(row).toHaveCount(0);
+    expect(await orkas.invoke('conversations.files.list', { cid })).toMatchObject({ count: 0, truncated: false });
+  });
 });
 
 test('surfaces produced files, outside files, and artifacts for one conversation', async ({ orkas }, testInfo) => {
@@ -440,6 +747,10 @@ test('surfaces produced files, outside files, and artifacts for one conversation
   await expect(panel.locator('.conversation-info-file.is-outside')).toContainText('TARGETS.md');
   await expect(panel.locator('.conversation-info-file[data-artifact-id]')).toHaveCount(1);
   await expect(panel.locator('.conversation-info-file[data-artifact-id]')).toContainText('Pricing calculator');
+  const groups = panel.locator('.conversation-info-group');
+  await expect(groups.filter({ has: page.locator('.is-outside') })).toHaveCSS('border-top-style', 'solid');
+  await expect(groups.filter({ has: page.locator('[data-artifact-id]') })).toHaveCSS('border-top-style', 'solid');
+  await panel.screenshot({ path: testInfo.outputPath('file-group-dividers.png') });
   // The badge is the user's cue that the turn produced something; an artifact
   // is one of those things.
   await expect(page.locator('#conversation-info-tab-count-files')).toHaveText('4');

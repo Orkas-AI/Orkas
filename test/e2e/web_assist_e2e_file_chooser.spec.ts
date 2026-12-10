@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import path from 'node:path';
 import { expect, test as base, OrkasTestApp } from './fixtures/orkas';
 import { analyzeWebAppLogs } from './fixtures/web-app-log-analysis';
+import { elementsOf } from './fixtures/observed-elements';
 
 const test = base.extend({
   orkas: async ({}, use, info) => {
@@ -194,7 +195,7 @@ test('hidden task browser uploads directories from a cross-origin frame without 
       const frame = main.frames?.find((item: any) => item.display_url.endsWith('/child'));
       if (!frame) return false;
       const child = await call({ operation: 'observe', tab_id: tab, frame_id: frame.frame_id });
-      if (!child.elements?.some((item: any) => item.label === 'Folder')) return false;
+      if (!elementsOf(child).some((item: any) => item.label === 'Folder')) return false;
       childFrameId = frame.frame_id;
       return true;
     }).toBe(true);
@@ -235,7 +236,7 @@ test('hidden task browser uploads directories from a cross-origin frame without 
       }) as typeof target.debugger.sendCommand;
     }, { url, file: path.join(folder, '子目录', filename) });
     const direct = await observe();
-    const folderRef = direct.elements.find((item: any) => item.label === 'Folder').ref;
+    const folderRef = elementsOf(direct).find((item: any) => item.label === 'Folder').ref;
     expect(await act(direct, folderRef, 'upload', [root])).toMatchObject({ ok: false, code: 'upload_files_unavailable' });
     expect(received).toHaveLength(0);
     const uploaded = await act(direct, folderRef, 'upload', [folder]);
@@ -246,22 +247,22 @@ test('hidden task browser uploads directories from a cross-origin frame without 
     expect(await visibility()).toEqual(before);
     expect(received).toHaveLength(0);
     const same = await observe();
-    expect(await act(same, same.elements.find((item: any) => item.label === 'Folder').ref, 'upload', [folder]))
+    expect(await act(same, elementsOf(same).find((item: any) => item.label === 'Folder').ref, 'upload', [folder]))
       .toMatchObject({ ok: false, code: 'upload_cancelled' });
     // The page can read the original file even after the offscreen source is gone.
     const submit = await observe();
-    expect(await act(submit, submit.elements.find((item: any) => item.label === 'Submit selected folder').ref, 'click'))
+    expect(await act(submit, elementsOf(submit).find((item: any) => item.label === 'Submit selected folder').ref, 'click'))
       .toMatchObject({ ok: true });
     const receipt = { changes: 1, file: filename, directoryPath: `selected-folder/子目录/${filename}`, body: 'exact folder receipt 字节' };
     await expect.poll(() => received).toEqual([{ label: 'connected', ...receipt }]);
     const afterUpload = await observe();
-    expect(await act(afterUpload, afterUpload.elements.find((item: any) => item.label === 'Detached folder').ref, 'click'))
+    expect(await act(afterUpload, elementsOf(afterUpload).find((item: any) => item.label === 'Detached folder').ref, 'click'))
       .toMatchObject({ ok: true });
     await expect.poll(() => call({ operation: 'observe', tab_id: tab })).toMatchObject({ dialog_type: 'file_chooser' });
     const pending = await call({ operation: 'observe', tab_id: tab });
-    const selection = await act(pending, pending.elements[0].ref, 'upload', [folder]);
+    const selection = await act(pending, elementsOf(pending)[0].ref, 'upload', [folder]);
     expect(selection, JSON.stringify(selection)).toMatchObject({ ok: true, file_count: 1 });
-    expect(await act(pending, pending.elements[0].ref, 'upload', [folder])).toMatchObject({ ok: false, code: 'stale_page' });
+    expect(await act(pending, elementsOf(pending)[0].ref, 'upload', [folder])).toMatchObject({ ok: false, code: 'stale_page' });
     await expect.poll(() => received).toEqual([{ label: 'connected', ...receipt }, { label: 'detached', ...receipt }]);
     expect(await visibility()).toEqual(before);
   } finally {
@@ -330,13 +331,13 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
     for (const [frameId, label] of [[undefined, 'Attach'], [undefined, 'Detached attach'], [child.frame_id, 'Attach']]) {
       const before = await call({ operation: 'observe', tab_id: tab, ...(frameId ? { frame_id: frameId } : {}) });
       const clicked = await call({ operation: 'act', tab_id: tab, page_id: before.page_id,
-        element_ref: before.elements.find((e: any) => e.label === label).ref, page_action: 'click' });
+        element_ref: elementsOf(before).find((e: any) => e.label === label).ref, page_action: 'click' });
       expect(clicked, JSON.stringify(clicked)).toMatchObject({ ok: true });
       expect(await call({ operation: 'wait', tab_id: tab })).toMatchObject({ dialog_type: 'file_chooser', condition_matched: false });
       expect(await call({ operation: 'screenshot', tab_id: tab })).toMatchObject({ dialog_type: 'file_chooser' });
       const pending = await call({ operation: 'observe', tab_id: tab });
       expect(pending, JSON.stringify(pending)).toMatchObject({ ok: true, dialog_type: 'file_chooser' });
-      expect(pending.elements[0]).toMatchObject({ input_type: 'file' });
+      expect(elementsOf(pending)[0]).toMatchObject({ input_type: 'file' });
       if (label === 'Detached attach') {
         // A model round can take long enough for the unattached input to be
         // collected. Retaining a backend node number alone is insufficient.
@@ -344,7 +345,7 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
           await webContents.getAllWebContents().find(wc => wc.getURL() === url)!.debugger.sendCommand('HeapProfiler.collectGarbage');
         }, args.url);
       }
-      const upload = { operation: 'act', tab_id: tab, page_id: pending.page_id, element_ref: pending.elements[0].ref, page_action: 'upload' };
+      const upload = { operation: 'act', tab_id: tab, page_id: pending.page_id, element_ref: elementsOf(pending)[0].ref, page_action: 'upload' };
       // A denied source must not select anything or consume the pending target.
       expect(await call({ ...upload, file_paths: [path.join(args.root, 'CLAUDE.md')] })).toMatchObject({ ok: false, code: 'upload_files_unavailable' });
       const count = receipts.length;
@@ -357,17 +358,17 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
     expect(receipts).toEqual(Array(3).fill('exact-upload-字节'));
     main = await call({ operation: 'observe', tab_id: tab });
     await call({ operation: 'act', tab_id: tab, page_id: main.page_id,
-      element_ref: main.elements.find((e: any) => e.label === 'Reopen selected').ref, page_action: 'click' });
+      element_ref: elementsOf(main).find((e: any) => e.label === 'Reopen selected').ref, page_action: 'click' });
     let retained = await call({ operation: 'observe', tab_id: tab });
     expect(retained.dialog_type).toBe('file_chooser');
     expect(await call({ operation: 'act', tab_id: tab, page_id: retained.page_id,
-      element_ref: retained.elements.find((e: any) => e.label === 'Cancel').ref, page_action: 'click' })).toMatchObject({ ok: true });
+      element_ref: elementsOf(retained).find((e: any) => e.label === 'Cancel').ref, page_action: 'click' })).toMatchObject({ ok: true });
     expect(await orkas.electronApp!.evaluate(async ({ webContents }, url) => {
       return webContents.getAllWebContents().find(wc => wc.getURL() === url)!.executeJavaScript('({files:window.lastInput.files.length,trusted:window.trustedCancel})');
     }, args.url)).toEqual({ files: 1, trusted: true });
     // Cancel a new target, then verify normal page work remains possible.
     main = await call({ operation: 'observe', tab_id: tab });
-    await call({ operation: 'act', tab_id: tab, page_id: main.page_id, element_ref: main.elements.find((e: any) => e.label === 'Attach').ref, page_action: 'click' });
+    await call({ operation: 'act', tab_id: tab, page_id: main.page_id, element_ref: elementsOf(main).find((e: any) => e.label === 'Attach').ref, page_action: 'click' });
     const pending = await call({ operation: 'observe', tab_id: tab });
     expect(await call({ operation: 'act', tab_id: tab, page_id: pending.page_id, page_action: 'press', keys: 'Escape' })).toMatchObject({ ok: true });
     expect((await call({ operation: 'observe', tab_id: tab })).dialog_type).toBeUndefined();
@@ -379,7 +380,7 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
       const page = await call({ operation: 'observe', tab_id: tab });
       const label = kind[0].toUpperCase() + kind.slice(1) + ' picker';
       const result = await call({ operation: 'act', tab_id: tab, page_id: page.page_id,
-        element_ref: page.elements.find((e: any) => e.label === label).ref, page_action: 'click' });
+        element_ref: elementsOf(page).find((e: any) => e.label === label).ref, page_action: 'click' });
       expect(result, JSON.stringify(result)).toMatchObject({ ok: true, native_file_picker: { kind, state: 'cancelled' } });
       expect(await orkas.electronApp!.evaluate(async ({ webContents }, url) => {
         return webContents.getAllWebContents().find(wc => wc.getURL() === url)!.executeJavaScript('window.pickerResult');
@@ -387,7 +388,7 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
     }
     main = await call({ operation: 'observe', tab_id: tab });
     expect(await call({ operation: 'act', tab_id: tab, page_id: main.page_id,
-      element_ref: main.elements.find((e: any) => e.label === 'Attach').ref, page_action: 'click' })).toMatchObject({ ok: true });
+      element_ref: elementsOf(main).find((e: any) => e.label === 'Attach').ref, page_action: 'click' })).toMatchObject({ ok: true });
     let opened: any;
     await expect.poll(async () => { opened = await call({ operation: 'observe', tab_id: tab }); return opened.dialog_type; }).toBe('file_chooser');
     await orkas.electronApp!.evaluate(async (_e, a) => {
@@ -400,7 +401,7 @@ test('AI attachment buttons yield upload targets, transfer exact bytes once and 
       (globalThis as any).__fileChooserTool = (process as any).mainModule.require(a.root + '/src/main/features/group_chat/browser_tool.ts').buildConversationBrowserTool('account-e2e', a.cid);
     }, args);
     expect((await call({ operation: 'observe', tab_id: tab })).dialog_type).toBeUndefined();
-    expect(await call({ operation: 'act', tab_id: tab, page_id: opened.page_id, element_ref: opened.elements[0].ref,
+    expect(await call({ operation: 'act', tab_id: tab, page_id: opened.page_id, element_ref: elementsOf(opened)[0].ref,
       page_action: 'upload', file_paths: [file] })).toMatchObject({ ok: false, code: 'stale_page' });
     const facts = await orkas.electronApp!.evaluate(async ({ webContents }, url) => {
       const wc = webContents.getAllWebContents().find(wc => wc.getURL() === url)!;

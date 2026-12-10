@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "content_tree_sha256": "f15fb1e4ab03ba0c3a1dbe6ac751aa592d4c2464d8ae88cd4afbea2771d602b7",
+  "content_tree_sha256": "7519f405456f38ab9684df08b9428920cff25ac36b3fa42a6d78d9c40e1f0fc4",
   "files": [
     {
       "path": "apps/builtin-content-workbench/__orkas-meta.json",
       "bytes": 225,
-      "sha256": "cd2919a473d27f7d5c42b54506533b7625ebcb07a399cb97d034bb415a004848"
+      "sha256": "0b8e780f36d08b6ad5289a7c435038a31d49dd4b2ff03b4ca024f2260e75cedd"
     },
     {
       "path": "apps/builtin-content-workbench/app.js",
@@ -14,23 +14,23 @@
     },
     {
       "path": "apps/builtin-content-workbench/controls.css",
-      "bytes": 4464,
-      "sha256": "1cc97f47073dffb781aae333e92cd090cff0ae2a3ff00ef0a81a7bb59b27db03"
+      "bytes": 4568,
+      "sha256": "da52d043ca0cca8937390ecb982b4a7e6e93926036324e3ce9f3cfe03a4e5410"
     },
     {
       "path": "apps/builtin-content-workbench/controls.js",
-      "bytes": 26874,
-      "sha256": "f6bad944b5d34089dcd950e95977014929d8afcbd9533831d1e5cdb66c91fd20"
+      "bytes": 27691,
+      "sha256": "f24d6a0ebc20636fa1aef227eb4ff98c7ed28f880aa02e3844574550da414f63"
     },
     {
       "path": "apps/builtin-content-workbench/desktop.css",
-      "bytes": 5157,
-      "sha256": "555350e4be3eff4c1802e1d741549e96728f82b652e35b7707b5f5fb0ea6331c"
+      "bytes": 5156,
+      "sha256": "be6152376116bd27faaf6c9352ea1b4826c3dd346862e529953273874014510f"
     },
     {
       "path": "apps/builtin-content-workbench/icons.js",
-      "bytes": 21014,
-      "sha256": "faf90186774b44873f53890d151cf59c71e937d32f183dbf7deb74f0b5ad6612"
+      "bytes": 22398,
+      "sha256": "946ae5ec061d533d4d71eca3ffb4a4264fa74f00a1266f7c1a86c669eca2cc23"
     },
     {
       "path": "apps/builtin-content-workbench/index.html",
@@ -119,8 +119,8 @@
     },
     {
       "path": "marketplace/agents/1040b336306f/agent.json",
-      "bytes": 5184,
-      "sha256": "e8a9a677acd8de2b23917ba123df2b778e36deae4a5a8420824eac02b441a756"
+      "bytes": 5327,
+      "sha256": "3ce364286e6b3fd1f3c8108ed0c298a85d250496fb87a29d6b3014a2e6079ef3"
     },
     {
       "path": "marketplace/agents/1040b336306f/README.md",
@@ -139,8 +139,8 @@
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/scripts/history.py",
-      "bytes": 10192,
-      "sha256": "ad4bced7369d8ec5bee5c31d46f609478c61cb2832444114e555ee561a72e249"
+      "bytes": 10711,
+      "sha256": "25df8f77605381a6071f9bfa72eb450ca28b773c07dffba44c6d4e387ecbb4cf"
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/scripts/market.py",
@@ -149,8 +149,8 @@
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/scripts/stock.py",
-      "bytes": 58704,
-      "sha256": "b178ccf98e6fa92b2d0f04d51b9760ff19f1ed0af48c2c21d1be0face633a29f"
+      "bytes": 59996,
+      "sha256": "5b610646ad9497df6be974f867e63712bfb8350bb16f09532ccd3651fa02e384"
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/SKILL.md",
@@ -184,8 +184,8 @@
     },
     {
       "path": "marketplace/agents/173d4235a431/agent.json",
-      "bytes": 4887,
-      "sha256": "0bd6e956d318219b5a42ee7caabd4db9ab98dd14adeae45bc1ac55b7174e7ff2"
+      "bytes": 5441,
+      "sha256": "d5100357ae62217eefab446371fca2d24efd976d7d6be77f29222b150f2f5945"
     },
     {
       "path": "marketplace/agents/5a1d43c2f28a/agent.json",
@@ -194,8 +194,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/agent.json",
-      "bytes": 3690,
-      "sha256": "1b61868c6360633ef16b7c928d0b6c7f82517f39ae12d7547196454d2b1b4fe6"
+      "bytes": 3686,
+      "sha256": "b943f24236a3a4ca039e1acddc698e7de0bb6ffba1d8dde04af8d62f4d1a086f"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/audio-processing.md",
@@ -204,8 +204,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/local-audio.md",
-      "bytes": 2812,
-      "sha256": "bb3ff824913217a8d9f27037a8d9e7ed8f07bd79531ee34a5f0cd7f8265cd8d0"
+      "bytes": 3003,
+      "sha256": "7f533b795b827cd19ac80804af4cc45ff941409bd5cac8665096c994adc5c343"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/media-delivery.md",
@@ -219,8 +219,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/project-format.md",
-      "bytes": 5422,
-      "sha256": "9e8734ec2eab181fe53bb5cd052fe01f6609aabad22459977f8185aea66b331e"
+      "bytes": 5553,
+      "sha256": "f0fccc0de2af767e641ff13716dbc0658878a32f81fabe07e1e6f371fc15da1b"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/timeline-mixing.md",
@@ -234,8 +234,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/audio.js",
-      "bytes": 37041,
-      "sha256": "bc8820a1c0b41d96f9b3fbd6134f36940dd77cb7a04d8ebb9b45388bbc679f35"
+      "bytes": 37944,
+      "sha256": "0d3aee0bb44acc47d2a5b8b43380b842ec08c64cc64238e9cb20191893671c8c"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/composition.js",
@@ -259,8 +259,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/SKILL.md",
-      "bytes": 3431,
-      "sha256": "246930863d5ee0b9da1fe0ca9cafa456d5a63e7d8ea49e208eba94c84568405d"
+      "bytes": 3461,
+      "sha256": "fb3c332331e5ed5ff04f390c2ef8b585e0e465ee1c45c76cbd80539f0ebbd211"
     },
     {
       "path": "marketplace/agents/78900d8758bc/_meta.json",
@@ -269,13 +269,13 @@
     },
     {
       "path": "marketplace/agents/78900d8758bc/agent.json",
-      "bytes": 5385,
-      "sha256": "cc809dd4d24ad71ab40fb8d07ce6a43ae21bf8dcaaa6844b627c9ff991e494c2"
+      "bytes": 5636,
+      "sha256": "2569e0b32e354d3160883167016190e9e8affba12329a8cd9edd1bfea20110cf"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/agent.json",
-      "bytes": 5345,
-      "sha256": "253788f67b68e1adef273e7a98049049f07a33b31e7af82bce3c4b8d73d0768c"
+      "bytes": 5544,
+      "sha256": "cdd0cd03964ce95f420fca24706165f56c0fa9d44de0b8ccdf1e00a21c28e005"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/audio_rhythm.ts",
@@ -309,13 +309,13 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/video_decide.ts",
-      "bytes": 39014,
-      "sha256": "94db36deec93dd0f964812ad3b36100c4c9bc863e50143e228fea2c8849e8853"
+      "bytes": 39342,
+      "sha256": "ec147a08a292c2e3c3f87422048230a73329adf72aee297e532385a9ed8023b6"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/video_edit.ts",
-      "bytes": 128153,
-      "sha256": "ed06c00a86148821a7179b405db3ef154531db232e9e1b70737a5b37fe25ec66"
+      "bytes": 151306,
+      "sha256": "cae2f569d9019bb630535cda0f26a3bfd57bbe8a048cbbe446a631f128571c69"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/design-system-importer/SKILL.md",
@@ -424,8 +424,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/references/transcript-and-screen-grounded-editing.md",
-      "bytes": 6754,
-      "sha256": "62de0bf3b8cd0994e980fce65cf61deacacd1a2012fed3e2ad9056b890cae1fc"
+      "bytes": 6748,
+      "sha256": "96b6146c8e53003217f0b10d31c086b741cb8a96ec51c6c8c1a8e9a490ee1df0"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/analyze_media.js",
@@ -439,23 +439,23 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/edit_video.js",
-      "bytes": 20963,
-      "sha256": "56be3c15081644b60bdd9c8371838e1438d9135110a59690b4988efb78dee232"
+      "bytes": 24615,
+      "sha256": "3f075628fc3b0018f99810b759a30341a3910d9be50ef0887d5ff0e050f448ca"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/lib/video_analyze_core.cjs",
-      "bytes": 57487,
-      "sha256": "0aaa2c5cce0220649638c3e693997f15feb3f98908e7307cf11cdbbf94150f6a"
+      "bytes": 57653,
+      "sha256": "ae29aa75b3041852d288f37aaf9de887c49a4a14f45266b08acf529658a5de5e"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/lib/video_edit_core.cjs",
-      "bytes": 90858,
-      "sha256": "1a7cd02f742296e811ea4175fb9a3c91e40af763f4687328f69648ca0b21bd4b"
+      "bytes": 109373,
+      "sha256": "9e9fbcc944b947ea413a5923b58f71a5b6aaffdaa200d2213eb690d1e786db5f"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/SKILL.md",
-      "bytes": 7827,
-      "sha256": "170e73818a9d198a22ef3c08cb258f5042ca384639ee9dc21bfefd6a36f88667"
+      "bytes": 9288,
+      "sha256": "90ac17363426436281ffae70e4146dfe08a0665c930a633f0eb04f8bd675b939"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/commentary.md",
@@ -469,8 +469,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/explainer.md",
-      "bytes": 5694,
-      "sha256": "25da81dd8bfff4df66c310a7b5ba5ce93c7e5eafe3c6bf49cf576a6fe61bcc2e"
+      "bytes": 6812,
+      "sha256": "e7a3233e5cf6e4ef683a1bafec20d40819e39229dc0336923eb971aabf3951af"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/marketing.md",
@@ -499,8 +499,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/short-film.md",
-      "bytes": 6366,
-      "sha256": "ff1dfe806d135624fabe8e60629cf77f672ce7cbd563437d36bd3cf044de270b"
+      "bytes": 6615,
+      "sha256": "8dd2e343f389809105ba2f3195ce7a38f4376c60f1b6eaff1251250d504f54c5"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/SKILL.md",
@@ -524,13 +524,13 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/audio.md",
-      "bytes": 4760,
-      "sha256": "6a567341cdc1d86d65d6c6ed37b3f41e840efd7a382978d636f8cf48489e7ee2"
+      "bytes": 5066,
+      "sha256": "673252e52a466bc4bd71d4333f0ec578b08a656821497de1f581cf10533cd4b5"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/generation.md",
-      "bytes": 3446,
-      "sha256": "0f2ac589e15bef9b00fb8756d7147b58f7d2202f81166c8166f7b7a92b143dc1"
+      "bytes": 3039,
+      "sha256": "71b2044d22d9234bac5453a08924fcd62f87ae3db29accd13ad5248f3929ef9d"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/image-preparation.md",
@@ -569,38 +569,38 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/SKILL.md",
-      "bytes": 15059,
-      "sha256": "cf3841c8cddd2f8a3f19b2ad4cabb54b6eeabb867ec9d708065bc9265be545a2"
+      "bytes": 17229,
+      "sha256": "882ccde999eb04055f6a0692ee99cefa793ac2f8eb0a083110a26860b8456104"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/agent.json",
-      "bytes": 3855,
-      "sha256": "ed1a8bda1aa68cea91f0a36fd064a31dde2bd3992708531943fa8a238e893ebe"
+      "bytes": 3831,
+      "sha256": "7a29e458c2bb09041cf6fb1448f76e4b2a1315f78255416e5eabb8f7ea6fbd9c"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-craft/SKILL.md",
-      "bytes": 15683,
-      "sha256": "efd6acbb0fe7d0248eb17325c69465463fa11132a3dcb8b5257e85ac9436e267"
+      "bytes": 17590,
+      "sha256": "fbc32a7f05315cec7189d68b547d390759e6b29e261dc8f30787db9004a77386"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-planner/SKILL.md",
-      "bytes": 19117,
-      "sha256": "c79ceb668b253d9c7ce07b5078258abb6023de2e2487fbd35a147c0f5a3b92da"
+      "bytes": 19762,
+      "sha256": "1d68fffa0ca1d5ae3039a96010c3675bb6c9b12eea222fcd4567f5de8dafd043"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-review/SKILL.md",
-      "bytes": 13975,
-      "sha256": "4ae48e5c55b4e9cc7b9c7c4d77e9cc5d1034a6385f8370784165f9d38757710d"
+      "bytes": 14832,
+      "sha256": "35a224e192dc4afbd45d559b51cf65a58fa5c3669b5824ae21369ef5986c906a"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-router/SKILL.md",
-      "bytes": 7316,
-      "sha256": "3d53a3bd94894c23930f36ac6c1786d4df281b3c55bdb0d3299aee4e34bb8e23"
+      "bytes": 8038,
+      "sha256": "bca61909ac79ee5a2d712a509d2fd696d27fdfa63ff54d30543baa57366f2eae"
     },
     {
       "path": "marketplace/agents/814b61b027f0/agent.json",
       "bytes": 5218,
-      "sha256": "efa0e93eb69a6deaf1f9b2a6a52295f1dfc18f8af78687ab995a77baefbf8505"
+      "sha256": "5a3f7b93f959781ee9f769ebaa0ed212b552f5ce8699f879ae69a4bf6a62ab4b"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-canvas/SKILL.md",
@@ -669,8 +669,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-design-review/SKILL.md",
-      "bytes": 7847,
-      "sha256": "d114950b0c793d6a5e2cda453559db36b6980385595e98df0002a43c44b5e99a"
+      "bytes": 8080,
+      "sha256": "3f76ee030b93ba5cf021a725d47423cae1b230cb50252c9cc06cc239d9a580e8"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-generate/SKILL.md",
@@ -699,8 +699,8 @@
     },
     {
       "path": "marketplace/agents/a316881746f9/agent.json",
-      "bytes": 4420,
-      "sha256": "8583f2154fa6f48e15a4d51201afb03eda24cb3261d104c60a451e08cce9ef2d"
+      "bytes": 4509,
+      "sha256": "e88888d226905b6d9ee6355537c2ec5c97c876b25aaac9934e24c29bb907f16e"
     },
     {
       "path": "marketplace/agents/a4930d19ba6c/agent.json",
@@ -714,8 +714,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/agent.json",
-      "bytes": 5860,
-      "sha256": "ad39cee183ca6ff392f6bc52617530a76c4de69ffc47566d7eed0df1abdaeb7d"
+      "bytes": 5856,
+      "sha256": "0765387fa221dcdf362a1939b545b72f1734d395cc2cbe3ff9b129fb60055434"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-artifact-workspace/SKILL.md",
@@ -729,8 +729,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-controls-accessibility/SKILL.md",
-      "bytes": 7295,
-      "sha256": "9c661c638a7daa0ff60116892d70e77208f138a79902e658d444675a9e06c05d"
+      "bytes": 6128,
+      "sha256": "65082bdb6344453642f914dbdcae17e4aa636aeeb6a0cd35010b97a2668d3679"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-craft-checks/SKILL.md",
@@ -744,13 +744,13 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-executor/scripts/validate-html-artifact.mjs",
-      "bytes": 31589,
-      "sha256": "e79f8168cbb0bc68124e142eba93de1a6a3d8c0cb6073182f791220677964602"
+      "bytes": 31974,
+      "sha256": "5444ba60cddb3de2f5d2f13c27e61553e1366ac8d0010967ef7fbf896e2329d8"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-executor/SKILL.md",
-      "bytes": 27944,
-      "sha256": "1634b5fd0bd9cb595e4225ad5b8766e9f8829f86dd28d18ef3a4bb005134e423"
+      "bytes": 29690,
+      "sha256": "f85d664143a74edad7aff5730c01e91240e0f3ad13e267c43fcb8ed15547ba95"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-review/SKILL.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-source/SKILL.md",
-      "bytes": 17014,
-      "sha256": "6d1195554fae06335a9f18df949cd8d2a7a3f33fc979ec6aea8ef48e7d364d33"
+      "bytes": 17247,
+      "sha256": "31df47991b33000adf3b80b390e2379fd65f102829bae7a471ae21b9e5d7a283"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-system/SKILL.md",
@@ -799,13 +799,13 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/agent.json",
-      "bytes": 5916,
-      "sha256": "16445e382dcf10ee71d3cea7df1077310e0c2735c657cb92a600e58b0d146c2b"
+      "bytes": 6058,
+      "sha256": "ee46c20169a600f3b18dea918bfeb7de9aad2227f82f29f7e0a692d8f0ff58bb"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/README.md",
-      "bytes": 8611,
-      "sha256": "4bbb9921cd87dd7984304444eb42717baf8fe69055fdd2222088dfcd33d56ae4"
+      "bytes": 9290,
+      "sha256": "a457fa912e335c35a63e71e257e00d96d08158f5a712bf8540d6c9bddf21a75b"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-probe/scripts/geo_probe.py",
@@ -849,8 +849,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/crawl.py",
-      "bytes": 31041,
-      "sha256": "091b6c270b95fd0fd26d78c94671d560cf0dc1bdec729d5bd893eab9a32a8461"
+      "bytes": 38880,
+      "sha256": "14e0e6ea30a7e1caeabd36ba146c90084f8227a31c0f058319176697b2c14951"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/url_safety.py",
@@ -859,8 +859,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/SKILL.md",
-      "bytes": 7142,
-      "sha256": "38da9da5aa7d97495c92c931ab6d7d28c0a5481b8179221f9f2793bfba269872"
+      "bytes": 8087,
+      "sha256": "b5fd55894a7254ab1e4cecfcd870facddfb196c78b3aa08051efc1a75df9bdd8"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-cwv/scripts/cwv.py",
@@ -889,33 +889,33 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-monitor/SKILL.md",
-      "bytes": 3518,
-      "sha256": "549e8385253b92181125dd2a4659c9d5049aafe98c31d68fa13ce6b09179acc6"
+      "bytes": 3680,
+      "sha256": "435e70c741a47a0ee7e0cbb0924f3f6bd251fc75d2e65661d0e04f268885dc23"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/scripts/opportunity.py",
-      "bytes": 14629,
-      "sha256": "e476e448045512abc2cff9f603ac33dac1c7f271b1180c634b02705da14b2a5c"
+      "bytes": 18281,
+      "sha256": "5c1ab1edd141b03bf01f0bea611077e59b8c026e38b630d1a85a25e8fc27895f"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/SKILL.md",
-      "bytes": 4856,
-      "sha256": "ec19c8b2f6f52ebbf732a198b66c9e94e3c2476e71ed0478651bc7bb964077f9"
+      "bytes": 5332,
+      "sha256": "5514e17b185dd954f1f64aa317d0f878646cc849a7404afb44df10119e68a4e7"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/scripts/diagnose.py",
-      "bytes": 7696,
-      "sha256": "a4bbd4f0ef088c639585ab4e924e1acc09ed283a2790b154effb1cc0791ec0b4"
+      "bytes": 12058,
+      "sha256": "6d9c7fa105c3bc81c293b22869dc204f66b9313e58813875fa393577e7fb6178"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/scripts/report.py",
-      "bytes": 33471,
-      "sha256": "6d57d9862df85ac642fbe6eac3182081a0a4a1c06e5e0bdaa64d10122e473f07"
+      "bytes": 34264,
+      "sha256": "c3c8f39a68b28399d80435a3f8c065c94e50f78fef1c4ac9fd23d0b6d57fd525"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/SKILL.md",
-      "bytes": 5378,
-      "sha256": "0ef1fce4fb6f2cda83ddd3101233fd5ed5559c548caee350a041bcb675e0253f"
+      "bytes": 9395,
+      "sha256": "370783025be947285274c741144c8c04746694706183b8bb5afd2121b60068e4"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/scripts/schema.py",
@@ -929,13 +929,13 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/scripts/audit.py",
-      "bytes": 14098,
-      "sha256": "a42ad40ea726aa0721fa2574782e39c0669a94e94936bb4ada3acc5361c729b7"
+      "bytes": 26823,
+      "sha256": "3dba73cef469c55d350d7e8a723a7433283a165772d63301d69381c8d16454d6"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/SKILL.md",
-      "bytes": 3325,
-      "sha256": "48fb7598c0749e79030987f0fca1a98e1cd3a489eb875297e9c2190c61faacd6"
+      "bytes": 4208,
+      "sha256": "101d1c9e56e0f6fdbad659d860da113e594c887a5e6c5cf2811bcbc1996b653d"
     },
     {
       "path": "marketplace/agents/e0f3a98c624b/agent.json",
@@ -944,23 +944,28 @@
     },
     {
       "path": "marketplace/skills/081c15ffbab4/_meta.json",
-      "bytes": 178,
-      "sha256": "c89570a7109d94bd6fb45d496b60631a28e56c3fe62a800442e2ce15be60cbcb"
+      "bytes": 174,
+      "sha256": "b8a11037005f323640a2dbb9c0f2254632eedbd8a79d140b1cb4f7cbd65e35ad"
     },
     {
       "path": "marketplace/skills/081c15ffbab4/SKILL.md",
-      "bytes": 8528,
-      "sha256": "93ab0e5feea45441309a87f3ca4c36ea0045560c24595ce2a4bfd6a94017b458"
+      "bytes": 12107,
+      "sha256": "7b967c8dbe9dfab60e2f1154d375d60781973b21727f4df9addaa3b1f9f72b7d"
     },
     {
       "path": "marketplace/skills/08837be6032e/_meta.json",
       "bytes": 995,
-      "sha256": "83d3c6b64dd1e982d57449659da5eedc3c85ec18878363bbd1bb89a3367fed40"
+      "sha256": "aeab5907cc49853d221ae0221a8c7859500708530fef9fe9880980c169b5f11f"
     },
     {
       "path": "marketplace/skills/08837be6032e/references/calculations.md",
-      "bytes": 8641,
-      "sha256": "048233d65176094894c9298a6ce4c99fea7eb088a970bd7233b8a6de8d2a51d2"
+      "bytes": 9240,
+      "sha256": "503bdc87cfa6d7d22edeac7bd38503cdaa516ddd134c32e5a949d581a04e02a2"
+    },
+    {
+      "path": "marketplace/skills/08837be6032e/references/change-diagnosis.md",
+      "bytes": 7328,
+      "sha256": "894854338554a8dda3450e781ce3d0d7135e557d7b013ec179480e446f7567e4"
     },
     {
       "path": "marketplace/skills/08837be6032e/references/inference-and-uncertainty.md",
@@ -976,6 +981,11 @@
       "path": "marketplace/skills/08837be6032e/scripts/adjust-pvalues.mjs",
       "bytes": 2465,
       "sha256": "a2f88822b2353672343a16e5e499f1f5f023e2d811f3a977179ec9e584a47914"
+    },
+    {
+      "path": "marketplace/skills/08837be6032e/scripts/change-scan.mjs",
+      "bytes": 17693,
+      "sha256": "7992721a5fd447d0edbefac22121c5f00d60671bf2c30c0c73804ec8b715aa00"
     },
     {
       "path": "marketplace/skills/08837be6032e/scripts/exact-total.mjs",
@@ -994,8 +1004,8 @@
     },
     {
       "path": "marketplace/skills/08837be6032e/scripts/normal.mjs",
-      "bytes": 2783,
-      "sha256": "84c71868a05908564e55352742e95b7af16855be702cc8f1fea4d671c9d548db"
+      "bytes": 2995,
+      "sha256": "3a387014fe537ea4f68f55c35b9413ec72c885110040411403d2b4c49fe3e16c"
     },
     {
       "path": "marketplace/skills/08837be6032e/scripts/presentation.mjs",
@@ -1014,8 +1024,8 @@
     },
     {
       "path": "marketplace/skills/08837be6032e/SKILL.md",
-      "bytes": 6991,
-      "sha256": "21298f89e81ae84363a1a8ef4d1dd6b71c6d494c3d648511c75a2b1023a2ac1c"
+      "bytes": 7445,
+      "sha256": "ee0bb5876d793be855cc381aea62680e41061c9ece09e92d67e45bafa9d472dc"
     },
     {
       "path": "marketplace/skills/272355bc883d/_meta.json",
@@ -1054,13 +1064,13 @@
     },
     {
       "path": "marketplace/skills/36bd44ae956c/_meta.json",
-      "bytes": 177,
-      "sha256": "0c1d4a8bb1a74168e4673eb27b8c23afd15770e379cdcb35ba9608c662554f17"
+      "bytes": 174,
+      "sha256": "48186feff04278274156128a828d8ebb1a71a349c91f7768e99f2646b66bb878"
     },
     {
       "path": "marketplace/skills/36bd44ae956c/SKILL.md",
-      "bytes": 2858,
-      "sha256": "fc6d3d9793d00ead20d67ceafb6c23f547e7dcef9abfc2a8503dddcdc0bf69bb"
+      "bytes": 3396,
+      "sha256": "4bdac62d1a73da0fd3eb71d8bf41f21a77ab9d57276c49d79b299b1e84774e7c"
     },
     {
       "path": "marketplace/skills/59d186285161/_meta.json",
@@ -1109,8 +1119,8 @@
     },
     {
       "path": "marketplace/skills/6743aa0797a2/_meta.json",
-      "bytes": 91,
-      "sha256": "4eeef215caebd9d83669fb3ce3b1c271386681ec5b09fb020e9408bdba8ed6df"
+      "bytes": 87,
+      "sha256": "4336953db789d61090635a76cdcb2db57038a194394ec545c63377518b85ebae"
     },
     {
       "path": "marketplace/skills/6743aa0797a2/references/brand-dna-template.md",
@@ -1119,13 +1129,13 @@
     },
     {
       "path": "marketplace/skills/6743aa0797a2/SKILL.md",
-      "bytes": 4111,
-      "sha256": "1f06254dd72bc279513fe4e6a92660b9454c4c065f5c728024280288cabc71a1"
+      "bytes": 4549,
+      "sha256": "e17e4057c94539642020d12d925f8f93382cdfbf6be535d550090a38b643e170"
     },
     {
       "path": "marketplace/skills/68fb048b85cb/_meta.json",
       "bytes": 925,
-      "sha256": "429c0d3870743255f2b208b013525f3fba86b2467998b1cb94ff4f2be8fb0bcb"
+      "sha256": "b1c5fcac2105618f0e055d3d65131cb10201a69b2f4fc08b9c34de2ecc933d6b"
     },
     {
       "path": "marketplace/skills/68fb048b85cb/references/architecture-decision.md",
@@ -1184,13 +1194,13 @@
     },
     {
       "path": "marketplace/skills/88aca13869d9/_meta.json",
-      "bytes": 804,
-      "sha256": "3f45333fa95ff0e79e5db02cfc02b12b80d2c54b3c0c6a5f733d5700bf4a895b"
+      "bytes": 800,
+      "sha256": "5651277b9e8c29036f95fc8c13a3cdc2d30a23462189e56a36b60b0ec242dd43"
     },
     {
       "path": "marketplace/skills/88aca13869d9/SKILL.md",
-      "bytes": 4240,
-      "sha256": "b37091f97c1038178c4d54e803320bf167c2633cfb39fd864bc097bba0d9ba44"
+      "bytes": 4398,
+      "sha256": "beba121450c88a8d7cada311c1db4ceadcb1f022426806776176fa90fb2890e2"
     },
     {
       "path": "marketplace/skills/9b1241732f3a/_meta.json",
@@ -1250,7 +1260,7 @@
     {
       "path": "marketplace/skills/9dfbd4e00c0d/_meta.json",
       "bytes": 1017,
-      "sha256": "83bd0a8b3b522b486eea96176225d2c07aa37f203066b9542e45b3f6303e6569"
+      "sha256": "586bbc8e0325d1c3f11f0fe048a023f07a98830fc8203264d5579b96010c3230"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/audit-and-delivery.md",
@@ -1259,18 +1269,23 @@
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/content-formats.md",
-      "bytes": 11307,
-      "sha256": "fefbb1ced8d0919e969d4d556dc17ff86eab2b21a6bcda3ff05195caf0777438"
+      "bytes": 13229,
+      "sha256": "ebd0a2c01a927e6c7f78896aa6b74e9a957a34981422d7214a484d8dd85b8a20"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/content-programs.md",
-      "bytes": 3053,
-      "sha256": "07abfc6090c64bdb9139c45caace9472edccd132e2005bcbe87a363226be5c11"
+      "bytes": 3097,
+      "sha256": "4766a7af69111d050214f0061976f2ba12778cdbe604af16ed89c5f891e21efa"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/editorial-quality.md",
-      "bytes": 10874,
-      "sha256": "f3df587a07f4e64b98ab92383832b15712cf74c63ff6fcce9cfabd29f7580133"
+      "bytes": 11168,
+      "sha256": "4e7e4d5c64582e0e8bf418b19752c1f70cd46d47f8d695a6cb156be77d81ee34"
+    },
+    {
+      "path": "marketplace/skills/9dfbd4e00c0d/references/illustrations.md",
+      "bytes": 3911,
+      "sha256": "4448de2d58902725d83456963229960ef1f1cca1992bc40c5727ab669f62dcc7"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/research-and-evidence.md",
@@ -1289,13 +1304,13 @@
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/SKILL.md",
-      "bytes": 14640,
-      "sha256": "f41105af7dff71e6fa30969d5f97136a062d66df29b7b664a4428fae2c0e9107"
+      "bytes": 15144,
+      "sha256": "52362d81b85259530248d226b65a70ee2976a694487612735295305116ca08ee"
     },
     {
       "path": "marketplace/skills/b1f384166705/_meta.json",
-      "bytes": 844,
-      "sha256": "f2dd922a0788acec0a929aea50ca785481f299adfeabc5e52e2ab7d532996ed4"
+      "bytes": 988,
+      "sha256": "7941a27ddd41cf6bacdc366fbd40dfb2ba5c998bc6883697e9f564f7fd5a47ff"
     },
     {
       "path": "marketplace/skills/b1f384166705/references/demystify-swiftui-performance-wwdc23.md",
@@ -1354,23 +1369,23 @@
     },
     {
       "path": "marketplace/skills/b1f384166705/SKILL.md",
-      "bytes": 5372,
-      "sha256": "b2a335698ebfac7e82b4901ee3cd741cf0241a22e482386bb07204a38a53063c"
+      "bytes": 5515,
+      "sha256": "742ee32e8b2cbd5532c1183a217100ca9f5d3ddae13383cfb86e568d95117c7e"
     },
     {
       "path": "marketplace/skills/c72c656eca12/_meta.json",
-      "bytes": 177,
-      "sha256": "e8d42847a026c98e749b48d1d2ac2c09a31dcf138779cc5ecc2e636ec82f708b"
+      "bytes": 178,
+      "sha256": "36e59940898fa5ff3d960a9fa5e7f13505750164073c2b6f79f8bddd76f5034a"
     },
     {
       "path": "marketplace/skills/c72c656eca12/SKILL.md",
-      "bytes": 3324,
-      "sha256": "b34ab09aad8700899072262597d9d6a1f543a113fef522614bc99f43e5c6bbd3"
+      "bytes": 4495,
+      "sha256": "3dfa6d08cc5663d6a9cd69b0cb8f415d89228df3f4bc1d44d229d4348308624b"
     },
     {
       "path": "marketplace/skills/c91a84e7b206/_meta.json",
       "bytes": 96,
-      "sha256": "7d1205eeb81b15061ac556ba907afdd21692ce1269c349dc5f1933f7b1eea890"
+      "sha256": "51cdaa4d474f46c3735725c0cef59b60f070726b501392822bea6e79c51ace0d"
     },
     {
       "path": "marketplace/skills/c91a84e7b206/references/channel-mapping.md",
@@ -1384,8 +1399,8 @@
     },
     {
       "path": "marketplace/skills/c91a84e7b206/SKILL.md",
-      "bytes": 1963,
-      "sha256": "5be8a9f8937e9644b06994390d200019164801d6e9318324448e7c114d5513c6"
+      "bytes": 2383,
+      "sha256": "e448ed28997c0bbffb2a6433112d53b3a201040034d9c3b555aa68cce2d1bcdc"
     },
     {
       "path": "marketplace/skills/d47b20f9a631/_meta.json",
@@ -1539,8 +1554,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/_meta.json",
-      "bytes": 146,
-      "sha256": "196562973d9f7b04b5b7f9cbe64de3f995115643c078b9dfc209a52134b5d744"
+      "bytes": 142,
+      "sha256": "36fea63a29fffb9e2ac1da8c3fa194f1ea5dcc23c4305c3715a630e8365186a8"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/citation-style.md",
@@ -1559,13 +1574,13 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/operations-and-report.md",
-      "bytes": 11614,
-      "sha256": "d81ea2ce43a537bf18accc2207445d8013fc77454545d16c466fbb5afc6bc4e0"
+      "bytes": 11961,
+      "sha256": "2d1158035fe0c67ca9c5a9e59c78c48c05e0d1f846ea6f0d43e5ff084df5591b"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/report-structure.md",
-      "bytes": 2612,
-      "sha256": "f6ca26bb553a9d17b1bfeb8c61aa98dec0a1b6d50915d39996179719f759b0c4"
+      "bytes": 2888,
+      "sha256": "91c1e42f0eedaa0266d3272cab9cbca3940c54c1b407e3e7b7c38716ac393750"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/research-workflow.md",
@@ -1574,8 +1589,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/resume-and-ledgers.md",
-      "bytes": 6096,
-      "sha256": "735349f3111779482bd453fc859ba50d5172161cd761fb926a0060cc6ea014bd"
+      "bytes": 6936,
+      "sha256": "03b685bda69a8f26c51f36e4185aa2c4f41343d6d8b7c40e91044cb5799f475d"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/scholarly-evidence.md",
@@ -1599,8 +1614,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/scripts/citations.py",
-      "bytes": 57547,
-      "sha256": "e60b9950015aea505dba467e75ae711e1fd9019270f1448f9c1eb955c05e8147"
+      "bytes": 61319,
+      "sha256": "ea4fb5c9005a93cbc3cee59f73369dc758bf44343fc91762c7ba36adcd12e402"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/scripts/compress.py",
@@ -1609,18 +1624,18 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/SKILL.md",
-      "bytes": 10217,
-      "sha256": "94d9f87485558de6980b109774b3cf6f454ea330900ca49043b8ee270029dee0"
+      "bytes": 10610,
+      "sha256": "5b563d2c67b36dfd92ccc08a70042b134189a35cc23a794e065be52aa755bcb3"
     },
     {
       "path": "marketplace/skills/f283632103ba/_meta.json",
-      "bytes": 177,
-      "sha256": "0c1d4a8bb1a74168e4673eb27b8c23afd15770e379cdcb35ba9608c662554f17"
+      "bytes": 178,
+      "sha256": "58edc079cc2eda3611a1449299463292862d5dee0b0aa0fe7ce99c8fc19260f8"
     },
     {
       "path": "marketplace/skills/f283632103ba/SKILL.md",
-      "bytes": 3034,
-      "sha256": "a6d053dfd2437911a0f9f1c14a97c5bd78af2763dbe27074db7eeca50f07b713"
+      "bytes": 4425,
+      "sha256": "3a87c4024d539b502b121ca5b8b8e53c912d56174f9967b537ce67211cf30e54"
     },
     {
       "path": "marketplace/skills/f347f715469c/_meta.json",
@@ -1945,7 +1960,7 @@
     {
       "path": "system/skills/_system.json",
       "bytes": 338,
-      "sha256": "2519405887f612cbfc4f41bd0f7991d6223e1d5c11fe43c6844c97eec1b9f482"
+      "sha256": "a5c0ed0799e471227afa112e79ec6fd5a8ab2d647d2fd0bf151ad317f2c26c17"
     },
     {
       "path": "system/skills/agent-creator/references/cli-and-prose.md",
@@ -1964,68 +1979,68 @@
     },
     {
       "path": "system/skills/agent-creator/SKILL.md",
-      "bytes": 6742,
-      "sha256": "34b0e62083fcadbab6056c676b34c7d9fd7d90bb65dbd8b0d208eb9144226d40"
+      "bytes": 7178,
+      "sha256": "ca60d787b7fa5a4b1a6e56a2c40b96c898ce0319ceb0a1aa99e627984dbe46b4"
     },
     {
       "path": "system/skills/orkas-guide/references/agents-skills-and-connectors.md",
-      "bytes": 16759,
-      "sha256": "65c3fa667e5f3dd6452f9e645a739642832cd0f69abeb9c17f95f9ad5eed0d10"
+      "bytes": 16959,
+      "sha256": "ebd5a243c71d00182551f8bb81b6d49a375d1a941b35c5fc5423360f4e977283"
     },
     {
       "path": "system/skills/orkas-guide/references/common-recovery.md",
-      "bytes": 4626,
-      "sha256": "e00e1f448feefb72f4602c833b18c7b8bd3dad60fd9a2c7c61b26cb71051e04c"
+      "bytes": 4624,
+      "sha256": "f422b221397d9cc16d0a77e1f8e024fb7e74aa6864e95228f265a38a3f7fdbc0"
     },
     {
       "path": "system/skills/orkas-guide/references/editions.md",
-      "bytes": 2254,
-      "sha256": "527ad261bdfc2b9d19d6f811037cb3120d4c4855b67f9998673ec05edcd662d9"
+      "bytes": 2328,
+      "sha256": "e55e636abf4797791304c011ed14665aa3d47d11e0c79ea546ad6bd0b4a83080"
     },
     {
       "path": "system/skills/orkas-guide/references/file-inputs.md",
-      "bytes": 4121,
-      "sha256": "c8ae939c4f4cdcabe2ccf8589ff9c4153f7a0772b9265a5586fe4e445270c43b"
+      "bytes": 9830,
+      "sha256": "9fdcf697ed15dab92f7003e2d4127e6eee24e9f58a6b23e0bf8572c6985cce6e"
     },
     {
       "path": "system/skills/orkas-guide/references/getting-started.md",
-      "bytes": 8925,
-      "sha256": "5105f2438a3ceba8585ce83e29935f6a6c8df20063462b852dc18f2006de8358"
+      "bytes": 8911,
+      "sha256": "72638f93385bc3f87e4cccf3cf260ac8156633ff0f3dea1ae1182128e2a4b79e"
     },
     {
       "path": "system/skills/orkas-guide/references/library-search-and-apps.md",
-      "bytes": 12957,
-      "sha256": "7421dc8608a7f3d4e98f5f183d4b9ddf8a9e4dc3759cd1eed67c719fe1ad37be"
+      "bytes": 13150,
+      "sha256": "dbaf116a456d51904ec730a0af9b1279d6b29b8d078d0abaf610787620524e7c"
     },
     {
       "path": "system/skills/orkas-guide/references/projects-and-automation.md",
-      "bytes": 17247,
-      "sha256": "080cbc75e120c1283770f08f783b32e5159c7e087b3d2b687c44390a7aa8ca84"
+      "bytes": 17487,
+      "sha256": "3cce0c6ff89716bd77d5cb65ba3c782485057e7607184e39a5250920718dd34b"
     },
     {
       "path": "system/skills/orkas-guide/references/settings-data-and-safety.md",
-      "bytes": 19101,
-      "sha256": "5abf79963d0e6d6e67727f6f58a8af4e4f9f78d84cb501215ea320b66f94df4e"
+      "bytes": 20608,
+      "sha256": "a146605559e66e32c728c86308738abf49d9a0eee23cdd9bd85c0926a830f61c"
     },
     {
       "path": "system/skills/orkas-guide/references/tasks-and-conversations.md",
-      "bytes": 8382,
-      "sha256": "129e8280630b8cd663911fdbe03d61d9b6b9a7fe5ecd27b862f3fbb116ded79d"
+      "bytes": 14648,
+      "sha256": "e0064352dca0eb2f8178f6f3170601fbef72002c1e66167394748ff1993ab449"
     },
     {
       "path": "system/skills/orkas-guide/SKILL.md",
-      "bytes": 6516,
-      "sha256": "70e4139f001da90dbed075acd67c88145d4a1aa3a16570567db5420673dc920e"
+      "bytes": 6603,
+      "sha256": "563ec4fd7544832903470f8b24d01ca4a235f1b6012cfbfbd77b6211744ab255"
     },
     {
       "path": "system/skills/package-installer/SKILL.md",
-      "bytes": 4737,
-      "sha256": "b3511e5fa863db49813830cd12552b67182710d093dde1401139827c986099b9"
+      "bytes": 5139,
+      "sha256": "1736d1489e613214310d88a89719f47f0ee7d250b16053f72927c55a83eae158"
     },
     {
       "path": "system/skills/skill-creator/references/authoring.md",
-      "bytes": 6461,
-      "sha256": "e6404f3f688f18c4d3e40e08ecafdc8301f65d4cf8ca77c5e5ba902807582b29"
+      "bytes": 6511,
+      "sha256": "36120ee6f41a2f0c064457606b92e832d309c36fbe759c72fee2e2cae4964f65"
     },
     {
       "path": "system/skills/skill-creator/references/file-deletion.md",
@@ -2034,8 +2049,8 @@
     },
     {
       "path": "system/skills/skill-creator/references/importing.md",
-      "bytes": 7387,
-      "sha256": "d05561d108db7208cbbb4b947f3b3b444631d38f59d8f1c7fdbd08de6c0c5264"
+      "bytes": 8152,
+      "sha256": "c2836f7d573ac8ffc0020b90a6cb7b886aa0cd36511d1a8c7855b7c6b768fb28"
     },
     {
       "path": "system/skills/skill-creator/references/metadata.md",
@@ -2044,8 +2059,8 @@
     },
     {
       "path": "system/skills/skill-creator/SKILL.md",
-      "bytes": 7380,
-      "sha256": "9639aafaada9357c5d2bc449e0457dec0f3f4178fdb7822b301d926b6d818c4b"
+      "bytes": 7156,
+      "sha256": "81dc55dbbc997f10f76cb90a44ff7d860f79069ebd99edc240f3e22563625722"
     },
     {
       "path": "system/skills/web-app-sdk/assets/starter/index.html",
@@ -2069,8 +2084,8 @@
     },
     {
       "path": "system/skills/web-app-sdk/references/api.json",
-      "bytes": 66325,
-      "sha256": "48edc4f7db5bbe5697ededf6d2a0f515b60694bf3a421b7ab641c98e2a78d0ff"
+      "bytes": 66616,
+      "sha256": "086242497e8b2d761025cbaa9bff072549ad55df33cb830157ced604a5666ccb"
     },
     {
       "path": "system/skills/web-app-sdk/references/common.md",
@@ -2084,8 +2099,8 @@
     },
     {
       "path": "system/skills/web-app-sdk/references/web-api.json",
-      "bytes": 29980,
-      "sha256": "5fdac799f50e90eb78adc4a413d10fbb8132744f8ac928e59c38cb36014095bc"
+      "bytes": 30271,
+      "sha256": "6630fa00b07689f0f8f295baad71907f7f9b99628028b6b0fcb36a124b3b319e"
     },
     {
       "path": "system/skills/web-app-sdk/references/web.md",
@@ -2102,7 +2117,7 @@
     "apps": [
       {
         "id": "builtin-content-workbench",
-        "version": "1.19.15",
+        "version": "1.19.17",
         "entry": "index.html",
         "appType": "local"
       },
@@ -2116,33 +2131,33 @@
     "system_skills": [
       {
         "id": "agent-creator",
-        "update_at": 1795440640219
+        "update_at": 1796008115188
       },
       {
         "id": "orkas-guide",
-        "update_at": 1795613205849
+        "update_at": 1796908449010
       },
       {
         "id": "package-installer",
-        "update_at": 1793354408425
+        "update_at": 1795856583233
       },
       {
         "id": "skill-creator",
-        "update_at": 1795440640219
+        "update_at": 1796445351078
       },
       {
         "id": "web-app-sdk",
-        "update_at": 1795599788585
+        "update_at": 1796168835235
       }
     ],
     "marketplace_agents": [
       {
         "id": "1040b336306f",
         "name": "StockAnalyser",
-        "version": "1.1.13",
+        "version": "1.1.15",
         "icon": "chart",
         "color": "mint",
-        "updated_at": "2026-09-21T08:21:00.000Z",
+        "updated_at": "2026-12-08T04:19:46.000Z",
         "skill_list": [
           "investment-report",
           "market-data",
@@ -2163,10 +2178,10 @@
       {
         "id": "173d4235a431",
         "name": "ContentWriter",
-        "version": "1.0.46",
+        "version": "1.0.47",
         "icon": "document",
         "color": "lavender",
-        "updated_at": "2026-11-10T13:14:07.764Z",
+        "updated_at": "2026-12-01T08:36:55.700Z",
         "skill_list": [
           "9dfbd4e00c0d",
           "de1fe2e2c26a",
@@ -2192,10 +2207,10 @@
       {
         "id": "5f890bd72ac4",
         "name": "VoiceStudio",
-        "version": "1.0.37",
+        "version": "1.0.40",
         "icon": "music",
         "color": "violet",
-        "updated_at": "2026-11-21T07:57:09.000Z",
+        "updated_at": "2026-12-08T11:57:58Z",
         "skill_list": [
           "voice-project"
         ],
@@ -2206,10 +2221,10 @@
       {
         "id": "78900d8758bc",
         "name": "DeepResearcher",
-        "version": "1.0.68",
+        "version": "1.0.70",
         "icon": "search",
         "color": "sky",
-        "updated_at": "2026-11-10T13:14:07.764Z",
+        "updated_at": "2026-12-08T08:58:34Z",
         "skill_list": [
           "6743aa0797a2",
           "9be6fda271a5",
@@ -2221,10 +2236,10 @@
       {
         "id": "79df9cc89f5f",
         "name": "VideoStudio",
-        "version": "2.0.117",
+        "version": "2.0.137",
         "icon": "film",
         "color": "violet",
-        "updated_at": "2026-11-25T15:17:40Z",
+        "updated_at": "2026-12-09T10:16:13Z",
         "skill_list": [
           "design-system-importer",
           "frontend-design",
@@ -2245,10 +2260,10 @@
       {
         "id": "7e91cb9ec9e9",
         "name": "PptMaker",
-        "version": "1.2.35",
+        "version": "1.2.49",
         "icon": "presentation",
         "color": "violet",
-        "updated_at": "2026-11-19T07:28:18.178Z",
+        "updated_at": "2026-12-09T05:53:06.000Z",
         "skill_list": [
           "f283632103ba",
           "ppt-craft",
@@ -2266,10 +2281,10 @@
       {
         "id": "814b61b027f0",
         "name": "ImageStudio",
-        "version": "1.3.94",
+        "version": "1.3.95",
         "icon": "image",
         "color": "violet",
-        "updated_at": "2026-11-21T12:34:05Z",
+        "updated_at": "2026-12-08T07:31:00Z",
         "skill_list": [
           "image-canvas",
           "image-compose",
@@ -2306,10 +2321,10 @@
       {
         "id": "a316881746f9",
         "name": "ProductDeveloper",
-        "version": "1.0.16",
+        "version": "1.0.17",
         "icon": "code",
         "color": "sage",
-        "updated_at": "2026-11-10T13:14:07.764Z",
+        "updated_at": "2026-12-02T12:00:00Z",
         "skill_list": [
           "68fb048b85cb",
           "88aca13869d9",
@@ -2349,10 +2364,10 @@
       {
         "id": "bcfcb4921dce",
         "name": "UIDesigner",
-        "version": "1.3.46",
+        "version": "1.3.53",
         "icon": "palette",
         "color": "violet",
-        "updated_at": "2026-11-23T13:30:40.219Z",
+        "updated_at": "2026-12-09T09:58:18Z",
         "skill_list": [
           "ui-artifact-workspace",
           "ui-color",
@@ -2387,10 +2402,10 @@
       {
         "id": "e064dca9e1bd",
         "name": "SeoGeoAgent",
-        "version": "1.0.59",
+        "version": "1.0.70",
         "icon": "target",
         "color": "gold",
-        "updated_at": "2026-11-19T10:53:12.445Z",
+        "updated_at": "2026-12-09T06:44:27Z",
         "skill_list": [
           "geo-probe",
           "geo-score",
@@ -2437,14 +2452,14 @@
       {
         "id": "081c15ffbab4",
         "name": "office-excel",
-        "version": "1.0.16",
-        "updated_at": "2026-11-11T03:30:22.000Z"
+        "version": "1.0.23",
+        "updated_at": "2026-12-09T06:03:13Z"
       },
       {
         "id": "08837be6032e",
         "name": "data-analysis",
-        "version": "1.2.6",
-        "updated_at": "2026-09-05T17:05:00.000Z"
+        "version": "1.2.8",
+        "updated_at": "2026-12-08T07:27:00.281Z"
       },
       {
         "id": "272355bc883d",
@@ -2455,8 +2470,8 @@
       {
         "id": "36bd44ae956c",
         "name": "pdf-editing",
-        "version": "1.0.8",
-        "updated_at": "2026-09-15T09:12:53.592Z"
+        "version": "1.0.10",
+        "updated_at": "2026-12-09T03:56:13Z"
       },
       {
         "id": "59d186285161",
@@ -2467,20 +2482,20 @@
       {
         "id": "6743aa0797a2",
         "name": "brand-research",
-        "version": "1.0.5",
-        "updated_at": "2026-09-15T09:12:53.592Z"
+        "version": "1.0.6",
+        "updated_at": "2026-12-08T08:58:34Z"
       },
       {
         "id": "68fb048b85cb",
         "name": "product-dev",
-        "version": "1.0.14",
-        "updated_at": "2026-11-06T09:11:37Z"
+        "version": "1.0.16",
+        "updated_at": "2026-11-30T15:44:13Z"
       },
       {
         "id": "88aca13869d9",
         "name": "github",
-        "version": "1.0.8",
-        "updated_at": "2026-08-16T08:43:12.000Z"
+        "version": "1.0.9",
+        "updated_at": "2026-11-30T15:45:54Z"
       },
       {
         "id": "9b1241732f3a",
@@ -2497,26 +2512,26 @@
       {
         "id": "9dfbd4e00c0d",
         "name": "content-writer",
-        "version": "1.0.56",
-        "updated_at": "2026-11-10T10:14:16.410Z"
+        "version": "1.0.62",
+        "updated_at": "2026-12-09T09:04:44.000Z"
       },
       {
         "id": "b1f384166705",
         "name": "swiftui-dev",
-        "version": "1.0.8",
-        "updated_at": "2026-11-19T07:35:22.407Z"
+        "version": "1.0.9",
+        "updated_at": "2026-12-08T08:27:21.000Z"
       },
       {
         "id": "c72c656eca12",
         "name": "office-word",
-        "version": "1.0.7",
-        "updated_at": "2026-09-08T03:37:56.000Z"
+        "version": "1.0.11",
+        "updated_at": "2026-12-08T07:53:01.523Z"
       },
       {
         "id": "c91a84e7b206",
         "name": "ecommerce-analytics",
-        "version": "1.0.3",
-        "updated_at": "2026-11-07T07:54:58.959Z"
+        "version": "1.0.4",
+        "updated_at": "2026-12-09T05:13:58.499Z"
       },
       {
         "id": "d47b20f9a631",
@@ -2551,14 +2566,14 @@
       {
         "id": "ee99fbb42964",
         "name": "deep-research",
-        "version": "1.0.58",
-        "updated_at": "2026-11-19T07:28:18.178Z"
+        "version": "1.0.68",
+        "updated_at": "2026-12-08T09:25:20Z"
       },
       {
         "id": "f283632103ba",
         "name": "office-ppt",
-        "version": "1.0.8",
-        "updated_at": "2026-09-15T09:12:53.592Z"
+        "version": "1.0.12",
+        "updated_at": "2026-12-08T11:25:12.469Z"
       },
       {
         "id": "f347f715469c",

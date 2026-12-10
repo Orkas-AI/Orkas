@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
@@ -98,7 +98,7 @@ class FakeHistory {
 function loadSnapshotOrdering(history: FakeHistory, row: FakeElement) {
   const parsed = ts.createSourceFile('conversation.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const names = new Set(['_restoreLiveDisplaySnapshot', '_restoreStreamingMessageActivityPosition',
-    '_insertByTimestamp', '_appendBeforeSpacer', '_nextChatMessage', '_isChatMessageEl',
+    '_insertByTimestamp', '_appendBeforeSpacer', '_placeChatMessage', '_nextChatMessage', '_isChatMessageEl',
     '_hasChatMessageClass', '_isLivePlaceholderMessage', '_anchorPlaceholderToTurnStart',
     '_isTimestampPositionCorrect']);
   const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node)

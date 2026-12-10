@@ -206,3 +206,24 @@ describe('autoTasks.delete recovery transaction', () => {
     expect(await recycleBin.listRecycleBatches(TEST_UID)).toEqual([]);
   });
 });
+
+describe('project library status during application shutdown', () => {
+  it('reports that indexing is closing, then returns the file status after admission resumes', async () => {
+    const projects = await import('../../../src/main/features/projects');
+    const corpus = await import('../../../src/main/features/library_corpus');
+    const created = await projects.createProject(TEST_UID, 'Library shutdown');
+    if (!created.ok) throw new Error('fixture project creation failed');
+    const projectId = created.project.project_id;
+    corpus.closeAllLibraryCorpora();
+    try {
+      for (const skipReconcile of [true, false]) {
+        expect(await invoke('projects.files.status', { projectId, skipReconcile }))
+          .toMatchObject({ ok: false, code: 'E_LIBRARY_CLOSING' });
+      }
+    } finally {
+      await corpus.resumeLibraryAdmission();
+    }
+    expect(await invoke('projects.files.status', { projectId, skipReconcile: true }))
+      .toMatchObject({ ok: true, files: [], summary: { total: 0 } });
+  });
+});

@@ -32,6 +32,15 @@ teaching. Story, pacing and caption basics are in video-craft §2, §3 and §6.
 - Choose the shape of each beat before its picture: a misconception turned
   over, before and after, steps, a number that lands, a screenshot with the
   detail circled. Beats of the same shape get different pictures.
+- For a long procedural explainer, map each key step to a scene or beat that
+  shows the object, the action and its result. Use supplied screens or footage
+  where they show the step. With written material alone, use a labeled
+  illustration grounded in the source. Draw the object the viewer works on,
+  attach short labels to the parts they act on, and show a visible change
+  caused by the action. For example, bring a source record next to the form
+  it verifies, highlight the matching fields, then mark the form checked.
+  Show one complete step from the same example in the representative sample,
+  then continue that example in the full video.
 - Take misconceptions from real questions people ask (the user's FAQ, forums
   found with `web_search`), not invented ones.
 
@@ -41,9 +50,12 @@ teaching. Story, pacing and caption basics are in video-craft §2, §3 and §6.
   made from the user's material. An explainer needs no generated image or
   clip; generate one only when the user asks for real footage or a particular
   shot, or a diagram cannot show the thing.
-- Write the narration as one short phrase per thing on screen and voice each
-  with `generate_speech`. Each part appears when the voice names it; a scene
-  that shows everything at once and then sits reads as a slide.
+- Write the narration as one short phrase per thing on screen. For a long
+  procedural explainer with an existing continuous take, reuse it as a
+  [narration track](@skill/video-studio/references/timeline.md) across its scenes.
+  For new voice lines, follow the [audio guide](@skill/video-studio/references/audio.md).
+  Align the visuals and captions to measured speech timing. Reveal each part
+  as the voice names it so the picture explains the step as it happens.
 - Grow one diagram from the simplest true picture and change it rather than
   cutting to a new one: a bar becomes an axis, a box splits into its parts.
 - A label sits on the part it names and arrives with it. The narration does
@@ -97,4 +109,7 @@ One thing every screen tutorial gets right:
 - Look at the preview frames as a stranger would: anything you would have to
   explain is a fix. Then cover the words: the pictures should still carry the
   idea. Check the sheet at phone size.
+- When repairing a still-frame warning on a procedural scene, improve the
+  demonstrated action and its visible result first. Tie the motion to that
+  change in the scene and verify it in the existing preview review.
 - Read the final narration against `facts.md`, line by line.

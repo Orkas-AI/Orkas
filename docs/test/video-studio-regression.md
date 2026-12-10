@@ -66,6 +66,7 @@ are absent, preserve the manual outcome instead of claiming an equivalent score.
 | A required soundtrack exists as a stream but every sample is zero | Real AAC files: nonzero timeline tracks and kept clip audio block before recording; a repaired mix delivers without changing old versions. Explicit mute, low signals below the LUFS gate, pauses, stereo channels and multiple streams contrast full digital silence. Changed output-policy copies are checked before recording; failed, timed-out or incomplete measurements warn without a silence verdict | `test/main/features/video_audio_e2e_delivery.test.ts`, `test/main/features/video_studio_delivery.test.ts`, `test/main/model/core-agent/video-timeline-tool.test.ts` |
 | Silent or unmeasurable loudness is reported as normal, or normalized without usable measurements | Real silent loudnorm JSON and rendered mixes report unavailable measurement; finite normal/off-target controls retain their decisions | `test/main/features/video_studio_native_qa.test.ts`, `test/main/features/video_timeline_render.test.ts`, `test/main/features/video_audio_e2e_delivery.test.ts` |
 | Evening out the loudness leaves the sound at an unusual sample rate | The rate probed from a high render of a 24 kHz voice, with the normalization known to have run; failed at 96 kHz before the fix | `test/main/features/video_timeline_render.test.ts` |
+| Loudness normalization adds 100 ms to a six-second edit, or trimming its output leaves missing audio | Real AAC files with six-second pictures and audio tracks of six or 6.4 seconds. Probing both streams and decoding the normalized audio detects padding, truncation and silence at the tail | `video_edit_loudness.test.ts` |
 | Removing fillers in Chinese takes the words around them or the whole clip; a cut clicks at its join or lets the sound drift from the picture; captions on vertical video sit under the platform buttons; narration over a scene's own sound is buried, or the scene goes silent after the line | Word lists with Chinese fillers next to words, digits and punctuation-only tokens, with padding stopped at the neighbouring word. Real ffmpeg: ten filler cuts on a steady tone (largest sample jump against the source's, picture and sound lengths); the caption's lowest lit row on 9:16 and 16:9 frames; the original tone's level before, during and after a ducked line. The real-ffmpeg checks each failed on the code before the fix | `test/main/features/video_decide.test.ts`, `test/main/features/video_edit_assembly_fixes.test.ts`, `test/main/features/video_edit_mix_filter.test.ts` |
 | Cut points hide in a transcript that folds short pauses into the words, or a long view floods the reply | The phrase view `speech.transcribe` returns ahead of the transcript, built from word times even when sentences are asked for and from pauses measured while the audio is extracted: words the recognizer placed inside a silence moved to the nearer speech, pauses taken from the measured silence, line edges on the silence edges, sentences never cut at their own pauses, nothing moved when the recording is quieter than the threshold, a 200-line cap; the host and skill-bundle packers kept identical. Failed with the measured pauses removed | `test/main/features/video_phrases.test.ts`, `test/main/model/core-agent/video-studio-transcribe_tool.test.ts`, `test/main/features/video_decide.test.ts`, `test/main/features/video_analyze.test.ts`, `test/main/features/video_media_skill_scripts.test.ts` |
 | A cut moves inside a line to drop a word recognition placed on the wrong side of a pause, and clips the kept line | The view returned by `speech.transcribe` and by `analyze_media --op phrases` carries, before its lines, the caution that times are measured, words can sit a second off and cuts belong at line edges or marked pauses | `test/main/features/video_phrases.test.ts`, `test/main/features/video_media_skill_scripts.test.ts` |
@@ -256,6 +257,25 @@ Needs the Server's `STOCK_PEXELS_API_KEY` and `STOCK_PIXABAY_API_KEY`.
    archive music or none (not a generated bed), and the reply lists the credit lines also saved
    beside the delivered video as `<version>.credits.txt`.
 
+### Continue with existing footage
+
+1. In one VideoStudio task, provide paths to three clips and a music track. Ask for
+   a preview of the clips, then ask to join them in order with that music. Verify
+   from the tool trace that the known paths are checked before any search, and
+   that the task does not rescan directories for those files. Check the delivered
+   file's clip order, audio and duration, and compare the source bytes.
+2. In a copy of the task, move one known clip and update its entry in the
+   production's `assets.json`. Add a different clip with the same basename in
+   another production. Ask for the same edit. The edit should use the clip from
+   the current production, preserving the other inputs. If two versions in scope
+   remain indistinguishable, the reply asks which one to use before rendering.
+3. Repeat with the only copy of one required clip outside the workspace and deny
+   access. The task identifies the blocked input. It neither substitutes a clip
+   nor delivers an incomplete edit.
+4. For an existing timeline, change only its music. Check that the timeline and
+   its editable scenes are still available, its original sound is preserved and
+   the earlier delivery still plays its original version.
+
 ### An old project
 
 1. Open a conversation with a video made on App 2.4 or earlier, using a copy of the data folder.
@@ -372,3 +392,13 @@ On the declared Linux FFmpeg 7 build, a 30 fps fourteen-frame cut could be muxed
 | Recognition reports inverted token intervals after a pause | Recover ordered intervals while preserving the words when adjacent time bounds permit. Keep the existing invalid-timing refusal when the intervals cannot fit. Chinese caption output follows the current Simplified or Traditional UI choice. | `video_studio_transcript_timing.test.ts`, `video-studio-transcribe_tool.test.ts` |
 | Long captions extend outside a vertical video or timing is stale | Wrap authored and timed dialogue inside the frame, preserve its timing and formatting, and remove temporary subtitle copies after success or failure. | `video_edit_assembly_fixes.test.ts`, `video_edit_mix_filter.test.ts` |
 | A supplied local file is outside the conversation workspace | The same configured read policy as file tools applies to recognized video imports, transcription and reference inspection. Local HTML capture keeps its existing roots. The original stays unchanged and generated files stay in the writable production range. | `outside-read-gate.test.ts`, `video-timeline-tool.test.ts`, `video-studio-transcribe_tool.test.ts` |
+
+### Local editing evidence
+
+Keep unknown placements distinct from a measured zero when an existing video was edited without a timeline receipt. Check the saved editable timeline, preserved source media and subtitle placement against the produced file.
+
+### Long video revisions
+
+- Preserve the editable timeline or direct edit recipe for an approved representative sample. Review the sample frames and audio before asking for approval, then extend the same work after approval.
+- Demonstrate each key procedural step with its object, action, and result. Reuse supplied footage or source-grounded illustrations and align them with verified speech timing.
+- Use a suitable licensed track already available for background music. Keep its credit and verify the exported audio.

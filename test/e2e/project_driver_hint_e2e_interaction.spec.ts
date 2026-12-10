@@ -70,6 +70,47 @@ test('explains auto-advance on hover, click and keyboard without changing execut
   expect(await orkas.invoke('projects.driver.get', { projectId: pid })).toEqual(before);
 });
 
+test('ignores a different help button that shares the auto-advance hint styling', async ({ modelOrkas: orkas }) => {
+  const page = orkas.page!;
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Help buttons' });
+  await page.evaluate(async id => (window as any).setView('project', id), project.project_id);
+  await page.locator('[data-project-tab="todo"]').click();
+  const hint = page.locator('#project-driver-hint');
+  const tooltip = page.locator('#project-driver-tooltip');
+  await hint.hover();
+  await expect(tooltip).toBeVisible();
+  await page.mouse.move(0, 0);
+  await expect(tooltip).toBeHidden();
+
+  // Extension controls may reuse the icon styling while describing their own help.
+  await hint.evaluate(button => {
+    const description = document.createElement('span');
+    description.id = 'other-help-description';
+    description.hidden = true;
+    description.textContent = 'Help for the other action';
+    const other = document.createElement('button');
+    other.type = 'button';
+    other.className = button.className;
+    other.textContent = 'Other help';
+    other.setAttribute('aria-describedby', description.id);
+    button.after(other, description);
+  });
+  const other = page.getByRole('button', { name: 'Other help' });
+  await expect(other).toHaveAccessibleDescription('Help for the other action');
+  await other.hover();
+  await expect.soft(tooltip).toBeHidden({ timeout: 1_000 });
+  await other.click();
+  await expect.soft(tooltip).toBeHidden({ timeout: 1_000 });
+  await page.mouse.move(0, 0);
+  await other.blur();
+  await other.focus();
+  await expect.soft(tooltip).toBeHidden({ timeout: 1_000 });
+  await hint.focus();
+  await expect(tooltip).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(tooltip).toBeHidden();
+});
+
 test('uses the same auto-advance switch and help in both account backlog views with one create entry', async ({ modelOrkas: orkas }, testInfo) => {
   const page = orkas.page!;
   await page.evaluate(() => (window as any).setLang('zh'));
@@ -129,7 +170,7 @@ test('uses the same auto-advance switch and help in both account backlog views w
     await page.mouse.move(0, 0);
     await page.evaluate(() => (window as any)._refreshGlobalTodos(''));
     await expect(tooltip).toBeHidden();
-    await expect(page.locator('.project-driver-tooltip')).toHaveCount(1);
+    await expect(page.locator('#project-driver-tooltip')).toHaveCount(1);
   }
   await page.evaluate(() => (window as any).setLang('zh'));
   await page.locator('#todos-add-btn').click();

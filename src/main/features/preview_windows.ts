@@ -8,13 +8,22 @@ import { hardenedWebPreferences, installExternalNavigationGuard, installHtmlPrev
 import { chatMediaLocalPathFromUrl } from '../util/chat-media-url';
 import { registerUserSwitchHook } from './user-switch-hooks';
 import { subscribeBus } from './group_chat';
+import { onSavedAppReplaced } from './saved-app-replacements';
+import { RegionStateError } from './group_chat/region-question-state';
 
 // Host-only window chrome. Generated applications retain the existing iframe
 // sandbox and acquire their SDK instance from their own trusted renderer.
 const text = z.string().max(8192);
 const id = z.string().min(1).max(128);
+const regionSourceSchema = z.object({
+  conversationId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  fileId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/), layoutHash: z.string().regex(/^[a-f0-9]{64}$/),
+  format: z.enum(['pdf', 'docx', 'docm', 'xlsx', 'xlsm', 'pptx', 'pptm', 'preview']), rendererVersion: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+}).strict();
 const options = z.object({
   cid: id.nullish(), projectId: id.nullish(), absPath: text.optional(),
+  regionReference: z.object({cid:id,batchId:id,regionId:id,viewport:z.object({width:z.number().int().min(240).max(7680),height:z.number().int().min(240).max(4320),zoom:z.number().min(.25).max(5),windowSize:z.object({width:z.number().int().min(240).max(7680),height:z.number().int().min(240).max(4320)}).strict().optional()}).strict().optional()}).strict().optional(),
   projectScoped: z.boolean().optional(), autoplay: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   fileRevision: z.string().max(128).optional(),
@@ -42,11 +51,33 @@ type Record = { win: BrowserWindow; owner: WebContents; uid: string; source: Pre
   ready: boolean; next?: PreviewSource; dispose?: () => void;
   markdownLinkPending?: boolean;
   revealPending?: boolean;
-  artifactRevision?: number };
+  artifactRevision?: number;
+  appUpdated?: boolean };
 const records = new Map<number, Record>();
 const owners = new Map<WebContents, { windows: Set<BrowserWindow>; dispose: () => void }>();
 const log = createLogger('preview-windows');
+function restoreReferenceViewport(win:BrowserWindow,source:PreviewSource){
+  if(source.kind!=='file'&&source.kind!=='image')return;
+  const v=source.options.regionReference?.viewport;if(!v)return;
+  const originalWindowSize = process.platform === 'win32' ? v.windowSize : undefined;
+  const [width, height] = originalWindowSize ? win.getSize() : [];
+  // At fractional Windows DPI, reapplying the same content size can resize a
+  // matching native window and change the exact captured layout and pixels.
+  if (!originalWindowSize || width !== originalWindowSize.width || height !== originalWindowSize.height) {
+    const area = screen.getDisplayMatching(win.getBounds()).workArea;
+    win.setContentSize(Math.min(v.width, area.width), Math.min(v.height, area.height));
+  }
+  win.webContents.setZoomFactor(v.zoom);
+}
 const pending = new Map<string, { owner: WebContents; preview: number; finish: (value: any) => void }>();
+
+onSavedAppReplaced((uid, appId) => {
+  for (const record of records.values()) {
+    if (record.uid === uid && record.source.kind === 'app' && record.source.appId === appId) {
+      record.appUpdated = true;
+    }
+  }
+});
 
 function sourceKey(source: PreviewSource): string {
   if (source.kind === 'app') return JSON.stringify(['app', source.appId]);
@@ -61,7 +92,8 @@ function canReplaceContent(current: PreviewSource, next: PreviewSource): boolean
 function canRefocusPreview(current: PreviewSource, next: PreviewSource): boolean {
   if (next.kind === 'image' || sourceKey(current) !== sourceKey(next)) return false;
   if ((next.kind === 'file' || next.kind === 'video') && 'options' in current) {
-    return current.options.fileRevision === next.options.fileRevision
+    return JSON.stringify(current.options.regionReference) === JSON.stringify(next.options.regionReference)
+      && current.options.fileRevision === next.options.fileRevision
       && current.options.readOnly === next.options.readOnly;
   }
   return true;
@@ -74,6 +106,18 @@ function owned(uid: string, sender: WebContents): Record {
 }
 
 export function isPreviewContents(sender: WebContents): boolean { return records.has(sender.id); }
+
+/** An HTML file previewed from a task can move to that task's browser. */
+export function canOpenInBrowser(source: PreviewSource): boolean {
+  return source.kind === 'file' && /\.html?$/i.test(source.path) && !!source.options.cid;
+}
+
+function showOwner(owner: WebContents) {
+  const win = owner.isDestroyed() ? null : BrowserWindow.fromWebContents(owner);
+  if (!win || win.isDestroyed() || !win.isFocusable()) return;
+  if (win.isMinimized()) win.restore();
+  win.show(); win.focus();
+}
 
 function showPreview(record: Record) {
   if (record.win.isDestroyed() || !record.win.isFocusable()) return;
@@ -122,11 +166,13 @@ function cancelOwnerRequests(record: Record) {
 export function readyPreview(uid: string, sender: WebContents) {
   const record = owned(uid, sender);
   record.ready = true;
-  if (record.next) sender.send('preview-windows:replace-request', {});
-  else if (record.revealPending) {
+  // A second app update may queue a confirmation while this document loads.
+  // Show the ready window before asking the user so the dialog is reachable.
+  if (record.revealPending && (!record.next || record.next.kind === 'app')) {
     record.revealPending = false;
     showPreview(record);
   }
+  if (record.next) sender.send('preview-windows:replace-request', record.next.kind === 'app' ? { appUpdated: true } : {});
 }
 
 export async function replacePreview(uid: string, sender: WebContents, accepted: unknown) {
@@ -141,11 +187,15 @@ export async function replacePreview(uid: string, sender: WebContents, accepted:
   // A dirty editor stays visible for its discard dialog; once accepted it
   // can release its content through the same path as a clean preview.
   const inPlace = canReplaceContent(record.source, source);
+  if (source.kind === 'app') {
+    record.revealPending = true;
+  }
   if (record.revealPending && !inPlace) record.win.hide();
   record.ready = false;
   record.dispose?.(); record.dispose = undefined;
   cancelOwnerRequests(record);
   if (sourceKey(record.source) !== sourceKey(source)) record.artifactRevision = undefined;
+  restoreReferenceViewport(record.win,source);
   record.source = source;
   record.dirty = false;
   // The existing renderer releases its old media and acknowledges the new
@@ -173,6 +223,14 @@ export async function openPreview(uid: string, owner: WebContents, payload: unkn
   const existing = [...records.values()].find(r => r.uid === uid && r.owner === owner
     && (source.kind === 'app' ? sourceKey(r.source) === sourceKey(source) : r.source.kind !== 'app'));
   if (existing) {
+    if (source.kind === 'app' && existing.appUpdated) {
+      if (!existing.next) {
+        existing.next = source;
+        if (existing.ready) existing.win.webContents.send('preview-windows:replace-request', { appUpdated: true });
+      }
+      if (!existing.revealPending) showPreview(existing);
+      return { windowId: existing.win.id };
+    }
     if (source.kind !== 'app') {
       existing.next = canRefocusPreview(existing.source, source) ? undefined : source;
       if (existing.next) {
@@ -201,6 +259,7 @@ export async function openPreview(uid: string, owner: WebContents, payload: unkn
     webPreferences: hardenedWebPreferences({ preload: path.join(SRC_ROOT, 'main', 'preload.js'), plugins: true,
       backgroundThrottling: focusable }),
   });
+  restoreReferenceViewport(win,source);
   const record: Record = { win, owner, uid, source, dirty: false, ready: false };
   const contentsId = win.webContents.id;
   records.set(contentsId, record);
@@ -244,6 +303,12 @@ export async function openPreview(uid: string, owner: WebContents, payload: unkn
 export function initializePreview(uid: string, sender: WebContents) {
   const record = owned(uid, sender);
   const source = record.source;
+  if (source.kind === 'app' && !record.ready) {
+    // This document will resolve the current bundle. Preserve any replacement
+    // that commits after initialization while that asynchronous open is pending.
+    record.appUpdated = false;
+    record.next = undefined;
+  }
   if (source.kind === 'image' && source.gallery && !record.dispose) {
     // Only persisted image-list changes matter; streaming process events never
     // cross into preview renderers or trigger repeated history scans.
@@ -278,22 +343,61 @@ export function notifyPreviewFilesChanged(uid: string, sender: WebContents) {
 // task and can run while the main window displays another tab or task.
 export async function requestPreviewOwner(uid: string, sender: WebContents, payload: any) {
   const r = owned(uid, sender);
+  const pinnedSource = r.source;
   const kind = payload?.kind;
-  if (kind !== 'gallery' && kind !== 'artifact-submit') throw new Error('Invalid preview action.');
+  if (!['gallery', 'artifact-submit', 'open-browser', 'region-source', 'region-submit'].includes(kind)) throw new Error('Invalid preview action.');
+  if (kind.startsWith('region-') && ((r.source.kind !== 'file' && r.source.kind !== 'image') || !r.source.options.cid)) throw new Error('Source conversation unavailable.');
+  let regionSubmission: { regionSource: z.infer<typeof regionSourceSchema>; revision: number } | undefined;
+  if (kind === 'region-source' || kind === 'region-submit') {
+    try {
+      if ((r.source.kind !== 'file' && r.source.kind !== 'image') || !r.source.options.cid) throw new Error('Source conversation unavailable.');
+      const feature = await import('./group_chat/region-question-source');
+      await feature.validateRegionSourceConversation(uid, r.source.options.cid);
+      const imagePath=r.source.kind==='image'?await (await import('./group_chat/region-question-preview')).previewImageSourcePath(uid,sender,r.source.options.cid):undefined;
+      if (kind === 'region-source') z.object({ kind: z.literal('region-source') }).strict().parse(payload);
+      else {
+        const parsed = z.object({ kind: z.literal('region-submit'), regionSource: regionSourceSchema,
+          revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().parse(payload);
+        const target = r.source.kind === 'file' ? (r.source.options.absPath || r.source.path) : imagePath!;
+        const reference = r.source.options.regionReference;
+        const bound = reference
+          ? await feature.sourceForRegionReferencePreview(uid, r.source.options.cid, target, reference)
+          : await feature.openRegionSource(uid, r.source.options.cid, target);
+        if (Object.entries(bound).some(([key, value]) => parsed.regionSource[key as keyof typeof bound] !== value)) {
+          return { ok: false, code: 'source_changed' };
+        }
+        regionSubmission = { regionSource: bound, revision: parsed.revision };
+      }
+      if (r.source !== pinnedSource || owned(uid, sender) !== r) return { ok: false, code: 'source_changed' };
+    } catch (error) {
+      // Revoked/deleted sources are rejected application outcomes, not failed
+      // IPC execution. Keep unexpected I/O/schema errors observable.
+      if (error instanceof RegionStateError) return { ok: false, code: error.code };
+      throw error;
+    }
+  }
   if (kind === 'gallery' && (r.source.kind !== 'image' || !r.source.gallery)) throw new Error('Gallery is unavailable.');
   if (kind === 'artifact-submit' && r.source.kind !== 'artifact') throw new Error('Application is unavailable.');
+  // The task browser belongs to a task: only an HTML file opened from one.
+  if (kind === 'open-browser' && !canOpenInBrowser(r.source)) throw new Error('Browser is unavailable.');
   const before = payload.before == null ? null : z.number().int().nonnegative().parse(payload.before);
   const submission = kind === 'artifact-submit' ? z.string().max(1024 * 1024).parse(payload.text) : undefined;
   if (pending.size >= 32) throw new Error('Preview is busy. Try again.');
   const requestId = randomUUID();
   return new Promise(resolve => {
     const timer = setTimeout(() => { pending.delete(requestId); resolve({ ok: false }); }, 30_000);
-    const finish = (value: unknown) => { clearTimeout(timer); resolve(value); };
+    const finish = (value: unknown) => {
+      clearTimeout(timer);
+      // The page is now in the main window's browser: bring that window forward.
+      if (kind === 'open-browser' && (value as { ok?: unknown } | null)?.ok === true) showOwner(r.owner);
+      resolve(value);
+    };
     pending.set(requestId, { owner: r.owner, preview: r.win.id, finish });
     r.owner.send('preview-windows:owner-request', {
       requestId, kind, before,
-      source: r.source.kind === 'image' ? { cid: r.source.gallery!.cid } : r.source,
+      source: kind === 'gallery' && pinnedSource.kind === 'image' ? { cid: pinnedSource.gallery!.cid } : pinnedSource,
       ...(kind === 'artifact-submit' ? { text: submission } : {}),
+      ...(regionSubmission || {}),
     });
   });
 }

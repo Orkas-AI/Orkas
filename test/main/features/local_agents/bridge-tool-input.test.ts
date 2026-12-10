@@ -139,6 +139,26 @@ describe('tolerant MCP argument receipts', () => {
     expect(handler).toHaveBeenCalledExactlyOnceWith({ id: 'ok', limit: 10, unused: 4 }, {});
   });
 
+  it('exposes nonempty optional discovery identifiers without dropping conflicting operands', async () => {
+    const contract = require('../../../../bin/connector-discovery-contract.cjs');
+    const shape = contract.shape(z);
+    const handler = vi.fn(async () => ({ content: [] }));
+    const call = register(shape, handler);
+    for (const key of ['connector_id', 'tool_name']) {
+      expect(contract.inputSchema.properties[key].minLength).toBe(1);
+      const reply = await call({ [key]: '' });
+      expect(JSON.parse(reply.content[0].text)).toMatchObject({ code: 'E_BAD_INPUT' });
+    }
+    expect(handler).not.toHaveBeenCalled();
+    const exact = { connector_id: 'custom-fixture', tool_name: 'read_report' };
+    await call(exact);
+    expect(handler).toHaveBeenLastCalledWith(exact, {});
+    await call({ ...exact, limit: 8, offset: 0, query: 'report' });
+    expect(handler).toHaveBeenLastCalledWith({ ...exact, limit: 8, offset: 0, query: 'report' }, {});
+    await call({ query: 'report' });
+    expect(handler).toHaveBeenLastCalledWith({ query: 'report' }, {});
+  });
+
   it('formats an owning compatibility catch that rethrows Zod issues without calling the host', async () => {
     const handler = vi.fn(async () => ({ content: [] }));
     const shape = require('../../../../bin/connector-discovery-contract.cjs').shape(z);

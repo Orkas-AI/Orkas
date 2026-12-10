@@ -8,6 +8,7 @@
  *   - Abort group + drop on conv delete
  */
 
+import { RECOVERY_PRESERVATION_RULE, retryProcessToolEvidence, savedAttemptEvidence } from './recovery-evidence';
 import { projectLiveConversationHistoryRecords } from '../conversation_history_cache';
 import { inspectCodingDirectory } from '../local_agents/project-directory';
 import * as fs from 'node:fs';
@@ -25,6 +26,12 @@ import { buildHostTurnLanguageDirective, t } from '../../i18n';
 import { resolveLanguageForUser } from '../config';
 import { logErrorRef, logErrorSummary, maskId } from '../../util/log-redact';
 import { fileEditLock } from '../../util/locks';
+import { queuedMessageRecoveryDir } from '../../paths';
+import {
+  forgetPlannedRecovery, forgetQueuedMessage, isActiveQueuedMessage,
+  listTaskRecoveries, listQueuedMessageRecoveries, readPlannedRecovery,
+} from './queued-message-recovery';
+import { canRestorePlannedTask, type ConversationTask } from './task_board';
 
 import {
   COMMANDER_ID, USER_ID, readMembers, readState, seedReservedActors, purgeGroupDir,
@@ -36,15 +43,18 @@ import type { CommanderMentionDisplay } from './message-display';
 import {
   abort as busAbort, dropConv as busDropConv, enqueue, subscribe, isQuiescent, runtimeSnapshot, liveDisplaySnapshot,
   FAILED_TURN_RETRY_ACTOR_UNAVAILABLE,
-  type GroupEvent,
+  queuedUserMessages,
+  RETRY_STATE_UNAVAILABLE, QUEUED_RECOVERY_WRITE_FAILED, USER_SEND_AGENT_DISABLED,
+  type ActiveTurn, type GroupEvent, type StoppedComposerSource,
   cancelConversationTask as busCancelConversationTask,
   sendConversationTaskNow as busSendConversationTaskNow,
+  restorePlannedTask as busRestorePlannedTask,
   editConversationTask as busEditConversationTask,
   beginConversationTaskEdit as busBeginConversationTaskEdit,
   cancelConversationTaskEdit as busCancelConversationTaskEdit,
   listConversationTasks as busListConversationTasks,
   listPlanningDispatches as busListPlanningDispatches,
-  taskDependencyResultContext,
+  restoreTaskDependencyResults,
   assertCliFormTaskSource,
   setConversationTaskAfter as busSetConversationTaskAfter,
   resumeBlockedTask as busResumeBlockedTask,
@@ -93,7 +103,7 @@ export async function runtimeStatus(
   userId: string,
   cid: string,
   projectIdHint?: string | null,
-): Promise<{ processing: boolean; processing_since: string | null; in_flight: string[]; active_turns: Array<{ actor: string; turn_id: string; msg_id?: string; steerable: boolean; started_at_ms: number }>; active_recipient?: string; active_recipients?: string[]; active_recipient_revision?: number; settled_run_id?: string }> {
+): Promise<{ processing: boolean; processing_since: string | null; in_flight: string[]; active_turns: ActiveTurn[]; active_recipient?: string; active_recipients?: string[]; active_recipient_revision?: number; settled_run_id?: string }> {
   if (!safeId(cid)) return { processing: false, processing_since: null, in_flight: [], active_turns: [] };
   try {
     let state = await readState(userId, cid, projectIdHint);
@@ -121,10 +131,16 @@ export async function runtimeStatus(
       ...diskInFlight,
       ...runtime.inFlight,
     ].filter(Boolean)));
-    const processing = (!recoveryPending && state.status === 'running') || inFlight.length > 0 || runtime.processing;
+    const diskProcessing = !recoveryPending && (state.status === 'running' || diskInFlight.length > 0);
+    const processing = diskProcessing || inFlight.length > 0 || runtime.processing;
+    // Planning can be busy before it has a worker or a running disk state.
+    // The prior turn's activity cannot date this run. Interpret the legacy
+    // disk clock in its owning process and send an absolute time to clients.
+    const diskActivityMs = diskProcessing ? Date.parse(state.last_active_at) : NaN;
+    const activityMs = Math.max(runtime.runStartedAtMs ?? 0, Number.isFinite(diskActivityMs) ? diskActivityMs : 0);
     return {
       processing,
-      processing_since: processing ? (state.last_active_at || null) : null,
+      processing_since: processing && activityMs > 0 ? new Date(activityMs).toISOString() : null,
       in_flight: inFlight,
       active_turns: runtime.activeTurns,
       ...(!processing && !recoveryPending && runtime.settledRunId ? { settled_run_id: runtime.settledRunId } : {}),
@@ -144,8 +160,9 @@ export { submitCliAsyncInput, subscribeTaskTerminals } from './bus';
 export type { TaskTerminalEvent, TaskTerminalStatus } from './bus';
 
 import type { ChatUseSelection, ChatMessageReference, GroupMessage } from './visibility';
+import { readAutomaticTodoTarget, type AutomaticTodoTarget } from '../project_task_record';
 import {
-  type ChatFormPayload, encodeSubmission, buildMention, validateFormAnswers,
+  type ChatFormPayload, decodeSubmission, encodeSubmission, buildMention, validateFormAnswers,
 } from './router';
 import type { MarketplaceInstallRequest } from './visibility';
 import * as marketplace from '../marketplace';
@@ -163,11 +180,21 @@ export interface SendInput {
   cid: string;
   text: string;
   /** Host feature bookkeeping after routing accepts the message and before
-   * recipient work becomes runnable. Never part of the persisted message. */
-  beforeDispatch?: (run: { runId: string }) => Promise<void>;
+   * recipient work becomes runnable. Never part of the persisted message.
+   * Receives the task run the message belongs to; see `EnqueueParams`. */
+  beforeDispatch?: import('./bus').EnqueueParams['beforeDispatch'];
+  /** Host-owned cancellation while this message is still being admitted. */
+  dispatchSignal?: AbortSignal;
+  /** Host-only retry of idempotent roster preparation, before the bus is called. */
+  retryBeforeEnqueue?: (error: unknown) => Promise<boolean>;
   notificationKind?: 'task' | 'automation';
-  /** Host-only explicit recipients; no change to the conversation reply target. */
+  /** A renderer confirmation for the existing host-owned form record. */
+  formSubmission?: true;
+  /** Host-only explicit recipients. Routing skips mentions and the
+   * conversation's reply target, and the reply target is left unchanged. */
   forceTo?: string[];
+  automationRecipient?: import('./bus').EnqueueParams['automationRecipient'];
+  queuedRecoveryId?: string;
   commander_mention_display?: CommanderMentionDisplay;
   /** Host-owned delivery decision for the explicit queue "Send now" action.
    * Analytics attribution must never imply this execution control. */
@@ -176,6 +203,9 @@ export interface SendInput {
    *  now"). The turn learns its reply may have no reader; attribution is
    *  unchanged. Never set from the renderer. */
   host_todo_run?: boolean;
+  /** Host-only marker for a to-do started by the automatic driver. */
+  automatic_todo?: true;
+  automaticTodoTarget?: AutomaticTodoTarget;
   /** Require proof of admission before establishing a first to-do backlink. */
   confirm_todo_admission?: boolean;
   /** Renderer-generated id for the optimistic user bubble, echoed back on the
@@ -195,9 +225,10 @@ export interface SendInput {
   references?: Array<{ source_cid: string; source_msg_id: string }>;
 }
 
-async function _resolveMessageReferences(
+export async function resolveMessageReferences(
   userId: string,
   requested: SendInput['references'],
+  targetCid?: string,
 ): Promise<ChatMessageReference[]> {
   const inputs = Array.isArray(requested) ? requested.slice(0, 20) : [];
   if (!inputs.length) return [];
@@ -270,12 +301,25 @@ async function _resolveMessageReferences(
     if (!text.trim() && !resolvedAttachments.length && !produced.length) return;
     remainingChars -= text.length;
     const { attachments: _storedAttachments, produced: _storedProduced, ...base } = ref;
-    out.push({
+    const reference: ChatMessageReference = {
       ...base,
       text,
       ...(resolvedAttachments.length ? { attachments: resolvedAttachments } : {}),
       ...(produced.length ? { produced } : {}),
-    });
+      ...(targetCid && sourceCid !== targetCid && authoritativeSource && {
+        forwarded: {
+          text: authoritativeSource.display_text || authoritativeSource.text,
+          local_outputs: produced,
+          local_attachments: resolvedAttachments.map(({ name }) => name),
+          artifacts: authoritativeSource.artifacts,
+        },
+      }),
+    };
+    if (targetCid && reference.forwarded && authoritativeSource) {
+      const { snapshotLocalQuoteFiles } = await import('./quote_files');
+      reference.forwarded.local_files = await snapshotLocalQuoteFiles(userId, targetCid, reference);
+    }
+    out.push(reference);
   };
 
   for (const item of inputs) {
@@ -316,9 +360,26 @@ async function _resolveMessageReferences(
   return out;
 }
 
-export async function send(
+type SendResult = { ok: boolean; msg?: GroupMessage; error?: string; admission_rejected?: true; todo_admission_unverified?: boolean };
+
+export async function send(input: SendInput): Promise<SendResult> {
+  if (input.formSubmission === true && safeId(input.cid)) {
+    const answer = decodeSubmission(input.text);
+    if (answer) {
+      try { return await deliverFormAnswer(input, answer); }
+      catch (error) {
+        log.warn('form answer delivery could not be confirmed', { error: logErrorSummary(error) });
+        return { ok: false, error: t('errors.task_restore_unavailable') };
+      }
+    }
+  }
+  return sendUserMessage(input);
+}
+
+async function sendUserMessage(
   input: SendInput,
-): Promise<{ ok: boolean; msg?: GroupMessage; error?: string; admission_rejected?: true; todo_admission_unverified?: boolean }> {
+  formDelivery?: { taskId?: string; persisted: (message: GroupMessage) => Promise<void> },
+): Promise<SendResult> {
   const {
     userId, cid, text, title_text, model_text, attachments, use_selections, references,
     steerActiveTurn, commander_mention_display,
@@ -329,20 +390,33 @@ export async function send(
   const hasTitleText = typeof title_text === 'string';
   const titleText = hasTitleText ? title_text.trim() : '';
   try {
-    await seedReservedActors(userId, cid);
-    const resolvedReferences = await _resolveMessageReferences(userId, references);
+    for (;;) {
+      try { await seedReservedActors(userId, cid); break; }
+      catch (error) {
+        if (!input.retryBeforeEnqueue || !await input.retryBeforeEnqueue(error)) throw error;
+      }
+    }
+    const resolvedReferences = await resolveMessageReferences(userId, references, cid);
     const msg = await enqueue({
       uid: userId, cid,
       fromActorId: USER_ID,
       text,
+      ...(input.dispatchSignal ? { dispatchSignal: input.dispatchSignal } : {}),
       ...(input.forceTo?.length ? { forceTo: [...input.forceTo] } : {}),
       ...(input.beforeDispatch ? { beforeDispatch: input.beforeDispatch } : {}),
       ...(input.notificationKind ? { notificationKind: input.notificationKind } : {}),
+      ...(input.automationRecipient ? { automationRecipient: input.automationRecipient } : {}),
+      ...(input.queuedRecoveryId ? { queuedRecoveryId: input.queuedRecoveryId } : {}),
       ...(commander_mention_display === 'preserve' || commander_mention_display === 'hide_generated_prefix'
         ? { commander_mention_display } : {}),
       ...(steerActiveTurn === true ? { steerActiveTurn: true } : {}),
       ...(input.host_todo_run === true ? { hostTodoRun: true } : {}),
+      ...(input.automatic_todo === true ? { automaticTodo: true } : {}),
+      ...(input.automaticTodoTarget ? { automaticTodoTarget: input.automaticTodoTarget } : {}),
       ...(input.confirm_todo_admission === true ? { confirmTodoAdmission: true } : {}),
+      ...(formDelivery ? {
+        formAnswerTaskId: formDelivery.taskId, onFormAnswerPersisted: formDelivery.persisted,
+      } : {}),
       ...(typeof client_msg_id === 'string' && client_msg_id.trim()
         ? { client_msg_id: client_msg_id.trim() }
         : {}),
@@ -387,6 +461,10 @@ export async function send(
     const code = (err as NodeJS.ErrnoException | null)?.code;
     // These guards run before either the message or a queue row is written.
     if (code === 'E_EMPTY_MESSAGE') return { ok: false, error: 'empty message', admission_rejected: true };
+    if (code === QUEUED_RECOVERY_WRITE_FAILED) return { ok: false, error: 'recovery_write_failed', admission_rejected: true };
+    if (code === USER_SEND_AGENT_DISABLED) return {
+      ok: false, error: t('errors.agent_disabled', undefined, resolveLanguageForUser(userId)), admission_rejected: true,
+    };
     if (code === 'E_APP_SHUTTING_DOWN' || code === 'E_CONVERSATION_TERMINATING') {
       return { ok: false, error: (err as Error).message, admission_rejected: true };
     }
@@ -396,7 +474,7 @@ export async function send(
   }
 }
 
-export type FailedTurnRetryMode = 'resume' | 'restart';
+export type FailedTurnRetryMode = 'resume' | 'restart' | 'recover';
 
 export interface RetryFailedTurnInput {
   userId: string;
@@ -410,12 +488,14 @@ export interface RetryFailedTurnInput {
    * renderer cannot tell that bubble is this record. */
   client_msg_id?: string;
   beforeDispatch?: SendInput['beforeDispatch'];
+
 }
 
 export interface ResolvedFailedTurnRetry {
   mode: FailedTurnRetryMode;
   enqueue: Parameters<typeof enqueue>[0];
   recovery: FailedTurnRecoveryEvidence;
+  sourceClientMsgId?: string;
 }
 
 export interface FailedTurnRecoveryEvidence {
@@ -431,57 +511,13 @@ export interface FailedTurnRecoveryEvidence {
   uncertain_operations: string[];
 }
 
-const RETRY_RESUME_MODEL_TEXT = [
-  '<task-retry mode="resume">',
+const RETRY_MODEL_INSTRUCTIONS = [
   'Continue the unfinished task from the durable state available to this retry.',
   'Read the authoritative execution plan, completed-work ledger, prior tool results, and history resources before acting.',
-  'Do not repeat work already verified as successful. If an external, paid, destructive, or otherwise non-idempotent operation was interrupted with an uncertain outcome, verify its current state before deciding whether to run it again.',
+  RECOVERY_PRESERVATION_RULE,
   'Respect every existing confirmation and permission gate. Complete the remaining work or report the smallest blocker that still requires the user.',
-  '</task-retry>',
 ].join('\n');
 
-function _retryProcessToolEvidence(messages: readonly GroupMessage[]): {
-  observed: boolean;
-  uncertainOperations: string[];
-} {
-  const pending = new Map<string, string>();
-  let observed = false;
-  for (const msg of messages) {
-    for (const item of msg.process || []) {
-      const event = item && typeof item === 'object' && 'event' in item ? item.event : undefined;
-      if (!event) continue;
-      const data = event.data && typeof event.data === 'object'
-        ? event.data as Record<string, unknown>
-        : {};
-      const inProcessTool = event.stream === 'tool';
-      const cliTool = event.stream === 'cli'
-        && String(data.type || '').toLowerCase() === 'tool-event';
-      if (!inProcessTool && !cliTool) continue;
-      const phase = String(data.phase || data.status || '').trim().toLowerCase();
-      if (!/^(?:use|start|running|request|call|begin|end|result|complete|completed|success|succeeded|error|failed|abort|aborted|cancel|cancelled)$/.test(phase)) {
-        continue;
-      }
-      observed = true;
-      const name = String(data.tool || data.name || data.tool_name || 'unknown_tool')
-        .trim()
-        .replace(/[^a-zA-Z0-9_.:-]+/g, '_')
-        .slice(0, 80) || 'unknown_tool';
-      const rawCallId = String(data.call_id || data.callId || data.id || '').trim().slice(0, 128);
-      const key = rawCallId
-        ? `${event.stream}:id:${rawCallId}`
-        : `${event.stream}:name:${name}`;
-      if (/^(?:use|start|running|request|call|begin)$/.test(phase)) {
-        pending.set(key, name);
-      } else {
-        pending.delete(key);
-      }
-    }
-  }
-  return {
-    observed,
-    uncertainOperations: Array.from(new Set(pending.values())).slice(0, 20),
-  };
-}
 
 function _isInterruptedAssistantReply(message: GroupMessage): boolean {
   if (message.system_kind === 'reply_interrupted') return true;
@@ -495,12 +531,89 @@ function _isInterruptedAssistantReply(message: GroupMessage): boolean {
   });
 }
 
+function retryRestoreUnavailable(userId: string) {
+  return { ok: false as const, retry_unavailable: true as const,
+    error: t('errors.task_restore_unavailable', undefined, resolveLanguageForUser(userId)) };
+}
+
+function hasFailedTurnRestartReceipt(failed: GroupMessage): boolean {
+  return failed.execution_not_started === true
+    || failed.failure_code === 'task_creation_failed'
+    || failed.failure_code === 'agent_unavailable'
+    || failed.failure_code === 'project_directory_unavailable'
+    || (failed.failure_kind === 'config'
+      && (failed.failure_code === 'model_preflight' || failed.failure_code === 'model_not_configured'));
+}
+
+function hasRetrySourceContent(row: GroupMessage): boolean {
+  return !!(row.model_text?.trim() || row.text?.trim() || row.attachments?.length || row.references?.length);
+}
+
+function linkedSendNowTask(
+  row: GroupMessage,
+  actorId: string,
+  tasksById: ReadonlyMap<string, ConversationTask>,
+): ConversationTask | undefined {
+  if (!row.send_now || row.deleted_at || row.from !== USER_ID || row.to?.length !== 1
+    || row.to[0] !== actorId) return;
+  const task = tasksById.get(row.send_now.task_id);
+  if (task?.source_msg_id === row.id && task.assignee === actorId) return task;
+}
+
+function retrySendNowMessages(
+  rows: GroupMessage[],
+  failed: GroupMessage,
+  source: GroupMessage,
+  original: GroupMessage,
+  tasksById: ReadonlyMap<string, ConversationTask>,
+): GroupMessage[] {
+  const turns = new Set(failed.turn_id ? [failed.turn_id] : []);
+  // A retry of a retry follows only its own failure chain. A sibling retry
+  // or the next request to this Agent may have different user instructions.
+  if (source !== original && source.retry_of_message_id) {
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const visited = new Set<string>();
+    let current: GroupMessage | undefined = source;
+    while (current?.retry_source_message_id === original.id && current.retry_of_message_id
+      && !visited.has(current.id)) {
+      visited.add(current.id);
+      const parent = byId.get(current.retry_of_message_id);
+      if (!parent || parent.deleted_at || parent.from !== failed.from || !parent.source_message_id) break;
+      const parentSource = byId.get(parent.source_message_id);
+      if (!parentSource || parentSource.deleted_at || parentSource.from !== USER_ID
+        || !parentSource.to?.includes(failed.from)
+        || (parentSource !== original && parentSource.retry_source_message_id !== original.id)) break;
+      if (parent.turn_id) turns.add(parent.turn_id);
+      current = parentSource;
+    }
+  }
+  if (!turns.size) return [];
+  return rows.filter(row => {
+    const sent = row.send_now;
+    if (!sent || !turns.has(sent.target_turn_id) || !hasRetrySourceContent(row)) return false;
+    const task = linkedSendNowTask(row, failed.from, tasksById);
+    if (!task) return false;
+    return task.absorbed_into_turn_id
+      ? task.absorbed_into_turn_id === sent.target_turn_id
+      : task.status === 'cancelled' && !task.started_at;
+  });
+}
+
+function retrySendNowContext(messages: GroupMessage[]): string[] {
+  if (!messages.length) return [];
+  return [
+    '<user-send-now-updates>',
+    JSON.stringify(messages.map(row => ({ message_id: row.id, text: row.model_text || row.text }))),
+    '</user-send-now-updates>',
+  ];
+}
+
 /** Resolve one failed or interrupted bubble retry without mutating conversation state. The
  * main process owns this decision so the renderer cannot guess from localized
  * text or stale DOM. */
 export async function resolveFailedTurnRetry(
   input: RetryFailedTurnInput,
-): Promise<{ ok: true; value: ResolvedFailedTurnRetry } | { ok: false; error: string }> {
+): Promise<{ ok: true; value: ResolvedFailedTurnRetry } | { ok: false; error: string; retry_unavailable?: true }> {
   const { userId, cid, failedMessageId } = input;
   const visibleText = String(input.visibleText || '').trim();
   const clientMsgId = String(input.client_msg_id || '').trim();
@@ -511,6 +624,9 @@ export async function resolveFailedTurnRetry(
   const failedIndex = rows.findIndex((row) => row.id === failedMessageId && !row.deleted_at);
   if (failedIndex < 0) return { ok: false, error: 'failed message not found' };
   const failed = rows[failedIndex];
+  // Region retry is owned by the immutable item admission path. The ordinary
+  // retry API must never replay its whole multi-question source message.
+  if (failed.region_item) return retryRestoreUnavailable(userId);
   if (!failed.from || failed.from === USER_ID || failed.dispatch) {
     return { ok: false, error: 'retry target is not an assistant reply' };
   }
@@ -518,13 +634,18 @@ export async function resolveFailedTurnRetry(
   if (!failed.failure_kind && !failed.failure_code && !interrupted) {
     return { ok: false, error: 'retry target is not a failed assistant reply' };
   }
+  // Later work can displace the native checkpoint, never the retry target.
+  const newerAttemptExists = rows.slice(failedIndex + 1).some((row) =>
+    !row.deleted_at && (row.from === failed.from
+      || ((row.from === USER_ID || row.dispatch) && (!row.to?.length || row.to.includes(failed.from)))),
+  );
 
   const linkedSourceMessageId = String(failed.source_message_id || '').trim();
   let sourceIndex = linkedSourceMessageId
     ? rows.slice(0, failedIndex).findIndex((row) =>
         row.id === linkedSourceMessageId
         && !row.deleted_at
-        && !!String(row.text || '').trim(),
+        && hasRetrySourceContent(row),
       )
     : failedIndex - 1;
   // Legacy terminal replies predate source_message_id. Preserve their
@@ -533,12 +654,28 @@ export async function resolveFailedTurnRetry(
   if (!linkedSourceMessageId) {
     while (sourceIndex >= 0) {
       const row = rows[sourceIndex];
-      if (!row.deleted_at && !row.dispatch && row.from === USER_ID && String(row.text || '').trim()) break;
+      if (!row.deleted_at && !row.dispatch && row.from === USER_ID
+          && row.to?.includes(failed.from) && hasRetrySourceContent(row)) break;
       sourceIndex -= 1;
     }
   }
   if (sourceIndex < 0) return { ok: false, error: 'retry source message not found' };
   const source = rows[sourceIndex];
+  const originalSource = source.retry_source_message_id
+    ? rows.slice(0, sourceIndex).find(row => row.id === source.retry_source_message_id && !row.deleted_at && hasRetrySourceContent(row))
+    : source;
+  if (!originalSource) return retryRestoreUnavailable(userId);
+  if (source.region_batch_id) return retryRestoreUnavailable(userId);
+  const tasks = failed.task_id || rows.some(row => row.send_now) ? await busListConversationTasks(userId, cid) : [];
+  const tasksById = new Map(tasks.map(task => [task.task_id, task]));
+  // A Send now fallback can already own a new checkpoint even though its
+  // canonical user bubble predates the original failure and it has no reply.
+  const updateStartedElsewhere = !!failed.turn_id && rows.some(row => {
+    if (row.send_now?.target_turn_id !== failed.turn_id) return false;
+    const task = linkedSendNowTask(row, failed.from, tasksById);
+    return !!task?.started_at && task.absorbed_into_turn_id !== failed.turn_id;
+  });
+  const checkpointDisplaced = newerAttemptExists || updateStartedElsewhere || source.retry_isolated === true;
 
   await seedReservedActors(userId, cid);
   const members = await readMembers(userId, cid);
@@ -581,6 +718,7 @@ export async function resolveFailedTurnRetry(
   }
 
   let context: {
+    nextTurnId: number;
     activeTurn?: { id: number };
     completedTurns?: Array<{ id: number }>;
     executionPlan?: {
@@ -591,23 +729,35 @@ export async function resolveFailedTurnRetry(
     completedWork?: Array<{ turnId: number; tool?: string; status?: string }>;
     resources?: Array<{ sourceTurnId?: number }>;
   } | null = null;
-  if (!cliRuntime) {
+  let checkpointContainsRetryInput = false;
+  if (!cliRuntime && !checkpointDisplaced) {
     try {
-      const { getSession } = await import('../../model/core-agent/session-store');
-      context = (await getSession(actorSessionId(cid, actor))).getSerializedContextState();
+      const { getSessionForUser } = await import('../../model/core-agent/session-store');
+      const session = await getSessionForUser(userId, actorSessionId(cid, actor));
+      context = session.getSerializedContextState();
+      if (source.retry_steer_message_ids?.length && source.model_text && context?.activeTurn) {
+        // Canonical publication can precede model startup. A prior retry's
+        // input is only evidence when that exact host-built request reached
+        // the active checkpoint.
+        const retryBody = `\n${source.model_text}\n</msg>`;
+        checkpointContainsRetryInput = session.getMessages().some(message => message.role === 'user'
+          && message.turnId === context?.activeTurn?.id
+          && message.content.some(part => part.type === 'text' && part.text.endsWith(retryBody)));
+      }
     } catch (err) {
       log.warn('retry context inspection failed', { error: logErrorRef(err) });
     }
   }
 
   let cliBindingBelongsToAttempt = false;
-  if (cliRuntime) {
+  if (cliRuntime && !checkpointDisplaced) {
     try {
       const { localCliResumeStrategy } = await import('../local_agents/registry');
       if (localCliResumeStrategy(cliRuntime) !== 'none') {
         const cliSessions = await import('../local_agents/sessions');
         const binding = await cliSessions.getBinding(userId, cid, actor.id, cliRuntime);
-        cliBindingBelongsToAttempt = binding?.sourceMessageId === source.id;
+        cliBindingBelongsToAttempt = binding?.sourceMessageId === source.id
+          && (binding.terminalStatus !== 'running' || (!!failed.turn_id && binding.turnId === failed.turn_id));
       }
     } catch (err) {
       log.warn('retry CLI binding inspection failed', { error: logErrorRef(err) });
@@ -627,25 +777,26 @@ export async function resolveFailedTurnRetry(
     );
   const completedWorkBelongsToAttempt = !!attemptTurnId
     && (context?.completedWork || []).some((entry) => entry.turnId === attemptTurnId);
-  const resourceBelongsToAttempt = !!attemptTurnId
-    && (context?.resources || []).some((resource) => resource.sourceTurnId === attemptTurnId);
-  const attemptRows = rows.slice(sourceIndex + 1, failedIndex + 1);
-  // Actor sessions only expose their latest active/completed turn. If the
-  // user or this actor has produced a newer visible turn after the selected
-  // failure, that latest session state cannot be proven to belong to the old
-  // bubble. Restart the old authoritative request instead of attaching it to
-  // unrelated newer work.
-  const newerAttemptExists = rows.slice(failedIndex + 1).some((row) =>
-    !row.deleted_at
-    && !row.dispatch
-    && (row.from === USER_ID || row.from === failed.from),
-  );
+  const attemptRows = rows.slice(sourceIndex + 1, failedIndex).filter(row =>
+    !row.deleted_at && !row.dispatch && row.from === failed.from
+    && (failed.turn_id ? row.turn_id === failed.turn_id
+      : !!linkedSourceMessageId && row.source_message_id === linkedSourceMessageId));
+  attemptRows.push(failed);
+  // A repeated click can follow another attempt of the exact same request.
+  // Its receipts matter, even when it ran in a separate checkpoint.
+  const relatedRetrySources = new Set(rows.filter(row =>
+    !row.deleted_at && row.from === USER_ID && row.id !== source.id
+      && row.retry_source_message_id === originalSource.id && row.to?.includes(failed.from)).map(row => row.id));
+  if (originalSource !== source) relatedRetrySources.add(originalSource.id);
+  const relatedAttemptRows = relatedRetrySources.size ? rows.filter(row =>
+    !row.deleted_at && !row.dispatch && row.from === failed.from && row.source_message_id
+      && relatedRetrySources.has(row.source_message_id)) : [];
   const producedCount = attemptRows.reduce(
     (count, row) => count + (Array.isArray(row.produced) ? row.produced.length : 0),
     0,
   );
   const hasProduced = producedCount > 0;
-  const processToolEvidence = _retryProcessToolEvidence(attemptRows);
+  const processToolEvidence = retryProcessToolEvidence(attemptRows);
   const hasToolState = processToolEvidence.observed;
   const attemptCompletedWork = attemptTurnId
     ? (context?.completedWork || []).filter((entry) => entry.turnId === attemptTurnId)
@@ -676,21 +827,19 @@ export async function resolveFailedTurnRetry(
     uncertain_operation_count: uncertainOperations.length,
     uncertain_operations: uncertainOperations,
   };
-  const hasDurableState = !!activeTurnId
+  const hasRecoveryState = !!activeTurnId
     || planBelongsToAttempt
     || completedWorkBelongsToAttempt
-    || resourceBelongsToAttempt
     || cliBindingBelongsToAttempt
-    || hasProduced
-    || hasToolState;
-  // Configuration/dependency failures normally happen before the runner
-  // starts. A stale plan from an older turn must not turn those into a false
-  // resume; concrete state from this attempt still wins if it exists.
-  const failedBeforeExecution = /^(?:config|dependency)$/.test(String(failed.failure_kind || ''))
-    && !activeTurnId && !hasProduced && !hasToolState;
-  const mode: FailedTurnRetryMode = hasDurableState && !failedBeforeExecution && !newerAttemptExists
-    ? 'resume'
-    : 'restart';
+    || (!cliRuntime && hasToolState);
+  // The preflight receipt (or a legacy failure with a known preflight owner)
+  // is positive evidence. A missing session, or a generic error, is not.
+  const failedBeforeExecution = hasFailedTurnRestartReceipt(failed)
+    && !hasProduced && !hasToolState && !(failed.run_facts?.tool_calls);
+  const canResume = hasRecoveryState && !failedBeforeExecution && !checkpointDisplaced;
+  // Even a request that did not start must not close another active task.
+  const canStart = failedBeforeExecution && !checkpointDisplaced && !activeTurnId;
+  const mode: FailedTurnRetryMode = canResume ? 'resume' : canStart ? 'restart' : 'recover';
   log.info('failed-turn retry resolved', {
     mode,
     cli: cliRuntime || undefined,
@@ -703,28 +852,32 @@ export async function resolveFailedTurnRetry(
     failed_before_execution: failedBeforeExecution,
     interrupted,
   });
-  let originalModelText = String(source.model_text || source.text || '');
-  let restoredTask: import('./task_board').ConversationTask | undefined;
+  let originalModelText = String(originalSource.model_text || originalSource.text || '');
+  let restoredTask: ConversationTask | undefined;
+  let predecessorHandoff: Awaited<ReturnType<typeof restoreTaskDependencyResults>> | undefined;
   if (failed.task_id) {
-    const tasks = await busListConversationTasks(userId, cid);
-    restoredTask = tasks.find(task => task.task_id === failed.task_id);
+    restoredTask = tasksById.get(failed.task_id);
     if (restoredTask && (restoredTask.assignee !== actor.id || restoredTask.source_msg_id !== source.id)) {
-      return { ok: false, error: t('errors.task_restore_unavailable') };
+      return retryRestoreUnavailable(userId);
     }
     if (!restoredTask && source.to.length > 1) {
-      return { ok: false, error: t('errors.task_restore_unavailable') };
+      return retryRestoreUnavailable(userId);
     }
     if (restoredTask?.instruction.trim() && (restoredTask.assignment_context || restoredTask.instruction !== source.text)) {
       originalModelText = restoredTask.instruction;
     }
+    if (restoredTask && (restoredTask.after?.length || restoredTask.predecessor_results?.length)) {
+      predecessorHandoff = await restoreTaskDependencyResults(userId, cid, restoredTask, tasks, rows);
+    }
   }
   if (!restoredTask && source.to.length > 1) {
-    return { ok: false, error: t('errors.task_restore_unavailable') };
+    return retryRestoreUnavailable(userId);
   }
   const retryOfTaskId = restoredTask?.retry_of_task_id
-    || (restoredTask?.parent_task_id ? restoredTask.task_id : undefined);
-  const predecessorContext = restoredTask?.after?.length
-    ? await taskDependencyResultContext(userId, cid, restoredTask.after, [], rows) : '';
+    || (restoredTask && (restoredTask.parent_task_id
+      || (restoredTask.created_by === 'user' && restoredTask.assignment_context)) ? restoredTask.task_id : undefined);
+  const automaticTodoTarget = readAutomaticTodoTarget(source.automatic_todo_target)
+    ?? restoredTask?.automatic_todo_target;
   const retryGoal = typeof failed.orchestration_goal === 'string'
     ? failed.orchestration_goal : source.orchestration_goal;
   const commanderRetry = source.commander_retry?.source_tool === 'dispatch_to'
@@ -749,31 +902,96 @@ export async function resolveFailedTurnRetry(
       }
     : undefined;
 
+  const target = {
+    failed_message_id: failed.id,
+    source_message_id: originalSource.id,
+    ...(failed.turn_id ? { failed_turn_id: failed.turn_id } : {}),
+    ...(failed.task_id ? { task_id: failed.task_id } : {}),
+  };
+  const targetContext = [
+    '<retry-target>',
+    JSON.stringify(target),
+    '</retry-target>',
+  ];
+  const recoveryContext = [
+    '<recovery-evidence>',
+    JSON.stringify(recovery),
+    '</recovery-evidence>',
+    'Original user request (quoted for objective continuity):',
+    JSON.stringify(originalModelText),
+    buildHostTurnLanguageDirective(resolveLanguageForUser(userId), true),
+  ];
+  const savedAttemptRows = [...relatedAttemptRows, ...attemptRows];
+  const relatedToolEvidence = retryProcessToolEvidence(relatedAttemptRows);
+  const updates = retrySendNowMessages(rows, failed, source, originalSource, tasksById);
+  const acknowledgedHere = new Set(tasks.filter(task =>
+    failed.turn_id && task.absorbed_into_turn_id === failed.turn_id).map(task => task.source_msg_id));
+  const alreadyInCheckpoint = new Set(checkpointContainsRetryInput || cliBindingBelongsToAttempt
+    ? source.retry_steer_message_ids : undefined);
+  const resumedUpdates = updates.filter(row => !acknowledgedHere.has(row.id) && !alreadyInCheckpoint.has(row.id));
+  const appliedUpdates = mode === 'resume' ? resumedUpdates : updates;
+  const fallbackText = [
+    '<task-retry mode="recover">',
+    RETRY_MODEL_INSTRUCTIONS,
+    'The original execution checkpoint is unavailable. Use the selected attempt’s evidence and original request. Check prior writes and external actions before acting. If their outcome cannot be verified, report the blocker.',
+    '</task-retry>',
+    ...targetContext,
+    ...recoveryContext,
+    ...retrySendNowContext(updates),
+    JSON.stringify({
+      ...savedAttemptEvidence(savedAttemptRows, {
+        observed: relatedToolEvidence.observed || processToolEvidence.observed,
+        nativeCallIds: [...relatedToolEvidence.nativeCallIds, ...processToolEvidence.nativeCallIds],
+        completedOperations: [...relatedToolEvidence.completedOperations, ...processToolEvidence.completedOperations].slice(-12),
+        uncertainOperations: [...new Set([...uncertainOperations, ...relatedToolEvidence.uncertainOperations])].slice(0, 20),
+      }),
+    }),
+  ].join('\n\n');
+  const retryResources = (messages: GroupMessage[]) => {
+    const attachments = [...new Set(messages.flatMap(row => row.attachments || []))];
+    const references = new Map<string, ChatMessageReference>();
+    for (const row of messages) {
+      for (const reference of row.references || []) {
+        const key = JSON.stringify([reference.source_cid, reference.source_msg_id]);
+        if (!references.has(key)) references.set(key, reference);
+      }
+    }
+    return {
+      ...(attachments.length ? { attachments } : {}),
+      ...(references.size ? { references: [...references.values()] } : {}),
+    };
+  };
+  const retrySelections = (messages: GroupMessage[]) => messages.flatMap(row => row.use_selections || []);
+  const recoveryResources = retryResources([originalSource, ...updates]);
+  const fallbackSelections = retrySelections([source, ...updates]);
+  const useSelections = retrySelections([source, ...appliedUpdates]);
+  const modelText = mode === 'restart' ? [originalModelText, ...retrySendNowContext(updates)].join('\n\n')
+    : mode === 'recover' ? fallbackText
+    : ['<task-retry mode="resume">', RETRY_MODEL_INSTRUCTIONS, '</task-retry>',
+      ...targetContext, ...recoveryContext, ...retrySendNowContext(resumedUpdates)].join('\n\n');
+
   return {
     ok: true,
     value: {
       mode,
       recovery,
+      ...(source.client_msg_id ? { sourceClientMsgId: source.client_msg_id } : {}),
       enqueue: {
         uid: userId,
         cid,
         fromActorId: USER_ID,
         text: visibleText,
         ...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
-        model_text: mode === 'resume'
-          ? [
-              RETRY_RESUME_MODEL_TEXT,
-              '<recovery-evidence>',
-              JSON.stringify(recovery),
-              '</recovery-evidence>',
-              'Original user request (quoted for objective continuity):',
-              JSON.stringify(originalModelText),
-              buildHostTurnLanguageDirective(resolveLanguageForUser(userId), true),
-            ].join('\n\n')
-          : originalModelText,
+        model_text: modelText,
         forceTo: [actor.id],
         failedTurnRetryMode: mode,
-        retrySourceMessageId: source.id,
+        retryOriginalMessageId: originalSource.id,
+        retryOfMessageId: failed.id,
+        ...(updates.length ? { retrySteerMessageIds: updates.map(row => row.id) } : {}),
+        retrySourceMessageId: mode === 'resume' ? source.id : originalSource.id,
+        ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
+        ...(retryOfTaskId ? { retryOfTaskId } : {}),
+        ...(mode === 'resume' && failed.turn_id ? { retryFailedTurnId: failed.turn_id } : {}),
         ...(retryOfTaskId ? { retryOfTaskId } : {}),
         ...(source.image_studio_native_png ? { imageStudioNativePng: true as const } : {}),
         retryUncertainOperationCount: recovery.uncertain_operation_count,
@@ -781,7 +999,11 @@ export async function resolveFailedTurnRetry(
           ...(!source.dispatch && restoredTask.assignment_context ? { assignmentContext: restoredTask.assignment_context } : {}),
           ...(restoredTask.after?.length ? { completedPredecessorTaskIds: restoredTask.after.slice() } : {}),
         } : {}),
-        ...(predecessorContext ? { predecessorContext } : {}),
+        ...(predecessorHandoff ? {
+          predecessorContext: predecessorHandoff.context,
+          predecessorResults: predecessorHandoff.results,
+          predecessorHistoryRecords: predecessorHandoff.historyRecords,
+        } : {}),
         ...(typeof retryGoal === 'string'
           ? { orchestrationGoal: boundOrchestrationGoal(retryGoal) } : {}),
         ...((failed.orchestration_request_history || source.orchestration_request_history)
@@ -790,10 +1012,24 @@ export async function resolveFailedTurnRetry(
           source_message_id: commanderGoal!.id,
           commanderRetryContinuation,
         } : {}),
-        ...(mode === 'resume' ? { resumeActiveTurn: true } : {}),
-        ...(source.use_selections?.length ? { use_selections: source.use_selections.slice() } : {}),
-        ...(mode === 'restart' && source.attachments?.length ? { attachments: source.attachments.slice() } : {}),
-        ...(mode === 'restart' && source.references?.length ? { references: source.references.slice() } : {}),
+        ...(mode === 'resume' ? {
+          resumeActiveTurn: true,
+          ...(!cliRuntime ? { expectedResumeTurn: {
+            activeTurnId: activeTurnId ?? null,
+            nextTurnId: context?.nextTurnId ?? null,
+          } } : {}),
+        } : {}),
+        ...(mode === 'restart' && !cliRuntime ? { expectedResumeTurn: { activeTurnId: null } } : {}),
+        ...(mode !== 'recover' ? { retryFallback: {
+          modelText: fallbackText,
+          originalMessageId: originalSource.id,
+          ...recoveryResources,
+          ...(updates.length ? { steerMessageIds: updates.map(row => row.id) } : {}),
+          ...(updates.length && fallbackSelections.length ? { useSelections: fallbackSelections } : {}),
+          ...(cliRuntime ? { cli: cliRuntime } : {}),
+        } } : {}),
+        ...(useSelections.length ? { use_selections: useSelections } : {}),
+        ...(mode === 'resume' ? retryResources(resumedUpdates) : recoveryResources),
       },
     },
   };
@@ -804,6 +1040,10 @@ export interface RetryFailedTurnResult {
   mode?: FailedTurnRetryMode;
   msg?: GroupMessage;
   error?: string;
+  /** The error is the localized, app-owned recovery message. */
+  retry_unavailable?: true;
+  /** An exception prevented confirming whether retry admission took place. */
+  retry_unconfirmed?: true;
   /** The same failed bubble already has a queued/running retry; nothing was
    * enqueued or persisted. Not an error: the user's intent is already
    * pending on the board. */
@@ -867,14 +1107,16 @@ export async function retryFailedTurn(
     }
     const resolved = await resolveFailedTurnRetry(input);
     if (!resolved.ok) return resolved;
-    const msg = await enqueue({ ...resolved.value.enqueue, beforeDispatch: input.beforeDispatch });
+    const params = resolved.value.enqueue;
+    const msg = await enqueue(params);
     _acceptedRetries.set(key, msg.id);
-    return { ok: true, mode: resolved.value.mode, msg };
+    return { ok: true, msg, mode: resolved.value.mode };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== FAILED_TURN_RETRY_ACTOR_UNAVAILABLE) {
-      log.error('failed-turn retry failed', { error: logErrorRef(err) });
+    if ((err as NodeJS.ErrnoException).code === FAILED_TURN_RETRY_ACTOR_UNAVAILABLE) {
+      return retryRestoreUnavailable(input.userId);
     }
-    return { ok: false, error: (err as Error).message || String(err) };
+    log.error('failed-turn retry failed', { error: logErrorRef(err) });
+    return { ok: false, error: (err as Error).message || String(err), retry_unconfirmed: true };
   } finally {
     _retriesInFlight.delete(key);
   }
@@ -882,9 +1124,10 @@ export async function retryFailedTurn(
 
 // ── Abort + drop ─────────────────────────────────────────────────────────
 
-export async function abort(userId: string, cid: string, options?: { keepQueue?: boolean }): Promise<{ ok: boolean }> {
-  await busAbort(userId, cid, options);
-  return { ok: true };
+export async function abort(userId: string, cid: string, options?: { keepQueue?: boolean }):
+  Promise<{ ok: boolean; stopped_sources?: StoppedComposerSource[] }> {
+  const stoppedSources = await busAbort(userId, cid, options);
+  return { ok: true, ...(options?.keepQueue ? { stopped_sources: stoppedSources ?? [] } : {}) };
 }
 
 export async function dropConv(userId: string, cid: string): Promise<void> {
@@ -898,27 +1141,54 @@ export async function dropConv(userId: string, cid: string): Promise<void> {
 
 export async function listTasks(userId: string, cid: string) {
   if (!safeId(cid)) return { ok: false as const, error: 'invalid cid', tasks: [], planning: [] };
-  const tasks = await busListConversationTasks(userId, cid);
-  return { ok: true as const, tasks, planning: busListPlanningDispatches(userId, cid) };
+  const [tasks, recoveries] = await Promise.all([busListConversationTasks(userId, cid), listTaskRecoveries(userId, cid)]);
+  const recoveredRows = [
+    ...recoveries.messages.map(({ message, recipient }) => ({
+      task_id: message.id, assignee: recipient.id, instruction: message.text,
+      created_at: message.ts, created_by: 'user', status: 'recovered',
+    })),
+    ...tasks.filter(task => recoveries.plannedIds.has(task.task_id) && canRestorePlannedTask(task)).map(task => ({
+      ...task, status: 'recovered', planned_recovery: true,
+    })),
+  ];
+  return { ok: true as const, tasks, planning: busListPlanningDispatches(userId, cid),
+    ...(recoveredRows.length ? { recovered: recoveredRows } : {}) };
 }
 
 export async function cancelTask(userId: string, cid: string, taskId: string) {
-  if (!safeId(cid) || !taskId || typeof taskId !== 'string') {
+  if (!safeId(cid) || !safeId(taskId)) {
     return { ok: false as const, error: 'invalid arguments' };
   }
-  return busCancelConversationTask(userId, cid, taskId);
+  return fileEditLock(path.join(queuedMessageRecoveryDir(userId, cid), taskId)).runExclusive(async () => {
+    const recovered = (await listQueuedMessageRecoveries(userId, cid)).find(record => record.message.id === taskId);
+    if (recovered) {
+      await forgetQueuedMessage(userId, cid, taskId);
+      return { ok: true, scope: 'queued' as const };
+    }
+    const result = await busCancelConversationTask(userId, cid, taskId);
+    if (result.error !== 'not_cancellable' || !await readPlannedRecovery(userId, cid, taskId)) return result;
+    await forgetPlannedRecovery(userId, cid, taskId);
+    return { ok: true, scope: 'queued' as const };
+  });
 }
 
-export async function sendTaskNow(userId: string, cid: string, taskId: string) {
-  if (!safeId(cid) || !taskId || typeof taskId !== 'string') {
+export async function sendTaskNow(userId: string, cid: string, taskId: string, restorePlan = false) {
+  if (!safeId(cid) || !safeId(taskId)) {
     return { ok: false as const, error: 'invalid arguments' };
+  }
+  if (restorePlan) {
+    return fileEditLock(path.join(queuedMessageRecoveryDir(userId, cid), taskId))
+      .runExclusive(() => busRestorePlannedTask(userId, cid, taskId));
   }
   return busSendConversationTaskNow(userId, cid, taskId);
 }
 
-export function beginTaskEdit(userId: string, cid: string, taskId: string) {
+export async function beginTaskEdit(userId: string, cid: string, taskId: string) {
   if (!safeId(cid) || !safeId(taskId)) return { ok: false, error: 'invalid arguments' };
-  return busBeginConversationTaskEdit(userId, cid, taskId);
+  const live = busBeginConversationTaskEdit(userId, cid, taskId);
+  if (live.ok) return live;
+  const recovered = (await listQueuedMessageRecoveries(userId, cid)).find(record => record.message.id === taskId);
+  return recovered ? { ok: true, ...recovered, recovered: true } : live;
 }
 
 export function cancelTaskEdit(userId: string, cid: string, taskId: string) {
@@ -940,12 +1210,34 @@ export async function editTask(
     || !Array.isArray(resources.references) || !Array.isArray(resources.use_selections))) {
     return { ok: false, error: 'invalid arguments' };
   }
-  const resolved = resources ? { attachments: resources.attachments,
-    ...(resources.model_text?.trim() ? { model_text: resources.model_text } : {}),
-    use_selections: resources.use_selections,
-    references: await _resolveMessageReferences(userId, resources.references),
-  } : undefined;
-  return busEditConversationTask(userId, cid, taskId, instruction, expectedInstruction, resolved);
+  return fileEditLock(path.join(queuedMessageRecoveryDir(userId, cid), taskId)).runExclusive(async () => {
+    const recovered = (await listQueuedMessageRecoveries(userId, cid)).find(record => record.message.id === taskId);
+    if (recovered) {
+      if (recovered.message.text !== expectedInstruction) return { ok: false as const, error: 'edit_conflict' };
+      const attachments = resources?.attachments ?? recovered.message.attachments;
+      const { resolveAttachmentAbsPath } = await import('../chat_attachments');
+      if (attachments?.some(name => !resolveAttachmentAbsPath(userId, cid, name).ok)) {
+        return { ok: false as const, error: 'attachment_unavailable' };
+      }
+      const result = await send({ userId, cid, text: instruction,
+        forceTo: [recovered.recipient.id], queuedRecoveryId: taskId, client_msg_id: `queue-recovery-${taskId}`,
+        attachments, use_selections: resources?.use_selections ?? recovered.message.use_selections,
+        references: resources?.references ?? recovered.message.references,
+        model_text: resources ? resources.model_text : recovered.message.model_text,
+      });
+      const message = result.msg as (GroupMessage & { persisted?: boolean }) | undefined;
+      if (result.ok && message?.persisted !== true && !isActiveQueuedMessage(userId, cid, taskId)) {
+        return { ok: false as const, error: 'not_queued' };
+      }
+      return result;
+    }
+    const resolved = resources ? { attachments: resources.attachments,
+      ...(resources.model_text?.trim() ? { model_text: resources.model_text } : {}),
+      use_selections: resources.use_selections,
+      references: await resolveMessageReferences(userId, resources.references, cid),
+    } : undefined;
+    return busEditConversationTask(userId, cid, taskId, instruction, expectedInstruction, resolved);
+  });
 }
 
 export async function setTaskAfter(
@@ -1115,6 +1407,8 @@ export interface MarkFormSubmittedInput {
   userId: string; cid: string; msgId: string;
   formId: string;
   values: Record<string, unknown>;
+  /** Desktop submits through the normal conversation send after preparation. */
+  prepareDelivery?: boolean;
 }
 
 type CodingProjectDirFormUpdate = {
@@ -1122,6 +1416,7 @@ type CodingProjectDirFormUpdate = {
   oldDir: string;
   oldExplicit: boolean;
   oldPending?: string;
+  oldAgentId?: string;
 };
 
 async function _prepareCodingProjectDirFormUpdate(
@@ -1175,6 +1470,7 @@ async function _prepareCodingProjectDirFormUpdate(
         oldDir: previous.coding_project_dir || '',
         oldExplicit: previous.coding_project_dir_explicit === true,
         oldPending: previous.coding_project_dir_pending,
+        oldAgentId: previous.coding_project_dir_agent_id,
       },
     };
   } catch (err) {
@@ -1240,6 +1536,105 @@ async function _buildFormSubmissionResult(
   return { ok: true, submission: { text: `${mention}\n${encoded}`, agent_id: agentId } };
 }
 
+function deliveredFormAnswers(messages: readonly GroupMessage[], keys: ReadonlySet<string>): Map<string, GroupMessage> {
+  const answers = new Map<string, GroupMessage>();
+  for (let index = messages.length - 1; index >= 0 && answers.size < keys.size; index -= 1) {
+    const message = messages[index];
+    if (message?.from !== USER_ID || message.deleted_at) continue;
+    const answer = decodeSubmission(message.text);
+    if (!answer || !message.to?.includes(answer.agent_id)) continue;
+    const key = `${answer.agent_id}:${answer.form_id}`;
+    if (keys.has(key) && !answers.has(key)) answers.set(key, message);
+  }
+  return answers;
+}
+
+function formWithDeliveryReceipt(form: ChatFormPayload, message: GroupMessage): ChatFormPayload {
+  const { submission_pending: _, ...saved } = form;
+  return { ...saved, submitted: true, submitted_at: message.ts, submission_message_id: message.id };
+}
+
+async function deliverFormAnswer(input: SendInput, answer: NonNullable<ReturnType<typeof decodeSubmission>>): Promise<SendResult> {
+  const { userId, cid } = input;
+  const file = mainJsonlFile(userId, cid);
+  const unavailable: SendResult = { ok: false, error: t('errors.task_restore_unavailable'), admission_rejected: true };
+  return fileEditLock(`${file}.form-delivery-${answer.form_id}`).runExclusive(async () => {
+    const queued = await queuedUserMessages(userId, cid);
+    const rows = await readJsonl<GroupMessage>(file, 100_000, { strict: true });
+    const index = rows.findIndex(row => row?.form?.form_id === answer.form_id && !row.deleted_at);
+    const question = rows[index];
+    const form = question?.form;
+    if (!form || form.agent_id !== answer.agent_id || (!form.submitted && !form.submission_pending)
+      || !isDeepStrictEqual(form.values || {}, answer.values)) return unavailable;
+
+    const key = `${form.agent_id}:${form.form_id}`;
+    const keys = new Set([key]);
+    const persisted = deliveredFormAnswers(rows, keys).get(key);
+    if (persisted) return { ok: true, msg: persisted };
+    if (form.submitted && form.submission_message_id) return { ok: true };
+    const waiting = deliveredFormAnswers(queued, keys).get(key);
+    if (waiting) return { ok: true, msg: { ...waiting, persisted: false } as GroupMessage };
+    if (input.forceTo?.length && (input.forceTo.length !== 1 || input.forceTo[0] !== form.agent_id)) return unavailable;
+
+    const result = await sendUserMessage({ ...input, forceTo: [form.agent_id], steerActiveTurn: false }, {
+      ...(form.agent_id !== USER_ID && question.task_id ? { taskId: question.task_id } : {}),
+      persisted: async (message) => {
+        try {
+          const updated = await rewriteJsonlLine<GroupMessage>(file, index, (record) => {
+            if (record?.id !== question.id || record.deleted_at || record.form?.form_id !== form.form_id
+              || record.form.submission_message_id) return null;
+            return { ...record, form: formWithDeliveryReceipt(record.form, message) };
+          });
+          if (!updated.ok) log.warn('form delivery receipt could not update the saved form');
+        } catch (error) {
+          // The answer owns the durable receipt. History can still present it
+          // if this derived stamp could not be written.
+          log.warn('form delivery stamp write failed', { error: logErrorSummary(error) });
+        }
+      },
+    });
+    if (result.ok && (result.msg as (GroupMessage & { persisted?: boolean }) | undefined)?.persisted === false) {
+      const queuedAnswer = deliveredFormAnswers(await queuedUserMessages(userId, cid), keys).get(key);
+      if (!queuedAnswer) {
+        const history = await readJsonl<GroupMessage>(file, 100_000, { strict: true });
+        if (!deliveredFormAnswers(history, keys).has(key)) return unavailable;
+      }
+    }
+    return result;
+  });
+}
+
+/** Keep the rendering of a staged answer consistent with the original
+ * user message. Pre-existing submitted forms reopen only when their exact
+ * task still waits for that same form and no answer has reached it. */
+export async function projectFormDelivery(userId: string, cid: string, history: GroupMessage[]): Promise<GroupMessage[]> {
+  const staged = history.filter(row => row.form?.submission_pending);
+  const possibleLegacy = history.filter(row => row.form?.submitted && !row.form.submission_message_id && row.task_id);
+  if (!staged.length && !possibleLegacy.length) return history;
+  const waiting = possibleLegacy.length ? await busListConversationTasks(userId, cid) : [];
+  const candidates = new Set([...staged, ...possibleLegacy.filter(row => waiting.some(task =>
+    task.task_id === row.task_id && (task.status === 'waiting_input' || task.status === 'running')
+      && task.resume?.form_id === row.form?.form_id,
+  ))]);
+  if (!candidates.size) return history;
+  let answers: Map<string, GroupMessage>;
+  try {
+    const queued = await queuedUserMessages(userId, cid);
+    const rows = await readJsonl<GroupMessage>(mainJsonlFile(userId, cid), 100_000, { strict: true });
+    const keys = new Set(Array.from(candidates, row => `${row.form!.agent_id}:${row.form!.form_id}`));
+    answers = deliveredFormAnswers([...queued, ...history, ...rows], keys);
+  } catch (error) {
+    log.warn('form answer receipts could not be read for history', { error: logErrorSummary(error) });
+    return history;
+  }
+  return history.map(row => {
+    if (!candidates.has(row) || !row.form) return row;
+    const receipt = answers.get(`${row.form.agent_id}:${row.form.form_id}`);
+    if (receipt) return { ...row, form: formWithDeliveryReceipt(row.form, receipt) };
+    return { ...row, form: { ...row.form, submitted: false, submission_pending: true } };
+  });
+}
+
 async function _restoreProjectDirAfterFailedFormCommit(
   userId: string,
   cid: string,
@@ -1248,7 +1643,7 @@ async function _restoreProjectDirAfterFailedFormCommit(
   if (!update) return;
   try {
     await setCodingProjectDir(userId, cid, update.oldDir || update.oldPending || '', {
-      explicit: update.oldExplicit, needsConfirmation: !!update.oldPending,
+      explicit: update.oldExplicit, needsConfirmation: !!update.oldPending, agentId: update.oldAgentId,
     });
   } catch (err) {
     log.error('form-submit project directory rollback failed', { error: logErrorSummary(err) });
@@ -1275,7 +1670,7 @@ export async function markFormSubmittedAndDispatch(
       return { ok: false, error: 'form id mismatch' };
     }
 
-    if (target.form.submitted) {
+    if (target.form.submitted || target.form.submission_pending) {
       const storedValues = target.form.values && typeof target.form.values === 'object'
         ? target.form.values
         : {};
@@ -1334,9 +1729,10 @@ export async function markFormSubmittedAndDispatch(
 
     const updated: ChatFormPayload = {
       ...target.form,
-      submitted: true,
       values,
-      submitted_at: nowIso(),
+      ...(input.prepareDelivery
+        ? { submitted: false, submission_pending: true as const }
+        : { submitted: true, submitted_at: nowIso() }),
     };
     try {
       const mainResult = await rewriteJsonlLine<GroupMessage>(file, idx, (rec) => {
@@ -1622,7 +2018,8 @@ export async function resolveMarketplaceInstallRequest(
 
 // ── Read messages (UI initial load) ──────────────────────────────────────
 
-export async function readMessages(userId: string, cid: string, limit = 500, opts?: { strict?: boolean }): Promise<GroupMessage[]> {
+export async function readMessages(userId: string, cid: string, limit = 500,
+  opts?: { strict?: boolean; includeDeleted?: boolean }): Promise<GroupMessage[]> {
   if (!safeId(cid)) return [];
   let messages: GroupMessage[];
   try {
@@ -1634,7 +2031,7 @@ export async function readMessages(userId: string, cid: string, limit = 500, opt
   if (opts?.strict && messages.some(msg => !msg || typeof msg !== 'object' || Array.isArray(msg))) {
     throw new Error('Conversation message is invalid');
   }
-  return messages.filter((msg) => !msg.deleted_at);
+  return opts?.includeDeleted ? messages : messages.filter((msg) => !msg.deleted_at);
 }
 
 function _deletedMessageRevision(message: GroupMessage, deletedAt: string): GroupMessage {

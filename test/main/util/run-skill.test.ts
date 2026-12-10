@@ -164,6 +164,61 @@ describe('run-skill.cjs', () => {
     expect(JSON.parse(r.stdout.trim())).toEqual({ ok: true, argv: 'reddit' });
   });
 
+  it('distinguishes an unsupported matching script format from a genuinely absent script', () => {
+    writeMarketplaceSkill('format-fixture', 'format-fixture', 'entry');
+    const dir = path.join(tmpDir, 'u1', 'local', 'marketplace', 'skills', 'format-fixture', 'scripts');
+    fs.renameSync(path.join(dir, 'entry.js'), path.join(dir, 'entry.txt'));
+    const env = { ORKAS_UID: 'u1', ORKAS_GLOBAL_SKILL_ROOTS_ENABLED: '0' };
+    for (const ref of ['entry', 'entry.txt']) {
+      const rejected = runSkill('format-fixture', ref, [], env);
+      expect(rejected.status).toBe(66);
+      expect(rejected.stdout).toBe('');
+      const error = JSON.parse(rejected.stderr);
+      expect(error).toMatchObject({
+        ok: false,
+        code: 'skill_script_unsupported_format',
+        error: expect.stringContaining('skill script format not supported'),
+        unsupported_extensions: ['.txt'],
+        supported_extensions: expect.arrayContaining(['.js', '.mjs', '.ts', '.py', '.cjs']),
+      });
+      expect(error.supported_extensions).not.toContain('.txt');
+      expect(rejected.stderr).not.toContain(tmpDir);
+    }
+    const absent = runSkill('format-fixture', 'missing', [], env);
+    expect(absent.status).toBe(66);
+    expect(JSON.parse(absent.stderr).error).toContain('skill script not found');
+    expect(JSON.parse(absent.stderr)).not.toHaveProperty('unsupported_extensions');
+
+    // A supported entry still wins when an unsupported sibling exists.
+    fs.writeFileSync(path.join(dir, 'entry.js'), 'module.exports = async () => ({ ok: true, format: "js" });');
+    const supported = runSkill('format-fixture', 'entry', [], env);
+    expect(supported.status).toBe(0);
+    expect(JSON.parse(supported.stdout)).toEqual({ ok: true, format: 'js' });
+  });
+
+  it('uses the bound Skill for CJS and keeps an existing same-name entry preferred', () => {
+    writeMarketplaceSkill('commonjs-fixture', 'commonjs-fixture', 'run');
+    const skillDir = path.join(tmpDir, 'u1', 'cloud', 'skills', 'commonjs-fixture');
+    writeCustomSkill('commonjs-fixture', 'commonjs-fixture', 'run');
+    const scripts = path.join(skillDir, 'scripts');
+    fs.renameSync(path.join(scripts, 'run.js'), path.join(scripts, 'run.cjs'));
+    const env = { ORKAS_UID: 'u1', ORKAS_RUN_SKILL_DIR: skillDir };
+    const bound = runSkill('commonjs-fixture', 'run', [], env);
+    expect(bound.status, bound.stderr).toBe(0);
+    expect(JSON.parse(bound.stdout)).toEqual({ ok: true, source: 'custom' });
+    fs.writeFileSync(path.join(scripts, 'run.js'), 'module.exports = () => ({ ok: true, source: "existing-js" });');
+    const preferred = runSkill('commonjs-fixture', 'run', [], env);
+    expect(preferred.status).toBe(0);
+    expect(JSON.parse(preferred.stdout)).toEqual({ ok: true, source: 'existing-js' });
+
+    fs.unlinkSync(path.join(scripts, 'run.js'));
+    fs.writeFileSync(path.join(scripts, 'run.cjs'), 'module.exports = { ok: true };');
+    const invalid = runSkill('commonjs-fixture', 'run', [], env);
+    expect(invalid.status).toBe(72);
+    expect(invalid.stdout).toBe('');
+    expect(JSON.parse(invalid.stderr).error).toContain('must export default async function');
+  });
+
   it('keeps direct internal-id lookup working', () => {
     writeMarketplaceSkill('252af214f470', 'social-fetch', 'fetch');
 
@@ -221,6 +276,10 @@ describe('run-skill.cjs', () => {
       'module.exports = async ({ args, skillDir }) => ({ ext: "js", arg: args[0], resource: require("node:fs").readFileSync(require("node:path").join(skillDir, "assets", "fixture.txt"), "utf8").trim() });\n',
     ],
     [
+      'cjs',
+      'module.exports = async ({ args, skillDir }) => ({ ext: "cjs", arg: args[0], resource: require("node:fs").readFileSync(require("node:path").join(skillDir, "assets", "fixture.txt"), "utf8").trim() });\n',
+    ],
+    [
       'mjs',
       'export default async ({ args, skillDir }) => ({ ext: "mjs", arg: args[0], resource: require("node:fs").readFileSync(require("node:path").join(skillDir, "assets", "fixture.txt"), "utf8").trim() });\n',
     ],
@@ -238,6 +297,7 @@ describe('run-skill.cjs', () => {
     );
     fs.writeFileSync(path.join(skillDir, 'assets', 'fixture.txt'), `resource-${ext}\n`);
     fs.writeFileSync(path.join(skillDir, 'scripts', `run.${ext}`), source);
+    if (ext === 'cjs') fs.writeFileSync(path.join(skillDir, 'package.json'), '{"type":"module"}');
 
     const r = runSkill(`module-${ext}`, 'run', [`arg-${ext}`]);
 
@@ -250,7 +310,7 @@ describe('run-skill.cjs', () => {
     });
   });
 
-  it('exits non-zero while preserving a module semantic-failure report', () => {
+  it.each(['mjs', 'cjs'])('exits non-zero while preserving a .%s module semantic-failure report', (ext) => {
     const skillDir = path.join(tmpDir, 'u1', 'local', 'marketplace', 'skills', 'module-failure');
     fs.mkdirSync(path.join(skillDir, 'scripts'), { recursive: true });
     fs.writeFileSync(
@@ -258,8 +318,9 @@ describe('run-skill.cjs', () => {
       '---\nname: module-failure\ndescription: semantic failure fixture\n---\n\nbody\n',
     );
     fs.writeFileSync(
-      path.join(skillDir, 'scripts', 'validate.mjs'),
-      'export default async () => ({ ok: false, errors: ["artifact is invalid"] });\n',
+      path.join(skillDir, 'scripts', `validate.${ext}`),
+      (ext === 'mjs' ? 'export default' : 'exports.default =')
+        + ' async () => ({ ok: false, errors: ["artifact is invalid"] });\n',
     );
 
     const r = runSkill('module-failure', 'validate');
@@ -558,6 +619,7 @@ describe('run-skill.cjs', () => {
     );
     fs.writeFileSync(outsideScript, 'module.exports = async () => ({ escaped: true });\n');
     fs.symlinkSync(outsideScript, path.join(scriptsDir, 'run.js'));
+    fs.symlinkSync(outsideScript, path.join(scriptsDir, 'run.cjs'));
 
     const r = runSkill('symlink-skill', 'run');
 
@@ -565,6 +627,7 @@ describe('run-skill.cjs', () => {
     expect(r.stdout).toBe('');
     const error = JSON.parse(r.stderr.trim());
     expect(error.error).toContain('skill script not found');
+    expect(error).not.toHaveProperty('unsupported_extensions');
     expect(error.searched).toEqual(expect.arrayContaining(['symlink-skill/scripts/run.js']));
     expect(r.stderr).not.toContain(tmpDir);
   });

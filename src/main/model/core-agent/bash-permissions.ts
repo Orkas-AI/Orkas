@@ -7,9 +7,8 @@
  *
  *   1. THREE outcomes — `allow_once`, `allow_run`, `deny` — not a boolean.
  *   2. NO persistent store. A task-scoped grant is memory-only and bounded to
- *      one (user, conversation, agent) plus the risk categories the user saw.
- *      Privilege/security weakening and external-system mutations always stay
- *      exact-command decisions. A read that is sensitive only for its personal
+ *      one (user, conversation, agent) and the operation and target reviewed.
+ *      Requests without target evidence remain one-time. A read that is sensitive only for its personal
  *      location is granted for its folder instead (read-only, same bounds).
  *
  * Never throws: a broken push channel degrades to deny, so a risky command can
@@ -32,13 +31,6 @@ import type { LocationOnlyRead } from '../../features/local_access_policy';
 const log = createLogger('bash-permissions');
 
 export type BashDecision = 'allow_once' | 'allow_run' | 'deny';
-
-const TASK_GRANTABLE_REASONS = new Set<RiskCategory>([
-  'network_egress',
-  'destructive',
-  'sensitive_path',
-  'system_package_change',
-]);
 
 // Keep watchdogs alive while the tool is waiting for a human to click the
 // renderer dialog. This is not a safety timeout: it only drives optional
@@ -105,8 +97,7 @@ interface Pending {
   uid: string;
   cid: string;
   agentId: string;
-  reasons: RiskCategory[];
-  canAllowRun: boolean;
+  taskScope?: string;
   folderRead?: LocationOnlyRead;
   resolve: (d: BashDecision) => void;
   resolutionListeners: Set<() => void>;
@@ -123,7 +114,7 @@ export function watchBashPermission(
   pending.resolutionListeners.add(onResolved);
   return () => { pending.resolutionListeners.delete(onResolved); };
 }
-type RunGrant = { uid: string; cid: string; agentId: string; reasons: Set<RiskCategory> };
+type RunGrant = { uid: string; cid: string; scopes: Set<string> };
 const _runGrants = new Map<string, RunGrant>();
 // 2026-09-21: 58 approvals for the images in two Desktop folders. One grant
 // per folder, read-only, covering real paths so links cannot carry it out.
@@ -200,17 +191,6 @@ function grantActorId(agentId: string, agentName: string): string {
   return '';
 }
 
-function canAllowRun(uid: string, cid: string, agentId: string, reasons: readonly RiskCategory[]): boolean {
-  return !!uid && !!cid && !!agentId && reasons.length > 0
-    && reasons.every((reason) => TASK_GRANTABLE_REASONS.has(reason));
-}
-
-function isCoveredByRunGrant(uid: string, cid: string, agentId: string, reasons: readonly RiskCategory[]): boolean {
-  if (!canAllowRun(uid, cid, agentId, reasons)) return false;
-  const grant = _runGrants.get(runGrantKey(uid, cid, agentId));
-  return !!grant && reasons.every((reason) => grant.reasons.has(reason));
-}
-
 function isCoveredByFolderReadGrant(uid: string, cid: string, agentId: string, read: LocationOnlyRead): boolean {
   if (!uid || !cid || !agentId) return false;
   const grant = _folderReadGrants.get(runGrantKey(uid, cid, agentId));
@@ -268,6 +248,8 @@ export async function requestBashDecision(opts: {
   externalMutations?: ExternalMutationFinding[];
   keyFacts?: BashPermissionFact[];
   workingDirectory?: string;
+  /** Canonical target verified by the calling host operation, never by renderer input. */
+  taskTarget?: string;
   /** A read sensitive only for its personal location; `allow_run` then
    *  grants reading this folder instead of the risk categories. */
   folderRead?: LocationOnlyRead;
@@ -275,8 +257,14 @@ export async function requestBashDecision(opts: {
 }): Promise<BashDecision> {
   const reasons = [...new Set(opts.reasons)];
   const actorId = grantActorId(opts.agentId, opts.agentName);
-  const coveredByFolder = !!opts.folderRead && isCoveredByFolderReadGrant(opts.uid, opts.cid, actorId, opts.folderRead);
-  if (coveredByFolder || (!opts.unresolvedPaths && isCoveredByRunGrant(opts.uid, opts.cid, actorId, reasons))) {
+  const scopeKey = runGrantKey(opts.uid, opts.cid, actorId);
+  const eligible = !!(opts.uid && opts.cid && actorId) && !opts.unresolvedPaths;
+  const taskScope = eligible && opts.taskTarget && reasons.length && opts.command.length <= COMMAND_PREVIEW_MAX
+    ? crypto.createHash('sha256')
+      .update(JSON.stringify([opts.operation, opts.taskTarget, opts.command, opts.workingDirectory, [...reasons].sort()])).digest('hex')
+    : undefined;
+  const coveredByFolder = eligible && !!opts.folderRead && isCoveredByFolderReadGrant(opts.uid, opts.cid, actorId, opts.folderRead);
+  if (coveredByFolder || (taskScope && _runGrants.get(scopeKey)?.scopes.has(taskScope))) {
     log.info('bash permission covered by task grant', {
       cid: maskId(opts.cid),
       agent_id: maskId(opts.agentId),
@@ -286,8 +274,7 @@ export async function requestBashDecision(opts: {
     });
     return 'allow_run';
   }
-  const folderRead = opts.folderRead && opts.uid && opts.cid && actorId ? opts.folderRead : undefined;
-  const taskGrantEligible = !!folderRead || (!opts.unresolvedPaths && canAllowRun(opts.uid, opts.cid, actorId, reasons));
+  const folderRead = eligible ? opts.folderRead : undefined;
   const requestId = crypto.randomBytes(8).toString('hex');
   const command = opts.command.length > COMMAND_PREVIEW_MAX
     ? `${opts.command.slice(0, COMMAND_PREVIEW_MAX)}…`
@@ -304,9 +291,13 @@ export async function requestBashDecision(opts: {
     reasons,
     ...(opts.unresolvedPaths ? { unresolved_paths: true } : {}),
     ...(opts.irreversible?.length ? { irreversible: [...new Set(opts.irreversible)] } : {}),
-    can_allow_run: taskGrantEligible,
+    can_allow_run: !!(folderRead || taskScope),
     ...(folderRead ? { read_folder: folderRead.folder } : {}),
-    ...(opts.externalMutations?.length ? { external_mutations: opts.externalMutations.slice(0, 8) } : {}),
+    // Display fields only; locality/provenance evidence stays in the host.
+    ...(opts.externalMutations?.length ? {
+      external_mutations: opts.externalMutations.slice(0, 8)
+        .map(({ kind, action, target }) => ({ kind, action, ...(target !== undefined ? { target } : {}) })),
+    } : {}),
     cid: opts.cid,
   };
 
@@ -331,8 +322,7 @@ export async function requestBashDecision(opts: {
       uid: opts.uid,
       cid: opts.cid,
       agentId: actorId,
-      reasons,
-      canAllowRun: taskGrantEligible,
+      taskScope,
       ...(folderRead ? { folderRead } : {}),
       resolutionListeners: new Set(),
       resolve(decision) {
@@ -370,7 +360,7 @@ export function respond(requestId: string, decision: BashDecision): boolean {
   if (pending.heartbeat) clearInterval(pending.heartbeat);
   let effectiveDecision = decision;
   if (decision === 'allow_run') {
-    if (!pending.canAllowRun) {
+    if (!pending.folderRead && !pending.taskScope) {
       effectiveDecision = 'allow_once';
     } else if (pending.folderRead) {
       const key = runGrantKey(pending.uid, pending.cid, pending.agentId);
@@ -388,21 +378,19 @@ export function respond(requestId: string, decision: BashDecision): boolean {
         queued.resolve('allow_run');
       }
       if (covered.length) _broadcast('bash:permission_cancelled', { request_ids: covered, cid: pending.cid, approved: true });
-    } else {
+    } else if (pending.taskScope) {
       const key = runGrantKey(pending.uid, pending.cid, pending.agentId);
       const grant = _runGrants.get(key) ?? {
         uid: pending.uid,
         cid: pending.cid,
-        agentId: pending.agentId,
-        reasons: new Set<RiskCategory>(),
+        scopes: new Set<string>(),
       };
-      for (const reason of pending.reasons) grant.reasons.add(reason);
+      grant.scopes.add(pending.taskScope);
       _runGrants.set(key, grant);
       const covered: string[] = [];
       for (const [id, queued] of _pending) {
-        if (!queued.canAllowRun || queued.uid !== pending.uid || queued.cid !== pending.cid
-          || queued.agentId !== pending.agentId
-          || !isCoveredByRunGrant(queued.uid, queued.cid, queued.agentId, queued.reasons)) continue;
+        if (queued.taskScope !== pending.taskScope || queued.uid !== pending.uid || queued.cid !== pending.cid
+          || queued.agentId !== pending.agentId) continue;
         _pending.delete(id);
         if (queued.heartbeat) clearInterval(queued.heartbeat);
         covered.push(id);

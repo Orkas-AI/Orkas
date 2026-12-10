@@ -1,5 +1,10 @@
 import { hasHistoryProcess, historyProcessEntries, historyRecordTextParts } from '../chat-history-records';
 
+export function* chatSearchTextParts(message: Parameters<typeof historyRecordTextParts>[0] & {
+}): Generator<string> {
+  yield* historyRecordTextParts(message, true);
+}
+
 /** Preserve the first-token snippet without projecting the rest of a large
  * execution trail after its display window is already known. Parts have the
  * same newline separator as historyRecordText; query tokens contain no spaces. */
@@ -54,11 +59,11 @@ export function projectChatSnippet(message: any, tokens: readonly string[]): Cha
   if (!message) return undefined;
   let visible = false;
   if (!message.deleted_at && !message.dispatch) {
-    for (const part of historyRecordTextParts(message, true)) {
+    for (const part of chatSearchTextParts(message)) {
       if (part.trim()) { visible = true; break; }
     }
   }
-  const result: ChatSnippet = { snippet: makeSnippet(historyRecordTextParts(message, true), tokens), visible };
+  const result: ChatSnippet = { snippet: makeSnippet(chatSearchTextParts(message), tokens), visible };
   if (hasHistoryProcess(message)) {
     result.has_process = true;
     let best = '', coverage = 0, bestIndex = -1;

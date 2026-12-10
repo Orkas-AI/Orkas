@@ -102,11 +102,79 @@ describe('PPTX deterministic contrast audit', () => {
       { id: 'old-guess', subtype: 'low_contrast', severity: 'blocker', path: layeredText.path },
     ] }, layeredSlide(panel(5), layeredText, obstacle));
     const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
-    expect(issues).toEqual([expect.objectContaining({
-      subtype: 'contrast_needs_visual_review', path: layeredText.path, severity: 'warning',
-      message: expect.stringContaining('Render slide 1'),
-    })]);
+    expect(issues).toEqual([{
+      id: 'ORKAS_CONTRAST_REVIEW', type: 'format', subtype: 'contrast_needs_visual_review', severity: 'warning',
+      slides: [1], paths: [layeredText.path],
+      message: 'Render slide 1 to check the text contrast of 1 text frame whose background could not be determined from the slide layers.',
+    }]);
     expect(issues[0]).not.toHaveProperty('contrast_ratio');
+  });
+
+  // Requester decision 2026-12-05 (quick-start retest: a navy cover title in
+  // the navy theme text color, partly under a decorative shape, was published
+  // unread). Where no layer covers the whole frame, part of the text sits on
+  // the slide background; low contrast there is a measured reminder, not a blocker.
+  // Since 2026-12-06 it is a low_contrast warning, apart from the general reminder.
+  it('reminds with the measured ratio when part of the frame sits on a low-contrast slide background', () => {
+    const result = auditPptxContrast({ issues: [] }, layeredSlide(layeredText, panel(10, { width: '3in' })));
+    const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
+    expect(issues).toEqual([{
+      id: 'ORKAS_CONTRAST_1', type: 'format', subtype: 'low_contrast', severity: 'warning',
+      path: layeredText.path,
+      message: 'Part of this text frame sits directly on the slide background, where "Fixture title" has 1.00:1 contrast '
+        + '(#101010 on #101010); requires 3.0:1. Other shapes overlap the rest, so render slide 1 and check that the text is readable.',
+      foreground: '#101010', background: '#101010', contrast_ratio: 1, required_ratio: 3,
+    }]);
+    expect(result.findingCount).toBe(1);
+  });
+
+  it.each([
+    ['readable on the slide background', [{ ...layeredText, format: { ...layeredText.format, color: '#FFFFFF' } }, panel(10, { width: '3in' })]],
+    ['a layer with unknown bounds', [layeredText, panel(10, { width: '3in' }), { type: 'group', path: '/slide[1]/group[1]', format: { zorder: 12 } }]],
+    ['a lower panel covering the whole frame', [panel(5), layeredText, panel(10, { width: '3in' })]],
+  ])('keeps the general reminder without a ratio for %s', (_label, objects) => {
+    const result = auditPptxContrast({ issues: [] }, layeredSlide(...objects as Array<Record<string, unknown>>));
+    const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
+    const review = issues.filter(issue => issue.subtype === 'contrast_needs_visual_review');
+    expect(review).toEqual([expect.objectContaining({ severity: 'warning', message: expect.stringContaining('could not be determined') })]);
+    expect(review[0]).not.toHaveProperty('contrast_ratio');
+    expect(issues.some(issue => issue.severity === 'blocker')).toBe(false);
+  });
+
+  // Requester decision 2026-12-06: quick-start decks carried 14 to 44 copies of
+  // the general reminder, one per text frame, and the measured reminders among
+  // them were ignored. Unmeasured frames now share one reminder that names
+  // their slides and paths, after every measured finding.
+  it('collects every unmeasured frame in one reminder after the measured findings', () => {
+    const onSlide = (slide: number, object: Record<string, unknown>, id: number) => ({ ...object,
+      path: `/slide[${slide}]/shape[@id=${id}]` });
+    const general = (slide: number, id: number) => [onSlide(slide, panel(5), id), onSlide(slide, layeredText, id + 1),
+      onSlide(slide, panel(10, { width: '3in' }), id + 2)];
+    const tree = presentationTree('#101010');
+    tree.data.children = [
+      { path: '/slide[1]', type: 'slide', format: { background: '#101010' }, children: [...general(1, 10),
+        onSlide(1, { ...layeredText, format: { ...layeredText.format, zorder: 21 } }, 30)] },
+      { path: '/slide[2]', type: 'slide', format: { background: '#101010' }, children: general(2, 10) },
+      { path: '/slide[3]', type: 'slide', format: { background: '#101010' },
+        children: [onSlide(3, layeredText, 11), onSlide(3, panel(10, { width: '3in' }), 12)] },
+      { path: '/slide[4]', type: 'slide', format: { background: '#101010' }, children: general(4, 10) },
+    ] as typeof tree.data.children;
+
+    const result = auditPptxContrast({ issues: [{ id: 'engine', subtype: 'text_overflow', severity: 'warning', path: '/slide[2]/shape[1]' }] }, tree);
+    const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
+    expect(issues.map(issue => [issue.id, issue.subtype, issue.severity])).toEqual([
+      ['engine', 'text_overflow', 'warning'],
+      ['ORKAS_CONTRAST_1', 'low_contrast', 'warning'],
+      ['ORKAS_CONTRAST_REVIEW', 'contrast_needs_visual_review', 'warning'],
+    ]);
+    expect(issues[1]).toMatchObject({ path: '/slide[3]/shape[@id=11]', contrast_ratio: 1 });
+    expect(issues[2]).toEqual(expect.objectContaining({
+      slides: [1, 2, 4],
+      paths: ['/slide[1]/shape[@id=11]', '/slide[1]/shape[@id=30]', '/slide[2]/shape[@id=11]', '/slide[4]/shape[@id=11]'],
+      message: 'Render slides 1, 2 and 4 to check the text contrast of 4 text frames whose background could not be determined from the slide layers.',
+    }));
+    expect(issues[2]).not.toHaveProperty('path');
+    expect(result.findingCount).toBe(2);
   });
 
   it('leaves the slide background authoritative when the nearby panel is outside the text bounds', () => {

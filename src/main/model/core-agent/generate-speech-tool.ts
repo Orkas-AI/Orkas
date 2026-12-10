@@ -16,8 +16,9 @@ import {
   NARRATION_FILL_RETRY_LIMIT,
   NARRATION_MEASURED_OVER_RATIO,
 } from '../../features/tts';
-import { getTtsAvailabilityDetails, listTtsCapabilities, publicTtsCapabilities, listableTtsVoices, resolveTtsSelection } from '../../features/tts_capabilities';
+import { getTtsAvailabilityDetails, listTtsCapabilities, publicTtsCapabilities, listableTtsVoices, resolveTtsSelection, type ResolvedTtsSelection } from '../../features/tts_capabilities';
 import { isPathAllowed } from '../../util/path-sandbox';
+import { fileSystemForPath } from '../../util/user-file-fs';
 import { uniquifyPathForWrite, renderRenameSignal } from '../../util/uniquify-path';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
@@ -193,6 +194,10 @@ function narrationOverrun(estimate: NarrationDurationEstimate, targetSec: number
   };
 }
 
+function voicePaceKey({ routeRef, provider, model, voiceRef, language }: ResolvedTtsSelection): string {
+  return JSON.stringify([routeRef, provider, model, voiceRef, language]);
+}
+
 function timedLines(value: unknown) {
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_PREFLIGHT_LINES) return null;
   const lines: { text: string; target_duration: number }[] = [];
@@ -205,13 +210,21 @@ function timedLines(value: unknown) {
   return lines;
 }
 
+type SpeechOutcome =
+  | { status: 'saved'; path: string }
+  | { status: 'unconfirmed'; requestDisposition?: 'sent'; chargeStatus?: 'charged' | 'unknown' };
+
+function duplicateSpeechError(message: string): ToolResult {
+  return { content: `E_TTS_ALREADY_GENERATED_THIS_TURN: ${message}`, isError: true };
+}
+
 export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentTool {
   // A successful synthesis or a dispatched request with unknown charge status
   // may be billable. Keep the requested destination as the per-turn
   // idempotency key so an agent cannot repeatedly overwrite or retry the same
   // narration while trial-and-error fitting its duration. A line whose result
   // asked for a longer one may take its path again, up to the fill limit below.
-  const synthesizedRequestedPaths = new Set<string>();
+  const speechOutcomes = new Map<string, SpeechOutcome>();
   const pendingRequestedPaths = new Set<string>();
   // Estimated and measured seconds of each voice's lines this turn. The estimate reads one
   // fixed pace for every voice; on 2026-11-14 a voice read Chinese about 1.5x faster, so lines
@@ -295,7 +308,6 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
       const voiceRef = typeof input.voice_ref === 'string' && input.voice_ref.trim() ? input.voice_ref.trim() : undefined;
       const language = typeof input.language === 'string' && input.language.trim() ? input.language.trim() : undefined;
       const voice = typeof input.voice === 'string' && input.voice.trim() ? input.voice.trim() : undefined;
-      const paceKey = `${routeRef ?? ''}\0${voiceRef ?? voice ?? ''}\0${language ?? ''}`;
       if (action === 'preflight') {
         const lines = timedLines(input.lines);
         if (!lines) return parameterError('lines must contain 1 to 50 timed lines, each with non-empty text up to 4000 characters and a positive target_duration in seconds.', ['lines'], 'invalid_value');
@@ -307,7 +319,7 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
             synthesis_sent: false,
           }),
         };
-        const scale = measuredScale(paceKey);
+        const scale = measuredScale(voicePaceKey(selection.selection));
         const overruns = lines.flatMap(({ text, target_duration }, index) => {
           const overrun = narrationOverrun(estimateNarrationDuration(text, speed), target_duration, scale);
           return overrun ? [{ index: index + 1, ...overrun }] : [];
@@ -334,22 +346,25 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
       const targetDuration = typeof input.target_duration === 'number' && input.target_duration > 0 ? input.target_duration : undefined;
       const roots = allowedRoots(opts);
       const requestedAbs = withAudioExtension(resolveOutputAbs(ctx, opts, outputPathRaw, roots), format);
-      if ((synthesizedRequestedPaths.has(requestedAbs) && !fillOpenPaths.has(requestedAbs)) || pendingRequestedPaths.has(requestedAbs)) {
-        return {
-          content: 'E_TTS_ALREADY_GENERATED_THIS_TURN: This output_path already has a successful or potentially billable speech request in the current turn. Reuse the result, or wait for explicit user action before starting a later retry. To voice a changed line, give it a new output_path, such as voice/hook-2.mp3.',
-          isError: true,
-        } as ToolResult;
+      if (pendingRequestedPaths.has(requestedAbs)) {
+        return duplicateSpeechError('A speech request for this output path is still in progress. Wait for the original call to finish.');
+      }
+      const previous = speechOutcomes.get(requestedAbs);
+      const canFill = fillOpenPaths.has(requestedAbs);
+      if (previous && !canFill) {
+        if (previous.status === 'saved') {
+          const available = isPathAllowed(previous.path, roots)
+            && await fileSystemForPath(previous.path).promises.stat(previous.path).then(file => file.isFile(), () => false);
+          return duplicateSpeechError(available
+            ? `Audio is available at ${previous.path}. Reuse this file. To voice a changed line, give it a new output_path, such as voice/hook-2.mp3.`
+            : 'The previously saved audio is currently unavailable. Wait for explicit user action before retrying.');
+        }
+        const request = previous.requestDisposition === 'sent'
+          ? 'The previous speech request was sent.'
+          : 'The previous speech attempt ended without a result.';
+        return duplicateSpeechError(`${request} No saved audio was confirmed for that request. Wait for explicit user action before retrying.\ncharge_status=${previous.chargeStatus ?? 'unknown'}`);
       }
       const estimate = estimateNarrationDuration(text, speed);
-      if (targetDuration !== undefined) {
-        const overrun = narrationOverrun(estimate, targetDuration, measuredScale(paceKey));
-        if (overrun) {
-          return {
-            content: `E_TTS_TEXT_TOO_LONG: Estimated natural narration is ${overrun.estimated_sec}s for a ${targetDuration}s target. Shorten by about ${overrun.trim_percent}% (to roughly ${overrun.suggested_units} ${estimate.unit} at the same language mix) before retrying. No speech request was sent.`,
-            isError: true,
-          } as ToolResult;
-        }
-      }
       const isMine: (p: string) => boolean = opts.hasProducedPath ? (p) => opts.hasProducedPath!(p) : () => false;
       pendingRequestedPaths.add(requestedAbs);
       fillOpenPaths.delete(requestedAbs);
@@ -360,7 +375,10 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
             return { content: `E_PATH_OUT_OF_SCOPE: output_path is outside scope (workspace + attachments): ${outputAbs}`, isError: true } as ToolResult;
           }
 
-          synthesizedRequestedPaths.add(requestedAbs);
+          // A thrown error may leave the dispatch and charge state unknown.
+          speechOutcomes.set(requestedAbs, { status: 'unconfirmed' });
+          let paceKey: string | undefined;
+          let timingError: string | undefined;
           const result = await generateSpeech({
             text,
             outputAbsPath: outputAbs,
@@ -371,21 +389,37 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
             ...(typeof speed === 'number' ? { speed } : {}),
             ...(format ? { format } : {}),
             ...(ctx.signal ? { signal: ctx.signal } : {}),
+            checkNarrationTiming: (selection) => {
+              paceKey = voicePaceKey(selection);
+              if (targetDuration === undefined) return;
+              const overrun = narrationOverrun(estimate, targetDuration, measuredScale(paceKey));
+              if (!overrun) return;
+              timingError = `Estimated natural narration is ${overrun.estimated_sec}s for a ${targetDuration}s target (${overrun.over_by_sec}s over). Shorten by about ${overrun.trim_percent}% (to roughly ${overrun.suggested_units} ${estimate.unit} at the same language mix) before retrying. No speech request was sent and no credits were consumed.`;
+              return timingError;
+            },
             onProgress: (event) => ctx.emitProgress?.({ phase: event.phase, message: event.message }),
             usageContext: { conversationId: opts.cid, turnId: opts.turnId },
           });
           if (result.ok === false) {
-            if (result.requestDisposition !== 'sent' || result.chargeStatus === 'not_charged') synthesizedRequestedPaths.delete(requestedAbs);
+            // An estimate rejection consumed neither the prior take nor its allowed fill.
+            if (timingError) {
+              if (previous) speechOutcomes.set(requestedAbs, previous);
+              else speechOutcomes.delete(requestedAbs);
+              if (canFill) fillOpenPaths.add(requestedAbs);
+              return { content: `${result.errorCode}: ${result.message}`, isError: true } as ToolResult;
+            }
             if (result.requestDisposition === 'sent' && result.chargeStatus !== 'not_charged') {
-              synthesizedRequestedPaths.add(requestedAbs);
+              speechOutcomes.set(requestedAbs, { status: 'unconfirmed', requestDisposition: 'sent', chargeStatus: result.chargeStatus });
+            } else {
+              speechOutcomes.delete(requestedAbs);
             }
             const disposition = result.requestDisposition ? ` request_disposition=${result.requestDisposition}` : '';
             const charge = result.chargeStatus ? ` charge_status=${result.chargeStatus}` : '';
             const retry = result.retryPolicy ? ` retry_policy=${result.retryPolicy}` : '';
             return { content: `[${result.errorCode}] ${result.message}${disposition}${charge}${retry}`, isError: true } as ToolResult;
           }
-          synthesizedRequestedPaths.add(requestedAbs);
-          if (typeof result.durationSec === 'number' && result.durationSec > 0 && estimate.estimatedSec > 0) {
+          speechOutcomes.set(requestedAbs, { status: 'saved', path: result.path });
+          if (paceKey && typeof result.durationSec === 'number' && Number.isFinite(result.durationSec) && result.durationSec > 0 && estimate.estimatedSec > 0) {
             const pace = voicePace.get(paceKey);
             voicePace.set(paceKey, {
               estimatedSec: (pace?.estimatedSec ?? 0) + estimate.estimatedSec,

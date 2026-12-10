@@ -216,9 +216,9 @@ describe('produced media preview', () => {
   it('mounts the preview above the deliverable rows, guarded by the same idempotency marker', () => {
     expect(source).toContain('function _renderProducedMediaHtml');
     expect(source).toContain('function _bubbleRenderedMediaPaths');
-    // Media block is appended first so the reading order stays
-    // "reply text -> what it produced -> the file rows".
-    expect(source).toContain('if (mediaNode) bubble.insertBefore(mediaNode, node);');
+    // Reuse the existing media group or insert one immediately before the file rows.
+    expect(source).toContain("if (group?.classList.contains('chat-msg-produced-media')) group.prepend(...mediaNode.childNodes);");
+    expect(source).toContain('else bubble.insertBefore(mediaNode, node);');
     expect(source).toContain("if (!bubble || bubble.querySelector('.chat-msg-produced')) return;");
     expect(styleSource).toContain('.chat-msg-produced-media {');
   });

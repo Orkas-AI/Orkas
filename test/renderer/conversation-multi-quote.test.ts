@@ -76,6 +76,7 @@ function loadMessageReferenceRuntime() {
     escapeHtml: (value: unknown) => String(value),
     _chatFileIconHtml: () => '',
     _referenceDisplayName: (ref: any) => ref.from_name || 'Unknown',
+    _renderMessageMarkdown: (text: string) => text,
     _conversationTitleForCid: (cid: string) => `Title for ${cid}`,
     t: (key: string, values: Record<string, string>) => {
       if (key === 'chat.quote_from') return `Quoted from @${values.name}:`;
@@ -87,6 +88,8 @@ function loadMessageReferenceRuntime() {
   vm.createContext(context);
   vm.runInContext(`
     ${extractFunction(pcSource, '_quotePreviewAttribution')}
+    ${extractFunction(pcSource, '_renderForwardedReferenceBody')}
+    ${extractFunction(pcSource, '_renderForwardedQuote')}
     ${extractFunction(pcSource, '_renderMessageReferencesHtml')}
   `, context);
   return context;

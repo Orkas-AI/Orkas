@@ -14,6 +14,43 @@ function isAlive(pid: number): boolean {
 }
 
 describe('local_agents/backends/_acp process lifecycle', () => {
+  it.each(['not-submitted', 'unconfirmed', 'acknowledged'])('checkpoints only the matching ACP prompt: %s', async mode => {
+    const fixture = String.raw`
+      const mode = process.argv[1];
+      const send = message => process.stdout.write(JSON.stringify(message) + '\n');
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
+        if (request.method === 'session/new') {
+          send({ method: 'session/update', params: { sessionId: 'native-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'old' } } } });
+          send(mode === 'not-submitted' ? { id: request.id, error: { code: -32603, message: 'No session' } }
+            : { id: request.id, result: { sessionId: 'native-1' } });
+        }
+        if (request.method === 'session/prompt') {
+          const update = { sessionUpdate: 'agent_message_chunk', content: { text: 'work' } };
+          send({ method: 'session/update', params: { sessionId: 'other-session', update } });
+          send({ method: 'session/update', params: { sessionId: 'native-1', update: { sessionUpdate: 'current_mode_update' } } });
+          if (mode === 'acknowledged') {
+            send({ method: 'session/update', params: { sessionId: 'native-1', update } });
+            send({ method: 'session/update', params: { sessionId: 'native-1', update } });
+          }
+          send({ id: request.id, error: { code: -32603, message: 'Could not finish' } });
+        }
+      });`;
+    const checkpoint: string[] = [];
+    const events: any[] = [];
+    await makeAcpBackend({ logName: 'local-agents:test-checkpoint', argv: ['-e', fixture, mode],
+      clientName: 'fixture', resume: 'negotiated' }).run({
+      binPath: TEST_NODE, cwd: process.cwd(), prompt: 'Continue only this task',
+      signal: new AbortController().signal, timeoutMs: 3_000,
+      onSessionStarted: id => checkpoint.push(id),
+      onEvent: event => { events.push(event); if (event.type === 'done') checkpoint.push('done'); },
+    });
+    expect(checkpoint).toEqual(mode === 'acknowledged' ? ['native-1', 'done'] : ['done']);
+    expect(events.at(-1).executionNotStarted).toBe(mode === 'not-submitted' ? true : undefined);
+    expect(events.at(-1).sessionId).toBe(mode === 'acknowledged' ? 'native-1' : undefined);
+  });
+
   it.skipIf(process.platform === 'win32').each(['abort', 'timeout'] as const)(
     'sends native ACP cancellation before reaping a detached foreground tool on %s', async mode => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-acp-native-cancel-'));

@@ -360,7 +360,10 @@ describe('Commander project-task prompt gating', () => {
     const taskContract = "preserve the selected task's requirements unless the current request explicitly changes them";
     const pauseContract = 'A review or pause applies to the work it names; a hold on dependent work does not suspend its authorized prerequisites';
     const deliveryContract = 'Reconcile both direct and delegated delivery';
-    for (const contract of [taskContract, pauseContract, deliveryContract]) {
+    // Recall guidance (requester-confirmed text, 2026-11-26; delegation and
+    // project scope added 2026-11-27): project Commander only, in the stable prefix.
+    const recallContract = "Before starting or delegating work that continues or repeats earlier project work, check project memory, including its search, for what was tried and how it turned out. If it does not cover it, look through this project's earlier conversations with `chat_history`. Save only reusable lessons admitted by the memory tool, and include relevant findings when you delegate.";
+    for (const contract of [taskContract, pauseContract, deliveryContract, recallContract]) {
       expect(project.split(contract)).toHaveLength(2);
       expect(project.indexOf(contract)).toBeLessThan(project.indexOf('## Runtime injection'));
       expect(nonProject).not.toContain(contract);
@@ -397,6 +400,26 @@ describe('Commander project-task prompt gating', () => {
   });
 });
 
+it('gives Commander and named Agents one shared rule for handing unfinished work to the user', async () => {
+  const bus = await import('../../../../src/main/features/group_chat/bus');
+  const chats = await import('../../../../src/main/features/chats');
+  await chats.createConversation(TEST_UID, { conversationId: 'user-handoff', title: 'User handoff' });
+  const prompts = [
+    await bus._buildCommanderSystemPromptForTest(TEST_UID, 'user-handoff', undefined, 'zh'),
+    await bus._buildAgentInGroupSystemPromptForTest({ agent_id: 'reader', output_format: 'text' }, tmpDir, 'zh'),
+  ];
+
+  for (const prompt of prompts) {
+    const rules = prompt.split('\n').filter(line => line.includes('hands the turn back to the user'));
+    expect(rules).toHaveLength(1);
+    const [handoff] = rules;
+    expect(handoff).toMatch(/user must act[^.]+unfinished[^.]+what they can do with their access[^.]+resume[^.]+verify/);
+    expect(handoff).toMatch(/Skip[^.]+completed work[^.]+questions alone/);
+    expect(handoff).toMatch(/`todo_tasks` only after the user agrees/);
+    expect(prompt.indexOf(handoff)).toBeLessThan(prompt.indexOf('## Runtime injection'));
+  }
+});
+
 describe('Commander shell context', () => {
   it.each([
     { platform: 'win32', override: undefined, interpreter: 'Windows PowerShell 5.1' },
@@ -431,5 +454,157 @@ describe('Commander shell context', () => {
       host.mockRestore();
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// Requester-confirmed 2026-11-30 (workspace scope, option 1): a conversation
+// works in its own child folder of the selected workspace, so the in-process
+// prompts name that workspace root; the user's files are there, not in the
+// child folder that starts empty.
+describe('workspace scope fact in in-process prompts', () => {
+  const SCOPE = "This working directory is this conversation's own folder inside the selected workspace";
+
+  it('names the root only when the working directory is a direct child of it', async () => {
+    const { workspaceRootAboveConversationDir } = await import('../../../../src/main/features/group_chat/conv_workspace');
+    const root = path.join(tmpDir, 'picked');
+    expect(workspaceRootAboveConversationDir(root, path.join(root, 'chat-2026-11-30-1'))).toBe(path.resolve(root));
+    expect(workspaceRootAboveConversationDir(root, root)).toBe('');
+    expect(workspaceRootAboveConversationDir(root, path.join(root, 'a', 'b'))).toBe('');
+    expect(workspaceRootAboveConversationDir(root, path.join(tmpDir, 'elsewhere'))).toBe('');
+    expect(workspaceRootAboveConversationDir('', path.join(root, 'x'))).toBe('');
+  });
+
+  it.each(['project', 'default'] as const)('tells Commander where the user-selected %s workspace is', async (scope) => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const chats = await import('../../../../src/main/features/chats');
+    const projects = await import('../../../../src/main/features/projects');
+    const workspace = await import('../../../../src/main/features/user_workspace');
+    const picked = path.join(tmpDir, `picked-${scope}`);
+    fs.mkdirSync(picked, { recursive: true });
+    let projectId: string | undefined;
+    if (scope === 'project') {
+      const created = await projects.createProject(TEST_UID, 'Folder scope');
+      if (!created.ok) throw new Error('Project fixture creation failed');
+      projectId = created.project.project_id;
+      expect(workspace.setWorkspacePath(TEST_UID, picked, projectId).ok).toBe(true);
+    } else {
+      expect(workspace.setWorkspacePath(TEST_UID, picked).ok).toBe(true);
+    }
+    await chats.createConversation(TEST_UID, {
+      conversationId: `scope-${scope}`, title: 'Edit reader', ...(projectId ? { projectId } : {}),
+    });
+    const prompt = await bus._buildCommanderSystemPromptForTest(TEST_UID, `scope-${scope}`, projectId, 'en');
+    const osContext = /^### OS\r?\n([\s\S]*?)(?=^### Environment\b)/m.exec(prompt)?.[1] ?? '';
+    expect(osContext).toContain(`${SCOPE} \`${path.resolve(picked)}\` and starts empty, so an empty working directory does not mean the user's folder is empty.`);
+    expect(osContext).toMatch(/an empty working directory does not mean the user's folder is empty/);
+    expect(osContext).toContain('explicit relative file path unchanged to file tools (relative to the working directory)');
+    expect(osContext).toContain(`if not found, search \`${path.resolve(picked)}\` before declaring it missing`);
+    expect(osContext).toContain(`When the user refers to their folder, project, or files without a specific path, list or search \`${path.resolve(picked)}\` itself.`);
+    expect(osContext).toContain(path.join(path.resolve(picked), 'edit-reader'));
+    expect(prompt).not.toContain('$workspace_scope');
+    expect(prompt).not.toContain('$workspace_root');
+  });
+
+  it('adds nothing when the actor already works at the workspace root', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    // No conversation record: the working directory falls back to the root.
+    const prompt = await bus._buildCommanderSystemPromptForTest(TEST_UID, 'no-record-conversation', undefined, 'en');
+    expect(prompt).not.toContain(SCOPE);
+    expect(prompt).not.toContain('$workspace_scope');
+  });
+
+  it('gives a named Agent the same fact, and nothing without a root', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const root = path.join(tmpDir, 'agent-picked');
+    const agent = { agent_id: 'scope-agent', name: 'Scope', workflow: 'Edit files.' };
+    const withRoot = await bus._buildAgentInGroupSystemPromptForTest(agent, path.join(root, 'edit-reader'), 'en', root);
+    const section = /^### Working directory\r?\n([\s\S]*?)(?=^#{2,3} |\s*$(?![\s\S]))/m.exec(withRoot)?.[1] ?? withRoot;
+    expect(section).toContain(`${SCOPE} \`${path.resolve(root)}\` and starts empty, so an empty working directory does not mean the user's folder is empty.`);
+    const withoutRoot = await bus._buildAgentInGroupSystemPromptForTest(agent, path.join(root, 'edit-reader'), 'en');
+    expect(withoutRoot).not.toContain(SCOPE);
+    expect(withoutRoot).not.toContain('$workspace_scope');
+  });
+});
+
+// 2026-11-10 trace and 2026-12-01 regression runs: a project-scoped directory
+// listed only the Agents already in the project, so a request naming the
+// user's other Agent read as "not available" and the user was told to add it.
+describe("Commander project directory names the user's Agents not in the project", () => {
+  const NOTE = 'When the user wants one of them to work here, add it with `project_setup` action `add_agents` first.';
+
+  async function projectPrompt(options: { bind?: string[] } = {}) {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const chats = await import('../../../../src/main/features/chats');
+    const projects = await import('../../../../src/main/features/projects');
+    const created = await projects.createProject(TEST_UID, 'Mod');
+    if (!created.ok) throw new Error('Project fixture creation failed');
+    const projectId = created.project.project_id;
+    for (const id of options.bind ?? []) expect((await projects.addAgentBinding(TEST_UID, projectId, id)).ok).toBe(true);
+    await chats.createConversation(TEST_UID, { conversationId: 'mod-chat', projectId, title: 'Mod work' });
+    const scope = await projects.resolveProjectScope(TEST_UID, projectId);
+    const prompt = await bus._buildCommanderSystemPromptForTest(TEST_UID, 'mod-chat', projectId, 'en', scope!.agents);
+    return { prompt, projectId };
+  }
+  const notAddedLine = (prompt: string) => prompt.split('\n').find((line) => line.startsWith('Not in this project yet')) ?? '';
+
+  it('lists the Agents add_agents would add, after the available ones, with the one way to add them', async () => {
+    writeAgent(customAgentsDir(), 'bound-agent', { name: 'Writer' });
+    writeAgent(customAgentsDir(), 'gd-agent', { name: 'GameDesigner' });
+    writeAgent(customAgentsDir(), 'qa-agent', { name: 'QATester' });
+    writeAgent(customAgentsDir(), 'off-agent', { name: 'Retired' });
+    writeAgent(builtinAgentsDir(), 'platform-agent', { name: 'Marketer' });
+    writeAgent(builtinAgentsDir(), 'builtin-agent', { name: 'Researcher' }, { seed_source: 'builtin' });
+    (await import('../../../../src/main/features/component_enabled')).setAgentEnabled(TEST_UID, 'off-agent', false);
+    const { prompt } = await projectPrompt({ bind: ['bound-agent'] });
+    const agents = prompt.split('### Agents list')[1];
+    expect(agents).toContain('@Writer (Source: custom, id: bound-agent)');
+    expect(agents).toContain('@Researcher (Source: builtin, id: builtin-agent)');
+    expect(agents).not.toContain('(Source: custom, id: gd-agent)');
+    const line = notAddedLine(prompt);
+    expect(line.split(': ')[1].split(', ').sort()).toEqual(['@GameDesigner', '@Marketer', '@QATester']);
+    expect(prompt.split(NOTE)).toHaveLength(2);
+    expect(agents.indexOf('@Writer (Source')).toBeLessThan(agents.indexOf(line));
+    expect(agents.indexOf(line)).toBeLessThan(agents.indexOf(NOTE));
+  });
+
+  it('adds nothing when every Agent is already here or outside a project', async () => {
+    writeAgent(customAgentsDir(), 'bound-agent', { name: 'Writer' });
+    const { prompt } = await projectPrompt({ bind: ['bound-agent'] });
+    expect(notAddedLine(prompt)).toBe('');
+    expect(prompt).not.toContain(NOTE);
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const chats = await import('../../../../src/main/features/chats');
+    writeAgent(customAgentsDir(), 'gd-agent', { name: 'GameDesigner' });
+    await chats.createConversation(TEST_UID, { conversationId: 'direct', title: 'Direct' });
+    const direct = await bus._buildCommanderSystemPromptForTest(TEST_UID, 'direct', undefined, 'en');
+    expect(direct).toContain('@GameDesigner (Source: custom, id: gd-agent)');
+    expect(direct).not.toContain('Not in this project yet');
+  });
+
+  it('gives a repeated name its id, which add_agents accepts', async () => {
+    writeAgent(customAgentsDir(), 'twin-a', { name: 'Twin' });
+    writeAgent(customAgentsDir(), 'twin-b', { name: 'Twin' });
+    writeAgent(customAgentsDir(), 'solo', { name: 'Solo' });
+    const line = notAddedLine((await projectPrompt()).prompt);
+    expect(line).toContain('@Twin (id: twin-a)');
+    expect(line).toContain('@Twin (id: twin-b)');
+    expect(line).toContain('@Solo');
+    expect(line).not.toContain('@Solo (id:');
+  });
+
+  it('shows the actionable id when a bound name or an account id shadows an addable name', async () => {
+    writeAgent(customAgentsDir(), 'present', { name: 'Twin' });
+    writeAgent(customAgentsDir(), 'new-twin', { name: 'Twin' });
+    writeAgent(customAgentsDir(), 'new-present', { name: 'present' });
+    const line = notAddedLine((await projectPrompt({ bind: ['present'] })).prompt);
+    expect(line).toContain('@Twin (id: new-twin)');
+    expect(line).toContain('@present (id: new-present)');
+  });
+
+  it('bounds the names and counts the rest', async () => {
+    for (let i = 0; i < 23; i += 1) writeAgent(customAgentsDir(), `agent-${String(i).padStart(2, '0')}`, { name: `Helper${i}` });
+    const line = notAddedLine((await projectPrompt()).prompt);
+    expect(line.match(/@Helper\d+/g)).toHaveLength(20);
+    expect(line.endsWith(' and 3 more')).toBe(true);
   });
 });

@@ -1,10 +1,68 @@
-import { appendFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expectComposerText } from './fixtures/composer';
 import { reopenCompletedConversation } from './fixtures/conversation-completion';
 import { openSidebarEntry, expect, test } from './fixtures/orkas';
 declare const currentCid: string;
 
+
+test('returns a specialist edit to Commander and reopens the same saved app', async ({ modelOrkas: orkas }) => {
+  test.setTimeout(120_000);
+  const page = orkas.page!;
+  const title = 'Delegated budget tracker';
+  const source = orkas.createWorkspaceFile('delegated-budget/index.html', '<!doctype html><h1>Budget before edit</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: source, title });
+  expect(original.ok).toBe(true);
+  await openSidebarEntry(page, '#apps-btn');
+  const card = page.locator(`.app-card[data-app-id="${original.id}"]`);
+  const before = await orkas.openPreview(() => card.click());
+  await expect(before.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Budget before edit' })).toBeVisible();
+  await orkas.closePreview(before);
+
+  let delegated = false;
+  let artifactId = '';
+  orkas.setModelRequestScript((request, tools) => {
+    const receipt = (id: string) => (request.messages as any[]).find(row => row.role === 'tool' && row.tool_call_id === id)?.content;
+    if (!tools.has('hand_off_to')) {
+      expect(tools.has('save_app')).toBe(false);
+      if (!receipt('draft-budget')) return { calls: [{ callId: 'draft-budget', name: 'create_artifact',
+        args: { title, files: [{ path: 'index.html', content: '<!doctype html><h1>Budget after edit</h1>' }] } }] };
+      artifactId = /\(id ([\w-]+)\)/.exec(receipt('draft-budget'))?.[1] || '';
+      expect(artifactId).toBeTruthy();
+      return { text: `Revision ${artifactId} is ready. Saving the original requires Commander.\n<handback reason="capability_boundary" />` };
+    }
+    if (!delegated) {
+      delegated = true;
+      return { calls: [{ callId: 'delegate-budget', name: 'hand_off_to',
+        args: { to: 'ProductDeveloper', message: 'Prepare the revised budget app.' } }] };
+    }
+    expect(JSON.stringify(request.messages)).toContain('terminal_agent_handback');
+    if (!tools.has('save_app')) return { calls: [{ callId: 'load-budget-saving', name: 'tool_load', args: { groups: ['apps'] } }] };
+    if (!receipt('inspect-budget')) return { calls: [{ callId: 'inspect-budget', name: 'save_app',
+      args: { action: 'inspect', artifact_id: artifactId } }] };
+    const target = JSON.parse(receipt('inspect-budget')).target;
+    expect(target.app_id).toBe(original.id);
+    if (!receipt('save-budget')) return { calls: [{ callId: 'save-budget', name: 'save_app',
+      args: { artifact_id: artifactId, mode: 'update', app_id: target.app_id, expected_revision: target.revision } }] };
+    expect(JSON.parse(receipt('save-budget'))).toMatchObject({ status: 'saved', action: 'updated', app: { id: original.id } });
+    return { text: 'The original budget app is updated.' };
+  });
+
+  await card.hover();
+  await card.locator('[data-app-more]').click();
+  await page.locator('.app-row-menu [data-action="edit"]').click();
+  await page.locator('#chat-input').fill('Update the budget heading and save the original app.');
+  await page.locator('#chat-send-btn').click();
+  await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]')
+    .getByText('The original budget app is updated.', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await reopenCompletedConversation(page);
+  const apps = await orkas.invoke<any>('savedApps.list', { localOnly: true });
+  expect(apps.apps.map((row: any) => row.id)).toEqual([original.id]);
+  await openSidebarEntry(page, '#apps-btn');
+  const reopened = await orkas.openPreview(() => card.click());
+  await expect(reopened.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Budget after edit' })).toBeVisible();
+  await orkas.closePreview(reopened);
+});
 
 test('saves and updates a workspace app through Commander and reopens the durable result', async ({ modelOrkas: orkas }, info) => {
   test.setTimeout(120000);
@@ -462,7 +520,12 @@ test.describe('My Apps', () => {
       w.apiFetch = (...args: any[]) => {
         if (String(args[0]).endsWith('/send/stream')) {
           w.apiFetch = fetch;
-          return Promise.resolve({ ok: false, status: 503 });
+          // A transport failure can leave admission unconfirmed. Exercise the
+          // explicit rejection emitted by the native send entry before it queues work.
+          const event = { type: 'error', admission_rejected: true, text: 'Send was rejected' };
+          return Promise.resolve(new Response(`data: ${JSON.stringify(event)}\n\n`, {
+            headers: { 'content-type': 'text/event-stream' },
+          }));
         }
         return fetch(...args);
       };
@@ -867,7 +930,7 @@ test('saving an artifact shows exactly one confirmation toast and no dialog', as
   expect(await page.evaluate(() => (window as any).__saveSurfaces())).toEqual({ toasts: 1, dialogs: 0 });
   const original=(await orkas.invoke<any>('savedApps.list')).apps[0].id;
   const preview=await orkas.openPreview(()=>page.evaluate(input=>(window as any).openChatArtifactViewer(input),{cid,artifactId:result.artifactId,title:result.title}));
-  await expect(preview.locator('.chat-artifact-viewer-save')).toHaveAttribute('title','Update original app');
+  await expect(preview.locator('.chat-artifact-viewer-save')).toHaveAccessibleName('Update original app');
   await expect(preview.locator('.chat-artifact-viewer-save-new')).toBeVisible();
   await preview.locator('.chat-artifact-viewer-save-new').click();
   await expect.poll(async()=>(await orkas.invoke<any>('savedApps.list')).apps.length).toBe(2);
@@ -939,15 +1002,17 @@ test('reads saved time, local delete confirmation and the create dialog in Chine
 });
 
 test('file preview saves once, updates that app, saves an independent copy and remembers the copy after reopening', async ({ orkas }, testInfo) => {
-  const page=orkas.page!;
-  const entry=orkas.createWorkspaceFile('save-target/index.html','<h1>First version</h1>');
+  let page=orkas.page!;
+  const appPage = (title: string, increment: number) => `<h1>${title}</h1><output>0</output>
+    <button onclick="document.querySelector('output').textContent=Number(document.querySelector('output').textContent)+${increment}">Record</button>`;
+  const entry=orkas.createWorkspaceFile('save-target/index.html',appPage('First version', 1));
   const open=()=>orkas.openPreview(()=>page.evaluate(file=>(window as any).openChatFileViewer(file,'index.html'),entry));
   let preview=await open();
   const primary=()=>preview.locator('.chat-file-viewer-save-app');
-  await expect(primary()).toHaveAttribute('title','Save as app');
+  await expect(primary()).toHaveAccessibleName('Save as app');
   await expect(preview.locator('.chat-file-viewer-save-new-app')).toBeHidden();
   await primary().click();
-  await expect(primary()).toHaveAttribute('title','Update original app');
+  await expect(primary()).toHaveAccessibleName('Update original app');
   let apps=(await orkas.invoke<any>('savedApps.list')).apps;
   expect(apps).toHaveLength(1);const original=apps[0].id;
   await primary().click();
@@ -959,22 +1024,33 @@ test('file preview saves once, updates that app, saves an independent copy and r
   const copy=apps.find((app:any)=>app.id!==original).id;
   await preview.screenshot({path:testInfo.outputPath('file-update-and-copy.png')});
   await orkas.closePreview(preview);
-  writeFileSync(entry,'<h1>Second version</h1>');
+  writeFileSync(entry,appPage('Second version', 2));
   preview=await open();
-  await expect(primary()).toHaveAttribute('title','Update original app');
+  await expect(primary()).toHaveAccessibleName('Update original app');
   await primary().click();await expect(primary()).toBeEnabled();
   const root=path.join(orkas.workspaceRoot,'account-e2e/cloud/saved_apps');
   expect(readFileSync(path.join(root,original,'index.html'),'utf8')).toContain('First version');
   expect(readFileSync(path.join(root,copy,'index.html'),'utf8')).toContain('Second version');
   expect((await orkas.invoke<any>('savedApps.list')).apps).toHaveLength(2);
   await orkas.closePreview(preview);
+  page = await orkas.relaunch();
+  await openSidebarEntry(page, '#apps-btn');
+  for (const [id, title, count] of [[original, 'First version', '1'], [copy, 'Second version', '2']]) {
+    const reopened = await orkas.openPreview(() => page.locator(`.app-card[data-app-id="${id}"]`).click());
+    const frame = reopened.frameLocator('.saved-app-viewer-frame');
+    await expect(frame.getByRole('heading', {name:title})).toBeVisible();
+    await expect(frame.locator('output')).toHaveText('0');
+    await frame.getByRole('button', {name:'Record'}).click();
+    await expect(frame.locator('output')).toHaveText(count);
+    await orkas.closePreview(reopened);
+  }
   // A deleted copy must not redirect the source back to the untouched original.
   expect((await orkas.invoke<any>('savedApps.delete',{appId:copy})).ok).toBe(true);
   preview=await open();
-  await expect(primary()).toHaveAttribute('title','Save as app');
+  await expect(primary()).toHaveAccessibleName('Save as app');
   await expect(preview.locator('.chat-file-viewer-save-new-app')).toBeHidden();
   await primary().click();
-  await expect(primary()).toHaveAttribute('title','Update original app');
+  await expect(primary()).toHaveAccessibleName('Update original app');
   apps=(await orkas.invoke<any>('savedApps.list')).apps;
   expect(apps).toHaveLength(2);
   const recreated=apps.find((app:any)=>app.id!==original).id;
@@ -1285,6 +1361,89 @@ test('updates the original untyped app from preview without resolving its displa
   await orkas.closePreview(preview);
 });
 
+test('keeps a renamed app title when an older draft saves updated HTML', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const entry = orkas.createWorkspaceFile('equipment-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Original checkout</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry });
+  expect(original.ok).toBe(true);
+  const edit = await orkas.invoke<any>('savedApps.openForEditing', { appId: original.id });
+  expect(edit.ok).toBe(true);
+  await openSidebarEntry(page, '#apps-btn');
+  const card = page.locator(`.app-card[data-app-id="${original.id}"]`);
+  await card.hover();
+  await card.locator('[data-app-more]').click();
+  await page.locator('.app-row-menu [data-action="rename"]').click();
+  const prompt = page.locator('.ui-dialog-overlay:visible');
+  await prompt.locator('.ui-dialog-input').fill('Volunteer equipment');
+  await prompt.locator('[data-act="ok"]').click();
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+
+  const revisedEntry = orkas.createWorkspaceFile('revised-checkout/index.html',
+    '<!doctype html><title>Equipment checkout</title><h1>Updated checkout</h1>');
+  const result = await orkas.electronApp!.evaluate(async (_, args) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const userId = load(args.root + '/users.ts').getActiveUserId();
+    const { saveApplication } = load(args.root + '/app_save.ts');
+    const scope = { userId, cid: args.cid, workspace: args.workspace, roots: [args.workspace], isActive: () => true };
+    const inspected = await saveApplication(scope, { action: 'inspect', path: args.entry });
+    if (!inspected.ok) throw new Error('App inspection failed: ' + inspected.code);
+    if (inspected.status !== 'ready' || !inspected.target) throw new Error('App edit target unavailable');
+    const saved = await saveApplication(scope, {
+      path: args.entry, mode: 'update', app_id: inspected.target.app_id, expected_revision: inspected.target.revision,
+    });
+    return { inspected: inspected.target.title, saved };
+  }, { root: path.resolve(__dirname, '../../src/main/features'), cid: edit.conversation.conversation_id,
+    entry: revisedEntry, workspace: path.dirname(path.dirname(revisedEntry)) });
+  expect(result).toMatchObject({
+    inspected: 'Volunteer equipment', saved: { ok: true, action: 'updated', app: { id: original.id, title: 'Volunteer equipment' } },
+  });
+  await page.evaluate(() => (window as any).loadSavedApps(true, { localOnly: true }));
+  await expect(card.locator('.app-card-name')).toHaveText('Volunteer equipment');
+  const preview = await orkas.openPreview(() => card.click());
+  await expect(preview.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Updated checkout' })).toBeVisible();
+  await orkas.closePreview(preview);
+  await page.screenshot({ path: testInfo.outputPath('edited-app-keeps-title.png') });
+  expect(orkas.modelRequests).toHaveLength(0);
+});
+
+test('an older app draft cannot implicitly save a copy while the original is missing', async ({ orkas }) => {
+  const entry = orkas.createWorkspaceFile('missing-original/index.html', '<h1>Original app</h1>');
+  const original = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry });
+  expect(original.ok).toBe(true);
+  const edit = await orkas.invoke<any>('savedApps.openForEditing', { appId: original.id });
+  expect(edit.ok).toBe(true);
+  const cid = edit.conversation.conversation_id;
+  const artifact = await orkas.electronApp!.evaluate(async (_, args) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const userId = load(args.root + '/users.ts').getActiveUserId();
+    const result = await load(args.root + '/chat_artifacts.ts').createArtifact(userId, args.cid, 'commander', {
+      title: 'Updated app', files: [{ path: 'index.html', content: '<h1>Updated draft</h1>' }],
+    });
+    return { userId, result };
+  }, { root: path.resolve(__dirname, '../../src/main/features'), cid });
+  expect(artifact.result.ok).toBe(true);
+  const userRoot = path.join(orkas.workspaceRoot, artifact.userId);
+  const context = path.join(userRoot, 'local', 'app-edits', cid, 'context.json');
+  const { appType, ...legacy } = JSON.parse(readFileSync(context, 'utf8'));
+  expect(appType).toBe('local');
+  writeFileSync(context, JSON.stringify(legacy));
+  const originalDir = path.join(userRoot, 'cloud', 'saved_apps', original.id);
+  const parkedDir = path.join(orkas.workspaceRoot, 'temporarily-unavailable-app');
+  const params = { cid, artifactId: artifact.result.artifactId, mode: 'auto' };
+  renameSync(originalDir, parkedDir);
+  try {
+    const refused = await orkas.invoke('conversations.artifacts.save', params);
+    expect.soft(refused).toEqual({ ok: false, code: 'app_edit_target_missing' });
+    expect.soft((await orkas.invoke<any>('savedApps.list')).apps).toEqual([]);
+    expect(readFileSync(path.join(parkedDir, 'index.html'), 'utf8')).toContain('Original app');
+  } finally { renameSync(parkedDir, originalDir); }
+  expect(await orkas.invoke('conversations.artifacts.save', params)).toMatchObject({ ok: true, id: original.id });
+  expect(readFileSync(path.join(originalDir, 'index.html'), 'utf8')).toContain('Updated draft');
+  expect((await orkas.invoke<any>('savedApps.list')).apps.map((app: any) => app.id)).toEqual([original.id]);
+  expect(orkas.modelRequests).toHaveLength(0);
+});
+
 test('renames, opens and updates the same app through a detached file preview', async ({ orkas }, testInfo) => {
   const page = orkas.page!;
   const entry = orkas.createWorkspaceFile('local-network/index.html', '<h1>Original local source</h1>');
@@ -1315,4 +1474,55 @@ test('renames, opens and updates the same app through a detached file preview', 
   await expect(card.locator('.app-card-name')).toHaveText('Renamed local app');
   await page.screenshot({ path: testInfo.outputPath('local-save-after-rename.png') });
   expect(orkas.modelRequests).toHaveLength(0);
+});
+
+test('reloads a saved app in its existing window only after confirming the update', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const html = (version: string) => `<!doctype html><title>Notes</title>
+    <script src="/__orkas/sdk.js"></script>
+    <h1>${version}</h1><label>Draft <input></label><button id="read">Read note</button><output></output>
+    <script>document.querySelector('#read').onclick = async () => {
+      document.querySelector('output').textContent = (await window.orkasApp.storage.get({ key: 'note' })).value;
+    };</script>`;
+  const source = orkas.createWorkspaceFile('notes-window/index.html', html('Version one'));
+  orkas.createWorkspaceFile('notes-window/orkas-app.json', JSON.stringify({ sdkVersion: 1, capabilities: ['storage'] }));
+  const saved = await orkas.invoke<any>('savedApps.saveFromPath', { path: source });
+  expect(saved.ok).toBe(true);
+  await openSidebarEntry(page, '#apps-btn');
+  const card = page.locator(`.app-card[data-app-id="${saved.id}"]`);
+  const preview = await orkas.openPreview(() => card.click());
+  const frame = preview.frameLocator('.saved-app-viewer-frame');
+  const dialog = preview.locator('.ui-dialog-overlay:visible');
+  await expect(frame.locator('h1')).toHaveText('Version one');
+  await frame.locator('body').evaluate(async () => {
+    await (window as any).orkasApp.storage.set({ key: 'note', value: 'Saved note' });
+  });
+  await frame.getByRole('textbox', { name: 'Draft' }).fill('Unsaved note');
+  expect(await orkas.invoke('savedApps.rename', { appId: saved.id, title: 'Workshop notes' }))
+    .toMatchObject({ ok: true, title: 'Workshop notes' });
+  await card.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(frame.getByRole('textbox', { name: 'Draft' })).toHaveValue('Unsaved note');
+
+  writeFileSync(source, html('Version two'));
+  expect(await orkas.invoke('savedApps.saveFromPath', { path: source, mode: 'update' }))
+    .toMatchObject({ ok: true, id: saved.id });
+  await expect(frame.locator('h1')).toHaveText('Version one');
+  await expect(dialog).toHaveCount(0);
+  await card.click();
+  await expect(dialog.getByText('This app has been updated.', { exact: false })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(frame.getByRole('textbox', { name: 'Draft' })).toHaveValue('Unsaved note');
+
+  await card.click();
+  await expect(dialog.getByRole('button', { name: 'Reload', exact: true })).toBeVisible();
+  await dialog.locator('.ui-dialog').screenshot({ path: testInfo.outputPath('saved-app-reload-dialog.png') });
+  await dialog.getByRole('button', { name: 'Reload', exact: true }).click();
+  await expect(frame.locator('h1')).toHaveText('Version two');
+  await frame.getByRole('button', { name: 'Read note' }).click();
+  await expect(frame.locator('output')).toHaveText('Saved note');
+  await card.click();
+  await expect(dialog).toHaveCount(0);
+  expect(orkas.electronApp!.windows().filter(window => !window.isClosed())).toEqual([page, preview]);
+  await orkas.closePreview(preview);
 });

@@ -342,6 +342,8 @@ const _oauthCallbackAttempts = new Map();
 const _localCliInstallPhases = new Map();
 const _localCliInstallErrors = new Map();
 let _connectorsLoadSeq = 0;
+const _connectorCardRenderKeys = new WeakMap();
+let _closeConnectorCardMenu = null;
 
 function _connectorsRenderCacheKey() {
   const uid = (typeof currentUserId === 'string' && currentUserId)
@@ -984,12 +986,10 @@ function _renderConnectorsGrid() {
     || _connectorCategoryCode(item.entry) === _connectorsActiveCategory);
 
   // Render each group.
-  gridConn.innerHTML = '';
-  for (const it of connectedItems) gridConn.appendChild(_renderCatalogCard(it.entry, it.instance));
+  _renderConnectorCards(gridConn, connectedItems);
   groupConn.style.display = connectedItems.length ? '' : 'none';
 
-  gridAvail.innerHTML = '';
-  for (const it of filteredAvailableItems) gridAvail.appendChild(_renderCatalogCard(it.entry, it.instance));
+  _renderConnectorCards(gridAvail, filteredAvailableItems);
   groupAvail.style.display = availableItems.length ? '' : 'none';
 
   if (_connectorsState.loading && !_connectorsState.catalog.length) {
@@ -1009,6 +1009,25 @@ function _renderConnectorsGrid() {
   if (connCountEl) connCountEl.textContent = connectedItems.length > 0 ? String(connectedItems.length) : '';
   const availCountEl = document.getElementById('connectors-group-available-count');
   if (availCountEl) availCountEl.textContent = filteredAvailableItems.length > 0 ? String(filteredAvailableItems.length) : '';
+}
+
+function _renderConnectorCards(grid, items) {
+  const previousCards = Array.from(grid.children);
+  const byId = new Map(previousCards.map(card => [card.dataset.id, card]));
+  const cards = items.map(({ entry, instance }) => _renderCatalogCard(entry, instance, byId.get(entry.id)));
+
+  // Remove replaced cards before placing new ones, so a neighbor's update never moves an unchanged card.
+  const retained = new Set(cards);
+  for (const card of previousCards) {
+    if (retained.has(card)) continue;
+    if (card.classList.contains('is-menu-open')) _closeConnectorCardMenu?.();
+    card.remove();
+  }
+  let cursor = grid.firstElementChild;
+  for (const card of cards) {
+    if (card === cursor) cursor = cursor.nextElementSibling;
+    else grid.insertBefore(card, cursor);
+  }
 }
 
 function _connectorSetupFieldHtml(field, index, lang) {
@@ -1205,8 +1224,22 @@ function _collectConnectionParameters(entry, entryPoint = 'form') {
   });
 }
 
-function _renderCatalogCard(entry, instance) {
+function _renderCatalogCard(entry, instance, previousCard) {
   const e = entry || _entryFromInstance(instance);
+  const installPhase = _localCliInstallPhases.get(e.id) || '';
+  const installError = _localCliInstallErrors.get(e.id) || null;
+  const launchAttempt = _oauthLaunchAttempts.get(e.id) || null;
+  // Persisted/listed status can survive a restart; it is not proof of an active user attempt.
+  // Only the current launch, matched authorization callback, or explicit retry owns busy feedback.
+  const isConnecting = (_connectorsState.connecting && _connectorsState.connecting.has(e.id))
+    || _oauthCallbackAttempts.has(e.id);
+  const stale = instance?.status?.kind === 'degraded' && instance.status.message
+    ? _formatLastVerified(instance.status.last_verified_at) : '';
+  // The action handlers capture the catalog and instance records as well as the displayed state.
+  const lang = typeof getLang === 'function' ? getLang() : 'en';
+  const renderKey = JSON.stringify([lang, e, instance, installPhase, installError, launchAttempt?.throttled, isConnecting, stale]);
+  if (previousCard && _connectorCardRenderKeys.get(previousCard) === renderKey) return previousCard;
+
   const displayName = _connectorDisplayName(e);
   const isOAuthPending = !!(e && e.unavailable_reason === 'oauth_pending');
   const isVisibleDisabled = _isConnectorVisibleDisabled(e);
@@ -1230,6 +1263,7 @@ function _renderCatalogCard(entry, instance) {
     : true;
 
   const card = document.createElement('div');
+  _connectorCardRenderKeys.set(card, renderKey);
   // Connection progress replaces card nodes; keep the navigation cue until its original timer ends.
   card.className = `connector-card${connected && !enabledFlag ? ' is-disabled' : ''}${degraded ? ' is-unverified' : ''}${e.id === _connectorsHighlightedId ? ' is-highlighted' : ''}`;
   card.dataset.id = e.id;
@@ -1258,11 +1292,6 @@ function _renderCatalogCard(entry, instance) {
   const errorMsg = errored && instance && instance.status && (_isLegacySandboxLocalApi(e, instance)
     ? t('connectors.setup.sandbox_disconnect_required') : instance.status.message);
   const degradedMsg = degraded && instance && instance.status && instance.status.message;
-  const degradedSince = degraded && instance && instance.status
-    ? instance.status.last_verified_at
-    : 0;
-  const installPhase = _localCliInstallPhases.get(e.id) || '';
-  const installError = _localCliInstallErrors.get(e.id) || null;
   const accessAdvisories = e.auth_mode === 'local_cli' && Array.isArray(instance?.access_advisories)
     ? [...new Set(instance.access_advisories)].filter(kind =>
       ['check_bot_availability', 'check_app_permissions', 'check_resource_access'].includes(kind)) : [];
@@ -1273,7 +1302,7 @@ function _renderCatalogCard(entry, instance) {
   // doesn't apply when there's nothing to disable). Degraded cards keep the menu because their
   // bottom-row action is retry, while disconnect still needs to remain reachable.
   const menuHtml = (connected || degraded)
-    ? `<button class="connector-card-menu-btn" data-act="menu" aria-label="${escapeHtml(t('common.more'))}" aria-expanded="false">⋯</button>`
+    ? `<button data-action-tooltip class="connector-card-menu-btn" data-act="menu" aria-label="${escapeHtml(t('common.more'))}" aria-expanded="false">⋯</button>`
     : '';
 
   // Bottom-row action:
@@ -1284,11 +1313,6 @@ function _renderCatalogCard(entry, instance) {
   //   - oauth_pending: disabled unavailable button
   //   - default (uninstalled): connect (start OAuth)
   let action = '';
-  const launchAttempt = _oauthLaunchAttempts.get(e.id) || null;
-  // Persisted/listed status can survive a restart; it is not proof of an active user attempt.
-  // Only the current launch, matched authorization callback, or explicit retry owns busy feedback.
-  const isConnecting = (_connectorsState.connecting && _connectorsState.connecting.has(e.id))
-    || _oauthCallbackAttempts.has(e.id);
   if (installPhase === 'checking') {
     action = `<button class="btn btn-sm btn-primary is-loading" data-act="connect" disabled aria-disabled="true" aria-busy="true">${escapeHtml(t('connectors.action.checking'))}</button>`;
   } else if (installPhase === 'installing') {
@@ -1370,7 +1394,6 @@ function _renderCatalogCard(entry, instance) {
     el.title = text;
   } else if (degradedMsg) {
     const el = card.querySelector('.connector-card-unverified');
-    const stale = _formatLastVerified(degradedSince);
     const text = stale
       ? `${t('connectors.status.unverified')} · ${stale}: ${_formatConnectorStatusError(degradedMsg)}`
       : `${t('connectors.status.unverified')}: ${_formatConnectorStatusError(degradedMsg)}`;
@@ -1409,12 +1432,10 @@ function _clearConnectorCardMenuState() {
 
 function _openCardMenu(anchorBtn, entry, instance) {
   const card = anchorBtn.closest('.connector-card');
-  const openCard = document.querySelector('.connector-card.is-menu-open');
-  const existing = document.querySelector('.connector-card-menu-popover');
-  if (existing) {
-    existing.remove();
-    _clearConnectorCardMenuState();
-    if (openCard === card) return;
+  if (_closeConnectorCardMenu) {
+    const wasOpen = card?.classList.contains('is-menu-open');
+    _closeConnectorCardMenu();
+    if (wasOpen) return;
   }
   if (card) card.classList.add('is-menu-open');
   anchorBtn.setAttribute('aria-expanded', 'true');
@@ -1427,9 +1448,12 @@ function _openCardMenu(anchorBtn, entry, instance) {
     ? !!instance.enabled
     : true;
   const toggleLabel = enabledFlag ? t('component.disable') : t('component.enable');
+  const wooManagement = entry.id === 'woocommerce' && typeof instance?.woocommerce_management_enabled === 'boolean';
   pop.innerHTML = `
     ${entry.auth_mode === 'local_cli' ? `<div class="connector-card-menu-item" data-act="reauthorize">${escapeHtml(t('connectors.action.authorize_permissions'))}</div>` : ''}
     <div class="connector-card-menu-item" data-act="toggle-enabled">${escapeHtml(toggleLabel)}</div>
+    ${wooManagement ? `<button type="button" class="connector-card-menu-item" data-act="toggle-woo-management">${escapeHtml(t(instance.woocommerce_management_enabled
+      ? 'connectors.woocommerce.management_disable' : 'connectors.woocommerce.management_enable'))}</button>` : ''}
     <div class="connector-card-menu-item is-danger" data-act="disconnect">${escapeHtml(t('connectors.action.disconnect'))}</div>
   `;
   document.body.appendChild(pop);
@@ -1445,6 +1469,7 @@ function _openCardMenu(anchorBtn, entry, instance) {
   pop.style.top = `${Math.round(top)}px`;
 
   const close = () => {
+    _closeConnectorCardMenu = null;
     pop.remove();
     _clearConnectorCardMenuState();
     document.removeEventListener('mousedown', onOutside, true);
@@ -1453,9 +1478,11 @@ function _openCardMenu(anchorBtn, entry, instance) {
   };
   const onOutside = (ev) => { if (!pop.contains(ev.target) && ev.target !== anchorBtn) close(); };
   const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+  _closeConnectorCardMenu = close;
   document.addEventListener('mousedown', onOutside, true);
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('scroll', close, true);
+  _closeConnectorCardMenu = close;
 
   pop.querySelectorAll('[data-act]').forEach((item) => {
     item.addEventListener('click', () => {
@@ -1464,8 +1491,32 @@ function _openCardMenu(anchorBtn, entry, instance) {
       if (act === 'disconnect') _quickDisconnect(entry, instance);
       else if (act === 'reauthorize') _runConnect(entry);
       else if (act === 'toggle-enabled') _toggleConnectorEnabled(entry, instance, !enabledFlag);
+      else if (act === 'toggle-woo-management') void _toggleWooCommerceManagement(instance);
     });
   });
+}
+
+async function _toggleWooCommerceManagement(instance) {
+  const enabled = !instance.woocommerce_management_enabled;
+  try {
+    if (enabled && !await uiConfirm({
+      message: t('connectors.woocommerce.management_confirm'),
+      okLabel: t('component.enable'),
+    })) return;
+    const result = await window.orkas.invoke('connectors.set_woocommerce_management', {
+      enabled, created_at: instance.created_at,
+    });
+    if (!result?.ok || result.instance?.woocommerce_management_enabled !== enabled) {
+      uiAlert(t('component.toggle_failed'));
+      return;
+    }
+    _connectorsState.instances = _connectorsState.instances.map(current =>
+      current.id === instance.id && current.created_at === instance.created_at ? result.instance : current);
+    _persistConnectorsRenderCache();
+    _renderConnectorsGrid();
+  } catch {
+    uiAlert(t('component.toggle_failed'));
+  }
 }
 
 function _useConnector(entry, instance) {
@@ -1664,15 +1715,18 @@ async function _runConnect(entry, entryPoint = 'form') {
   if (installedEntry && installedEntry.catalog_parent_id === entry.id) {
     // Reauthorization of a legacy variant retains its original endpoint.
     targetEntry = installedEntry;
-  } else if (Array.isArray(entry.connection_variants) && entry.connection_variants.length) {
+  } else if (Array.isArray(entry.connection_variants) && entry.connection_variants.length
+      && !(installedEntry?.id === entry.id && entry.connection_variant_kind === 'method')) {
     const lang = (typeof getLang === 'function') ? getLang() : 'en';
-    const variantKind = entry.connection_variant_kind === 'region' ? 'region' : 'environment';
+    const variantKind = ['region', 'method'].includes(entry.connection_variant_kind)
+      ? entry.connection_variant_kind : 'environment';
     const choice = await uiChoice({
       title: t(`connectors.setup.${variantKind}_title`, { name: _connectorDisplayName(entry) || entry.id }),
-      message: t(`connectors.setup.${variantKind}_message`),
+      ...(variantKind === 'method' ? {} : { message: t(`connectors.setup.${variantKind}_message`) }),
       choices: entry.connection_variants.map((variant) => ({
         id: variant.catalog_id,
         label: _connectorCopy(variant, 'label', lang),
+        ...(variantKind === 'method' && variant.catalog_id === entry.id ? { style: '' } : {}),
       })),
     });
     if (!choice) return;

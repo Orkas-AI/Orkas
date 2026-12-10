@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 type TextEditorExports = {
+  _tveEnterEdit: (state: any) => void | Promise<void>;
   _tveOnKey: (state: any, textarea: FakeTextarea, event: any) => void;
   _tveSave: (state: any) => Promise<void>;
 };
@@ -100,6 +101,23 @@ function editorState(content: string, draft = content) {
 }
 
 describe('plain-text view/edit behavior', () => {
+  it('retains the reading surface when a host transition is declined or the host closes during confirmation', async () => {
+    const editor = loadTextEditor(), { state } = editorState('Original file');
+    state.mode = 'view';
+    state.bodyEl.innerHTML = 'Reading surface';
+    const gate = deferred<boolean>();
+    Object.assign(state.callbacks, { beforeEnterEdit: vi.fn(() => gate.promise) });
+    const pending = editor._tveEnterEdit(state);
+    editor._tveEnterEdit(state);
+    gate.resolve(false); await pending;
+    expect(state.mode).toBe('view');
+    expect(state.bodyEl.innerHTML).toBe('Reading surface');
+    expect((state.callbacks as any).beforeEnterEdit).toHaveBeenCalledTimes(1);
+    Object.assign(state.callbacks, { beforeEnterEdit: () => { state.destroyed = true; return true; } });
+    await editor._tveEnterEdit(state);
+    expect(state.bodyEl.innerHTML).toBe('Reading surface');
+    expect(state.callbacks.onDirtyChange).not.toHaveBeenCalled();
+  });
   it('does not insert Tab or consume the key while IME composition is active', () => {
     const editor = loadTextEditor();
     const { state, textarea } = editorState('正在输入');

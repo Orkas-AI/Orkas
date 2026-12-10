@@ -19,7 +19,7 @@ The user's footage stays untouched: every operation writes a new file. An upload
 "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" stage-edit edit_video -- --op reframe --input media/clip.mp4 --aspect 9:16 --output render/clip-9x16.mp4
 ```
 
-Other ops: `burnsubs` (`--subtitles x.srt`), `overlay`, `mix`, `loudness`, `normalize_loudness`, `trim_silence`, `remove_fillers`. Scripts return JSON; a non-zero exit means it failed. `speech.transcribe` is a `video_studio` op.
+Other ops: `captions`, `burnsubs` (`--subtitles x.srt`), `overlay`, `mix`, `loudness`, `normalize_loudness`, `trim_silence`, `remove_fillers`. Scripts return JSON; a non-zero exit means it failed. `speech.transcribe` is a `video_studio` op.
 
 `reframe` writes the standard canvas for the aspect. `--mode pad` keeps the whole frame on bars, `blur` fills them with a blurred copy, `crop` cuts the edges (`--focus-x`/`--focus-y` choose what stays). Keep `pad` or `blur` when the frame carries text or a UI. To follow whoever is speaking, `--plan` crops on a different point per stretch (`[{"start": 0, "centre_x": 0.3}, …]`, fractions of the source); `analyze_media --op activity --regions` measures motion in a box around each mouth and returns turns and a ready plan. `analyze_media --op beats` lists a track's beats with their frames; on a cut video it also says how far each cut lands from its beat.
 
@@ -27,7 +27,9 @@ Other ops: `burnsubs` (`--subtitles x.srt`), `overlay`, `mix`, `loudness`, `norm
 
 `mix` lays narration or music over a clip (`--audio`, or `--audio-segments '[{"path": "voice/1.mp3", "start": 0}, …]'` to place each line at its own start, in seconds). If the clip already has sound, pass `--on-existing-audio mix` to keep it or `replace` to drop it. With `mix`, add `--duck` to lower the original sound only while the added sound plays, such as narration over a scene's ambience. Narration never plays over someone talking in the clip: delivery reports it. For a narration-only recap revision, mix from the saved pre-narration cut with its original dialogue (for example, `render/pre-narration.mp4`). Reuse unchanged voice files at their existing offsets and replace only the changed lines. For fixed-picture dubbing, `--audio-segments` entries may declare an `end` as well as `start`; all entries then need ordered picture windows. The script measures existing speech before mixing and refuses a line that exceeds its window without generating audio or shortening the picture. Before processing localization audio, read [localization guidance](references/transcript-and-screen-grounded-editing.md); it owns picture timing, reuse and bounded re-voicing.
 
-Put the intended caption characters directly in a UTF-8 subtitle file with `write_file`, then pass its path to `burnsubs` with `--subtitles`. Keep escape notation when it was requested as literal text.
+To caption what someone says in the video, transcribe the finished cut with `speech.transcribe` (`timestamps: "word"`) and run `--op captions --input render/cut.mp4 --transcript <that transcript> --output subs/captions.srt`, then `burnsubs` that file. It writes the words as heard, one short phrase at a time in step with the speech, each line fitting the frame. `--emphasis 三个坑,20%` highlights those words or numbers wherever they are said; `--fixes '{"户眼":"护眼"}'` corrects words the transcript misheard; the result names any it did not find. `--headings '{"第一个坑":"坑一：规则太复杂"}'` shows each heading at the top of the frame from when its words are said until the next heading.
+
+For other caption text, put the intended caption characters directly in a UTF-8 subtitle file with `write_file`, then pass its path to `burnsubs` with `--subtitles`. Keep escape notation when it was requested as literal text.
 
 `burnsubs` uses one placement for plain SRT dialogue captions and raises it on vertical video to clear platform buttons. For separate positions or custom contrast, write a styled `.ass` file in the production folder and pass it to `burnsubs`. Inspect source frames before positioning text. Honor requested placement. Otherwise choose stable positions clear of other text and important faces, products, labels and controls. Check moving content across its relevant motion. Use a caption fill that contrasts with the actual background, or use an outline or small backing to keep it readable as the background changes. Check the wording, placement and legibility in the delivered frames. Adjust text position, wrapping and readable size while preserving source framing. When the picture already has captions burned in, as when making another language's version, `--cover <top>,<bottom>` (the old captions' band, as fractions of the height read off a frame) lays an opaque bar over them and puts the new captions on it.
 
@@ -43,6 +45,10 @@ When no op covers it (rotate, speed change, GIF), run the bundled `ffmpeg` from 
 For anything you may adjust later, save your cut list as a small file in the production (`cuts.json`: source, in, out, why), so the next change redoes only what changed.
 
 Add outputs you reuse in a timeline to `assets.json` with `origin: "edited"`.
+
+## Long-video sample continuation
+
+When making the representative part for approval, before shipping it save `edit-recipe.md` in the production, referencing the actual source and inserted assets, time ranges, applied cuts, caption files and style, mix settings, and executed commands or scripts. Record only work already done; do not plan or render the whole video for this record. On approval, read the saved recipe, verify its referenced files, and extend those edits to the rest of the video using a new output. If an older sample has no recipe, recover its actual edit choices from the delivered version, retained files and observed earlier tool results before extending it; do not guess missing settings.
 
 ## Rules
 

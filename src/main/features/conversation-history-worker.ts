@@ -3,14 +3,17 @@ import { parentPort } from 'node:worker_threads';
 import { readJsonlPageWithOffsets } from '../storage';
 import { persistedCodexOutputCitations, storedProducedPaths } from './local_agents/public-output';
 import type { GroupMessage } from './group_chat/visibility';
-import type { HistoryCommand, ProducedPathRecord } from './conversation-history-client';
+import type { HistoryCommand, ProducedPathPage, ProducedPathRecord } from './conversation-history-client';
 import { readConversationHistoryPage, readConversationHistoryWindow, readConversationHistoryWindowAtMessage,
   projectConversationHistoryRecords, purgeConversationHistoryCache, readConversationProcessPage } from './conversation_history_cache';
 
 const PRODUCED_PATH_FIELDS = new Set(['from', 'deleted_at', 'produced', 'text']);
 
-async function readProducedPaths(command: HistoryCommand): Promise<ProducedPathRecord[]> {
-  const page = await readJsonlPageWithOffsets<ProducedPathRecord>(command.sourceFile, command.limit, undefined, {
+async function readProducedPaths(command: HistoryCommand): Promise<ProducedPathPage> {
+  const paged = command.kind === 'produced-paths-page';
+  const page = await readJsonlPageWithOffsets<ProducedPathRecord>(command.sourceFile, command.limit, command.before, {
+    strict: paged,
+    skipInvalidRecords: true,
     project: {
       fields: PRODUCED_PATH_FIELDS,
       record: value => {
@@ -23,7 +26,11 @@ async function readProducedPaths(command: HistoryCommand): Promise<ProducedPathR
       },
     },
   });
-  return page.entries.map(({ record }) => record);
+  const records = page.entries.map(({ record }) => record);
+  return {
+    records: paged ? records.filter(row => row.stored.length || row.cited.length) : records,
+    nextCursor: page.nextCursor,
+  };
 }
 
 let tail = Promise.resolve();
@@ -31,7 +38,8 @@ parentPort!.on('message', (command: HistoryCommand & { id: number }) => {
   tail = tail.then(async () => {
     try {
       let value: unknown;
-      if (command.kind === 'produced-paths') value = await readProducedPaths(command);
+      if (command.kind === 'produced-paths') value = (await readProducedPaths(command)).records;
+      else if (command.kind === 'produced-paths-page') value = await readProducedPaths(command);
       else if (command.kind === 'process-page') value = await readConversationProcessPage(command.userId, command.sourceFile, command.processRef!, command.processCursor, command.messageId);
       else if (command.kind === 'turns') value = await readConversationTurnPage(command.userId, command.cid!, command.sourceFile, command.before, command.projectIdHint);
       else if (command.kind === 'turn-purge') value = await purgeConversationTurnIndex(command.userId, command.cid!);

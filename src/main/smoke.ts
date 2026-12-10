@@ -87,7 +87,7 @@ async function section(name: string, fn: () => void | Promise<void>): Promise<vo
         builtin_skills_dir: '/b/s', custom_skills_dir: '/c/s',
         agents_index: '- foo', plan_state: '',
         project_tasks_rules: '',
-        os: 'macOS', working_dir: '/tmp', shell_hint: '',
+        os: 'macOS', working_dir: '/tmp', workspace_scope: '', shell_hint: '',
         output_format_hint: 'x',
         project_files_block: '',
       });

@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { expect, test } from './fixtures/orkas';
+import { elementsOf } from './fixtures/observed-elements';
 
 test('visual browser input reaches off-center canvas targets and masked HD crops', async ({ modelOrkas: orkas }) => {
   const hits: Array<{ x: number; y: number; trusted: boolean }> = [];
@@ -41,12 +42,22 @@ test('visual browser input reaches off-center canvas targets and masked HD crops
     const tabId = (await call({ operation: 'open', url: origin })).active_tab_id;
     expect(await call({ operation: 'wait', tab_id: tabId })).toMatchObject({ ok: true });
     const observation = await call({ operation: 'observe', tab_id: tabId });
-    expect(observation.elements.some((e: any) => e.label === 'Listener only')).toBe(false);
-    expect(observation.elements.find((e: any) => e.label === 'Business link').href).toBe(origin + '/business?code=product&key=record#/board?tab=1&key=k');
+    expect(elementsOf(observation).some((e: any) => e.label === 'Listener only')).toBe(false);
+    expect(elementsOf(observation).find((e: any) => e.label === 'Business link').href).toBe(origin + '/business?code=product&key=record#/board?tab=1&key=k');
     const shot = () => call({ operation: 'screenshot', tab_id: tabId });
     const point = (page: any, extras = {}) => call({ operation: 'act', tab_id: tabId, page_id: page.page_id, page_action: 'click', point: [110, 100], ...extras });
     expect(await point(observation)).toMatchObject({ ok: false, code: 'screenshot_required' });
     const captured = await shot(); expect(captured.ok, JSON.stringify({ ok: captured.ok, code: captured.code })).toBe(true);
+    // 2026-11-27 (requester-approved, browser review item 6): a screenshot's
+    // page_id with element_ref is the wrong id, not a changed page; the
+    // observe page_id still works after the screenshot.
+    const link = elementsOf(observation).find((e: any) => e.label === 'Business link');
+    const code = elementsOf(observation).find((e: any) => e.input_type === 'text' || e.tag === 'input');
+    expect(await call({ operation: 'act', tab_id: tabId, page_id: captured.page_id, page_action: 'hover', element_ref: link.ref })).toMatchObject({
+      ok: false, code: 'observe_required', error: 'This page_id is from a screenshot; element_ref needs the page_id from the latest observe.',
+    });
+    expect(await call({ operation: 'read_value', tab_id: tabId, page_id: observation.page_id, element_ref: code.ref }))
+      .toMatchObject({ ok: false, code: 'value_not_readable' });
     expect(await point(captured, { point: [captured.viewport.width, 100] })).toMatchObject({ ok: false, code: 'invalid_point' });
     expect(hits).toHaveLength(0);
     expect(await point(captured)).toMatchObject({ ok: true });

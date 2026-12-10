@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { expectTestLog } from '../../helpers/test-log-analysis';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { captureMainLogWorkers } from '../../helpers/capture-main-log-workers';
@@ -265,6 +264,69 @@ describe('runner › buildRunner auth gate', () => {
     } finally { pick.mockRestore(); }
   });
 
+  it.each(['the same running task', 'another configured endpoint'] as const)(
+    'applies an upstream context rejection to %s using that configuration’s window',
+    async scenario => {
+      const model = 'context-recovery-fixture';
+      const sent: Array<{ endpoint: string; window: number; admission?: number }> = [];
+      vi.doMock('#core-agent', async () => {
+        const core = await vi.importActual<typeof import('#core-agent')>('#core-agent');
+        return { ...core, createPiProvider: vi.fn(({ customModel }: any) => ({
+          id: 'custom', name: 'Capacity fixture',
+          async *stream(params: any) {
+            sent.push({ endpoint: customModel.baseUrl, window: customModel.contextWindow,
+              admission: params.requestMetadata?.contextBudgetDiagnostics?.budget_context_window });
+            if (sent.length === 1) throw new core.ContextOverflowError('Upstream rejected the prompt');
+            yield { type: 'text_delta', text: 'done' };
+            yield { type: 'message_end', model, stopReason: 'end_turn' };
+          },
+          complete: vi.fn(), validateAuth: vi.fn(),
+        })) };
+      });
+      const { primeCustomModelWindows, _resetCustomModelWindowsForTest } =
+        await import('../../../src/main/model/core-agent/custom-model-window');
+      primeCustomModelWindows({ listPiProviders: () => ['fixture'],
+        listPiModels: () => [{ id: model, contextWindow: 1_000_000 }] });
+      const entries = ['primary', 'other'].map(id => ({
+        entryId: id, profileId: id, cooldownId: id, provider: 'custom', model, apiKey: 'fixture',
+        customConfig: { protocol: 'openai' as const, baseUrl: `https://${id}.invalid/v1`,
+          contextWindow: 131_072, maxTokens: 16_384 },
+      }));
+      const auth = await import('../../../src/main/features/auth');
+      const pick = vi.spyOn(auth, 'pickChatEntryGroup').mockResolvedValue([entries[0]]);
+      const { buildRunner } = await loadRunner();
+      const getProvider = async (sessionId: string) => {
+        const { runner } = await buildRunner({ sessionId, userId: RUNNER_TEST_UID });
+        return (runner as unknown as { providers: import('#core-agent').ProviderRegistry }).providers.get('custom')!;
+      };
+      const short = { model, messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'Continue' }] }] };
+      const long = { ...short, systemPrompt: '汉'.repeat(145_000) };
+      const drain = async (stream: AsyncIterable<unknown>) => { for await (const _ of stream) { } };
+      try {
+        const first = await getProvider('gconv-window-recovery');
+        await expect(drain(first.stream(long))).rejects.toMatchObject({ name: 'ContextOverflowError' });
+        expect(sent).toEqual([{ endpoint: entries[0].customConfig.baseUrl, window: 1_000_000, admission: 1_000_000 }]);
+
+        if (scenario === 'the same running task') {
+          expect(first.contextBudget?.()?.contextWindow).toBe(131_072);
+          await expect(drain(first.stream(long))).rejects.toMatchObject({ admissionChecked: true });
+          expect(sent).toHaveLength(1);
+          await drain(first.stream(short));
+          expect(sent[1]).toEqual({ endpoint: entries[0].customConfig.baseUrl, window: 131_072, admission: 131_072 });
+        } else {
+          pick.mockResolvedValue([entries[1]]);
+          const other = await getProvider('gconv-other-window');
+          expect(other.contextBudget?.()?.contextWindow).toBe(1_000_000);
+          await drain(other.stream(long));
+          expect(sent[1]).toEqual({ endpoint: entries[1].customConfig.baseUrl, window: 1_000_000, admission: 1_000_000 });
+          pick.mockResolvedValue([entries[0]]);
+          const reopened = await getProvider('gconv-reopened-window');
+          expect(reopened.contextBudget?.()?.contextWindow).toBe(131_072);
+        }
+      } finally { pick.mockRestore(); _resetCustomModelWindowsForTest(); }
+    },
+  );
+
   it('propagates custom Anthropic metadata to the runner provider without catalog lookup', async () => {
     const createPiProvider = vi.fn(({ customModel }: any) => ({
       id: 'custom', name: 'Protocol fixture',
@@ -325,6 +387,24 @@ describe('runner › buildRunner auth gate', () => {
     await expect(buildRunner({ sessionId: 'u1-gconv-x' })).rejects.toThrow(
       /No model configured/,
     );
+  });
+
+  it('does not report an unreadable model configuration as absent or start a model request', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const profile = await auth.addApiKey('anthropic', 'synthetic-recovery-key');
+    await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-5', profileId: profile.profileId });
+    const paths = await import('../../../src/main/paths');
+    const file = paths.userAuthProfilesFile(RUNNER_TEST_UID);
+    const original = fs.readFileSync(file, 'utf8');
+    const corrupt = 'invalid-config-fixture';
+    fs.writeFileSync(file, corrupt, 'utf8');
+    const { buildRunner } = await loadRunner();
+    await expect(buildRunner({ sessionId: 'gconv-read-recovery', userId: RUNNER_TEST_UID }))
+      .rejects.toMatchObject({ code: 'MODEL_CONFIG_READ_FAILED',
+        message: 'Unable to read model configuration right now. Please try again.' });
+    expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
+    fs.writeFileSync(file, original, 'utf8');
+    await expect(buildRunner({ sessionId: 'gconv-read-recovery', userId: RUNNER_TEST_UID })).resolves.toBeDefined();
   });
 
   it('includes a hint pointing the user to the settings page', async () => {
@@ -402,7 +482,7 @@ describe('runner › buildRunner auth gate', () => {
     expect(message).not.toMatch(/30s|30 seconds|seconds?/i);
   });
 
-  it('reports provider balance shortfall without status code or retry countdown for balance cooldown', async () => {
+  it('reports a temporary model pause when no fresh provider request was sent', async () => {
     const users = await import('../../../src/main/features/users');
     users.activateUser('runnerbalance');
     const i18n = await import('../../../src/main/i18n');
@@ -425,8 +505,7 @@ describe('runner › buildRunner auth gate', () => {
     } catch (err) {
       message = (err as Error).message;
     }
-    expect(message).toContain('余额不足');
-    expect(message).toContain('这不是 Orkas 积分');
+    expect(message).toBe(i18n.t('errors.model_temporarily_unavailable'));
     expect(message).not.toContain('402');
     expect(message).not.toMatch(/\d+\s*秒/);
   });
@@ -1018,24 +1097,16 @@ describe('runner › all configured models rate limited', () => {
   });
 });
 
+
 describe('runner › metacognition closed loop', () => {
-  it('injects the originating account assessment read-only after the active account changes', async () => {
+  it('injects the originating account experience read-only after the active account changes', async () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test-placeholder';
     const users = await import('../../../src/main/features/users');
     const metacognition = await import('../../../src/main/features/metacognition');
     users.activateUser('reflection-owner');
-    metacognition.writeContentForUser(
-      'reflection-owner',
-      '',
-      'competence',
-      'WHEN summarizing incidents, ALWAYS lead with customer impact.',
-    );
+    metacognition.writeExperienceForUser('reflection-owner', '', 'WHEN summarizing incidents, ALWAYS lead with customer impact.');
     users.activateUser('other-account');
-    metacognition.writeContent(
-      '',
-      'competence',
-      'WHEN summarizing incidents, ALWAYS lead with internal ticket IDs.',
-    );
+    metacognition.writeExperienceForUser('other-account', '', 'WHEN summarizing incidents, ALWAYS lead with internal ticket IDs.');
 
     const { buildRunner } = await loadRunner();
     const built = await buildRunner({
@@ -1044,8 +1115,9 @@ describe('runner › metacognition closed loop', () => {
       systemPrompt: 'You are Commander.',
     });
 
-    expect(built.resolvedSystemPrompt).toContain('lead with customer impact');
+    expect(built.resolvedSystemPrompt).toContain('## Your experience (learned from earlier work)\n\nWHEN summarizing incidents, ALWAYS lead with customer impact.');
     expect(built.resolvedSystemPrompt).not.toContain('lead with internal ticket IDs');
+    expect(built.resolvedSystemPrompt).not.toMatch(/Metacognition \(self-assessment|Competence profile|Learning strategies/);
     expect(built.toolDefs.some((tool) => tool.name === 'metacognition')).toBe(false);
   });
 });
@@ -1230,17 +1302,14 @@ describe('runner › scoped tool loading', () => {
     const rule = 'Keep public APIs stable.';
     await projects.writeProjectInstructions(uid, pid, rule);
     const file = path.join(tmpDir, uid, 'cloud', 'projects', pid, 'ORKAS.md');
-    const originalRead = fs.readFileSync;
-    const nativeFs = (await import('node:fs')).default;
-    const read = vi.spyOn(nativeFs, 'readFileSync').mockImplementation(((target: any, ...args: any[]) => {
-      if (String(target) === file) throw Object.assign(new Error('injected private read failure'), { code: 'EIO' });
-      return (originalRead as any)(target, ...args);
-    }) as any);
-    syncBuiltinESMExports();
     const { buildRunner } = await loadRunner();
     const options = { userId: uid, projectId: pid, systemPrompt: 'Role.\n\n## Runtime injection\nRuntime facts.',
       ...(kind !== 'gconv' ? { agentId: 'named-agent', toolList: [] } : {}) };
     let unavailableSurfaceChars = 0;
+    // Make only this test project's instructions unreadable as a file.
+    const savedFile = file + '.saved';
+    fs.renameSync(file, savedFile);
+    fs.mkdirSync(file);
     try {
       expectTestLog({ level: 'warn', source: 'projects', message: /project instructions unavailable for prompt/ });
       const built = await buildRunner({ ...options, sessionId: `${kind}-instructions-unavailable` });
@@ -1252,12 +1321,15 @@ describe('runner › scoped tool loading', () => {
       expect(prompt.indexOf('Status: unavailable')).toBeLessThan(prompt.indexOf('## Runtime injection'));
       expect(prompt).not.toContain(rule);
       expect(prompt).not.toContain(file);
-      expect(prompt).not.toContain('injected private read failure');
+      expect(prompt).not.toContain('EISDIR');
       // Combined host prompt + active tool definitions, measured at the actual
       // build boundary; the conditional status replaces a <=4K instruction body.
       expect(prompt.length + JSON.stringify(built.toolDefs).length).toBeLessThan(160_000);
       unavailableSurfaceChars = prompt.length + JSON.stringify(built.toolDefs).length;
-    } finally { read.mockRestore(); syncBuiltinESMExports(); }
+    } finally {
+      fs.rmdirSync(file);
+      fs.renameSync(savedFile, file);
+    }
     const recovered = await buildRunner({ ...options, sessionId: `${kind}-instructions-recovered` });
     expect(recovered.resolvedSystemPrompt).toContain(rule);
     expect(recovered.resolvedSystemPrompt).not.toContain('Status: unavailable');
@@ -1287,11 +1359,16 @@ describe('runner › scoped tool loading', () => {
     const tools = (built.runner as unknown as { tools: Map<string, any> }).tools;
     expect(built.toolDefs.map((tool) => tool.name)).toContain('project_instructions');
     const ctx = { workingDir: tmpDir, state: {} } as any;
-    expect((await tools.get('project_instructions').execute({ instructions: 'Use accessible controls.' }, ctx)).isError).toBe(false);
+    expect((await tools.get('project_instructions').execute({ new_text: 'Use accessible controls.' }, ctx)).isError).toBe(false);
+    expect(await projects.readProjectInstructions(uid, projectId)).toMatchObject({ content: 'Use accessible controls.' });
     expect((await tools.get('cross_session_memory').execute({ action: 'add', target: 'project', content: 'The audience uses keyboard navigation.' }, ctx)).isError).toBe(false);
     expect(memory.listEntries(uid, { project: projectId }).entries).toEqual(['The audience uses keyboard navigation.']);
     await projects.writeProjectInstructions(uid, projectId, 'Newer user rule.');
-    expect((await tools.get('project_instructions').execute({ instructions: 'Stale replacement.' }, ctx)).isError).toBe(true);
+    // The user replaced the rules in the UI: the passage this turn saw is gone.
+    const stale = await tools.get('project_instructions').execute({ old_text: 'Use accessible controls.', new_text: 'Stale edit.' }, ctx);
+    expect(stale.isError).toBe(true);
+    expect(JSON.parse(stale.content)).toMatchObject({ error: 'old_text_not_found', current: 'Newer user rule.' });
+    expect((await tools.get('project_instructions').execute({ instructions: 'Whole-file replacement.' }, ctx)).isError).toBe(true);
     expect(await projects.readProjectInstructions(uid, projectId)).toMatchObject({ content: 'Newer user rule.' });
     if (kind === 'gmember') {
       const added = await tools.get('todo_tasks').execute({ action: 'create', content: 'Authorized project item' }, ctx);
@@ -1313,6 +1390,46 @@ describe('runner › scoped tool loading', () => {
       profileId: profile.profileId,
     });
   }
+
+  it('omits generic file-reading advice for persisted tool results on the real runner surface', async () => {
+    const uid = 'runner-protected-result-feedback';
+    const sessionId = 'gconv-protected-result-feedback';
+    await configureUser(uid);
+    const { toolResultsDirForSession } = await import('../../../src/main/model/core-agent/session-store');
+    const permissions = await import('../../../src/main/features/permissions');
+    const workspace = await import('../../../src/main/features/user_workspace');
+    const workspaceDir = path.join(tmpDir, 'feedback-workspace');
+    const referenceDir = path.join(tmpDir, 'feedback-reference');
+    const resultDir = toolResultsDirForSession(uid, sessionId);
+    const resultFile = path.join(resultDir, 'stored-result.txt');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(referenceDir, { recursive: true });
+    fs.mkdirSync(resultDir, { recursive: true });
+    fs.writeFileSync(resultFile, 'persisted result');
+    expect(workspace.setWorkspacePath(uid, workspaceDir).ok).toBe(true);
+
+    const { buildRunner } = await loadRunner();
+    const built = await buildRunner({ userId: uid, sessionId, cid: 'protected-result-feedback',
+      readOnlyExtraRoots: [referenceDir] });
+    const tools = (built.runner as unknown as { tools: Map<string, import('#core-agent').AgentTool> }).tools;
+    const ctx = { workingDir: workspaceDir, state: {} };
+    for (const mode of ['workspace_approval', 'all_files_approval', 'all_files_auto'] as const) {
+      permissions.setLocalExecMode(mode);
+      const result = await tools.get('bash')!.execute({ command: `cd "${resultDir}"` }, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+      expect(result.content).toContain('runs only when it is provably read-only');
+      expect(result.content).not.toMatch(/read_files|list_files/);
+      const read = await tools.get('read_files')!.execute({ paths: [{ path: resultFile }] }, ctx);
+      expect(read.content).toContain('E_TOOL_RESULT_REF_REQUIRED');
+      expect(fs.readFileSync(resultFile, 'utf8')).toBe('persisted result');
+
+      const ordinary = await tools.get('bash')!.execute({ command: `cd "${referenceDir}"` }, ctx);
+      expect(ordinary.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+      expect(ordinary.content).toContain('use read_files');
+      expect(ordinary.content).toContain('use list_files');
+    }
+  });
 
   it('injects one shared idle clock into every desktop actor, including direct reflection builds', async () => {
     const uid = 'shared-agent-idle-clock';
@@ -1376,7 +1493,7 @@ describe('runner › scoped tool loading', () => {
   it.each([
     { kind: 'gconv', inProject: false }, { kind: 'gmember', inProject: false },
     { kind: 'gconv', inProject: true }, { kind: 'gmember', inProject: true },
-  ])('reserves global writes for Commander while preserving $kind local memory writes (project=$inProject)', async ({ kind, inProject }) => {
+  ])('reserves user memory writes for Commander and keeps $kind project writes (project=$inProject)', async ({ kind, inProject }) => {
     process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
     const uid = 'global-memory-actors';
     await configureUser(uid);
@@ -1385,32 +1502,39 @@ describe('runner › scoped tool loading', () => {
     const project = await projects.createProject(uid, 'Memory boundary');
     if (!project.ok) throw new Error('project fixture failed');
     const actor = await projectActor(uid, inProject ? project.project.project_id : '', 'editor', kind);
-    for (const target of ['user', 'shared'] as const) {
-      const scope = target === 'shared' ? 'memory' : 'user';
-      memory.addEntry(uid, scope, 'Original global fact');
-      expect(JSON.parse((await actor('cross_session_memory', { action: 'list', target })).content).entries).toEqual(['Original global fact']);
-      for (const input of [
-        { action: 'add', content: 'Added global fact' },
-        { action: 'replace', old_text: 'Original global fact', content: 'Corrected global fact' },
-        { action: 'remove', old_text: 'Added global fact' },
-      ]) {
-        const result = await actor('cross_session_memory', { ...input, target });
-        expect(result.isError).toBe(kind !== 'gconv');
-      }
-      expect(memory.listEntries(uid, scope).entries).toEqual([kind === 'gconv' ? 'Corrected global fact' : 'Original global fact']);
-      const current = memory.listEntries(uid, scope);
-      expect((await actor('cross_session_memory', { action: 'batch', target, expected_revision: current.revision,
-        operations: [{ action: 'replace', old_text: current.entries[0], content: current.entries[0] }] })).isError).toBe(kind !== 'gconv');
+    const summaries = async (target: string) =>
+      JSON.parse((await actor('cross_session_memory', { action: 'list', target })).content).entries.map((e: { summary: string }) => e.summary);
+    memory.addEntry(uid, 'user', 'Original global fact');
+    expect(await summaries('user')).toEqual(['Original global fact']);
+    for (const input of [
+      { action: 'add', content: 'Added global fact' },
+      { action: 'replace', old_text: 'Original global fact', content: 'Corrected global fact' },
+      { action: 'remove', old_text: 'Added global fact' },
+    ]) {
+      const result = await actor('cross_session_memory', { ...input, target: 'user' });
+      expect(result.isError).toBe(kind !== 'gconv');
     }
-    for (const target of inProject ? ['agent', 'project'] : ['agent']) {
-      expect((await actor('cross_session_memory', { action: 'add', target, content: 'Local reusable fact' })).isError).toBe(false);
-      expect(JSON.parse((await actor('cross_session_memory', { action: 'list', target })).content).entries).toEqual(['Local reusable fact']);
-      const snapshot = JSON.parse((await actor('cross_session_memory', { action: 'list', target })).content);
-      expect((await actor('cross_session_memory', { action: 'batch', target, expected_revision: snapshot.revision,
+    expect(memory.listEntries(uid, 'user').entries).toEqual([kind === 'gconv' ? 'Corrected global fact' : 'Original global fact']);
+    const current = memory.listEntries(uid, 'user');
+    expect((await actor('cross_session_memory', { action: 'batch', target: 'user', expected_revision: current.revision,
+      operations: [{ action: 'replace', old_text: current.entries[0], content: current.entries[0] }] })).isError).toBe(kind !== 'gconv');
+    // The retired scopes are parameter errors naming the valid ones.
+    for (const target of ['shared', 'agent']) {
+      const retired = await actor('cross_session_memory', { action: 'add', target, content: 'Retired scope fact' });
+      expect(retired.isError).toBe(true);
+      expect(retired.content).toContain('target must be one of');
+    }
+    expect(memory.listAgentEntries(uid, 'editor').entries).toEqual([]);
+    if (inProject) {
+      expect((await actor('cross_session_memory', { action: 'add', content: 'Local reusable fact' })).isError).toBe(false);
+      expect(await summaries('project')).toEqual(['Local reusable fact']);
+      const snapshot = JSON.parse((await actor('cross_session_memory', { action: 'list', target: 'project' })).content);
+      expect((await actor('cross_session_memory', { action: 'batch', target: 'project', expected_revision: snapshot.revision,
         operations: [{ action: 'replace', old_text: 'Local reusable fact', content: 'Updated local fact' }, { action: 'add', content: 'Another local fact' }] })).isError).toBe(false);
-      expect(JSON.parse((await actor('cross_session_memory', { action: 'list', target })).content).entries).toEqual(['Updated local fact', 'Another local fact']);
+      expect((await summaries('project')).sort()).toEqual(['Another local fact', 'Updated local fact']);
+    } else {
+      expect((await actor('cross_session_memory', { action: 'list', target: 'project' })).isError).toBe(true);
     }
-    if (!inProject) expect((await actor('cross_session_memory', { action: 'list', target: 'project' })).isError).toBe(true);
   });
 
   it.each(['gconv', 'gmember'])('lets %s correct another Agent project memory without changing private or other-project records', async (kind) => {
@@ -1434,25 +1558,26 @@ describe('runner › scoped tool loading', () => {
     for (const content of [original, retained]) {
       expect((await author('cross_session_memory', { action: 'add', target: 'project', content })).isError).toBe(false);
     }
-    expect(JSON.parse((await editor('cross_session_memory', { action: 'list', target: 'project' })).content).entries)
-      .toEqual([original, retained]);
+    const listed = async (actor: typeof editor) => JSON.parse((await actor('cross_session_memory', { action: 'list', target: 'project' })).content)
+      .entries.map((e: { summary: string }) => e.summary).sort();
+    expect(await listed(editor)).toEqual([retained, original].sort());
     expect((await editor('cross_session_memory', { action: 'replace', target: 'project', old_text: original, content: corrected })).isError).toBe(false);
-    expect(memory.listEntries(uid, { project: project.project.project_id }).entries).toEqual([corrected, retained]);
+    expect([...memory.listEntries(uid, { project: project.project.project_id }).entries].sort()).toEqual([corrected, retained].sort());
     // A stale removal must neither erase the correction nor report false success.
     const stale = await author('cross_session_memory', { action: 'remove', target: 'project', old_text: original });
     expect(stale.isError).toBe(true);
     expect(JSON.parse(stale.content).error).toContain('old_text not found');
-    expect(memory.listEntries(uid, { project: project.project.project_id }).entries).toEqual([corrected, retained]);
+    expect([...memory.listEntries(uid, { project: project.project.project_id }).entries].sort()).toEqual([corrected, retained].sort());
     expect((await editor('cross_session_memory', { action: 'remove', target: 'project', old_text: corrected })).isError).toBe(false);
-    expect(JSON.parse((await author('cross_session_memory', { action: 'list', target: 'project' })).content).entries).toEqual([retained]);
+    expect(await listed(author)).toEqual([retained]);
     expect(memory.listEntries(uid, { project: other.project.project_id }).entries).toEqual([original]);
     expect(memory.listAgentEntries(uid, 'author').entries).toEqual(['Private author preference.']);
     expect(memory.listAgentEntries(uid, kind === 'gconv' ? 'commander' : 'editor').entries).toEqual([]);
-    expect(memory.listEntries(uid, 'user').entries).toEqual(['User prefers concise explanations.']);
-    expect(memory.listEntries(uid, 'memory').entries).toEqual(['Shared organization convention.']);
+    // "About the user" now holds both the old profile and the old shared facts.
+    expect([...memory.listEntries(uid, 'user').entries].sort()).toEqual(['Shared organization convention.', 'User prefers concise explanations.']);
   });
 
-  it('allows a second named Agent to recover from stale project instructions in a fresh turn', async () => {
+  it('lets two named Agents edit the same rules without losing each other\'s changes', async () => {
     process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
     const uid = 'instructions-edit-actors';
     await configureUser(uid);
@@ -1462,22 +1587,23 @@ describe('runner › scoped tool loading', () => {
     const pid = project.project.project_id;
     const original = 'Preserve accessible controls.';
     await projects.writeProjectInstructions(uid, pid, original);
+    // Both actors start from the same rules; their edits land on the file as it is now.
     const author = await projectActor(uid, pid, 'author');
-    const staleEditor = await projectActor(uid, pid, 'editor');
-    const first = `${original}\nSupport keyboard shortcuts.`;
-    expect((await author('project_instructions', { instructions: first })).isError).toBe(false);
-    const rejected = await staleEditor('project_instructions', { instructions: 'Outdated replacement.' });
+    const editor = await projectActor(uid, pid, 'editor');
+    expect((await author('project_instructions', { new_text: 'Support keyboard shortcuts.' })).isError).toBe(false);
+    expect((await editor('project_instructions', { new_text: 'Document focus order.' })).isError).toBe(false);
+    const both = `${original}\nSupport keyboard shortcuts.\nDocument focus order.`;
+    expect(await projects.readProjectInstructions(uid, pid)).toMatchObject({ content: both });
+    // The author rewords a rule; the editor's copy of it is now stale and is
+    // refused with the current rules, then succeeds on the passage it is given.
+    expect((await author('project_instructions', { old_text: 'Support keyboard shortcuts.', new_text: 'Support keyboard shortcuts everywhere.' })).isError).toBe(false);
+    const rejected = await editor('project_instructions', { old_text: 'Support keyboard shortcuts.', new_text: 'Support shortcuts.' });
     expect(rejected.isError).toBe(true);
-    expect(JSON.parse(rejected.content).error).toContain('new turn');
-    expect(await projects.readProjectInstructions(uid, pid)).toMatchObject({ content: first });
-    const freshEditor = await projectActor(uid, pid, 'editor-new-turn');
-    const second = `${first}\nDocument focus order.`;
-    expect((await freshEditor('project_instructions', { instructions: second })).isError).toBe(false);
-    expect(await projects.readProjectInstructions(uid, pid)).toMatchObject({ content: second });
-    // The successful editor can make another authorized edit in the same turn.
-    const third = `${second}\nUse descriptive labels.`;
-    expect((await freshEditor('project_instructions', { instructions: third })).isError).toBe(false);
-    expect(await projects.readProjectInstructions(uid, pid)).toMatchObject({ content: third });
+    const current = `${original}\nSupport keyboard shortcuts everywhere.\nDocument focus order.`;
+    expect(JSON.parse(rejected.content)).toMatchObject({ error: 'old_text_not_found', current });
+    expect((await editor('project_instructions', { old_text: 'Document focus order.', new_text: 'Document the focus order.' })).isError).toBe(false);
+    expect(await projects.readProjectInstructions(uid, pid))
+      .toMatchObject({ content: `${original}\nSupport keyboard shortcuts everywhere.\nDocument the focus order.` });
   });
 
   it.each(['gconv', 'gmember'])('lets %s publish a Library file that another Agent edits with conflict recovery', async (kind) => {
@@ -1519,7 +1645,9 @@ describe('runner › scoped tool loading', () => {
     expect(rejected.isError).toBe(true);
     expect(JSON.parse(rejected.content).error).toContain('checkout again');
     expect(await files.readProjectTextFile(uid, pid, 'report.md')).toMatchObject({ content: 'First correction.' });
-    expect((await editor('library_save', { source_path: 'editor-edit.md', name: 'report.md' })).isError).toBe(true);
+    const copy = await editor('library_save', { source_path: 'editor-edit.md', name: 'report.md' });
+    expect(JSON.parse(copy.content)).toMatchObject({ ok: true, path: 'report-2.md' });
+    expect(await files.readProjectTextFile(uid, pid, 'report-2.md')).toMatchObject({ content: 'Stale second correction.' });
     const fresh = await editor('library_save', { action: 'checkout', name: 'report.md', source_path: 'fresh-edit.md' });
     expect(fresh.isError).toBe(false);
     expect(fs.readFileSync(path.join(tmpDir, 'fresh-edit.md'), 'utf8')).toBe('First correction.');
@@ -1531,6 +1659,7 @@ describe('runner › scoped tool loading', () => {
       [uid, other.project.project_id, 'report.md', 'upsert'],
       [uid, pid, 'report.md', 'upsert'],
       [uid, pid, 'report.md', 'upsert'],
+      [uid, pid, 'report-2.md', 'upsert'],
       [uid, pid, 'report.md', 'upsert'],
     ]);
   });
@@ -1644,6 +1773,19 @@ describe('runner › scoped tool loading', () => {
     expect(project.resolvedSystemPrompt + project.turnEphemeral).not.toContain('BACKLOG_NOT_IN_PROMPT');
     const listed = await (project.runner as any).tools.get('todo_tasks').execute({ action: 'list' }, { state: {} });
     expect(JSON.parse(listed.content).tasks).toContainEqual(expect.objectContaining({ content: 'BACKLOG_NOT_IN_PROMPT' }));
+
+    const chats = await import('../../../src/main/features/chats');
+    const existing = await chats.createConversation(uid, { title: 'Ordered project work', projectId: created.project.project_id });
+    const withOpenWork = await buildRunner({
+      sessionId: 'gconv-existing-project-work',
+      userId: uid,
+      cid: existing.conversation_id,
+      projectId: created.project.project_id,
+    });
+    expect(withOpenWork.turnEphemeral).toContain('Actionable to-dos by due-date priority:');
+    expect(withOpenWork.turnEphemeral).toMatch(/top to bottom[^\n]*\x60todo_tasks\x60 list order/);
+    expect(withOpenWork.resolvedSystemPrompt).not.toContain('Actionable to-dos by due-date priority:');
+    expect(nonProject.turnEphemeral).not.toContain('Actionable to-dos by due-date priority:');
   });
 
   it('stamps an automation handoff note the turn shows whole as already read, and only then', async () => {
@@ -1682,10 +1824,9 @@ describe('runner › scoped tool loading', () => {
     expect(plain.initialReadFileState).toBeUndefined();
   });
 
-  it.each([true, false])('lets non-project Commander read another project without gaining write access (goals enabled: %s)', async (goalsEnabled) => {
+  it('lets non-project Commander read another project without gaining write access', async () => {
     // Plan §6, second phase R1-R4 (2026-11-18): read-only outside the project.
     process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
-    vi.stubEnv('ORKAS_PROJECT_RECAP_TAB_ENABLED', goalsEnabled ? '1' : undefined);
     const uid = 'runner-unbound-project-tasks';
     await configureUser(uid);
     const projects = await import('../../../src/main/features/projects');
@@ -1710,9 +1851,9 @@ describe('runner › scoped tool loading', () => {
     const tools = (built.runner as any).tools;
     expect(built.runner.getActiveToolDefinitions().map(tool => tool.name)).not.toContain('todo_tasks');
     expect(built.turnEphemeral).not.toContain('## Global open work');
-    const projectFacts = goalsEnabled ? 'goal and to-dos' : 'to-dos';
+    const projectFacts = 'goal and to-dos';
     expect(built.turnEphemeral).toContain(`When the user asks how another project is going, read its ${projectFacts} with todo_tasks`);
-    expect(built.turnEphemeral.includes('and any goal and success criteria')).toBe(goalsEnabled);
+    expect(built.turnEphemeral).toContain('and any goal and success criteria');
     expect(built.turnEphemeral).not.toContain('Commander can manage the project it creates');
     expect(built.turnEphemeral.match(/## Global to-do scope/g)).toHaveLength(1);
     const context = { workingDir: tmpDir, state: {} };
@@ -1738,14 +1879,10 @@ describe('runner › scoped tool loading', () => {
     expect(listed.isError).toBe(false);
     expect(listed.body.tasks.map((task: any) => task.content)).toEqual(['PRIVATE_PROJECT_TASK']);
     expect(listed.body.project).toMatchObject({ project_id: project.project.project_id, name: 'PRIVATE_PROJECT' });
-    if (goalsEnabled) {
-      expect(listed.body.project.goal).toEqual({ goal: 'Reach 100k a month', success_criteria: ['Two months at 100k'], status: 'active' });
-    } else {
-      expect(listed.body.project).not.toHaveProperty('goal');
-    }
+    expect(listed.body.project.goal).toEqual({ goal: 'Reach 100k a month', success_criteria: ['Two months at 100k'], status: 'active' });
     const got = await call({ action: 'get', project: project.project.project_id, task_id: privateTask.task.id });
     expect(got.body.task).toMatchObject({ content: 'PRIVATE_PROJECT_TASK', status: 'review', note: 'List in q4-list.xlsx' });
-    expect(Object.hasOwn(got.body.project, 'goal')).toBe(goalsEnabled);
+    expect(Object.hasOwn(got.body.project, 'goal')).toBe(true);
     // Every write to it is refused with the confirmed receipt, and nothing changes.
     for (const request of [
       { action: 'create', project: project.project.project_id, content: 'Forbidden' },
@@ -2033,6 +2170,79 @@ describe('runner › scoped tool loading', () => {
     expect(videoOptions.mock.calls[0][0].runtimeReadOnlyRoots).toBe(runtimeRoots);
     expect(videoOptions.mock.calls[0][0].currentUserMessage).toBe(currentUserMessage);
     expect(videoOptions.mock.calls[0][0].extraRoots || []).not.toContain(referenceRoots[0]);
+  });
+
+  it('applies account mode and target-scoped task approval to registered web_fetch metadata requests', async () => {
+    const uid = 'runner-public-metadata';
+    await configureUser(uid);
+    const permissions = await import('../../../src/main/features/permissions');
+    const gate = await import('../../../src/main/model/core-agent/bash-permissions');
+    const transport = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(transport, 'downloadBinaryWithProxyPolicy')
+      .mockResolvedValue({ status: 200, body: Buffer.from('{"version":"1.2.3"}') });
+    const pending = vi.fn();
+    let decision: 'deny' | 'allow_once' | 'allow_run' | undefined = 'deny';
+    gate._setBroadcastForTest((channel, payload) => {
+      if (channel !== 'bash:permission') return;
+      const info = payload as import('../../../src/main/model/core-agent/bash-permissions').BashPermissionInfo;
+      pending(info);
+      if (decision) gate.respond(info.request_id, decision);
+    });
+    try {
+      const { buildRunner } = await loadRunner();
+      const built = await buildRunner({ sessionId: 'gconv-public-metadata', userId: uid, cid: 'public-metadata' });
+      const fetchTool = (built.runner as unknown as { tools: Map<string, import('#core-agent').AgentTool> }).tools.get('web_fetch')!;
+      const url = 'https://registry.npmjs.org/react/latest';
+      const differentUrl = 'https://api.github.com/repos/example/project/git/ref/heads/release';
+      // Fresh tool state avoids conflating a cached response with an active approval.
+      const fetchMetadata = (target: string) => fetchTool.execute({ url: target }, { state: {} });
+      permissions.setLocalExecMode('workspace_approval');
+      const denied = await fetchMetadata(url);
+      expect(denied.content).toContain('E_WEB_FETCH_PERMISSION_DENIED');
+      expect(pending).toHaveBeenCalledWith(expect.objectContaining({
+        subject: url, can_allow_run: true, reasons: ['network_egress'],
+      }));
+      expect(download).not.toHaveBeenCalled();
+
+      decision = 'allow_once';
+      await expect(fetchMetadata(url)).resolves.toMatchObject({ webSourceUrl: url });
+      expect(pending).toHaveBeenCalledTimes(2);
+      expect(download).toHaveBeenCalledTimes(1);
+
+      decision = 'allow_run';
+      await expect(fetchMetadata(url)).resolves.toMatchObject({ webSourceUrl: url });
+      expect(pending).toHaveBeenCalledTimes(3);
+      await expect(fetchMetadata(url)).resolves.toMatchObject({ webSourceUrl: url });
+      expect(pending).toHaveBeenCalledTimes(3);
+      expect(download.mock.calls.map(([target]) => target)).toEqual([url, url, url]);
+
+      decision = undefined;
+      const waiting = fetchMetadata(differentUrl);
+      await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(4));
+      const interrupted = pending.mock.lastCall?.[0];
+      expect(interrupted).toMatchObject({ subject: differentUrl });
+      expect(download).toHaveBeenCalledTimes(3);
+      gate.cancelForCid('public-metadata');
+      expect(gate.respond(interrupted.request_id, 'allow_run')).toBe(false);
+      expect((await waiting).content).toContain('E_WEB_FETCH_PERMISSION_DENIED');
+      expect(download).toHaveBeenCalledTimes(3);
+
+      decision = 'deny';
+      expect((await fetchMetadata(url)).content).toContain('E_WEB_FETCH_PERMISSION_DENIED');
+      expect(pending).toHaveBeenCalledTimes(5);
+      expect(download).toHaveBeenCalledTimes(3);
+
+      for (const mode of ['all_files_approval', 'all_files_auto'] as const) {
+        permissions.setLocalExecMode(mode);
+        await expect(fetchMetadata(differentUrl)).resolves.toMatchObject({ webSourceUrl: differentUrl });
+      }
+      expect(pending).toHaveBeenCalledTimes(5);
+      expect(download.mock.calls.map(([target]) => target)).toEqual([url, url, url, differentUrl, differentUrl]);
+    } finally {
+      gate._setBroadcastForTest(null);
+      gate._resetForTest();
+      download.mockRestore();
+    }
   });
 
   it('exposes citation verification on the real runner surface only to its four web owners', async () => {
@@ -2440,6 +2650,10 @@ describe('runner › scoped tool loading', () => {
     expect(toolNames).toContain('bash');
     expect(toolNames).toContain('tool_load');
     expect(toolNames).toContain('run_program');
+    expect(commander.toolDefs.find(tool => tool.name === 'read_files')?.description).toMatch(/\[run_program\]$/);
+    expect(commander.toolDefs.find(tool => tool.name === 'web_search')?.description).toMatch(/\[run_program: conditional\]$/);
+    expect(commander.toolDefs.find(tool => tool.name === 'tool_load')?.description).not.toContain('[run_program]');
+    expect(commander.toolDefs.find(tool => tool.name === 'run_program')?.description).toContain('[run_program: conditional]');
     expect(toolNames).not.toContain('manage_execution_plan');
     expect(toolNames).not.toContain('marketplace_search');
     expect(toolNames).toEqual(
@@ -2495,6 +2709,7 @@ describe('runner › scoped tool loading', () => {
     expect(appLoadedNames).toContain('app_health');
     expect(appLoadedNames).toContain('skill_search');
     expect(appLoadedNames).not.toContain('marketplace_search');
+    expect(commander.runner.getActiveToolDefinitions().find(tool => tool.name === 'app_health')?.description).toMatch(/\[run_program\]$/);
     expect(commander.resolvedSystemPrompt).toBe(initialPrompt);
   });
 
@@ -3169,11 +3384,13 @@ describe('runner › scoped tool loading', () => {
     const initialProgramDefinition = programDefinition();
 
     expect(initialProgramDefinition.description)
-      .toContain('tools.<exact_snake_case_name>(direct args)');
+      .toContain('tools.<name>(args)');
     expect(initialProgramDefinition.description)
       .toContain('tool_load reveals schemas, not permission');
     expect(initialProgramDefinition.description)
-      .toContain('child policy/concurrency apply');
+      .toContain('[run_program: conditional] needs per-call authorization; unmarked direct-only');
+    expect(programDefinition().inputSchema.properties?.code?.description)
+      .toContain('tools.<exact_snake_case_name>(direct args)');
     expect(programDefinition().inputSchema.properties?.code?.description)
       .toContain('text(value) or json(value)');
     expect(programDefinition().inputSchema.properties?.code?.description)
@@ -3244,7 +3461,7 @@ describe('runner › scoped tool loading', () => {
     expect(runner.getActiveToolDefinitions().map((tool) => tool.name)).toContain('write_file');
   });
 
-  it.each(['scoped', 'legacy'] as const)('exposes apply_patch and runs saved legacy edits in %s mode', async (mode) => {
+  it.each(['scoped', 'legacy'] as const)('exposes only apply_patch while keeping saved legacy scripts compatible in %s mode', async (mode) => {
     process.env.ORKAS_TOOL_LOADING_MODE = mode;
     const uid = 'runner-single-editor';
     await configureUser(uid);
@@ -3277,6 +3494,9 @@ describe('runner › scoped tool loading', () => {
     expect(runner.getActiveToolDefinitions().map((tool: { name: string }) => tool.name))
       .not.toContain('edit_file');
     expect(built.resolvedSystemPrompt).not.toMatch(/`edit_file` —/);
+    expect(JSON.stringify(runner.getActiveToolDefinitions())).not.toContain('edit_file');
+    expect(built.turnEphemeral).not.toContain('edit_file');
+    expect(runner.isToolActive('edit_file')).toBe(false);
     const result = await runner.tools.get('run_program').execute({ path: 'existing-program.js' }, ctx);
     expect(result.isError, result.content).toBeFalsy();
     expect(result.content).toMatch(/edited="2".*revision="file_rev_/);
@@ -3876,6 +4096,10 @@ describe('runner › conversation-history scope exposure', () => {
         to: ['commander'],
         text: '这个问题之前已经回答过',
       },
+      {
+        id: 'expected-delivery', from: 'agent-a', task_id: 'draft-task',
+        text: 'Exact draft text for the planned merge.',
+      },
     ];
     const historyDir = path.join(tmpDir, uid, 'cloud', 'chats');
     fs.mkdirSync(historyDir, { recursive: true });
@@ -3900,6 +4124,7 @@ describe('runner › conversation-history scope exposure', () => {
       userId: uid,
       cid,
       historyBoundaryMessageId: boundaryMessageId,
+      predecessorHistoryRecords: [{ messageId: 'expected-delivery', taskId: 'draft-task', actorId: 'agent-a' }],
       userMessage: '这个问题之前已经回答过',
     });
     const chatHistoryDefinition = built.toolDefs.find((tool) => tool.name === 'chat_history');
@@ -3908,6 +4133,11 @@ describe('runner › conversation-history scope exposure', () => {
     expect(chatHistory).toBeTruthy();
     expect((chatHistoryDefinition?.inputSchema as any).properties.scope.enum)
       .toEqual(['current', 'all']);
+    const predecessor = await chatHistory.execute({
+      action: 'read', scope: 'current', read: { record_id: 'expected-delivery' },
+    }, { state: {} } as any);
+    expect(predecessor.isError).toBeFalsy();
+    expect(predecessor.content).toContain('Exact draft text for the planned merge.');
 
     const records = await import('../../../src/main/features/chat-history-records');
     const historyIndex = vi.spyOn(records, 'historyMessageIndex');
@@ -3942,6 +4172,7 @@ describe('runner › conversation-history scope exposure', () => {
     expect(pages.slice(0, 3).join('\n')).not.toContain(decision);
     expect(pages[3]).toContain(decision);
     expect(pages.join('\n')).not.toContain('这个问题之前已经回答过');
+    expect(pages.join('\n')).not.toContain('expected-delivery');
   });
 });
 

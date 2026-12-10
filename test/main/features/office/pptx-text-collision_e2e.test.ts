@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { ELECTRON_MACOS_TASK_POLICY_WARNING_RE } from '../../../../scripts/model-eval-log-policy.mjs';
+import { checkNativeStderr } from '../../../fixtures/native-chromium-stderr';
 
 const require = createRequire(import.meta.url);
 
@@ -19,14 +19,7 @@ describe('rendered PPT text collision evidence', () => {
       const logs = await promisify(execFile)(require('electron'), [
         path.resolve('test/fixtures/office/text-collision-render.cjs'), process.cwd(), output,
       ], { env, timeout: 30_000, maxBuffer: 256 * 1024 });
-      const stderr = logs.stderr.split(/\r?\n/).filter(line => line.trim());
-      const isKnownHostWarning = (line: string) => process.platform === 'darwin'
-        && ELECTRON_MACOS_TASK_POLICY_WARNING_RE.test(line);
-      // Preserve native diagnostics and their owning case. The shared policy
-      // recognizes only these exact macOS task-policy warnings; unknown
-      // stderr still fails this real rendered-geometry scenario.
-      for (const line of stderr.filter(isKnownHostWarning)) console.warn('[native-host-warning]', line);
-      expect(stderr.filter(line => !isKnownHostWarning(line))).toEqual([]);
+      await checkNativeStderr(logs.stderr);
       expect(logs.stdout.trim()).toBe('');
       const results = JSON.parse(fs.readFileSync(output, 'utf8'));
       expect(results.collision).toMatchObject({ status: 'checked', assessed_text_elements: 2,
@@ -49,6 +42,14 @@ describe('rendered PPT text collision evidence', () => {
       expect(results.decorative.warnings[0].severity).toBe('warning');
       expect(results.decorative.limitations.join(' ')).toContain('intentional overlap is not inferred');
       expect(results.unsupported).toMatchObject({ status: 'not_assessed', warnings: [], skipped: { unsupported_text_container: 1 } });
+      expect(results.clippedTable.table_visibility).toMatchObject({ status: 'checked', assessed_tables: 1,
+        warnings: expect.arrayContaining([
+          expect.objectContaining({ type: 'table_outside_slide', path: '/slide[1]/table[@id=9]', clipped_rows: 2 }),
+          expect.objectContaining({ type: 'table_cell_low_contrast', path: '/slide[1]/table[@id=9]/row[1]/cell[1]' }),
+        ]) });
+      expect(results.visibleTable.table_visibility).toMatchObject({ status: 'checked', assessed_tables: 1, warnings: [] });
+      expect(results.partiallyAssessedTable.table_visibility).toMatchObject({ status: 'partial', warnings: [] });
+      expect(results.collision.table_visibility).toBeUndefined();
       expect(results.budget.status).toBe('partial');
       expect(results.budget.skipped.collection_budget).toBeGreaterThan(0);
       expect(JSON.stringify(results.budget).length).toBeLessThan(12000);

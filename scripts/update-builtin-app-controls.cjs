@@ -6,6 +6,13 @@ const fs=require('node:fs'),path=require('node:path');
 const root=path.resolve(__dirname,'..');
 function section(source,start,end){const a=source.indexOf(start),b=source.indexOf(end,a);if(a<0||b<=a||b-a>100000)throw Error('Shared control source boundary missing');return source.slice(a,b);}
 function rule(source,start){const a=source.indexOf('\n'+start),b=source.indexOf('}',a);if(a<0||b<=a||b-a>2000||source.slice(a,b).includes('@'))throw Error('Shared control rule missing');return source.slice(a,b+1)+'\n';}
+function sharedInputRules(source) {
+ const rules = source.match(/^\.form-input(?::focus)? \{[^{}]*\}/gm) || [];
+ if (rules.length !== 2 || rules[0].split(' {')[0] === rules[1].split(' {')[0]) {
+  throw Error('Expected the shared input and focus rules');
+ }
+ return '\n' + rules.join('\n') + '\n';
+}
 function generatedFiles(){
  const utils=fs.readFileSync(path.join(root,'src/renderer/modules/utils.js'),'utf8');
  const placement=fs.readFileSync(path.join(root,'src/renderer/modules/dropdown-placement.js'),'utf8').split("if (typeof module !== 'undefined'")[0];
@@ -14,7 +21,7 @@ function generatedFiles(){
  const css=section(fs.readFileSync(path.join(root,'src/renderer/style.css'),'utf8'),'/* ── Custom dropdown (AiSelect)','/* Opt-in calendar multi-selection');
  const desktop=fs.readFileSync(path.join(root,'src/renderer/style.css'),'utf8');
  const radii=['sm','lg'].map(size=>{const match=desktop.match(new RegExp('--radius-'+size+':[^;]+;'));if(!match)throw Error('Shared radius token missing');return match[0];}).join('');
- const sharedCss=[['.chat-attach-btn {','\n.chat-composer-divider {'],['.modal {','\n.form-row {'],['.form-row {','.form-row input[type="text"],'],['.form-input {','.custom-max-tokens-input {'],['.modal-actions {','\n.ui-dialog-choices {'],['.btn {','.btn-sm {'],['.context-menu {','.context-menu-avatar {']].map(([start,end])=>section(desktop,'\n'+start,end)).join('\n')+rule(desktop,'.context-menu-item:hover,')+rule(desktop,'.context-menu-item:focus-visible {');
+ const sharedCss=[['.chat-attach-btn {','\n.chat-composer-divider {'],['.modal {','\n.form-row {'],['.form-row {','.form-row input[type="text"],'],['.modal-actions {','\n.ui-dialog-choices {'],['.btn {','.btn-sm {'],['.context-menu {','.context-menu-avatar {']].map(([start,end])=>section(desktop,'\n'+start,end)).join('\n')+sharedInputRules(desktop)+rule(desktop,'.context-menu-item:hover,')+rule(desktop,'.context-menu-item:focus-visible {');
  const preface='/* Generated from desktop AiSelect; run node scripts/update-builtin-app-controls.cjs. */\n';
  const js=preface+"(function(){'use strict';\nconst t=key=>window.ContentLocales[document.documentElement.lang][{placeholder:'operation',empty:'noMatches',multiple:'selected'}[key.split('.')[1]]]||'';\n"+escape+placement+select+'\nwindow.ContentControls=Object.freeze({mount:_aiSelectMount});\n})();\n';
  const folder=path.join(root,'resources/builtin/apps/builtin-content-workbench');

@@ -38,6 +38,7 @@
 
   const FILE_SHEET = '<path d="M4 3h10l6 6v12H4z"></path><path d="M14 3v6h6"></path>';
   const FILE_TEXT_LINES = '<path d="M8 11h8M8 14h8M8 17h5"></path>';
+  const TODO_STATUS_CIRCLE = '<circle cx="12" cy="12" r="10.875" stroke-width="2.25"></circle>';
 
   const UI_ICONS = {
     search: '<circle cx="11" cy="11" r="7"></circle><path d="m21 21-4.3-4.3"></path>',
@@ -63,13 +64,17 @@
     undo: '<path d="M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 0 10h-4"></path>',
     redo: '<path d="M15 14l5-5-5-5 M20 9H9a5 5 0 0 0 0 10h4"></path>',
     'message-square': '<path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"></path>',
+    'message-circle': '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"></path>',
+    target: '<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="5"></circle><circle cx="12" cy="12" r="1"></circle>',
     'message-circle-more': '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"></path><circle cx="8" cy="12" r="1" fill="currentColor" stroke="none"></circle><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"></circle><circle cx="16" cy="12" r="1" fill="currentColor" stroke="none"></circle>',
+    'at-sign': '<circle cx="12" cy="12" r="3.5"></circle><path d="M15.5 8.5v4.9a2.6 2.6 0 0 0 5.2 0V12a8.7 8.7 0 1 0-3.4 6.9"></path>',
     users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path>',
     user: '<circle cx="12" cy="7" r="4"></circle><path d="M4 21v-2a8 8 0 0 1 16 0v2"></path>',
     monitor: '<rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M12 17v4M8 21h8"></path>',
     bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path><path d="M10 21h4"></path>',
     sparkles: '<path d="M12 3l1.4 3.6L17 8l-3.6 1.4L12 13l-1.4-3.6L7 8l3.6-1.4z"></path><path d="M19 13l.9 2.1L22 16l-2.1.9L19 19l-.9-2.1L16 16l2.1-.9z"></path><path d="M5 14l.8 1.7L7.5 16.5l-1.7.8L5 19l-.8-1.7-1.7-.8 1.7-.8z"></path>',
     plug: '<path d="M12 22v-5"></path><path d="M9 8V2"></path><path d="M15 8V2"></path><path d="M6 8h12v4a6 6 0 0 1-12 0z"></path>',
+    connection: '<path d="M12 8v4m-6.5 4v-4h13v4"></path><rect x="9.5" y="3" width="5" height="5" rx="1"></rect><rect x="3" y="16" width="5" height="5" rx="1"></rect><rect x="16" y="16" width="5" height="5" rx="1"></rect>',
     'book-open': '<path d="M12 7v14"></path><path d="M3 5.5A3.5 3.5 0 0 1 6.5 2H12v19H6.5A3.5 3.5 0 0 1 3 17.5z"></path><path d="M21 5.5A3.5 3.5 0 0 0 17.5 2H12v19h5.5a3.5 3.5 0 0 0 3.5-3.5z"></path>',
     palette: '<path d="M12 22a10 10 0 1 1 10-10 5 5 0 0 1-5 5h-2.4a1.6 1.6 0 0 0-1.3 2.5l.3.4A1.4 1.4 0 0 1 12 22z"></path><circle cx="7.5" cy="10" r="1" fill="currentColor" stroke="none"></circle><circle cx="10" cy="6.8" r="1" fill="currentColor" stroke="none"></circle><circle cx="14" cy="6.8" r="1" fill="currentColor" stroke="none"></circle><circle cx="16.5" cy="10" r="1" fill="currentColor" stroke="none"></circle>',
     download: '<path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M4 15v5h16v-5"></path>',
@@ -92,6 +97,7 @@
     'grip-vertical': '<g fill="currentColor" stroke="none"><circle cx="9" cy="5" r="1.5"></circle><circle cx="15" cy="5" r="1.5"></circle><circle cx="9" cy="12" r="1.5"></circle><circle cx="15" cy="12" r="1.5"></circle><circle cx="9" cy="19" r="1.5"></circle><circle cx="15" cy="19" r="1.5"></circle></g>',
     'chevron-right': '<path d="m9 6 6 6-6 6"></path>',
     'chevron-left': '<path d="m15 6-6 6 6 6"></path>',
+    'log-in': '<path d="m14 8-4 4 4 4m-4-4h11M11 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6"></path>',
     'log-out': '<path d="M10 17l5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"></path>',
     plus: '<path d="M12 5v14M5 12h14"></path>',
     minus: '<path d="M5 12h14"></path>',
@@ -116,7 +122,13 @@
     'play-triangle': '<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"></path>',
     check: '<path d="M5 12l4 4L19 6"></path>',
     'check-circle': '<circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.6 2.6L16.5 9"></path>',
+    // Pending: the status ring in eight dashes, centered at 12, 3, 6 and 9 o'clock.
+    'todo-pending': '<circle cx="12" cy="12" r="10.875" stroke-width="2.25" stroke-dasharray="4.9 3.64" stroke-dashoffset="2.45"></circle>',
+    // In progress: the solid status ring with its right half filled.
+    'todo-progress': TODO_STATUS_CIRCLE + '<path d="M12 6.1A5.9 5.9 0 0 1 12 17.9Z" fill="currentColor" stroke="none"></path>',
+    'todo-review': TODO_STATUS_CIRCLE + '<path d="M7.5 9.6h9M7.5 14.4h6.3" stroke-width="2.25"></path>',
     'x-circle': '<circle cx="12" cy="12" r="9"></circle><path d="M9 9l6 6M15 9l-6 6"></path>',
+    'plus-circle': '<circle cx="12" cy="12" r="9"></circle><path d="M12 8v8M8 12h8"></path>',
     'skip-forward': '<path d="M5 7l6 5-6 5z"></path><path d="M13 7l6 5-6 5z"></path><path d="M21 6v12"></path>',
     'document-pencil': FILE_SHEET + '<path d="M8 18l1-3 6-6 2 2-6 6-3 1z"></path>',
     'edit-pencil': '<path d="M4 20h4.2L19.1 9.1a2.2 2.2 0 0 0 0-3.1L18 4.9a2.2 2.2 0 0 0-3.1 0L4 15.8V20z"></path><path d="M13.7 6.1l4.2 4.2"></path><path d="M4 20l4.2-1.1"></path>',

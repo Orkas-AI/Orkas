@@ -25,8 +25,9 @@ function memoryContext() {
 describe('public memory failure boundaries', () => {
   it('normalizes unknown targets and classifies raw failures with stable codes', () => {
     const context = memoryContext();
-    expect(vm.runInContext("_memTarget('private-value')", context)).toBe('shared');
+    expect(vm.runInContext("_memTarget('private-value')", context)).toBe('user');
     expect(vm.runInContext("_memTarget('user')", context)).toBe('user');
+    expect(vm.runInContext("_memTarget('shared')", context)).toBe('user');
     expect(vm.runInContext("_memFailureDetails({ error: 'blocked: /private/user text' }).error_code", context))
       .toBe('memory_content_blocked');
     expect(vm.runInContext("_memFailureDetails({ error: '/private/user/path' }).error_code", context))

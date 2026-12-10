@@ -5,12 +5,8 @@
 
 const _projectGoalLog = createLogger('project-goal');
 
-let _projectGoalState = { pid: '', account: '', loaded: false, shared: false, goal: null };
-let _projectGoalEnabled;
+let _projectGoalState = { pid: '', account: '', loaded: false, loading: false, goal: null };
 let _projectGoalLoadSeq = 0;
-// Until the user picks a Context tab in this run, opening a project selects
-// Goal when it has a goal, otherwise Rules as before.
-let _projectGoalTabChosen = false;
 let _projectGoalFeedbackTimer = 0;
 let _projectGoalEditorRelease = null;
 let _projectGoalEditorEpoch = 0;
@@ -26,44 +22,33 @@ function _projectGoalAccount() {
 }
 
 function _projectGoalCurrent(pid) {
-  return _projectGoalEnabled === true && pid === _projectDetailPid && _projectGoalState.pid === pid
+  return !!pid && pid === _projectDetailPid && _projectGoalState.pid === pid
     && _projectGoalState.account === _projectGoalAccount();
 }
 
-/** Read the open project's goal. `chooseTab` is set by a navigation load,
- *  never by a background refresh. */
-async function loadProjectGoal(pid, { chooseTab = false } = {}) {
-  if (_projectGoalEnabled === false || !pid || !window.orkas) return;
+async function loadProjectGoal(pid) {
+  if (!pid || !window.orkas) return;
   const account = _projectGoalAccount();
   const seq = ++_projectGoalLoadSeq;
   // Another project's goal must never show while this one loads.
-  if (_projectGoalState.pid !== pid || _projectGoalState.account !== account) {
-    _projectGoalState = { pid, account, loaded: false, shared: false, goal: null };
+  if (!_projectGoalCurrent(pid) || !_projectGoalState.loaded) {
+    _projectGoalState = { pid, account, loaded: false, loading: true, goal: null };
     renderProjectGoal();
   }
   const goalRes = await window.orkas.invoke('projects.goal.get', { projectId: pid })
     .catch((err) => ({ ok: false, error: err?.message || String(err) }));
   if (seq !== _projectGoalLoadSeq || pid !== _projectDetailPid || account !== _projectGoalAccount()) return;
-  if (goalRes?.ok) _projectGoalEnabled = goalRes.enabled !== false;
-  else _projectGoalLog.warn('project goal load failed');
-  const loaded = !!goalRes?.ok && _projectGoalEnabled;
+  const loaded = !!goalRes?.ok;
+  if (!loaded) _projectGoalLog.warn('project goal load failed');
   _projectGoalState = {
     pid,
     account,
     loaded,
-    shared: !!goalRes?.shared,
+    loading: false,
     goal: loaded ? (goalRes.goal || null) : null,
   };
-  if (chooseTab && !_projectGoalTabChosen) {
-    _projectSideActiveTabs.context = !_projectGoalState.shared && _projectGoalState.goal ? 'goal' : 'instructions';
-  }
   renderProjectGoal();
   if (typeof _syncProjectSideTabState === 'function') _syncProjectSideTabState('context');
-}
-
-/** The project page calls this when the user picks a Context tab themselves. */
-function projectGoalNoteTabChoice() {
-  _projectGoalTabChosen = true;
 }
 
 function renderProjectGoal() {
@@ -73,6 +58,7 @@ function renderProjectGoal() {
   const body = document.getElementById('project-goal-body');
   const text = document.getElementById('project-goal-text');
   const criteria = document.getElementById('project-goal-criteria');
+  const loading = document.getElementById('project-goal-loading');
   const empty = document.getElementById('project-goal-empty');
   const setup = document.getElementById('project-goal-setup-btn');
   const edit = document.getElementById('project-goal-edit-btn');
@@ -80,8 +66,9 @@ function renderProjectGoal() {
   if (!tab) return;
   const state = _projectGoalState;
   const current = _projectGoalCurrent(_projectDetailPid);
-  tab.hidden = !current || state.shared;
+  tab.hidden = !current || (!state.loaded && !state.loading);
   if (tab.hidden && _projectSideActiveTabs.context === 'goal') _projectSideActiveTabs.context = 'instructions';
+  if (loading) loading.hidden = !current || !state.loading;
   const goal = current ? state.goal : null;
   if (head) head.hidden = !goal;
   if (status) {
@@ -115,17 +102,18 @@ function _setProjectGoalFeedback(message) {
 /** Save through the goal store; reports success to the caller. */
 async function _saveProjectGoal(patch, successMessage, owner = { pid: _projectDetailPid, account: _projectGoalAccount() }) {
   const pid = _projectDetailPid;
-  if (!_projectGoalEnabled || !pid || _projectGoalSaving) return false;
+  if (!pid || _projectGoalSaving) return false;
   const account = _projectGoalAccount();
   if (!owner || owner.pid !== pid || owner.account !== account || currentView !== 'project') {
     if (typeof uiAlert === 'function') uiAlert(t('project.goal.save_failed'));
     return false;
   }
+  if (!_projectGoalCurrent(pid) || !_projectGoalState.loaded) return false;
   _projectGoalSaving = true;
   renderProjectGoal();
   try {
     const res = await window.orkas.invoke('projects.goal.set', { projectId: pid, ...patch });
-    if (!res?.ok || res.enabled === false) throw new Error(res?.error || 'goal_save_failed');
+    if (!res?.ok) throw new Error(res?.error || 'goal_save_failed');
     if (pid === _projectDetailPid && account === _projectGoalAccount() && _projectGoalState.pid === pid) {
       _projectGoalState.goal = res.goal || null;
       if (successMessage) _setProjectGoalFeedback(successMessage);
@@ -171,8 +159,8 @@ function _projectGoalCriterionRowHtml(value) {
   return '<div class="project-goal-criterion">'
     + `<input type="text" class="project-goal-criterion-input" maxlength="${_PROJECT_GOAL_CRITERION_MAX}"`
     + ` placeholder="${escapeHtml(t('project.goal.criteria_placeholder'))}" value="${escapeHtml(value || '')}" />`
-    + `<button type="button" class="project-side-icon-btn project-goal-criterion-remove"`
-    + ` title="${escapeHtml(t('project.goal.criteria_remove'))}" aria-label="${escapeHtml(t('project.goal.criteria_remove'))}">${removeIcon}</button>`
+    + `<button data-action-tooltip type="button" class="project-side-icon-btn project-goal-criterion-remove"`
+    + ` aria-label="${escapeHtml(t('project.goal.criteria_remove'))}">${removeIcon}</button>`
     + '</div>';
 }
 
@@ -213,7 +201,7 @@ function openProjectGoalEditor() {
   const overlay = document.getElementById('project-goal-modal');
   const input = document.getElementById('project-goal-input');
   const editor = document.getElementById('project-goal-criteria-editor');
-  if (!overlay || !input || !editor || !_projectGoalCurrent(_projectDetailPid) || !_projectGoalState.loaded || _projectGoalState.shared) return;
+  if (!overlay || !input || !editor || !_projectGoalCurrent(_projectDetailPid) || !_projectGoalState.loaded) return;
   _projectGoalEditorOwner = { pid: _projectGoalState.pid, account: _projectGoalState.account };
   _projectGoalEditorEpoch++;
   const goal = _projectGoalState.goal;

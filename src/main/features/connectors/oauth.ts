@@ -479,6 +479,7 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
       scope?: string;
       account_label?: string;
       picked_file_ids?: string;
+      zoho_context?: OAuthGrant['zoho_context'];
     };
     // A cancelled or superseded exchange must not settle the replacement flow.
     if (_pending !== pending) return;
@@ -511,6 +512,7 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
       ...(body.server_managed ? { server_managed: true } : {}),
       ...(body.grant_id ? { server_grant_id: body.grant_id } : {}),
       ...(body.account_label ? { account_label: body.account_label } : {}),
+      ...(body.zoho_context ? { zoho_context: body.zoho_context } : {}),
     };
     _pending = null;
     clearTimeout(pending.timer);
@@ -659,6 +661,7 @@ async function refreshServerManaged(
     token_type?: string;
     scope?: string;
     account_label?: string;
+    zoho_context?: OAuthGrant['zoho_context'];
   };
   if (body.code !== 0) throw _refreshErrorFromBody(body, 'invalid server-managed refresh response');
   if (!body.access_token || !body.grant_id) throw new Error('invalid server-managed refresh response');
@@ -671,6 +674,7 @@ async function refreshServerManaged(
     expires_at,
     scopes: body.scope ? body.scope.split(/[\s,]+/).filter(Boolean) : grant.scopes,
     token_type: body.token_type || grant.token_type || 'Bearer',
+    ...(body.zoho_context ? { zoho_context: body.zoho_context } : {}),
     ...(body.account_label || grant.account_label ? { account_label: body.account_label || grant.account_label } : {}),
   };
 }

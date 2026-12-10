@@ -34,6 +34,9 @@ import {
   complementIntervals,
   fillerSpansFromWords,
   normalizeTranscriptWords,
+  packTranscriptPhrases,
+  joinTokens,
+  PHRASE_MIN_PAUSE_SEC,
   buildKeepFilterComplex,
   parseSceneChanges,
   parseQualityFrames,
@@ -50,6 +53,7 @@ import {
   type DecisionEvidence,
   type QualityReport,
   type QualityThresholds,
+  type Word,
 } from './video_decide';
 
 /** A finite, in-range number or undefined. */
@@ -89,7 +93,7 @@ const MIN_TRIM_OUTPUT_SEC = 0.1;
 const RUN_PROGRESS_HEARTBEAT_MS = 15_000;
 const RUN_PROGRESS_MIN_EMIT_MS = 2_000;
 
-export type EditOp = 'probe' | 'trim' | 'concat' | 'burnsubs' | 'overlay' | 'extract_frame' | 'loudness' | 'normalize_loudness' | 'mix' | 'trim_silence' | 'remove_fillers' | 'reframe';
+export type EditOp = 'probe' | 'trim' | 'concat' | 'burnsubs' | 'captions' | 'overlay' | 'extract_frame' | 'loudness' | 'normalize_loudness' | 'mix' | 'trim_silence' | 'remove_fillers' | 'reframe';
 
 /** How `reframe` fits a source onto a canvas of another aspect ratio:
  *  `pad` keeps every pixel on solid bars, `blur` fills the bars with a blurred
@@ -196,6 +200,12 @@ export interface EditParams {
   duration?: number;
   /** burnsubs: subtitle file (.srt/.ass). */
   subtitlesAbsPath?: string;
+  /** captions: misheard text and what was said, applied to the transcript before it is captioned. */
+  fixes?: Record<string, string>;
+  /** captions: words or numbers shown highlighted wherever they are heard. */
+  emphasis?: string[];
+  /** captions: the words that bring each heading in and the heading, shown at the top from then on. */
+  headings?: Record<string, string>;
   /** burnsubs: a band of the picture, as fractions of its height from the top, to cover with
    *  an opaque bar before the captions go on it: captions already burned into the source. */
   cover?: { top: number; bottom: number };
@@ -239,7 +249,9 @@ export type EditResult =
   | { ok: true; op: EditOp; path?: string; bytes?: number; probe?: unknown; loudness?: LoudnessResult; coverage?: CoverageReport; decision?: DecisionEvidence; reframe?: ReframeReport;
       caption_cues?: Array<{ start_sec: number; end_sec: number; text: string }>;
       /** trim: the picture's measured length, and why it is shorter than asked when it is. */
-      duration_sec?: number; warning?: string }
+      duration_sec?: number; warning?: string;
+      /** captions: how many captions and headings were written, and the asked-for words the transcript never has. */
+      captions?: number; headings?: number; unmatched_emphasis?: string[]; unmatched_fixes?: string[]; unmatched_headings?: string[] }
   | { ok: false; errorCode: string; message: string; dub_fit_issues?: DubFitIssue[] };
 
 /** Platform-standard canvases for the aspect ratios people post at. A known
@@ -1022,6 +1034,355 @@ export function wrapCaptionText(text: string, maxEm: number): string {
   return lines.join('');
 }
 
+/** A caption line reads this wide at most even where the frame fits more: Netflix's limit is 16
+ *  characters a line for Simplified Chinese and 42 for English (three fifths of an em each). */
+const CAPTION_READ_EM_WIDE = 16;
+const CAPTION_READ_EM_NARROW = 25;
+/** A pause up to this long keeps a caption up until the next one starts. */
+const CAPTION_HOLD_GAP_SEC = 0.5;
+/** Past a longer pause, a caption stays this long after its last word. */
+const CAPTION_TAIL_SEC = 0.2;
+/** A caption shorter than this joins its neighbour in the same phrase when both fit one line. */
+const CAPTION_MIN_SEC = 0.7;
+/** The shortest a caption is shown. */
+const CAPTION_FLOOR_SEC = 0.3;
+/** A transcript ending this far past the video's end belongs to another file. */
+const CAPTION_TRANSCRIPT_SLACK_SEC = 0.5;
+export const CAPTION_EMPHASIS_COLOR = '#FFD23F';
+
+export type CaptionCue = { startSec: number; endSec: number; text: string };
+
+/** Mostly Chinese, Japanese or Korean text, which is set without spaces. Pure. */
+export function wideScript(words: readonly Word[]): boolean {
+  const letters = words.map((w) => w.text).join('').replace(/[\s\p{P}\p{S}\d]/gu, '');
+  if (!letters) return false;
+  return [...letters].filter((ch) => WIDE_CHAR.test(ch)).length * 2 > [...letters].length;
+}
+
+/** How wide one caption line may be on a frame, in em: what fits at burnsubs' size there, and
+ *  no more than a line reads. Pure. */
+export function captionCueEm(displaySize: { width: number; height: number }, wide: boolean): number {
+  const frame = captionLineEm(displaySize, isVerticalFrame(displaySize) ? VERTICAL_CAPTION_FONT_SIZE : DEFAULT_CAPTION_FONT_SIZE);
+  return Math.min(frame, wide ? CAPTION_READ_EM_WIDE : CAPTION_READ_EM_NARROW);
+}
+
+/** Text that would turn into subtitle markup is dropped from what was heard. */
+const sanitizeHeard = (text: string) => text.replace(/[<>{}\\]/g, '');
+
+/** Corrections applied to the words in order, across word boundaries; a corrected stretch keeps
+ *  the time of the words it replaces. Returns the words and the corrections never found. Pure. */
+export function applyCaptionFixes(words: readonly Word[], fixes: Record<string, string>): { words: Word[]; unmatched: string[] } {
+  let out = words.map((w) => ({ text: w.text, startSec: w.startSec, endSec: w.endSec }));
+  const unmatched: string[] = [];
+  for (const [from, to] of Object.entries(fixes)) {
+    if (!from) continue;
+    let found = false;
+    let searchFrom = 0;
+    for (;;) {
+      let text = '';
+      const starts: number[] = [];
+      for (const w of out) { text = joinTokens(text, w.text); starts.push(text.length - w.text.length); }
+      const at = text.indexOf(from, searchFrom);
+      if (at < 0) break;
+      found = true;
+      const end = at + from.length;
+      let first = 0;
+      while (first + 1 < out.length && starts[first + 1] <= at) first += 1;
+      if (at >= starts[first] + out[first].text.length) first += 1;
+      let last = first;
+      while (last + 1 < out.length && starts[last + 1] < end) last += 1;
+      const prefix = out[first].text.slice(0, Math.max(0, at - starts[first]));
+      const suffix = out[last].text.slice(Math.max(0, end - starts[last]));
+      const merged = { text: `${prefix}${to}${suffix}`, startSec: out[first].startSec, endSec: out[last].endSec };
+      out = [...out.slice(0, first), ...(merged.text.trim() ? [merged] : []), ...out.slice(last + 1)];
+      searchFrom = starts[first] + prefix.length + to.length;
+    }
+    if (!found) unmatched.push(from);
+  }
+  return { words: out, unmatched };
+}
+
+const CAPTION_BREAK_PUNCT = /[，,。.、；;：:！!？?…]$/u;
+
+/** A phrase's words in pieces no wider than `maxEm`, in even parts, each break after punctuation
+ *  or a pause when one is near its place. Chinese, Japanese and Korean, set without spaces, break
+ *  after the last punctuation that fits whenever there is one: an even break fell inside a word
+ *  (2026-12-07: 打折工 / 具). Pure. */
+function splitCaptionPhrase(words: readonly Word[], maxEm: number, wide = false): Word[][] {
+  const widths = words.map((w, i) => captionEm(i ? joinTokens(words[i - 1].text, w.text).slice(words[i - 1].text.length) : w.text));
+  let remaining = widths.reduce((sum, width) => sum + width, 0);
+  const pieces: Word[][] = [];
+  let start = 0;
+  while (remaining > maxEm && start < words.length - 1) {
+    const target = remaining / Math.ceil(remaining / maxEm);
+    let width = 0;
+    let best = -1;
+    let bestScore = Infinity;
+    let lastFit = start;
+    let lastPunctuation = -1;
+    for (let i = start; i + 1 < words.length; i++) {
+      width += i === start ? captionEm(words[i].text) : widths[i];
+      if (width > maxEm && i > start) break;
+      lastFit = i;
+      const punctuation = CAPTION_BREAK_PUNCT.test(words[i].text);
+      if (punctuation && width <= maxEm) lastPunctuation = i;
+      const pause = words[i + 1].startSec - words[i].endSec >= PHRASE_MIN_PAUSE_SEC;
+      const score = Math.abs(width - target) - (punctuation ? target * 0.35 : 0) - (pause ? target * 0.2 : 0);
+      if (score < bestScore) { bestScore = score; best = i; }
+      if (width > maxEm) break;
+    }
+    const end = (wide && lastPunctuation >= 0 ? lastPunctuation : best >= 0 ? best : lastFit) + 1;
+    pieces.push(words.slice(start, end));
+    for (let i = start; i < end; i++) remaining -= i === start ? captionEm(words[i].text) : widths[i];
+    remaining += end < words.length ? captionEm(words[end].text) - widths[end] : 0;
+    start = end;
+  }
+  pieces.push(words.slice(start));
+  return pieces.filter((piece) => piece.length);
+}
+
+/** What a caption shows: the words as heard. Chinese, Japanese and Korean captions put a space
+ *  for the commas and full stops between phrases and drop those that close the line. Pure. */
+function captionText(words: readonly Word[], wide: boolean): string {
+  let text = sanitizeHeard(words.reduce((acc, w) => joinTokens(acc, w.text), ''));
+  if (wide) text = text.replace(/(?<!\d)[，,、；;](?!\d)|。/gu, ' ');
+  text = text.replace(/\s+/g, ' ').trim();
+  return wide ? text.replace(/[\s，,。.、；;：:]+$/u, '') : text;
+}
+
+const CHINESE_DIGITS: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+const CHINESE_UNITS: Record<string, number> = { 十: 10, 百: 100, 千: 1000 };
+const CHINESE_NUMERAL_RUN = /[零〇一二两三四五六七八九十百千]+/gu;
+
+/** The whole number a run of Chinese numerals writes (十五, 一百零五, 二零二六), or null. Pure. */
+function chineseNumber(run: string): number | null {
+  const chars = [...run];
+  if (!chars.some((ch) => ch in CHINESE_UNITS)) {
+    return chars.length && !chars.includes('两') ? Number(chars.map((ch) => CHINESE_DIGITS[ch]).join('')) : null;
+  }
+  let total = 0;
+  let digit: number | null = null;
+  let lastUnit = Infinity;
+  for (const [i, ch] of chars.entries()) {
+    if (ch in CHINESE_UNITS) {
+      const unit = CHINESE_UNITS[ch];
+      if (unit >= lastUnit || (digit === null && !(i === 0 && unit === 10))) return null;
+      total += (digit ?? 1) * unit;
+      digit = null;
+      lastUnit = unit;
+    } else if (CHINESE_DIGITS[ch] === 0) {
+      if (digit !== null) return null;
+    } else {
+      if (digit !== null) return null;
+      digit = CHINESE_DIGITS[ch];
+    }
+  }
+  return total + (digit ?? 0);
+}
+
+/** A whole number below ten thousand in Chinese numerals: 10 十, 25 二十五, 105 一百零五. Pure. */
+function chineseNumeral(n: number): string {
+  const digits = '零一二三四五六七八九';
+  if (n < 10) return digits[n];
+  if (n < 20) return `十${n % 10 ? digits[n % 10] : ''}`;
+  let out = '';
+  let rest = n;
+  let gap = false;
+  for (const [value, unit] of [[1000, '千'], [100, '百'], [10, '十']] as const) {
+    const q = Math.floor(rest / value);
+    rest %= value;
+    if (q) { out += `${gap ? '零' : ''}${digits[q]}${unit}`; gap = false; } else if (out) gap = true;
+  }
+  return rest ? `${out}${gap ? '零' : ''}${digits[rest]}` : out;
+}
+
+/** A term and the same term with its numbers written the other way, as a transcript may have them:
+ *  第一个坑 and 第1个坑, 10次 and 十次, 2成 and 两成. Whole numbers below ten thousand. Pure. */
+export function numeralVariants(term: string): string[] {
+  const asDigits = term.replace(CHINESE_NUMERAL_RUN, (run) => {
+    const n = chineseNumber(run);
+    return n === null ? run : String(n);
+  });
+  const asChinese = (two: string) => term.replace(/(?<![\d.])\d{1,4}(?![\d.])/gu, (run) => (run === '2' ? two : chineseNumeral(Number(run))));
+  return [...new Set([term, asDigits, asChinese('二'), asChinese('两')])];
+}
+
+/** Each heading from where the words that bring it in are first said, in either way of writing
+ *  their numbers and with punctuation and spaces ignored, until the next heading or the end; and
+ *  the index of the word each one starts at. Pure. */
+function headingsFromWords(words: readonly Word[], headings: Record<string, string>, durationSec: number): { cues: CaptionCue[]; starts: number[]; unmatched: string[] } {
+  const letters = (text: string) => [...text.normalize('NFKC').toLowerCase()].filter((ch) => /[\p{L}\p{N}]/u.test(ch)).join('');
+  let said = '';
+  const owner: number[] = [];
+  words.forEach((word, i) => {
+    const part = letters(word.text);
+    said += part;
+    for (let k = 0; k < part.length; k++) owner.push(i);
+  });
+  const found: CaptionCue[] = [];
+  const starts = new Set<number>();
+  const unmatched: string[] = [];
+  for (const [key, heading] of Object.entries(headings)) {
+    const text = sanitizeHeard(String(heading)).replace(/\s+/g, ' ').trim();
+    const at = Math.min(...numeralVariants(letters(key)).filter(Boolean).map((variant) => said.indexOf(variant)).filter((index) => index >= 0));
+    if (!text || !Number.isFinite(at)) { unmatched.push(key); continue; }
+    found.push({ startSec: words[owner[at]].startSec, endSec: durationSec, text });
+    starts.add(owner[at]);
+  }
+  found.sort((a, b) => a.startSec - b.startSec);
+  for (let i = 0; i + 1 < found.length; i++) found[i].endSec = found[i + 1].startSec;
+  return {
+    cues: found.filter((cue) => cue.endSec > cue.startSec)
+      .map((cue) => ({ ...cue, startSec: Math.round(cue.startSec * 1000) / 1000, endSec: Math.round(Math.min(cue.endSec, durationSec) * 1000) / 1000 })),
+    starts: [...starts],
+    unmatched,
+  };
+}
+
+/** Captions for spoken words: one short phrase at a time, timed to the speech, each no wider than
+ *  `maxEm`, with the `emphasis` terms highlighted (longest first) and the `fixes` applied; and the
+ *  `headings`, each from when its words are said. Pure. */
+export function captionsFromTranscript(words: readonly Word[], silences: readonly Span[], opts: {
+  maxEm: number;
+  durationSec: number;
+  fixes?: Record<string, string>;
+  emphasis?: readonly string[];
+  headings?: Record<string, string>;
+}): { cues: CaptionCue[]; headings: CaptionCue[]; unmatchedEmphasis: string[]; unmatchedFixes: string[]; unmatchedHeadings: string[] } {
+  const fixed = applyCaptionFixes(words, opts.fixes ?? {});
+  const wide = wideScript(fixed.words);
+  const lines = packTranscriptPhrases(fixed.words, [...silences], { withWords: true });
+  const said = lines.flatMap((line) => line.words ?? []);
+  const headings = headingsFromWords(said, opts.headings ?? {}, opts.durationSec);
+  // A caption never runs into the next heading: where a cut leaves no pause and the transcript no
+  // full stop, a phrase holds the end of one part and the start of the next (2026-12-07: 回头的人
+  // 就能多两成第三个 / 坑 把会员当成打折工具).
+  const opens = new Set(headings.starts);
+  const runs: Word[][] = [];
+  let index = 0;
+  for (const line of lines) {
+    (line.words ?? []).forEach((word, i) => {
+      if (i === 0 || opens.has(index)) runs.push([]);
+      runs[runs.length - 1].push(word);
+      index += 1;
+    });
+  }
+  const pieces: Word[][] = [];
+  for (const run of runs) {
+    const split = splitCaptionPhrase(run, opts.maxEm, wide);
+    // A flash of one or two words joins its neighbour when both still fit one line.
+    for (let i = 0; i < split.length; i++) {
+      const piece = split[i];
+      const short = piece[piece.length - 1].endSec - piece[0].startSec < CAPTION_MIN_SEC;
+      const next = split[i + 1];
+      if (short && next && captionEm(captionText([...piece, ...next], wide)) <= opts.maxEm) {
+        split[i + 1] = [...piece, ...next];
+        continue;
+      }
+      const previous = pieces.length && i > 0 ? pieces[pieces.length - 1] : null;
+      if (short && previous && captionEm(captionText([...previous, ...piece], wide)) <= opts.maxEm) {
+        pieces[pieces.length - 1] = [...previous, ...piece];
+        continue;
+      }
+      pieces.push(piece);
+    }
+  }
+  const terms = [...new Set((opts.emphasis ?? []).map((term) => sanitizeHeard(String(term)).trim()).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  const forms = new Map(terms.map((term) => [term, numeralVariants(term)]));
+  const written = [...new Set([...forms.values()].flat())].sort((a, b) => b.length - a.length);
+  const pattern = written.length ? new RegExp(written.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gu') : null;
+  const heard = new Set<string>();
+  const cues: CaptionCue[] = [];
+  for (const piece of pieces) {
+    let text = captionText(piece, wide);
+    if (!text) continue;
+    if (pattern) {
+      text = text.replace(pattern, (match) => {
+        heard.add(match);
+        return `<font color="${CAPTION_EMPHASIS_COLOR}"><b>${match}</b></font>`;
+      });
+    }
+    const startSec = Math.max(piece[0].startSec, cues.length ? cues[cues.length - 1].endSec : 0);
+    cues.push({ startSec, endSec: piece[piece.length - 1].endSec, text });
+  }
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    const nextStart = i + 1 < cues.length ? cues[i + 1].startSec : opts.durationSec;
+    cue.endSec = i + 1 < cues.length && nextStart - cue.endSec <= CAPTION_HOLD_GAP_SEC
+      ? nextStart
+      : Math.min(cue.endSec + CAPTION_TAIL_SEC, nextStart);
+    if (cue.endSec - cue.startSec < CAPTION_FLOOR_SEC) cue.endSec = Math.min(cue.startSec + CAPTION_FLOOR_SEC, nextStart);
+    cue.endSec = Math.min(cue.endSec, opts.durationSec);
+    cue.startSec = Math.round(cue.startSec * 1000) / 1000;
+    cue.endSec = Math.round(cue.endSec * 1000) / 1000;
+  }
+  // A term inside a longer one that was highlighted, such as 50 in 50元, was heard too.
+  const highlighted = [...heard];
+  return {
+    cues: cues.filter((cue) => cue.endSec > cue.startSec),
+    headings: headings.cues,
+    unmatchedEmphasis: terms.filter((term) => !highlighted.some((match) => (forms.get(term) ?? [term]).some((form) => match.includes(form)))),
+    unmatchedFixes: fixed.unmatched,
+    unmatchedHeadings: headings.unmatched,
+  };
+}
+
+/** A heading is this much larger than the captions where its line still fits the frame. */
+const HEADING_SCALE = 1.4;
+
+/** A heading as an SRT line `burnsubs` puts at the top of the frame: highlighted, bold and larger
+ *  than the captions when it fits. Pure. */
+export function headingSubtitle(text: string, displaySize: { width: number; height: number }): string {
+  const captionSize = isVerticalFrame(displaySize) ? VERTICAL_CAPTION_FONT_SIZE : DEFAULT_CAPTION_FONT_SIZE;
+  const fit = captionLineEm(displaySize, captionSize) * 0.9 / Math.max(captionEm(text), 1);
+  const size = Math.max(captionSize, Math.floor(captionSize * Math.min(HEADING_SCALE, fit)));
+  return `{\\an8}<font size="${size}" color="${CAPTION_EMPHASIS_COLOR}"><b>${text}</b></font>`;
+}
+
+/** How many of a subtitle file's lines have a start or end time FFmpeg cannot read, out of how
+ *  many it has: such a line is dropped without a word (2026-12-07: an .ass written with times in
+ *  seconds burned no caption at all). .ass/.ssa and .srt only. Pure. */
+export function unreadableSubtitleTimes(text: string, file: string): { bad: number; total: number } {
+  if (/\.(ass|ssa)$/i.test(file)) {
+    // FFmpeg reads the fields after the layer as H:MM:SS.cc, with any one character before the hundredths.
+    const time = /^\s*\d+:\d+:\d+.\d+\s*$/;
+    const lines = text.split(/\r?\n/).filter((line) => /^\s*Dialogue\s*:/i.test(line));
+    const bad = lines.filter((line) => {
+      const fields = line.replace(/^\s*Dialogue\s*:/i, '').split(',');
+      return !(fields.length >= 3 && time.test(fields[1]) && time.test(fields[2]));
+    }).length;
+    return { bad, total: lines.length };
+  }
+  if (/\.srt$/i.test(file)) {
+    const timing = /^\s*\d+:\d+:\d+[,.]\d+\s*-->\s*\d+:\d+:\d+[,.]\d+/;
+    const blocks = text.replace(/^﻿/, '').split(/\r?\n\s*\r?\n/).filter((block) => block.trim());
+    // A cue's time is its first line, or its second after the number; an arrow further down is
+    // caption text FFmpeg shows (2026-12-07: "Step 1 --> Step 2" was counted as a bad time).
+    let bad = 0;
+    let total = 0;
+    let hasReadableCue = false;
+    for (const block of blocks) {
+      const [first, second = ''] = block.trim().split(/\r?\n/, 2);
+      const numbered = /^\d+$/.test(first.trim());
+      const readable = timing.test(first) || timing.test(second);
+      // FFmpeg keeps plain paragraphs inside the previous cue, even when the
+      // caption text contains an arrow. A numbered or time-like header starts a cue.
+      if (!readable && hasReadableCue && !(numbered && second) && !/^\s*\d.*-->/.test(first)) continue;
+      total++;
+      if (readable) hasReadableCue = true;
+      else bad++;
+    }
+    return { bad, total };
+  }
+  return { bad: 0, total: 0 };
+}
+
+/** Numbered SRT for caption cues. Pure. */
+export function captionsSrt(cues: readonly CaptionCue[]): string {
+  return cues.map((cue, i) => `${i + 1}\n${subtitleTime(cue.startSec)} --> ${subtitleTime(cue.endSec)}\n${cue.text}\n`).join('\n');
+}
+
 /** A translated version once went out with the original captions still showing under the
  *  new ones (2026-11-14). The band is covered with an opaque bar across the frame, and plain
  *  captions are placed inside it. SRT captions are laid out on a 288-unit-high script. */
@@ -1305,19 +1666,28 @@ async function probeDisplaySize(
   } catch { return null; }
 }
 
-async function probeBasic(ffprobe: string, input: string, signal?: AbortSignal): Promise<{ durationSec: number; hasAudio: boolean; comment: string }> {
-  const r = await run(ffprobe, ['-v', 'error', '-show_entries', 'format=duration:format_tags=comment:stream=codec_type', '-of', 'json', input], signal);
+async function probeBasic(ffprobe: string, input: string, signal?: AbortSignal): Promise<{
+  durationSec: number; hasAudio: boolean; audioDurationSec: number; comment: string;
+}> {
+  const r = await run(ffprobe, ['-v', 'error', '-show_entries', 'format=duration:format_tags=comment:stream=codec_type,duration', '-of', 'json', input], signal);
   let durationSec = 0;
   let hasAudio = false;
+  let audioDurationSec = 0;
   let comment = '';
   try {
-    const j = JSON.parse(r.stdout) as { format?: { duration?: string; tags?: { comment?: unknown } }; streams?: Array<{ codec_type?: string }> };
+    const j = JSON.parse(r.stdout) as {
+      format?: { duration?: string; tags?: { comment?: unknown } };
+      streams?: Array<{ codec_type?: string; duration?: string }>;
+    };
     const d = Number(j.format?.duration);
     if (Number.isFinite(d) && d > 0) durationSec = d;
-    hasAudio = (j.streams ?? []).some((s) => s.codec_type === 'audio');
+    const firstAudio = j.streams?.find((stream) => stream.codec_type === 'audio');
+    hasAudio = firstAudio !== undefined;
+    const audioDuration = Number(firstAudio?.duration);
+    if (Number.isFinite(audioDuration) && audioDuration > 0) audioDurationSec = audioDuration;
     if (typeof j.format?.tags?.comment === 'string') comment = j.format.tags.comment;
   } catch { /* leave defaults */ }
-  return { durationSec, hasAudio, comment };
+  return { durationSec, hasAudio, audioDurationSec, comment };
 }
 
 /** Public duration probe (resolves the bundled ffprobe itself). Best-effort:
@@ -1860,19 +2230,26 @@ async function runEdit(p: EditParams, dubPlacement?: {
     if (!p.inputAbsPath) return fail('E_EDIT_ARG', 'normalize_loudness requires input_path');
     const base = await probeBasic(bins.ffprobe, p.inputAbsPath, p.signal);
     if (!base.hasAudio) return fail('E_EDIT_NO_AUDIO', 'normalize_loudness requires an input with an audio stream.');
+    // Dynamic loudnorm flushes in 100 ms blocks. Complete the last block before
+    // filtering so a timestamp gap during the flush cannot cut audible samples.
+    const audioBlocks = base.audioDurationSec > 0
+      ? `aresample=${MIX_OUTPUT_SR},asetnsamples=n=${MIX_OUTPUT_SR / 10}:p=1,` : '';
     // Measure first, so the normalization applies to this audio and lands on the target.
     const measuring = await run(bins.ffmpeg, [
       '-hide_banner', '-nostats', '-i', p.inputAbsPath, '-map', '0:a:0',
-      '-af', `loudnorm=I=${MIX_LOUDNORM.I}:TP=${MIX_LOUDNORM.TP}:LRA=${MIX_LOUDNORM.LRA}:print_format=json`,
+      '-af', `${audioBlocks}loudnorm=I=${MIX_LOUDNORM.I}:TP=${MIX_LOUDNORM.TP}:LRA=${MIX_LOUDNORM.LRA}:print_format=json`,
       '-f', 'null', '-',
     ], p.signal);
     if (p.signal?.aborted) return fail('E_EDIT_ABORTED', 'normalize_loudness was cancelled.');
     const ln = normalizeLoudnessAudioFilter(measuring.code === 0 ? loudnormMeasuredOptions(measuring.stderr) : null);
+    // Remove block padding at the source audio end, even when it differs from the picture.
+    const audioFilter = base.audioDurationSec > 0
+      ? `${audioBlocks}${ln},atrim=duration=${base.audioDurationSec.toFixed(6)}` : ln;
     const r = await run(bins.ffmpeg, withFfmpegProgress([
       '-y', '-i', p.inputAbsPath,
       '-map', '0:v?', '-map', '0:a:0',
       '-c:v', 'copy',
-      '-filter:a:0', ln,
+      '-filter:a:0', audioFilter,
       '-c:a', 'aac', '-ar', String(MIX_OUTPUT_SR),
       '-movflags', '+faststart', p.outputAbsPath,
     ]), p.signal, { op: 'normalize_loudness', phase: 'edit', durationSec: base.durationSec });
@@ -2033,6 +2410,45 @@ async function runEdit(p: EditParams, dubPlacement?: {
     }
   }
 
+  if (p.op === 'captions') {
+    if (!p.inputAbsPath) return fail('E_EDIT_ARG', 'captions requires input_path: the finished video to caption');
+    if (!p.outputAbsPath) return fail('E_EDIT_ARG', 'captions requires output_path: the .srt file to write');
+    if (!p.transcriptAbsPath) return fail('E_EDIT_ARG', 'captions requires transcript_path: the video_studio speech.transcribe JSON of this video, made with timestamps "word"');
+    let json: unknown;
+    try { json = JSON.parse(await fs.readFile(p.transcriptAbsPath, 'utf8')); }
+    catch (err) { return fail('E_EDIT_TRANSCRIPT_PARSE', `could not read/parse transcript_path: ${(err as Error).message}`); }
+    const words = normalizeTranscriptWords(json);
+    if (!words.length) return fail('E_EDIT_NO_WORDS', 'The transcript has no word timings. Transcribe this video again with video_studio op "speech.transcribe" and timestamps "word", then pass that transcript.');
+    const durationSec = await probeDurationSec(bins.ffprobe, p.inputAbsPath, p.signal);
+    if (!(durationSec > 0)) return fail('E_EDIT_FAILED', 'could not probe the video duration for its captions.');
+    const lastWordSec = Math.max(...words.map((w) => w.endSec));
+    if (lastWordSec > durationSec + CAPTION_TRANSCRIPT_SLACK_SEC) {
+      return fail('E_EDIT_TRANSCRIPT_MISMATCH', `The transcript runs to ${round2(lastWordSec)}s but this video is ${round2(durationSec)}s long, so it is the transcript of another file, such as the uncut source. Transcribe this video with video_studio op "speech.transcribe" and timestamps "word", then pass that transcript.`);
+    }
+    const displaySize = await probeDisplaySize(bins.ffprobe, p.inputAbsPath, p.signal);
+    if (!displaySize) return fail('E_EDIT_FAILED', 'could not read the picture size of the video to caption.');
+    const measured = await measureSilenceCoverage(p.inputAbsPath, { ...(p.signal ? { signal: p.signal } : {}), minSilenceSec: PHRASE_MIN_PAUSE_SEC });
+    if (measured.ok === false) return fail(measured.errorCode, measured.message);
+    const made = captionsFromTranscript(words, measured.timing.silences, {
+      maxEm: captionCueEm(displaySize, wideScript(words)),
+      durationSec,
+      ...(p.fixes ? { fixes: p.fixes } : {}),
+      ...(p.emphasis ? { emphasis: p.emphasis } : {}),
+      ...(p.headings ? { headings: p.headings } : {}),
+    });
+    if (!made.cues.length) return fail('E_EDIT_NO_WORDS', 'The transcript has no words to caption.');
+    const headings = made.headings.map((cue) => ({ ...cue, text: headingSubtitle(cue.text, displaySize) }));
+    await fs.mkdir(path.dirname(p.outputAbsPath), { recursive: true });
+    await fs.writeFile(p.outputAbsPath, captionsSrt([...made.cues, ...headings].sort((a, b) => a.startSec - b.startSec)), 'utf8');
+    return {
+      ok: true, op: 'captions', path: p.outputAbsPath, bytes: await statSize(p.outputAbsPath), captions: made.cues.length,
+      ...(headings.length ? { headings: headings.length } : {}),
+      ...(made.unmatchedEmphasis.length ? { unmatched_emphasis: made.unmatchedEmphasis } : {}),
+      ...(made.unmatchedFixes.length ? { unmatched_fixes: made.unmatchedFixes } : {}),
+      ...(made.unmatchedHeadings.length ? { unmatched_headings: made.unmatchedHeadings } : {}),
+    };
+  }
+
   if (p.op === 'burnsubs') {
     if (!p.inputAbsPath) return fail('E_EDIT_ARG', 'burnsubs requires input_path');
     if (!p.subtitlesAbsPath) return fail('E_EDIT_ARG', 'burnsubs requires subtitles_path (.srt/.ass)');
@@ -2040,6 +2456,11 @@ async function runEdit(p: EditParams, dubPlacement?: {
     const subtitleText = await fs.readFile(p.subtitlesAbsPath)
       .then((bytes) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes))
       .catch(() => '');
+    const unreadable = unreadableSubtitleTimes(subtitleText, p.subtitlesAbsPath);
+    if (unreadable.bad) {
+      return fail('E_EDIT_SUBTITLES', `${unreadable.bad} of the ${unreadable.total} subtitle lines in this file have a start or end time that cannot be read, so they would not show. `
+        + 'Write .ass times as H:MM:SS.cc, such as 0:00:07.25, and .srt times as HH:MM:SS,mmm --> HH:MM:SS,mmm, such as 00:00:07,250 --> 00:00:09,860.');
+    }
     const fontName = captionFontForText(subtitleText, process.platform);
     const displaySize = await probeDisplaySize(bins.ffprobe, p.inputAbsPath, p.signal);
     let styleSuffix = burnsubsForceStyle(fontName, displaySize, p.subtitlesAbsPath);

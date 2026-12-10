@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatGrepFileResults, type GrepHit } from '../../../../src/main/model/core-agent/grep-file-result';
+import { formatGrepFileResults, formatGrepSnippet, type GrepHit } from '../../../../src/main/model/core-agent/grep-file-result';
 
 // Independent consumer: each row must still identify its exact source and position.
 function rows(output: string) {
@@ -17,6 +17,13 @@ function rows(output: string) {
 }
 
 describe('grep_files content formatting', () => {
+  it('clips preview context at complete Unicode characters on both sides of the match', () => {
+    const left = 'x'.repeat(39);
+    const right = 'y'.repeat(39);
+    const line = `😀${left}needle${right}😀`;
+    expect(formatGrepSnippet(line, line.indexOf('needle'), 6)).toBe(`…${left}needle${right}…`);
+  });
+
   it.each([
     '/workspace/项目/notes.ts',
     'C:\\workspace\\项目\\notes.ts',

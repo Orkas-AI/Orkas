@@ -20,7 +20,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { StringDecoder } from 'node:string_decoder';
-import type { AgentTool, ToolResult, ToolContext } from '#core-agent';
+import type { AgentTool, ToolResult, ToolContext, ToolImageAdmission, ToolResultImage } from '#core-agent';
 import { createLogger } from '../logger';
 import {
   estimateBudgetTokenQuarters,
@@ -51,6 +51,7 @@ export const TOOL_RESULT_INLINE_LEDGER_STATE_KEY = 'toolResultInlineLedger';
 export type ToolResultInlineLedger = {
   initialTokens: number;
   remainingTokens: number;
+  toolImageAdmission?: ToolImageAdmission;
   /** Fixed per-result ceiling supplied by the runner, independent of window
    *  size. Standalone callers may omit it and use `maxInlineTokens`. */
   perResultTokens?: number;
@@ -64,8 +65,9 @@ export type ToolResultInlineLedger = {
  * A complete document the model was told to read whole uses its own fixed
  * ceiling instead of the ordinary one. Without a ledger (CLI bridge, direct
  * calls) the fixed ceiling applies. Producers size their output with this so
- * a result stays inline instead of spilling to a preview. */
-export function inlineResultTokenBudget(state: unknown, verbatimDocument = false): number {
+ * a result stays inline instead of spilling to a preview. Omit the round limit
+ * only when checking whether more context could make a receipt admissible. */
+export function inlineResultTokenBudget(state: unknown, verbatimDocument = false, includeRoundLimit = true): number {
   const value = state && typeof state === 'object'
     ? (state as Record<string, unknown>)[TOOL_RESULT_INLINE_LEDGER_STATE_KEY]
     : undefined;
@@ -78,7 +80,7 @@ export function inlineResultTokenBudget(state: unknown, verbatimDocument = false
   if (!verbatimDocument && Number.isFinite(ledger?.perResultTokens)) {
     candidates.push(Math.max(0, ledger!.perResultTokens!));
   }
-  if (Number.isFinite(ledger?.remainingTokens)) {
+  if (includeRoundLimit && Number.isFinite(ledger?.remainingTokens)) {
     candidates.push(Math.max(0, ledger!.remainingTokens!));
   }
   return Math.max(0, Math.floor(Math.min(...candidates)));
@@ -100,10 +102,12 @@ const RESULT_SAVE_RETRY_DELAYS_MS = [200, 1_000, 3_000];
 export async function capToolResultWithRetry(
   toolName: string, result: ToolResult, ctx: ToolContext, opts: WrapOpts,
 ): Promise<ToolResult> {
+  let textResult: ToolResult | undefined;
   for (let attempt = 0; ; attempt++) {
     ctx.signal?.throwIfAborted();
     try {
-      return capToolResult(toolName, result, ctx, opts);
+      textResult ??= capToolResult(toolName, result, ctx, opts);
+      return await capToolResultImages(toolName, textResult, ctx, opts.toolResultsDir);
     } catch (err) {
       if (!(err instanceof ToolResultPersistenceError) || attempt >= RESULT_SAVE_RETRY_DELAYS_MS.length) throw err;
       await new Promise<void>((resolve) => {
@@ -117,6 +121,70 @@ export async function capToolResultWithRetry(
         if (ctx.signal?.aborted) finish();
       });
     }
+  }
+}
+
+export function toolResultImagesFit(ctx: ToolContext, images: readonly ToolResultImage[]): boolean {
+  const ledger = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY] as ToolResultInlineLedger | undefined;
+  return !ledger?.toolImageAdmission || ledger.toolImageAdmission(images) !== undefined;
+}
+
+const IMAGE_RESULT_REF = /^image_result\.[a-f0-9]{64}$/;
+const imageResultRef = (content: string): string => `image_result.${createHash('sha256').update(content).digest('hex')}`;
+export const TOOL_RESULT_IMAGE_CAPACITY_ERROR = '<tool-error code="E_RESULT_IMAGE_CAPACITY">This image cannot fit the current request. Keep its reference and continue with other available evidence or a model with a larger context window.</tool-error>';
+
+async function capToolResultImages(toolName: string, result: ToolResult, ctx: ToolContext, directory: string): Promise<ToolResult> {
+  const { images, imageRetention, ...rest } = result;
+  if (!images?.length) return result;
+  const ledger = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY] as ToolResultInlineLedger | undefined;
+  if (!ledger?.toolImageAdmission) return result;
+  const tokens = ledger.toolImageAdmission(images, true);
+  if (tokens !== undefined) {
+    ledger.remainingTokens = Math.max(0, ledger.remainingTokens - tokens);
+    return result;
+  }
+  // Another result can use the remaining capacity between the read and commit.
+  // The existing ref is still valid, so return the same bounded failure.
+  if (toolName === 'tool_result') return { content: TOOL_RESULT_IMAGE_CAPACITY_ERROR, isError: true };
+
+  const stored = JSON.stringify({ images, imageRetention });
+  const ref = imageResultRef(stored);
+  let temporary: string | undefined;
+  try {
+    await fs.promises.mkdir(directory, { recursive: true });
+    const root = await fs.promises.realpath(directory);
+    const destination = path.join(root, `${ref}.images.json`);
+    // Replace any incomplete older copy before returning its content-addressed receipt.
+    temporary = `${destination}.${randomUUID()}.tmp`;
+    await fs.promises.writeFile(temporary, stored, { flag: 'wx', mode: 0o600, signal: ctx.signal });
+    await fs.promises.rename(temporary, destination);
+    temporary = undefined;
+  } catch (err) {
+    if (temporary) await fs.promises.unlink(temporary).catch(() => undefined);
+    ctx.signal?.throwIfAborted();
+    log.warn('tool result images could not be retained', { error: logErrorRef(err) });
+    throw new ToolResultPersistenceError();
+  }
+  const receipt = `<deferred-images ref="${ref}" count="${images.length}" reason="context_capacity">Images were saved and were not sent to the model. Use tool_result action="read_image" with this ref and a 1-based image_index to retrieve one image without rerunning the tool.</deferred-images>`;
+  return { ...rest, content: result.content ? `${receipt}\n${result.content}` : receipt };
+}
+
+export async function readPersistedToolImages(directory: string, ref: string, signal?: AbortSignal): Promise<Pick<ToolResult, 'images' | 'imageRetention'> | undefined> {
+  if (!IMAGE_RESULT_REF.test(ref)) return undefined;
+  try {
+    const root = await fs.promises.realpath(directory);
+    const file = path.join(root, `${ref}.images.json`);
+    if (!(await fs.promises.lstat(file)).isFile() || await fs.promises.realpath(file) !== file) return undefined;
+    const content = await fs.promises.readFile(file, { encoding: 'utf8', signal });
+    if (imageResultRef(content) !== ref) return undefined;
+    const stored = JSON.parse(content) as Pick<ToolResult, 'images' | 'imageRetention'> | null;
+    if (!Array.isArray(stored?.images) || !stored.images.length
+      || !stored.images.every(image => image && typeof image.data === 'string' && typeof image.mediaType === 'string')
+      || (stored.imageRetention !== undefined && stored.imageRetention !== 'active_turn')) return undefined;
+    return stored;
+  } catch {
+    signal?.throwIfAborted();
+    return undefined;
   }
 }
 
@@ -231,6 +299,18 @@ export function boundedRetrievalText(text: string, maxTokens: number): string {
 /** Apply the result policy after any tool has executed. Kept separate from the
  * decorator so AgentRunner can transform its own late-added tools (notably
  * skill_manage) at the final execution boundary as well. */
+function withoutInlineReadPagination(result: ToolResult): Pick<ToolResult, 'observations'> {
+  const fileReads = result.observations?.fileReads;
+  if (!fileReads?.some(read => read.pagination)) return {};
+  // A result-store reference does not establish which text the model saw.
+  return {
+    observations: {
+      ...result.observations,
+      fileReads: fileReads.map(({ pagination: _pagination, ...read }) => read),
+    },
+  };
+}
+
 export function capToolResult(
   toolName: string,
   result: ToolResult,
@@ -242,6 +322,9 @@ export function capToolResult(
     && receipt.content === result.content && !result.streamedOutput) return result;
   if (result.streamedOutput) {
     const { streamedOutput, ...resultWithoutStreamPath } = result;
+    // Concurrent process readers can hold the same pending spool. Adoption
+    // and its acknowledgement are synchronous, so only one moves the file.
+    if (streamedOutput.adoption?.persisted) return capToolResult(toolName, resultWithoutStreamPath, ctx, opts);
     const sid = path.basename(opts.toolResultsDir);
     try {
       const persisted = persistStreamedToolResult(
@@ -249,6 +332,7 @@ export function capToolResult(
         toolName,
         streamedOutput.path,
       );
+      if (streamedOutput.adoption) streamedOutput.adoption.persisted = true;
       log.info('streamed tool result adopted', {
         tool: toolName,
         session_id: maskId(sid),
@@ -261,6 +345,7 @@ export function capToolResult(
       });
       return {
         ...resultWithoutStreamPath,
+        ...withoutInlineReadPagination(result),
         content: buildPersistedOutputMarkerFromPreview(
           persisted.path,
           toolName,
@@ -316,6 +401,7 @@ export function capToolResult(
     });
     return {
       ...result,
+      ...withoutInlineReadPagination(result),
       content: buildPersistedOutputMarkerFromPreview(absPath, toolName, content, {
         sizeChars: len, estimatedTokens, isError: !!result.isError, sourceTruncated: false,
       }),

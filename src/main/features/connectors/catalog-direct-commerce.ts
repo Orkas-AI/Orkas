@@ -47,6 +47,21 @@ export const DIRECT_COMMERCE_TOOLS = Object.freeze([
 export const READ_ONLY_COMMERCE_TOOLS = Object.freeze([
   'list_capabilities', 'describe_action', 'execute_read',
 ]);
+const SQUARE_BRANDING = {
+  icon_svg: SQUARE_ICON_SVG, icon_source_url: 'https://logos.composio.dev/api/square',
+  icon_source_sha256: 'e419920e75ea7be17b0e4ba6fd0a2e9065fbc7588e34412e013d58d9258ff77c',
+  description_zh: '管理 Square 商品、库存、客户、订单、收款、退款、发票、订阅、会员、礼品卡与争议。',
+  description_en: 'Manage Square catalog, inventory, customers, orders, payments, refunds, invoices, subscriptions, loyalty, gift cards, and disputes.',
+  description_es: "Gestiona el catálogo, el inventario, los clientes, los pedidos, los pagos, los reembolsos, las facturas, las suscripciones, la fidelización, las tarjetas de regalo y las disputas de Square.",
+  description_fr: "Gérez le catalogue Square, les stocks, les clients, les commandes, les paiements, les remboursements, les factures, les abonnements, la fidélité, les cartes-cadeaux et les litiges.",
+  description_ko: "Square 카탈로그, 재고, 고객, 주문, 결제, 환불, 청구서, 구독, 로열티, 기프트 카드, 분쟁을 관리합니다.",
+  description_de: "Verwalten Sie den Square-Katalog, Bestände, Kunden, Bestellungen, Zahlungen, Erstattungen, Rechnungen, Abonnements, Kundenbindung, Geschenkkarten und Streitfälle.",
+  description_ru: "Управляйте каталогом Square, запасами, клиентами, заказами, платежами, возвратами, счетами, подписками, программой лояльности, подарочными картами и спорами.",
+  description_it: "Gestisci catalogo, scorte, clienti, ordini, pagamenti, rimborsi, fatture, abbonamenti, fidelizzazione, carte regalo e contestazioni su Square.",
+  description_ja: "Square のカタログ、在庫、顧客、注文、支払、返金、請求書、サブスクリプション、ロイヤルティ、ギフトカード、異議申し立てを管理します。",
+  description_pt: "Gerencie catálogo, estoque, clientes, pedidos, pagamentos, reembolsos, faturas, assinaturas, fidelidade, cartões-presente e disputas no Square.",
+};
+
 const POLICIES: Record<string, ConnectorActionPolicy> = Object.freeze({
   list_capabilities: { risk: 'R', confirmation: 'none', max_batch_size: 100 },
   describe_action: { risk: 'R', confirmation: 'none', max_batch_size: 1 },
@@ -355,19 +370,24 @@ help_it: "Richiede un piano idoneo e l'accesso come amministratore; crittografat
   },
   {
     id: 'square', setup_guide_id: 'square', display_name: 'Square', category: 'commerce',
-    icon_svg: SQUARE_ICON_SVG, icon_source_url: 'https://logos.composio.dev/api/square',
-    icon_source_sha256: 'e419920e75ea7be17b0e4ba6fd0a2e9065fbc7588e34412e013d58d9258ff77c',
-    description_zh: '使用商户自己的 Personal Access Token 管理 Square 商品、库存、客户、订单、收款、退款、发票、订阅、会员、礼品卡与争议。',
-    description_en: 'Use the merchant\'s own Personal Access Token for Square catalog, inventory, customers, orders, payments, refunds, invoices, subscriptions, loyalty, gift cards, and disputes.',
-    description_es: "Usa el token de acceso personal del propio comerciante para el catálogo, el inventario, los clientes, los pedidos, los pagos, los reembolsos, las facturas, las suscripciones, la fidelización, las tarjetas de regalo y las disputas de Square.",
-    description_fr: "Utilisez le Personal Access Token du marchand pour le catalogue Square, les stocks, les clients, les commandes, les paiements, les remboursements, les factures, les abonnements, la fidélité, les cartes-cadeaux et les litiges.",
-    description_ko: "판매자 본인의 Personal Access Token으로 Square 카탈로그, 재고, 고객, 주문, 결제, 환불, 청구서, 구독, 로열티, 기프트 카드, 분쟁을 관리합니다.",
-    description_de: "Verwenden Sie den eigenen Personal Access Token des Händlers für den Square-Katalog, Bestände, Kunden, Bestellungen, Zahlungen, Erstattungen, Rechnungen, Abonnements, Kundenbindung, Geschenkkarten und Streitfälle.",
-    description_ru: "Используйте собственный Personal Access Token продавца для каталога Square, запасов, клиентов, заказов, платежей, возвратов денег, счетов, подписок, программы лояльности, подарочных карт и споров.",
-    description_it: "Usa il Personal Access Token del commerciante per catalogo, scorte, clienti, ordini, pagamenti, rimborsi, fatture, abbonamenti, fidelizzazione, carte regalo e contestazioni su Square.",
-    description_ja: "加盟店自身の Personal Access Token で Square のカタログ、在庫、顧客、注文、支払、返金、請求書、サブスクリプション、ロイヤルティ、ギフトカード、異議申し立てを管理します。",
-    description_pt: "Use um Personal Access Token próprio para catálogo, estoque, clientes, pedidos, pagamentos, reembolsos, faturas, assinaturas, fidelidade, cartões-presente e disputas no Square.",
+    ...SQUARE_BRANDING,
     auth_mode: 'local_api', local_api: { provider: 'square' },
+    connection_variant_kind: 'method',
+    connection_variants: [
+      {
+        catalog_id: 'square-oauth', label_zh: '使用 Square 登录', label_en: 'Sign in with Square',
+        label_es: 'Iniciar sesión con Square', label_fr: 'Se connecter avec Square', label_ko: 'Square로 로그인',
+        label_de: 'Mit Square anmelden', label_ru: 'Войти через Square', label_it: 'Accedi con Square',
+        label_ja: 'Square でログイン', label_pt: 'Entrar com a Square',
+      },
+      {
+        catalog_id: 'square', label_zh: '使用个人访问令牌', label_en: 'Use a personal access token',
+        label_es: 'Usar un token de acceso personal', label_fr: 'Utiliser un jeton d’accès personnel',
+        label_ko: '개인 액세스 토큰 사용', label_de: 'Persönlichen Zugriffstoken verwenden',
+        label_ru: 'Использовать личный токен доступа', label_it: 'Usa un token di accesso personale',
+        label_ja: '個人アクセストークンを使う', label_pt: 'Usar um token de acesso pessoal',
+      },
+    ],
     connection_setup: {
       guide_url: 'https://developer.squareup.com/docs/build-basics/access-tokens',
       guide_label_zh: '查看 Square 官方访问令牌指南',
@@ -397,6 +417,17 @@ help_it: "Copia l'Access Token di produzione da Square Developer Console. Critto
       ],
     },
     allowed_tools: [...DIRECT_COMMERCE_TOOLS], tool_policies: POLICIES, transport_template: TRANSPORT,
+  },
+  {
+    id: 'square-oauth', catalog_parent_id: 'square', display_name: 'Square', category: 'commerce',
+    ...SQUARE_BRANDING,
+    auth_mode: 'mcp_dcr',
+    oauth_resource_url: 'https://mcp.squareup.com/mcp',
+    allowed_tools: [...DIRECT_COMMERCE_TOOLS], tool_policies: POLICIES,
+    transport_template: {
+      kind: 'stdio', command: '${ORKAS_NODE}', args: ['${ORKAS_PC_DIR}/bin/direct-commerce-mcp-server.cjs'],
+      oauth_env_key: 'ORKAS_SQUARE_MCP_ACCESS_TOKEN', proxy_target_url: 'https://mcp.squareup.com/mcp',
+    },
   },
   {
     id: 'instacart-shopping', setup_guide_id: 'instacart-shopping', display_name: 'Instacart Shopping', category: 'commerce',

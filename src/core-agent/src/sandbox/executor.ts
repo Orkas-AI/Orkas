@@ -202,6 +202,19 @@ export function resolveShellTarget(shell: string, command: string, platform: Nod
       && shellBaseName(executable).replace(/\.exe$/i, "") === "powershell" };
 }
 
+/** PowerShell writes its own output, and decodes native output it relays, in
+ * the console code page: cp857 on Turkish Windows, cp850 on Portuguese, cp866
+ * on Russian. decodeProcessOutput knows only UTF-8, the CJK pages and
+ * windows-1252, so those users saw `S™ZLšK` for `SÖZLÜK` and copied the
+ * garbled names back into paths and files (U005, 2026-11-30). Ask for UTF-8
+ * (no BOM) before the command runs. `$OutputEncoding` also covers text piped
+ * from PowerShell into programs such as `python -`. A host without a console
+ * keeps its previous encoding instead of failing the command. */
+export const POWERSHELL_UTF8_PRELUDE = [
+  "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }",
+  "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+].join("\n");
+
 export function buildShellInvocation(
   shell: string,
   command: string,
@@ -217,6 +230,7 @@ export function buildShellInvocation(
     // powershell.exe otherwise normalizes a failed native child's exit code to
     // 1. Preserve $LASTEXITCODE so process tools can report the real code.
     const powershellCommand = [
+      POWERSHELL_UTF8_PRELUDE,
       "& {",
       executableCommand,
       "$orkasCommandSucceeded = $?",

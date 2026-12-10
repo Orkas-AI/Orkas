@@ -61,7 +61,7 @@ Keep Orkas open and online, then check the status under **Account settings > Dat
 
 ## Notifications, microphone, or update issue
 
-For task notifications, check **Account settings > General** and the operating system's notification permission. For commercial voice input, confirm sign-in and credits; the open-source build uses its configured Orkas API Key. For either build, check that a microphone is available and allowed in system settings. For an official app update (commercial edition only), save current work, then use **Account settings > General > App & updates** to download it and **Restart to update**.
+For task notifications, check **Account settings > General > System notifications** and your computer's notification permission. For commercial voice input, confirm sign-in and credits. The open-source build uses its configured Orkas API Key. Check that a microphone is available and allowed in system settings. For an official app update (commercial edition only), save current work, then use **Account settings > General > App & updates** to download it and **Restart to update**.
 
 ## When normal recovery is not enough
 

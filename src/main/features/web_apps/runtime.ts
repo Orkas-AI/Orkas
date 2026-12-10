@@ -209,6 +209,10 @@ export class WebAppRuntime {
       if(!this.dataOpening.has(file)&&this.dataConnections.size+this.dataOpening.size>=4)return error('E_BUSY');
       const boundary=this.preview?.storageRoot ?? userLocalRoot(s.uid);
       if(!isPathAllowed(file,[boundary]))return error('E_FILE');
+      if(!this.preview && await fs.lstat(file+'.previous').then(() => true, (cause: NodeJS.ErrnoException) => {
+        if (cause.code === 'ENOENT') return false;
+        throw cause;
+      })) return error('E_BUSY');
       if(!this.dataOpening.has(file))this.dataOpening.set(file,(async()=>{
         const owner=this.preview?null:this.host.dataOwner?.(s.uid,s.bundle.key,file,s.manifest.data);
         const opened=owner?await owner.open():new LocalAppData(file,boundary,s.manifest.data);

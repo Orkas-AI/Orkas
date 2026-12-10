@@ -757,8 +757,8 @@ registerProcessor('orkas-asr-capture', C);`;
         ? 'chat.mic_stop_title' : 'chat.mic_title';
       const titleFallback = p === 'connecting' ? 'Connecting…' : p === 'finalizing' ? 'Finishing recognition…' : (p === 'recording' || p === 'connecting')
         ? 'Stop recording' : 'Voice input';
-      buttonEl.title = _t(titleKey, titleFallback);
-      buttonEl.setAttribute('aria-label', buttonEl.title);
+      buttonEl.dataset.i18nAriaLabel = titleKey;
+      buttonEl.setAttribute('aria-label', _t(titleKey, titleFallback));
       buttonEl.setAttribute('aria-pressed', String(p === 'recording'));
     }
 

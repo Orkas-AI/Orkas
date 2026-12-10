@@ -43,6 +43,7 @@ import {
   closeInteractiveCliSession,
   listInteractiveCliSessions,
   readInteractiveCliSession,
+  reportInteractiveCliPanelState,
   sendInteractiveCliInput,
 } from '../model/core-agent/interactive-cli-sessions.js';
 import { getActiveUserId } from '../features/users.js';
@@ -350,6 +351,15 @@ export const invokeHandlers = {
     if (typeof payload?.session_id !== 'string' || !payload.session_id) throw new Error('invalid session_id');
     return { session: readInteractiveCliSession(ctx.userId, payload.session_id) };
   },
+
+  'interactiveCli.reportPanelState': async (
+    payload: { session_id?: unknown; conversation_id?: unknown; request_id?: unknown; panel_state?: unknown },
+    ctx: { userId: string },
+  ) => ({
+    accepted: typeof payload.session_id === 'string' && reportInteractiveCliPanelState(
+      ctx.userId, payload.conversation_id, payload.session_id, payload.request_id, payload.panel_state,
+    ),
+  }),
 
   'interactiveCli.send': async (
     payload: { session_id?: unknown; input?: unknown; add_newline?: unknown; sensitive?: unknown },

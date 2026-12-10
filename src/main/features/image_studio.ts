@@ -1125,6 +1125,7 @@ async function renderHtmlSnapshot(projectDirAbs: string, manifest: ImageStudioMa
     webPreferences: hardenedWebPreferences({ session: ses, backgroundThrottling: false }),
   });
   const abort = () => { try { win.destroy(); } catch { /* already closed */ } };
+  const capture = () => withTimeout(win.webContents.capturePage(), timeoutMs(), 'E_IMAGE_STUDIO_CAPTURE_TIMEOUT: screenshot capture timed out.');
   pdf?.signal?.addEventListener('abort', abort, { once: true });
   try {
     pdf?.signal?.throwIfAborted();
@@ -1166,7 +1167,8 @@ async function renderHtmlSnapshot(projectDirAbs: string, manifest: ImageStudioMa
         img.addEventListener('load', resolve, { once: true });
         img.addEventListener('error', resolve, { once: true });
       })));
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Printed pages synchronize with the native compositor before capture.
+      if (!${Boolean(pdf)}) await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const requiredCopy = JSON.parse(${requiredCopyLiteral});
       const visibleText = (element) => Array.from(String(element.innerText || ''))
         .filter((char) => !/\\s/u.test(char));
@@ -1270,7 +1272,11 @@ async function renderHtmlSnapshot(projectDirAbs: string, manifest: ImageStudioMa
         message: `The image composition has ${layout.scrollingAreas} scrolling area(s). Fit the complete layout inside the declared canvas before taking another snapshot.`,
       }] };
     }
-    const captured = await withTimeout(win.webContents.capturePage(), timeoutMs(), 'E_IMAGE_STUDIO_CAPTURE_TIMEOUT: screenshot capture timed out.');
+    // Wake the hidden compositor after the switch to print media. The first
+    // capture can return the previous frame, so take the comparison capture
+    // after the compositor has been asked to paint the new layout.
+    if (pdf) await capture();
+    const captured = await capture();
     const bytes = await normalizeImageStudioSnapshot(captured.toPNG(), manifest.canvas);
     const image = electron.nativeImage.createFromBuffer(bytes);
     if (pdf) {

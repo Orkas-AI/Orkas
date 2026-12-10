@@ -142,7 +142,8 @@ test.describe('conversation message-list scrolling', () => {
       // the active-turn identity and the history response from the real IPC.
       runtime.apiFetch = async (url: string, ...args: unknown[]) => {
         const response = await apiFetch(url, ...args);
-        if (!url.includes('/history?') || !url.endsWith('&live=1')) return response;
+        const request = new URL(url, window.location.href);
+        if (!request.pathname.endsWith('/history') || request.searchParams.get('live') !== '1') return response;
         const data = await response.json();
         const record = data.live_display?.turns[0]?.records.at(-1);
         if (!record) throw new Error('Expected an active display snapshot');

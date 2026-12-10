@@ -301,18 +301,25 @@ function writeEmbeddingModel(): void {
 }
 
 describe('codesign-adhoc runtime gate', () => {
-  it('removes the better-sqlite3 rebuild-only test extension before closed-world validation', () => {
-    const releaseDir = path.join(tmpDir, 'node_modules', 'better-sqlite3', 'build', 'Release');
+  it('keeps only the better-sqlite3 runtime binding when the rebuild leaves extra binaries', () => {
+    const nodeModules = path.join(tmpDir, 'node_modules');
+    const sqliteDir = path.join(nodeModules, 'better-sqlite3');
+    const releaseDir = path.join(sqliteDir, 'build', 'Release');
+    const rebuildDir = path.join(sqliteDir, 'bin', 'darwin-arm64-146');
     fs.mkdirSync(releaseDir, { recursive: true });
+    fs.mkdirSync(rebuildDir, { recursive: true });
     const production = path.join(releaseDir, 'better_sqlite3.node');
     const testExtension = path.join(releaseDir, 'test_extension.node');
+    const hostCopy = path.join(rebuildDir, 'better-sqlite3.node');
     fs.writeFileSync(production, 'production');
     fs.writeFileSync(testExtension, 'test-only');
+    fs.writeFileSync(hostCopy, 'host-only');
 
-    afterPack.__test.pruneBetterSqlite3BuildArtifacts(path.join(tmpDir, 'node_modules'));
+    afterPack.__test.pruneBetterSqlite3BuildArtifacts(nodeModules);
 
-    expect(fs.existsSync(production)).toBe(true);
+    expect(fs.readFileSync(production, 'utf8')).toBe('production');
     expect(fs.existsSync(testExtension)).toBe(false);
+    expect(fs.existsSync(hostCopy)).toBe(false);
   });
 
   it('verifies packed runtime payload before signing can continue', async () => {

@@ -22,6 +22,7 @@ const RUNTIME_INJECTED = new Set([
   '--turn-nav-preview-y', // modules/conversation-turn-nav.js
   '--task-side-panel-header-height', // modules/task-side-panel.js; task_side_panel_e2e_layout.spec.ts
   '--activity-group-height', // modules/web-assist.js, set before `.is-contained` applies it
+  '--conv-item-title-inset', // modules/task-unread.js, measured from the sidebar row's title
 ]);
 
 function readRendererCss() {

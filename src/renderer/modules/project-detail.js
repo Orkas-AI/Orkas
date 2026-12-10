@@ -37,6 +37,7 @@ const _PROJECT_DETAIL_STABLE_ERROR_CODES = new Set([
   'forbidden',
   'invalid_target',
   'agent_disabled',
+  'task_edit_conflict',
 ]);
 
 function _projectDetailFailureCode(errLike, fallback) {
@@ -104,7 +105,7 @@ function _setProjectDetailBusy(busy) {
 // ── Public: navigate-into ──────────────────────────────────────────────
 
 /** Called by boot.js setView('project', pid) on entry. */
-async function loadProjectDetail(pid, { refreshShared = false, recordVisit = refreshShared } = {}) {
+async function loadProjectDetail(pid, { refreshShared = false, recordVisit = refreshShared, projectTab = 'recap' } = {}) {
   _closeProjectDriverHint();
   const loadSeq = ++_projectDetailLoadSeq;
   const libraryRevision = _projectLibraryRevision;
@@ -114,6 +115,7 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     && account === (typeof currentUserId === 'string' ? currentUserId : '');
   const prevPid = _projectDetailPid;
   if (prevPid !== pid) {
+    _projectTodoPendingFocus = null;
     _projectDetailResolvedPid = '';
     _projectLibraryScopeGeneration++;
   }
@@ -131,9 +133,15 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     _renderProjectDetailEmpty();
     return;
   }
+  const newVisit = recordVisit || prevPid !== _projectDetailPid;
+  if (newVisit) {
+    _projectDetailActiveTab = projectTab;
+    _projectSideActiveTabs.context = 'goal';
+  }
+  if (typeof loadProjectGoal === 'function') void loadProjectGoal(pid);
+  if (typeof loadProjectRecap === 'function') void loadProjectRecap(pid);
   if (prevPid !== _projectDetailPid || !_projectDetailMeta) {
     _projectTodos = [];
-    _projectTodoMembers = [];
     _projectTodoMemberScope = '';
     _setTodoLoadError(false);
     _renderProjectTodosList();
@@ -160,6 +168,9 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     if (_projectDetailActiveTab === 'auto') {
       _ensureProjectAutoTabLoaded(_projectDetailPid);
     }
+  } else if (newVisit) {
+    _syncProjectDetailTabState();
+    _syncProjectSideTabState('context');
   }
   _setProjectDetailBusy(true);
   // The visible Tasks tab needs this project's conversation rows. Batch 25
@@ -212,12 +223,6 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
       _renderProjectAgents();
     }).catch(() => { /* the batch below owns the load failure */ });
     void _loadProjectMemory(pid);
-    // The goal (a navigation load also picks the first Context tab) and what
-    // changed since the last visit (a navigation or another project starts a visit).
-    if (typeof loadProjectGoal === 'function') void loadProjectGoal(pid, { chooseTab: recordVisit });
-    const openOnNews = !_projectDetailTabRequested;
-    _projectDetailTabRequested = false;
-    if (typeof loadProjectRecap === 'function') void loadProjectRecap(pid, { newVisit: recordVisit || prevPid !== pid, openOnNews });
     // These cards read persisted project files. Show each answer as soon as it
     // arrives, even if an unrelated card or startup refresh is still pending.
     instructionsCall.then((res) => {
@@ -281,7 +286,7 @@ function _renderProjectDetailEmpty() {
   _stopProjectKbEventSubscription();
   _setProjectDetailRenameMode(false);
   const titleEl = document.getElementById('project-detail-title');
-  if (titleEl) titleEl.textContent = '';
+  if (titleEl) titleEl.textContent = titleEl.title = '';
   const agents = document.getElementById('project-agents-list');
   const files = document.getElementById('project-files-list');
   if (agents) agents.innerHTML = '';
@@ -325,7 +330,7 @@ function _renderProjectDetail({ hydrateSecondary = true, refreshMemory = hydrate
   if (addAgentBtn) addAgentBtn.hidden = false;
 
   const titleEl = document.getElementById('project-detail-title');
-  if (titleEl) titleEl.textContent = project?.name || '';
+  if (titleEl) titleEl.textContent = titleEl.title = project?.name || '';
   if (typeof _refreshUnreadTaskIndicators === 'function') {
     _refreshUnreadTaskIndicators(_projectDetailPid);
   }
@@ -366,27 +371,17 @@ function _renderProjectDetail({ hydrateSecondary = true, refreshMemory = hydrate
 }
 
 /** Tab nav binding: switch panel visibility + remember the active tab. */
-let _projectDetailActiveTab = 'tasks';
-// A visit with news opens on What's new, unless its navigation asked for a tab
-// (the To-dos page's project link). The tab it took over comes back once What's
-// new is gone.
-let _projectDetailTabRequested = false;
-let _projectDetailTabBeforeNews = '';
-function _openProjectDetailNewsTab() {
-  if (_projectDetailActiveTab === 'recap') return;
-  _projectDetailTabBeforeNews = _projectDetailActiveTab;
-  _projectDetailActiveTab = 'recap';
-}
+let _projectDetailActiveTab = 'recap';
 function _bindProjectDetailTabs() {
   const tabs = Array.from(document.querySelectorAll('.project-detail-tab'));
   if (!tabs.length) return;
-  const available = new Set(tabs.map((tab) => tab.dataset.projectTab || 'tasks'));
-  if (!available.has(_projectDetailActiveTab)) _projectDetailActiveTab = 'tasks';
+  const available = new Set(tabs.map((tab) => tab.dataset.projectTab));
+  if (!available.has(_projectDetailActiveTab)) _projectDetailActiveTab = 'recap';
   for (const tab of tabs) {
     if (tab.dataset.bound !== '1') {
       tab.dataset.bound = '1';
       tab.addEventListener('click', () => {
-        _projectDetailActiveTab = tab.dataset.projectTab || 'tasks';
+        _projectDetailActiveTab = tab.dataset.projectTab || 'recap';
         _syncProjectDetailTabState();
         if (_projectDetailActiveTab === 'auto') {
           _ensureProjectAutoTabLoaded(_projectDetailPid);
@@ -401,7 +396,6 @@ function _bindProjectDetailTabs() {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
         event.preventDefault();
         const step = event.key === 'ArrowRight' ? 1 : -1;
-        // What's new is present only with news; arrows skip it while hidden.
         const visible = tabs.filter((item) => !item.hidden);
         const current = visible.indexOf(tab);
         const next = visible[(current + step + visible.length) % visible.length] || tab;
@@ -459,20 +453,15 @@ function _keepProjectTabInStrip(tab) {
 
 function _syncProjectDetailTabState() {
   const tabs = document.querySelectorAll('.project-detail-tab');
-  // A tab that is not present (What's new without news) cannot stay selected.
-  const active = Array.from(tabs).find((tab) => (tab.dataset.projectTab || 'tasks') === _projectDetailActiveTab);
-  if (active?.hidden) {
-    _projectDetailActiveTab = _projectDetailTabBeforeNews || 'tasks';
-    _projectDetailTabBeforeNews = '';
-  }
   if (_projectDetailActiveTab !== 'todo') {
+    _projectTodoPendingFocus = null;
     _closeProjectDriverHint();
     if (_todoAssignPicker) _closeTodoAssignPicker(document.getElementById('project-todo-list'));
   }
   const panels = document.querySelectorAll('.project-detail-tab-panel');
   let selectedTab = null;
   for (const tab of tabs) {
-    const selected = (tab.dataset.projectTab || 'tasks') === _projectDetailActiveTab;
+    const selected = tab.dataset.projectTab === _projectDetailActiveTab;
     if (selected) selectedTab = tab;
     tab.classList.toggle('is-active', selected);
     tab.setAttribute('role', 'tab');
@@ -488,14 +477,12 @@ function _syncProjectDetailTabState() {
     tools.hidden = tools.dataset.projectTools !== _projectDetailActiveTab;
   }
   _keepProjectTabInStrip(selectedTab);
-  // Showing What's new is the user seeing it.
-  if (typeof acknowledgeProjectRecapIfVisible === 'function') acknowledgeProjectRecapIfVisible();
 }
 
 /** The right rail has two compact tab groups. Their cards stay fixed in the
  *  three-row rail while only the content inside each card switches. */
 const _projectSideActiveTabs = {
-  context: 'instructions',
+  context: 'goal',
   resources: 'agents',
 };
 
@@ -515,7 +502,6 @@ function _bindProjectSideTabs() {
       tab.dataset.bound = '1';
       tab.addEventListener('click', () => {
         _projectSideActiveTabs[group] = tab.dataset.projectSideTab || '';
-        if (group === 'context' && typeof projectGoalNoteTabChoice === 'function') projectGoalNoteTabChoice();
         _syncProjectSideTabState(group);
       });
       tab.addEventListener('keydown', (event) => {
@@ -526,7 +512,6 @@ function _bindProjectSideTabs() {
         const visible = tabs.filter((item) => !item.hidden);
         const next = visible[(visible.indexOf(tab) + step + visible.length) % visible.length] || tabs[(current + step + tabs.length) % tabs.length];
         _projectSideActiveTabs[group] = next.dataset.projectSideTab || '';
-        if (group === 'context' && typeof projectGoalNoteTabChoice === 'function') projectGoalNoteTabChoice();
         _syncProjectSideTabState(group);
         next.focus();
       });
@@ -1001,8 +986,9 @@ function _renderProjectMemoryList() {
     edit.className = 'project-memory-item-action';
     edit.dataset.action = 'project-memory-edit';
     edit.dataset.memoryIndex = String(index);
-    edit.title = t('project.memory.edit');
-    edit.setAttribute('aria-label', edit.title);
+    edit.setAttribute('data-action-tooltip', '');
+    edit.setAttribute('data-i18n-aria-label', 'project.memory.edit');
+    edit.setAttribute('aria-label', t('project.memory.edit'));
     edit.innerHTML = _projectUiIconHtml('edit-pencil');
     actions.appendChild(edit);
 
@@ -1011,8 +997,9 @@ function _renderProjectMemoryList() {
     remove.className = 'project-memory-item-action is-danger';
     remove.dataset.action = 'project-memory-delete';
     remove.dataset.memoryIndex = String(index);
-    remove.title = t('project.memory.delete');
-    remove.setAttribute('aria-label', remove.title);
+    remove.setAttribute('data-action-tooltip', '');
+    remove.setAttribute('data-i18n-aria-label', 'project.memory.delete');
+    remove.setAttribute('aria-label', t('project.memory.delete'));
     remove.innerHTML = _projectUiIconHtml('trash');
     actions.appendChild(remove);
     row.appendChild(actions);
@@ -1250,6 +1237,7 @@ function _bindProjectMemory() {
 
 let _projectTodos = [];
 let _projectTodoLoadSeq = 0;
+let _projectTodoPendingFocus = null;
 let _projectTodoMutating = false;
 let _todoEditorTaskId = null;
 // null means the editor is closed; '' is the valid account-global scope.
@@ -1267,12 +1255,13 @@ let _todoEditorAgents = [];
 let _todoEditorOwnerChanged = false;
 let _todoEditorAgentLoadSeq = 0;
 let _todoEditorAgentLoading = false;
-// Attachment editor state. `_todoEditorTid` is the task id the editor stages
-// attachments under: the real task id in edit mode, or a client pre-allocated
-// draft id in create mode (adopted by create on save, discarded on cancel).
+// Existing tasks use a separate local draft for newly selected attachments.
+// For a new task, the pre-allocated task id still owns its creation draft.
 // `_todoEditorAttachments` = [{ tempId?, name, displayName, kind, bytes, status }],
 // same shape the composer/auto editors use so the chip render can be shared.
 let _todoEditorTid = null;
+let _todoEditorAttachmentDraftId = null;
+let _todoEditorCreateId = null;
 let _todoEditorAttachments = [];
 // Existing tasks keep their files until the user commits the editor.
 let _todoEditorRemovedAttachments = new Set();
@@ -1281,14 +1270,12 @@ let _todoEditorSavedTid = false; // true once a create-draft's files are adopted
 // A fresh `t_<12hex>` matching the backend TASK_ID_RE, so the editor can stage
 // attachments before the task JSON exists (create adopts the draft dir).
 function _genTodoTaskId() {
-  let hex = '';
-  for (let i = 0; i < 12; i += 1) hex += Math.floor(Math.random() * 16).toString(16);
-  return 't_' + hex;
+  return 't_' + Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 // Lazily pin the id attachments upload to. Edit mode already has one.
 function _ensureTodoEditorTid() {
-  if (!_todoEditorTid) _todoEditorTid = _genTodoTaskId();
+  if (!_todoEditorTid) _todoEditorTid = (_todoEditorCreateId ||= _genTodoTaskId());
   return _todoEditorTid;
 }
 
@@ -1309,6 +1296,14 @@ function _todoAttachAccept() {
   return (typeof CHAT_ATTACH_ACCEPT !== 'undefined' && Array.isArray(CHAT_ATTACH_ACCEPT)) ? CHAT_ATTACH_ACCEPT : [];
 }
 
+function _focusProjectTodo(pid, id) {
+  const tab = document.querySelector('.project-detail-tab[data-project-tab="todo"]');
+  if (!tab || pid !== _projectDetailPid) return;
+  _projectTodoPendingFocus = { pid, id, account: currentUserId };
+  tab.click();
+  tab.focus({ preventScroll: true });
+}
+
 async function _loadProjectTodos(pid) {
   const loadSeq = ++_projectTodoLoadSeq;
   const account = typeof currentUserId === 'string' ? currentUserId : '';
@@ -1316,7 +1311,6 @@ async function _loadProjectTodos(pid) {
     && account === (typeof currentUserId === 'string' ? currentUserId : '');
   if (!pid) {
     _projectTodos = [];
-    _projectTodoMembers = [];
     _projectTodoMemberScope = '';
     _renderProjectTodosList();
     return;
@@ -1337,21 +1331,39 @@ async function _loadProjectTodos(pid) {
   if (!isCurrent()) return;
   _projectTodos = nextTodos;
   _renderProjectTodosList();
+  const target = _projectTodoPendingFocus;
+  if (target?.pid === pid && target.account === account &&
+      currentView === 'project' && _projectDetailActiveTab === 'todo') {
+    const found = _revealTodoCard(document.getElementById('project-todo-list'), pid, target.id);
+    if (found || fresh) _projectTodoPendingFocus = null;
+    if (!found && fresh) uiToast(t('todo.notification.unavailable'));
+  }
 }
 
 // Disclosure preferences are presentation-only and never rewrite task records.
 const _todoCollapsed = new Map();
-const _todoExpanded = new Set();
-function _todoContentKey(tid, context) {
-  return JSON.stringify([typeof currentUserId === 'string' ? currentUserId : '',
-    context.global ? 'global' : 'project', context.pid || '', tid]);
-}
 function _todoBoardStatus(status) {
   return _PROJECT_TODO_STATUSES.includes(status) ? status : 'todo';
 }
 
 function _projectTodoContext() {
-  return { pid: _projectDetailPid, tasks: _projectTodos, agents: _projectAvailableAgents(_projectDetailMeta), project: _projectDetailMeta?.project };
+  return { pid: _projectDetailPid, tasks: _projectTodos, agents: _projectAvailableAgents(_projectDetailMeta),
+    project: _projectDetailMeta?.project };
+}
+
+// To-dos a task still waits for in its own scope. A dependency missing from the
+// loaded list counts as resolved, as it does for auto-advance; the main process
+// re-checks before Process now starts anything.
+function _todoOpenDependencies(task, context) {
+  const deps = Array.isArray(task?.depends_on) ? task.depends_on : [];
+  if (!deps.length) return [];
+  const byId = new Map((context?.tasks || []).filter(Boolean).map((item) => [item.id, item]));
+  return deps.map((id) => byId.get(id)).filter((dep) => dep && (dep.status || 'todo') !== 'done');
+}
+
+function _todoDependencyName(task) {
+  const first = String(task?.content || '').split('\n').map((line) => line.trim()).find(Boolean) || '';
+  return first.length > 24 ? `${first.slice(0, 24)}…` : first;
 }
 
 /** Today as the same local `YYYY-MM-DD` a due date is stored in. */
@@ -1423,6 +1435,19 @@ function _setTodoColumnCollapsed(body, collapsed) {
   column.querySelector('.todo-collapse').setAttribute('aria-expanded', String(!collapsed));
 }
 
+function _revealTodoCard(host, pid, id) {
+  const row = Array.from(host?.querySelectorAll('.project-todo-item[data-tid]') || [])
+    .find(el => el.dataset.tid === id && (el.dataset.pid || '') === pid);
+  if (!row) return false;
+  // Reveal the card temporarily if its column is normally collapsed.
+  const body = row.closest('.todo-column-body');
+  if (body?.hidden) _setTodoColumnCollapsed(body, false);
+  row.classList.add('is-highlighted');
+  row.scrollIntoView({ block: 'center' });
+  setTimeout(() => row.classList.remove('is-highlighted'), 2500);
+  return true;
+}
+
 function _renderTodoBoard(tasks, context, scope) {
   const board = document.createElement('div');
   board.className = 'todo-board';
@@ -1434,7 +1459,7 @@ function _renderTodoBoard(tasks, context, scope) {
     const key = scope + ':' + status;
     const collapsed = _todoCollapsed.has(key) ? _todoCollapsed.get(key) : status === 'done';
     const column = document.createElement('section');
-    // `is-collapsed` lets both boards narrow a collapsed lane to a strip.
+    // Both boards retain the horizontal status header when cards are folded.
     column.className = 'todo-column is-' + status + (collapsed ? ' is-collapsed' : '');
     column.dataset.status = status;
     const header = document.createElement('div');
@@ -1442,9 +1467,11 @@ function _renderTodoBoard(tasks, context, scope) {
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'todo-collapse';
+    toggle.title = t('project.todo.status_' + status);
     toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.innerHTML = '<span class="project-todo-status-dot"></span><span class="todo-collapse-label">'
-      + escapeHtml(t('project.todo.status_' + status)) + '</span><span class="project-detail-tab-count">'
+    const statusIcon = typeof uiIconHtml === 'function' ? uiIconHtml(_PROJECT_TODO_STATUS_ICONS[status], 'todo-status-icon') : '';
+    toggle.innerHTML = statusIcon + '<span class="todo-collapse-label">'
+      + escapeHtml(toggle.title) + '</span><span class="project-detail-tab-count">'
       + items.length + '</span>'
       + (typeof uiIconHtml === 'function' ? uiIconHtml('chevron-down', 'todo-disclosure-chevron') : '');
     const body = document.createElement('div');
@@ -1456,6 +1483,17 @@ function _renderTodoBoard(tasks, context, scope) {
       _todoCollapsed.set(key, nextCollapsed);
     });
     header.appendChild(toggle);
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'project-todo-menu todo-lane-add';
+    add.title = t('project.todo.add') + ' · ' + toggle.title;
+    add.setAttribute('aria-label', add.title);
+    add.innerHTML = typeof uiIconHtml === 'function' ? uiIconHtml('plus') : '+';
+    add.addEventListener('click', () => {
+      const createContext = context.resolve ? _globalTodoCreateContext() : context;
+      _openProjectTodoEditor(null, createContext, status);
+    });
+    header.appendChild(add);
     for (const task of items) {
       const taskContext = context.resolve ? context.resolve(task) : context;
       body.appendChild(_renderTodoCard(task, taskContext));
@@ -1498,11 +1536,12 @@ function _renderProjectTodosList() {
 function _renderTodoCard(task, context) {
   const status = task.status || 'todo';
   const row = document.createElement('div');
-  const expanded = _todoExpanded.has(_todoContentKey(task.id, context));
-  row.className = 'project-todo-item' + (status === 'done' ? ' is-done' : '')
-    + (expanded ? ' is-expanded' : '');
+  row.className = 'project-todo-item' + (status === 'done' ? ' is-done' : '');
   row.dataset.tid = task.id;
   row.dataset.status = status;
+  const top = document.createElement('div');
+  top.className = 'todo-card-top';
+  row.appendChild(top);
 
   // Keep the same status chip on project and account boards.
   const statusSel = document.createElement('button');
@@ -1510,34 +1549,57 @@ function _renderTodoCard(task, context) {
   statusSel.className = 'btn btn-sm project-todo-status-select is-' + status;
   statusSel.dataset.action = 'todo-status';
   statusSel.dataset.status = status;
-  statusSel.title = t('project.todo.status_' + status);
+  statusSel.title = t('project.todo.move') + ' · ' + t('project.todo.status_' + status);
+  statusSel.setAttribute('aria-label', statusSel.title);
   statusSel.setAttribute('aria-haspopup', 'menu');
-  statusSel.innerHTML = '<span class="project-todo-status-dot"></span>'
-    + `<span class="project-todo-status-label">${escapeHtml(t('project.todo.status_' + status))}</span>`
+  statusSel.innerHTML = `<span class="project-todo-status-label">${escapeHtml(t('project.todo.move'))}</span>`
     + (typeof uiIconHtml === 'function' ? uiIconHtml('chevron-down', 'project-todo-status-caret') : '');
+  top.appendChild(statusSel);
   const content = document.createElement('button');
   content.type = 'button';
   content.dataset.action = 'todo-toggle-content';
-  content.setAttribute('aria-expanded', String(expanded));
   content.className = 'project-todo-title';
-  content.textContent = task.content || '';
+  const parts = _todoReadingParts(task.content);
+  content.textContent = parts.title;
+  content.setAttribute('aria-haspopup', 'dialog');
   row.appendChild(content);
+  if (parts.description) {
+    const summary = document.createElement('p');
+    summary.className = 'todo-card-summary';
+    summary.textContent = _todoPlainPreview(parts.description);
+    row.appendChild(summary);
+  }
+  if (task.note_kind === 'result' && typeof task.note === 'string' && task.note.trim()) {
+    const result = document.createElement('div');
+    result.className = 'project-todo-result';
+    const label = document.createElement('div');
+    label.className = 'project-todo-result-label';
+    label.textContent = t('project.todo.result_note');
+    const text = document.createElement('p');
+    text.textContent = task.note;
+    result.appendChild(label);
+    result.appendChild(text);
+    row.appendChild(result);
+  }
   const menuBtn = document.createElement('button');
   menuBtn.type = 'button';
   menuBtn.className = 'project-todo-menu';
   menuBtn.dataset.action = 'todo-menu';
-  menuBtn.title = t('project.todo.more');
-  menuBtn.setAttribute('aria-label', menuBtn.title);
+  menuBtn.setAttribute('data-action-tooltip', '');
+  menuBtn.setAttribute('data-i18n-aria-label', 'project.todo.more');
+  menuBtn.setAttribute('aria-label', t('project.todo.more'));
   menuBtn.setAttribute('aria-haspopup', 'menu');
   menuBtn.innerHTML = typeof uiIconHtml === 'function'
     ? uiIconHtml('more-horizontal', 'project-todo-menu-icon')
     : '…';
-  row.appendChild(menuBtn);
+  top.appendChild(menuBtn);
   row.dataset.pid = context.pid || '';
   row.dataset.todoScope = context.global ? 'global' : 'project';
   const metaRow = document.createElement('div');
   metaRow.className = 'todo-card-meta';
   const appendMeta = (element) => metaRow.appendChild(element);
+  const actions = document.createElement('div');
+  actions.className = 'todo-card-actions';
   if (context.showProject && context.project) {
     const project = document.createElement(context.pid ? 'button' : 'span');
     if (context.pid) {
@@ -1550,10 +1612,11 @@ function _renderTodoCard(task, context) {
       : '';
     project.innerHTML = projectIcon
       + `<span class="todo-card-project-name">${escapeHtml(context.project.name)}</span>`;
-    appendMeta(project);
+    project.title = context.project.name;
+    row.appendChild(project);
   }
 
-  // Attachment indicator: a paperclip + count when the task carries files (they
+  // Attachment indicator: a paperclip + localized count label when the task carries files (they
   // get copied into the conversation the task starts, like a chat attachment).
   const attachCount = Array.isArray(task.attachments) ? task.attachments.length : 0;
   if (attachCount > 0) {
@@ -1564,19 +1627,37 @@ function _renderTodoCard(task, context) {
     att.title = t('project.todo.attach_count', { n: attachCount });
     att.setAttribute('aria-label', att.title);
     att.innerHTML = (typeof uiIconHtml === 'function' ? uiIconHtml('paperclip', 'project-todo-attach-badge-icon') : '')
-      + `<span>${attachCount}</span>`;
-    appendMeta(att);
+      + `<span>${escapeHtml(t('conversation_info.tab_attachments'))} ${attachCount}</span>`;
+    actions.appendChild(att);
   }
 
-  // Due date: plain text in the meta row, red once the day has passed on an
-  // open task.
+  // Dates precede the task text; completed work never shows an overdue warning.
   if (typeof task.due_at === 'string' && _TODO_DUE_DATE_RE.test(task.due_at)) {
     const overdue = status !== 'done' && task.due_at < _todoLocalToday();
     const due = document.createElement('span');
-    due.className = 'project-todo-due' + (overdue ? ' is-overdue' : '');
+    due.className = 'project-todo-due' + (overdue ? ' is-overdue' : '')
+      + (status !== 'done' && task.due_at === _todoLocalToday() ? ' is-today' : '');
     due.textContent = t(overdue ? 'project.todo.due_overdue' : 'project.todo.due_on', { date: _todoDueLabel(task.due_at) });
+    due.title = due.textContent;
+    if (typeof uiIconHtml === 'function') {
+      due.innerHTML = uiIconHtml('calendar', 'project-todo-due-icon') + `<span>${escapeHtml(due.textContent)}</span>`;
+    }
     if (window.TodoDue) due.appendChild(window.TodoDue.createDot(task));
-    appendMeta(due);
+    top.appendChild(due);
+  }
+
+  // Dependencies: an open to-do names the to-dos it still waits for. Auto-advance
+  // and Process now start it only after they are done (requester, 2026-11-30).
+  const waiting = status === 'done' ? [] : _todoOpenDependencies(task, context);
+  if (waiting.length) {
+    const names = waiting.map(_todoDependencyName);
+    const wait = document.createElement('span');
+    wait.className = 'project-todo-waiting';
+    wait.textContent = t('project.todo.waiting_on', {
+      items: names.slice(0, 2).join(' · ') + (names.length > 2 ? ` +${names.length - 2}` : ''),
+    });
+    wait.title = t('project.todo.waiting_on', { items: names.join(' · ') });
+    appendMeta(wait);
   }
 
   // Open the latest successfully dispatched execution on every todo board.
@@ -1591,7 +1672,17 @@ function _renderTodoCard(task, context) {
     conversation.innerHTML = (typeof uiIconHtml === 'function'
       ? uiIconHtml('message-square', 'project-todo-conversation-icon')
       : '') + `<span>${escapeHtml(t('project.todo.conversation'))}</span>`;
-    appendMeta(conversation);
+    actions.appendChild(conversation);
+  } else if (_todoCanRun(task)) {
+    const run = document.createElement('button');
+    run.type = 'button';
+    run.className = 'project-todo-conversation project-todo-run';
+    run.dataset.action = 'todo-run';
+    run.title = t('project.todo.run');
+    run.setAttribute('aria-label', run.title);
+    run.innerHTML = (typeof uiIconHtml === 'function' ? uiIconHtml('play', 'project-todo-conversation-icon') : '')
+      + `<span>${escapeHtml(run.title)}</span>`;
+    actions.appendChild(run);
   }
 
   // Assignment chip: (re)assign the task to one of the project's bound agents
@@ -1620,8 +1711,8 @@ function _renderTodoCard(task, context) {
       clear.type = 'button';
       clear.className = 'project-todo-assign-clear';
       clear.dataset.action = 'todo-unassign';
-      clear.title = t('project.todo.assign_none');
-      clear.setAttribute('aria-label', clear.title);
+      clear.dataset.actionTooltip = '';
+      clear.setAttribute('aria-label', t('project.todo.assign_none'));
       clear.innerHTML = typeof uiIconHtml === 'function'
         ? uiIconHtml('x', 'project-todo-assign-clear-icon')
         : '×';
@@ -1640,12 +1731,240 @@ function _renderTodoCard(task, context) {
     appendMeta(assignee);
   }
 
-  // Keep assignment on the left and status on the right of the card footer.
-  // Appending in visual order also keeps keyboard navigation predictable.
-  appendMeta(statusSel);
-  if (metaRow) row.appendChild(metaRow);
+  row.appendChild(metaRow);
+  row.appendChild(actions);
 
   return row;
+}
+
+// Content remains a single persisted field. Splitting its first line is display
+// only: the complete original Markdown is always shown and edited unchanged.
+function _todoReadingParts(content) {
+  const text = String(content || '').trim();
+  const newline = text.indexOf('\n');
+  const first = newline < 0 ? text : text.slice(0, newline);
+  return {
+    title: first.replace(/^#{1,6}\s+/, '').replace(/\*\*|__/g, ''),
+    description: newline < 0 ? '' : text.slice(newline + 1).trim(),
+  };
+}
+
+function _todoPlainPreview(content) {
+  // A bounded preview avoids parsing every long document on each board paint.
+  const text = String(content || '').slice(0, 1200);
+  if (typeof renderMarkdown !== 'function') return text;
+  const preview = document.createElement('template');
+  preview.innerHTML = _todoMarkdown(text);
+  for (const node of preview.content.querySelectorAll('p,li,h1,h2,h3,h4,pre,tr')) node.appendChild(document.createTextNode(' '));
+  return preview.content.textContent.replace(/\s+/g, ' ').trim();
+}
+
+function _todoMarkdown(content) {
+  // To-do content was previously literal text. Preserve tag-shaped literals
+  // instead of silently dropping them as unknown HTML. Code and standard
+  // angle-bracket URL/email autolinks retain the shared Markdown behavior.
+  const escaped = _splitMarkdownProseCode(String(content || '')).map(segment =>
+    segment.kind === 'code' ? segment.text
+      : segment.text.replace(/<(?=\/?[A-Za-z][\w:-]*(?:\s[^<>]*?)?\/?>)/g, '&lt;')
+        // Dotted filenames in prose are parsed as tags, while ](<...>) is a Markdown link destination.
+        .replace(/(?<!\]\()<(?=[A-Za-z][\w-]*\.[\w.-]+>)/g, '&lt;')).join('');
+  return renderMarkdown(escaped);
+}
+
+let _todoDetail = null;
+
+function _closeTodoDetail(restoreFocus = true) {
+  const state = _todoDetail;
+  if (!state) return;
+  _todoDetail = null;
+  state.observer.disconnect();
+  document.removeEventListener('keydown', state.keydown, true);
+  window.removeEventListener('i18n-change', state.repaint);
+  state.host.closest('.panel')?.removeAttribute('inert');
+  _closeTodoAssignPicker();
+  state.overlay.remove();
+  _restoreTodoScroll(state.host, state.scroll);
+  if (restoreFocus) {
+    const row = Array.from(state.host.querySelectorAll('.project-todo-item'))
+      .find(el => el.dataset.tid === state.tid && (el.dataset.pid || '') === state.pid);
+    row?.querySelector('.project-todo-title')?.focus({ preventScroll: true });
+  }
+}
+
+function _openTodoDetail(tid, context, host, resolveContext) {
+  _closeTodoDetail(false);
+  const overlay = document.createElement('div');
+  overlay.id = 'todo-detail-overlay';
+  overlay.className = 'modal-overlay todo-detail-overlay open';
+  overlay.innerHTML = '<section class="todo-detail-panel" role="dialog" aria-modal="true" aria-labelledby="todo-detail-title"></section>';
+  document.querySelector('.main-content').appendChild(overlay);
+  const state = {
+    overlay, host, tid, pid: context.pid || '', resolveContext,
+    account: currentUserId, scroll: _captureTodoScroll(host), signature: '',
+  };
+  _todoDetail = state;
+  host.closest('.panel')?.setAttribute('inert', '');
+  state.repaint = () => _paintTodoDetail();
+  state.keydown = (event) => {
+    if (event.isComposing || event.keyCode === 229 || !_uiIsTopDialogOverlay(overlay)) return;
+    if (Array.from(document.querySelectorAll('.modal-overlay.open'))
+      .some(element => element !== overlay && element.getClientRects().length)) return;
+    // Shared menus own their first Escape and keyboard navigation, even
+    // when the AiSelect popover is portaled outside the reading dialog.
+    if (document.querySelector('.context-menu, .ai-select-popover:not([hidden])')) return;
+    if (_uiTrapDialogTab(overlay, event)) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      _closeTodoDetail();
+    }
+  };
+  document.addEventListener('keydown', state.keydown, true);
+  window.addEventListener('i18n-change', state.repaint);
+  state.observer = new MutationObserver(() => {
+    const panel = host.closest('.panel');
+    if (state.account !== currentUserId || !host.isConnected || panel?.style.display === 'none'
+        || (panel && !panel.classList.contains('active'))) {
+      _closeTodoDetail(false);
+    } else _paintTodoDetail();
+  });
+  state.observer.observe(host, { childList: true });
+  const panel = host.closest('.panel');
+  if (panel) state.observer.observe(panel, { attributes: true, attributeFilter: ['class', 'style'] });
+  overlay.addEventListener('click', event => {
+    if (event.target === overlay) _closeTodoDetail();
+  });
+  _paintTodoDetail();
+  overlay.querySelector('[data-detail-action="close"]')?.focus();
+}
+
+function _paintTodoDetail() {
+  const state = _todoDetail;
+  if (!state) return;
+  const context = state.resolveContext(state.pid);
+  const task = context?.tasks?.find(item => item.id === state.tid);
+  if (!task || state.account !== currentUserId) { _closeTodoDetail(false); return; }
+  const signature = JSON.stringify([task, context.members, context.agents, t('todo.detail')]);
+  if (signature === state.signature) return;
+  state.signature = signature;
+  const panel = state.overlay.querySelector('.todo-detail-panel');
+  const scrollTop = state.resetReading ? 0 : panel.querySelector('.todo-detail-scroll')?.scrollTop || 0;
+  const recordsOpen = state.resetReading ? [] : Array.from(panel.querySelectorAll('details')).map(el => el.open);
+  state.resetReading = false;
+  const focusAction = panel.contains(document.activeElement) ? document.activeElement?.dataset?.action : '';
+  const focusDetailAction = panel.contains(document.activeElement) ? document.activeElement?.dataset?.detailAction : '';
+  panel.innerHTML = '<header class="todo-detail-nav"><span></span><div class="todo-detail-nav-actions"></div></header>'
+    + '<div class="todo-detail-scroll"><article class="todo-detail-reading"><h1 id="todo-detail-title"></h1>'
+    + '<div class="todo-detail-meta"></div><h2 class="todo-detail-section-title"></h2>'
+    + '<div class="todo-detail-description markdown-body"></div><section class="todo-detail-records"></section>'
+    + '</article></div><footer class="todo-detail-footer"></footer>';
+  const nav = panel.querySelector('.todo-detail-nav-actions');
+  const button = (action, label, icon) => {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'btn btn-sm';
+    node.dataset.detailAction = action;
+    node.title = label;
+    node.setAttribute('aria-label', label);
+    node.innerHTML = icon ? uiIconHtml(icon) : escapeHtml(label);
+    return node;
+  };
+  const rows = Array.from(state.host.querySelectorAll('.todo-board:not([hidden]) .project-todo-item'));
+  const index = rows.findIndex(row => row.dataset.tid === state.tid && (row.dataset.pid || '') === state.pid);
+  panel.querySelector('.todo-detail-nav > span').textContent = t('todo.detail')
+    + (index >= 0 ? ` · ${index + 1} / ${rows.length}` : '');
+  for (const [action, delta, icon] of [['previous', -1, 'chevron-down'], ['next', 1, 'chevron-down']]) {
+    const control = button(action, t('todo.' + action), icon);
+    const next = index >= 0 ? rows[index + delta] : null;
+    control.disabled = !next;
+    control.onclick = () => {
+      if (!next) return;
+      state.tid = next.dataset.tid;
+      state.pid = next.dataset.pid || '';
+      state.signature = '';
+      state.resetReading = true;
+      _paintTodoDetail();
+      panel.querySelector('.todo-detail-scroll').scrollTop = 0;
+      panel.querySelector(`[data-detail-action="${action}"]`)?.focus();
+    };
+    nav.appendChild(control);
+  }
+  const edit = button('edit', t('project.todo.edit'));
+  edit.onclick = () => _openProjectTodoEditor(task, context);
+  nav.appendChild(edit);
+  const close = button('close', t('common.close'), 'x');
+  close.onclick = () => _closeTodoDetail();
+  nav.appendChild(close);
+  panel.querySelector('#todo-detail-title').textContent = _todoReadingParts(task.content).title;
+  const meta = panel.querySelector('.todo-detail-meta');
+  // Reuse the actual board controls and its action dispatcher, not a second
+  // implementation of assignment, conflict, attachment or execution permissions.
+  const controls = _renderTodoCard(task, context);
+  const status = controls.querySelector('[data-action="todo-status"]');
+  status.querySelector('.project-todo-status-label').textContent = t('project.todo.status_' + (task.status || 'todo'));
+  meta.appendChild(status);
+  const date = controls.querySelector('.project-todo-due');
+  if (date) meta.appendChild(date);
+  const assignment = controls.querySelector('.todo-card-meta');
+  meta.appendChild(assignment);
+  const project = controls.querySelector('.todo-card-project');
+  if (project) meta.appendChild(project);
+  const attachments = controls.querySelector('[data-action="todo-attachments"]');
+  if (attachments) meta.appendChild(attachments);
+  panel.querySelector('.todo-detail-section-title').textContent = t('todo.description');
+  const description = _todoReadingParts(task.content).description;
+  panel.querySelector('.todo-detail-section-title').hidden = !description;
+  panel.querySelector('.todo-detail-description').innerHTML = _todoMarkdown(description);
+  const records = panel.querySelector('.todo-detail-records');
+  const heading = document.createElement('h2');
+  heading.className = 'todo-detail-section-title';
+  heading.textContent = t('todo.records');
+  records.appendChild(heading);
+  const notes = [];
+  if (typeof task.note === 'string' && task.note.trim()) notes.push([
+    t(task.note_kind === 'blocker' ? 'project.todo.status_blocked' : 'project.todo.result_note'), task.note,
+  ]);
+  for (const [index, [label, note]] of notes.entries()) {
+    const record = document.createElement('details');
+    record.className = 'todo-detail-record';
+    record.open = recordsOpen[index] ?? index === 0;
+    const summary = document.createElement('summary');
+    summary.textContent = label;
+    const body = document.createElement('div');
+    body.className = 'markdown-body';
+    body.innerHTML = _todoMarkdown(note);
+    record.append(summary, body);
+    records.appendChild(record);
+  }
+  if (!notes.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = t('todo.records_empty');
+    records.appendChild(empty);
+  }
+  const footer = panel.querySelector('.todo-detail-footer');
+  footer.appendChild(controls.querySelector('.todo-card-actions'));
+  // A dispatched task may still be processable; keep both existing actions.
+  if (_todoCanRun(task) && !footer.querySelector('[data-action="todo-run"]')) {
+    const run = button('run', t('project.todo.run'));
+    run.dataset.action = 'todo-run';
+    footer.querySelector('.todo-card-actions').appendChild(run);
+  }
+  const conflict = controls.querySelector('.todo-card-conflict-footer');
+  if (conflict) footer.prepend(conflict);
+  panel.dataset.tid = state.tid;
+  panel.dataset.pid = state.pid;
+  _bindTodoListActions(panel, state.resolveContext);
+  for (const table of panel.querySelectorAll('.markdown-body table')) {
+    if (table.parentElement.classList.contains('todo-detail-table')) continue;
+    const wrap = document.createElement('div');
+    wrap.className = 'todo-detail-table';
+    wrap.tabIndex = 0;
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
+  }
+  panel.querySelector('.todo-detail-scroll').scrollTop = scrollTop;
+  if (focusAction) panel.querySelector(`[data-action="${focusAction}"]`)?.focus({ preventScroll: true });
+  if (focusDetailAction) panel.querySelector(`[data-detail-action="${focusDetailAction}"]`)?.focus({ preventScroll: true });
 }
 
 function _updateProjectTodoEditor() {
@@ -1682,6 +2001,7 @@ function _ensureTodoEditorSelects() {
       value: '',
       onChange: (value) => {
         if (_todoEditorPid === null || _todoEditorTid || _todoEditorAttachments.length || _projectTodoMutating) return;
+        if (value !== _todoEditorPid) _todoEditorCreateId = null;
         _todoEditorPid = value;
         _todoEditorOwnerChanged = false;
         void _loadTodoEditorAgents();
@@ -1764,7 +2084,7 @@ function _renderTodoEditorAttachments() {
     const busy = a && a.status === 'uploading';
     const label = escapeHtml(displayName);
     const spinner = busy ? `<span class="chat-attach-spinner" aria-label="${escapeHtml(t('chat.attach_uploading'))}"></span>` : '';
-    const removeBtn = busy ? '' : `<span class="chat-attach-remove" data-idx="${idx}" title="${escapeHtml(t('chat.attach_remove_title'))}">×</span>`;
+    const removeBtn = busy ? '' : `<button data-action-tooltip type="button" class="chat-attach-remove" data-idx="${idx}" title="" aria-label="${escapeHtml(t('chat.attach_remove_title'))}">×</button>`;
     return `<div class="chat-attach-chip${busy ? ' is-uploading' : ''}"${busy ? '' : ' role="button" tabindex="0"'} data-idx="${idx}" data-name="${escapeHtml((a && a.name) || '')}" title="${label}">`
       + `<span class="chat-attach-icon">${icon}</span>`
       + `<span class="chat-attach-label">${label}</span>${spinner}${removeBtn}</div>`;
@@ -1776,7 +2096,8 @@ function _renderTodoEditorAttachments() {
       event.preventDefault();
       event.stopPropagation();
       const item = _todoEditorAttachments[Number(chip.dataset.idx)];
-      if (item?.status === 'ready') void _previewTodoAttachment(_todoEditorPid, _todoEditorTid, item.name, chip);
+      if (item?.status === 'ready') void _previewTodoAttachment(_todoEditorPid, _todoEditorTid, item.name, chip,
+        item.staged ? _todoEditorAttachmentDraftId : undefined);
     };
     chip.addEventListener('click', preview);
     chip.addEventListener('keydown', preview);
@@ -1790,10 +2111,11 @@ function _renderTodoEditorAttachments() {
   }
 }
 
-async function _previewTodoAttachment(pid, taskId, name, sourceElement) {
+async function _previewTodoAttachment(pid, taskId, name, sourceElement, draftId) {
   if (pid === null || !taskId || !name || typeof openChatFileViewer !== 'function') return;
   try {
-    const result = await window.orkas.invoke('projects.tasks.attachments.absPath', { projectId: pid, taskId, name });
+    const result = await window.orkas.invoke('projects.tasks.attachments.absPath', { projectId: pid, taskId, name,
+      ...(draftId ? { draftId } : {}) });
     if (result?.error === 'loading') {
       if (typeof uiToast === 'function') uiToast(t('common.loading'));
       return;
@@ -1842,6 +2164,7 @@ async function _todoPickAndUploadFiles(fileList) {
   if (!pending.length || generation !== _todoEditorGeneration || _projectTodoMutating) return;
 
   const tid = _ensureTodoEditorTid();
+  const draftId = _todoEditorTaskId ? (_todoEditorAttachmentDraftId ||= _genTodoTaskId()) : null;
   const placeholders = pending.map((file) => {
     const tempId = `todo-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     return { file, tempId, displayName: file.name, kind: _todoAttachKind(file.name) };
@@ -1858,6 +2181,7 @@ async function _todoPickAndUploadFiles(fileList) {
       const dataBase64 = _arrayBufferToBase64(await p.file.arrayBuffer());
       const res = await window.orkas.invoke('projects.tasks.attachments.upload', {
         projectId: pid, taskId: tid, name: p.file.name, dataBase64,
+        ...(draftId ? { draftId } : {}),
       });
       if (res && res.name) { ok = true; finalName = res.name; }
     } catch (err) {
@@ -1870,7 +2194,13 @@ async function _todoPickAndUploadFiles(fileList) {
     if (idx < 0) return;
     if (ok) {
       _todoEditorRemovedAttachments.delete(finalName);
-      next[idx] = { name: finalName, displayName: p.displayName, kind: _todoAttachKind(finalName), bytes: p.file.size || 0, status: 'ready' };
+      const item = { name: finalName, displayName: p.displayName, kind: _todoAttachKind(finalName), bytes: p.file.size || 0,
+        status: 'ready', ...(draftId ? { staged: true } : {}) };
+      const replaced = draftId ? next.findIndex(entry => entry.name === finalName && entry.status === 'ready') : -1;
+      if (replaced >= 0) {
+        next[replaced] = item;
+        next.splice(idx, 1);
+      } else next[idx] = item;
     } else next.splice(idx, 1);
     _setTodoEditorAttachments(next);
     _updateProjectTodoEditor();
@@ -1880,7 +2210,7 @@ async function _todoPickAndUploadFiles(fileList) {
 async function _removeTodoEditorAttachment(name) {
   if (!name || _todoEditorPid === null || !_todoEditorTid || _projectTodoMutating) return;
   if (_todoEditorTaskId) {
-    _todoEditorRemovedAttachments.add(name);
+    if (_todoEditorInitial.attachments.includes(name)) _todoEditorRemovedAttachments.add(name);
     _setTodoEditorAttachments(_todoEditorAttachments.filter((a) => !a || a.name !== name));
     return;
   }
@@ -1911,10 +2241,11 @@ function _openProjectTodoEditor(task, context = _projectTodoContext(), status = 
   _todoEditorPid = context.pid || '';
   _todoEditorReturnFocus = document.activeElement;
   _todoEditorTaskId = task && task.id ? task.id : null;
-  _todoEditorInitial = task ? { status: task.status || 'todo', owner_agent: task.owner_agent,
-    owner_agent_id: task.owner_agent_id, due_at: task.due_at || '' } : null;
-  // Edit stages attachments onto the real task; create lazily allocates a draft
-  // id on first attach (adopted by create on save, discarded on cancel).
+  _todoEditorInitial = task ? { content: String(task.content || '').trim(), status: task.status || 'todo',
+    owner_agent: task.owner_agent, owner_agent_id: task.owner_agent_id,
+    owner: task.owner_agent_id || task.owner_agent || '',
+    due_at: task.due_at || '', attachments: task.attachments || [] } : null;
+  // Existing chips use the saved task id. New bytes get a draft on first attach.
   _todoEditorTid = _todoEditorTaskId;
   _todoEditorSavedTid = false;
   _ensureTodoEditorSelects();
@@ -1985,18 +2316,23 @@ function _closeProjectTodoEditor() {
   document.getElementById('project-todo-composer')?.classList.remove('drag-over');
   _todoEditorReleaseFocus?.();
   _todoEditorReleaseFocus = null;
-  // Create-mode cancel with staged-but-unsaved files: drop the draft dir so the
-  // uploads aren't orphaned. Edit-mode removals are only committed by Save.
-  if (!_todoEditorSavedTid && !_todoEditorTaskId && _todoEditorTid && _todoEditorPid !== null) {
-    window.orkas.invoke('projects.tasks.attachments.discardDraft', { projectId: _todoEditorPid, taskId: _todoEditorTid })
+  if (_todoEditorTid && _todoEditorPid !== null
+      && (_todoEditorAttachmentDraftId || (!_todoEditorSavedTid && !_todoEditorTaskId))) {
+    window.orkas.invoke('projects.tasks.attachments.discardDraft', { projectId: _todoEditorPid, taskId: _todoEditorTid,
+      ...(_todoEditorAttachmentDraftId ? { draftId: _todoEditorAttachmentDraftId } : {}) })
       .catch((err) => _projectDetailLog.warn('todo draft discard failed', err));
   }
   _todoEditorPid = null;
   _todoEditorReturnFocus?.focus?.();
+  if (_todoDetail && !_todoEditorReturnFocus?.isConnected) {
+    _todoDetail.overlay.querySelector('[data-detail-action="edit"]')?.focus();
+  }
   _todoEditorReturnFocus = null;
   _todoEditorTaskId = null;
   _todoEditorInitial = null;
   _todoEditorTid = null;
+  _todoEditorAttachmentDraftId = null;
+  _todoEditorCreateId = null;
   _todoEditorSavedTid = false;
   _todoEditorRemovedAttachments.clear();
   _setTodoEditorAttachments([]);
@@ -2020,10 +2356,12 @@ async function _todoMutate(fn, pid = _projectDetailPid) {
   if (typeof _invalidateGlobalTodoLoad === 'function') _invalidateGlobalTodoLoad();
   let ok = false;
   let failure = null;
+  let conflict = null;
   try {
     const res = await fn();
     if (res && res.ok === false) {
       failure = _projectDetailFailure(res, 'mutation_failed');
+      if (res.error === 'task_edit_conflict' && res.latest) conflict = res;
     } else {
       ok = true;
     }
@@ -2031,7 +2369,7 @@ async function _todoMutate(fn, pid = _projectDetailPid) {
     failure = _projectDetailFailure(err, 'mutation_exception');
     _projectDetailLog.warn('project todo mutate failed', err);
   }
-  if (!ok && typeof uiAlert === 'function') uiAlert(t('project.todo.failed'));
+  if (!ok && !conflict && typeof uiAlert === 'function') uiAlert(t('project.todo.failed'));
   try {
     if (pid && pid === _projectDetailPid) await _loadProjectTodos(pid);
     if (typeof _refreshGlobalTodos === 'function') void _refreshGlobalTodos(pid).catch(() => {});
@@ -2040,7 +2378,25 @@ async function _todoMutate(fn, pid = _projectDetailPid) {
     _updateProjectTodoEditor();
     if (typeof _applyPendingTodoGrouping === 'function') _applyPendingTodoGrouping();
   }
-  return { ok, failure };
+  return { ok, failure, conflict };
+}
+
+async function _reviewTodoEditorConflict(conflict, generation) {
+  if (generation !== _todoEditorGeneration || !_todoEditorInitial) return;
+  const { latest, ownerName } = conflict;
+  const values = [];
+  if (latest.content !== undefined) values.push(latest.content);
+  if (latest.status !== undefined) values.push(t('project.todo.status_' + latest.status));
+  if (latest.due_at !== undefined) values.push(latest.due_at || '—');
+  if (latest.owner !== undefined) values.push(ownerName || t('todo.unassigned'));
+  const accepted = await uiConfirm({
+    message: [t('project.todo.edit_conflict'), ...values].join('\n\n'),
+    okLabel: t('project.todo.edit_conflict_reviewed'),
+  });
+  // Review only the values that were shown. A later edit still conflicts.
+  if (accepted && generation === _todoEditorGeneration && _todoEditorInitial) {
+    Object.assign(_todoEditorInitial, latest);
+  }
 }
 
 async function _saveProjectTodoEditor() {
@@ -2055,7 +2411,7 @@ async function _saveProjectTodoEditor() {
   const agent = _todoEditorAgents.find((a) => a.agent_id === agentId)
     || (agentId && agentId === (_todoEditorInitial?.owner_agent_id || _todoEditorInitial?.owner_agent)
       ? { agent_id: _todoEditorInitial.owner_agent_id, name: _todoEditorInitial.owner_agent } : null);
-  const owner = (!taskId && agent) || (taskId && _todoEditorOwnerChanged)
+  const owner = (!taskId && agent) || (taskId && _todoEditorOwnerChanged && agentId !== _todoEditorInitial.owner)
     ? { owner_agent: agent?.name || '', owner_agent_id: agent?.agent_id || '' } : {};
   // The due date is a local calendar day; a malformed one is corrected here
   // rather than refused by the host after the content was already saved.
@@ -2067,16 +2423,33 @@ async function _saveProjectTodoEditor() {
   const due = taskId
     ? (dueValue !== (_todoEditorInitial?.due_at || '') ? { due_at: dueValue } : {})
     : (dueValue ? { due_at: dueValue } : {});
-  // Create passes the pre-allocated draft id when files were staged so the
-  // persisted task adopts them. Edits update the existing task in place.
-  const outcome = await _todoMutate(async () => {
-    const result = await (taskId
+  const attachmentOrder = _todoEditorAttachments.filter(item => item.status === 'ready').map(item => item.name);
+  const attachmentAdded = _todoEditorAttachments.filter(item => item.status === 'ready' && item.staged).map(item => item.name);
+  const attachmentRemoved = [..._todoEditorRemovedAttachments];
+  const changedContent = taskId && content !== _todoEditorInitial.content;
+  const changedStatus = taskId && status !== _todoEditorInitial.status;
+  const editorBase = taskId ? {
+    ...(changedContent ? { content: _todoEditorInitial.content } : {}),
+    ...(changedStatus ? { status: _todoEditorInitial.status } : {}),
+    ...(due.due_at !== undefined ? { due_at: _todoEditorInitial.due_at } : {}),
+    ...(owner.owner_agent_id !== undefined ? { owner: _todoEditorInitial.owner } : {}),
+  } : undefined;
+  // Keep the ID across retries of this editor submission and reuse the
+  // attachment draft ID when the user has staged files.
+  const createId = taskId ? null : (_todoEditorCreateId ||= _genTodoTaskId());
+  const outcome = await _todoMutate(() => (taskId
       ? window.orkas.invoke('projects.tasks.update', {
         projectId: pid,
         taskId,
-        content,
-        attachment_order: _todoEditorAttachments.filter((item) => item.status === 'ready').map((item) => item.name),
-        ...(status !== _todoEditorInitial?.status ? { status } : {}),
+        editorBase,
+        ...(changedContent ? { content } : {}),
+        ...(JSON.stringify(attachmentOrder) !== JSON.stringify(_todoEditorInitial.attachments)
+          ? { attachment_order: attachmentOrder } : {}),
+        ...(attachmentAdded.length || attachmentRemoved.length ? { attachmentEdit: {
+          ...(_todoEditorAttachmentDraftId ? { draftId: _todoEditorAttachmentDraftId } : {}),
+          added: attachmentAdded, removed: attachmentRemoved,
+        } } : {}),
+        ...(changedStatus ? { status } : {}),
         ...owner,
         ...due,
       })
@@ -2084,27 +2457,14 @@ async function _saveProjectTodoEditor() {
         projectId: pid,
         content,
         status,
-        attachment_order: _todoEditorAttachments.filter((item) => item.status === 'ready').map((item) => item.name),
+        attachment_order: attachmentOrder,
         ...owner,
         ...due,
-        ...(_todoEditorTid ? { taskId: _todoEditorTid } : {}),
-      }));
-    if (result?.ok === false) return result;
-    // Save content first: a rejected edit must not delete any attachment.
-    // Retain only unsuccessful removals so a retry cannot delete a file again.
-    if (taskId) {
-      for (const name of _todoEditorRemovedAttachments) {
-        const removed = await window.orkas.invoke('projects.tasks.attachments.delete', {
-          projectId: pid, taskId, name,
-        });
-        if (!removed?.ok) return { ok: false, error: 'attachment_delete_failed' };
-        _todoEditorRemovedAttachments.delete(name);
-      }
-    }
-    return result;
-  }, pid);
+        taskId: createId,
+      })), pid);
   if (!outcome.ok) {
     _projectLogFailure('project_todo_action', { action: taskId ? 'edit' : 'create', ...outcome.failure });
+    if (outcome.conflict) await _reviewTodoEditorConflict(outcome.conflict, generation);
   } else if (generation === _todoEditorGeneration) {
     if (!taskId) _todoEditorSavedTid = true;
     _closeProjectTodoEditor();
@@ -2112,7 +2472,8 @@ async function _saveProjectTodoEditor() {
 }
 
 // The four workflow statuses shared by the board and its editing controls.
-const _PROJECT_TODO_STATUSES = ['todo', 'progress', 'review', 'done'];
+const _PROJECT_TODO_STATUS_ICONS = { todo: 'todo-pending', progress: 'todo-progress', review: 'todo-review', done: 'check-circle' };
+const _PROJECT_TODO_STATUSES = Object.keys(_PROJECT_TODO_STATUS_ICONS);
 
 // Row status control: a dropdown of the four statuses, current one checked.
 function _openTodoStatusMenu(evt, tid, context = _projectTodoContext()) {
@@ -2211,21 +2572,33 @@ async function _assignTodoAgent(tid, agent, context = _projectTodoContext()) {
   }
 }
 
-let _projectTodoRunning = false;
+const _pendingTodoStarts = new Set();
+let _latestTodoStart = 0;
+
+function _todoStartKey(account, pid, tid) {
+  return JSON.stringify([account, pid || '', tid]);
+}
 
 // Dispatch a task in a new conversation through the project Commander or the
 // global assistant, then open it so the user can follow the work. Completion
 // and review decisions belong to the executor, not this navigation action.
 async function _runTodoTask(tid, context = _projectTodoContext()) {
   const task = (context?.tasks || []).find((item) => item.id === tid);
-  if (_projectTodoRunning || !task || task.status === 'done') return;
+  const account = currentUserId;
+  const key = _todoStartKey(account, context?.pid, tid);
+  if (_pendingTodoStarts.has(key) || !task || task.status === 'done'
+      || _todoOpenDependencies(task, context).length) return;
   if (typeof ensureModelConfigured === 'function' && !ensureModelConfigured()) return;
-  _projectTodoRunning = true;
+  _pendingTodoStarts.add(key);
+  const start = ++_latestTodoStart;
+  const navigation = _composerNavigationEpoch;
   let ok = false;
   let cid = '';
   let conversation = null;
   let reused = false;
   let busy = false;
+  let waiting = false;
+  let originUnavailable = false;
   try {
     const res = await window.orkas.invoke('projects.tasks.run', {
       projectId: context.pid,
@@ -2236,21 +2609,26 @@ async function _runTodoTask(tid, context = _projectTodoContext()) {
     conversation = (res && res.conversation) || null;
     reused = !!(res && res.reused);
     busy = !ok && !!(res && res.error === 'conversation_busy' && cid);
+    waiting = !ok && !!(res && res.error === 'dependencies_open');
+    originUnavailable = !ok && !!(res && res.error === 'origin_unavailable');
   } catch (err) {
     _projectDetailLog.warn('project todo run failed', err);
   } finally {
-    _projectTodoRunning = false;
+    _pendingTodoStarts.delete(key);
   }
-  if (busy) {
-    // Its conversation is still working: take the user there instead of
-    // starting a second run in parallel.
-    if (typeof setView === 'function') setView('conversation', cid);
-    if (typeof uiAlert === 'function') uiAlert(t('project.todo.run_busy'));
-    return;
-  }
+  if (account !== currentUserId) return;
+  const ownsNavigation = start === _latestTodoStart && navigation === _composerNavigationEpoch;
   if (!ok) {
-    _projectLogFailure('project_todo_run', { error_type: 'run_failed' });
-    if (typeof uiAlert === 'function') uiAlert(t('project.todo.run_failed'));
+    if (originUnavailable) {
+      if (typeof uiToast === 'function') uiToast(t('project.todo.run_origin_unavailable'), { variant: 'warning' });
+      return;
+    }
+    if (!busy && !waiting) _projectLogFailure('project_todo_run', { error_type: 'run_failed' });
+    if (busy && ownsNavigation && typeof setView === 'function') setView('conversation', cid);
+    const message = t(busy ? 'project.todo.run_busy' : waiting ? 'project.todo.run_waiting' : 'project.todo.run_failed');
+    if (ownsNavigation && typeof uiAlert === 'function') uiAlert(message);
+    else if (typeof uiToast === 'function') uiToast(message, { variant: busy || waiting ? 'warning' : 'error' });
+    if (waiting && typeof loadProjects === 'function') loadProjects(true);
     return;
   }
   // Surface a newly created conversation in the list, then open it. A run in
@@ -2260,7 +2638,7 @@ async function _runTodoTask(tid, context = _projectTodoContext()) {
     if (typeof renderConversationList === 'function') renderConversationList();
   }
   if (typeof loadProjects === 'function') loadProjects(true);
-  if (cid && typeof setView === 'function') setView('conversation', cid);
+  if (cid && ownsNavigation && typeof setView === 'function') setView('conversation', cid);
 }
 
 async function _deleteTodoTask(tid, context = _projectTodoContext()) {
@@ -2279,17 +2657,24 @@ async function _deleteTodoTask(tid, context = _projectTodoContext()) {
   if (!outcome.ok) _projectLogFailure('project_todo_action', { action: 'delete', ...outcome.failure });
 }
 
+// Match the direct Process action to the existing menu's eligibility.
+function _todoCanRun(task) {
+  return !!task && task.status !== 'done' && !task.pending_delete;
+}
+
 // Row overflow ("…") menu: process an open task, edit, delete. Uses the
 // shared body-level context menu so the list re-render can't tear it down.
 function _openTodoRowMenu(evt, tid, context = _projectTodoContext()) {
   if (typeof showContextMenu !== 'function') return;
   const task = (context.tasks || []).find((x) => x && x.id === tid);
   if (!task) return;
-  const status = task.status || 'todo';
-  const runnable = status !== 'done';
   const items = [];
-  if (runnable) {
-    items.push({ label: t('project.todo.run'), onClick: () => _runTodoTask(tid, context) });
+  const uid = typeof currentUserId === 'string' ? currentUserId : '';
+  if (_todoCanRun(task)) {
+    // Greyed out while the to-dos it depends on are open (requester, 2026-11-30).
+    items.push({ label: t('project.todo.run'),
+      disabled: _pendingTodoStarts.has(_todoStartKey(uid, context.pid, tid)) || _todoOpenDependencies(task, context).length > 0,
+      onClick: () => _runTodoTask(tid, context) });
   }
   items.push({ label: t('project.todo.edit'), onClick: () => _openProjectTodoEditor(task, context) });
   items.push({ label: t('project.todo.delete'), danger: true, onClick: () => _deleteTodoTask(tid, context) });
@@ -2431,7 +2816,7 @@ function _bindTodoListActions(listEl, resolveContext) {
   if (!listEl || listEl.dataset.bound === '1') return;
   listEl.dataset.bound = '1';
   listEl.addEventListener('click', (e) => {
-    const row = e.target?.closest?.('.project-todo-item');
+    const row = e.target?.closest?.('.project-todo-item') || e.target?.closest?.('.todo-detail-panel');
     const tid = row?.dataset.tid;
     if (!tid || _projectTodoMutating) return;
     const context = resolveContext(row.dataset.pid);
@@ -2441,27 +2826,24 @@ function _bindTodoListActions(listEl, resolveContext) {
       e.stopPropagation();
       void _openTodoAttachments(e, context.tasks.find((task) => task.id === tid), context);
     } else if (e.target.closest('[data-action="todo-project"]')) {
-      _projectDetailActiveTab = 'todo';
-      _projectDetailTabRequested = true;
-      setView('project', context.pid);
+      setView('project', context.pid, { projectTab: 'todo' });
     } else if (e.target.closest('[data-action="todo-conversation"]')) {
       const task = context.tasks.find((item) => item.id === tid);
       const cid = typeof task?.origin_cid === 'string' ? task.origin_cid.trim() : '';
       if (cid && typeof setView === 'function') {
         setView('conversation', cid, { entryPoint: 'todo_associated_conversation' });
       }
+    } else if (e.target.closest('[data-action="todo-run"]')) {
+      const task = context.tasks.find((item) => item.id === tid);
+      if (_todoCanRun(task)) void _runTodoTask(tid, context);
     } else if (e.target.closest('[data-action="todo-unassign"]')) _assignTodoAgent(tid, null, context);
     else if (e.target.closest('[data-action="todo-menu"]')) _openTodoRowMenu(e, tid, context);
     else if (assign) _openTodoAssignPicker(assign, tid, context);
     else if (e.target.closest('[data-action="todo-status"]')) _openTodoStatusMenu(e, tid, context);
     else if (e.target.closest('[data-action="todo-toggle-content"]')
-      || !e.target.closest('button, a, input, select, textarea, [role="button"]')) {
-      const key = _todoContentKey(tid, context);
-      const expanded = !_todoExpanded.has(key);
-      if (expanded) _todoExpanded.add(key);
-      else _todoExpanded.delete(key);
-      row.classList.toggle('is-expanded', expanded);
-      row.querySelector('.project-todo-title')?.setAttribute('aria-expanded', String(expanded));
+      || !e.target.closest('button, a, input, select, textarea, [role="button"], .project-todo-result')) {
+      if (listEl.closest('#todo-detail-overlay')) return;
+      _openTodoDetail(tid, context, listEl, resolveContext);
     }
   });
 }
@@ -2485,6 +2867,7 @@ function _bindProjectDriverHint() {
   tooltip.dataset.i18n = 'project.driver.toggle_hint';
   tooltip.hidden = true;
   document.body.appendChild(tooltip);
+  const triggerSelector = `button[aria-describedby~="${tooltip.id}"]`;
   let button = null;
   let pinned = false;
   let leaveTimer;
@@ -2522,7 +2905,7 @@ function _bindProjectDriverHint() {
     }, 100);
   };
   document.addEventListener('mouseover', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor && !anchor.contains(event.relatedTarget)) show(anchor);
     if (tooltip.contains(event.target)) clearTimeout(leaveTimer);
   });
@@ -2530,14 +2913,14 @@ function _bindProjectDriverHint() {
     if (button?.contains(event.target) || tooltip.contains(event.target)) leave();
   });
   document.addEventListener('focusin', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor) show(anchor);
   });
   document.addEventListener('focusout', event => {
     if (button?.contains(event.target)) leave();
   });
   document.addEventListener('click', event => {
-    const anchor = event.target.closest?.('.project-driver-hint');
+    const anchor = event.target.closest?.(triggerSelector);
     if (anchor) {
       if (pinned && button === anchor) close();
       else { show(anchor); pinned = true; }
@@ -2659,7 +3042,7 @@ function _renderProjectAgentCards(items) {
           <button type="button" class="project-agent-row-run agent-card-use" data-project-agent-run title="${useTitle}" aria-label="${useTitle}" ${unavailable ? 'disabled' : ''}>
             ${useLabel}
           </button>
-          <button type="button" class="project-agent-row-remove" data-project-agent-remove title="${removeTitle}" aria-label="${removeTitle}">
+          <button data-action-tooltip type="button" class="project-agent-row-remove" data-project-agent-remove aria-label="${removeTitle}">
             ${_projectUiIconHtml('x', 'project-agent-remove-icon') || '×'}
           </button>
         </div>
@@ -3071,7 +3454,7 @@ function _renderProjectFiles(files) {
 }
 
 function _renderProjectFileNodes(nodes, depth = 0) {
-  const moreLabel = escapeHtml(t('contexts.menu.more_actions'));
+  const moreLabel = escapeHtml(t('common.more'));
   const indent = 10 + depth * 14;
   return _sortProjectLibraryNodes(nodes).map((f) => {
     const rel = _projectLibraryRel(f);
@@ -3093,8 +3476,8 @@ function _renderProjectFileNodes(nodes, depth = 0) {
             <span class="${caretCls}"></span>
             <span class="skill-tree-icon icon-folder">${icon}</span>
             <span class="skill-tree-label">${label}</span>
-            <button type="button" class="ctx-row-menu-btn project-file-menu-btn" data-action="project-dir-menu"
-                    title="${moreLabel}" aria-label="${moreLabel}">${_projectUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
+            <button data-action-tooltip type="button" class="ctx-row-menu-btn project-file-menu-btn" data-action="project-dir-menu"
+                    aria-label="${moreLabel}">${_projectUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
           </div>
           ${childrenHtml}
         </div>
@@ -3117,8 +3500,8 @@ function _renderProjectFileNodes(nodes, depth = 0) {
           <span class="skill-tree-icon icon-file" data-ext="${escapeHtml(ext)}">${_projectFileIconHtml(name, f.kind)}</span>
           <span class="skill-tree-main"><span class="skill-tree-label">${label}</span>${mtime ? `<span class="skill-tree-meta">${escapeHtml(mtime)}</span>` : ''}</span>
           ${chip}
-          <button type="button" class="ctx-row-menu-btn project-file-menu-btn" data-action="project-file-menu"
-                  title="${moreLabel}" aria-label="${moreLabel}">${_projectUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
+          <button data-action-tooltip type="button" class="ctx-row-menu-btn project-file-menu-btn" data-action="project-file-menu"
+                  aria-label="${moreLabel}">${_projectUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
         </div>
       </div>
     `;
@@ -3189,7 +3572,7 @@ function _renderProjectLibraryBatchBar() {
   bar.innerHTML = `
     <span class="library-batch-count">${escapeHtml(t('contexts.transfer.selected_count', { count: _projectLibrarySelected.size }))}</span>
     <button type="button" class="btn btn-sm btn-primary" data-library-batch-organize>${escapeHtml(t('contexts.transfer.title'))}</button>
-    <button type="button" class="library-batch-clear" data-library-batch-clear title="${escapeHtml(t('contexts.transfer.clear_selection'))}" aria-label="${escapeHtml(t('contexts.transfer.clear_selection'))}">${_projectUiIconHtml('x', 'library-batch-clear-icon')}</button>
+    <button data-action-tooltip type="button" class="library-batch-clear" data-library-batch-clear aria-label="${escapeHtml(t('contexts.transfer.clear_selection'))}">${_projectUiIconHtml('x', 'library-batch-clear-icon')}</button>
   `;
   bar.querySelector('[data-library-batch-organize]')?.addEventListener('click', () => {
     _openProjectLibraryTransfer(Array.from(_projectLibrarySelected), 'batch');
@@ -3552,25 +3935,26 @@ async function _showProjectTextViewer(name) {
     els.actionsEl.innerHTML = '';
     return;
   }
-  _projectLibraryMveController = mountMdViewEdit({
+  const projectId = _projectDetailPid;
+  const currentName = () => controller.getSource?.()?.name || name;
+  const controller = mountMdViewEdit({
     bodyEl: els.bodyEl,
     actionsEl: els.actionsEl,
-    source: { kind: 'project-file', projectId: _projectDetailPid, name },
+    source: { kind: 'project-file', projectId, name },
     initialContent: res.content || '',
+    initialEditRevision: res.editRevision,
     initialDraft: _projectLibraryDrafts.get(name) || null,
     callbacks: {
       onDraftChange: (draft) => {
-        if (draft === null) _projectLibraryDrafts.delete(name);
-        else _projectLibraryDrafts.set(name, draft);
+        if (draft === null) _projectLibraryDrafts.delete(currentName());
+        else _projectLibraryDrafts.set(currentName(), draft);
       },
-      onReveal: () => _revealProjectFile(name),
-      onDelete: () => _deleteProjectFileFromViewer(name),
-      onSaved: async () => {
-        _projectLibraryDrafts.delete(name);
-        await loadProjectDetail(_projectDetailPid);
-      },
+      onReveal: () => _revealProjectFile(currentName()),
+      onDelete: () => _deleteProjectFileFromViewer(currentName()),
+      onSaved: () => loadProjectDetail(projectId),
     },
   });
+  _projectLibraryMveController = controller;
   els.bodyEl.scrollTop = 0;
 }
 
@@ -4013,9 +4397,6 @@ function _projectChatDraftCid(pid) {
   return 'projchat-' + pid;
 }
 
-// Attach a project file to the project composer's draft pool and stay on the
-// project page (no new conversation — _submitProjectChat adopts the draft on
-// send). Main resolves the path + validates the project + imports the file.
 async function _askProjectFileCommander(name) {
   if (!_projectDetailPid || !name) return;
   if (typeof ensureModelConfigured === 'function' && !ensureModelConfigured()) return;
@@ -4587,8 +4968,9 @@ async function _uploadProjectFilesNative(targetDir = '') {
 }
 
 async function _submitProjectChat() {
-  if (!_projectDetailPid) return;
+  if (!_projectDetailPid || !_isProjectSelected(_projectDetailPid)) return;
   const projectId = _projectDetailPid;
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
   const input = document.getElementById('project-chat-input');
   const btn = document.getElementById('project-chat-send-btn');
   const submittedDraft = composerSnapshot(input);
@@ -4625,6 +5007,7 @@ async function _submitProjectChat() {
     const attachmentSnapshot = typeof _chatAttachSnapshotForSend === 'function'
       ? await _chatAttachSnapshotForSend(draftCid, { requireServerMatch: true })
       : { ok: true, items: draftItems };
+    if ((account && currentUserId !== account) || releaseAttachmentSend.cancelled) return;
     if (!attachmentSnapshot.ok) {
       releaseAttachmentSend();
 
@@ -4683,17 +5066,17 @@ async function _submitProjectChat() {
       return;
     }
 
+    if (account && currentUserId !== account) return;
     // Adopt the project composer's draft attachments (e.g. a KB file added via
     // "ask the commander about this file") into the new conversation — mirrors the
-    // new-chat draft adopt. Always call it: renderer state can be empty while a
-    // completed main-process upload is already present in the draft directory.
+    // new-chat draft adopt and keep the sent names scoped to this selection.
     const _draftNames = draftItems
       .filter((item) => item && item.status !== 'error')
       .map((item) => item.name)
       .filter(Boolean);
     let _adopted = [];
     let adoptionError = '';
-    try {
+    if (_draftNames.length) try {
       const aRes = await apiFetch('/api/conversations/attachments/adopt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -4709,7 +5092,7 @@ async function _submitProjectChat() {
         if (_draftNames.some((name) => !adoptedSources.has(String(name)))) {
           adoptionError = 'attachment_adopt_incomplete';
         } else {
-          _adopted = _chatAttachOrderItems(adoptedItems, _draftNames, 'sourceName')
+          _adopted = _chatAttachOrderItems(adoptedItems.filter(item => _draftNames.includes(item.sourceName)), _draftNames, 'sourceName')
             .map((item) => String(item.targetName));
         }
       }
@@ -4752,6 +5135,7 @@ async function _submitProjectChat() {
     if (typeof consumeChatUseSelections === 'function') consumeChatUseSelections('project');
     _consumeSubmittedQuotes(draftCid, quotes);
 
+    if (account && currentUserId !== account) return;
     const ownsDraft = submittedDraft.matches();
     const openCreated = ownsDraft && navigationEpoch === _composerNavigationEpoch;
     if (typeof composerDiscardStoredDraft === 'function') {
@@ -4873,7 +5257,7 @@ async function _openAddPicker() {
     <div class="modal modal-standard project-binding-picker-modal" role="dialog" aria-modal="true" aria-labelledby="project-binding-picker-title">
       <div class="modal-header project-binding-picker-header">
         <span class="modal-title project-binding-picker-title" id="project-binding-picker-title" data-i18n="${titleKey}">${escapeHtml(t(titleKey))}</span>
-        <button type="button" class="modal-close-btn project-binding-picker-close" data-action="close" title="${closeText}" aria-label="${closeText}">${_projectUiIconHtml('x', 'modal-close-icon') || '×'}</button>
+        <button data-action-tooltip type="button" class="modal-close-btn project-binding-picker-close" data-action="close" aria-label="${closeText}">${_projectUiIconHtml('x', 'modal-close-icon') || '×'}</button>
       </div>
       <div class="project-binding-picker-search">
         <input type="text" id="project-binding-picker-search-input"
@@ -5017,7 +5401,6 @@ async function _openAddPicker() {
 function _projectHeaderMenuItems() {
   if (!_projectDetailPid || !_projectDetailMeta?.project) return [];
   return [
-    { label: t('project.menu.invite_members'), onClick: () => _showProjectMemberInviteGate() },
     { label: t('project.action.rename'), onClick: () => _onRenameAction() },
     { label: t('project.action.delete'), onClick: () => _onDeleteAction() },
   ];
@@ -5128,16 +5511,18 @@ function _exitRenameMode() {
   _setProjectDetailRenameMode(false);
 }
 
-// While renaming, "Done" commits and the "⋯" menu steps aside.
+// While renaming, keep the header focused on committing the new title.
 function _setProjectDetailRenameMode(on) {
   const titleEl = document.getElementById('project-detail-title');
   const inputEl = document.getElementById('project-detail-title-input');
   const doneBtn = document.getElementById('project-action-rename');
   const moreBtn = document.getElementById('project-action-more');
+  const inviteBtn = document.getElementById('project-action-invite');
   if (titleEl) titleEl.style.display = on ? 'none' : '';
   if (inputEl) inputEl.style.display = on ? '' : 'none';
   if (doneBtn) doneBtn.hidden = !on;
   if (moreBtn) moreBtn.hidden = on;
+  if (inviteBtn) inviteBtn.hidden = on;
 }
 
 function _isProjectDetailRenameMode() {
@@ -5203,6 +5588,11 @@ function _initProjectDetailBindings() {
     e.stopPropagation();
     _openProjectHeaderMenu(e.currentTarget);
   });
+  document.getElementById('project-action-invite')?.addEventListener('click', () => {
+    if (_projectDetailPid && _projectDetailMeta?.project && !_isProjectDetailRenameMode()) {
+      void _showProjectMemberInviteGate();
+    }
+  });
   document.getElementById('project-library-root-menu-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     _openProjectLibraryRootMenu(e.currentTarget);
@@ -5222,7 +5612,7 @@ function _initProjectDetailBindings() {
   });
   document.getElementById('project-chat-attach-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (!_projectDetailPid || typeof _chatAttachPickAndUpload !== 'function') return;
+    if (!_projectDetailPid || !_isProjectSelected(_projectDetailPid) || typeof _chatAttachPickAndUpload !== 'function') return;
     _chatAttachPickAndUpload(_projectChatDraftCid(_projectDetailPid), 'picker');
   });
   const projectInput = document.getElementById('project-chat-input');

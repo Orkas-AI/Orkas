@@ -225,6 +225,12 @@ describe('ProductDeveloper builtin contract', () => {
     expect(skill).toMatch(/ask directly for `owner\/repo`/i);
     expect(skill).toMatch(/do not substitute a local checkout path, account hint/i);
     expect(skill).toMatch(/material scope expansion/i);
+    // A blocked merge must name its cause and put the bypass to the user once;
+    // six live scope-expansion runs only stopped (2026-11-30).
+    expect(skill).toMatch(/requested write is blocked, read the blocking rule[\s\S]*branch protection or rulesets/i);
+    expect(skill).toMatch(/only a force\/admin\/policy bypass would proceed, keep state unchanged and ask once whether the user authorizes it/i);
+    expect(skill).toMatch(/choice unselected or defaulting to stop; do not offer a speculative retry or preselect escalation/i);
+    expect(skill).not.toMatch(/default to stopping with state unchanged/i);
     expect(skill).toMatch(/platform-required confirmation gates exactly once/i);
     expect(skill).toMatch(/batch independent preflight reads in one tool round/i);
     expect(skill).toMatch(/final state verification in one last read round/i);
@@ -379,6 +385,23 @@ describe('ProductDeveloper builtin contract', () => {
       expect(report.ok, `${dir}\n${JSON.stringify(report.violations, null, 2)}`).toBe(true);
       expect(report.violations, dir).toEqual([]);
     }
+  });
+
+  it('advertises command planning before a native trace exists without relaxing recording prerequisites', async () => {
+    const { parseSkillFrontmatter } = await import('../../../src/main/features/skills');
+    const { compactPromptDescription, pickPromptDescription } = await import('../../../src/main/model/core-agent/skill-registry');
+    const skill = fs.readFileSync(path.join(swiftuiDir, 'SKILL.md'), 'utf8');
+    const frontmatter = parseSkillFrontmatter(skill);
+    const roster = compactPromptDescription(pickPromptDescription(frontmatter));
+    const meta = JSON.parse(fs.readFileSync(path.join(swiftuiDir, '_meta.json'), 'utf8'));
+    expect(roster).toMatch(/plan.*(?:macOS|iOS).*Time Profiler/i);
+    expect(roster).toMatch(/command.only/i);
+    expect(roster).toMatch(/not web.*server profiling/i);
+    expect(frontmatter.description_zh).toMatch(/规划.*采样命令/);
+    expect(meta.routing.applicable_domain.join('\n')).toMatch(/command planning.*before.*trace/i);
+    expect(meta.routing.prerequisites.join('\n')).toMatch(/matching symbols.*permission.*before recording/i);
+    expect(meta.routing.negative_examples.join('\n')).toMatch(/recording.*without.*permission/i);
+    expect(skill).toMatch(/Do not run `xctrace` unless.*explicit permission/);
   });
 
   it('invokes every native trace script through the standard Orkas runner', () => {

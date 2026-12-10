@@ -204,6 +204,8 @@ export type AgentRunMeta = {
      * failure was an HTTP-level rejection. Lets hosts separate endpoint-level
      * 4xx failures from the generic provider_error bucket. */
     statusCode?: number;
+    /** Bounded structured code from the upstream response, for local display. */
+    providerCode?: string;
   };
   /** Names of tools actually called during this run. */
   toolNames?: string[];
@@ -309,7 +311,7 @@ export type AgentRunEvent =
         | "overflow_recovery";
       data?: Record<string, unknown>;
     }
-  | { type: "retry"; attempt: number; reason: string; waitMs?: number }
+  | { type: "retry"; attempt: number; reason: string; waitMs?: number; httpStatus?: number; model?: string; providerId?: string }
   | { type: "images_omitted"; count: number; providerId: string }
   | {
       type: "provider_fallback";
@@ -331,6 +333,7 @@ export type AgentRunEvent =
       candidateCount?: number;
       fromModel?: string;
       toModel?: string;
+      httpStatus?: number;
       serverFallbackReason?: ServerModelFallbackReason;
     }
   | {

@@ -345,3 +345,46 @@ describe('group_chat canonical conversation history', () => {
     expect(JSON.stringify(tail)).toContain('E_BLOCKER');
   });
 });
+
+describe('handback origin of an Agent handback row', () => {
+  // Real shape written by bus.ts before handback_origin_message_id existed.
+  const envelope = (origin: string, owner = 'design-agent') => [
+    '<agent-handback>',
+    '{',
+    '  "kind": "direct_agent_handback",',
+    '  "reason": "capability_boundary",',
+    '  "origin_turn_id": "33f8f8e3ad29",',
+    `  "origin_message_id": "${origin}",`,
+    `  "owner_agent_id": "${owner}",`,
+    '  "owner_agent_name": "UIDesigner",',
+    '  "user_goal": "\\u003creferenced-messages\\u003e implement option A",',
+    '  "agent_result": "Passing this to the code Agent"',
+    '}',
+    '</agent-handback>',
+    '',
+    'Continue the original user task as commander.',
+  ].join('\n');
+  const legacy = { id: 'h', ts: 't', from: 'design-agent', to: ['commander'], dispatch: true,
+    text: 'Agent returned the task to the commander.', model_text: envelope('4f80c1c93dad') };
+
+  it('reads the recorded origin, and the origin in an older handback envelope', async () => {
+    const { handbackOriginMessageId } = await import('../../../../src/main/features/group_chat/visibility');
+    expect(handbackOriginMessageId({ ...legacy, model_text: undefined, handback_origin_message_id: 'request-1' } as any))
+      .toBe('request-1');
+    expect(handbackOriginMessageId(legacy as any)).toBe('4f80c1c93dad');
+    expect(handbackOriginMessageId({ ...legacy, model_text: envelope('t-1').replace('direct_agent', 'terminal_agent') } as any))
+      .toBe('t-1');
+  });
+
+  it.each([
+    ['a user message quoting the envelope', { ...legacy, from: 'user' }],
+    ['an Agent reply to the user', { ...legacy, to: ['user'], dispatch: undefined }],
+    ['an envelope naming another Agent', { ...legacy, model_text: envelope('4f80c1c93dad', 'code-agent') }],
+    ['an envelope that is not JSON', { ...legacy, model_text: '<agent-handback>\n{"kind":\n</agent-handback>' }],
+    ['an origin that is not a message id', { ...legacy, model_text: envelope('../../etc') }],
+    ['text that only mentions the tag', { ...legacy, model_text: 'See <agent-handback> for details.' }],
+  ])('ignores %s', async (_label, message) => {
+    const { handbackOriginMessageId } = await import('../../../../src/main/features/group_chat/visibility');
+    expect(handbackOriginMessageId(message as any)).toBeUndefined();
+  });
+});

@@ -74,6 +74,18 @@ describe('group_chat plan executor terminal delivery', () => {
     expect(outcome.kind === 'persist' ? outcome.text : '').toContain('No model configured');
   });
 
+  it('keeps the upstream HTTP status in the saved task bubble', async () => {
+    const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
+      errText: 'Custom · HTTP 413',
+      providerResponse: true,
+      failureKind: 'model',
+      failureCode: 'provider_http_413',
+    }));
+    expect(outcome).toMatchObject({ kind: 'persist', failureCode: 'provider_http_413' });
+    const text = outcome.kind === 'persist' ? outcome.text : '';
+    expect(text).toContain('Custom · HTTP 413');
+  });
+
   it('renders an external CLI dependency error without a model-failure wrapper', async () => {
     const message = '⚠️ Agent “Hermes” cannot run: its version could not be identified.';
     const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
@@ -216,12 +228,10 @@ describe('group_chat plan executor terminal delivery', () => {
     expect(text).toContain('color:var(--danger)');
   });
 
-  // The provider explanation remains a sibling of the status so failure-text
-  // extraction reads the localized status alone.
   it.each([
     { label: 'an empty reply', finalText: '' },
     { label: 'partial prose', finalText: 'Reading the document.' },
-  ])('renders the sanitized detail beside the error after $label', async ({ finalText }) => {
+  ])('saves the failure status after $label', async ({ finalText }) => {
     const prevLang = getCurrentLang();
     setCurrentLang('en');
     try {
@@ -229,15 +239,14 @@ describe('group_chat plan executor terminal delivery', () => {
       const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
         finalText,
         errText: status,
-        errDetail: 'Provider said: unknown variant <image_url>',
         activityEvents: 3,
         failureKind: 'model',
         failureCode: 'provider_http_400',
       }));
 
       const text = outcome.kind === 'persist' ? outcome.text : '';
-      expect(text).toContain(`<span style="color:var(--danger)">⚠️ Model call failed: ${status}</span>`
-        + ' <span>Provider said: unknown variant &lt;image_url&gt;</span>');
+      expect(text).toContain(`<span style="color:var(--danger)">⚠️ Model call failed: ${status}</span>`);
+      if (finalText) expect(text).toContain(finalText);
     } finally {
       setCurrentLang(prevLang);
     }

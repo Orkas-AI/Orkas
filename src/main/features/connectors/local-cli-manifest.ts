@@ -38,8 +38,8 @@ export const LOCAL_CLI_MANIFESTS = Object.freeze({
   xero: Object.freeze({
     provider: 'xero' as const,
     package_name: '@xeroapi/xero-command-line',
-    package_version: '0.0.7',
-    package_integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==',
+    package_version: '0.0.8',
+    package_integrity: 'sha512-M4hxz6uSUWg2RZ1wdZMjq0Ox51oYzNMsEvt+VrXy4NiY/ZKhdaASnVF6W8rCJBdOFzYjULvb/MgzNSSMejBIZw==',
     executable: 'xero',
     allowed_domains: Object.freeze([
       'accounts', 'bank-transactions', 'contact-groups', 'contacts', 'credit-notes',

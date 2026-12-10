@@ -97,6 +97,8 @@ function loadTodayTasksRenderer() {
     encodeURIComponent, URLSearchParams, JSON, Map, Set, Array, String, Number, RegExp,
     Date: FixedDate,
     CSS: { escape: (s: string) => String(s).replace(/["\\]/g, '\\$&') },
+    currentUserId: 'me',
+    _composerNavigationEpoch: 0,
     currentCid: '',
     currentView: 'new-chat',
     conversations: [],
@@ -255,7 +257,8 @@ describe('sidebar Today aggregate', () => {
     const persisted = [current];
     let releaseRun!: (value: unknown) => void;
     let runCalls = 0;
-    h.context.window.orkas = { invoke: () => {
+    h.context.window.orkas = { invoke: (channel: string) => {
+      expect(channel).toBe('projects.tasks.run');
       runCalls += 1;
       return new Promise((resolve) => { releaseRun = resolve; });
     } };

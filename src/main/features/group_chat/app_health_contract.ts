@@ -1,10 +1,15 @@
-/** Shared result semantics for the host probe and its evaluation fixture. */
+/** Shared result semantics for the host probe and its evaluation fixture. The
+ * default snapshot omits external CLI version probes. */
+export const APP_HEALTH_DOMAINS = ['model', 'connectors', 'kb', 'tasks'] as const;
+export const APP_HEALTH_QUERY_DOMAINS = [...APP_HEALTH_DOMAINS, 'local_agents'] as const;
+export type AppHealthDomain = typeof APP_HEALTH_QUERY_DOMAINS[number];
+export const APP_HEALTH_DOMAIN_DESCRIPTION = 'Optional single domain; tasks checks running conversations; local_agents checks detected CLI versions, compatibility and saved Agent configuration, not login or execution. Omit for model, connectors, kb and tasks.';
+
 export const APP_HEALTH_TOOL_DESCRIPTION =
-  'Return a sanitized read-only snapshot of supported Orkas app-health domains. '
-  + 'ok means collection completed; each domain has diagnostic_status. '
-  + 'succeeded means the check returned facts, not that the domain is healthy. '
-  + 'failed means the check failed and the actual domain state is unknown. '
-  + 'Never returns credentials, paths, provider error text, or user content.';
+  'Read-only Orkas health snapshot. Model: saved chat models in priority order (first 50; entries_truncated flags more), availability, credential presence, custom protocol/limits; no live test. '
+  + 'Tasks: other phase counts can overlap; unknown means unobserved work. '
+  + 'ok means collection completed; diagnostic_status succeeded means facts returned, not healthy; failed means actual state unknown. '
+  + 'No credentials, paths, provider error text or conversation content.';
 
 export function appHealthProbeSucceeded<T extends object>(facts: T) {
   return { ...facts, diagnostic_status: 'succeeded' as const };

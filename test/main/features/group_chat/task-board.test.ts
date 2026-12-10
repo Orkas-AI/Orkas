@@ -66,6 +66,107 @@ afterEach(async () => {
 });
 
 describe('task_board › planned split note (D29)', () => {
+  it.each(['failed', 'done', 'running'] as const)(
+    'assigns delivery responsibility only to a matching retry of a failed dependency (%s)', async status => {
+      const tb = await board();
+      const uid = TEST_UID, cid = TEST_CID;
+      const original = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Research',
+        createdBy: 'user', running: true });
+      const downstream = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Summarize',
+        createdBy: 'user', after: [original.task_id] });
+      if (status !== 'running') await tb.finishTask(uid, cid, original.task_id, status);
+      const same = await tb.createTask(uid, cid, { assignee: original.assignee, instruction: 'Retry research',
+        createdBy: 'user', running: true, retryOfTaskId: original.task_id });
+      const other = await tb.createTask(uid, cid, { assignee: 'other', instruction: 'Research',
+        createdBy: 'user', running: true, retryOfTaskId: original.task_id });
+      const independent = await tb.createTask(uid, cid, { assignee: original.assignee, instruction: 'Research',
+        createdBy: 'user', running: true });
+      const rows = await tb.listTasks(uid, cid);
+      expect(tb.hasDependencyConsumer(original.task_id, rows)).toBe(true);
+      expect(tb.hasDependencyConsumer(other.task_id, rows)).toBe(false);
+      expect(tb.hasDependencyConsumer(independent.task_id, rows)).toBe(false);
+      expect(tb.hasDependencyConsumer(same.task_id, rows)).toBe(status === 'failed');
+      expect(rows.find(row => row.task_id === downstream.task_id)?.after).toEqual([original.task_id]);
+    });
+
+  it('requeues only the original unstarted child after a successful retry by its predecessor’s assignee', async () => {
+    const tb = await board();
+    const start = { assignee: 'writer', instruction: 'Write intro', createdBy: 'user' as const,
+      sourceMsgId: 'original', turnId: 'first', assignmentContext: 'Continue the planned introduction.' };
+    const predecessor = await tb.createTask(TEST_UID, TEST_CID, { ...start, running: true });
+    const child = await tb.createTask(TEST_UID, TEST_CID, { ...start, assignee: 'designer', instruction: 'Make slides',
+      turnId: 'second', after: [predecessor.task_id] });
+    await readSnapshot();
+    tb._resetForTest();
+    const rows = await tb.listTasks(TEST_UID, TEST_CID);
+    const pending = rows.find(row => row.task_id === child.task_id)!;
+    const interrupted = rows.find(row => row.task_id === predecessor.task_id)!;
+    expect(tb.canRestorePlannedTask(pending)).toBe(true);
+    expect(tb.canRestorePlannedTask(interrupted)).toBe(false);
+    expect(tb.canRestorePlannedTask({ ...pending, message_sent_at: pending.created_at })).toBe(false);
+    expect(await tb.requeuePlannedTask(TEST_UID, TEST_CID, pending)).toBeNull();
+
+    const retry = async (assignee: string) => {
+      const row = await tb.createTask(TEST_UID, TEST_CID, {
+        assignee, instruction: 'Retry intro', createdBy: 'user', running: true, retryOfTaskId: predecessor.task_id,
+      });
+      await tb.finishTask(TEST_UID, TEST_CID, row.task_id, 'done', { resultMsgId: row.task_id });
+      return row.task_id;
+    };
+    await retry('unrelated-agent');
+    expect(await tb.requeuePlannedTask(TEST_UID, TEST_CID, pending)).toBeNull();
+    const exactRetry = await retry(predecessor.assignee);
+    expect(await tb.requeuePlannedTask(TEST_UID, TEST_CID, pending)).toMatchObject({
+      task: { task_id: child.task_id, after: [predecessor.task_id], assignee: 'designer',
+        source_msg_id: 'original', turn_id: 'second', status: 'queued' },
+      predecessors: [exactRetry],
+    });
+    expect(await tb.requeuePlannedTask(TEST_UID, TEST_CID, pending)).toBeNull();
+    expect((await tb.listTasks(TEST_UID, TEST_CID)).filter(row => row.task_id === child.task_id)).toHaveLength(1);
+  });
+
+  it.each([false, true])('restores a dependent using the actual transferred delivery (resume=%s)', async resume => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const parent = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Find verified revenue', createdBy: 'user', running: true });
+    const dependent = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Summarize it', createdBy: 'user',
+      sourceMsgId: 'request', turnId: 'summary-turn', assignmentContext: 'Summarize only the result.', after: [parent.task_id] });
+    const worker = await tb.createTask(uid, cid, { assignee: 'researcher', instruction: 'Find revenue', createdBy: 'commander', parentTaskId: parent.task_id });
+    const token = resume ? 'resume-token' : undefined;
+    expect(await tb.bindDependencyCompletion(uid, cid, parent.task_id, worker.task_id, token)).not.toBeNull();
+    await tb.finishTask(uid, cid, parent.task_id, 'done');
+    await tb.claimTask(uid, cid, worker.task_id);
+    expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
+    await tb.finishTask(uid, cid, worker.task_id, 'done', { resultMsgId: 'worker-delivery' });
+    let provider = worker.task_id;
+    if (resume) {
+      expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
+      const continued = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Verify the result', createdBy: 'system' });
+      expect(await tb.bindDependencyCompletion(uid, cid, parent.task_id, continued.task_id, undefined, 'unrelated-token')).toBeNull();
+      expect(await tb.bindDependencyCompletion(uid, cid, parent.task_id, continued.task_id, undefined, token)).not.toBeNull();
+      expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
+      await tb.claimTask(uid, cid, continued.task_id);
+      await tb.finishTask(uid, cid, continued.task_id, 'done', { resultMsgId: 'verified-delivery' });
+      provider = continued.task_id;
+    }
+    // Unrelated completed tasks may be pruned, but the real provider is still
+    // needed by the unstarted plan after restart.
+    const count = 201 - (await tb.listTasks(uid, cid)).length;
+    for (let i = 0; i < count; i++) {
+      const row = await tb.createTask(uid, cid, { assignee: 'other', instruction: 'Unrelated', createdBy: 'user', running: true });
+      await tb.finishTask(uid, cid, row.task_id, 'done');
+    }
+    await readSnapshot();
+    tb._resetForTest();
+    const rows = await tb.listTasks(uid, cid);
+    const retained = rows.find(row => row.task_id === dependent.task_id)!;
+    expect(tb.canRestorePlannedTask(retained)).toBe(true);
+    expect(await tb.requeuePlannedTask(uid, cid, retained)).toMatchObject({
+      task: { task_id: dependent.task_id, after: [parent.task_id] }, predecessors: [provider],
+    });
+    expect(rows.find(row => row.task_id === provider)?.result_msg_id).toBe(resume ? 'verified-delivery' : 'worker-delivery');
+  });
+
   it('keeps bounded request history on a parked task before and after reload', async () => {
     const tb = await board();
     const created = await tb.createTask(TEST_UID, TEST_CID, { assignee: 'agent-a', instruction: 'Check the source.', createdBy: 'commander' });
@@ -408,6 +509,25 @@ describe('task_board › lifecycle', () => {
     expect(done?.status).toBe('done');
   });
 
+  it('keeps a newer unanswered form pending while an older task is retried separately', async () => {
+    const tb = await board();
+    const form = await tb.createTask(TEST_UID, TEST_CID, {
+      assignee: 'agentA', instruction: 'New task awaiting an answer', createdBy: 'user',
+    });
+    await tb.claimTask(TEST_UID, TEST_CID, form.task_id);
+    await tb.finishTask(TEST_UID, TEST_CID, form.task_id, 'waiting_input', { resume: { form_id: 'f'.repeat(12) } });
+    const retry = await tb.createTask(TEST_UID, TEST_CID, {
+      assignee: 'agentA', instruction: 'Retry an earlier task', createdBy: 'user',
+    });
+
+    const claim = await tb.claimTask(TEST_UID, TEST_CID, retry.task_id, { preserveWaitingInput: true });
+    expect(claim.running?.task_id).toBe(retry.task_id);
+    expect(claim.superseded).toEqual([]);
+    expect((await readSnapshot()).find(row => row.task_id === form.task_id)).toMatchObject({
+      status: 'waiting_input', resume: { form_id: 'f'.repeat(12) },
+    });
+  });
+
   it('a NEW instruction for the actor supersedes (cancels) its form-parked task; other actors\' claims do not', async () => {
     const tb = await board();
     const parked = await tb.createTask(TEST_UID, TEST_CID, {
@@ -555,6 +675,115 @@ describe('task_board › restart reconcile and compatible reader', () => {
 });
 
 describe('task_board › prune', () => {
+  it.each(['direct-retry', 'transferred-retry', 'pending-transfer'] as const)(
+    'preserves the selected retry and recoverable task across the cap (%s)', async scenario => {
+      const tb = await board();
+      const recovery = await import('../../../../src/main/features/group_chat/queued-message-recovery');
+      const uid = TEST_UID, cid = TEST_CID;
+      const original = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Write introduction', createdBy: 'user', running: true });
+      const second = await tb.createTask(uid, cid, { assignee: 'researcher', instruction: 'Verify facts', createdBy: 'user', running: true });
+      await tb.finishTask(uid, cid, second.task_id, 'waiting_input');
+      const dependent = await tb.createTask(uid, cid, { assignee: 'designer', instruction: 'Make slides', createdBy: 'user',
+        sourceMsgId: 'plan-source', turnId: 'slide-turn', assignmentContext: 'Use both results.', after: [original.task_id, second.task_id] });
+      await recovery.writePlannedRecovery(uid, cid, dependent.task_id, { sourceMsgId: 'plan-source', assignmentContext: 'Use both results.',
+        sourceRecipients: ['writer', 'researcher', 'designer'], originalAfterTaskIds: [original.task_id, second.task_id] });
+      await tb.finishTask(uid, cid, original.task_id, 'failed');
+      await readSnapshot();
+      tb._resetForTest();
+      // A cold board reconciles the unstarted task to cancelled, but its actual
+      // recovery receipt makes the task and both inputs user-recoverable.
+      expect((await recovery.listTaskRecoveries(uid, cid)).plannedIds.has(dependent.task_id)).toBe(true);
+      const retry = async (assignee: string, text: string) => {
+        const row = await tb.createTask(uid, cid, { assignee, instruction: 'Retry introduction', createdBy: 'user', running: true, retryOfTaskId: original.task_id });
+        await tb.finishTask(uid, cid, row.task_id, 'done', { resultMsgId: text });
+        return row;
+      };
+      const previous = await retry(original.assignee, 'previous-delivery');
+      const foreign = await retry('unrelated-agent', 'wrong-delivery');
+      let selected, delivery;
+      if (scenario === 'direct-retry') {
+        selected = await retry(original.assignee, 'actual-delivery');
+        delivery = selected;
+      } else {
+        selected = await tb.createTask(uid, cid, { assignee: original.assignee, instruction: 'Retry introduction', createdBy: 'user', running: true, retryOfTaskId: original.task_id });
+        delivery = await tb.createTask(uid, cid, { assignee: 'specialist', instruction: 'Write introduction', createdBy: 'commander', parentTaskId: selected.task_id });
+        expect(await tb.bindDependencyCompletion(uid, cid, selected.task_id, delivery.task_id)).not.toBeNull();
+        await tb.finishTask(uid, cid, selected.task_id, 'done');
+        await tb.claimTask(uid, cid, delivery.task_id);
+        if (scenario !== 'pending-transfer') await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery' });
+      }
+      // A later unresolved input must not prevent protecting the successful
+      // input, or the transferred retry that is still producing its result.
+      expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
+      const fillTo = async (count: number) => {
+        const add = count - (await tb.listTasks(uid, cid)).length;
+        for (let i = 0; i < add; i++) {
+          const row = await tb.createTask(uid, cid, { assignee: 'other', instruction: 'Unrelated work', createdBy: 'user', running: true });
+          await tb.finishTask(uid, cid, row.task_id, 'done');
+        }
+      };
+      await fillTo(200);
+      expect((await tb.listTasks(uid, cid)).length).toBe(200);
+      await fillTo(206);
+      let rows = await tb.listTasks(uid, cid);
+      expect(rows.length).toBe(200);
+      expect(rows.some(row => row.task_id === dependent.task_id)).toBe(true);
+      expect(rows.some(row => row.task_id === selected.task_id)).toBe(true);
+      expect(rows.some(row => row.task_id === delivery.task_id)).toBe(true);
+      expect(rows.some(row => row.task_id === foreign.task_id)).toBe(false);
+      expect(rows.some(row => row.task_id === previous.task_id)).toBe(scenario === 'pending-transfer');
+      if (scenario === 'pending-transfer') {
+        await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery' });
+        await fillTo(202);
+        expect((await tb.listTasks(uid, cid)).some(row => row.task_id === previous.task_id)).toBe(false);
+      }
+      await tb.finishTask(uid, cid, second.task_id, 'done', { resultMsgId: 'verified-facts' });
+      await readSnapshot();
+      tb._resetForTest();
+      rows = await tb.listTasks(uid, cid);
+      const retained = rows.find(row => row.task_id === dependent.task_id)!;
+      expect(await recovery.readPlannedRecovery(uid, cid, dependent.task_id)).not.toBeNull();
+      expect(await tb.requeuePlannedTask(uid, cid, retained)).toMatchObject({ predecessors: [delivery.task_id, second.task_id] });
+      expect(rows.find(row => row.task_id === delivery.task_id)?.result_msg_id).toBe('actual-delivery');
+    });
+
+  it('reclaims a discarded unstarted plan and its obsolete input but retains an actual recovery receipt', async () => {
+    const tb = await board();
+    const recovery = await import('../../../../src/main/features/group_chat/queued-message-recovery');
+    const uid = TEST_UID, cid = TEST_CID;
+    const setup = async (keep: boolean) => {
+      const parent = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Draft', createdBy: 'user', running: true });
+      await tb.finishTask(uid, cid, parent.task_id, 'done', { resultMsgId: 'draft-result' });
+      const child = await tb.createTask(uid, cid, { assignee: 'designer', instruction: 'Make slides', createdBy: 'user',
+        sourceMsgId: 'plan-source', turnId: 'slide-turn', assignmentContext: 'Use the draft.', after: [parent.task_id] });
+      await recovery.writePlannedRecovery(uid, cid, child.task_id, { sourceMsgId: 'plan-source', assignmentContext: 'Use the draft.',
+        sourceRecipients: ['writer', 'designer'], originalAfterTaskIds: [parent.task_id] });
+      if (!keep) await recovery.forgetPlannedRecovery(uid, cid, child.task_id);
+      await tb.cancelPending(uid, cid, child.task_id);
+      return { parent, child };
+    };
+    const discarded = await setup(false);
+    const retained = await setup(true);
+    for (let i = 0; i < 200; i++) {
+      const row = await tb.createTask(uid, cid, { assignee: 'other', instruction: 'Unrelated work', createdBy: 'user', running: true });
+      await tb.finishTask(uid, cid, row.task_id, 'done');
+    }
+    const ids = new Set((await tb.listTasks(uid, cid)).map(row => row.task_id));
+    expect(ids.size).toBe(200);
+    expect(ids.has(discarded.parent.task_id)).toBe(false);
+    expect(ids.has(discarded.child.task_id)).toBe(false);
+    expect(ids.has(retained.parent.task_id)).toBe(true);
+    expect(ids.has(retained.child.task_id)).toBe(true);
+    expect(await recovery.readPlannedRecovery(uid, cid, retained.child.task_id)).not.toBeNull();
+    // Discarding the remaining recovery explicitly makes its old records
+    // eligible again; nothing is pinned forever by its shape alone.
+    await recovery.forgetPlannedRecovery(uid, cid, retained.child.task_id);
+    for (let i = 0; i < 2; i++) await tb.createTask(uid, cid, { assignee: 'other', instruction: 'New work', createdBy: 'user' });
+    const afterDiscard = new Set((await tb.listTasks(uid, cid)).map(row => row.task_id));
+    expect(afterDiscard.has(retained.parent.task_id)).toBe(false);
+    expect(afterDiscard.has(retained.child.task_id)).toBe(false);
+  });
+
   it('prunes oldest terminal rows over the cap but keeps non-terminal rows and after-referenced predecessors', async () => {
     const file = tasksFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });

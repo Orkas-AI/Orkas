@@ -45,6 +45,7 @@ function loadInterruptedClassifier(): (message?: Record<string, unknown> | null)
 
 function loadFailedRetrySender() {
   const calls: Array<{ cid: string; content: string; extra?: Record<string, unknown> }> = [];
+  const alerts: string[] = [];
   const monitorCalls: Array<{ action: string; data?: Record<string, unknown> }> = [];
   const releases: Array<() => void> = [];
   const monitor = {
@@ -56,7 +57,11 @@ function loadFailedRetrySender() {
     .replace(/^function /, 'async function ');
   const retry = vm.runInNewContext(`(${retrySource})`, {
     currentCid: 'cid-1',
+    currentUserId: 'user-1',
     t: (key: string) => key === 'chat.retry_user_message' ? 'Continue' : key,
+    uiAlert: async (message: string) => { alerts.push(message); },
+    _findUserMessageForRetry: () => ({}),
+    _retryPayloadFromUserMessage: () => ({ content: 'Original request' }),
     window: { Monitor: monitor },
     Monitor: monitor,
     sendInConversation: (cid: string, content: string, extra?: Record<string, unknown>) => {
@@ -67,6 +72,7 @@ function loadFailedRetrySender() {
   return {
     retry,
     calls,
+    alerts,
     monitorCalls,
     releaseAll() {
       while (releases.length) releases.shift()!();
@@ -153,6 +159,15 @@ describe('conversation failed assistant retry actions', () => {
     expect(button).toEqual({ disabled: false, innerHTML: 'Retry' });
     releaseAll();
     await Promise.all([first, second]);
+  });
+
+  it('shows an error when the failed assistant reply has no recovery identity', async () => {
+    const { retry, calls, alerts, releaseAll } = loadFailedRetrySender();
+    const pending = retry({ dataset: {} });
+    releaseAll();
+    await pending;
+    expect(calls).toEqual([]);
+    expect(alerts).toEqual(['chat.retry_no_source']);
   });
 
   it('does not infer retryable failure from prose and preserves legacy host markup', () => {
@@ -246,19 +261,21 @@ describe('conversation failed assistant retry actions', () => {
 // retry is still queued/running and answers `{ ok: true, already_pending }`.
 // The renderer keeps Retry as a repeatable queue action; the deduped click
 // must reach the user as "nothing new to do", never as an error.
-describe('conversation busy-path send with a deduped retry', () => {
-  function loadBusySender(response: Record<string, unknown>) {
+describe('retry from a visible failed reply while the conversation is busy', () => {
+  function loadBusySender(response: Record<string, unknown>, status = response.ok === false ? 400 : 200) {
     const rendered: unknown[] = [];
-    const alerts: unknown[] = [];
+    const notices: string[] = [];
     const warnings: string[] = [];
     const noop = () => undefined;
     const target: Record<string, unknown> = {
       console, JSON, String, Number, Array, Object, Promise, Math, Date, encodeURIComponent,
       performance: { now: () => 0 },
       currentCid: 'cid-1',
+      currentUserId: 'user-1',
       isConvPending: () => true,
-      apiFetch: async () => ({ json: async () => response }),
-      uiAlert: (text: unknown) => { alerts.push(text); },
+      apiFetch: async () => ({ status, json: async () => response }),
+      t: (key: string) => key,
+      uiToast: (text: string) => { notices.push(text); },
       _convLog: { warn: (text: string) => { warnings.push(text); }, info: noop, error: noop, debug: noop },
       _renderOrClaimPersistedUserMessage: (cid: string, msg: unknown) => { rendered.push(msg); return true; },
       _chatModelTelemetryContext: () => ({}),
@@ -288,31 +305,29 @@ describe('conversation busy-path send with a deduped retry', () => {
     }
     if (end < 0) throw new Error('unterminated sendInConversation');
     const send = vm.runInNewContext(`(${source.slice(start, end)})`, context);
-    return { send, rendered, alerts, warnings };
+    const clickRetry = vm.runInNewContext(`(async ${extractFunction('_retryFailedAssistantMessage')})`, context);
+    target.sendInConversation = send;
+    return { clickRetry: () => clickRetry({ dataset: { msgId: 'failed-1' } }), rendered, notices, warnings };
   }
 
   it('treats an already-pending retry as an accepted send with no error, alert, or duplicate bubble', async () => {
-    const { send, rendered, alerts, warnings } = loadBusySender({ ok: true, already_pending: true });
-
-    const result = await send('cid-1', 'Continue', { retry_message_id: 'failed-1' }, {
-      source_view: 'conversation',
-    });
-
-    expect(result).toEqual({ started: true, aborted: false, errored: false, result: 'success' });
+    const { clickRetry, rendered, notices, warnings } = loadBusySender({ ok: true, already_pending: true });
+    await clickRetry();
     expect(rendered).toEqual([]);
-    expect(alerts).toEqual([]);
+    expect(notices).toEqual([]);
     expect(warnings).toEqual([]);
   });
 
-  it('still reports a rejected busy-path send as a failure (negative control)', async () => {
-    const { send, rendered, warnings } = loadBusySender({ ok: false, error: 'retry target is not a failed assistant reply' });
-
-    const result = await send('cid-1', 'Continue', { retry_message_id: 'failed-1' }, {
-      source_view: 'conversation',
-    });
-
-    expect(result).toEqual({ started: false, aborted: false, errored: true, result: 'failure' });
+  it.each([
+    { scenario: 'recovery is unavailable', response: { ok: false, retry_unavailable: true, error: 'This task cannot be resumed.' }, status: 400, notice: 'This task cannot be resumed.' },
+    { scenario: 'the request was refused', response: { ok: false, error: 'internal details' }, status: 400, notice: 'chat.send_not_delivered' },
+    { scenario: 'the response was lost', response: { ok: false, error: 'internal details' }, status: 500, notice: 'chat.send_unconfirmed' },
+    { scenario: 'admission was unconfirmed', response: { ok: false, retry_unconfirmed: true, error: 'internal details' }, status: 400, notice: 'chat.send_unconfirmed' },
+  ])('shows feedback without a new bubble when $scenario', async ({ response, status, notice }) => {
+    const { clickRetry, rendered, notices, warnings } = loadBusySender(response, status);
+    await clickRetry();
     expect(rendered).toEqual([]);
+    expect(notices).toEqual([notice]);
     expect(warnings).toEqual(['busy direct send failed']);
   });
 });

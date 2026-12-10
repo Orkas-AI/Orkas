@@ -1,33 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import type { EmbedChannel } from '../../src/main/features/kb_embed';
+import { installProjectLibraryEmbeddingFixture } from './fixtures/project-library-embedding';
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 
-
-async function installProjectLibraryEmbeddingFixture(orkas: OrkasTestApp): Promise<void> {
-  if (!orkas.electronApp) throw new Error('Orkas Electron app is unavailable');
-  await orkas.electronApp.evaluate((_electron, main) => {
-    const req = (process as any).mainModule.require.bind((process as any).mainModule);
-    const { VS_DIM } = req(`${main}/features/vec_store.ts`) as typeof import('../../src/main/features/vec_store');
-    const { _setEmbedChannelFactoryForTest } = req(`${main}/features/kb_embed.ts`) as typeof import('../../src/main/features/kb_embed');
-    // Provide deterministic worker replies while the real indexer extracts and persists each chunk.
-    _setEmbedChannelFactoryForTest((): EmbedChannel => {
-      let receive: (reply: unknown) => void;
-      return {
-        onMessage(callback) { receive = callback; },
-        onExit() {},
-        kill() {},
-        postMessage(message) {
-          const { id, type, texts } = message as { id: number; type: string; texts: string[] };
-          if (type !== 'embed' || !texts.length) throw new Error('Expected a non-empty embedding request');
-          const vectors = texts.map(() => [1, ...Array(VS_DIM - 1).fill(0)]);
-          queueMicrotask(() => receive({ id, ok: true, vectors }));
-        },
-      };
-    });
-  }, path.resolve(__dirname, '../../src/main'));
-}
 
 async function getProjectFileIndex(orkas: OrkasTestApp, projectId: string, fileName: string) {
   const status = await orkas.invoke<{
@@ -183,9 +159,11 @@ test.describe('projects', () => {
     await expect(confirm).not.toBeVisible();
     await page.evaluate(async () => { await (window as any).__memoryDeletionPending; });
     // Consume the native stores, not a UI success flag or a mocked remove.
+    // Entries list newest first since 2026-11-26; only their presence matters.
     for (const projectId of [a, b]) {
-      expect(await orkas.invoke('memory.list', {target: 'project', projectId}))
-        .toMatchObject({ok: true, entries: ['Same project-scoped fact', 'Protected project fact']});
+      const listed = await orkas.invoke<{ ok: boolean; entries: string[] }>('memory.list', {target: 'project', projectId});
+      expect(listed.ok).toBe(true);
+      expect([...listed.entries].sort()).toEqual(['Protected project fact', 'Same project-scoped fact']);
     }
   });
 
@@ -232,6 +210,7 @@ test.describe('projects', () => {
     await orkas.invoke('projects.instructions.set', { projectId: a, content: 'A saved rules' });
     await orkas.invoke('projects.instructions.set', { projectId: b, content: 'B saved rules' });
     await page.evaluate(id => (window as any).loadProjectDetail(id), a);
+    await page.locator('[data-project-side-tab="instructions"]').click();
     await page.locator('#project-instructions-edit-btn').click();
     await page.locator('#project-instructions-input').fill('A abandoned draft');
     await page.locator('#project-instructions-cancel-btn').click();
@@ -278,6 +257,7 @@ test.describe('projects', () => {
       });
     });
     try {
+      await page.locator('[data-project-side-tab="instructions"]').click();
       await page.locator('#project-instructions-setup-btn').click();
       const input = page.locator('#project-instructions-input');
       await input.fill('First submitted rules');
@@ -310,6 +290,7 @@ test.describe('projects', () => {
       const projectId = projects.find(p => p.name === `E2E Rules Read ${boundary}`)!.project_id;
       await orkas.invoke('projects.instructions.set', { projectId, content: 'Original persisted rules' });
       await page.evaluate(id => (window as any).loadProjectDetail(id), projectId);
+      await page.locator('[data-project-side-tab="instructions"]').click();
       await expect(page.locator('#project-instructions-read')).toHaveText('Original persisted rules');
       await orkas.electronApp!.evaluate(({ ipcMain }, scope) => {
         const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
@@ -377,6 +358,7 @@ test.describe('projects', () => {
       });
     });
     try {
+      await page.locator('[data-project-side-tab="instructions"]').click();
       for (const [locale, width, height] of [['zh', 1440, 900], ['en', 900, 600]] as const) {
         await page.setViewportSize({ width, height });
         await page.evaluate(lang => (window as any).setLang(lang), locale);
@@ -454,6 +436,47 @@ test.describe('projects', () => {
     }
   });
 
+  test('opens the last tab chosen while entering a project for the first time', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+      name: 'Deferred tab choice',
+    });
+    await page.evaluate(() => (window as any).loadProjects(true));
+    const gate = await page.evaluateHandle(() => {
+      const w = window as any;
+      const defer = w._deferSidebarNavWork;
+      let pending: (() => void) | undefined;
+      w._deferSidebarNavWork = (key: string, run: () => void, delay: number) => {
+        if (key === 'project-tab-load') pending = () => defer(key, run, delay);
+        else defer(key, run, delay);
+      };
+      return {
+        resume() {
+          w._deferSidebarNavWork = defer;
+          pending?.();
+          pending = undefined;
+        },
+      };
+    });
+
+    try {
+      await page.locator(`.project-row[data-pid="${project.project_id}"]`).click();
+      await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'true');
+      await page.locator('[data-project-tab="auto"]').click();
+      await page.locator('[data-project-tab="todo"]').click();
+    } finally {
+      await gate.evaluate(state => state.resume());
+      await gate.dispose();
+    }
+
+    await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'false');
+    await expect(page.locator('[data-project-tab="todo"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('[data-project-panel="todo"]')).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('deferred-project-tab.png') });
+    await page.locator('[data-project-tab="tasks"]').click();
+    await expect(page.locator('[data-project-panel="tasks"]')).toBeVisible();
+  });
+
   test('keeps member invitation visible as a commercial download guide', async ({ orkas }, testInfo) => {
     const projectName = 'E2E Invite Guide';
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
@@ -499,8 +522,7 @@ test.describe('projects', () => {
     const row = page.locator('.project-row', {
       has: page.locator('.project-name', { hasText: projectName }),
     });
-    const cancelGuide = async () => {
-      const guidance = await page.evaluate(() => (globalThis as any).t('project.invite_members.commercial_only'));
+    const cancelGuide = async (guidance: string) => {
       const dialog = page.locator('.ui-dialog-overlay:visible');
       await expect(dialog.locator('.ui-dialog-message')).toHaveText(guidance);
       await expect(dialog.locator('[data-act="ok"]')).toBeVisible();
@@ -512,18 +534,22 @@ test.describe('projects', () => {
       await expect(page.locator('#project-detail-title')).toHaveText(projectName);
       await expect(row).toHaveCount(1);
     };
-    for (const { locale, width, inviteLabel } of [
-      { locale: 'en', width: 1280, inviteLabel: 'Invite members' },
-      { locale: 'zh', width: 800, inviteLabel: '邀请成员' },
+    for (const { locale, width, inviteLabel, guidance } of [
+      { locale: 'en', width: 1280, inviteLabel: 'Invite members', guidance: 'Inviting project members is a feature of the commercial edition of Orkas. Members can also chat and run work within the same task. Download the commercial edition to try it.' },
+      { locale: 'zh', width: 800, inviteLabel: '邀请成员', guidance: '邀请项目成员是 Orkas 商业版功能，同时还支持成员在同一个任务中交流和执行任务。欢迎下载体验。' },
     ]) {
       await page.setViewportSize({ width, height: 800 });
       await page.evaluate(lang => (globalThis as any).setLang(lang), locale);
-      await page.locator('#project-action-more').click();
-      const headerInvite = page.locator('.context-menu-item').getByText(inviteLabel, { exact: true });
+      const headerInvite = page.locator('#panel-project .project-detail-header').getByRole('button', { name: inviteLabel, exact: true });
       await expect(headerInvite).toBeVisible();
       await page.screenshot({ path: testInfo.outputPath(`project-header-invite-${locale}.png`) });
       await headerInvite.click();
-      await cancelGuide();
+      await expect(page.locator('.ui-dialog-overlay:visible .ui-dialog-message')).toHaveText(guidance);
+      await page.screenshot({ path: testInfo.outputPath(`project-invite-dialog-${locale}.png`) });
+      await cancelGuide(guidance);
+      await page.locator('#project-action-more').click();
+      await expect(page.locator('.context-menu-item').getByText(inviteLabel, { exact: true })).toHaveCount(0);
+      await page.locator('#project-detail-title').click();
 
       await row.hover();
       await row.locator('[data-project-menu]').click();
@@ -531,7 +557,7 @@ test.describe('projects', () => {
       await expect(invite).toHaveText(inviteLabel);
       await page.screenshot({ path: testInfo.outputPath(`project-sidebar-invite-${locale}.png`) });
       await invite.click();
-      await cancelGuide();
+      await cancelGuide(guidance);
     }
   });
 
@@ -557,6 +583,7 @@ test.describe('projects', () => {
 
     // A project with no rules yet shows the empty state; the textarea lives in
     // the editor dialog behind it.
+    await page.locator('[data-project-side-tab="instructions"]').click();
     await page.locator('#project-instructions-setup-btn').click();
     const instructions = page.locator('#project-instructions-input');
     await expect(instructions).toBeEnabled();
@@ -583,11 +610,12 @@ test.describe('projects', () => {
     await page.locator('#project-todo-save').click();
     let todo = page.locator('.project-todo-item', { hasText: 'Run the desktop E2E regression' });
     await expect(todo).toHaveAttribute('data-status', 'todo');
-    // Project and account cards share the same current-status chip on hover.
     const move = todo.locator('[data-action="todo-status"]');
-    await expect(move).toHaveText('Pending');
+    await expect(move).toHaveText('Move');
+    await expect(move).toHaveAccessibleName('Move · Pending');
     await page.locator('#project-detail-title').hover();
-    await expect(move).toHaveCSS('opacity', '0');
+    await expect(move).toHaveCSS('opacity', '1');
+    await expect(move).toBeEnabled();
     await todo.hover();
     await expect(move).toHaveCSS('opacity', '1');
     await move.click();
@@ -599,6 +627,7 @@ test.describe('projects', () => {
       has: page.locator('.project-name', { hasText: projectName }),
     });
     await projectRow.click();
+    await page.locator('[data-project-side-tab="instructions"]').click();
     await expect(page.locator('#project-instructions-read')).toHaveText(
       'Always verify generated artifacts before reporting completion.',
     );
@@ -611,9 +640,7 @@ test.describe('projects', () => {
     await expect(todo).toHaveAttribute('data-status', 'done');
     await expect(todo.locator('[data-action="todo-menu"]')).toHaveCount(1);
 
-    // The card no longer exposes an overflow menu. Remove the fixture through
-    // the owning IPC boundary after persistence has been observed so this case
-    // does not preserve an obsolete UI action merely for cleanup.
+    // Remove the fixture through its owning IPC after observing persistence.
     const projectRows = await orkas.invoke<{ projects: Array<{ project_id: string; name: string }> }>('projects.list');
     const projectId = projectRows.projects.find((project) => project.name === projectName)?.project_id;
     const taskId = await todo.getAttribute('data-tid');
@@ -651,6 +678,7 @@ test.describe('projects', () => {
     const failureAfter = orkas.rendererDiagnosticCheckpoint();
     try {
       await page.evaluate(pid => (window as any).loadProjectDetail(pid), projectId);
+      await page.locator('[data-project-side-tab="instructions"]').click();
       await expect(page.locator('#project-instructions-input')).toBeDisabled();
       await expect(page.locator('#project-instructions-edit-btn')).toBeDisabled();
       await expect(page.locator('#project-instructions-setup-btn')).toBeDisabled();
@@ -662,6 +690,7 @@ test.describe('projects', () => {
       renameSync(preserved, file);
     }
     await page.evaluate(pid => (window as any).loadProjectDetail(pid), projectId);
+    await page.locator('[data-project-side-tab="instructions"]').click();
     await expect(page.locator('#project-instructions-read')).toHaveText(original);
     await page.locator('#project-instructions-edit-btn').click();
     await expect(page.locator('#project-instructions-input')).toHaveValue(original);
@@ -683,8 +712,11 @@ test.describe('projects', () => {
 
     await page.locator('[data-project-side-tabs="resources"] [data-project-side-tab="files"]').click();
     await expect(page.locator('[data-project-side-panel="files"]')).toBeVisible();
+    const add = page.locator('#project-library-root-menu-btn');
+    await add.hover();
+    await expect(page.locator('.action-tooltip').filter({ visible: true })).toHaveText('Add');
     await orkas.selectFilesOnNextDialog([source]);
-    await page.locator('#project-library-root-menu-btn').click();
+    await add.click();
     await page.locator('#project-file-row-menu [data-action="upload"]').click();
 
     let row = page.locator(`.project-file-row[data-project-file="${fileName}"]`);
@@ -780,6 +812,102 @@ test.describe('projects', () => {
       { cid: `projchat-${projectId}` },
     );
     expect(remainingDraft.items).toHaveLength(0);
+  });
+
+  test('keeps the displayed and sent attachments scoped to the selected project', async ({ modelOrkas: app }) => {
+    const page = app.page!;
+    const makeProject = async (name: string, file: string) => ({
+      name, file,
+      id: (await app.invoke<{ project: { project_id: string } }>('projects.create', { name })).project.project_id,
+    });
+    const a = await makeProject('Design Review', 'design-review-notes-835.md');
+    const b = await makeProject('Launch Checklist', 'launch-checklist-293.md');
+    const pathA = app.createFixtureFile(a.file, 'Design scope evidence 835.\n');
+    const pathB = app.createFixtureFile(b.file, 'Launch scope evidence 293.\n');
+    const attach = page.locator('#project-chat-attach-btn');
+    const chips = page.locator('#project-chat-attachments .chat-attach-label');
+    const enter = async (project: typeof a) => {
+      await page.locator(`.project-row[data-pid="${project.id}"]`).click();
+      await expect(page.locator('#project-detail-title')).toHaveText(project.name);
+    };
+    const pending = async (project: typeof a) => (await app.invoke<{ items: Array<{ name: string }> }>(
+      'conversations.attachments.list', { cid: `projchat-${project.id}` },
+    )).items.map(item => item.name);
+    await page.evaluate(() => (window as any).loadProjects(true));
+    await enter(b);
+    await app.selectFilesOnNextDialog([pathB]);
+    await attach.click();
+    await expect(chips).toHaveText([b.file]);
+
+    await enter(a);
+    await expect(chips).toHaveCount(0);
+    // Hold the renderer receipt only, after the real import finishes.
+    await app.electronApp!.evaluate(({ ipcMain }, targetCid) => {
+      const channel = 'orkas.invoke';
+      const original = (ipcMain as any)._invokeHandlers.get(channel);
+      if (typeof original !== 'function') throw new Error('Native invoke transport is unavailable');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      (globalThis as any).projectAttachmentReceipt = { release,
+        restore() { release(); ipcMain.removeHandler(channel); ipcMain.handle(channel, original); },
+      };
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, request) => {
+        const response = await original(event, request);
+        if (request?.channel === 'conversations.attachments.pickAndUpload' && request.payload?.cid === targetCid) await gate;
+        return response;
+      });
+    }, `projchat-${a.id}`);
+    try {
+      await app.selectFilesOnNextDialog([pathA]);
+      await attach.click();
+      await expect.poll(() => pending(a)).toEqual([a.file]);
+
+      const deferredProject = await page.evaluateHandle(() => {
+        const w = window as any;
+        const defer = w._deferSidebarNavWork;
+        const state = {
+          pending: null as (() => void) | null,
+          resume() {
+            w._deferSidebarNavWork = defer;
+            state.pending?.();
+          },
+        };
+        w._deferSidebarNavWork = (key: string, load: () => void, delay: number) => {
+          if (key === 'project-tab-load') state.pending = () => defer(key, load, delay);
+          else defer(key, load, delay);
+        };
+        return state;
+      });
+      try {
+        await enter(b);
+        await expect(chips).toHaveText([b.file]);
+        await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'true');
+        await page.locator('[data-project-tab="tasks"]').click();
+      } finally {
+        await deferredProject.evaluate(state => state.resume());
+      }
+      await expect(page.locator('#project-detail-content')).toHaveAttribute('aria-busy', 'false');
+      await expect(page.locator('[data-project-tab="tasks"]')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.locator('[data-project-panel="tasks"]')).toBeVisible();
+      await app.electronApp!.evaluate(() => (globalThis as any).projectAttachmentReceipt.release());
+      await expect.poll(() => page.evaluate(pid => (window as any).chatDraftAttachmentNames(`projchat-${pid}`), a.id))
+        .toEqual([a.file]);
+      await expect(chips).toHaveText([b.file]);
+
+      app.setModelTextReplies(['Checklist processed.']);
+      await page.locator('#project-chat-input').fill('Use the attached project brief.');
+      await page.locator('#project-chat-send-btn').click();
+      const sent = page.locator('#chat-history .chat-message.user');
+      await expect(sent.locator('.chat-msg-attach .chat-attach-label')).toHaveText([b.file]);
+      await expect(page.locator('#chat-history .chat-message.assistant')).toContainText('Checklist processed.');
+      expect(JSON.stringify(app.modelRequests[0])).toContain(b.file);
+      expect(JSON.stringify(app.modelRequests[0])).not.toContain(a.file);
+      await enter(a);
+      await expect(chips).toHaveText([a.file]);
+    } finally {
+      await app.electronApp!.evaluate(() => (globalThis as any).projectAttachmentReceipt.restore());
+    }
   });
 
   test('adds a produced file to the owning Project Library and confirms the destination', async ({
@@ -897,10 +1025,11 @@ test.describe('projects', () => {
     }).click();
     await expect(page.locator('#panel-project')).toHaveClass(/\bactive\b/);
     await expect(page.locator('#project-tasks-count')).toHaveText('1');
+    await page.locator('[data-project-tab="tasks"]').click();
     await expect(page.locator(`#project-tasks-list .conv-item[data-cid="${conversationId}"]`)).toBeVisible();
   });
 
-  test('lets Commander replace project instructions and injects the saved result on the next turn', async ({
+  test('lets Commander edit project instructions in place and injects the saved result on the next turn', async ({
     modelOrkas,
   }) => {
     const projectName = 'E2E Commander Instructions';
@@ -920,7 +1049,7 @@ test.describe('projects', () => {
       projectId,
       content: original,
     });
-    modelOrkas.setProjectInstructionsScenario(replacement, toolReply);
+    modelOrkas.setProjectInstructionsScenario({ new_text: 'All customer copy must be English.' }, toolReply);
 
     await page.locator('#project-chat-input').fill(
       'Keep the existing project instructions and add that all customer copy must be English.',
@@ -953,15 +1082,18 @@ test.describe('projects', () => {
     expect(nextTurnRequest).toContain('All customer copy must be English.');
 
     await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    // The user saves a rule in the UI while the model's edit is in flight: the
+    // edit lands on the saved text and both changes are kept.
     const concurrentUiEdit = `${replacement}\nUse the July launch checklist.`;
-    const staleModelReplacement = `${replacement}\nPublish on Friday.`;
-    const conflictReply = 'E2E stale project-instructions replacement was rejected.';
+    const modelEdit = { old_text: 'All customer copy must be English.', new_text: 'All customer copy must be English.\nPublish on Friday.' };
+    const merged = `${original}\nAll customer copy must be English.\nPublish on Friday.\nUse the July launch checklist.`;
+    const mergedReply = 'E2E project-instructions edit kept the concurrent rule.';
     // Hold the tool response until the concurrent edit is actually persisted.
     // A fixed delay races the IPC round trip on a busy host and can test the
     // opposite ordering, where accepting the tool write is correct.
     let releaseTool!: () => void;
     const beforeTool = new Promise<void>((resolve) => { releaseTool = resolve; });
-    modelOrkas.setProjectInstructionsScenario(staleModelReplacement, conflictReply, { beforeTool });
+    modelOrkas.setProjectInstructionsScenario(modelEdit, mergedReply, { beforeTool });
     await page.locator('#chat-input').fill('Also add that publishing happens on Friday.');
     await page.locator('#chat-send-btn').click();
     try {
@@ -972,16 +1104,14 @@ test.describe('projects', () => {
       });
     } finally { releaseTool(); }
     await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble .markdown-body', {
-      hasText: conflictReply,
+      hasText: mergedReply,
     })).toBeVisible({ timeout: 20_000 });
     await expect.poll(() => modelOrkas.modelRequests.length).toBe(5);
-    expect(JSON.stringify(modelOrkas.modelRequests[4])).toContain(
-      'conflict: project instructions changed after this turn started',
-    );
+    expect(JSON.stringify(modelOrkas.modelRequests[4])).toMatch(/ok\\?":true/);
     expect(await modelOrkas.invoke<{ content: string }>(
       'projects.instructions.get',
       { projectId },
-    )).toMatchObject({ content: concurrentUiEdit });
+    )).toMatchObject({ content: merged });
   });
 
   test('finds an earlier project conversation, reads the evidence, and keeps the continuation after relaunch', async ({
@@ -1058,6 +1188,7 @@ test.describe('projects', () => {
     await page.locator('.project-row', {
       has: page.locator('.project-name', { hasText: projectName }),
     }).click();
+    await page.locator('[data-project-tab="tasks"]').click();
     await page.locator(`#project-tasks-list .conv-item[data-cid="${continuationCid}"]`).click();
     await expect(page.locator('#chat-history .chat-message.assistant', {
       hasText: finalReply,

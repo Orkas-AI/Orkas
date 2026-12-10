@@ -293,8 +293,13 @@ def build_dashboard(audit_obj: dict, opportunities_obj: dict | None = None,
             "text": "GEO SoV is a one-run snapshot. Mentions are weaker than sourced citations; sample size is `{}` answers.".format(
                 probe.get("answers_scored", 0))}})
 
+    # Name the evidence the run actually had: a local file parsed under the URL
+    # is not a live fetch (the action plan's Evidence line says the same).
     children.append({"type": "Markdown", "props": {
-        "text": "Diagnosed `{}` · crawl/audit signals come from this live fetch; optional opportunity and GEO snapshot rows keep their own data tier.".format(url)}})
+        "text": "Diagnosed `{}` · {}; optional opportunity and GEO snapshot rows keep their own data tier.".format(
+            url,
+            "crawl/audit signals come from a local file parsed under this URL; the live page was not requested"
+            if source == "file" else "crawl/audit signals come from this live fetch")}})
 
     return {"schema_version": 1, "root": {"type": "Stack", "props": {"gap": "md"}, "children": children}}
 
@@ -329,6 +334,13 @@ def build_action_plan(audit_obj: dict, crawl_obj: dict | None = None,
             summary.get("medium", 0), summary.get("low", 0)),
         "- Fetched: {}".format(fetched),
     ]
+    pages = _data_of_optional(crawl_obj).get("pages") or []
+    if isinstance(pages, list) and pages and isinstance(pages[0], dict) and source != "file":
+        page = pages[0]
+        status = page.get("status_code")
+        if (page.get("url") == url and page.get("source") != "file"
+                and type(status) is int):
+            lines.append("- HTTP status: {} (observed final response)".format(status))
     if not_assessed:
         lines.append("- Not assessed: {}".format("; ".join(
             "{} ({}) — {}".format(e.get("check", ""), e.get("dimension", ""), e.get("reason", ""))
@@ -371,7 +383,8 @@ def build_action_plan(audit_obj: dict, crawl_obj: dict | None = None,
         for i, o in enumerate(opps, 1):
             lines.append("### K{}. {}  _({}; priority {} / {})_".format(
                 i, o.get("query", ""), o.get("type", ""), o.get("priority", ""), o.get("priority_score", "")))
-            lines.append("- Target page: {}".format(o.get("target_page_url", "")))
+            lines.append("- Target page: {}".format(
+                o.get("target_page_url") or "unconfirmed (needs query+page rows)"))
             lines.append("- Evidence: {}".format(o.get("current_signal", "")))
             lines.append("- Fix: {}".format(o.get("recommended_action", "")))
             lines.append("- Leading indicator: {}".format(o.get("leading_indicator", "")))

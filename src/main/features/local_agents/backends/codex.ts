@@ -45,11 +45,16 @@ import {
   armKillWatchdog,
   LineSplitter,
   stripAnsi,
+  ORKAS_BRIDGE_BROWSER_TOOL,
 } from './base.js';
 import {
   normalizeLocalTextPhase,
   type LocalTextPhase,
 } from '../text-phase.js';
+import {
+  isCodexComputerUseItem,
+  notifyCodexComputerUseTurnEnded,
+} from './codex-computer-use.js';
 
 /** codex notifications that are pure metadata noise — we keep them
  *  visible only at level=debug. Everything outside this list AND
@@ -246,6 +251,56 @@ export class CodexAgentMessageAccumulator {
   }
 }
 
+/** Codex's MCP tool approval (`mcpServer/elicitation/request`) carries the
+ * server and arguments but names the tool only in its English message. The
+ * call's `item/started` arrives first (0.145 and 0.163, 2026-11-28), so the
+ * prompt takes the tool from the one in-progress call on that server with
+ * the same arguments. Several different matches leave it unknown. */
+export class CodexMcpCallsInProgress {
+  private static readonly MAX = 32;
+  private readonly calls = new Map<string, { server: string; tool: string; args: string }>();
+
+  start(item: Record<string, any>): void {
+    const id = String(item?.id || '');
+    const server = String(item?.server || '');
+    const tool = String(item?.tool || '');
+    if (!id || !server || !tool) return;
+    this.calls.delete(id);
+    this.calls.set(id, { server, tool, args: canonicalJson(item.arguments ?? {}) });
+    if (this.calls.size > CodexMcpCallsInProgress.MAX) {
+      this.calls.delete(this.calls.keys().next().value!);
+    }
+  }
+
+  complete(id: string): void {
+    if (id) this.calls.delete(id);
+  }
+
+  toolFor(server: string, args: unknown): string | undefined {
+    const key = canonicalJson(args ?? {});
+    const tools = new Set<string>();
+    for (const call of this.calls.values()) {
+      if (call.server === server && call.args === key) tools.add(call.tool);
+    }
+    return tools.size === 1 ? [...tools][0] : undefined;
+  }
+}
+
+/** JSON with object keys sorted, so equal arguments compare equal. */
+function canonicalJson(value: unknown): string {
+  const seen = new WeakSet<object>();
+  const normalize = (current: unknown): unknown => {
+    if (!current || typeof current !== 'object') return current;
+    if (seen.has(current as object)) return null;
+    seen.add(current as object);
+    if (Array.isArray(current)) return current.map(normalize);
+    return Object.fromEntries(Object.keys(current as Record<string, unknown>).sort()
+      .map(key => [key, normalize((current as Record<string, unknown>)[key])]));
+  };
+  try { return JSON.stringify(normalize(value)) ?? ''; }
+  catch { return ''; }
+}
+
 /** Translate Codex item variants that represent observable work into the
  * common tool lifecycle. Agent text/reasoning and command/file items retain
  * their dedicated handlers; this covers MCP, dynamic tools, collaboration,
@@ -374,15 +429,25 @@ export const codexBackend: LocalBackend = {
     // approved MCP tool is remembered for this run only. Without it a turn that
     // calls the same bridge tool repeatedly re-prompts on every call.
     const mcpToolRunGrants = new Set<string>();
+    const mcpCallsInProgress = new CodexMcpCallsInProgress();
     let threadId: string | undefined;
     let activeTurnId: string | undefined;
     let turnStartSent = false;
     let turnStarted = false;
+    let sessionReported = false;
+    const reportStartedSession = () => {
+      if (!threadId || !turnStartSent || sessionReported || exited) return;
+      sessionReported = true;
+      opts.onSessionStarted?.(threadId);
+    };
     let turnAborted = false;
     let turnCompleted = false;
     let turnFailed = false;
     let retryAttempt = 0;
     const seenTurnIds = new Set<string>();
+    // Turns that called Computer Use; each gets a turn-ended notification when
+    // the run settles (see codex-computer-use.ts).
+    const computerUseTurnIds = new Set<string>();
     const agentMessages = new CodexAgentMessageAccumulator();
     const activity = new CodexActivityHeartbeat();
     const reasoningByItem = new Map<string, CodexReasoningState>();
@@ -507,6 +572,10 @@ export const codexBackend: LocalBackend = {
         reply({ action: 'decline' });
         return;
       }
+      const toolParams = meta.tool_params && typeof meta.tool_params === 'object' && !Array.isArray(meta.tool_params)
+        ? meta.tool_params as Record<string, unknown>
+        : {};
+      const tool = serverName ? mcpCallsInProgress.toolFor(serverName, toolParams) : undefined;
       let argumentPreview = '';
       if (meta.tool_params && typeof meta.tool_params === 'object') {
         try {
@@ -529,6 +598,7 @@ export const codexBackend: LocalBackend = {
             description: message || `Run an MCP tool from "${serverName}"?`,
             ...(argumentPreview ? { command: argumentPreview } : {}),
             ...(serverName ? { subject: serverName } : {}),
+            ...(serverName ? { mcpCall: { server: serverName, ...(tool ? { tool } : {}), input: toolParams } } : {}),
           });
         } catch (err) {
           log.warn('codex MCP elicitation permission request failed; declining', {
@@ -691,6 +761,7 @@ export const codexBackend: LocalBackend = {
         if (env.error) {
           p.reject(new Error(`${p.method}: ${env.error.message || 'rpc error'} (code=${env.error.code ?? 0})`));
         } else {
+          if (p.method === 'turn/start' && 'result' in env) reportStartedSession();
           p.resolve(env.result);
         }
         return;
@@ -899,7 +970,10 @@ export const codexBackend: LocalBackend = {
         const startedTurnId = typeof params?.turn?.id === 'string'
           ? params.turn.id
           : (typeof params?.turnId === 'string' ? params.turnId : '');
-        if (startedTurnId) publishActiveIngress(startedTurnId);
+        if (startedTurnId) {
+          if (eventThreadId === threadId) reportStartedSession();
+          publishActiveIngress(startedTurnId);
+        }
         opts.onEvent({ type: 'status', status: 'running' });
         return;
       }
@@ -922,10 +996,17 @@ export const codexBackend: LocalBackend = {
       }
 
       // ── item/* — surface tool-equivalent events; fallback final text ──
+      if (method === 'item/started' || method === 'item/completed') {
+        if (isCodexComputerUseItem(params.item)) {
+          const itemTurnId = typeof params.turnId === 'string' && params.turnId ? params.turnId : activeTurnId;
+          if (itemTurnId) computerUseTurnIds.add(itemTurnId);
+        }
+      }
       if (method === 'item/started') {
         const item = params.item || {};
         const itemId = String(item.id || '');
         agentMessages.rememberItem(item);
+        if (item.type === 'mcpToolCall') mcpCallsInProgress.start(item);
         if (item.type === 'commandExecution') {
           activity.startCommand(itemId);
           opts.onEvent({
@@ -962,6 +1043,7 @@ export const codexBackend: LocalBackend = {
       if (method === 'item/completed') {
         const item = params.item || {};
         const itemId = String(item.id || '');
+        mcpCallsInProgress.complete(itemId);
         activity.complete(itemId || (item.type === 'reasoning' || item.type === 'agentReasoning'
           ? 'reasoning'
           : (item.type === 'commandExecution' ? 'command' : '')));
@@ -1269,10 +1351,19 @@ export const codexBackend: LocalBackend = {
       watchdog.disarm();
       detachAbort();
       closePending(new Error('codex shutting down'));
+      // Codex's own turn-ended hook starts after turn/completed and dies with
+      // the reaped process tree; deliver it from here for every ending, including
+      // cancellation, failure and timeout.
+      if (threadId) {
+        for (const turnId of computerUseTurnIds) {
+          notifyCodexComputerUseTurnEnded({ threadId, turnId, cwd: opts.cwd });
+        }
+      }
+      computerUseTurnIds.clear();
       opts.onEvent({
         type: 'done', status,
         durationMs: Date.now() - startedAt,
-        sessionId: threadId,
+        sessionId: sessionReported ? threadId : undefined,
         ...(lastUsage ? { usage: lastUsage } : {}),
         ...extra,
       });
@@ -1291,7 +1382,7 @@ export const codexBackend: LocalBackend = {
         error,
         stderrTail: tail.toString(),
         failureKind: 'cli_protocol',
-        retrySafe: !turnStartSent && !turnStarted,
+        retrySafe: !opts.requireResumeSession && !turnStartSent && !turnStarted,
         ...(bootstrapTimeout ? { bootstrapTimeout: true } : {}),
       });
     }
@@ -1447,13 +1538,15 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
             ...codexThreadDeveloperInstructionParams(o, true),
           });
           const tid = extractThreadId(r);
-          if (tid) return { threadId: tid, resumed: true };
-          log.warn('codex thread/resume returned no thread id; falling back to thread/start');
+          if (tid && (!o.requireResumeSession || tid === o.resumeSessionId)) return { threadId: tid, resumed: true };
+          if (!o.requireResumeSession) log.warn('codex thread/resume returned no thread id; falling back to thread/start');
         } catch (err) {
           if (exited) throw err;
+          if (o.requireResumeSession) throw new Error(t('errors.task_restore_unavailable'));
           log.warn('codex thread/resume failed; falling back to thread/start', { error: logErrorSummary(err) });
         }
       }
+      if (o.requireResumeSession) throw new Error(t('errors.task_restore_unavailable'));
       const r = await rpc('thread/start', {
         ...(o.modelOverride ? { model: o.modelOverride } : {}),
         modelProvider: null,
@@ -1569,6 +1662,12 @@ export function buildCodexBridgeOverrides(server: { command: string; args: strin
   const overrides = [
     '-c', `mcp_servers.orkas.command=${tomlStr(server.command)}`,
     '-c', `mcp_servers.orkas.args=${argsToml}`,
+    // Orkas governs its own browser tool: its own Agents use it without
+    // per-call confirmation, and the bridge offers it only during a browser
+    // task. Codex's MCP approval would otherwise ask on every page read and
+    // click (13 prompts for one form, 2026-11-28). Other Orkas tools and the
+    // user's own MCP servers keep Codex's approval.
+    '-c', `mcp_servers.orkas.tools.${ORKAS_BRIDGE_BROWSER_TOOL}.approval_mode="approve"`,
   ];
   for (const [key, value] of Object.entries(server.env || {})) {
     if (value == null || CODEX_BRIDGE_SECRET_ENV_KEYS.has(key)) continue;

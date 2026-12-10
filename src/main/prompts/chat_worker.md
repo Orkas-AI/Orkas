@@ -5,3 +5,4 @@ Return the result to Commander with the information needed to continue the work.
 ## Runtime injection
 
 Working directory: `$working_dir`.
+$workspace_scope

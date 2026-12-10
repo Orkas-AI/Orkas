@@ -61,6 +61,43 @@ async function call(
   return invokeHandlers[channel](payload, { userId });
 }
 
+describe('ipc/memory Agent experience', () => {
+  it('lists experience only for existing Agents and leaves orphaned files untouched', async () => {
+    const { invokeHandlers } = await import('../../../src/main/ipc/memory');
+    const { agentCompetenceFile, agentExperienceFile, agentMemoryFile } = await import('../../../src/main/paths');
+    const existing = await setupAgent('Existing-Agent');
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    write(agentExperienceFile(UID, existing), 'Check row counts.');
+    write(agentExperienceFile(UID, '_default'), 'Prefer direct updates.');
+    write(agentCompetenceFile(UID, 'removed-agent'), 'An old competence note.');
+    const orphan = agentMemoryFile(UID, 'removed-agent');
+    write(orphan, 'An old private note.');
+
+    const result = await invokeHandlers['memory.experience.list']({}, { userId: UID });
+    expect(result.agents).toEqual([
+      expect.objectContaining({ agentId: 'commander', content: 'Prefer direct updates.' }),
+      expect.objectContaining({ agentId: existing, name: 'Existing-Agent', content: 'Check row counts.' }),
+    ]);
+    expect(fs.readFileSync(orphan, 'utf8')).toBe('An old private note.');
+    expect(fs.existsSync(agentExperienceFile(UID, 'removed-agent'))).toBe(false);
+  });
+
+  it('reports a failed experience clear when the note cannot be replaced', async () => {
+    const { invokeHandlers } = await import('../../../src/main/ipc/memory');
+    const { agentExperienceFile } = await import('../../../src/main/paths');
+    const note = agentExperienceFile(UID, 'agent-a');
+    fs.mkdirSync(note, { recursive: true });
+    const clear = () => invokeHandlers['memory.experience.clear']({ agentId: 'agent-a' }, { userId: UID });
+    expect(await clear()).toMatchObject({ ok: false });
+    fs.rmdirSync(note);
+    expect(await clear()).toMatchObject({ ok: true });
+    expect(fs.readFileSync(note, 'utf8')).toBe('');
+  });
+});
+
 describe('ipc/memory project scope', () => {
   it('round-trips add, list, replace, and remove within the authorized project', async () => {
     const pid = await setupProject('Alpha');

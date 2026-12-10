@@ -37,7 +37,11 @@ import { spreadIndexes } from './video_phrases';
 import { compareWithReference } from './video_reference_compare';
 import { writeFrameContactSheet } from './video_studio_qa';
 import { deriveVideoTimeline, sheetLayoutFor, spokenWords, timelineAudioTracks, validateVideoTimeline, VideoAssetLedgerSchema, type VideoAssetRecord } from './video_timeline';
-import { loadVideoProject, markTimelineDelivered, renderedBeforeLastChange, renderedVisualReview, parseVisualReview, verifyRenderedAudioSources, visualReview, type VideoVisualReview } from './video_timeline_render';
+import {
+  findRecordedRender, loadVideoProject, markTimelineDelivered, outdatedRenderSnapshot, renderedVisualReview,
+  parseVisualReview, snapshotTimelineForDelivery, verifyRenderedAudioSources, visualReview,
+  type DeliveryTimelineSnapshot, type VideoVisualReview,
+} from './video_timeline_render';
 
 const log = createLogger('video-timeline-ship');
 
@@ -56,6 +60,12 @@ const STATIC_SHARE_HINT = 0.4;
  *  drawn in the page and held while the voice explains, never judged too still). Over 115 kept
  *  deliveries, counting pictures alone stops the same promotions and adverts and no explainer. */
 const HELD_STILLS_BLOCK = 0.5;
+/** It also stops when those pictures and the scenes drawn in the page together stand still for
+ *  more than this share. 2026-12-07: two explainers and a training video went out as cards of
+ *  points or one diagram standing still 94–98% of the time, their pictures judged 7–35 of 100,
+ *  while a diagram whose parts come in as the voice names them measures 68–88% still. Not on the
+ *  video canvas, where the user lays out the scenes and is asked about held pictures alone. */
+const HELD_PAGE_BLOCK = 0.9;
 /** Scenes named in the message, most still first; the rest are counted. */
 const HELD_STILLS_NAMED = 4;
 const SHOTS_PER_SECOND_HINT = 1.5;
@@ -117,10 +127,16 @@ export type HeldStillsFinding = {
 
 class CanvasReviewExpired extends Error {}
 class RenderedAudioChanged extends Error {}
+class RenderedTimelineChanged extends Error {}
 
 const RENDERED_AUDIO_CHANGED: ShipIssue = {
   code: 'DELIVERY_TIMELINE_CHANGED', severity: 'error',
   message: 'The audio sources of this render could not be verified against the current timeline. Run video.render again, then deliver.',
+};
+const RENDERED_TIMELINE_CHANGED: ShipIssue = {
+  code: 'DELIVERY_TIMELINE_CHANGED',
+  severity: 'error',
+  message: 'The timeline changed after this file was rendered, so the file does not show the change. Run video.render again, then deliver.',
 };
 
 export type VideoShipOptions = {
@@ -177,19 +193,18 @@ function uncovered(from: number, to: number, spans: readonly Span[]): number {
   return Math.max(0, left);
 }
 
-/** Seconds each scene that places a still picture stands still, most first. The time footage
- *  plays is left out: a recording may hold still, as a screen does between steps. Only that
- *  time: on 2026-11-23 a promotion put one stock clip and four screenshots in a single scene, so
- *  a scene-wide exemption delivered it 69% still. A scene drawn in the page alone is left out
- *  too: an explainer's diagram holds while the voice explains it. */
+/** Seconds each scene stands still, most first, and whether it places a still picture. The
+ *  time footage plays is left out: a recording may hold still, as a screen does between steps.
+ *  Only that time: on 2026-11-23 a promotion put one stock clip and four screenshots in a single
+ *  scene, so a scene-wide exemption delivered it 69% still. */
 export function heldStillScenes(
   frozen: ReadonlyArray<Span>,
   scenes: ReadonlyArray<{ id: string; startSec: number; endSec: number; footage: readonly Span[]; pictures: boolean }>,
-): Array<{ id: string; seconds: number }> {
+): Array<{ id: string; seconds: number; pictures: boolean }> {
   return scenes
-    .filter((scene) => scene.pictures)
     .map((scene) => ({
       id: scene.id,
+      pictures: scene.pictures,
       seconds: frozen.reduce((sum, span) => {
         const from = Math.max(span.startSec, scene.startSec);
         const to = Math.min(span.endSec, scene.endSec);
@@ -208,7 +223,7 @@ function heldStillsWhere(scenes: ReadonlyArray<{ id: string; seconds: number }>)
 
 /** What a video built from held stills should do next. */
 export function heldStillsMessage(share: number, scenes: ReadonlyArray<{ id: string; seconds: number }>): string {
-  return `${Math.round(share * 100)}% of this video is a still frame held for a second or more, so it plays as a slideshow. It stands still in ${heldStillsWhere(scenes)}. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with ./assets/vendor/screen-demo.js (timeline.md).`;
+  return `${Math.round(share * 100)}% of this video is a still frame held for a second or more, so it plays as a slideshow. It stands still in ${heldStillsWhere(scenes)}. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with ./assets/vendor/screen-demo.js (timeline.md); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words (explainer.md).`;
 }
 
 /** Said when a video stopped once for held stills comes back still held: it is delivered, so
@@ -223,6 +238,8 @@ async function visualHintIssues(
   /** This video was stopped for held stills since its last delivery, on other bytes. */
   stoppedBefore = false,
   onHeldStills?: (finding: HeldStillsFinding) => void,
+  /** Scenes drawn in the page count toward HELD_PAGE_BLOCK; not for a canvas render. */
+  pageCounts = true,
 ): Promise<ShipIssue[]> {
   if (!durationSec || durationSec <= 0) return [];
   const run = await runVideoProcessForTest(ffmpeg, [
@@ -237,12 +254,16 @@ async function visualHintIssues(
   }
   const { staticShare, shots, frozen } = parseVisualHints(run.stderr, durationSec);
   const issues: ShipIssue[] = [];
-  const held = timeline ? heldStillScenes(frozen, timeline.sceneSpans) : [];
-  const heldShare = held.reduce((sum, scene) => sum + scene.seconds, 0) / durationSec;
-  if (heldShare > HELD_STILLS_BLOCK) {
+  const scenes = timeline ? heldStillScenes(frozen, timeline.sceneSpans) : [];
+  const shareOf = (some: ReadonlyArray<{ seconds: number }>) => some.reduce((sum, scene) => sum + scene.seconds, 0) / durationSec;
+  const pictures = scenes.filter((scene) => scene.pictures);
+  const held = shareOf(pictures) > HELD_STILLS_BLOCK ? pictures
+    : pageCounts && shareOf(scenes) > HELD_PAGE_BLOCK ? scenes : [];
+  const heldShare = shareOf(held);
+  if (held.length) {
     onHeldStills?.({
       percent: Math.min(100, Math.round(heldShare * 100)),
-      scenes: held.slice(0, HELD_STILLS_NAMED),
+      scenes: held.slice(0, HELD_STILLS_NAMED).map(({ id, seconds }) => ({ id, seconds })),
     });
     issues.push(stoppedBefore
       ? { code: 'DELIVERY_HELD_STILLS', severity: 'warning', message: heldStillsDeliveredMessage(heldShare, held) }
@@ -597,6 +618,7 @@ async function recordVersion(input: {
   delivers?: boolean;
   checkLatest?: (latest: VideoVersion | undefined) => Promise<void>;
   inspectRepeat?: (keptPath: string) => Promise<void>;
+  onRecorded?: (version: VideoVersion) => Promise<void>;
   keep: (id: string) => Promise<KeptFile>;
   build: (id: string, kept: KeptFile) => VideoVersion;
 }): Promise<VideoVersion> {
@@ -628,12 +650,14 @@ async function recordVersion(input: {
       if (words || voices.length !== stored.voices_since_delivery.length || (input.delivers && stoppedHere)) {
         await writeVersionFile(file, { versions, delivered_narration: words ?? stored.delivered_narration, voices_since_delivery: voices, held_stills_stopped: stopped });
       }
+      await input.onRecorded?.(existing);
       return existing;
     }
     const id = `v${versions.length + 1}`;
     const version = input.build(id, await input.keep(id));
     versions.push(version);
     await writeVersionFile(file, { versions, delivered_narration: words ?? stored.delivered_narration, voices_since_delivery: voices, held_stills_stopped: stopped });
+    await input.onRecorded?.(version);
     return version;
   });
 }
@@ -825,20 +849,16 @@ export function avDurationMismatchMessage(videoSec: number, audioSec: number, na
     : `${lengths}, so the sound runs ${gap}s past the picture. Cut the sound to ${videoSec.toFixed(2)}s or extend the picture, then deliver again.`;
 }
 
-export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioResult> {
+export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioResult & { sourceVideoDirAbs?: string }> {
   const op = 'video.ship' as const;
   const expiredReview = { ok: false, op, errorCode: 'E_VIDEO_SHIP_REVIEW_EXPIRED', message: 'The video changed. Update it again.' } as const;
-  const previewDirAbs = p.videoDirAbs
-    ? path.join(p.productionDirAbs, 'preview', path.basename(p.videoDirAbs), String(Date.now())) : null;
   // 2026-11-20: a recreation rendered fine, then twice passed its absolute path with one
   // character copied wrong, was told only that the file was out of scope, and gave up.
   if (!isPathAllowed(p.videoPathAbs, p.allowedRoots)) {
     return { ok: false, op, errorCode: 'E_VIDEO_SHIP_OUT_OF_SCOPE', message: 'That file is outside the files this task can use. Pass its path relative to the production folder, such as render/main.mp4, and run it again.' };
   }
   if (!isPathAllowed(p.productionDirAbs, p.allowedRoots)
-      || ['versions', 'versions.json', 'preview'].some(name => !isPathAllowed(path.join(p.productionDirAbs, name), [p.productionDirAbs]))
-      || (previewDirAbs && !isPathAllowed(previewDirAbs, [p.productionDirAbs]))
-      || (p.videoDirAbs && !isPathAllowed(path.join(p.videoDirAbs, '.last-render.json'), [p.productionDirAbs]))) {
+      || ['versions', 'versions.json', 'preview'].some(name => !isPathAllowed(path.join(p.productionDirAbs, name), [p.productionDirAbs]))) {
     return { ok: false, op, errorCode: 'E_VIDEO_SHIP_OUT_OF_SCOPE', message: 'That file is outside the files this task can use.' };
   }
   // Said apart from an unreadable file: told the stream was unreadable, live runs took
@@ -855,6 +875,16 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
   };
   const { ffmpeg } = bundledFfmpegPaths();
   if (!ffmpeg) return { ok: false, op, errorCode: 'E_FFMPEG_MISSING', message: 'Bundled ffmpeg not found.' };
+  const recorded = p.videoDirAbs ? undefined : await findRecordedRender({
+    productionDirAbs: p.productionDirAbs, fileAbs: p.videoPathAbs, signal: p.signal,
+  });
+  const videoDirAbs = p.videoDirAbs ?? recorded?.videoDirAbs;
+  const previewDirAbs = videoDirAbs
+    ? path.join(p.productionDirAbs, 'preview', path.basename(videoDirAbs), String(Date.now())) : null;
+  if ((previewDirAbs && !isPathAllowed(previewDirAbs, [p.productionDirAbs]))
+      || (videoDirAbs && !isPathAllowed(path.join(videoDirAbs, '.last-render.json'), [p.productionDirAbs]))) {
+    return { ok: false, op, errorCode: 'E_VIDEO_SHIP_OUT_OF_SCOPE', message: 'That file is outside the files this task can use.' };
+  }
   const issues: ShipIssue[] = [];
   const spec = await probeDeliveredVideo(p.videoPathAbs, p.signal);
   if (!spec) {
@@ -867,10 +897,10 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
     };
   }
 
-  const declared = p.videoDirAbs
+  const declared = videoDirAbs
     ? await timelineExpectations({
       productionDirAbs: p.productionDirAbs,
-      videoDirAbs: p.videoDirAbs,
+      videoDirAbs,
       allowedRoots: p.allowedRoots,
       ...(p.signal ? { signal: p.signal } : {}),
     })
@@ -891,13 +921,11 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
   const lastOfVideo = (stored?.versions ?? []).filter((version) => version.video_id === timeline?.videoId).at(-1);
   const voiced = timeline?.playsNarration === true || spec.narrationMixExpected === true
     || (stored?.voices_since_delivery.length ?? 0) > 0 || lastOfVideo?.voiced === true;
-  if (p.videoDirAbs && await renderedBeforeLastChange({ productionDirAbs: p.productionDirAbs, videoDirAbs: p.videoDirAbs, fileAbs: p.videoPathAbs })) {
-    issues.push({
-      code: 'DELIVERY_TIMELINE_CHANGED',
-      severity: 'error',
-      message: 'The timeline changed after this file was rendered, so the file does not show the change. Run video.render again, then deliver.',
-    });
-  }
+  const readOutdatedRender = () => videoDirAbs ? outdatedRenderSnapshot({
+    productionDirAbs: p.productionDirAbs, videoDirAbs, fileAbs: p.videoPathAbs,
+  }) : Promise.resolve(undefined);
+  const outdatedSnapshot = await readOutdatedRender();
+  if (outdatedSnapshot) issues.push(RENDERED_TIMELINE_CHANGED);
 
   const aspect = timeline?.aspect ?? p.expect?.aspect ?? null;
   const expectsAudio = timeline?.hasAudio ?? p.expect?.hasAudio ?? false;
@@ -939,7 +967,7 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
   const stoppedBefore = !p.reviewHeldStills && !!stoppedSha && await sha256OfFileStream(p.videoPathAbs) !== stoppedSha;
   const held: { finding?: HeldStillsFinding } = {};
   issues.push(...await visualHintIssues(ffmpeg, p.videoPathAbs, spec.durationSec, p.signal, timeline, stoppedBefore,
-    p.reviewHeldStills ? (finding) => { held.finding = finding; } : undefined));
+    p.reviewHeldStills ? (finding) => { held.finding = finding; } : undefined, !p.reviewHeldStills));
   // Sound the file itself shows is missing, and narration laid over the clip's own speech
   // (from the record its mix left): both ask for a repair within the delivery's rework.
   issues.push(...assessSilentStretches(audio?.silences, expectsAudio));
@@ -980,29 +1008,38 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
   const checkReview = async () => {
     if (!review) return;
     if (p.signal?.aborted || !review.isCurrent() || !isPathAllowed(p.videoPathAbs, p.allowedRoots)
-        || (p.videoDirAbs && await renderedBeforeLastChange({
-          productionDirAbs: p.productionDirAbs, videoDirAbs: p.videoDirAbs, fileAbs: p.videoPathAbs,
-        })) || p.signal?.aborted || !review.isCurrent()) throw new CanvasReviewExpired();
+        || await readOutdatedRender() || p.signal?.aborted || !review.isCurrent()) throw new CanvasReviewExpired();
+  };
+  let deliverySnapshot: DeliveryTimelineSnapshot | undefined = outdatedSnapshot;
+  const verifyTimeline = async () => {
+    if (!outdatedSnapshot && timeline && videoDirAbs) {
+      deliverySnapshot = await snapshotTimelineForDelivery({ productionDirAbs: p.productionDirAbs, videoDirAbs })
+        .catch((err) => { log.warn('delivery source not read', { error: logErrorSummary(err) }); return undefined; });
+    }
+    if (review) await checkReview();
+    else if (((recorded || outdatedSnapshot) && !await sourceIsCurrent()) || (!outdatedSnapshot && await readOutdatedRender())) {
+      throw new RenderedTimelineChanged();
+    }
   };
   // Measured only for a delivery that goes ahead: a blocked one is fixed first.
   const reference = p.referenceAbs
     ? await compareWithReference({ ffmpeg, referenceAbs: p.referenceAbs, videoAbs: p.videoPathAbs, videoSec: spec.durationSec, ...(p.signal ? { signal: p.signal } : {}) })
     : null;
   if (reference?.issue) warnings.push(reference.issue);
-  const sha256 = await sha256OfFileStream(p.videoPathAbs).catch((err) => {
+  const sha256 = recorded?.sha256 ?? await sha256OfFileStream(p.videoPathAbs).catch((err) => {
     if (review) return null;
     throw err;
   });
   if (sha256 === null || (review && sha256 !== review.sha256)) return expiredReview;
-  let visual = await renderedVisualReview(p.videoDirAbs, sha256);
+  let visual = await renderedVisualReview(videoDirAbs, sha256);
   const videoId = timeline?.videoId;
   const { name, ext } = path.parse(p.videoPathAbs);
   let version: VideoVersion;
   let audioSourcesSha256: string | undefined;
   const verifyAudio = async () => {
-    if (!p.videoDirAbs) return;
+    if (!videoDirAbs) return;
     const audio = await verifyRenderedAudioSources({
-      productionDirAbs: p.productionDirAbs, videoDirAbs: p.videoDirAbs, fileAbs: p.videoPathAbs,
+      productionDirAbs: p.productionDirAbs, videoDirAbs, fileAbs: p.videoPathAbs,
       allowedRoots: p.allowedRoots, signal: p.signal,
     });
     if (audio === false || (audio !== undefined && !await sourceIsCurrent())) throw new RenderedAudioChanged();
@@ -1024,9 +1061,15 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
       ...(videoId ? { videoId } : {}),
       ...(timeline ? { voiced: timeline.voiced } : {}),
       delivers: true,
+      onRecorded: async (kept) => {
+        if (!deliverySnapshot || !timeline || !videoDirAbs) return;
+        await markTimelineDelivered({ productionDirAbs: p.productionDirAbs, videoDirAbs }, kept.id, audioSourcesSha256, deliverySnapshot)
+          .catch((err) => log.warn('delivery not noted', { error: logErrorSummary(err) }));
+      },
       inspectRepeat: async (fileAbs) => {
         await inspectOriginalAudio(fileAbs);
         await verifyAudio();
+        await verifyTimeline();
       },
       ...(review ? {
         checkLatest: async (latest: VideoVersion | undefined) => {
@@ -1069,8 +1112,8 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
             }
           }
           await inspectOriginalAudio(finalPath);
-          if (review) await checkReview();
           await verifyAudio();
+          await verifyTimeline();
           return { path: finalPath, sha256: keptSha256 };
         } catch (err) {
           await fs.rm(finalPath, { force: true }).catch(() => {});
@@ -1096,16 +1139,14 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
     });
   } catch (err) {
     if (err instanceof CanvasReviewExpired) return expiredReview;
-    if (err instanceof RenderedAudioChanged) {
-      const issue = RENDERED_AUDIO_CHANGED;
+    if (err instanceof RenderedAudioChanged || err instanceof RenderedTimelineChanged) {
+      const issue = err instanceof RenderedAudioChanged ? RENDERED_AUDIO_CHANGED : RENDERED_TIMELINE_CHANGED;
       return { ok: false, op, errorCode: 'E_VIDEO_SHIP_BLOCKED', message: issue.message, issues: [issue], warnings };
     }
     if (finalizedBlock) return { ok: false, op, errorCode: 'E_VIDEO_SHIP_BLOCKED', message: finalizedBlock[0].message, issues: finalizedBlock, warnings };
     return { ok: false, op, errorCode: 'E_VIDEO_SHIP_RECORD', message: String((err as Error).message || err).slice(0, 300) };
   }
-  if (timeline && p.videoDirAbs) {
-    await markTimelineDelivered({ productionDirAbs: p.productionDirAbs, videoDirAbs: p.videoDirAbs }, version.id, audioSourcesSha256)
-      .catch((err) => log.warn('delivery not noted', { error: logErrorSummary(err) }));
+  if (timeline && videoDirAbs) {
     await writeDeliveredSceneFrames({
       ffmpeg,
       fileAbs: path.resolve(p.productionDirAbs, version.path),
@@ -1122,6 +1163,7 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
     ok: true,
     op,
     version: shownVersion,
+    ...(timeline && videoDirAbs ? { sourceVideoDirAbs: videoDirAbs } : {}),
     media: versionedChatMediaLocalUrl(path.resolve(p.productionDirAbs, version.path)),
     visual_review: parseVisualReview(version.visual_review) ?? visualReview('not_checked'),
     warnings,
