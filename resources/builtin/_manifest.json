@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "content_tree_sha256": "e5b1b10f391e86107f33810aef95c1895c076a8c94532848ec32cdbf8d2c69ea",
+  "content_tree_sha256": "e362c94576a4400d21c1366261ab9cd660f632919301ad0936b12a9b454d8d0e",
   "files": [
     {
       "path": "apps/builtin-content-workbench/__orkas-meta.json",
@@ -1960,7 +1960,7 @@
     {
       "path": "system/skills/_system.json",
       "bytes": 338,
-      "sha256": "9eea8eec92ff2da70785acaa6d9db5b49c9a33366621f6a0a27b53737940d4f2"
+      "sha256": "a5c0ed0799e471227afa112e79ec6fd5a8ab2d647d2fd0bf151ad317f2c26c17"
     },
     {
       "path": "system/skills/agent-creator/references/cli-and-prose.md",
@@ -2014,18 +2014,18 @@
     },
     {
       "path": "system/skills/orkas-guide/references/projects-and-automation.md",
-      "bytes": 17260,
-      "sha256": "0fada454bf8e4e8eee188069082fb9fbbd1cdf2fbdcd08456fd038dc393612c7"
+      "bytes": 17487,
+      "sha256": "3cce0c6ff89716bd77d5cb65ba3c782485057e7607184e39a5250920718dd34b"
     },
     {
       "path": "system/skills/orkas-guide/references/settings-data-and-safety.md",
-      "bytes": 20255,
-      "sha256": "cd38453028dd2e014d3b3d22ce965180a9a609fb6a879ec1bb854bbaef594150"
+      "bytes": 20608,
+      "sha256": "a146605559e66e32c728c86308738abf49d9a0eee23cdd9bd85c0926a830f61c"
     },
     {
       "path": "system/skills/orkas-guide/references/tasks-and-conversations.md",
-      "bytes": 14538,
-      "sha256": "b31837ba602edac1852295d36f6e2a75835ff79b52926e8a87b677874abd858c"
+      "bytes": 14648,
+      "sha256": "e0064352dca0eb2f8178f6f3170601fbef72002c1e66167394748ff1993ab449"
     },
     {
       "path": "system/skills/orkas-guide/SKILL.md",
@@ -2135,7 +2135,7 @@
       },
       {
         "id": "orkas-guide",
-        "update_at": 1796905348704
+        "update_at": 1796908449010
       },
       {
         "id": "package-installer",
