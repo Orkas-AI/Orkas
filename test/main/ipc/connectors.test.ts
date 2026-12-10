@@ -21,6 +21,7 @@ afterEach(() => {
   vi.doUnmock('../../../src/main/features/connectors/availability');
   vi.doUnmock('../../../src/main/features/connectors/api-key');
   vi.doUnmock('../../../src/main/features/connectors/local-cli');
+  vi.doUnmock('../../../src/main/features/connectors/local-api');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -47,6 +48,28 @@ function baseInstance(transport: any): any {
 }
 
 describe('ipc/connectors renderer DTO', () => {
+  it('changes only the current WooCommerce store and returns a secret-free preference', async () => {
+    const instance = { ...baseInstance({ kind: 'stdio' }), id: 'woocommerce', origin: 'catalog',
+      connection_parameters: { store_url: 'https://store.example.com' } };
+    const entry = { id: 'woocommerce', local_api: { provider: 'woocommerce' } };
+    const save = vi.fn();
+    vi.doMock('../../../src/main/features/connectors/local-api', () => ({
+      setWooCommerceManagement: save, wooCommerceManagementEnabled: () => true,
+    }));
+    vi.doMock('../../../src/main/features/connectors', () => ({
+      findCatalogEntry: () => entry, getInstance: (uid: string) => uid === 'shop-owner' ? instance : null,
+    }));
+    const { invokeHandlers } = await import('../../../src/main/ipc/connectors');
+    const set = invokeHandlers['connectors.set_woocommerce_management'];
+    await expect(set({ enabled: true, created_at: 'stale' }, { userId: 'shop-owner' })).rejects.toThrow('connection changed');
+    await expect(set({ enabled: true, created_at: instance.created_at }, { userId: 'other' })).rejects.toThrow('connection changed');
+    expect(save).not.toHaveBeenCalled();
+    const result = await set({ enabled: true, created_at: instance.created_at }, { userId: 'shop-owner' });
+    expect(save).toHaveBeenCalledExactlyOnceWith('shop-owner', entry, 'https://store.example.com', true);
+    expect(result.instance.woocommerce_management_enabled).toBe(true);
+    expect(JSON.stringify(result)).not.toMatch(/store\.example|oauth-access-secret|oauth-refresh-secret/);
+  });
+
   it('validates account-choice responses and uses the host user rather than a payload identity', async () => {
     const gate = await import('../../../src/main/features/connectors/account-choice');
     const users = await import('../../../src/main/features/users');
@@ -77,26 +100,43 @@ describe('ipc/connectors renderer DTO', () => {
     const { invokeHandlers } = await import('../../../src/main/ipc/connectors');
     let info: any;
     confirm._setBroadcastForTest((_channel, payload) => { info = payload; });
-    const opts = { cid: 'ipc-task', connectorId: 'feishu', displayName: 'Feishu', toolName: 'send', risk: 'H' as const, args: {} };
-    const once = confirm.requestActionConfirm(opts);
-    const answer = (payload: any) => invokeHandlers['connectors.action_confirm_response'](payload, { sender: { id: 42 } });
-    await expect(answer({ request_id: info.request_id, approved: true, scope: 'forever' })).rejects.toThrow('invalid approval scope');
-    await expect(answer({ request_id: info.request_id, approved: true })).resolves.toEqual({ handled: true });
-    await expect(once).resolves.toBe(true);
-    const task = confirm.requestActionConfirm(opts);
-    await expect(answer({ request_id: info.request_id, approved: true, scope: 'task' })).resolves.toEqual({ handled: true });
-    await expect(task).resolves.toBe(true);
-    await expect(confirm.requestActionConfirm({ ...opts, toolName: 'delete', risk: 'D' })).resolves.toBe(true);
-    confirm.cancelForCid(opts.cid);
+    const opts = {
+      cid: 'ipc-task', connectorId: 'feishu', displayName: 'Feishu', toolName: 'send',
+      risk: 'H' as const, args: { chat_id: 'fixture-chat', text: 'Fixture message' },
+    };
     const appUsage = { id: 'ipc-app', owner: 42 };
-    const appRequest = confirm.requestActionConfirm({ ...opts, cid: undefined, appUsage });
-    const appId = info.request_id;
-    await expect(invokeHandlers['connectors.action_confirm_response']({ request_id: appId, approved: true, scope: 'usage' }, { sender: { id: 43 } })).resolves.toEqual({ handled: false });
-    await expect(answer({ request_id: appId, approved: true, scope: 'task' })).resolves.toEqual({ handled: false });
-    await expect(answer({ request_id: appId, approved: true, scope: 'usage' })).resolves.toEqual({ handled: true });
-    await expect(appRequest).resolves.toBe(true);
-    confirm.cancelForApp('approval-ipc', appUsage);
-    confirm._setBroadcastForTest(null);
+    const answer = (payload: any) => invokeHandlers['connectors.action_confirm_response'](payload, { sender: { id: 42 } });
+    try {
+      const once = confirm.requestActionConfirm(opts);
+      const onceId = info.request_id;
+      await expect(answer({ request_id: onceId, approved: true, scope: 'forever' })).rejects.toThrow('invalid approval scope');
+      await expect(answer({ request_id: onceId, approved: true })).resolves.toEqual({ handled: true });
+      await expect(once).resolves.toBe(true);
+
+      const task = confirm.requestActionConfirm(opts);
+      const taskId = info.request_id;
+      expect(taskId).not.toBe(onceId);
+      expect(info.can_allow_run).toBe(true);
+      await expect(answer({ request_id: taskId, approved: true, scope: 'task' })).resolves.toEqual({ handled: true });
+      await expect(task).resolves.toBe(true);
+      await expect(confirm.requestActionConfirm(opts)).resolves.toBe(true);
+
+      const changed = confirm.requestActionConfirm({ ...opts, toolName: 'delete', risk: 'D' });
+      expect(info.request_id).not.toBe(taskId);
+      await expect(answer({ request_id: info.request_id, approved: false })).resolves.toEqual({ handled: true });
+      await expect(changed).resolves.toBe(false);
+
+      const appRequest = confirm.requestActionConfirm({ ...opts, cid: undefined, appUsage });
+      const appId = info.request_id;
+      await expect(invokeHandlers['connectors.action_confirm_response']({ request_id: appId, approved: true, scope: 'usage' }, { sender: { id: 43 } })).resolves.toEqual({ handled: false });
+      await expect(answer({ request_id: appId, approved: true, scope: 'task' })).resolves.toEqual({ handled: false });
+      await expect(answer({ request_id: appId, approved: true, scope: 'usage' })).resolves.toEqual({ handled: true });
+      await expect(appRequest).resolves.toBe(true);
+    } finally {
+      confirm.cancelForCid(opts.cid);
+      confirm.cancelForApp('approval-ipc', appUsage);
+      confirm._setBroadcastForTest(null);
+    }
   });
 
   it('checks permissions on page verification and explicit refresh, while ordinary listing remains passive', async () => {

@@ -27,7 +27,12 @@ import {
 } from '../../model/core-agent/interactive-cli-sessions';
 import { LOCAL_CLI_MANIFESTS } from './local-cli-manifest';
 import { localCliAuthDiagnostic } from './local-cli-auth-error';
-import type { CatalogEntry, LocalCliConfig, Transport } from './types';
+import { WPS365_EXECUTABLE, WPS365_VERSION, wps365NativeAsset } from './wps365-manifest';
+import {
+  installWps365Native, wps365ApplicationBound, wps365NativeEnvironment, wps365ProxyEnvironment,
+  wps365VerifiedExecutable,
+} from './wps365-runtime';
+import type { CatalogEntry, LocalCliConfig, NpmLocalCliConfig, Transport } from './types';
 
 export { LOCAL_CLI_MANIFESTS } from './local-cli-manifest';
 
@@ -86,8 +91,14 @@ function requireLocalCli(entry: CatalogEntry): LocalCliConfig {
   if (entry.auth_mode !== 'local_cli' || !entry.local_cli) {
     throw new Error(`catalog entry ${entry.id} is not an official local-CLI connector`);
   }
-  const manifest = LOCAL_CLI_MANIFESTS[entry.local_cli.provider];
   const actual = entry.local_cli;
+  if (actual.provider === 'wps365') {
+    if (entry.id !== 'wps365' || actual.package_name !== WPS365_EXECUTABLE
+      || actual.package_version !== WPS365_VERSION || actual.executable !== WPS365_EXECUTABLE
+      || actual.allowed_domains.length !== 0) throw new Error('local_cli_manifest_mismatch:wps365');
+    return actual;
+  }
+  const manifest = LOCAL_CLI_MANIFESTS[actual.provider];
   const exact = (
     actual.package_name === manifest.package_name
     && actual.package_version === manifest.package_version
@@ -213,8 +224,8 @@ export async function checkLocalCliPermissions(
   try { await run; } finally { state.running = undefined; state.checkedAt = Date.now(); }
 }
 
-function localCliEnv(uid: string, entry: CatalogEntry): Record<string, string> {
-  const config = requireLocalCli(entry);
+function localCliEnv(uid: string, entry: CatalogEntry, config = requireLocalCli(entry)): Record<string, string> {
+  if (config.provider === 'wps365') return wps365NativeEnvironment(localCliRuntimeDir(uid, entry.id));
   const runtime = resolveBackgroundNodeRuntime();
   const npxCli = bundledNpxCli();
   if (!npxCli) throw Object.assign(new Error('Bundled npx runtime is required for local CLI connectors.'), {
@@ -279,7 +290,7 @@ function readJsonObject(file: string): Record<string, unknown> | null {
   }
 }
 
-function hasExactInstalledPackage(runtimeDir: string, config: LocalCliConfig): boolean {
+function hasExactInstalledPackage(runtimeDir: string, config: NpmLocalCliConfig): boolean {
   const marker = readJsonObject(path.join(runtimeDir, '.orkas-cli-integrity.json'));
   const packageSpec = `${config.package_name}@${config.package_version}`;
   if (marker?.package !== packageSpec || marker?.integrity !== config.package_integrity) return false;
@@ -311,8 +322,22 @@ function hasExactInstalledPackage(runtimeDir: string, config: LocalCliConfig): b
   return false;
 }
 
+function installedPreviousXero(runtimeDir: string, config: NpmLocalCliConfig): NpmLocalCliConfig | undefined {
+  if (config.provider !== 'xero') return undefined;
+  const previous = { ...config, package_version: '0.0.7',
+    package_integrity: 'sha512-H0GITjyzP7Zek/6zinvpOjY/Ed7nyf21c9n+hzi81lTFrRp/foMRwL6Gx7IktsOyeo0DSJ4Y/y6VqNrwyiodEA==' };
+  return hasExactInstalledPackage(runtimeDir, previous) ? previous : undefined;
+}
+
 export function localCliInstallStatus(uid: string, entry: CatalogEntry): LocalCliInstallStatus {
   const config = requireLocalCli(entry);
+  if (config.provider === 'wps365') {
+    return {
+      installed: !!wps365VerifiedExecutable(localCliRuntimeDir(uid, entry.id)),
+      runtime_ready: !!wps365NativeAsset(),
+      package_name: config.package_name, package_version: config.package_version, executable: config.executable,
+    };
+  }
   let runtimeReady = false;
   try {
     runtimeReady = !!resolveBackgroundNodeRuntime().executable && !!bundledNpxCli();
@@ -423,6 +448,14 @@ export function installLocalCli(
     const before = localCliInstallStatus(uid, entry);
     if (before.installed) return before;
     if (!before.runtime_ready) throw localCliError('local_cli_runtime_missing');
+    if (config.provider === 'wps365') {
+      phase = 'execute';
+      await installWps365Native(localCliRuntimeDir(uid, entry.id));
+      phase = 'verify';
+      const status = localCliInstallStatus(uid, entry);
+      if (!status.installed) throw localCliError('local_cli_install_failed');
+      return status;
+    }
 
     const runtime = resolveBackgroundNodeRuntime();
     phase = 'proxy';
@@ -431,8 +464,10 @@ export function installLocalCli(
     const cwd = localCliRuntimeDir(uid, entry.id);
     // A prior interrupted or tampered npx extraction must not poison every retry. These paths are
     // fully connector-owned; credentials/config elsewhere in runtimeDir are deliberately kept.
-    fs.rmSync(path.join(cwd, 'npm-cache', '_npx'), { recursive: true, force: true });
-    fs.rmSync(path.join(cwd, '.orkas-cli-integrity.json'), { force: true });
+    if (!installedPreviousXero(cwd, config)) {
+      fs.rmSync(path.join(cwd, 'npm-cache', '_npx'), { recursive: true, force: true });
+      fs.rmSync(path.join(cwd, '.orkas-cli-integrity.json'), { force: true });
+    }
     phase = 'environment';
     const env = buildSandboxEnv({
       ...localCliEnv(uid, entry),
@@ -474,15 +509,23 @@ export function installLocalCli(
   return task;
 }
 
-export function localCliTransport(uid: string, entry: CatalogEntry): Transport {
-  requireLocalCli(entry);
+export function localCliTransport(uid: string, entry: CatalogEntry, nativeProxyEnv?: Record<string, string>): Transport {
+  const config = requireLocalCli(entry);
+  const directory = localCliRuntimeDir(uid, entry.id);
+  if (config.provider === 'wps365') {
+    const command = wps365VerifiedExecutable(directory);
+    if (!command) throw localCliError('local_cli_install_required');
+    return { kind: 'stdio', command, args: ['mcp', 'serve'], cwd: directory,
+      env: { ...wps365NativeEnvironment(directory), ...nativeProxyEnv } };
+  }
   const runtime = resolveBackgroundNodeRuntime();
+  const selected = installedPreviousXero(directory, config) || config;
   return {
     kind: 'stdio',
     command: runtime.executable,
     args: [path.join(pcDirForChild(), 'bin/local-cli-mcp-server.cjs')],
-    cwd: localCliRuntimeDir(uid, entry.id),
-    env: localCliEnv(uid, entry),
+    cwd: directory,
+    env: localCliEnv(uid, entry, selected),
   };
 }
 
@@ -500,13 +543,35 @@ export async function openLocalCliAuthorizationUrl(raw: unknown): Promise<void> 
 export async function authorizeLocalCli(uid: string, entry: CatalogEntry): Promise<void> {
   const config = requireLocalCli(entry);
   if (!localCliInstallStatus(uid, entry).installed) throw localCliError('local_cli_install_required');
-  const runtime = resolveBackgroundNodeRuntime();
   const cwd = localCliRuntimeDir(uid, entry.id);
-  const proxyEnv = await buildChildProxyEnvironment();
   const lang = getLanguageForUser(uid);
   const displayName = String(lang).startsWith('zh')
     ? (entry.display_name_zh || entry.display_name)
     : (entry.display_name_en || entry.display_name);
+  if (config.provider === 'wps365') {
+    const command = wps365VerifiedExecutable(cwd);
+    if (!command) throw localCliError('local_cli_install_required');
+    const env = { ...wps365NativeEnvironment(cwd), ...await wps365ProxyEnvironment() };
+    const bound = await wps365ApplicationBound(command, cwd, env);
+    const loginSteps = bound ? [['auth', 'login', '--device']] : [['config', 'init'], ['auth', 'login', '--device']];
+    for (const args of loginSteps) {
+      const session = startInteractiveCliSession({
+        uid, command, args, cwd, sandboxEnv: env, presentation: 'browser_auth',
+        purpose: t('connectors.local_cli.auth_purpose', { connector: displayName }, lang),
+        maxLifetimeMs: 30 * 60 * 1000,
+      });
+      const terminal = await waitInteractiveCliSession(uid, session.session_id);
+      if (terminal.status === 'closed') throw localCliError('user_cancelled');
+      if (terminal.status !== 'exited' || terminal.exit_code !== 0) throw localCliError('local_cli_authorization_failed');
+    }
+    const result = await runLocalCliProcess({
+      command, args: ['user', 'me', '--token-type', 'delegated'], cwd, env: buildSandboxEnv(env), timeoutMs: 30_000,
+    });
+    if (result.timedOut || result.exitCode !== 0) throw localCliError('local_cli_authorization_failed');
+    return;
+  }
+  const runtime = resolveBackgroundNodeRuntime();
+  const proxyEnv = await buildChildProxyEnvironment();
   const session = startInteractiveCliSession({
     uid,
     purpose: t('connectors.local_cli.auth_purpose', { connector: displayName }, lang),
@@ -541,9 +606,20 @@ export async function removeLocalCliAuthorization(uid: string, entry: CatalogEnt
   permissionChecks.delete(JSON.stringify([uid, entry.id]));
   const config = requireLocalCli(entry);
   const runtimeDir = localCliRuntimeDir(uid, entry.id);
+  if (config.provider === 'wps365') {
+    const command = wps365VerifiedExecutable(runtimeDir);
+    if (command) await runLocalCliProcess({
+      command, args: ['auth', 'logout'], cwd: runtimeDir,
+      env: buildSandboxEnv(wps365NativeEnvironment(runtimeDir)), timeoutMs: 30_000,
+    });
+    await fs.promises.rm(runtimeDir, { recursive: true, force: true });
+    return;
+  }
   const npxCli = bundledNpxCli();
   const runtime = resolveBackgroundNodeRuntime();
-  if (npxCli && fs.existsSync(runtimeDir) && localCliInstallStatus(uid, entry).installed) {
+  const installed = installedPreviousXero(runtimeDir, config)
+    || (localCliInstallStatus(uid, entry).installed ? config : undefined);
+  if (npxCli && installed) {
     const profile = localCliProfileName(uid, entry.id);
     const providerCommands = config.provider === 'lark'
       ? [['auth', 'logout', '--profile', profile]]
@@ -554,9 +630,9 @@ export async function removeLocalCliAuthorization(uid: string, entry: CatalogEnt
       try {
         await runLocalCliProcess({
           command: runtime.executable,
-          args: [npxCli, '--offline', '-y', `${config.package_name}@${config.package_version}`, ...providerArgs],
+          args: [npxCli, '--offline', '-y', `${installed.package_name}@${installed.package_version}`, ...providerArgs],
           cwd: runtimeDir,
-          env: buildSandboxEnv(localCliEnv(uid, entry)),
+          env: buildSandboxEnv(localCliEnv(uid, entry, installed)),
           timeoutMs: 30_000,
         });
       } catch { /* exact local cleanup below remains authoritative */ }

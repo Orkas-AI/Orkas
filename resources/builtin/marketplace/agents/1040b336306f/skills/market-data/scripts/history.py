@@ -150,11 +150,18 @@ def fetch(
         except ImportError as exc:
             raise StockError("AKShare dependency is unavailable; run this adapter through run-skill.cjs") from exc
 
+    if retrieved_at is not None and retrieved_at.tzinfo is None:
+        raise StockError("retrieved_at must include a timezone offset")
+    version = getattr(ak_module, "__version__", None)
+    if not version:
+        try:
+            version = importlib.metadata.version("akshare")
+        except importlib.metadata.PackageNotFoundError:
+            version = "test-double"
+
     candidates = PROVIDERS if provider == "auto" else (provider,)
     attempts: list[dict[str, str]] = []
-    rows: list[dict[str, Any]] | None = None
-    selected = ""
-    used_symbol = ""
+    normalized: dict[str, Any] | None = None
     old_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(timeout)
     try:
@@ -171,43 +178,42 @@ def fetch(
                     )
                 if len(candidate_rows) < 2:
                     raise StockError("provider returned fewer than two bars in the requested range")
-                rows, selected, used_symbol = candidate_rows, candidate, candidate_symbol
-                attempts.append({"provider": candidate, "status": "ok"})
-                break
             except Exception as exc:  # bounded provider evidence; auto may continue
                 attempts.append({"provider": candidate, "status": "error", "detail": _safe_error(exc)})
+                continue
+            if len(candidate_rows) > max_bars:
+                raise StockError(
+                    f"provider returned {len(candidate_rows)} bars, exceeding "
+                    f"max-bars={max_bars}; narrow the date range"
+                )
+            retrieved = retrieved_at or dt.datetime.now(dt.timezone.utc)
+            try:
+                # Validate per provider so one vendor's bad bar falls back instead of failing.
+                normalized = normalize_bars({
+                    "bars": candidate_rows,
+                    "meta": {
+                        **instrument,
+                        "source": candidate.replace("-", "_"),
+                        "provider_symbol": candidate_symbol,
+                        "provider_package": "akshare",
+                        "provider_version": version,
+                        "adjustment": adjust,
+                        "requested_start": first.isoformat(),
+                        "requested_end": last.isoformat(),
+                        "retrieved_at": retrieved.astimezone(dt.timezone.utc).isoformat(),
+                        "delay": "best_effort_not_guaranteed",
+                    },
+                }, as_of=last.isoformat())
+            except StockError as exc:
+                attempts.append({"provider": candidate, "status": "error", "detail": _safe_error(exc)})
+                continue
+            attempts.append({"provider": candidate, "status": "ok"})
+            break
     finally:
         socket.setdefaulttimeout(old_timeout)
-    if rows is None:
+    if normalized is None:
         raise StockError("all history providers failed: " + json.dumps(attempts, ensure_ascii=False))
-    if len(rows) > max_bars:
-        raise StockError(f"provider returned {len(rows)} bars, exceeding max-bars={max_bars}; narrow the date range")
-
-    retrieved = retrieved_at or dt.datetime.now(dt.timezone.utc)
-    if retrieved.tzinfo is None:
-        raise StockError("retrieved_at must include a timezone offset")
-    version = getattr(ak_module, "__version__", None)
-    if not version:
-        try:
-            version = importlib.metadata.version("akshare")
-        except importlib.metadata.PackageNotFoundError:
-            version = "test-double"
-    normalized = normalize_bars({
-        "bars": rows,
-        "meta": {
-            **instrument,
-            "source": selected.replace("-", "_"),
-            "provider_symbol": used_symbol,
-            "provider_package": "akshare",
-            "provider_version": version,
-            "adjustment": adjust,
-            "requested_start": first.isoformat(),
-            "requested_end": last.isoformat(),
-            "retrieved_at": retrieved.astimezone(dt.timezone.utc).isoformat(),
-            "delay": "best_effort_not_guaranteed",
-            "attempts": attempts,
-        },
-    }, as_of=last.isoformat())
+    normalized["meta"]["attempts"] = attempts
     return {"contract_version": 1, **normalized}
 
 

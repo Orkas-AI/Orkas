@@ -7,6 +7,7 @@ const oauthEventMock = vi.hoisted(() => ({
   progress: vi.fn(),
 }));
 const localeMock = vi.hoisted(() => ({ lang: 'en' }));
+const accountMock = vi.hoisted(() => ({ base: 'https://account.example/api' }));
 const loggerMock = vi.hoisted(() => ({
   debug: vi.fn(),
   info: vi.fn(),
@@ -24,7 +25,7 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('../../../../src/main/features/connectors/_server_bridge', () => ({
-  accountApiBase: () => 'https://account.example/api',
+  accountApiBase: () => accountMock.base,
   tokenStore: {
     getDeviceId: () => 'device-1',
     authHeaders: () => ({ user_id: 'uid-1', session_id: 'sid-1' }),
@@ -562,6 +563,126 @@ describe('features/connectors/oauth-dcr', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/register'))).toBe(false);
   });
 
+  it('registers Square only at the configured first-party OAuth resource and retains the grant locally', async () => {
+    const square = 'https://mcp.squareup.com';
+    const resource = square + '/mcp';
+    const requests = vi.fn(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw);
+      if (url.pathname.includes('oauth-protected-resource')) return jsonResponse({ resource, authorization_servers: [square] });
+      if (url.pathname.includes('oauth-authorization-server')) return jsonResponse({
+        issuer: square, authorization_endpoint: square + '/authorize',
+        token_endpoint: square + '/token', registration_endpoint: square + '/register',
+        token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
+      });
+      if (url.pathname === '/register') {
+        expect(url.origin).toBe(square);
+        expect(init?.redirect).toBe('error');
+        expect(JSON.parse(String(init?.body)).redirect_uris).toEqual(['https://account.example/api/connectors/oauth/dcr-callback']);
+        return jsonResponse({ client_id: 'square-fixture', client_secret: 'square-secret' });
+      }
+      if (url.pathname.endsWith('/dcr-exchange')) return jsonResponse({
+        code: 0, oauth_code: 'fixture-code',
+        oauth_state: new URL(String(electronMock.openExternal.mock.calls[0][0])).searchParams.get('state'),
+      });
+      if (url.pathname === '/token') {
+        const tokenRequest = new URLSearchParams(String(init?.body));
+        expect(tokenRequest.get('resource')).toBe(resource);
+        expect(tokenRequest.get('code_verifier')).toBeTruthy();
+        expect(tokenRequest.get('client_id')).toBe('square-fixture');
+        return jsonResponse({ access_token: 'square-access', refresh_token: 'square-refresh', expires_in: 3600 });
+      }
+      throw new Error('Unexpected Square OAuth request');
+    });
+    vi.stubGlobal('fetch', requests);
+    const oauth = await import('../../../../src/main/features/connectors/oauth-dcr');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const flow = oauth.startMcpDcrOAuth('uid-1', findCatalogEntry('square-oauth')!);
+    const outcome = expect(flow).resolves.toMatchObject({
+      grant: { access_token: 'square-access', refresh_token: 'square-refresh' },
+      client: { client_id: 'square-fixture', resource },
+    });
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledTimes(1));
+    const authorization = new URL(String(electronMock.openExternal.mock.calls[0][0]));
+    expect(authorization.origin).toBe(square);
+    expect(authorization.searchParams.get('resource')).toBe(resource);
+    expect(authorization.searchParams.get('code_challenge_method')).toBe('S256');
+    await oauth.handleDcrCallbackUrl('orkas://connectors/oauth/dcr-callback?exchange_code=fixture');
+    await outcome;
+    expect((await flow).grant).not.toHaveProperty('server_grant_id');
+    expect(requests.mock.calls.some(([url]) => new URL(url).pathname.endsWith('/dcr-store'))).toBe(false);
+  });
+
+  it('uses the public client metadata for the Vercel catalog grant without attempting blocked registration', async () => {
+    const fetchMock = vi.fn(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw);
+      if (url.pathname.endsWith('/client-metadata')) return jsonResponse({
+        client_id: 'https://account.example/api/connectors/oauth/client-metadata',
+        redirect_uris: ['https://account.example/api/connectors/oauth/dcr-callback'],
+        token_endpoint_auth_method: 'none',
+      });
+      if (url.pathname.includes('oauth-protected-resource')) return jsonResponse({
+        authorization_servers: ['https://vercel.com'], resource: 'https://mcp.vercel.com/',
+      });
+      if (url.pathname.includes('oauth-authorization-server')) return jsonResponse({
+        issuer: 'https://vercel.com', client_id_metadata_document_supported: true,
+        authorization_endpoint: 'https://vercel.com/oauth/authorize',
+        registration_endpoint: 'https://api.vercel.com/login/oauth/register',
+        token_endpoint: 'https://api.vercel.com/login/oauth/token',
+      });
+      if (url.pathname.endsWith('/dcr-exchange')) return jsonResponse({ code: 0, oauth_code: 'vercel-code',
+        oauth_state: new URL(String(electronMock.openExternal.mock.calls[0][0])).searchParams.get('state') });
+      if (url.pathname.endsWith('/token')) {
+        expect(new URLSearchParams(String(init?.body)).get('client_id'))
+          .toBe('https://account.example/api/connectors/oauth/client-metadata');
+        return jsonResponse({ access_token: 'fixture-access' });
+      }
+      if (url.pathname.endsWith('/dcr-store')) return jsonResponse({
+        code: 0, access_token: 'fixture-access', grant_id: 'vercel-grant', scope: 'openid',
+      });
+      throw new Error('Unexpected request for a public client metadata flow');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const oauth = await import('../../../../src/main/features/connectors/oauth-dcr');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const flow = oauth.startMcpDcrOAuth('uid-1', findCatalogEntry('vercel')!);
+    const outcome = expect(flow).resolves.toMatchObject({ grant: { access_token: 'fixture-access' },
+      client: { client_id: 'https://account.example/api/connectors/oauth/client-metadata', token_endpoint_auth_method: 'none' } });
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledTimes(1));
+    const opened = new URL(String(electronMock.openExternal.mock.calls[0][0]));
+    expect(opened.searchParams.get('scope')).toBe('openid');
+    expect(opened.searchParams.get('code_challenge_method')).toBe('S256');
+    await oauth.handleDcrCallbackUrl('orkas://connectors/oauth/dcr-callback?exchange_code=receipt');
+    await outcome;
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/register'))).toBe(false);
+  });
+
+  it.each([
+    ['http://localhost:8888/api', null, 'connector_unsupported'],
+    ['https://account.example/api', { code: 1, msg: 'temporarily unavailable' }, 'authorization_failed'],
+    ['https://account.example/api', {
+      client_id: 'https://account.example/api/connectors/oauth/client-metadata',
+      redirect_uris: ['https://another.example/api/connectors/oauth/dcr-callback'],
+      token_endpoint_auth_method: 'none',
+    }, 'authorization_failed'],
+  ] as const)('stops Vercel authorization before opening a browser on invalid metadata (%#)', async (base, body, code) => {
+    accountMock.base = base;
+    const fetchMock = vi.fn(async () => jsonResponse(body));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const oauth = await import('../../../../src/main/features/connectors/oauth-dcr');
+      const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+      await expect(oauth.startMcpDcrOAuth('uid-1', findCatalogEntry('vercel')!)).rejects.toMatchObject({ code });
+      expect(electronMock.openExternal).not.toHaveBeenCalled();
+      if (!body) expect(fetchMock).not.toHaveBeenCalled();
+      else expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+        `${base}/connectors/oauth/client-metadata`,
+        expect.objectContaining({ redirect: 'error', cache: 'no-store' }),
+      );
+    } finally {
+      accountMock.base = 'https://account.example/api';
+    }
+  });
+
   it.each(['complete', 'omitted', 'reduced'])('Color Me Shop requests pinned scopes and handles a %s grant before storage', async mode => {
     const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
     const entry = findCatalogEntry('colorme-shop')!;
@@ -989,6 +1110,59 @@ describe('features/connectors/oauth-dcr', () => {
     await handleDcrCallbackUrl('orkas://connectors/oauth/dcr-callback?exchange_code=exchange-1');
     await expect(pending).rejects.toThrow(/state mismatch/);
     expect(fetchMock.mock.calls.some(([url]) => String(url) === 'https://auth.notion.example/token')).toBe(false);
+  });
+
+  it('binds TikTok Ads authorization and local refresh to the published MCP resource', async () => {
+    const origin = 'https://business-api.tiktok.com';
+    const resource = `${origin}/open_mcp/tt-ads-mcp-flat`;
+    const issuer = `${resource}/oauth`;
+    let state = '';
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (url === `${resource}/.well-known/oauth-protected-resource`) return jsonResponse({}, false, 404);
+      if (url === `${origin}/.well-known/oauth-protected-resource/open_mcp/tt-ads-mcp-flat`) {
+        return jsonResponse({ resource, authorization_servers: [issuer], scopes_supported: ['mcp:tt4b'] });
+      }
+      if (url === `${issuer}/.well-known/oauth-authorization-server`) {
+        return jsonResponse({
+          issuer, authorization_endpoint: `${origin}/portal/mcp-tt4b-authorize`,
+          token_endpoint: `${issuer}/token`, registration_endpoint: `${issuer}/register`,
+          token_endpoint_auth_methods_supported: ['none'], client_id_metadata_document_supported: true,
+        });
+      }
+      if (url === `${issuer}/register`) {
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          redirect_uris: ['https://account.example/api/connectors/oauth/dcr-callback'],
+          token_endpoint_auth_method: 'none',
+        });
+        return jsonResponse({ client_id: 'fixture-client', token_endpoint_auth_method: 'none' });
+      }
+      if (url.endsWith('/oauth/dcr-exchange')) return jsonResponse({ code: 0, oauth_code: 'fixture-code', oauth_state: state });
+      if (url === `${issuer}/token`) {
+        const params = new URLSearchParams(String(init?.body));
+        expect(params.get('client_id')).toBe('fixture-client');
+        expect(params.get('client_secret')).toBeNull();
+        expect(params.get('resource')).toBe(resource);
+        expect(params.get('code')).toBe('fixture-code');
+        expect(params.get('code_verifier')).toBeTruthy();
+        return jsonResponse({ access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 3600, scope: 'mcp:tt4b' });
+      }
+      throw new Error('unexpected TikTok OAuth request');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const oauth = await import('../../../../src/main/features/connectors/oauth-dcr');
+    const pending = oauth.startMcpDcrOAuth('uid-1', findCatalogEntry('tiktok-ads')!);
+    void pending.catch(() => {});
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledTimes(1));
+    const authorize = new URL(String(electronMock.openExternal.mock.calls[0][0]));
+    expect(authorize.origin + authorize.pathname).toBe(`${origin}/portal/mcp-tt4b-authorize`);
+    expect(authorize.searchParams.get('resource')).toBe(resource);
+    expect(authorize.searchParams.get('scope')).toBe('mcp:tt4b');
+    expect(authorize.searchParams.get('code_challenge_method')).toBe('S256');
+    state = authorize.searchParams.get('state') || '';
+    await oauth.handleDcrCallbackUrl('orkas://connectors/oauth/dcr-callback?exchange_code=fixture-exchange');
+    await expect(pending).resolves.toMatchObject({ grant: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', scopes: ['mcp:tt4b'] } });
   });
 
   it.each(['connected', 'issuer mismatch'] as const)('finalizes OpenSEO authorization with outcome %s', async outcome => {

@@ -27,7 +27,7 @@ Translate these examples naturally when the User UI language is not Chinese. Use
 
 Choose exactly one:
 
-- `CREATE`: the user needs a new editable PPTX from a topic, outline, documents, data, or mixed source material.
+- `CREATE`: the user needs a new editable PPTX from a topic, outline, documents, data, mixed sources, or a reference deck. Adapting a template copy into a separate new deck also follows `CREATE`.
 - `EDIT`: the user supplied an existing PPTX and wants supported content or layout changes, cleanup, or a bounded redesign.
 - `REVIEW`: the user wants inspection, critique, risk findings, template-residue detection, or QA without an authorized file change.
 - `OUTLINE`: the requested deliverable stops at a brief, outline, storyboard, or slide plan rather than a PPTX.
@@ -96,8 +96,8 @@ next_skills: []
 
 Populate `next_skills` progressively:
 
-- `CREATE`: `ppt-planner`, then `ppt-craft`, then `ppt-review` before the first output quality review. When a PPTX is a visual or template source, read the shared `office-ppt` Skill and inspect that deck before `ppt-planner` locks its visual interpretation.
-- `EDIT`: shared `office-ppt`, then `ppt-craft`, then `ppt-review` before the first output quality review.
+- `CREATE`: `ppt-planner`, then `ppt-craft`, then `ppt-review` before the first output quality review. When a PPTX is a visual or template source, read the shared `office-ppt` Skill and inspect the source. Complete `ppt-planner`'s source visual review and slide-role mapping before the first write to the new deck or its working copy. If strict feature authoring is blocked, still read `office-ppt` for its preservation boundary before reporting supported options; do not advance to planning or construction merely to produce an alternative.
+- `EDIT`: shared `office-ppt`, then `ppt-craft`, then `ppt-review` before the first output quality review. For a precisely identified, slide-local text-only replacement that preserves layout, formatting and shared elements, the shared Skill's targeted text-edit check is sufficient; read craft and review only if the scope or review findings require them. Global replacements, layout changes, shared elements and uncertain scope retain the normal EDIT sequence.
 - `REVIEW`: shared `office-ppt`, then `ppt-review` before the first deck quality review; omit craft unless the user later authorizes repair.
 - `OUTLINE`: `ppt-planner` only.
 

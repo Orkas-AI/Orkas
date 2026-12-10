@@ -14,7 +14,7 @@ import * as paths from '../../paths';
 import { resolveBackgroundNodeRuntime, withBackgroundNodeEnv } from '../../util/background-node';
 import type { CatalogEntry, OAuthGrant, Transport } from './types';
 
-type EnvSynth = (access_token: string) => Record<string, string>;
+type EnvSynth = (access_token: string, grant: OAuthGrant, entry: CatalogEntry) => Record<string, string>;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const OBJECT_META_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -72,6 +72,13 @@ function _assertMappingKey(
 }
 
 const _SYNTHESIZERS: Record<string, EnvSynth> = {
+  zoho_oauth(access_token, grant, entry) {
+    const context = grant.zoho_context;
+    if (!grant.server_managed || context?.catalog_id !== entry.id || !/^[a-z]{2}$/.test(context.region)) {
+      throw new Error('Zoho grant has no matching authorized data center');
+    }
+    return { ZOHO_ACCESS_TOKEN: access_token, ZOHO_REGION: context.region };
+  },
   // Notion OAuth: the official @notionhq/notion-mcp-server reads `OPENAPI_MCP_HEADERS`, a JSON
   // blob holding the Authorization + Notion-Version headers.
   notion_oauth_headers(access_token) {
@@ -102,7 +109,7 @@ export function applyTemplate(entry: CatalogEntry, grant: OAuthGrant): Transport
     if (tpl.env_synthesizer) {
       const synth = _SYNTHESIZERS[tpl.env_synthesizer];
       if (!synth) throw new Error(`unknown env_synthesizer: ${tpl.env_synthesizer}`);
-      env = { ...synth(token) };
+      env = { ...synth(token, grant, entry) };
     } else if (tpl.oauth_env_key) {
       _assertMappingKey(tpl.oauth_env_key, 'environment variable', ENV_KEY_RE);
       env[tpl.oauth_env_key] = token;

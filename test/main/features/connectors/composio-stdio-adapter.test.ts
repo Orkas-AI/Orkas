@@ -94,6 +94,16 @@ function loadMcpHandlers() {
 }
 
 describe('Composio stdio proxy adapter', () => {
+  it('returns the effective Gmail page size alongside the unmodified provider cursor', async () => {
+    const adapter = loadAdapter();
+    const provider = { successful: true, data: { messages: [{ id: 'mail-1' }], nextPageToken: 'opaque-next' },
+      orkas_pagination: { page_size: 25 } };
+    const request = vi.fn(async () => ({ result: provider }));
+    const page = await adapter.callComposioTool('GMAIL_FETCH_EMAILS', { max_results: 100 }, request);
+    expect(JSON.parse((page.content as Array<{ text: string }>)[0].text)).toEqual(provider);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves file content inputs and downloadable file receipts without exposing host paths', async () => {
     configureAdapterEnv();
     const adapter = loadAdapter();

@@ -71,7 +71,7 @@ describe('connectors/action_confirm', () => {
     }
   });
 
-  it('grants all actions for one connector account in one task, including concurrent requests', async () => {
+  it('reuses approval for the same connector action and arguments within one task', async () => {
     const confirm = await import('../../../../src/main/features/connectors/action_confirm');
     const pushes: Array<{ channel: string; payload: any }> = [];
     confirm._setBroadcastForTest((channel, payload) => { pushes.push({ channel, payload }); });
@@ -80,7 +80,7 @@ describe('connectors/action_confirm', () => {
       toolName: 'execute_high_impact', risk: 'H' as const, args: { action: 'send', recipient: 'A' },
     };
     const first = confirm.requestActionConfirm(opts);
-    const queued = confirm.requestActionConfirm({ ...opts, toolName: 'execute_destructive', risk: 'D' });
+    const queued = confirm.requestActionConfirm({ ...opts, args: { recipient: 'A', action: 'send' } });
     const [one, two] = pushes.map((push) => push.payload);
     expect(one.can_allow_run).toBe(true);
     expect(confirm.respond(one.request_id, true, 'task')).toBe(true);
@@ -90,12 +90,15 @@ describe('connectors/action_confirm', () => {
       payload: { request_ids: [two.request_id], approved: true } });
     expect(confirm.respond(two.request_id, false)).toBe(false);
     const delivered = pushes.length;
-    await expect(confirm.requestActionConfirm({ ...opts, toolName: 'delete', risk: 'D', args: { id: 'other' } })).resolves.toBe(true);
+    await expect(confirm.requestActionConfirm(opts)).resolves.toBe(true);
     expect(pushes).toHaveLength(delivered);
     const permissions = await import('../../../../src/main/features/permissions');
     expect(permissions.getLocalExecMode()).toBe('all_files_approval');
 
-    for (const change of [{ cid: 'other-task' }, { connectorId: 'gmail' }, { accountLabel: 'Account B' }, { accountKey: 'replacement-connection' }]) {
+    for (const change of [
+      { cid: 'other-task' }, { connectorId: 'gmail' }, { accountLabel: 'Account B' }, { accountKey: 'replacement-connection' },
+      { toolName: 'delete', risk: 'D' as const, args: { id: 'other' } }, { args: { action: 'send', recipient: 'B' } },
+    ]) {
       const isolated = confirm.requestActionConfirm({ ...opts, ...change });
       expect(pushes.at(-1)?.channel).toBe('connectors:action-confirm');
       confirm.respond(pushes.at(-1)!.payload.request_id, false);
@@ -131,7 +134,7 @@ describe('connectors/action_confirm', () => {
     const users = await import('../../../../src/main/features/users');
     let info: any;
     confirm._setBroadcastForTest((_channel, payload) => { info = payload; });
-    const opts = { cid: 'switch-grant', connectorId: 'feishu', displayName: 'Feishu', toolName: 'send', risk: 'H' as const, args: {} };
+    const opts = { cid: 'switch-grant', connectorId: 'feishu', displayName: 'Feishu', toolName: 'send', risk: 'H' as const, args: { recipient: 'A' } };
     const first = confirm.requestActionConfirm(opts);
     confirm.respond(info.request_id, true, 'task');
     await expect(first).resolves.toBe(true);
@@ -160,6 +163,182 @@ describe('connectors/action_confirm', () => {
     confirm._setBroadcastForTest(null);
   });
 
+  it('requires a fresh one-time confirmation for WooCommerce administration and computed refunds in Trusted mode', async () => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode('all_files_auto');
+    const broadcasts: any[] = [];
+    confirm._setBroadcastForTest((_, payload) => { broadcasts.push(payload); });
+    const opts = {
+      connectorId: 'woocommerce', displayName: 'WooCommerce', cid: 'woo-order',
+      toolName: 'execute_high_impact', risk: 'H' as const,
+    };
+    for(const action of [
+      { action: 'PUT /payment_gateways/{id}' },
+      { action: 'POST /orders/{order_id}/refunds', parameters: { body: { compute_totals: true } } },
+      { action: 'refunds.create', parameters: { body: { compute_totals: true } } },
+      { action: 'PUT /payment_gateways/{id}' },
+    ]){
+      const pending = confirm.requestActionConfirm({ ...opts, args: action });
+      const info = broadcasts.at(-1);
+      expect(info).toMatchObject({ can_allow_run: false, allow_trusted_auto_approval: false, action_name: action.action });
+      expect(confirm.respond(info.request_id, true, 'task')).toBe(false);
+      expect(confirm.respond(info.request_id, true, 'once')).toBe(true);
+      await expect(pending).resolves.toBe(true);
+    }
+    expect(broadcasts).toHaveLength(4);
+    await expect(confirm.requestActionConfirm({ ...opts, args: { action: 'orders.refund' } })).resolves.toBe(true);
+    expect(broadcasts).toHaveLength(4);
+  });
+
+  it.each([
+    ['paypal', 'pay_order', { order_id: 'order-a' }],
+    ['paypal', 'create_refund', { capture_id: 'capture-a' }],
+    ['shopify-admin', 'execute_high_impact', { action: 'refunds.create', parameters: { input: { orderId: 'order-a', transactions: [{ kind: 'REFUND', amount: '1.00' }] } } }],
+    ['square-oauth', 'execute_high_impact', { action: 'payments.create', parameters: { body: { source_id: 'fixture-card-token', amount_money: { amount: 100, currency: 'USD' } } } }],
+    ['woocommerce', 'execute_high_impact', { action: 'refunds.create', parameters: { order_id: 42, body: { amount: '1.00' } } }],
+  ] as const)('requires a fresh confirmation for reviewed funds action %s / %s', async (connectorId, toolName, args) => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode('all_files_auto');
+    const prompts: Array<import('../../../../src/main/features/connectors/action_confirm').ActionConfirmInfo> = [];
+    confirm._setBroadcastForTest((channel, payload) => {
+      if (channel === 'connectors:action-confirm') prompts.push(payload as typeof prompts[number]);
+    });
+    const request = () => confirm.requestActionConfirm({
+      cid: 'funds-task', connectorId, displayName: connectorId, accountKey: 'account-a', toolName, risk: 'H', args,
+    });
+    const first = request();
+    expect(prompts[0]).toMatchObject({ can_allow_run: false, allow_trusted_auto_approval: false });
+    expect(confirm.respond(prompts[0].request_id, true, 'task')).toBe(false);
+    expect(confirm.respond(prompts[0].request_id, true, 'once')).toBe(true);
+    await expect(first).resolves.toBe(true);
+    const repeated = request();
+    expect(prompts).toHaveLength(2);
+    expect(confirm.respond(prompts[1].request_id, false)).toBe(true);
+    await expect(repeated).resolves.toBe(false);
+  });
+
+  it('binds a public-sharing approval to the reviewed resource and account in Trusted', async () => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode('all_files_auto');
+    const prompts: Array<import('../../../../src/main/features/connectors/action_confirm').ActionConfirmInfo> = [];
+    confirm._setBroadcastForTest((channel, payload) => {
+      if (channel === 'connectors:action-confirm') prompts.push(payload as typeof prompts[number]);
+    });
+    const request = (folderId: string, accountKey = 'account-a', link: { access: string } | null = { access: 'open' }) =>
+      confirm.requestActionConfirm({
+        cid: 'sharing-task', connectorId: 'box', displayName: 'Box', accountKey, toolName: 'BOX_UPDATE_FOLDER',
+        risk: 'H', sensitiveOperation: 'permissions', args: { folder_id: folderId, shared_link: link },
+      });
+    await expect(request('folder-a', 'account-a', null)).resolves.toBe(true);
+    expect(prompts).toEqual([]);
+    const first = request('folder-a');
+    expect(prompts[0]).toMatchObject({ can_allow_run: true, allow_trusted_auto_approval: false });
+    expect(confirm.respond(prompts[0].request_id, true, 'task')).toBe(true);
+    await expect(first).resolves.toBe(true);
+    await expect(request('folder-a')).resolves.toBe(true);
+    expect(prompts).toHaveLength(1);
+    for (const [folderId, accountKey, canGrant] of [
+      ['folder-b', 'account-a', true], ['folder-a', 'account-b', true], ['', 'account-a', false],
+    ] as const) {
+      const count = prompts.length;
+      const pending = request(folderId, accountKey);
+      expect(prompts).toHaveLength(count + 1);
+      expect(prompts[count]).toMatchObject({ can_allow_run: canGrant, allow_trusted_auto_approval: false });
+      expect(confirm.respond(prompts[count].request_id, false)).toBe(true);
+      await expect(pending).resolves.toBe(false);
+    }
+  });
+
+  it('keeps bookkeeping, paid reads and sandbox PayPal actions on their existing Trusted path', async () => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode('all_files_auto');
+    const broadcast = vi.fn();
+    confirm._setBroadcastForTest(broadcast);
+    for (const [connectorId, toolName, args] of [
+      ['paypal', 'create_subscription_plan', {}],
+      ['paypal-sandbox', 'pay_order', {}],
+      ['custom-payments', 'pay_order', {}],
+      ['openseo', 'get_domain_overview', {}],
+      ['woocommerce', 'execute_high_impact', { action: 'refunds.create', parameters: { body: { api_refund: false, amount: '1.00' } } }],
+      ['square', 'execute_high_impact', { action: 'payments.create', parameters: { body: { source_id: 'CASH' } } }],
+      ['shopify-admin', 'execute_high_impact', { action: 'refunds.create', parameters: { input: { orderId: 'order-a' } } }],
+    ] as const) {
+      await expect(confirm.requestActionConfirm({
+        connectorId, toolName, displayName: connectorId, risk: 'H', sensitiveOperation: 'money', args,
+      })).resolves.toBe(true);
+    }
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it('does not extend an ordinary WooCommerce task grant to queued or future merchant mutations', async () => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const prompts: Array<{ request_id: string; can_allow_run: boolean; allow_trusted_auto_approval: boolean }> = [];
+    confirm._setBroadcastForTest((channel, payload) => {
+      if (channel === 'connectors:action-confirm') prompts.push(payload as typeof prompts[number]);
+    });
+    const base = { connectorId: 'woocommerce', displayName: 'WooCommerce', cid: 'woo-shared-task',
+      toolName: 'execute_high_impact', risk: 'H' as const };
+    const legacy = confirm.requestActionConfirm({ ...base, args: { action: 'orders.update' } });
+    const merchant = { ...base, args: { action: 'POST /orders/{order_id}/fulfillments' } };
+    const waiting = confirm.requestActionConfirm(merchant);
+    expect(prompts.map(prompt => prompt.can_allow_run)).toEqual([true, false]);
+    expect(prompts.map(prompt => prompt.allow_trusted_auto_approval)).toEqual([true, false]);
+    expect(confirm.respond(prompts[0].request_id, true, 'task')).toBe(true);
+    await expect(legacy).resolves.toBe(true);
+    expect(confirm.respond(prompts[1].request_id, false)).toBe(true);
+    await expect(waiting).resolves.toBe(false);
+    const next = confirm.requestActionConfirm(merchant);
+    expect(prompts).toHaveLength(3);
+    expect(confirm.respond(prompts[2].request_id, true)).toBe(true);
+    await expect(next).resolves.toBe(true);
+  });
+
+  it('allows repeating the reviewed gateway update in Trusted mode without approving another gateway', async () => {
+    const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode('all_files_auto');
+    const prompts: any[] = [];
+    confirm._setBroadcastForTest((channel, payload) => { if (channel === 'connectors:action-confirm') prompts.push(payload); });
+    const update = (id: string, title = 'Checkout') => confirm.requestActionConfirm({
+      cid: 'shop-config', connectorId: 'woocommerce', displayName: 'WooCommerce', toolName: 'execute_high_impact', risk: 'H',
+      sensitiveOperation: 'external_or_financial_change',
+      args: { action: 'PUT /payment_gateways/{id}', parameters: { path: { id }, body: { title } } },
+    });
+    const first = update('gateway-a');
+    const same = update('gateway-a');
+    const different = update('gateway-b');
+    expect(prompts[0]).toMatchObject({ can_allow_run: true, allow_trusted_auto_approval: false });
+    expect(confirm.respond(prompts[0].request_id, true, 'task')).toBe(true);
+    await expect(first).resolves.toBe(true);
+    await expect(same).resolves.toBe(true);
+    await expect(update('gateway-a')).resolves.toBe(true);
+    expect(prompts).toHaveLength(3);
+    expect(confirm.respond(prompts[2].request_id, false)).toBe(true);
+    await expect(different).resolves.toBe(false);
+    const changed = update('gateway-a', 'Different title');
+    expect(confirm.respond(prompts[3].request_id, false)).toBe(true);
+    await expect(changed).resolves.toBe(false);
+  });
+
+  it.each([{}, { recipient: 'user', password: 'fixture' }, { recipient: 'a'.repeat(700) }])(
+    'offers only one-time approval when connector parameters are empty or not completely shown', async args => {
+      const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+      let prompt: any;
+      confirm._setBroadcastForTest((channel, payload) => { if (channel === 'connectors:action-confirm') prompt = payload; });
+      const pending = confirm.requestActionConfirm({
+        cid: 'bounded-preview', connectorId: 'feishu', displayName: 'Feishu', toolName: 'send', risk: 'H', args,
+      });
+      expect(prompt.can_allow_run).toBe(false);
+      expect(confirm.respond(prompt.request_id, true, 'task')).toBe(false);
+      expect(confirm.respond(prompt.request_id, false)).toBe(true);
+      await expect(pending).resolves.toBe(false);
+    },
+  );
+
   it('withdraws an old-account approval so a late click cannot execute it', async () => {
     const confirm = await import('../../../../src/main/features/connectors/action_confirm');
     const users = await import('../../../../src/main/features/users');
@@ -183,15 +362,18 @@ describe('connectors/action_confirm', () => {
     confirm._setBroadcastForTest(null);
   });
 
-  it('withdraws expired approval, stops waiting progress, and permits a fresh retry', async () => {
+  it.each(['all_files_approval', 'all_files_auto'] as const)(
+  'withdraws expired approval, stops waiting progress, and permits a fresh retry in %s', async mode => {
     const confirm = await import('../../../../src/main/features/connectors/action_confirm');
+    const permissions = await import('../../../../src/main/features/permissions');
+    permissions.setLocalExecMode(mode);
     vi.useFakeTimers();
     const pushed: Array<{ channel: string; payload: any }> = [];
     const onWaiting = vi.fn();
     confirm._setBroadcastForTest((channel, payload) => { pushed.push({ channel, payload }); });
     const options = {
-      cid: 'timeout-retry', connectorId: 'gmail', displayName: 'Gmail',
-      toolName: 'GMAIL_SEND_EMAIL', risk: 'H' as const, args: { recipient_email: 'reader@example.com' }, onWaiting,
+      cid: 'timeout-retry', connectorId: 'paypal', displayName: 'PayPal',
+      toolName: 'create_refund', risk: 'H' as const, args: { capture_id: 'capture-fixture' }, onWaiting,
     };
     try {
       const pending = confirm.requestActionConfirm(options);

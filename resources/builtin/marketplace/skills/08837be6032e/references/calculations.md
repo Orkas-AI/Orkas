@@ -10,7 +10,8 @@ SQL or task code. Do not infer design assumptions merely to fit a helper.
 
 Run through the available shell tool and the standard Skill runner. Replace
 `<script>` with `uncertainty-gate`, `proportions`, `missing-binary-bounds`,
-`adjust-pvalues`, or `exact-total`:
+`adjust-pvalues`, `exact-total`, or `change-scan` (input and method in
+[change-diagnosis.md](change-diagnosis.md)):
 
 ```sh
 "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" data-analysis <script> -- --input calculation-input.json
@@ -153,6 +154,7 @@ be tracked separately. Mixed scales are aligned exactly without rounding.
 ## Method provenance
 
 - [statsmodels proportion methods](https://www.statsmodels.org/stable/_modules/statsmodels/stats/proportion.html): Wilson and Newcombe method definitions; published independent numerical test anchors.
+- `change-scan`: single level-shift scan using the pooled two-proportion z statistic; a seeded period-order permutation (with a Bonferroni bound) serves only as a screening flag, and no interval is computed for the data-chosen split; each period is compared with the before-window range; exact binomial tails from log-factorials (cumulative logs below 1024, Stirling series above); mix/within-segment decomposition holds before-period segment rates fixed at after-period shares. At most 5000 periods and 1000 segments.
 - [statsmodels multiple testing](https://www.statsmodels.org/stable/generated/statsmodels.stats.multitest.multipletests.html): Holm / BH / BY and their error-control assumptions.
 - [jStat numerical kernel](https://github.com/jstat/jstat/blob/e3b9787b3b1a2541927be619ae223d135cea602a/src/special.js): the small error-function kernel is adapted with its MIT notice retained in `normal.mjs`; no package install.
 - [decimal.js precision guidance](https://github.com/MikeMcl/decimal.js#use): preserve decimal strings instead of first losing precision in binary floating point. This helper independently implements only scaled-integer addition, not that library's general arithmetic API.

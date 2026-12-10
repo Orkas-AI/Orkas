@@ -43,6 +43,10 @@ const fixtures: {
   callTool: async () => 'OK',
 };
 
+vi.mock('../../../../src/main/features/connectors/availability', () => ({
+  isConnectorRuntimeEnabled: () => true,
+}));
+
 vi.mock('../../../../src/main/features/connectors/manager', () => ({
   listInstances: (uid: string) => {
     fixtures.listInstancesCalls += 1;
@@ -112,9 +116,6 @@ vi.mock('../../../../src/main/features/connectors/catalog', () => ({
   },
 }));
 
-vi.mock('../../../../src/main/features/connectors/availability', () => ({
-  isConnectorRuntimeEnabled: () => true,
-}));
 
 vi.mock('../../../../src/main/i18n', () => ({
   getCurrentLang: () => 'en',
@@ -1064,6 +1065,7 @@ describe('call_connector_tool', () => {
     { goal: 'decline deletion in Standard', mode: 'all_files_approval', name: 'trash_message', dialogs: 1, approve: false, executes: false },
     { goal: 'send in Trusted', mode: 'all_files_auto', name: 'GMAIL_SEND_EMAIL', dialogs: 0, approve: false, executes: true },
     { goal: 'delete in Trusted', mode: 'all_files_auto', name: 'trash_message', dialogs: 0, approve: false, executes: true },
+    { goal: 'decline an actual refund in Trusted', mode: 'all_files_auto', name: 'create_refund', dialogs: 1, approve: false, executes: false },
     { goal: 'decline an unclassified custom action in Standard', mode: 'all_files_approval', name: 'custom_action', dialogs: 1, approve: false, executes: false },
     { goal: 'use an unclassified custom action in Trusted', mode: 'all_files_auto', name: 'custom_action', dialogs: 0, approve: false, executes: true },
   ] as const)('uses the real operation gate to $goal', async (scenario) => {
@@ -1083,13 +1085,17 @@ describe('call_connector_tool', () => {
       queueMicrotask(() => confirm.respond(info.request_id, scenario.approve));
     });
     const custom = scenario.name === 'custom_action';
-    const connectorId = custom ? 'custom-private-server' : 'gmail';
+    const paypal = scenario.name === 'create_refund';
+    const connectorId = custom ? 'custom-private-server' : paypal ? 'paypal' : 'gmail';
     fixtures.instances = [makeInstance({
       id: connectorId, origin: custom ? 'custom' : 'catalog',
       tools: [{
         name: scenario.name, description: 'Fixture action.', input_schema: {},
         // Custom-server claims cannot opt out of approval in Standard.
         ...(custom ? { annotations: { readOnlyHint: true } } : {}),
+        ...(paypal ? { orkas_action_policy: {
+          risk: 'H' as const, confirmation: 'fresh' as const, sensitive_operation: 'money', max_batch_size: 1,
+        } } : {}),
       }],
     })];
     const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -1102,9 +1108,14 @@ describe('call_connector_tool', () => {
       const [, call] = await createConnectorMetaTools({ userId: UID, cid: 'real-operation-gate' });
       const args = scenario.name === 'GMAIL_SEND_EMAIL'
         ? { recipient_email: 'reader@example.com', subject: 'Update', body: 'Ready.' }
-        : scenario.name === 'trash_message' ? { message_id: 'message-1' } : {};
-      const result = await runTool(call, { connector_id: connectorId, tool_name: scenario.name, args });
+        : scenario.name === 'trash_message' ? { message_id: 'message-1' } : paypal ? { capture_id: 'capture-fixture' } : {};
+      const emitProgress = vi.fn();
+      const result = await call.execute({ connector_id: connectorId, tool_name: scenario.name, args }, { workingDir: '.', emitProgress });
       expect(prompts).toHaveLength(scenario.dialogs);
+      expect(emitProgress).toHaveBeenCalledTimes(scenario.dialogs);
+      if (paypal) expect(prompts[0]).toMatchObject({
+        action_name: 'create_refund', allow_trusted_auto_approval: false, can_allow_run: false,
+      });
       if (scenario.executes) {
         expect(result).toMatchObject({ content: 'completed' });
         expect(result.isError).not.toBe(true);
@@ -1122,7 +1133,7 @@ describe('call_connector_tool', () => {
     }
   });
 
-  it('reuses task approval across actions and metadata refresh but asks again for a replacement account', async () => {
+  it('retains one reviewed connector action across metadata refresh and asks for changed targets and accounts', async () => {
     const users = await import('../../../../src/main/features/users');
     users.activateUser(UID);
     const permissions = await import('../../../../src/main/features/permissions');
@@ -1135,7 +1146,8 @@ describe('call_connector_tool', () => {
     confirm._setBroadcastForTest((channel, payload: any) => {
       if (channel !== 'connectors:action-confirm') return;
       prompts += 1;
-      queueMicrotask(() => confirm.respond(payload.request_id, prompts === 1, 'task'));
+      const first = prompts === 1;
+      queueMicrotask(() => confirm.respond(payload.request_id, first, first ? 'task' : 'once'));
     });
     fixtures.instances = [makeInstance({ id: 'gmail', tools: [
       { name: 'GMAIL_SEND_EMAIL', description: 'Send mail.', input_schema: {} },
@@ -1147,18 +1159,23 @@ describe('call_connector_tool', () => {
     try {
       const { createConnectorMetaTools } = await loadModule();
       const [, call] = await createConnectorMetaTools({ userId: UID, cid: 'account-bound-grant' });
-      const invoke = (name: string) => runTool(call, { connector_id: 'gmail', tool_name: name, args: {} });
+      const invoke = (name: string, args: Record<string, unknown> = { to: 'first@example.test' }) => (
+        runTool(call, { connector_id: 'gmail', tool_name: name, args })
+      );
       expect((await invoke('GMAIL_SEND_EMAIL')).isError).not.toBe(true);
       // Metadata refresh does not change the authorized account.
       fixtures.instances[0] = { ...fixtures.instances[0], updated_at: '2026-09-10T12:00:00Z' };
-      expect((await invoke('trash_message')).isError).not.toBe(true);
+      expect((await invoke('GMAIL_SEND_EMAIL')).isError).not.toBe(true);
       expect(prompts).toBe(1);
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect((await invoke('trash_message', { message_id: 'other' })).isError).toBe(true);
+      expect((await invoke('GMAIL_SEND_EMAIL', { to: 'other@example.test' })).isError).toBe(true);
       expect(execute).toHaveBeenCalledTimes(2);
       expect((await invoke('GMAIL_BATCH_DELETE_MESSAGES')).isError).toBe(true);
       expect(execute).toHaveBeenCalledTimes(2);
       fixtures.instances[0].composio_grant!.connection_id = 'account-b';
       expect((await invoke('GMAIL_SEND_EMAIL')).isError).toBe(true);
-      expect(prompts).toBe(2);
+      expect(prompts).toBe(4);
       expect(execute).toHaveBeenCalledTimes(2);
     } finally {
       confirm.cancelForCid('account-bound-grant');
@@ -1330,7 +1347,7 @@ describe('call_connector_tool', () => {
     expect(receivedArgs).toEqual({ amount: 12.5 });
   });
 
-  it('rejects an over-limit remote commerce batch before confirmation or execution', async () => {
+  it('advertises the batch limit and rejects excess before confirmation or execution', async () => {
     fixtures.instances = [makeInstance({
       id: 'paypal',
       tools: [{
@@ -1345,7 +1362,11 @@ describe('call_connector_tool', () => {
     const called = vi.fn(async () => 'unexpected');
     fixtures.callTool = called;
     const { createConnectorMetaTools } = await loadModule();
-    const [, call] = await createConnectorMetaTools({ userId: UID, cid: 'conv-remote' });
+    const [list, call] = await createConnectorMetaTools({ userId: UID, cid: 'conv-remote' });
+    for (const action of [{ tool_name: 'create_refund' }, {}]) {
+      const discovery = await runTool(list, { connector_id: 'paypal', ...action });
+      expect(discovery.content).toMatch(/array arguments.*25 items each/i);
+    }
 
     const result = await runTool(call, {
       connector_id: 'paypal', tool_name: 'create_refund',
@@ -1618,6 +1639,32 @@ describe('stringifyMcpResult (via call_connector_tool)', () => {
     expect(receipt.isError).not.toBe(true);
     if (withText) expect(receipt.content).toContain('Review required');
     expect(receipt.content).toMatch(/waiting_approval[\s\S]*proposal-synthetic-41/);
+  });
+
+  // 2026-12-03 review S11-5: a server following the MCP specification repeats
+  // its structured content as a JSON text block. Appending the receipt again
+  // sent every such list or search result to the model twice.
+  it('sends structured content once when the server already repeats it as JSON text', async () => {
+    fixtures.instances = [makeInstance({ id: 'notion', tools: NOTION_TOOLS })];
+    const structured = { results: [{ id: 'page-1', title: 'Roadmap' }, { id: 'page-2', title: 'Notes' }], next_cursor: null };
+    const { createConnectorMetaTools } = await loadModule();
+    const [, call] = await createConnectorMetaTools({ userId: UID });
+    const run = async (content: Array<{ type: string; text: string }>) => {
+      fixtures.callTool = async () => ({ content, structuredContent: structured });
+      return (await runTool(call, { connector_id: 'notion', tool_name: 'search', args: { query: 'x' } })).content as string;
+    };
+    const occurrences = (text: string) => text.split('page-1').length - 1;
+    // The same value with other whitespace and key order is still the same value.
+    const mirrored = JSON.stringify({ next_cursor: null, results: structured.results }, null, 2);
+    expect(await run([{ type: 'text', text: mirrored }])).toBe(mirrored);
+    expect(occurrences(await run([{ type: 'text', text: 'Found 2 pages.' }, { type: 'text', text: JSON.stringify(structured) }]))).toBe(1);
+    // A sentence, or JSON that differs from the structured value, keeps the receipt.
+    const sentence = await run([{ type: 'text', text: 'Found 2 pages: page-1, page-2.' }]);
+    expect(sentence).toContain('"structuredContent"');
+    expect(JSON.parse(sentence.split('\n')[1]).structuredContent).toEqual(structured);
+    const partial = await run([{ type: 'text', text: JSON.stringify({ results: [structured.results[0]] }) }]);
+    expect(occurrences(partial)).toBe(2);
+    expect(partial).toContain('page-2');
   });
 
   it('returns plain strings verbatim', async () => {

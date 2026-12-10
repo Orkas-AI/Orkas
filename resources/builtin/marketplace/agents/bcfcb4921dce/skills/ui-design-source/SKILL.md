@@ -168,7 +168,7 @@ An artifact-only preview proves that the candidate rendered. For code-backed rec
 
 Choose one mode and state it:
 
-- `exact`: reproduce the supplied frame as closely as HTML allows; preserve layout, text, spacing, and component structure.
+- `exact`: reproduce the supplied frame as closely as HTML allows, preserving layout, text, spacing, and component structure. For screenshots, use the frame's visible geometry to map region edges, repeated-item spacing, and apparent type scale to the implementation. Mark estimates and compare those anchors at the same visual scale during rendered review.
 - `adaptive`: keep the design language and hierarchy but make it responsive, accessible, and implementation-friendly.
 - `systemize`: extract tokens/components from the design and build a reusable HTML design system sample.
 - `redesign`: use the design as evidence, then intentionally change structure according to user goals.

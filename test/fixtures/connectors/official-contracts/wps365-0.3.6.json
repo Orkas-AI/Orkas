@@ -1,0 +1,282 @@
+{
+  "source": "https://github.com/wps365-open/cli/releases/tag/v0.3.6",
+  "version": "0.3.6",
+  "officialSpecs": {
+    "curatedSha256": "4d839a82289f76f556b8c1da30337a217acdc6db1acf0f1992b9d8a5b164dac4",
+    "openApiSha256": "f16d90a71565ef05834ce5b4723a8c34cc8a4b4476f3c0cfbd9bae7da62c9d84"
+  },
+  "officialCount": 120,
+  "delegatedTools": [
+    "airpage_block_create",
+    "airpage_block_delete",
+    "airpage_block_get",
+    "airpage_block_update",
+    "airpage_create",
+    "airpage_export_create",
+    "airpage_export_get",
+    "airpage_get",
+    "airpage_import_create",
+    "airsheet_data_delete",
+    "airsheet_data_find",
+    "airsheet_data_get",
+    "airsheet_data_update",
+    "airsheet_file_create",
+    "airsheet_row_create",
+    "airsheet_worksheet_create",
+    "airsheet_worksheet_list",
+    "calendar_create",
+    "calendar_delete",
+    "calendar_event_attendee_add",
+    "calendar_event_attendee_list",
+    "calendar_event_attendee_remove",
+    "calendar_event_create",
+    "calendar_event_delete",
+    "calendar_event_get",
+    "calendar_event_instance_get",
+    "calendar_event_instance_list",
+    "calendar_event_list",
+    "calendar_event_minutes_create",
+    "calendar_event_respond",
+    "calendar_event_room_add",
+    "calendar_event_room_list",
+    "calendar_event_room_remove",
+    "calendar_event_search",
+    "calendar_event_update",
+    "calendar_free_busy_list",
+    "calendar_get",
+    "calendar_list",
+    "calendar_primary_batch_get",
+    "calendar_subscribe",
+    "calendar_unsubscribe",
+    "calendar_update",
+    "dbsheet_field_create",
+    "dbsheet_field_delete",
+    "dbsheet_field_update",
+    "dbsheet_record_create",
+    "dbsheet_record_delete",
+    "dbsheet_record_get",
+    "dbsheet_record_list",
+    "dbsheet_record_page_list",
+    "dbsheet_record_search",
+    "dbsheet_record_update",
+    "dbsheet_schema_get",
+    "dbsheet_sheet_create",
+    "dbsheet_sheet_delete",
+    "dbsheet_sheet_update",
+    "drive_create",
+    "drive_doclib_get",
+    "drive_doclib_list",
+    "drive_file_batch_copy",
+    "drive_file_batch_move",
+    "drive_file_content_get",
+    "drive_file_create",
+    "drive_file_delete",
+    "drive_file_download",
+    "drive_file_get",
+    "drive_file_list",
+    "drive_file_path_get",
+    "drive_file_rename",
+    "drive_file_search",
+    "drive_file_version_get",
+    "drive_file_version_list",
+    "drive_frequent_file_list",
+    "drive_get",
+    "drive_link_close",
+    "drive_link_open",
+    "drive_list",
+    "drive_recent_file_list",
+    "drive_starred_file_list",
+    "im_chat_list",
+    "im_chat_member_add",
+    "im_chat_member_remove",
+    "im_chat_message_reply",
+    "im_unread_chat_count",
+    "mail_draft_create",
+    "mail_draft_send",
+    "mail_mailbox_folder_list",
+    "mail_mailbox_list",
+    "mail_mailbox_subfolder_list",
+    "mail_message_get",
+    "mail_message_list",
+    "mail_message_search",
+    "meeting_end",
+    "meeting_get",
+    "meeting_list",
+    "meeting_minute_list",
+    "meeting_minute_summary_get",
+    "meeting_minute_transcript_get",
+    "meeting_participant_invite",
+    "meeting_participant_list",
+    "meeting_recording_list",
+    "meeting_recording_summary_get",
+    "meeting_recording_transcript_get",
+    "meeting_set_host",
+    "user_dept_list",
+    "user_get",
+    "user_me",
+    "user_search"
+  ],
+  "tools": {
+    "user_me": {
+      "method": "GET",
+      "path": "/v7/users/current",
+      "required": [],
+      "types": {
+        "token_type": "string"
+      }
+    },
+    "drive_file_content_get": {
+      "method": "GET",
+      "path": "/v7/drives/{drive_id}/files/{file_id}/content",
+      "required": [
+        "drive-id",
+        "file-id"
+      ],
+      "types": {
+        "drive-id": "string",
+        "file-id": "string",
+        "format": "string",
+        "token_type": "string"
+      }
+    },
+    "calendar_event_list": {
+      "method": "GET",
+      "path": "/v7/calendars/{calendar_id}/events",
+      "required": [
+        "calendar-id"
+      ],
+      "types": {
+        "anchor-time": "string",
+        "calendar-id": "string",
+        "end": "string",
+        "page-size": "integer",
+        "page-token": "string",
+        "start": "string",
+        "sync-token": "string",
+        "token_type": "string",
+        "with-cancelled": "boolean"
+      }
+    },
+    "im_chat_list": {
+      "method": "GET",
+      "path": "/v7/chats",
+      "required": [],
+      "types": {
+        "page-size": "integer",
+        "page-token": "string",
+        "token_type": "string"
+      }
+    },
+    "mail_message_list": {
+      "method": "GET",
+      "path": "/v7/mailboxes/{mailbox_id}/folders/{folder_id}/messages",
+      "required": [
+        "mailbox-id",
+        "folder-id"
+      ],
+      "types": {
+        "end": "integer",
+        "filter": "string",
+        "folder-id": "string",
+        "mailbox-id": "string",
+        "page-size": "integer",
+        "page-token": "string",
+        "start": "integer",
+        "thread-id": "string",
+        "token_type": "string"
+      }
+    },
+    "meeting_minute_transcript_get": {
+      "method": "GET",
+      "path": "/v7/meetings/{meeting_id}/minutes/{minute_id}/transcript",
+      "required": [
+        "meeting-id",
+        "minute-id"
+      ],
+      "types": {
+        "id-type": "string",
+        "meeting-id": "string",
+        "minute-id": "string",
+        "token_type": "string"
+      }
+    },
+    "airpage_block_get": {
+      "method": "POST",
+      "path": "/v7/airpage/v2/{file_id}/blocks",
+      "required": [
+        "file-id"
+      ],
+      "types": {
+        "block-id": "string",
+        "file-id": "string",
+        "token_type": "string"
+      }
+    },
+    "airsheet_data_get": {
+      "method": "GET",
+      "path": "/v7/airsheet/{file_id}/worksheets/{worksheet_id}/range_data",
+      "required": [
+        "file-id",
+        "worksheet-id",
+        "row-from",
+        "row-to",
+        "col-from",
+        "col-to"
+      ],
+      "types": {
+        "col-from": "integer",
+        "col-to": "integer",
+        "file-id": "string",
+        "row-from": "integer",
+        "row-to": "integer",
+        "token_type": "string",
+        "worksheet-id": "string"
+      }
+    },
+    "dbsheet_record_search": {
+      "method": "POST",
+      "path": "/v7/coop/dbsheet/{file_id}/sheets/{sheet_id}/records/search",
+      "required": [
+        "file-id",
+        "sheet-id",
+        "records"
+      ],
+      "types": {
+        "file-id": "string",
+        "prefer-id": "boolean",
+        "records": "string",
+        "sheet-id": "string",
+        "show-fields-info": "boolean",
+        "show-record-extra-info": "boolean",
+        "text-value": "string",
+        "token_type": "string"
+      }
+    },
+    "mail_draft_send": {
+      "method": "POST",
+      "path": "/v7/mailboxes/{mailbox_id}/messages/{message_id}/send",
+      "required": [
+        "mailbox-id",
+        "message-id"
+      ],
+      "types": {
+        "mailbox-id": "string",
+        "message-id": "string",
+        "token_type": "string"
+      }
+    },
+    "drive_file_delete": {
+      "method": "POST",
+      "path": "/v7/drives/{drive_id}/files/{file_id}/delete",
+      "required": [
+        "drive-id",
+        "file-id"
+      ],
+      "types": {
+        "drive-id": "string",
+        "file-id": "string",
+        "token_type": "string"
+      }
+    }
+  }
+}

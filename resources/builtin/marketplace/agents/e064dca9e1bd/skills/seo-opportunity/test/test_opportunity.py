@@ -1,11 +1,15 @@
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 from opportunity import (  # noqa: E402
     build_opportunities,
+    load_input,
+    main,
     _ctr,
     _traffic_potential,
     _quick_win_likelihood,
@@ -231,6 +235,104 @@ class PageDimensionRowTest(unittest.TestCase):
         got = build_opportunities(CRAWL, gsc=gsc)
         self.assertTrue(any(o["query"] == "what is https" and o["type"] == "quick_win"
                             for o in got["opportunities"]))
+
+
+class ConsoleExportFileTest(unittest.TestCase):
+    """2026-12-04: users hand over Search Console / Bing Webmaster CSV
+    exports. The script read only connector JSON and silently skipped any
+    other file, so the Agent wrote its own converters (4-6 shell calls, one of
+    which mapped the property column to a landing page)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name, text, encoding="utf-8"):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "w", encoding=encoding, newline="") as fh:
+            fh.write(text)
+        return path
+
+    def test_property_export_is_measured_without_claiming_an_owner_page(self):
+        gsc = self.write("gsc-export.csv",
+                         "property,query,impressions,clicks,ctr,average_position,period\n"
+                         'https://orkas.ai/,ai agent platform,"12,000",72,0.6%,9.4,current snapshot\n'
+                         "https://orkas.ai/,orkas desktop,800,64,8.0%,2.1,current snapshot\n")
+        got = build_opportunities(CRAWL, gsc=load_input("--gsc", gsc))
+        opp = next(o for o in got["opportunities"] if o["query"] == "ai agent platform")
+        self.assertEqual((opp["type"], opp["source"], opp["data_tier"]), ("quick_win", "gsc", "Measured"))
+        self.assertEqual(opp["current_signal"], "position 9.4, 12000 impressions, 72 clicks, CTR 0.6%")
+        # A verified property is not the page that owns the query.
+        self.assertIsNone(opp["target_page_url"])
+
+    def test_search_console_ui_export_with_bom_and_page_column(self):
+        gsc = self.write("Queries.csv",
+                         "﻿Top queries,Clicks,Impressions,CTR,Position\n"
+                         "open source ai assistant,10,800,1.25%,11.2\n")
+        pages = self.write("query-page.csv",
+                           "Query,Page,Clicks,Impressions,CTR,Position\n"
+                           "ai code helper,https://orkas.ai/x,2,80,2.5%,12\n"
+                           "ai code helper,https://orkas.ai/y,1,70,1.4%,15\n")
+        got = build_opportunities(CRAWL, gsc=load_input("--gsc", gsc), gsc_pages=load_input("--gsc-pages", pages))
+        quick = next(o for o in got["opportunities"] if o["query"] == "open source ai assistant")
+        self.assertEqual(quick["type"], "quick_win")
+        self.assertIsNone(quick["target_page_url"])
+        cannibal = next(o for o in got["opportunities"] if o["type"] == "cannibalization")
+        self.assertEqual(cannibal["target_page_url"], "https://orkas.ai/x")
+
+    def test_missing_clicks_and_ctr_are_not_a_measured_zero(self):
+        path = self.write("queries.csv", "query,impressions,clicks,position\n"
+                          "unknown,500,,\nranked,500,,9\nzero,500,0,\n")
+        result = build_opportunities(CRAWL, gsc=load_input("--gsc", path))
+        by_query = {o["query"]: o for o in result["opportunities"] if o["source"] == "gsc"}
+        self.assertNotIn("unknown", by_query)
+        self.assertNotIn("CTR", by_query["ranked"]["current_signal"])
+        self.assertEqual(by_query["zero"]["type"], "ctr_gap")
+        self.assertIn("CTR 0.0%", by_query["zero"]["current_signal"])
+
+    def test_bing_export_without_position_and_page_export_rows(self):
+        bing = self.write("bing-export.csv",
+                          "property,query,impressions,clicks,ctr,period\n"
+                          "https://orkas.ai/,ai agent tools,450,3,0.67%,current snapshot\n")
+        top_pages = self.write("Pages.csv",
+                               "Top pages,Clicks,Impressions,CTR,Position\n"
+                               "https://orkas.ai/landing,10,800,1.25%,11.2\n")
+        got = build_opportunities(CRAWL, bing=load_input("--bing", bing), gsc_pages=load_input("--gsc-pages", top_pages))
+        bing_opp = next(o for o in got["opportunities"] if o["source"] == "bing")
+        self.assertEqual(bing_opp["type"], "ctr_gap")
+        self.assertNotIn("position", bing_opp["current_signal"])
+        # A page-keyed export row never becomes a query opportunity.
+        self.assertFalse(any(o["source"] == "gsc" for o in got["opportunities"]))
+
+    def test_supplied_input_that_cannot_be_read_fails_instead_of_being_skipped(self):
+        with self.assertRaisesRegex(ValueError, "--gsc"):
+            load_input("--gsc", os.path.join(self.tmp.name, "missing.csv"))
+        broken = self.write("gsc.json", "{not json")
+        with self.assertRaisesRegex(ValueError, "--gsc"):
+            load_input("--gsc", broken)
+        no_metrics = self.write("notes.csv", "query,notes\nai agent platform,looks good\n")
+        with self.assertRaisesRegex(ValueError, "impressions"):
+            load_input("--bing", no_metrics)
+        self.assertIsNone(load_input("--gsc", None))
+
+    def test_connector_json_query_rows_keep_their_page_or_none(self):
+        path = self.write("gsc.json", json.dumps({"rows": [
+            {"keys": ["open source ai assistant"], "clicks": 10, "impressions": 800, "position": 11.2},
+            {"keys": ["ai research assistant", "https://orkas.ai/research"], "clicks": 4,
+             "impressions": 600, "position": 9},
+        ]}))
+        got = build_opportunities(CRAWL, gsc=load_input("--gsc", path))
+        pages = {o["query"]: o["target_page_url"] for o in got["opportunities"] if o["source"] == "gsc"}
+        self.assertEqual(pages, {"open source ai assistant": None,
+                                 "ai research assistant": "https://orkas.ai/research"})
+
+    def test_cli_reads_exports_and_reports_a_bad_path(self):
+        crawl = self.write("crawl.json", json.dumps(CRAWL))
+        gsc = self.write("gsc.csv", "query,impressions,clicks,ctr,position\nai agent platform,12000,72,0.6%,9.4\n")
+        result = main(["--crawl", crawl, "--gsc", gsc])
+        self.assertTrue(any(o["source"] == "gsc" for o in result["data"]["opportunities"]))
+        with self.assertRaisesRegex(ValueError, "--bing"):
+            main(["--crawl", crawl, "--bing", os.path.join(self.tmp.name, "bing.csv")])
 
 
 class ScoringHelperTest(unittest.TestCase):

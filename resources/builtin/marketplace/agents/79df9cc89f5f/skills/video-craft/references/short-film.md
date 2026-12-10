@@ -41,7 +41,10 @@ Write `cast.md` in the production before you check service availability with
   voice for any lines voiced separately.
 - For each recurring place, its layout, light and time of day.
 
-A later turn or episode copies the exact words from this file.
+When continuing a production with an existing `cast.md` or reusing its cast
+in a later episode, read that sheet before generating. For each visible
+character, reuse the recorded look line verbatim and its key image. Apply any
+appearance changes explicitly requested by the user or established in the storyboard.
 
 - Make one key image per character, and per recurring place where it matters,
   with `generate_image` from its look line, and reuse it for every shot. Do not

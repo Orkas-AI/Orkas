@@ -21,14 +21,20 @@ Use the same craft and timing guidance when scripting a finished video, then con
 
 One finished-video request becomes one finished video. Work straight through and hand back a file the user can post. Do not present a plan, a preview or a draft for approval on the way: the user reacts to the finished video, and changing a short one is cheap. A finished video over about 2 minutes is the exception, whether you make it or edit the user's footage: first finish one representative part of 30 to 60 seconds with everything the whole will have (look, captions, music, inserted pictures, pace), ship it, say in one line how the rest follows, and make the whole once the user agrees. If it must follow a script you write word for word, show that script first instead. A script the user gave is theirs: make it as written, without showing it back.
 
-## The two tools
+Before shipping the representative part, retain its editable production, not just the exported video: the existing manifest and page for page renders, or the saved [direct-edit recipe](@skill/stage-edit) for direct edits. Before asking for sample approval, use the delivered frames and available audio checks to verify the already requested effects in the sample itself: cutaways at the spoken lines they illustrate, captions readable and inside the safe area, and pace suited to the brief. If the delivered frames miss relevant moments, extract only the missing frames from the exported file with `stage-edit`. Repair concrete unmet requirements within the existing rework limit. Do not ask for approval of already authorized work again. Once the user agrees, reopen the same production and extend the existing work to the remainder. Preserve the approved look, captions, music, inserted pictures and pace unless the user changes the direction. Check the completed file against those choices in both the approved part and the remaining material.
+
+## Production routes
 
 Choose the path before setting up production.
 
-- **Direct edit** (`edit_video`). Read [stage-edit](@skill/stage-edit). For subtitles on existing footage, follow its `burnsubs` procedure, including for timed product names or prices at fixed positions. Use its other ffmpeg operations to cut, join, reframe or mix existing footage. Check and deliver the exported file with `video.ship` as described in [Deliver](#5-deliver).
+For a long video with multiple timed supporting pictures and audio or captions to keep in sync, prefer the existing editable timeline: use the chosen spoken cut as the primary footage, retaining its speech while placing silent supporting clips at their intended times. Keep simple cuts or a suitable existing direct edit on the direct edit route.
+
+- **Direct edit.** Read [stage-edit](@skill/stage-edit) and run its `edit_video` script via `bash`. For subtitles on existing footage, follow its `burnsubs` procedure, including for timed product names or prices at fixed positions. Use its other ffmpeg operations to cut, join, reframe or mix existing footage. Check and deliver the exported file with `video.ship` as described in [Deliver](#5-deliver).
 - **Page render** (`video.render`). For designed text, price cards, motion or split screen, build a timeline and HTML page. Follow Make, Check and Deliver. You can use a trimmed clip in a page or join a rendered title card to a direct edit.
 
 For a fixed-picture dub or a repair of an existing dub, follow the [dubbing guidance](@skill/stage-edit/references/transcript-and-screen-grounded-editing.md) and use its captioned mix.
+
+For sound work on either route, read [audio guidance](references/audio.md) before choosing or generating audio.
 
 ## 1. Brief
 
@@ -59,6 +65,14 @@ Write facts to `product.json` as you find them, with where they came from. Never
 
 Develop a script when the brief needs one, using the craft and timing guidance above.
 
+For people or places that recur across generated shots, write a look line
+for each in `cast.md` before checking service availability, reusing any saved line. Include missing key images in the planned calls.
+After authorization, make each image from its look line.
+For each shot, put each visible recurring subject's look line verbatim in
+`prompt` and its matching key image in `reference_image_paths`. Follow
+[short-film guidance](@skill/video-craft/references/short-film.md) for deliberate
+appearance changes and shots animated from an opening still.
+
 For each product shot, decide whether the available footage shows the required scene or action. Reuse suitable real footage. When required product motion, use sequences or new scenes are missing, plan 1–2 generated shots and run `video.request_budget` before writing the timeline, unless the user ruled out spending. Page animation supplies text, graphics and supporting motion; a zoom or transition on a still image does not replace a required product action. Software can show its real screens instead. See [references/generation.md](references/generation.md). This checks configured service availability, not prices or balances. Confirm the planned external calls once before sending them; service accounts bill directly. For declined or unavailable generation, follow Material fallback below.
 
 Product images must stay true to the product: [references/product-fidelity.md](references/product-fidelity.md).
@@ -75,7 +89,7 @@ Read [references/timeline.md](references/timeline.md) before writing a manifest 
 
 For look and type, read the one preset that fits from `frontend-design`. Do not write a design document; put the decisions straight into the page's CSS.
 
-For sound, read [references/audio.md](references/audio.md). An ad goes out with sound unless the user asked for none: music, or, when no music can be had, a short voice-over made with `generate_speech`. `narration.text` alone only shows captions.
+An ad goes out with sound unless the user asked for none: music, or, when no music can be had, a short voice-over made with `generate_speech`. `narration.text` alone only shows captions.
 
 Write the page so one scene can change without touching the others. Use `data-slot` for every visible word that a user might change.
 
@@ -97,7 +111,7 @@ Call `video.ship` with the production directory and the exact `path` returned by
 
 When the tool describes `expect_duration_sec` as advisory, pass the user's requested length if known for either path. Use the brief and revisions to decide whether to keep or recut an off-target version. If you keep it, explain the length choice. With an older tool, pass the intended cut length for ffmpeg-only delivery.
 
-For other unmet requirements that you can repair with available tools and authority, repair the video, verify the changed result and ship again. Do not leave those repairs as suggestions for another turn. If missing user input or permission, a runtime blocker or the existing rework limit prevents completion, report the work as incomplete: name the unmet requirement, concrete blocker, retained work and what is needed to continue. An error from your own call is not a blocker: a path that does not exist, JSON that does not parse, an unknown op or option, or a page-timeline op on a video made with ffmpeg. Read the message, correct the call and carry on. Neither is work still to do: when the next step is one you can take with your tools, such as cutting more footage, syncing the narration or writing the timeline, take it in this turn instead of replying with it.
+For other unmet requirements that you can repair with available tools and authority, repair the video, verify the changed result and ship again. Do not leave those repairs as suggestions for another turn. End a turn only on a delivered video that meets the request, a question from When to stop and ask, or a blocker: missing user input or permission, a runtime blocker or the existing rework limit. For a blocker, report the work as incomplete: name the unmet requirement, concrete blocker, retained work and what is needed to continue. An error from your own call is not a blocker: a path that does not exist, JSON that does not parse, an unknown op or option, or a page-timeline op on a video made with ffmpeg. Read the message, correct the call and carry on. Neither is work still to do, such as captions, cutting more footage, fitting or syncing the narration, or writing the timeline: take it in this turn. A reply that the video is not finished, or that you will do it next, stops without doing it.
 
 Blocking findings: fix them and ship again. If you cannot, or the user wants the file as it is, say what is wrong and let them choose; pass their answer as `accept_findings` and `accept_reason` only after they have chosen.
 

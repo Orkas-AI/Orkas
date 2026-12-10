@@ -47,12 +47,18 @@ const _readCache = new Map<string, { file: string; mtimeMs: number; size: number
 // re-runs `applyTemplate` from the catalog template + fresh `oauth_grant` on every connect, so
 // the persisted transport is purely vestigial at runtime — sealing it has zero runtime cost.
 // Only this module is aware of the disk form.
-type InstanceOnDisk = Omit<ConnectorInstance, 'oauth_grant' | 'dcr_client' | 'composio_grant' | 'transport'> & {
+type InstanceOnDisk = Omit<ConnectorInstance, 'oauth_grant' | 'oauth_revocation' | 'dcr_client' | 'composio_grant' | 'transport'> & {
   secrets_enc?: string;
   // Kept optional in the disk type so a hydrate failure can still surface a row (with `transport`
   // unset and oauth_grant unset) — manager will mark it `status:error` and the user re-OAuths.
 };
-interface SecretsBlob { oauth_grant?: OAuthGrant; dcr_client?: DcrClientCredentials; composio_grant?: ComposioGrant; transport?: Transport }
+interface SecretsBlob {
+  oauth_grant?: OAuthGrant;
+  oauth_revocation?: ConnectorInstance['oauth_revocation'];
+  dcr_client?: DcrClientCredentials;
+  composio_grant?: ComposioGrant;
+  transport?: Transport;
+}
 
 const PRESERVED_SECRETS = Symbol('preservedConnectorSecrets');
 const UNAVAILABLE_SECRETS = Symbol('unavailableConnectorSecrets');
@@ -188,6 +194,7 @@ function _hydrateSecrets(uid: string, disk: InstanceOnDisk): { instance: Connect
   try {
     const blob = JSON.parse(dec.json) as SecretsBlob;
     if (blob.oauth_grant) out.oauth_grant = blob.oauth_grant;
+    if (blob.oauth_revocation) out.oauth_revocation = blob.oauth_revocation;
     if (blob.dcr_client) out.dcr_client = blob.dcr_client;
     if (blob.composio_grant) out.composio_grant = blob.composio_grant;
     if (blob.transport) out.transport = blob.transport;
@@ -212,13 +219,18 @@ function _hydrateSecrets(uid: string, disk: InstanceOnDisk): { instance: Connect
 }
 
 function _dehydrateSecrets(uid: string, inst: ConnectorInstance): InstanceOnDisk {
-  const { oauth_grant, dcr_client, composio_grant, transport, ...rest } = inst;
+  const { oauth_grant, oauth_revocation, dcr_client, composio_grant, transport, ...rest } = inst;
   const onDisk = { ...rest } as InstanceOnDisk;
   const unavailable = (inst as ConnectorInstanceWithLocalSecretState)[UNAVAILABLE_SECRETS];
-  if (unavailable) onDisk.status = _cloneJson(unavailable.persistedStatus);
-  if (oauth_grant || dcr_client || composio_grant || transport) {
+  if (unavailable) {
+    // `connector_secrets_unavailable` is an in-memory projection for this device only. Preserve
+    // the status that was actually synced even when an unrelated metadata update writes the row.
+    onDisk.status = _cloneJson(unavailable.persistedStatus);
+  }
+  if (oauth_grant || oauth_revocation || dcr_client || composio_grant || transport) {
     const blob: SecretsBlob = {};
     if (oauth_grant) blob.oauth_grant = oauth_grant;
+    if (oauth_revocation) blob.oauth_revocation = oauth_revocation;
     if (dcr_client) blob.dcr_client = dcr_client;
     if (composio_grant) blob.composio_grant = composio_grant;
     if (transport) blob.transport = transport;
@@ -376,6 +388,11 @@ export function load(uid: string): ConnectorsFile {
   return _readSync(uid);
 }
 
+/** Serialize a downloaded registry's final merge with local authorization writes. */
+export function withConnectorRegistryWrite<T>(publish: () => Promise<T>): Promise<T> {
+  return _writeMutex.runExclusive(publish);
+}
+
 /** Compact RT fingerprint for diagnostic logs across the registry call chain. */
 function _rt(grant: ConnectorInstance['oauth_grant']): string {
   const t = grant?.refresh_token;
@@ -383,10 +400,20 @@ function _rt(grant: ConnectorInstance['oauth_grant']): string {
   return crypto.createHash('sha256').update(t).digest('hex').slice(0, 12);
 }
 
-export async function upsert(uid: string, inst: ConnectorInstance): Promise<void> {
+export async function upsert(uid: string, inst: ConnectorInstance, options?: { trackOAuthReplacement?: boolean }): Promise<void> {
   await _writeMutex.runExclusive(async () => {
     const cur = _readSync(uid);
     const before = cur.connections[inst.id];
+    const nextGrantId = inst.oauth_grant?.server_grant_id;
+    const priorGrantId = before?.oauth_grant?.server_grant_id;
+    if (options?.trackOAuthReplacement && nextGrantId && priorGrantId) {
+      const retired = before.oauth_revocation?.replaced_grant_ids ?? [];
+      if (retired.includes(nextGrantId) || before.oauth_revocation?.disconnect_grant_id === nextGrantId) {
+        throw new Error('connector_disconnect_in_progress');
+      }
+      const ids = priorGrantId === nextGrantId ? retired : [...new Set([...retired, priorGrantId])];
+      if (ids.length) inst = { ...inst, oauth_revocation: { replaced_grant_ids: ids } };
+    }
     log.info('registry.upsert', {
       id: inst.id,
       rt_before: _rt(before?.oauth_grant),
@@ -405,10 +432,11 @@ export async function upsert(uid: string, inst: ConnectorInstance): Promise<void
   _notifyRendererChanged();
 }
 
-export async function remove(uid: string, id: string): Promise<boolean> {
+export async function remove(uid: string, id: string, expectedServerGrantId?: string): Promise<boolean> {
   const removed = await _writeMutex.runExclusive(async () => {
     const cur = _readSync(uid);
-    if (!cur.connections[id]) return false;
+    const instance = cur.connections[id];
+    if (!instance || (expectedServerGrantId && instance.oauth_grant?.server_grant_id !== expectedServerGrantId)) return false;
     log.info('registry.remove', { id, rt_before: _rt(cur.connections[id].oauth_grant) });
     cancelForConnector(uid, id);
     delete cur.connections[id];

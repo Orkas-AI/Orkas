@@ -9,6 +9,7 @@ persist state and therefore never emits historical decay/trend claims.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import sys
@@ -21,14 +22,84 @@ _STOP = {"the", "and", "for", "with", "your", "you", "our", "are", "that", "this
          "open", "source", "free", "best", "top", "client", "app", "tool", "tools"}
 
 
-def _load_optional(path: str | None):
+# Console export headers, compared after lowercasing and dropping non-letters:
+# Search Console ("Top queries", "Position"), Bing Webmaster ("Keyword",
+# "Avg. Position") and plain exports ("query", "average_position").
+_CSV_COLUMNS = {
+    "query": {"query", "queries", "topqueries", "keyword", "keywords", "searchquery"},
+    "page": {"page", "pages", "toppages", "url", "pageurl", "landingpage"},
+    "clicks": {"clicks"},
+    "impressions": {"impressions"},
+    "ctr": {"ctr", "clickthroughrate"},
+    "position": {"position", "averageposition", "avgposition", "avgimpressionposition"},
+}
+
+
+def _csv_number(text: str) -> float | None:
+    value = (text or "").strip().replace(",", "").replace("\u00a0", "").replace(" ", "")
+    if not value or value in ("-", "--"):
+        return None
+    number = float(value.rstrip("%"))
+    return number / 100 if value.endswith("%") else number
+
+
+def _csv_rows(flag: str, path: str) -> dict:
+    """A console CSV export as connector-shaped rows. A property column is not a
+    page: only a page/URL column names the page that owns a query."""
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, [])
+        columns = {}
+        for index, name in enumerate(header):
+            key = re.sub(r"[^a-z]", "", name.lower())
+            for field, aliases in _CSV_COLUMNS.items():
+                if key in aliases and field not in columns:
+                    columns[field] = index
+        missing = [name for name in ("impressions",) if name not in columns]
+        if "query" not in columns and "page" not in columns:
+            missing.insert(0, "query or page")
+        if missing:
+            raise ValueError("{} {}: export has no {} column".format(flag, path, " / ".join(missing)))
+        rows = []
+        for record in reader:
+            if not any(cell.strip() for cell in record):
+                continue
+            def cell(field: str) -> str:
+                index = columns.get(field)
+                return record[index] if index is not None and index < len(record) else ""
+            row = {}
+            if cell("query").strip():
+                row["query"] = cell("query").strip()
+            if cell("page").strip():
+                row["page"] = cell("page").strip()
+            for field in ("clicks", "impressions", "position"):
+                number = _csv_number(cell(field))
+                if number is not None:
+                    row[field] = number
+            ctr = _csv_number(cell("ctr"))
+            if ctr is not None:
+                # A bare ratio above 1 is a percentage written without its sign.
+                row["ctr"] = ctr if "%" in cell("ctr") or ctr <= 1 else ctr / 100
+            rows.append(row)
+    return {"rows": rows}
+
+
+def load_input(flag: str, path: str | None):
+    """Read an optional input the caller named. A named file that is missing
+    or unparseable is an error, never a silently skipped input."""
     if not path:
         return None
     try:
-        with open(path, encoding="utf-8") as fh:
+        if path.lower().endswith(".csv"):
+            return _csv_rows(flag, path)
+        with open(path, encoding="utf-8-sig") as fh:
             return json.load(fh)
-    except (OSError, json.JSONDecodeError):
-        return None
+    except (OSError, json.JSONDecodeError, csv.Error, UnicodeDecodeError) as exc:
+        raise ValueError("{} {}: cannot read ({})".format(flag, path, exc)) from exc
+    except ValueError as exc:
+        if str(exc).startswith(flag):
+            raise
+        raise ValueError("{} {}: cannot read ({})".format(flag, path, exc)) from exc
 
 
 def _load_required(path: str | None):
@@ -89,7 +160,7 @@ def _page_text(row: dict) -> str:
     return ""
 
 
-def _num(row: dict, *keys, default=0.0) -> float:
+def _num(row: dict, *keys, default=0.0) -> float | None:
     for k in keys:
         v = row.get(k)
         if isinstance(v, (int, float)):
@@ -99,13 +170,15 @@ def _num(row: dict, *keys, default=0.0) -> float:
                 return float(v)
             except ValueError:
                 pass
-    return float(default)
+    return default
 
 
-def _ctr(row: dict, clicks: float, imps: float) -> float:
+def _ctr(row: dict, clicks: float | None, imps: float) -> float | None:
     v = row.get("ctr")
     if isinstance(v, (int, float)):
         return float(v)
+    if clicks is None:
+        return None
     return clicks / imps if imps > 0 else 0.0
 
 
@@ -168,7 +241,7 @@ def _score(query: str, impressions: float, position: float | None, confidence: i
     return int(round(max(0, min(100, score))))
 
 
-def _signal(position: float | None, impressions: float, clicks: float, ctr: float) -> str:
+def _signal(position: float | None, impressions: float, clicks: float | None, ctr: float | None) -> str:
     bits = []
     if position is not None and position > 0:
         bits.append("position {:.1f}".format(position))
@@ -176,13 +249,15 @@ def _signal(position: float | None, impressions: float, clicks: float, ctr: floa
         bits.append("{} impressions".format(int(round(impressions))))
     if clicks:
         bits.append("{} clicks".format(int(round(clicks))))
-    if impressions:
+    if impressions and ctr is not None:
         bits.append("CTR {:.1f}%".format(ctr * 100))
     return ", ".join(bits) if bits else "measured query signal"
 
 
-def _target_page(row: dict, fallback_url: str) -> str:
-    return _page_text(row) or fallback_url
+def _target_page(row: dict) -> str | None:
+    # Without a page dimension the owner page is unconfirmed: a verified
+    # property or the crawled page is not evidence that it owns the query.
+    return _page_text(row) or None
 
 
 def _mk(query, typ, source, tier, page_url, signal, score, confidence, action, lead, fail):
@@ -202,7 +277,7 @@ def _mk(query, typ, source, tier, page_url, signal, score, confidence, action, l
     }
 
 
-def _console_opportunities(rows: list[dict], source: str, fallback_url: str) -> list[dict]:
+def _console_opportunities(rows: list[dict], source: str) -> list[dict]:
     out = []
     by_query: dict[str, list[dict]] = {}
     for row in rows:
@@ -213,14 +288,14 @@ def _console_opportunities(rows: list[dict], source: str, fallback_url: str) -> 
             continue
         by_query.setdefault(q.lower(), []).append(row)
         imps = _num(row, "impressions", "Impressions")
-        clicks = _num(row, "clicks", "Clicks")
+        clicks = _num(row, "clicks", "Clicks", default=None)
         pos = _num(row, "position", "Position", "AvgImpressionPosition", "AvgClickPosition", default=0.0)
         pos_val = pos if pos > 0 else None
         ctr = _ctr(row, clicks, imps)
         if imps < 20:
             continue
         score = _score(q, imps, pos_val, 90)
-        page_url = _target_page(row, fallback_url)
+        page_url = _target_page(row)
         if pos_val is not None and 8 <= pos_val <= 20:
             out.append(_mk(
                 q, "quick_win", source, "Measured", page_url, _signal(pos_val, imps, clicks, ctr),
@@ -229,7 +304,7 @@ def _console_opportunities(rows: list[dict], source: str, fallback_url: str) -> 
                 "CTR improves by 20% or average position enters the top 8 within 30 days.",
                 "CTR and average position stay flat after 30 days.",
             ))
-        elif imps >= 100 and ctr < 0.02 and (pos_val is None or pos_val <= 20):
+        elif imps >= 100 and ctr is not None and ctr < 0.02 and (pos_val is None or pos_val <= 20):
             out.append(_mk(
                 q, "ctr_gap", source, "Measured", page_url, _signal(pos_val, imps, clicks, ctr),
                 score, "High",
@@ -329,8 +404,8 @@ def build_opportunities(crawl_obj: dict, gsc=None, gsc_pages=None, bing=None, bi
     page, _site = _data_page(crawl_obj)
     fallback_url = page.get("url") or page.get("final_url") or ""
     opportunities = []
-    opportunities.extend(_console_opportunities(_rows(gsc) + _rows(gsc_pages), "gsc", fallback_url))
-    opportunities.extend(_console_opportunities(_rows(bing) + _rows(bing_pages), "bing", fallback_url))
+    opportunities.extend(_console_opportunities(_rows(gsc) + _rows(gsc_pages), "gsc"))
+    opportunities.extend(_console_opportunities(_rows(bing) + _rows(bing_pages), "bing"))
     existing = {o["query"].lower() for o in opportunities}
     opportunities.extend(_geo_gap_opportunities(geo_probe, fallback_url))
     existing |= {o["query"].lower() for o in opportunities}
@@ -353,21 +428,21 @@ def build_opportunities(crawl_obj: dict, gsc=None, gsc_pages=None, bing=None, bi
 def main(argv):
     ap = argparse.ArgumentParser(prog="seo-opportunity")
     ap.add_argument("--crawl", default=None, help="seo-crawl JSON (default stdin)")
-    ap.add_argument("--gsc", default=None, help="GSC query rows JSON")
-    ap.add_argument("--gsc-pages", default=None, help="GSC page rows JSON")
-    ap.add_argument("--bing", default=None, help="Bing query rows JSON")
-    ap.add_argument("--bing-pages", default=None, help="Bing page rows JSON")
+    ap.add_argument("--gsc", default=None, help="GSC query rows: connector JSON or CSV export")
+    ap.add_argument("--gsc-pages", default=None, help="GSC page rows: connector JSON or CSV export")
+    ap.add_argument("--bing", default=None, help="Bing query rows: connector JSON or CSV export")
+    ap.add_argument("--bing-pages", default=None, help="Bing page rows: connector JSON or CSV export")
     ap.add_argument("--geo-probe", default=None, help="geo-probe score JSON")
     ap.add_argument("--limit", type=int, default=12)
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
     data = build_opportunities(
         _load_required(args.crawl),
-        gsc=_load_optional(args.gsc),
-        gsc_pages=_load_optional(args.gsc_pages),
-        bing=_load_optional(args.bing),
-        bing_pages=_load_optional(args.bing_pages),
-        geo_probe=_load_optional(args.geo_probe),
+        gsc=load_input("--gsc", args.gsc),
+        gsc_pages=load_input("--gsc-pages", args.gsc_pages),
+        bing=load_input("--bing", args.bing),
+        bing_pages=load_input("--bing-pages", args.bing_pages),
+        geo_probe=load_input("--geo-probe", args.geo_probe),
         limit=args.limit,
     )
     result = {"ok": True, "data": data}

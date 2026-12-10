@@ -45,6 +45,24 @@ describe('connector usage metering', () => {
     expect(timeout).toBe(60_000);
   });
 
+  it.each(['request', 'response read'] as const)('keeps a preflight %s failure without replay', async phase => {
+    const failure = new Error('controlled transport failure');
+    if (phase === 'request') mocks.fetch.mockRejectedValue(failure);
+    else mocks.fetch.mockResolvedValue({ ok: true, status: 200, text: async () => { throw failure; } });
+    await expect(preflightConnectorCredits(entry, 'tool_call', 1)).rejects.toBe(failure);
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+  });
+
+  it('returns a server rejection without attaching a malformed error code or replaying', async () => {
+    mocks.fetch.mockResolvedValue({ ok: false, status: 503, text: async () => JSON.stringify({
+      error: { code: 'invalid code with whitespace', message: 'controlled preflight rejection' },
+    }) });
+    const preflight = preflightConnectorCredits(entry, 'tool_call', 1);
+    await expect(preflight).rejects.toThrow('controlled preflight rejection');
+    expect((await preflight.catch(error => error)).code).toBeUndefined();
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+  });
+
   it('preserves the official quota code alongside the legacy-visible server message', async () => {
     mocks.fetch.mockResolvedValue({
       ok: false,

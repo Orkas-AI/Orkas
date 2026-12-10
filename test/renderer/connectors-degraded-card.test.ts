@@ -41,7 +41,25 @@ function makeElement(tag: string): any {
     },
     get innerHTML() { return el._html; },
     set innerHTML(v: string) { el._html = v; },
-    appendChild: (c: any) => { el.children.push(c); return c; },
+    get firstElementChild() { return el.children[0] || null; },
+    get nextElementSibling() {
+      const siblings = el.parentElement?.children;
+      return siblings?.[siblings.indexOf(el) + 1] || null;
+    },
+    appendChild: (child: any) => el.insertBefore(child, null),
+    insertBefore: (child: any, before: any) => {
+      child.remove();
+      const index = before ? el.children.indexOf(before) : el.children.length;
+      el.children.splice(index, 0, child);
+      child.parentElement = el;
+      return child;
+    },
+    remove: () => {
+      const parent = el.parentElement;
+      if (!parent) return;
+      parent.children.splice(parent.children.indexOf(el), 1);
+      el.parentElement = null;
+    },
     addEventListener: () => {},
     setAttribute: () => {},
     closest: () => null,
@@ -79,6 +97,33 @@ function openCardMenu(ctx: any, entry: any, instance: any) {
 }
 
 describe('connector setup assistance', () => {
+  it('activates and disables WooCommerce store management from the existing card menu without reconnecting', async () => {
+    const instance = { id: 'woocommerce', created_at: '2026-11-29T00:00:00Z', woocommerce_management_enabled: false };
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const invoke = vi.fn(async (channel: string, payload: any) => ({
+      ok: channel === 'connectors.set_woocommerce_management',
+      instance: { ...instance, woocommerce_management_enabled: payload.enabled },
+    }));
+    const ctx = loadConnectorsRenderer(invoke, confirm);
+    ctx.__setInstances([instance]);
+    const entry = { id: 'woocommerce', auth_mode: 'local_api' };
+    const { pop, items } = openCardMenu(ctx, entry, instance);
+    expect(pop.innerHTML).toContain('connectors.woocommerce.management_enable');
+    items.get('toggle-woo-management').click();
+    await Promise.resolve();
+    expect(invoke).not.toHaveBeenCalled();
+    await ctx._toggleWooCommerceManagement(instance);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('connectors.set_woocommerce_management', { enabled: true, created_at: instance.created_at });
+    const enabled = { ...instance, woocommerce_management_enabled: true };
+    const enabledMenu = openCardMenu(ctx, entry, enabled);
+    expect(enabledMenu.pop.innerHTML).toContain('connectors.woocommerce.management_disable');
+    await ctx._toggleWooCommerceManagement(enabled);
+    expect(invoke).toHaveBeenLastCalledWith('connectors.set_woocommerce_management', { enabled: false, created_at: instance.created_at });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(openCardMenu(ctx, { id: 'other' }, instance).items.has('toggle-woo-management')).toBe(false);
+    expect(ctx.__alerts).toEqual([]);
+  });
+
   it('keeps private IPC errors out of catalog, verification and install logs while retaining recovery', async () => {
     const privateError = new Error('private-shop-token https://private-shop.example/orders');
     const invoke = vi.fn(async () => { throw privateError; });
@@ -559,6 +604,27 @@ function mountCategoryGrid(ctx: any) {
 }
 
 describe('connector category browsing', () => {
+  it('updates a connector after verification without replacing a neighboring action', () => {
+    const ctx = loadConnectorsRenderer();
+    const grid = mountCategoryGrid(ctx);
+    ctx.__setCatalog([
+      { id: 'github', display_name: 'GitHub' },
+      { id: 'notion', display_name: 'Notion' },
+    ]);
+    const healthy = (id: string) => ({ id, status: { kind: 'connected' } });
+    ctx.__setInstances([healthy('github'), healthy('notion')]);
+    ctx._renderConnectorsGrid();
+    const connected = grid.elements.get('connectors-grid-connected');
+    const notion = connected.children[1];
+
+    ctx.__setInstances([{ id: 'github', status: { kind: 'degraded', message: 'network' } }, healthy('notion')]);
+    ctx._renderConnectorsGrid();
+
+    expect(grid.cards('connected')).toEqual(['github', 'notion']);
+    expect(connected.children[0].innerHTML).toContain('data-act="retry-degraded"');
+    expect(connected.children[1]).toBe(notion);
+  });
+
   it('reuses painted cards for repeated navigation in All without rebuilding the list or reloading data', async () => {
     const invoke = vi.fn(async () => ({ ok: true }));
     const ctx = loadConnectorsRenderer(invoke);
@@ -835,7 +901,6 @@ describe('connector category browsing', () => {
   it('reveals an explicit connector navigation target hidden by the active category', async () => {
     const ctx = loadConnectorsRenderer();
     const grid = mountCategoryGrid(ctx);
-    ctx.document.createElement = (tag: string) => ({ ...makeElement(tag), scrollIntoView: vi.fn(), focus: vi.fn() });
     ctx.document.querySelectorAll = () => grid.elements.get('connectors-grid-available').children;
     ctx.__setCatalog([
       { id: 'github', display_name: 'GitHub', category: 'developer' },

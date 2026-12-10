@@ -36,6 +36,51 @@ function compare(raw:any,actual:any,root:any,where:string,seen=new Set<string>()
  if(typeof raw.additionalProperties==='object')compare(raw.additionalProperties,actual.additionalProperties,root,where+'.<key>',seen);
 }
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();for(const dir of directories.splice(0))fs.rmSync(dir,{recursive:true,force:true});});
+
+describe('Square browser-authorized merchant connector', () => {
+  const env = { ORKAS_SQUARE_MCP_ACCESS_TOKEN: TOKEN };
+
+  it('keeps the reviewed payment, refund and commerce actions scoped to Square’s hosted resource', async () => {
+    const outgoing: Array<Record<string, unknown>> = [];
+    const mock = vi.fn(async (url: URL | string, init?: RequestInit) => {
+      expect(String(url)).toBe('https://mcp.squareup.com/mcp');
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
+      expect(init?.redirect).toBe('error');
+      if (init?.method !== 'POST') return new Response(null, { status: 405 });
+      const request = JSON.parse(String(init.body));
+      if (request.method === 'initialize') return Response.json({ jsonrpc: '2.0', id: request.id, result: {
+        protocolVersion: request.params.protocolVersion, capabilities: { tools: {} },
+        serverInfo: { name: 'Square', version: '1' },
+      } });
+      if (!Object.hasOwn(request, 'id')) return new Response(null, { status: 202 });
+      outgoing.push(request.params);
+      const data = request.params.arguments.service === 'Payments'
+        ? { payment: { id: 'PAY-1' } } : { refund: { id: 'REFUND-1', status: 'PENDING' } };
+      return Response.json({ jsonrpc: '2.0', id: request.id, result: {
+        content: [{ type: 'text', text: JSON.stringify(data) }],
+      } });
+    });
+    vi.stubGlobal('fetch', mock);
+
+    expect(Object.keys(adapter.actionsFor(adapter.configured(env))).sort()).toEqual(Object.keys(adapter.SQUARE_ACTIONS).sort());
+    const description = await adapter.callTool('describe_action', { action: 'payments.list' }, env);
+    expect(description.input_schema.properties.query).toMatchObject({
+      additionalProperties: false, properties: { location_id: { type: 'string' }, limit: { type: 'integer' } },
+    });
+    expect(await call(env, 'payments.get', { id: 'PAY-1' })).toMatchObject({ result: { payment: { id: 'PAY-1' } } });
+    const refund = { payment_id: 'PAY-1', idempotency_key: 'refund-fixture-1', amount_money: { amount: 125, currency: 'USD' } };
+    await expect(call(env, 'refunds.create', { body: refund })).rejects.toThrow(/risk mismatch/i);
+    expect(await call(env, 'refunds.create', { body: refund }, 'execute_high_impact'))
+      .toMatchObject({ result: { refund: { id: 'REFUND-1', status: 'PENDING' } } });
+    await expect(call(env, 'make_api_request', { service: 'OAuth' })).rejects.toThrow(/unreviewed or unknown/i);
+    await expect(call(env, 'payments.list', { query: { path: '/v2/oauth/token' } })).rejects.toMatchObject({ code: 'E_BAD_INPUT' });
+    expect(outgoing).toEqual([
+      { name: 'make_api_request', arguments: { service: 'Payments', method: 'get', request: { payment_id: 'PAY-1' } } },
+      { name: 'make_api_request', arguments: { service: 'Refunds', method: 'payment', request: refund } },
+    ]);
+  });
+});
+
 describe('Square current merchant API coverage',()=>{
  it('discovers the full selected writable field trees, shares reachable definitions and excludes unpublished/app-owned contracts',()=>{
   const config={provider:'square',metadata:{environment:'live'}},actions=adapter.actionsFor(config),selected=evidence.inventory.filter((row:any)=>!row.excluded_reason),validator=new AjvJsonSchemaValidator();

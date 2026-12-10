@@ -34,7 +34,3 @@ Ask for `"generate_audio": false` unless the shot's own sound matters; some serv
 ## Judging
 
 Look at the frames that come back. Each shot gets at most 2 retries; change something specific each time. Still wrong: stop generating that shot and follow [Material fallback](../SKILL.md#material-fallback); real material is usable only when it meets the shot's purpose or an accepted alternative. A failed attempt may already have been billed; keep its request state and available outputs, and do not retry without a reason and the required authority.
-
-## Consistent characters
-
-For recurring people or places, write `cast.md` with a look line for each before checking service availability, make a key image from each line, and in every prompt that shows them pass the key image and paste the look line word for word, as in [short-film guidance](@skill/video-craft/references/short-film.md). Neither the words nor the image alone draws the same person twice.

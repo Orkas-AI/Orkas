@@ -189,6 +189,19 @@ describe('Lark user journeys against the pinned official command contract', () =
     expect(runner).toHaveBeenCalledTimes(1);
   });
 
+  it.each([['im.+messages-search', true], ['docs.+fetch', false]] as const)(
+    'preserves only scoped provider retry advice for %s', async (action, includeRetryAdvice) => {
+      const runner = fixtureRunner(undefined, () => ({ args: [], status: 4, stdout: '', stderr: JSON.stringify({
+        ok: false, error: { type: 'network', subtype: 'server_error', code: 503, retryable: true, retry_after_seconds: 3,
+          message: 'private provider diagnostic', log_id: 'private request id' },
+      }) }));
+      const error = await call('describe_action', { action }, runner).catch((error: Error) => error);
+      expect(error.code).toBe('local_cli_network_failed');
+      expect(error.provider_error).toEqual({ type: 'network', subtype: 'server_error', code: 503,
+        ...(includeRetryAdvice ? { retryable: true, retry_after_seconds: 3 } : {}) });
+      expect(JSON.stringify(error)).not.toContain('private');
+    });
+
   it.each([
     ['validation', 'invalid_argument', 'local_cli_invalid_argument'],
     ['authorization', 'missing_scope', 'connector_permission_denied'],

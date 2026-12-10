@@ -1,8 +1,8 @@
 ---
 ownerAgent: e064dca9e1bd
 name: seo-tech-audit
-description_zh: "根据 seo-crawl 证据诊断技术 SEO，输出健康分以及可索引性、canonical、元数据、标题层级、结构化数据、图片 alt、移动端、HTTPS 和 robots 问题；用于技术 SEO 审计和问题清单。"
-description_en: "Diagnose technical SEO from seo-crawl evidence and return a health score plus findings for indexability, canonicals, metadata, headings, schema, image alt, mobile, HTTPS, and robots. Use for technical SEO audits and issue lists."
+description_zh: "根据 seo-crawl 证据诊断技术 SEO，输出健康分以及可索引性、canonical、元数据、标题层级、结构化数据、图片 alt、移动端、HTTPS、跳转、hreflang 和 robots 问题；用于技术 SEO 审计和问题清单。"
+description_en: "Diagnose technical SEO from seo-crawl evidence and return a health score plus findings for indexability, canonicals, metadata, headings, schema, image alt, mobile, HTTPS, redirects, hreflang, and robots. Use for technical SEO audits and issue lists."
 ---
 
 # seo-tech-audit
@@ -57,6 +57,17 @@ JSON on stdout:
 ```
 
 Findings are sorted critical→low. Failure: `{"ok": false, "error": "..."}` (e.g. crawl JSON had no pages).
+
+## Reading findings
+
+- A finding is a fact about the fetched HTML, not about what visitors see. Before reporting text or a block as
+  visible to users (a dev or sandbox note, a hidden banner), confirm its rendered state from the stylesheet rule
+  or an `inner_browser` view. Text hidden by CSS is reported as crawler-readable only.
+- hreflang values follow Google's format: ISO 639-1 language, optional ISO 15924 script, optional ISO 3166-1
+  alpha-2 region, or x-default. `hreflang_invalid_code` names ignored values such as es-419 or en-UK; a page
+  whose own locale has no supported code gets `hreflang_unsupported_page_locale`, never advice to add that code.
+- When the site's source repository or change history is available, read it before recommending that a
+  setting be reversed; a removed value or a hidden note may be deliberate.
 
 ## Scoring
 

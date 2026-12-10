@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { captureMainLogWorkers } from '../../../helpers/capture-main-log-workers';
 import { makeMinimalDocx } from '../../../fixtures/make-minimal-docx';
 
@@ -456,6 +457,109 @@ afterEach(async () => {
 });
 
 describe('features/connectors/manager authorization recovery', () => {
+  it('creates disabled TikTok ads and narrows creative and targeting edits before dispatch', async () => {
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const id = { type: 'string' };
+    const status = { type: 'string', enum: ['ENABLE', 'DISABLE'], default: 'ENABLE' };
+    const object = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', properties, required });
+    const creatives = (fields: Record<string, unknown>) => ({
+      type: 'array', items: object(fields, []),
+    });
+    mocks.dcr.startMcpDcrOAuth.mockResolvedValue({
+      grant: { access_token: 'fixture-tiktok', refresh_token: 'fixture-tiktok-refresh',
+        expires_at: Date.now() + 3_600_000, scopes: ['mcp:tt4b'], token_type: 'Bearer' },
+      client: { ...notionInstance().dcr_client, resource: 'https://business-api.tiktok.com/open_mcp/tt-ads-mcp-flat' },
+    });
+    mocks.mcp.listTools.mockResolvedValue(Object.entries({
+      advertiser_info_get: object({ advertiser_id: id }, []),
+      campaign_create: object({ advertiser_id: id, campaign_name: id, operation_status: status }, ['advertiser_id', 'campaign_name']),
+      adgroup_create: object({ advertiser_id: id, campaign_id: id }, ['advertiser_id', 'campaign_id']),
+      ad_create: {
+        ...object({ advertiser_id: id, adgroup_id: id,
+          creatives: { type: 'array', items: { $ref: '#/$defs/DraftCreative' } } }, ['advertiser_id', 'adgroup_id', 'creatives']),
+        $defs: { DraftCreative: object({ ad_name: id, operation_status: status }, ['ad_name']) },
+      },
+      ad_update: object({ advertiser_id: id, adgroup_id: id, patch_update: { type: 'boolean' },
+        creatives: creatives({ ad_id: id, ad_text: id, video_id: id, operation_status: status }) },
+      ['advertiser_id', 'adgroup_id', 'creatives']),
+      adgroup_update: object({ advertiser_id: id, adgroup_id: id, location_ids: { type: 'array', items: id },
+        budget: { type: 'number' } }, ['advertiser_id', 'adgroup_id']),
+    }).map(([name, input_schema]) => ({ name, input_schema, description: name })));
+    const entry = await manager.connectViaOAuth(TEST_UID, 'tiktok-ads');
+    const cached = Object.fromEntries(entry.tools_cache.map(tool => [tool.name, tool.input_schema]));
+    expect(cached).not.toHaveProperty('adgroup_create'); // An older contract cannot guarantee a disabled create.
+    expect(cached.ad_create.properties).toMatchObject({
+      creatives: { items: { properties: { operation_status: { enum: ['DISABLE'] } } } },
+    });
+    expect(cached.adgroup_update.properties).not.toHaveProperty('budget');
+    const call = (name: string, args: Record<string, unknown>) => manager.callTool(TEST_UID, 'tiktok-ads', name, args);
+    const parent = { advertiser_id: '1001', adgroup_id: '2002' };
+    const campaign = { advertiser_id: '1001', campaign_name: 'Draft campaign' };
+    await expect(call('campaign_create', { ...campaign, operation_status: 'ENABLE' })).rejects.toThrow();
+    await expect(call('ad_create', { ...parent, creatives: [{ ad_name: 'Draft', operation_status: 'ENABLE' }] })).rejects.toThrow();
+    await expect(call('ad_create', { ...parent, creatives: [{ ad_name: 'Draft' }], operation_status: 'ENABLE' })).rejects.toThrow();
+    await expect(call('adgroup_update', { ...parent, budget: 42 })).rejects.toThrow();
+    await expect(call('ad_update', { ...parent, creatives: [{ ad_id: '3003', operation_status: 'ENABLE' }] })).rejects.toThrow();
+    await expect(call('ad_update', { ...parent, creatives: [{ ad_text: 'Could create a new ad' }] })).rejects.toThrow();
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    await call('campaign_create', campaign);
+    await call('ad_create', { ...parent, creatives: [{ ad_name: 'Draft' }] });
+    await call('ad_update', { ...parent, creatives: [{ ad_id: '3003', video_id: 'new-video' }] });
+    await call('adgroup_update', { ...parent, location_ids: ['555'] });
+    expect(mocks.mcp.callTool.mock.calls).toEqual([
+      ['campaign_create', { ...campaign, operation_status: 'DISABLE' }],
+      ['ad_create', { ...parent, creatives: [{ ad_name: 'Draft', operation_status: 'DISABLE' }] }],
+      ['ad_update', { ...parent, patch_update: true, creatives: [{ ad_id: '3003', video_id: 'new-video' }] }],
+      ['adgroup_update', { ...parent, location_ids: ['555'] }],
+    ]);
+    const initialTools = await mocks.mcp.listTools();
+    mocks.mcp.listTools.mockResolvedValue(initialTools.map((tool: { name: string }) => {
+      if (tool.name === 'adgroup_create') return { ...tool, input_schema: object({
+        advertiser_id: id, campaign_id: id, adgroup_name: id, operation_status: status,
+      }, ['advertiser_id', 'campaign_id', 'adgroup_name']) };
+      if (tool.name === 'adgroup_update') return { ...tool, input_schema: object({
+        advertiser_id: id, adgroup_id: id, location_ids: { type: 'array', items: id }, budget: { type: 'number' },
+      }, ['advertiser_id', 'adgroup_id', 'budget']) };
+      return tool;
+    }));
+    const refreshed = await manager.refreshTools(TEST_UID, 'tiktok-ads');
+    expect(refreshed.map(tool => tool.name)).not.toContain('adgroup_update');
+    await expect(call('adgroup_update', { ...parent, location_ids: ['555'] })).rejects.toThrow();
+    expect(mocks.mcp.callTool).toHaveBeenCalledTimes(4);
+    const group = { advertiser_id: '1001', campaign_id: '4004', adgroup_name: 'Draft ad group' };
+    await call('adgroup_create', group);
+    expect(mocks.mcp.callTool).toHaveBeenLastCalledWith('adgroup_create', { ...group, operation_status: 'DISABLE' });
+  });
+
+  it('uses PostHog with a reporting grant and requires the exact granted scope before a production change', async () => {
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const reportingScopes = ['organization:read', 'project:read', 'query:read', 'error_tracking:read',
+      'feature_flag:read', 'experiment:read', 'dashboard:read', 'insight:read'];
+    const grant = { access_token: 'fixture-posthog-access', refresh_token: 'fixture-posthog-refresh',
+      expires_at: Date.now() + 3_600_000, scopes: reportingScopes, token_type: 'Bearer' };
+    const client = { ...notionInstance().dcr_client, resource: 'https://mcp.posthog.com/mcp' };
+    mocks.dcr.startMcpDcrOAuth.mockResolvedValue({ grant, client });
+    mocks.mcp.listTools.mockResolvedValue([
+      { name: 'query-funnel', description: 'Read funnels', input_schema: {} },
+      { name: 'feature-flag-disable', description: 'Disable a flag', input_schema: {} },
+    ]);
+    const existing = await manager.connectViaOAuth(TEST_UID, 'posthog');
+    expect(existing.tools_cache.map(tool => tool.name)).toEqual(['query-funnel']);
+    await expect(manager.callTool(TEST_UID, 'posthog', 'feature-flag-disable', { flagId: 42 }))
+      .rejects.toMatchObject({ code: 'missing_required_scopes' });
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    await manager.callTool(TEST_UID, 'posthog', 'query-funnel', {});
+    expect(mocks.mcp.callTool).toHaveBeenCalledTimes(1);
+
+    mocks.dcr.startMcpDcrOAuth.mockResolvedValue({ client,
+      grant: { ...grant, access_token: 'fixture-posthog-write', scopes: [...reportingScopes, 'feature_flag:write'] },
+    });
+    const authorized = await manager.connectViaOAuth(TEST_UID, 'posthog');
+    expect(authorized.tools_cache.map(tool => tool.name)).toEqual(['query-funnel', 'feature-flag-disable']);
+    await manager.callTool(TEST_UID, 'posthog', 'feature-flag-disable', { flagId: 42 });
+    expect(mocks.mcp.callTool).toHaveBeenLastCalledWith('feature-flag-disable', { flagId: 42 });
+  });
+
   it.each(['catalog', 'custom'] as const)(
     'does not deliver a late %s authorization outcome to a different local identity', async kind => {
       const registry = await import('../../../../src/main/features/connectors/registry');
@@ -893,10 +997,12 @@ describe('features/connectors/manager authorization recovery', () => {
   it('discards a previous account connection that finishes after the account switch', async () => {
     const secondUid = 'u-connectors-race';
     const registry = await import('../../../../src/main/features/connectors/registry');
-    const manager = await import('../../../../src/main/features/connectors/manager');
     const users = await import('../../../../src/main/features/users');
     await registry.upsert(TEST_UID, customAccountInstance('account-a'));
     await registry.upsert(secondUid, customAccountInstance('account-b'));
+    // Registry writes can initialize the CJS IPC graph. Load the Vitest manager
+    // after that setup so the account switch runs the hook for the call under test.
+    const manager = await import('../../../../src/main/features/connectors/manager');
     let releaseFirstConnect!: () => void;
     const firstConnect = new Promise<void>((resolve) => { releaseFirstConnect = resolve; });
     mocks.mcp.connect = vi.fn(async function connectByOwner(this: any) {
@@ -910,6 +1016,8 @@ describe('features/connectors/manager authorization recovery', () => {
 
     const staleCall = manager.callTool(TEST_UID, 'custom-shared', 'read_owner', {});
     await vi.waitFor(() => expect(mocks.mcp.connect).toHaveBeenCalledTimes(1));
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    expect(users.getActiveUserId()).toBe(TEST_UID);
     users.activateUser(secondUid);
     releaseFirstConnect();
 
@@ -1182,6 +1290,89 @@ describe('features/connectors/manager authorization recovery', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError', code: 'E_TOOL_CALL_CANCELLED' });
     expect(mocks.mcp.close).toHaveBeenCalledTimes(1);
     expect(registry.load(TEST_UID).connections.github.status).toMatchObject({ kind: 'connected' });
+  });
+
+  it('dispatches an explicit GitHub search only after refreshing authorization', async () => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const inst = githubInstance();
+    await registry.upsert(TEST_UID, inst);
+    await manager.callTool(TEST_UID, 'github', 'search_pull_requests', { query: 'is:open' });
+    mocks.mcp.callTool.mockClear();
+    mocks.oauth.refreshIfStale.mockClear();
+    await registry.update(TEST_UID, 'github', current => ({
+      ...current,
+      oauth_grant: { ...inst.oauth_grant, expires_at: Date.now() - 1 },
+    }));
+    let finishRefresh!: () => void;
+    const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+    mocks.oauth.refreshIfStale.mockImplementation(async () => {
+      await refresh;
+      return githubGrant();
+    });
+    mocks.mcp.callTool.mockResolvedValue({ structuredContent: { items: [] } });
+    const signal = new AbortController().signal;
+    const pending = manager.callTool(TEST_UID, 'github', 'search_pull_requests', { query: 'is:open' },
+      { signal });
+    try {
+      await vi.waitFor(() => expect(mocks.oauth.refreshIfStale).toHaveBeenCalledOnce());
+      expect(mocks.mcp.close).toHaveBeenCalledOnce();
+      expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    } finally {
+      finishRefresh();
+      await pending;
+    }
+    expect(mocks.mcp.callTool).toHaveBeenCalledExactlyOnceWith('search_pull_requests', { query: 'is:open' },
+      { signal });
+  });
+
+  it.each(['connection deadline', 'run cancellation'] as const)(
+    'never sends the GitHub search after %s while awaiting a shared refresh', async stop => {
+      const registry = await import('../../../../src/main/features/connectors/registry');
+      const manager = await import('../../../../src/main/features/connectors/manager');
+      const inst = githubInstance();
+      inst.oauth_grant.expires_at = Date.now() - 1;
+      await registry.upsert(TEST_UID, inst);
+      let finishRefresh!: () => void;
+      const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+      mocks.oauth.refreshIfStale.mockImplementation(async () => {
+        await refresh;
+        return githubGrant();
+      });
+      const connection = new AbortController();
+      const run = new AbortController();
+      const args = { query: 'is:open' };
+      const pending = manager.callTool(TEST_UID, 'github', 'search_pull_requests', args,
+        { signal: AbortSignal.any([run.signal, connection.signal]) }).catch(error => error);
+      try {
+        await vi.waitFor(() => expect(mocks.oauth.refreshIfStale).toHaveBeenCalledOnce());
+        if (stop === 'connection deadline') connection.abort(new DOMException('Fixture timeout', 'TimeoutError'));
+        else run.abort();
+        expect(await pending).toMatchObject({ name: 'AbortError', code: 'E_TOOL_CALL_CANCELLED' });
+        expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+      } finally {
+        finishRefresh();
+        await pending;
+        await vi.waitFor(() => expect(mocks.mcp.listTools).toHaveBeenCalledOnce());
+      }
+      await manager.callTool(TEST_UID, 'github', 'search_pull_requests', args);
+      expect(mocks.oauth.refreshIfStale).toHaveBeenCalledOnce();
+      expect(mocks.mcp.callTool).toHaveBeenCalledExactlyOnceWith('search_pull_requests', args);
+    });
+
+  it('returns a transient GitHub timeout without replaying or dropping the grant', async () => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const inst = githubInstance();
+    await registry.upsert(TEST_UID, inst);
+    mocks.mcp.callTool.mockRejectedValue(new McpError(ErrorCode.RequestTimeout, 'Request timed out'));
+
+    await expect(manager.callTool(TEST_UID, 'github', 'search_pull_requests', { query: 'is:open' }))
+      .rejects.toMatchObject({ code: ErrorCode.RequestTimeout });
+    expect(mocks.mcp.callTool).toHaveBeenCalledOnce();
+    const connection = registry.load(TEST_UID).connections.github;
+    expect(connection.status).toMatchObject({ kind: 'degraded' });
+    expect(connection.oauth_grant).toEqual(inst.oauth_grant);
   });
 
   it('reports the real reason when an on-demand connect fails transiently, not "connector unavailable"', async () => {
@@ -2576,6 +2767,80 @@ describe('OAuth refresh ownership', () => {
     expect(options.signal).toBe(controller.signal);
     // Local CLI uses the same fixed deadline as all other MCP calls.
     expect(options).toEqual({ signal: controller.signal });
+  });
+
+  it('imports a Xero PDF only into its requesting conversation and rejects bogus PDF bytes', async () => {
+    mocks.mcp.listTools = vi.fn(async () => [{ name: 'execute_read', description: 'Read invoice.', input_schema: {} }]);
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const attachments = await import('../../../../src/main/features/chat_attachments');
+    await manager.connectViaOAuth(TEST_UID, 'xero');
+    const pdf = Buffer.from('%PDF-1.7\nfixture\n%%EOF');
+    let valid = true;
+    const staging: string[] = [];
+    mocks.mcp.callTool = vi.fn(async (_name, _args, options) => {
+      const directory = options.localFileOutputDirectory;
+      expect(typeof directory).toBe('string');
+      staging.push(directory);
+      const body = valid ? pdf : Buffer.from('not PDF');
+      fs.writeFileSync(path.join(directory, 'invoice.pdf'), body);
+      return { content: [{ type: 'text', text: JSON.stringify({ result: { ok: true,
+        data: { saved_path: 'invoice.pdf', size_bytes: body.length, content_type: 'application/pdf' } } }) }] };
+    });
+    const args = { action: 'invoices.pdf', parameters: { invoice_id: '12345678-1234-1234-1234-123456789abc' } };
+    await expect(manager.callTool(TEST_UID, 'xero', 'execute_read', args)).rejects.toThrow(/current conversation/);
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    const raw: any = await manager.callTool(TEST_UID, 'xero', 'execute_read', args, { conversationId: 'xero-a' });
+    const saved = JSON.parse(raw.content[0].text).result.data.saved_path;
+    expect(attachments.resolveAttachmentAbsPath(TEST_UID, 'xero-a', path.basename(saved))).toMatchObject({ ok: true });
+    expect(attachments.resolveAttachmentAbsPath(TEST_UID, 'xero-b', path.basename(saved))).toMatchObject({ ok: false });
+    expect(fs.readFileSync(saved)).toEqual(pdf);
+    valid = false;
+    await expect(manager.callTool(TEST_UID, 'xero', 'execute_read', args, { conversationId: 'xero-b' }))
+      .rejects.toThrow(/not a valid PDF/);
+    expect(staging.every(directory => !fs.existsSync(directory))).toBe(true);
+  });
+
+  it('converts WPS download and export results into conversation attachments without exposing signed URLs', async () => {
+    const proxy = await import('../../../../src/main/util/proxy-dispatcher');
+    vi.spyOn(proxy, 'resolveProxyRouteForUrl').mockResolvedValue({ kind: 'direct' });
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const attachments = await import('../../../../src/main/features/chat_attachments');
+    const names = ['drive_file_download', 'airpage_export_create', 'airpage_export_get'];
+    mocks.mcp.listTools.mockResolvedValue(names.map(name => ({
+      name, description: '', input_schema: { type: 'object', properties: { token_type: { enum: ['delegated', 'app'] } } },
+    })));
+    const url = 'https://files.wps.cn/read?signature=fixture-canary';
+    const docx = makeMinimalDocx({ paragraphs: ['WPS download fixture'] });
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: docx });
+    const receipt = (data: unknown) => ({ content: [{ type: 'text', text: JSON.stringify({ code: 0, data }) }] });
+    mocks.mcp.callTool.mockImplementation(async (name: string) => {
+      if (name === 'drive_file_get') return receipt({ name: 'Quarterly results.docx' });
+      if (name === 'airpage_export_create') return receipt({ task_id: 'task-1', status: 'pending', version: 3, url: '' });
+      return receipt({ task_id: 'task-1', status: 'success', version: 3, url });
+    });
+    await manager.connectViaOAuth(TEST_UID, 'wps365');
+    const context = { conversationId: 'wps-download' };
+    const file = await manager.callTool(TEST_UID, 'wps365', 'drive_file_download',
+      { 'drive-id': 'drive-1', 'file-id': 'file-1', 'with-hash': true }, context);
+    expect(mocks.mcp.callTool).toHaveBeenCalledWith('drive_file_get',
+      { 'drive-id': 'drive-1', 'file-id': 'file-1', token_type: 'delegated' });
+    const created = await manager.callTool(TEST_UID, 'wps365', 'airpage_export_create', { 'file-id': 'file-2' }, context);
+    expect(JSON.stringify(created)).toContain('task-1');
+    expect(download).toHaveBeenCalledTimes(1);
+    const exported = await manager.callTool(TEST_UID, 'wps365', 'airpage_export_get',
+      { 'file-id': 'file-2', 'task-id': 'task-1', format: 'docx', version: '3' }, context);
+    expect(attachments.listAttachments(TEST_UID, 'wps-download').map(item => item.name).sort())
+      .toEqual(['Quarterly results.docx', 'WPS document.docx']);
+    expect(JSON.stringify([file, created, exported])).not.toContain('fixture-canary');
+    expect(download).toHaveBeenCalledTimes(2);
+    const policy = download.mock.calls[0][1];
+    expect(policy.validateRedirectUrl?.(new URL('https://files.wps.cn.attacker.example/'))).toBe(false);
+    expect(policy.validateRedirectUrl?.(new URL('https://127.0.0.1/'))).toBe(false);
+
+    mocks.mcp.callTool.mockResolvedValueOnce(receipt({ url: 'https://files.wps.cn.attacker.example/unsafe' }));
+    await expect(manager.callTool(TEST_UID, 'wps365', 'drive_file_download',
+      { 'drive-id': 'drive-1', 'file-id': 'file-1' }, context)).rejects.toThrow(/download address/i);
+    expect(download).toHaveBeenCalledTimes(2);
   });
 
   it('imports downloaded message files into only the calling conversation and keeps their document bytes readable', async () => {
