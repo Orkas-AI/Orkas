@@ -1042,20 +1042,31 @@ describe('search › searchChats', () => {
     expect(hits[0]).not.toHaveProperty('project_id');
   });
 
-  it('preserves healthy search with partial coverage when an orphan ownership catalog is unreadable', async () => {
+  it.each([false, true])('recovers from an unreadable orphan ownership catalog (preview=%s)', async preview => {
     writeChat(TEST_UID, 'healthy', [{ role: 'user', content: 'catalogrecovery', time: 't' }]);
+    writeChat(TEST_UID, 'legacy', [{ role: 'user', content: 'catalogrecovery', time: 't' }]);
     const s = await loadSearch();
     const ix = await import('../../../../src/main/features/search/indexer');
     await ix.reconcileChatsIndex(TEST_UID);
     const broken = path.join(tmpDir, TEST_UID, 'cloud', 'projects', 'missing-project', 'chats');
     fs.mkdirSync(broken, { recursive: true });
-    fs.writeFileSync(path.join(broken, '_index.json'), '{');
+    const index = path.join(broken, '_index.json');
+    const legacyTranscript = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'legacy.jsonl');
+    const original = fs.readFileSync(legacyTranscript);
+    fs.writeFileSync(index, '{');
     (await import('../../../../src/main/features/conversation_deletions')).invalidateTaskDeletions(TEST_UID);
     s.invalidateChatDisplayCatalog(TEST_UID);
-    const page = await s.searchChatsWithStatus(TEST_UID, 'catalogrecovery');
-    expect(page.results.map(row => row.cid)).toEqual(['healthy']);
+    const search = () => s.searchChatsWithStatus(TEST_UID, 'catalogrecovery', { includeSnippets: !preview });
+    const page = await search();
+    expect(page.results.map(row => row.cid)).toContain('healthy');
     expect(page.indexComplete).toBe(false);
     expect(searchDiagnosticLog.warn).toHaveBeenCalledWith('chat ownership catalog unavailable; coverage incomplete');
+
+    fs.writeFileSync(index, JSON.stringify([{ conversation_id: 'legacy', project_id: 'missing-project', kind: 'normal' }]));
+    const recovered = await search();
+    expect(recovered.results.map(row => row.cid)).toEqual(['healthy']);
+    expect(recovered.indexComplete).toBe(true);
+    expect(fs.readFileSync(legacyTranscript)).toEqual(original);
   });
 
   it.each([false, true])('handles snippet failure without reviving a source removed during the read (remove=%s)', async (remove) => {

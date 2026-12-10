@@ -71,6 +71,7 @@ describe('Main task-terminal UI delivery', () => {
     expect(registration).not.toBe('');
     const context = vm.createContext({
       createRendererChannel,
+      registerUserSwitchHook: () => {},
       users: { hasActiveUser: () => !!activeUser, getActiveUserId: () => activeUser },
       ipc: { broadcastToRenderer: (channel: string, payload: unknown) => { delivered.push({ channel, payload }); return true; } },
       conversationFiling: { onConversationFilingFailed: (cb: typeof notify) => { notify = cb; } },
@@ -104,6 +105,7 @@ describe('Main task-terminal UI delivery', () => {
     const win = Object.assign(new EventEmitter(), { webContents });
     const context = vm.createContext({
       createRendererChannel,
+      registerUserSwitchHook: () => {},
       // Preloading is scheduled independently of terminal delivery. Keep its
       // callback deferred, as the real scheduler does until the app is ready.
       scheduleChatApiPreload: () => {},
@@ -163,14 +165,22 @@ describe('Main task-terminal UI delivery', () => {
   });
 });
 
-it('keeps app terminals out of ordinary task UI while delivering ordinary and automation results', () => {
+it('keeps app terminals out of ordinary task UI while delivering ordinary and automation results', async () => {
     const delivered: unknown[] = [];
+    const updates: string[] = [];
     const context = vm.createContext({
       paths: { appConversationOwner },
+      require: (module: string) => {
+        expect(module).toBe('./features/project_updates');
+        return { recordUpdateTerminal: async (event: { kind: string }) => event.kind === 'task' };
+      },
+      projectUpdatesChanged: { emit: (_payload: unknown, owner: string) => updates.push(owner) },
+      log: { warn: (message: string) => { throw new Error(message); } },
+      logErrorSummary: (error: unknown) => String(error),
       taskTerminalUi: { emit: (payload: unknown, owner: string) => delivered.push({ payload, owner }) },
     });
     vm.runInContext(ts.transpileModule(functionSource('emitTaskTerminalToRenderer'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
     }).outputText, context);
     for (const mode of ['once', 'retain']) {
       for (const status of ['completed', 'failed', 'stopped', 'waiting_input']) {
@@ -183,6 +193,8 @@ it('keeps app terminals out of ordinary task UI while delivering ordinary and au
       context.event = { user_id: 'owner-a', conversation_id: 'ordinary-task', status: 'completed', kind };
       vm.runInContext('emitTaskTerminalToRenderer(event)', context);
     }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(updates).toEqual(['owner-a']);
     expect(delivered).toEqual(['task', 'automation'].map(kind => ({
       owner: 'owner-a', payload: { type: 'terminal', conversation_id: 'ordinary-task', status: 'completed', kind },
     })));

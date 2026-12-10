@@ -1,3 +1,4 @@
+import { PROVIDER_TOOL_STOP_CONFLICT } from '../shared/errors.js';
 import { responsesRejectedInput, type ResponsesRejectedInput } from './responses-status-diagnostics.js';
 import { toolArgumentsFailure, type ToolArgumentsFailure } from './tool-input-diagnostics.js';
 import { providerErrorFacts } from '../shared/provider-error-facts.js';
@@ -53,6 +54,7 @@ const STREAM_EVENTS = new Set(['start', 'text_start', 'text_delta', 'text_end',
 const requestSequences = new WeakMap<(failure: ProviderRequestFailure) => void, number>();
 
 const DIAGNOSTIC_CODES = new Set([
+  PROVIDER_TOOL_STOP_CONFLICT,
   'EPERM', 'EACCES',
   'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
   'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT',

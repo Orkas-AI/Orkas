@@ -15,6 +15,14 @@ A pending Bash approval stays visible on its task row. Moving Orkas to the
 background sends one native reminder. Answering or cancelling the request
 clears the pending attention.
 
+The System notifications setting also controls new Activity events. Background
+alerts cover blocked tasks, to-do creation and status changes, shared task
+mentions and membership changes, and newly published connector cards. The
+alert identifies the event without exposing a private title or message.
+Selecting it restores the current Orkas window for the same account.
+Cloud Sync and shared task bootstrap establish a quiet initial
+baseline. Later syncs and connector checks alert once per new version.
+
 New shared-project to-dos assigned to the active account also use this native
 attention layer, with distinct To-do copy and grouping. A first complete pull
 establishes a device-local baseline. Later complete pulls notify only about
@@ -52,8 +60,19 @@ and confirm the badge clears.
 | Recover from blocked system presentation | App preference enabled; permission denied or badge-only; settings route available or unavailable | Warning appears only while blocked, the button appears only when actionable, and focus return refreshes status | The app claims delivery is enabled without a recovery path | Renderer permission-state harness plus platform manual matrix | Real OS presentation state is platform-owned and cannot be fully simulated portably |
 | Notice a finished background task | Completed, failed, waiting for input, or cancelled; app focused or backgrounded | Supported background terminal states create one generic native notification; focused/cancelled states do not | Missing notification hides completed work; a false notification distracts the user | Main feature tests observe the native-notification adapter and prohibited calls | Actual banners require platform manual verification |
 | Find a Bash approval after leaving the app | The permission dialog opened in the foreground and the account changes, the task is cancelled, the user responds, or Orkas moves to the background | The task row shows awaiting confirmation until resolved. A still-pending request gets one background reminder, and a stale reminder cannot open a resolved request | An unresolved foreground prompt used to disappear from the system notification path on app blur | Main adapter and Bash lifecycle tests assert native show, close and click. Electron dialog regression checks the task row in English and Chinese | Native OS banner presentation remains platform-specific |
+| Avoid duplicate action and terminal notifications | A gate is delivered, then its run settles while Orkas remains backgrounded; another run of the same conversation fails | A nearby terminal is coalesced with an OS-confirmed action notification for the same run. Another run, an unbound gate, an expired match, or a rejected action notification leaves terminal delivery available | Duplicate notifications hide the important signal, and coalescing across runs hides a later failure | Main controls intervention, terminal, and OS acknowledgement order; the bus test compares the run identity from both signals | Some non-blocking confirmation tools settle immediately after delivering the action |
+| Keep a delivered alert actionable during a grouped update | A newer event arrives while an older alert is present. OS acceptance, rejection, timeout, foreground return and account switch can arrive in different orders | The previous alert keeps its target until the OS accepts its replacement. A rejected or timed-out attempt rolls back its own badge increment; late callbacks cannot reactivate a cleared alert | A lost or stale alert prevents the user from opening the right task | Main delivery cases and Electron navigation with injected native acknowledgements/presentation failure | Native OS banner presentation remains platform-specific |
 
 ## Automated coverage
+
+- `test/e2e/task_notifications_e2e_navigation.spec.ts` exercises a real
+  background to-do write, captured native notification, and click restoring
+  the open task.
+- `test/main/features/project_updates.test.ts`,
+  `test/main/features/shared_projects/conversations.test.ts` and
+  `test/main/features/sync/engine-contexts-reconcile.test.ts` check that new
+  committed results can notify and that bootstrap, retries, unchanged state
+  and rejected connector results stay quiet.
 
 - `test/main/features/shared-project-task-sync.test.ts` and
   `test/main/features/shared-project-todo-notifications.test.ts`: initial
@@ -95,7 +114,7 @@ and confirm the badge clears.
 
 ## Manual matrix
 
-1. Open Settings → General → Task notifications.
+1. Open Settings → General → System notifications.
    - A new user sees the checkbox enabled.
    - Turning it off suppresses completed, failed, and waiting-for-input system
      notifications without changing task execution or in-app results.
@@ -139,6 +158,17 @@ file has an accepted whole-file adaptation. Region drift or a missing/ambiguous
 anchor must fail closed, repair from the commercial source, and select the
 owning focused tests above.
 
+The native outlet previously subscribed only to bus terminal events. A
+sensitive permission dialog could therefore block an otherwise live task for
+minutes while the user was in another app without producing the promised
+action-needed notification. Delivered renderer action surfaces now publish a
+content-free intervention signal at the IPC delivery boundary; the existing
+notification feature applies the same foreground/account/preference policy as
+terminal events. Malformed, cancelled, or undelivered prompts do not signal,
+and repeated interactive CLI waiting frames are coalesced per session.
+When an action gate and a terminal belong to the same run, the outlet coalesces
+them within a short window once the OS confirms the action notification. A new
+run in the same conversation remains eligible immediately.
 This regression matrix is itself an explicitly inventoried test support file.
 That exact declaration overrides the source repository's broad private-docs
 filter; unrelated commercial process and design documents remain excluded.

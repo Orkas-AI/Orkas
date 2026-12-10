@@ -111,6 +111,8 @@ async function _fetchWorkspaceInfo(target) {
   const hint = _wsScopeHintFor(target);
   try {
     const result = await window.orkas.invoke('workspace.getInfo', hint);
+    const currentScope = _wsScopeHintFor(target);
+    if (hint.cid !== currentScope.cid || hint.projectId !== currentScope.projectId) return;
     if (result && result.ok) {
       _wsInfoByTarget[target] = {
         currentPath: result.currentPath || '',

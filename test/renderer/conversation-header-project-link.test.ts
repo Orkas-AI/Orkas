@@ -36,7 +36,7 @@ function makeHeaderDom() {
   const els: Record<string, FakeEl> = {
     'chat-header-title': { textContent: '', hidden: false },
     'chat-header-title-input': { value: '', hidden: true },
-    'chat-header-meta': { innerHTML: '' },
+    'chat-header-meta': { innerHTML: '', querySelector: () => null },
     'chat-header-menu-btn': { title: '', setAttribute() {} },
   };
   return {
@@ -59,17 +59,22 @@ function renderHeaderMeta(opts: {
   projectName: string;
 }): string {
   const dom = makeHeaderDom();
+  const project = opts.projectName ? {
+    project_id: 'p1',
+    name: opts.projectName,
+  } : null;
   const globals = {
     document: dom.document,
     currentCid: 'c1',
     conversations: opts.conv ? [opts.conv] : [],
     _conversationHeaderRenameCid: '',
     t: (key: string) => key,
-    _projectsCache: opts.projectName ? [{ project_id: 'p1', name: opts.projectName }] : [],
+    _projectsCache: project ? [project] : [],
     _groupMembersCache: new Map(),
     _agentsCache: [],
     _commanderAvatar: () => ({ icon: '', color: '' }),
     renderAvatarHtml: () => '',
+    _conversationProjectPages: new Map(),
   };
   const context = vm.createContext(globals);
   vm.runInContext(iconsSource, context);
@@ -81,7 +86,7 @@ function renderHeaderMeta(opts: {
 }
 
 describe('conversation header › project name link', () => {
-  it('uses the local project folder icon next to the name', () => {
+  it('identifies the project with the same folder icon as the sidebar', () => {
     const html = renderHeaderMeta({
       conv: { conversation_id: 'c1', title: 'T', project_id: 'p1' },
       projectName: 'Iterate Orkas',
@@ -118,14 +123,14 @@ describe('conversation header › project name link', () => {
       projectName: 'Iterate Orkas',
     });
     expect(orphan).not.toContain('data-header-project-id');
-    expect(orphan).not.toContain('chat-header-meta-project-icon');
+    expect(orphan).not.toContain('<svg');
     // A just-deleted project resolves to no name: nothing to navigate to.
     const deleted = renderHeaderMeta({
       conv: { conversation_id: 'c1', title: 'T', project_id: 'p1' },
       projectName: '',
     });
     expect(deleted).not.toContain('data-header-project-id');
-    expect(deleted).not.toContain('chat-header-meta-project-icon');
+    expect(deleted).not.toContain('<svg');
   });
 });
 

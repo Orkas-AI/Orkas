@@ -153,6 +153,74 @@ describe("runner error metadata", () => {
 });
 
 describe("model history continuity", () => {
+  it("prices small and large images before request preparation using the chosen model", async () => {
+    const requests: CompletionParams[] = [];
+    const results: CompletionResult[] = [1024, 4096, 0].map(() => ({
+      model: "mock-model", stopReason: "end_turn", content: [{ type: "text", text: "Done" }],
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    }));
+    const provider = createMockProvider(results, request => requests.push(request));
+    const budget = { key: "vision", model: "mock-model", contextWindow: 128_000,
+      maxOutputTokens: 8_192, imagePolicy: "openai-auto-original" as const };
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => ({ ...provider, contextBudget: () => budget }));
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" }, evolution: { enabled: false } });
+    for (const side of [1024, 4096, 0]) {
+      const session = new Session();
+      const content: MessageContent[] = [{ type: "text", text: "Inspect the supplied material." }];
+      const header = Buffer.from("89504e470d0a1a0a0000000d4948445200000000000000000806000000", "hex");
+      header.writeUInt32BE(side, 16);
+      header.writeUInt32BE(side, 20);
+      content.push({ type: "image", mediaType: "image/png", data: header.toString("base64") });
+      session.beginUserTurn(content);
+      const runner = new AgentRunner({ session, config, providers: registry, tools: [] });
+      expect((await runner.run({ message: "Inspect the supplied material.", resumeActiveTurn: true })).text).toBe("Done");
+    }
+    const prices = requests.map(req => req.requestTokenEstimate!.tokens);
+    // Unreadable dimensions keep the 1,600-token allowance and the same
+    // image-bearing message framing as the two known dimensions.
+    expect(prices.slice(0, 2).map(tokens => tokens - prices[2])).toEqual([1229 - 1600, 19661 - 1600]);
+    expect(requests.map(req => req.requestMetadata?.contextBudgetDiagnostics?.emergency_before_tokens)).toEqual(prices);
+  });
+
+  it.each([false, true])("prices a new tool image against the current model's usage budget (candidate changed: %s)", async changed => {
+    const largeImage = { mediaType: "image/png", data: Buffer.from(
+      "89504e470d0a1a0a0000000d4948445200001000000010000806000000", "hex",
+    ).toString("base64") };
+    const requests: CompletionParams[] = [];
+    const usage = { inputTokens: 15_000, outputTokens: 100, totalTokens: 15_100 };
+    const mock = createMockProvider([
+      { model: "mock-model", stopReason: "tool_use", usage,
+        content: [{ type: "tool_use", id: "scan", name: "scan", input: {} }] },
+      { model: "mock-model", stopReason: "end_turn", usage, content: [{ type: "text", text: "Reviewed" }] },
+    ], request => requests.push(request));
+    const first = { key: "vision", model: "mock-model", contextWindow: 128_000,
+      maxOutputTokens: 8_192, imagePolicy: "openai-auto-original" as const };
+    const fallback = { key: "other", model: "mock-model", contextWindow: 128_000, maxOutputTokens: 8_192 };
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => ({
+      ...mock,
+      contextBudget: phase => changed && phase !== "served" && requests.length ? fallback : first,
+    }));
+    let scans = 0;
+    const scan = defineTool({ name: "scan", description: "Scan the document", inputSchema: { type: "object" },
+      async execute() { scans++; return { content: "Page scanned", images: [largeImage] }; } });
+    const runner = new AgentRunner({ providers: registry, tools: [scan],
+      config: createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" }, evolution: { enabled: false } }) });
+    expect((await runner.run({ message: "Read the scanned page." })).text).toBe("Reviewed");
+    expect(scans).toBe(1);
+    expect(requests[1].messages.flatMap(message => message.content)
+      .flatMap(block => block.type === "tool_result" ? block.images ?? [] : [])).toMatchObject([largeImage]);
+    const estimate = requests[1].requestTokenEstimate!;
+    if (changed) {
+      expect(estimate.source).toBe("estimated");
+      expect(estimate.tokens).toBeLessThan(10_000);
+    } else {
+      expect(estimate.source).toBe("anchored");
+      expect(estimate.tokens).toBeGreaterThan(34_000);
+    }
+  });
+
   it("carries real context-budget observations as metadata without adding them to model input", async () => {
     const requests: CompletionParams[] = [];
     const registry = new ProviderRegistry();
@@ -2236,6 +2304,102 @@ describe("AgentRunner", () => {
     expect(result.meta.usage.cacheReadTokens).toBe(300);
     expect(result.meta.usage.cacheWriteTokens).toBe(50);
     expect(result.meta.usage.totalTokens).toBe(73);
+  });
+
+  it.each([true, false])("uses current tool exposure for run_program recovery guidance (active=%s)", async (active) => {
+    const requests: CompletionParams[] = [];
+    const provider = createMockProvider([
+      {
+        content: [{ type: "tool_use", id: "program", name: "run_program", input: {
+          code: "await tools.inner_browser({ action: 'observe' });",
+        } }],
+        stopReason: "tool_use",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+      {
+        content: active
+          ? [{ type: "tool_use", id: "direct", name: "inner_browser", input: { action: "observe" } }]
+          : [{ type: "text", text: "Browser unavailable." }],
+        stopReason: active ? "tool_use" : "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+      {
+        content: [{ type: "text", text: "Observed." }],
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+    ], (request) => requests.push(request));
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => provider);
+    const execute = vi.fn(async () => ({ content: "Observed browser." }));
+    const runner = new AgentRunner({
+      config: createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } }),
+      providers: registry,
+      tools: [defineTool({
+        name: "inner_browser",
+        description: "Observe the browser.",
+        inputSchema: { type: "object" },
+        execute,
+      })],
+      isToolActive: (name) => name !== "inner_browser" || active,
+      programmaticToolPolicy: { isEligible: () => false, authorize: () => ({ allowed: true }) },
+    });
+
+    await runner.run({ message: "Observe the browser." });
+
+    const failed = requests[1].messages.flatMap((message) => message.content)
+      .find((block) => block.type === "tool_result" && block.toolUseId === "program");
+    expect(requests[0].tools?.some((definition) => definition.name === "inner_browser")).toBe(active);
+    expect(failed).toMatchObject({ isError: true });
+    const receipt = JSON.parse((failed as { content: string }).content);
+    expect(receipt).toMatchObject({ status: "incomplete", reason: "E_PROGRAM_RUNTIME", attempted_calls: 0 });
+    expect(receipt.message).toContain("inner_browser");
+    expect(receipt.message).toContain("unavailable inside run_program");
+    expect(receipt.message).not.toMatch(/unknown|snake_case|Did you mean/i);
+    if (active) expect(receipt.message).toMatch(/call inner_browser directly/i);
+    else expect(receipt.message).not.toMatch(/call inner_browser directly/i);
+    expect(execute).toHaveBeenCalledTimes(active ? 1 : 0);
+  });
+
+  it("advertises programmatic eligibility on active tool descriptions without changing executors or schemas", () => {
+    let loaded = false;
+    let programActive = true;
+    let currentDescription = "Inspect current data.";
+    const conditional = { name: "conditional_probe", dynamicDescription: true,
+      get description() { return currentDescription; }, inputSchema: { type: "object" },
+      async execute() { return { content: "observed" }; } };
+    const direct = defineTool({ name: "direct_probe", description: "Use directly.", inputSchema: { type: "object" },
+      async execute() { return { content: "observed" }; } });
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+    const policy = { isEligible: (name: string) => name === "bash" || name === conditional.name,
+      eligibilityMode: (name: string) => name === "bash" ? "allow" as const : name === conditional.name ? "conditional" as const : undefined,
+      authorize: () => ({ allowed: true as const }) };
+    const runner = new AgentRunner({ config, tools: [conditional, direct], programmaticToolPolicy: policy,
+      isToolActive: name => name === "run_program" ? programActive : name === conditional.name ? loaded : true });
+    const defs = () => new Map(runner.getActiveToolDefinitions().map(tool => [tool.name, tool]));
+    expect(defs().get("bash")?.description).toMatch(/\[run_program\]$/);
+    expect(defs().get(direct.name)?.description).toBe(direct.description);
+    expect(defs().has(conditional.name)).toBe(false);
+    expect(defs().get("run_program")?.description).toContain("[run_program: conditional]");
+    expect(estimateTextTokens(defs().get("run_program")!.description)).toBeLessThanOrEqual(150);
+    loaded = true;
+    expect(defs().get(conditional.name)?.description).toBe("Inspect current data. [run_program: conditional]");
+    expect(defs().get(conditional.name)?.inputSchema).toEqual(conditional.inputSchema);
+    currentDescription = "Inspect updated data.";
+    expect(defs().get(conditional.name)?.description).toBe("Inspect updated data. [run_program: conditional]");
+    expect(conditional.description).toBe("Inspect updated data.");
+    expect(bashTool.description).not.toContain("[run_program]");
+    programActive = false;
+    expect(defs().get(conditional.name)?.description).toBe(conditional.description);
+    expect(defs().get("bash")?.description).not.toContain("[run_program]");
+    const unmarked = new AgentRunner({ config, tools: [conditional, direct] });
+    expect(unmarked.getActiveToolDefinitions().find(tool => tool.name === conditional.name)?.description).toBe(conditional.description);
+    const legacy = new AgentRunner({ config, tools: [conditional], programmaticToolPolicy: { isEligible: policy.isEligible, authorize: policy.authorize } });
+    expect(legacy.getActiveToolDefinitions().find(tool => tool.name === conditional.name)?.description).toBe(conditional.description);
+    expect(legacy.getActiveToolDefinitions().find(tool => tool.name === "run_program")?.description).not.toContain("[run_program]");
   });
 
   it("runs authorized child tools inside run_program and transforms only the parent result", async () => {
@@ -4849,6 +5013,7 @@ describe("AgentRunner", () => {
           error: expect.stringContaining("Context compaction produced no new content"),
           durationMs: CONTEXT_COMPACTION_IDLE_TIMEOUT_MS + suspendMs,
           disabledReason: "compaction_idle_timeout",
+          failureKind: "idle_timeout",
         }),
       }));
       expect(events.some((event) => (
@@ -4954,6 +5119,7 @@ describe("AgentRunner", () => {
         data: expect.objectContaining({
           durationMs: CONTEXT_COMPACTION_TIMEOUT_MS,
           disabledReason: "compaction_timeout",
+          failureKind: "total_timeout",
         }),
       }));
       expect(events.at(-1)).toMatchObject({
@@ -5428,6 +5594,7 @@ describe("AgentRunner", () => {
     for (const failure of failures) {
       expect(failure.data).toMatchObject({
         errorCode: "PROVIDER_EMPTY_NORMAL",
+        failureKind: "summary_empty",
         disabledReason: "compaction_empty_response",
         providerEmptyCount: 2,
         providerEmptyKind: "normal_end_empty",
@@ -5572,7 +5739,58 @@ describe("AgentRunner", () => {
       }
       if (outcome === "empty") expect(events.some(e => e.type === "context_status"
         && e.phase === "active_process_compaction_failed" && e.data.errorCode === CONTEXT_COMPACTION_EMPTY_SUMMARY_CODE)).toBe(true);
+      // A summary cut by an output limit and one that merely ended abnormally
+      // share an error code; the run record has to tell them apart.
+      const kinds = events.flatMap(e => e.type === "context_status" && e.phase === "active_process_compaction_failed"
+        ? [e.data?.failureKind] : []);
+      expect.soft(kinds).toEqual({ success: [], max_tokens: ["summary_truncated"], bare_eof: ["summary_incomplete"],
+        safety: ["summary_incomplete"], empty: ["summary_empty"] }[outcome]);
     }
+  });
+
+  // 2026-12-04 (review 1203-S1-1): production only counted compaction failures,
+  // so truncation, timeouts and endpoint errors could not be told apart.
+  it.each([
+    ["request_rejected", () => Object.assign(new Error("private body"), { status: 400, code: "invalid_request_error", providerRequestRejected: true })],
+    ["provider_unavailable", () => Object.assign(new Error("private body"), { status: 503 })],
+    ["provider_unavailable", () => Object.assign(new Error("private body"), { code: "PROVIDER_NETWORK_EXHAUSTED" })],
+    ["no_first_event", () => Object.assign(new Error("private body"), { code: "PROVIDER_NO_FIRST_EVENT_TIMEOUT" })],
+    ["credential", () => Object.assign(new Error("private body"), { status: 401 })],
+    ["credential", () => Object.assign(new Error("private body"), { status: 402, code: "insufficient_balance" })],
+    ["context_overflow", () => new ContextOverflowError("private body")],
+    // A message that merely mentions a limit or a status is not evidence.
+    ["other", () => new Error("400 invalid_request: maximum context length reached, timed out")],
+  ] as const)("names the kind of a failed summary request from structured facts only (%s)", async (kind, failure) => {
+    const session = new Session();
+    session.beginUserTurn([{ type: "text", text: "Compare the parallel observations" }]);
+    const ids = Array.from({ length: 8 }, (_, i) => `parallel-${i}`);
+    session.addAssistantMessage(ids.map(id => ({ type: "tool_use" as const, id, name: "read_files", input: { path: id } })));
+    for (const id of ids) session.addToolResult(id, "x".repeat(100_000));
+    session.addAssistantMessage([{ type: "tool_use", id: "next", name: "read_files", input: {} }]);
+    session.addToolResult("next", "LATEST_EXACT_RESULT");
+    const provider: LLMProvider = {
+      id: "mock", name: "Mock",
+      async complete() { throw new Error("streaming expected"); },
+      async *stream(params) {
+        if (params.systemPrompt?.startsWith("You are a context compaction engine.")) throw failure();
+        yield* streamCompletionResult({ content: [{ type: "text", text: "done" }], stopReason: "end_turn",
+          usage: { inputTokens: 0, outputTokens: 5, totalTokens: 5 }, model: "mock-model" });
+      },
+      async validateAuth() { return true; },
+    };
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => provider);
+    const config = createConfig({
+      agent: { defaultProvider: "mock", defaultModel: "mock-model" },
+      models: { catalog: { "mock-model": { provider: "mock", model: "mock-model", contextWindow: 300_000, maxOutputTokens: 8_192 } } },
+    });
+    const runner = new AgentRunner({ config, providers: registry, session, disableTools: true });
+    const events: AgentRunEvent[] = [];
+    for await (const event of runner.runStream({ message: "Compare the parallel observations", resumeActiveTurn: true })) events.push(event);
+    const failed = events.filter((event): event is Extract<AgentRunEvent, { type: "context_status" }> =>
+      event.type === "context_status" && event.phase === "active_process_compaction_failed");
+    expect(failed.map(event => event.data?.failureKind)).toEqual([kind]);
+    expect(events.at(-1)).toMatchObject({ type: "done" });
   });
 
   it.each(["end_turn", "max_tokens", "cancelled"] as const)(
@@ -5681,6 +5899,70 @@ describe("AgentRunner", () => {
         && e.phase === "active_process_compaction_failed")).toHaveLength(retryOutcome === "max_tokens" ? 1 : 0);
     },
   );
+
+  it.each([false, true])("compacts earlier reasoning only when it creates pressure (reasoning: %s)", async (hasReasoning) => {
+    const session = new Session();
+    const thinking = "first round reasoning ".repeat(6_000);
+    const receipt = "Report ID: RPT-46";
+    session.beginUserTurn([{ type: "text", text: "Verify and report the ID and final status" }]);
+    session.addAssistantMessage([
+      ...(hasReasoning ? [{ type: "thinking" as const, thinking }] : []),
+      { type: "tool_use", id: "first", name: "read_files", input: {} },
+    ]);
+    session.addToolResult("first", receipt);
+    session.addAssistantMessage([
+      { type: "thinking", thinking: "latest", thinkingSignature: "latest-signature" },
+      { type: "tool_use", id: "second", name: "read_files", input: {} },
+    ]);
+    session.addToolResult("second", "Final status: verified");
+
+    let summaryCalls = 0;
+    let finalView = "";
+    const provider: LLMProvider = {
+      id: "mock",
+      name: "Mock",
+      async complete() { throw new Error("expected streaming"); },
+      async *stream(params) {
+        const view = JSON.stringify(params.messages);
+        let text = "";
+        if (params.systemPrompt === CONTEXT_COMPACTION_SYSTEM_PROMPT) {
+          summaryCalls++;
+          expect(view).toContain(receipt);
+          expect(view).not.toContain(thinking);
+          expect(view).not.toContain("Final status: verified");
+          text = view.includes(receipt) ? receipt : "";
+        } else {
+          finalView = view;
+          text = view.includes(receipt) && view.includes("Final status: verified") ? "RPT-46 verified" : "";
+        }
+        yield* streamCompletionResult({
+          content: [{ type: "text", text }],
+          stopReason: "end_turn",
+          usage: { inputTokens: 0, outputTokens: 5, totalTokens: 5 },
+          model: "mock-model",
+        });
+      },
+      async validateAuth() { return true; },
+    };
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => provider);
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+    const runner = new AgentRunner({ config, providers: registry, session, disableTools: true });
+    const events: AgentRunEvent[] = [];
+    for await (const event of runner.runStream({ message: "Verify and report the ID and final status", resumeActiveTurn: true })) {
+      events.push(event);
+    }
+    const checkpoints = events.filter(event => event.type === "compaction");
+    expect(summaryCalls).toBe(hasReasoning ? 1 : 0);
+    expect(checkpoints).toHaveLength(summaryCalls);
+    if (hasReasoning) {
+      expect(checkpoints[0].tokensAfter).toBeLessThan(checkpoints[0].tokensBefore);
+      expect(finalView).not.toContain(thinking);
+    }
+    expect(finalView).toContain("latest-signature");
+    expect(finalView).toContain("Final status: verified");
+    expect(session.getMessages().at(-1)?.content).toContainEqual({ type: "text", text: "RPT-46 verified" });
+  });
 
   it("checkpoints oversized active-turn tool process before the next model call", async () => {
     let completeCalls = 0;
@@ -6887,7 +7169,7 @@ describe("AgentRunner", () => {
         if (seenMessages.length === 1) {
           return {
             content: [
-              { type: "tool_use", id: "meta_1", name: "metacognition", input: { action: "read" } },
+              { type: "tool_use", id: "meta_1", name: "metacognition", input: { content: "## Note" } },
             ],
             stopReason: "tool_use",
             usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
@@ -6989,7 +7271,7 @@ describe("AgentRunner", () => {
     runner = build(async () => {
       calls += 1;
       return {
-        content: [{ type: "tool_use", id: `c${calls}`, name: "metacognition", input: { action: "read", target: "competence" } }],
+        content: [{ type: "tool_use", id: `c${calls}`, name: "metacognition", input: { content: "## Note" } }],
         stopReason: "tool_use", usage, model: "mock-model",
       };
     });
@@ -7024,11 +7306,14 @@ describe("AgentRunner", () => {
         if (params.messages.length === 1) {
           return {
             content: [
-              { type: "tool_use", id: "c1", name: "metacognition", input: { action: "read", target: "competence" } },
-              { type: "tool_use", id: "c2", name: "metacognition", input: { action: "write", target: "competence" } },
+              { type: "tool_use", id: "c1", name: "cross_session_memory", input: { action: "read", target: "user", id: "0123456789" } },
+              { type: "tool_use", id: "c2", name: "metacognition", input: { content: "## Research\n- WHEN citing, ALWAYS link." } },
               { type: "tool_use", id: "c3", name: "skill_manage", input: { action: "create", id: "s1" } },
               { type: "tool_use", id: "c4", name: "skill_manage", input: { action: "list" } },
-              { type: "tool_use", id: "c5", name: "metacognition", input: { action: "write", target: "strategies" } },
+              { type: "tool_use", id: "c5", name: "metacognition", input: { content: "FAIL" } },
+              { type: "tool_use", id: "c6", name: "cross_session_memory", input: { action: "add", target: "user", content: "Prefers short replies." } },
+              { type: "tool_use", id: "c7", name: "cross_session_memory", input: { action: "search", target: "user", query: "short" } },
+              { type: "tool_use", id: "c8", name: "cross_session_memory", input: { action: "replace", target: "project", project_id: "p1", id: "0123456789", content: "FAIL" } },
             ],
             stopReason: "tool_use",
             usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
@@ -7050,13 +7335,22 @@ describe("AgentRunner", () => {
     registry.registerFactory("mock", () => mockProvider);
     const metacognitionTool = defineTool({
       name: "metacognition",
-      description: "Read or update competence and strategies",
-      inputSchema: { type: "object", properties: { action: { type: "string" }, target: { type: "string" } } },
+      description: "Replace the experience note",
+      inputSchema: { type: "object", properties: { content: { type: "string" } } },
       async execute(input: Record<string, unknown>) {
-        // The strategies write fails; only the competence write survives.
-        return input.target === "strategies"
-          ? { content: "disk full", isError: true }
-          : { content: "ok" };
+        // The second write fails; only the first note write survives.
+        return input.content === "FAIL" ? { content: "disk full", isError: true } : { content: "ok" };
+      },
+    });
+    const memoryTool = defineTool({
+      name: "cross_session_memory",
+      description: "Reflection memory",
+      inputSchema: { type: "object", properties: {
+        action: { type: "string" }, target: { type: "string" }, id: { type: "string" },
+        content: { type: "string" }, query: { type: "string" }, project_id: { type: "string" },
+      } },
+      async execute(input: Record<string, unknown>) {
+        return input.content === "FAIL" ? { content: "memory could not be saved", isError: true } : { content: "ok" };
       },
     });
     const skillTool = defineTool({
@@ -7073,7 +7367,7 @@ describe("AgentRunner", () => {
       evolution: { enabled: false },
     });
     const runner = new AgentRunner({
-      config, providers: registry, tools: [metacognitionTool, skillTool],
+      config, providers: registry, tools: [metacognitionTool, skillTool, memoryTool],
     });
 
     let writes = 0;
@@ -7081,9 +7375,9 @@ describe("AgentRunner", () => {
       "reflect", undefined, undefined, undefined, () => { writes += 1; },
     );
 
-    // metacognition(write, competence) + skill_manage(create). Not the read,
-    // not the list, not the write that returned an error.
-    expect(writes).toBe(2);
+    // The note write, skill_manage(create) and the memory add. Not the reads,
+    // the list or the search, and not the writes that returned an error.
+    expect(writes).toBe(3);
     expect(text).toBe("nothing to save");
   });
 
@@ -9871,8 +10165,10 @@ describe('terminal output evidence', () => {
     }) });
     const events = await collectRunEvents(runner, 'synthetic diagnostic boundary');
     const calls = events.filter((event) => event.type === 'provider_call');
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ output: {
+    // A reasoning-only answer gets its single continuation request; each call
+    // records its own evidence (see reasoning-only-recovery.test.ts).
+    expect(calls).toHaveLength(kind === 'reasoning' ? 2 : 1);
+    for (const call of calls) expect(call).toMatchObject({ output: {
       terminalSeen: kind !== 'eof', textChars: kind === 'text' || kind === 'eof' ? 5 : 0,
       thinkingChars: kind === 'reasoning' ? thought.length : 0, toolCalls: 0,
       ...(kind !== 'eof' ? { stopReason: 'end_turn' } : {}),

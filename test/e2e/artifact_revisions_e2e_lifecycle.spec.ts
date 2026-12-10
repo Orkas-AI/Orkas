@@ -58,17 +58,17 @@ test('keeps an active chat app playable when its reply is reordered', async ({ o
   // The final receipt moves the reply after the user's follow-up.
   await page.evaluate(() => {
     const row = document.querySelector('#chat-history [data-msg-id="game-reply"]');
-    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts: new Date(3000).toISOString() });
+    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts_ms: 3000 });
   });
   await expect(rows.first()).toHaveAttribute('data-msg-id', 'follow-up');
   await expect(score).toHaveText('1');
   await scorePoint();
   await expect(score).toHaveText('2');
 
-  // The same receipt path can move the reply before another message.
-  await page.evaluate(() => {
-    const row = document.querySelector('#chat-history [data-msg-id="game-reply"]');
-    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts: new Date(1500).toISOString() });
+  // A second timestamp correction moves the local reply back.
+  await history.evaluate(container => {
+    const row = container.querySelector('[data-msg-id="game-reply"]');
+    (window as any)._syncRenderedGroupMessageIdentity(row, { id: 'game-reply', ts_ms: 1500 });
   });
   await expect(rows.first()).toHaveAttribute('data-msg-id', 'game-reply');
   await expect(history.locator('.chat-artifact-card')).toHaveCount(1);

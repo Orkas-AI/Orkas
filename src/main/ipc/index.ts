@@ -1,3 +1,4 @@
+import { invokeHandlers as regionQuestionHandlers } from './region_questions';
 import { captureAppTaskEvent } from '../util/app-task-events';
 import { isRetiredVideoModel } from '../features/video_models';
 import * as builtinApps from '../features/builtin_apps';
@@ -17,7 +18,7 @@ import * as builtinApps from '../features/builtin_apps';
  * dropping it into `invokeHandlers` or `streamHandlers`.
  */
 
-import { readTextPreview } from '../util/text-preview';
+import { FILE_EDIT_CONFLICT, readEditableText, readTextPreview } from '../util/text-preview';
 import { fileSnapshotSignature } from '../util/file-snapshot';
 import { app, ipcMain, dialog, BrowserWindow, type WebContents } from 'electron';
 
@@ -28,6 +29,8 @@ import * as taskCleanup from '../features/task_cleanup';
 import * as projects from '../features/projects';
 import * as projectFiles from '../features/project_files';
 import * as projectTasks from '../features/project_tasks';
+import { parseTaskEditorBase, TaskEditorConflict } from '../features/project_task_record';
+import { parseTodoAttachmentEdit, validateTodoAttachmentDraftId } from '../features/todo_attachment_edit';
 import * as projectDriver from '../features/project_driver';
 import * as projectDriverRunner from '../features/project_driver_runner';
 import * as projectLibraryIndexer from '../features/project_library_indexer';
@@ -35,6 +38,7 @@ import { LibraryIndexClosingError } from '../features/library_corpus';
 import * as groupChat from '../features/group_chat';
 import { readState } from '../features/group_chat/state';
 import type { GroupEvent } from '../features/group_chat/bus';
+import { projectProviderErrorDetail } from '../features/group_chat/provider_error_display';
 import * as agents from '../features/agents';
 import * as autoTasks from '../features/auto_tasks';
 import { isAgentEnabled } from '../features/component_enabled';
@@ -90,7 +94,7 @@ import {
 import { invokeHandlers as webAssistHandlers } from './web_assist';
 import { bindWebAssistConversation } from '../features/web_assist';
 import { invokeHandlers as memoryHandlers } from './memory';
-import { safeId, writeJson } from '../storage';
+import { safeId, writeExistingTextSync, writeJson } from '../storage';
 import { publishApp } from '../features/web_apps/commercial-entry';
 import { createLogger, logFromRenderer } from '../logger';
 import {
@@ -109,7 +113,6 @@ import {
   globalAutoTaskLocation,
 } from '../util/project-layout';
 import { logErrorRef, logErrorSummary, logPathRef, maskId } from '../util/log-redact';
-import { projectGoalAndRecapEnabled } from '../util/project-feature-flags';
 import { chatMediaLocalPathFromUrl } from '../util/chat-media-url';
 import { captureDeliveredTaskIntervention } from '../util/task-intervention-events';
 import { macosTccSensitivePath } from '../util/macos-tcc';
@@ -501,11 +504,11 @@ function _projectFileScopeForUser(userId: string, projectId: string | undefined)
  *  attacker-chosen target). */
 async function _ipcFileSandboxAllowedRoots(userId: string, payload: any): Promise<string[]> {
   const projectId = await _resolveWorkspaceScope(userId, payload);
-  const roots: string[] = [userWorkspace.getWorkspacePath(userId, projectId)];
+  const cid = payload?.cid;
+  const roots: string[] = [userWorkspace.getWorkspacePath(userId, projectId, safeId(cid) ? cid : undefined, true)];
   // The task's device-confirmed CLI directory is its active workspace too.
   // Use the same owner as reference resolution; a link, payload cwd, or an
   // unconfirmed directory synced from another device cannot authorize a root.
-  const cid = payload?.cid;
   if (typeof cid === 'string' && safeId(cid) && !chatAttachments.isDraftAttachmentCid(cid)) {
     const state = await readState(userId, cid, projectId).catch(() => null);
     const codingDir = state?.coding_project_dir;
@@ -521,24 +524,31 @@ async function _ipcFileSandboxAllowedRoots(userId: string, payload: any): Promis
 /** Test-only export — see `test/main/ipc/{produced-readText,workspace-reveal}.test.ts`. */
 export const _ipcFileSandboxAllowedRootsForTest = _ipcFileSandboxAllowedRoots;
 
-async function _isConversationRecordedFile(userId: string, cid: string, absPath: string): Promise<boolean> {
-  if (!safeId(cid)) return false;
-  const target = path.resolve(absPath);
-  const matches = (value: unknown): boolean =>
-    typeof value === 'string' && !!value && path.resolve(value) === target;
-
+async function _conversationRecordedFilePaths(userId: string, cid: unknown): Promise<Set<string>> {
+  if (typeof cid !== 'string' || !safeId(cid)) return new Set();
   try {
     const produced = await chats.listProducedPaths(userId, cid, 2000);
-    if (produced.some(matches)) return true;
+    return new Set(produced.filter(Boolean).map(file => path.resolve(file)));
   } catch { /* best-effort allow-list */ }
-
-  return false;
+  return new Set();
 }
 
 async function _isAllowedFileActionPath(userId: string, payload: any, absPath: string): Promise<boolean> {
   if (isPathAllowed(absPath, await _ipcFileSandboxAllowedRoots(userId, payload))) return true;
   const cid = payload?.cid;
-  return typeof cid === 'string' && !!cid && await _isConversationRecordedFile(userId, cid, absPath);
+  return (await _conversationRecordedFilePaths(userId, cid)).has(path.resolve(absPath));
+}
+
+function _workspaceDeleteSnapshot(absPath: string) {
+  try {
+    const entry = fs.lstatSync(absPath);
+    const stat = entry.isSymbolicLink() ? fs.statSync(absPath) : entry;
+    if (!stat.isFile() && !stat.isDirectory()) return { ok: false, error: 'not_supported' } as const;
+    const kind = stat.isDirectory() ? 'dir' : 'file';
+    return { ok: true, kind, deleteRevision: `${kind}:${fileSnapshotSignature(entry)}` } as const;
+  } catch {
+    return { ok: false, error: 'not_found' } as const;
+  }
 }
 
 async function _savedAppRecoverySource(userId:string,payload:any):Promise<{rootDir:string}> {
@@ -553,14 +563,32 @@ async function _savedAppRecoverySource(userId:string,payload:any):Promise<{rootD
 // Trusted host previews may read local user files outside the workspace, as
 // chat-media already does. App-managed account data retains its owning scope;
 // preview permission never enters the mutation/share authorization boundary.
-async function _isAllowedPreviewFilePath(userId: string, payload: any, absPath: string): Promise<boolean> {
-  if (!isPathAllowed(absPath, [WS_ROOT])) return true;
-  if (await _isAllowedFileActionPath(userId, payload, absPath)) return true;
-  const projectId = await _resolveWorkspaceScope(userId, payload);
-  const resolved = await projectTasks.resolveTaskAttachmentPath(
-    userId, projectId || '', path.basename(path.dirname(absPath)), path.basename(absPath),
-  );
-  return resolved === absPath;
+function _previewFileAccess(userId: string, payload: any): (absPath: string) => Promise<boolean> {
+  let roots: Promise<string[]> | undefined;
+  let recorded: Promise<Set<string>> | undefined;
+  let project: Promise<string | undefined> | undefined;
+  return async absPath => {
+    if (!isPathAllowed(absPath, [WS_ROOT])) return true;
+    if (isPathAllowed(absPath, await (roots ??= _ipcFileSandboxAllowedRoots(userId, payload)))) return true;
+    if ((await (recorded ??= _conversationRecordedFilePaths(userId, payload?.cid))).has(absPath)) return true;
+    const regionSources = require('../features/group_chat/region-question-source') as typeof import('../features/group_chat/region-question-source');
+    if (await regionSources.isRegionSnapshotPreviewPath(userId, payload?.cid, absPath)) return true;
+    const projectId = await (project ??= _resolveWorkspaceScope(userId, payload));
+    const directory = path.dirname(absPath);
+    const id = path.basename(directory);
+    const name = path.basename(absPath);
+    const resolved = await projectTasks.resolveTaskAttachmentPath(userId, projectId || '', id, name);
+    if (resolved === absPath) return true;
+    if (!/^t_[a-f0-9]{12}$/.test(id)) return false;
+    const draft = await projectTasks.resolveTaskAttachmentPath(
+      userId, projectId || '', path.basename(path.dirname(directory)), name, id,
+    );
+    return draft === absPath;
+  };
+}
+
+function _isAllowedPreviewFilePath(userId: string, payload: any, absPath: string): Promise<boolean> {
+  return _previewFileAccess(userId, payload)(absPath);
 }
 
 async function _canFollowMarkdownPreviewLink(
@@ -941,12 +969,33 @@ async function _afterRecycleRestore(ctx: IpcContext, paths: string[]): Promise<v
 
 // A queue admission may precede the persisted user message. Keep the recent
 // outcome available independently of delivery on the original send stream.
-const conversationSendReceipts = new Map<string, { status: 'accepted' | 'rejected'; expiresAt: number }>();
+type ConversationSendStatus = 'accepted' | 'rejected' | 'unconfirmed';
+const CONVERSATION_SEND_RECEIPT_TTL_MS = 60_000;
+const conversationSendReceipts = new Map<string, { status: ConversationSendStatus; expiresAt: number }>();
+const directConversationSends = new Map<string, ReturnType<typeof groupChat.send>>();
+let conversationSendReceiptCoverageStart = Date.now();
 
 function conversationSendReceiptKey(userId: string, cid: string, clientMsgId: unknown): string {
   return typeof clientMsgId === 'string' && clientMsgId.length <= 64 && safeId(clientMsgId)
     ? JSON.stringify([userId, cid, clientMsgId])
     : '';
+}
+
+function getConversationSendStatus(key: string): ConversationSendStatus | undefined {
+  const receipt = conversationSendReceipts.get(key);
+  return receipt && receipt.expiresAt > Date.now() ? receipt.status : undefined;
+}
+
+function rememberConversationSendStatus(key: string, status: ConversationSendStatus): void {
+  if (!key) return;
+  conversationSendReceipts.set(key, { status, expiresAt: Date.now() + CONVERSATION_SEND_RECEIPT_TTL_MS });
+  if (conversationSendReceipts.size > 256) {
+    const oldest = conversationSendReceipts.keys().next();
+    if (!oldest.done) {
+      conversationSendReceipts.delete(oldest.value);
+      conversationSendReceiptCoverageStart = Date.now();
+    }
+  }
 }
 
 async function startupOperation(run: () => unknown | Promise<unknown>) {
@@ -966,6 +1015,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'appPublishing.publish': async () => publishApp(),
   'appPublishing.recover': async () => publishApp(),
   'appPublishing.unpublish': async () => publishApp(),
+  ...regionQuestionHandlers,
   ...webAppInvokeHandlers,
   'clientConfig.getQuickStart': async () => getQuickStartConfigState(),
   'user.init': async () => {
@@ -1069,10 +1119,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const requestedBefore = Number(before);
     const requestedAfter = Number(after);
     const requestedAroundIndex = Number(around_index);
-    const requestedAroundMessageId = typeof around_message_id === 'string' && safeId(around_message_id)
-      ? around_message_id
-      : '';
     const hasAroundIndex = Number.isSafeInteger(requestedAroundIndex) && requestedAroundIndex >= 0;
+    const requestedAroundMessageId = typeof around_message_id === 'string' && safeId(around_message_id) ? around_message_id : '';
     const readStartedAt = performance.now();
     let historyMs = 0;
     let runtimeMs = 0;
@@ -1125,6 +1173,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       );
       if (repaired) page = repaired;
     }
+    const history = (await groupChat.projectFormDelivery(ctx.userId, cid, page.history))
+      .map(message => projectProviderErrorDetail(ctx.userId, cid, message));
     const totalMs = Math.round(performance.now() - startedAt);
     if (totalMs >= 1000) {
       log.info('slow conversation history read', {
@@ -1135,11 +1185,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const receiptKey = args.receipt_client_msg_id
       ? conversationSendReceiptKey(ctx.userId, cid, args.receipt_client_msg_id)
       : '';
-    const sendReceipt = receiptKey ? conversationSendReceipts.get(receiptKey) : undefined;
+    const sendReceipt = getConversationSendStatus(receiptKey);
     return {
       conversation: { ...conv, ...runtime, agent_enabled },
-      history: page.history,
-      ...(sendReceipt && sendReceipt.expiresAt > Date.now() ? { send_receipt: sendReceipt.status } : {}),
+      history,
+      ...(sendReceipt ? { send_receipt: sendReceipt } : {}),
       ...(args.live === '1' ? { live_display: await groupChat.displaySnapshot(ctx.userId, cid, resolvedProjectId) } : {}),
       next_cursor: page.nextCursor,
       following_cursor: 'followingCursor' in page ? page.followingCursor : null,
@@ -1182,7 +1232,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   'conversations.files.list': async ({ cid }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
-    return conversationOutputs.listConversationOutputs(ctx.userId, cid);
+    return conversationOutputs.listConversationOutputs(ctx.userId, cid, _previewFileAccess(ctx.userId, { cid }));
   },
 
   'conversations.create': async ({ title = '', projectId = '', assistance } = {}, ctx) => {
@@ -1301,7 +1351,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       convs.map((c) => c.conversation_id),
     );
     if (!batch?.items?.length) throw _codedError('recycle_archive_failed');
-    const deleted = await chats.deleteAllConversations(ctx.userId);
+    const backedUp = new Set(convs.map(conv => conv.conversation_id));
+    const deleted = await chats.deleteAllConversations(ctx.userId, async current => backedUp.has(current.conversation_id));
     if (deleted !== convs.length) {
       const recovery = await recycleBin.restoreRecycleBatch(ctx.userId, batch.id);
       let recoveryComplete = recovery.batch !== null && recovery.failed_paths.length === 0;
@@ -1425,7 +1476,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // reads and edits the goal; the digest is the same one the project
   // Commander is told, computed from to-dos and automations.
   'projects.goal.get': async ({ projectId } = {}, ctx) => {
-    if (!projectGoalAndRecapEnabled()) return { enabled: false };
     if (!safeId(projectId)) throw new Error('invalid projectId');
     const project = await projects.getProject(ctx.userId, projectId);
     if (!project) throw new Error('not_found');
@@ -1439,7 +1489,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   'projects.goal.set': async ({ projectId, goal, success_criteria, status } = {}, ctx) => {
-    if (!projectGoalAndRecapEnabled()) return { enabled: false };
     if (!safeId(projectId)) throw new Error('invalid projectId');
     if (goal !== undefined && typeof goal !== 'string') throw new Error('invalid goal');
     if (success_criteria !== undefined && (!Array.isArray(success_criteria)
@@ -1457,14 +1506,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   'projects.recap.get': async ({ projectId, since } = {}, ctx) => {
-    if (!projectGoalAndRecapEnabled()) return { enabled: false };
     if (!safeId(projectId)) throw new Error('invalid projectId');
     if (since !== undefined && (typeof since !== 'string' || !Number.isFinite(Date.parse(since)))) throw new Error('invalid since');
     const project = await projects.getProject(ctx.userId, projectId);
     if (!project) throw new Error('not_found');
     const recap = await import('../features/project_recap');
     const tasks = await projectTasks.listTasks(ctx.userId, projectId);
-    const digest = await recap.computeProjectRecap(ctx.userId, projectId, { surface: 'page', tasks, ...(since !== undefined ? { since } : {}) });
+    const digest = await recap.computeProjectRecap(ctx.userId, projectId, { tasks, ...(since !== undefined ? { since } : {}) });
     const statusById = new Map(tasks.map((task) => [task.id, task.status]));
     const row = (item: import('../features/project_recap').RecapItem) => ({
       kind: item.kind, id: item.id, text: item.text, at: item.at,
@@ -1482,17 +1530,73 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     };
   },
 
-  'projects.recap.markSeen': async ({ projectId, computedAt, counts } = {}, ctx) => {
-    if (!projectGoalAndRecapEnabled()) return { seen: false };
-    if (!safeId(projectId)) throw new Error('invalid projectId');
-    if (typeof computedAt !== 'string' || !Number.isFinite(Date.parse(computedAt))) throw new Error('invalid computedAt');
-    const count = (value: unknown) => (Number.isSafeInteger(value) && (value as number) >= 0 ? Math.min(value as number, 10_000) : 0);
-    const recap = await import('../features/project_recap');
-    const seen = await recap.markProjectRecapSeen(ctx.userId, projectId, computedAt, 'page', {
-      stuck: count(counts?.stuck), review: count(counts?.review), done: count(counts?.done),
-      automation: count(counts?.automation), added: count(counts?.added),
+  'connectorActivity.settings': async (_payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return activity.getActivitySettings(ctx.userId);
+  },
+  'connectorActivity.checkNow': async (_payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return activity.checkActivityNow(ctx.userId);
+  },
+  'connectorActivity.clear': async (_payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return { cleared: await activity.clearActivityRecords(ctx.userId).catch(() => false) };
+  },
+  'connectorActivity.save': async (payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    try { return await activity.saveActivitySettings(ctx.userId, payload); }
+    catch (error) {
+      const reason = (error as Error)?.message;
+      return { ok: false, reason: ['activity_busy', 'activity_connection_required'].includes(reason)
+        ? reason : 'activity_save_failed' };
+    }
+  },
+  'connectorActivity.detail': async ({ id } = {}, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return { card: await activity.getActivityCard(ctx.userId, id) };
+  },
+  'connectorActivity.handle': async (payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return activity.startActivityTask(ctx.userId, payload, async (input) => {
+      bindWebAssistConversation(ctx.userId, input.cid, ctx.sender);
+      return groupChat.send(input);
     });
-    return { seen };
+  },
+  'connectorActivity.ignore': async (payload, ctx) => {
+    const activity = await import('../features/connector_activity');
+    return { ignored: await activity.ignoreActivityCard(ctx.userId, payload) };
+  },
+
+  'projects.updates.list': async ({ projectId, limits, unreadRuns, page } = {}, ctx) => {
+    if (projectId !== undefined && (!safeId(projectId) || !await projects.getProject(ctx.userId, projectId))) {
+      throw new Error('project_not_found');
+    }
+    const unreadAtByCid = new Map<string, number>();
+    if (Array.isArray(unreadRuns)) {
+      // The existing desktop red-dot store retains at most 500 entries.
+      for (const entry of unreadRuns.slice(0, 500)) {
+        if (!Array.isArray(entry)) continue;
+        const [cid, at] = entry;
+        if (safeId(cid) && Number.isSafeInteger(at) && at > 0) unreadAtByCid.set(cid, at);
+      }
+    }
+    const { listProjectUpdates, UPDATE_PREVIEW_SIZE } = await import('../features/project_updates');
+    if (page !== undefined && (!page || (page.group !== 'attention' && page.group !== 'recent')
+        || !Number.isSafeInteger(page.after?.at) || typeof page.after?.key !== 'string' || page.after.key.length > 640
+        || (page.after.priority !== undefined && ![-2, -1, 0, 1].includes(page.after.priority)))) {
+      throw new Error('invalid update page');
+    }
+    const limit = (count: unknown) => {
+      if (count === undefined) return UPDATE_PREVIEW_SIZE;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < UPDATE_PREVIEW_SIZE) {
+        throw new Error('invalid update list limit');
+      }
+      return count;
+    };
+    return listProjectUpdates(ctx.userId, projectId, {
+      attention: limit(limits?.attention),
+      recent: limit(limits?.recent),
+    }, unreadAtByCid, page);
   },
 
   // ── Project tasks (structured work backlog — user + agent shared) ─────────
@@ -1542,23 +1646,32 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       // task exists; create adopts whatever landed in that draft dir.
       ...(typeof taskId === 'string' && taskId ? { id: taskId } : {}),
       ...(typeof due_at === 'string' && due_at ? { due_at } : {}),
-    });
+    }, { editorCreate: true });
     if (!r.ok) throw new Error((r as { error: string }).error);
     return { task: r.task, alreadyExists: r.alreadyExists };
   },
 
-  'projects.tasks.update': async ({ projectId, taskId, content, title, detail, status, owner_agent, owner_agent_id, attachment_order, due_at } = {}, ctx) => {
+  'projects.tasks.update': async ({ projectId, taskId, content, title, detail, status, owner_agent, owner_agent_id, attachment_order, due_at, editorBase, attachmentEdit } = {}, ctx) => {
     const scopeProjectId = todoProjectScope(projectId);
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (attachment_order !== undefined && (!Array.isArray(attachment_order) || attachment_order.length > 200
       || attachment_order.some((name: unknown) => typeof name !== 'string'))) throw new Error('invalid attachment order');
-    const r = await projectTasks.updateTask(ctx.userId, scopeProjectId, taskId, {
+    const patch = {
       content, title, detail, status, owner_agent, owner_agent_id, attachment_order,
       ...(due_at !== undefined ? { due_at: typeof due_at === 'string' && due_at ? due_at : null } : {}),
       status_actor: 'user' as const,
-    });
-    if (!r.ok) throw new Error((r as { error: string }).error);
-    return { task: r.task };
+    };
+    const options = { editorBase: parseTaskEditorBase(editorBase), attachmentEdit: parseTodoAttachmentEdit(attachmentEdit) };
+    try {
+      const r = await projectTasks.updateTask(ctx.userId, scopeProjectId, taskId, patch, options);
+      if (!r.ok) throw new Error((r as { error: string }).error);
+      return { task: r.task };
+    } catch (error) {
+      if (error instanceof TaskEditorConflict) {
+        return { ok: false, error: error.message, latest: error.latest, ownerName: error.ownerName };
+      }
+      throw error;
+    }
   },
 
   'projects.tasks.complete': async ({ projectId, taskId } = {}, ctx) => {
@@ -1608,6 +1721,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!r.ok && r.error === 'conversation_busy' && r.cid) {
       return { ok: false, error: 'conversation_busy', cid: r.cid };
     }
+    // The to-dos it depends on are still open: the renderer explains the wait.
+    if (!r.ok && r.error === 'dependencies_open') return { ok: false, error: 'dependencies_open' };
+    if (!r.ok && r.error === 'origin_unavailable') return { ok: false, error: 'origin_unavailable' };
     if (!r.ok) throw new Error(r.error || 'run_failed');
     return { ok: true, cid: r.cid, conversation: r.conversation, reused: !!r.reused };
   },
@@ -1620,15 +1736,15 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { items: await projectTasks.listTaskAttachments(ctx.userId, scopeProjectId, taskId) };
   },
 
-  'projects.tasks.attachments.absPath': async ({ projectId, taskId, name } = {}, ctx) => {
+  'projects.tasks.attachments.absPath': async ({ projectId, taskId, name, draftId } = {}, ctx) => {
     const pid = todoProjectScope(projectId);
     if (typeof taskId !== 'string' || typeof name !== 'string') return { ok: false, error: 'not_found' };
-    const file = await projectTasks.resolveTaskAttachmentPath(ctx.userId, pid, taskId, name);
+    const file = await projectTasks.resolveTaskAttachmentPath(ctx.userId, pid, taskId, name, draftId);
     if (file) return { ok: true, path: file };
     return { ok: false, error: 'not_found' };
   },
 
-  'projects.tasks.attachments.upload': async ({ projectId, taskId, name, dataBase64 } = {}, ctx) => {
+  'projects.tasks.attachments.upload': async ({ projectId, taskId, name, dataBase64, draftId } = {}, ctx) => {
     const scopeProjectId = todoProjectScope(projectId);
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (typeof name !== 'string' || !name) throw new Error('invalid name');
@@ -1637,6 +1753,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     // at ~470 MB of main-process memory; the encoded length already bounds
     // the decoded size (2026-08-28 review E1-11).
     if (dataBase64.length > Math.ceil(projectTasks.TASK_ATTACHMENT_MAX_BYTES / 3) * 4) throw new Error('too_large');
+    if (draftId !== undefined) return projectTasks.stageTaskAttachment(ctx.userId, scopeProjectId, taskId,
+      validateTodoAttachmentDraftId(draftId), name, Buffer.from(dataBase64, 'base64'));
     const res = await projectTasks.uploadTaskAttachment(ctx.userId, scopeProjectId, taskId, name, Buffer.from(dataBase64, 'base64'));
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { name: res.name };
@@ -1649,11 +1767,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return projectTasks.deleteTaskAttachment(ctx.userId, scopeProjectId, taskId, name);
   },
 
-  // Editor "cancel" for a task that was never saved: drop its staged draft files.
-  'projects.tasks.attachments.discardDraft': async ({ projectId, taskId } = {}, ctx) => {
+  // Delete staged editor files. The task's committed attachments are separate.
+  'projects.tasks.attachments.discardDraft': async ({ projectId, taskId, draftId } = {}, ctx) => {
     const scopeProjectId = todoProjectScope(projectId);
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
-    return projectTasks.discardTaskAttachmentDraft(ctx.userId, scopeProjectId, taskId);
+    return projectTasks.discardTaskAttachmentDraft(ctx.userId, scopeProjectId, taskId, draftId);
   },
 
   // ── Project driver loop (goal-driven autonomous advancement; opt-in) ───────
@@ -1761,11 +1879,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return projectFiles.readProjectTextFile(ctx.userId, projectId, name, preview === true || preview === 'true');
   },
 
-  'projects.files.updateText': async ({ projectId, name, content }, ctx) => {
+  'projects.files.updateText': async ({ projectId, name, content, editRevision }, ctx) => {
     if (!safeId(projectId)) throw new Error('invalid projectId');
     if (typeof name !== 'string' || !name) throw new Error('invalid name');
     if (typeof content !== 'string') throw new Error('missing content');
-    return projectFiles.updateProjectTextFile(ctx.userId, projectId, name, content);
+    if (typeof editRevision !== 'string' || !editRevision) return { ok: false, error: FILE_EDIT_CONFLICT };
+    return projectFiles.updateProjectTextFile(ctx.userId, projectId, name, content, editRevision);
   },
 
   'projects.files.rename': async ({ projectId, oldName, name }, ctx) => {
@@ -2118,6 +2237,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'autoTasks.runNow': async ({ taskId }, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     const result = await autoTasks.runTaskNow(ctx.userId, taskId);
+    if (result.ok === false && result.error === 'attachments_unavailable') {
+      return { ok: false, code: result.error, error: result.error };
+    }
     if (result.ok === false) throw new Error(result.error);
     return { cid: result.cid };
   },
@@ -2133,6 +2255,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     use_selections,
     references,
     steer_active_turn,
+    client_msg_id,
+    form_submission,
+    retry_submission_started_at,
     retry_message_id,
   }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
@@ -2154,8 +2279,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         visibleText: text,
       });
     }
-    return groupChat.send({
+    const receiptKey = conversationSendReceiptKey(ctx.userId, cid, client_msg_id);
+    const send = () => groupChat.send({
+      ...(form_submission === true ? { formSubmission: true as const } : {}),
       userId: ctx.userId, cid, text,
+      ...(receiptKey ? { client_msg_id } : {}),
       ...(modelText ? { model_text: modelText } : {}),
       ...(commander_mention_display === 'preserve' || commander_mention_display === 'hide_generated_prefix'
         ? { commander_mention_display } : {}),
@@ -2165,6 +2293,35 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       ...(useSelections.length ? { use_selections: useSelections } : {}),
       ...(refs.length ? { references: refs } : {}),
     });
+    if (!receiptKey) return retry_submission_started_at === undefined
+      ? send() : { ok: false, send_receipt: 'unconfirmed' };
+    const inFlight = directConversationSends.get(receiptKey);
+    if (inFlight) return inFlight;
+    const previous = getConversationSendStatus(receiptKey);
+    if (previous === 'accepted') return { send_receipt: 'accepted' };
+    if (previous === 'unconfirmed') return { ok: false, send_receipt: 'unconfirmed' };
+    // Absence of a receipt is safe to replay only while the original attempt
+    // is covered by this process's complete receipt window.
+    if (retry_submission_started_at !== undefined && !previous) {
+      const now = Date.now();
+      if (!Number.isSafeInteger(retry_submission_started_at) || retry_submission_started_at > now
+        || retry_submission_started_at <= Math.max(conversationSendReceiptCoverageStart, now - CONVERSATION_SEND_RECEIPT_TTL_MS)) {
+        return { ok: false, send_receipt: 'unconfirmed' };
+      }
+    }
+    const pending = send();
+    directConversationSends.set(receiptKey, pending);
+    try {
+      const result = await pending;
+      rememberConversationSendStatus(receiptKey, result.ok ? 'accepted'
+        : 'admission_rejected' in result && result.admission_rejected === true ? 'rejected' : 'unconfirmed');
+      return result;
+    } catch (error) {
+      rememberConversationSendStatus(receiptKey, 'unconfirmed');
+      throw error;
+    } finally {
+      directConversationSends.delete(receiptKey);
+    }
   },
 
   'groupChat.abort': async ({ cid, keep_queue }, ctx) => {
@@ -2184,9 +2341,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return groupChat.cancelTask(ctx.userId, cid, String(task_id || ''));
   },
 
-  'groupChat.tasks.sendNow': async ({ cid, task_id }, ctx) => {
+  'groupChat.tasks.sendNow': async ({ cid, task_id, restore_plan }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
-    return groupChat.sendTaskNow(ctx.userId, cid, String(task_id || ''));
+    return groupChat.sendTaskNow(ctx.userId, cid, String(task_id || ''), restore_plan === true);
   },
 
   'groupChat.tasks.beginEdit': async ({ cid, task_id }, ctx) => {
@@ -2266,7 +2423,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('invalid values');
     }
     return groupChat.markFormSubmittedAndDispatch({
-      userId: ctx.userId, cid, msgId, formId, values: values as Record<string, unknown>,
+      userId: ctx.userId, cid, msgId, formId, values: values as Record<string, unknown>, prepareDelivery: true,
     });
   },
 
@@ -2322,9 +2479,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // ── Chat attachments (per-cid file pool for main chat) ──
   'conversations.attachments.list': async ({ cid, scope }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
-    return { items: scope === 'all'
-      ? chatAttachments.listAttachments(ctx.userId, cid)
-      : chatAttachments.listPendingAttachments(ctx.userId, cid) };
+    return scope === 'all'
+      ? chatAttachments.readAttachmentInventory(ctx.userId, cid)
+      : await chatAttachments.readComposerAttachmentInventory(ctx.userId, cid);
   },
 
   'conversations.attachments.upload': async ({ cid, name, data }, ctx) => {
@@ -2477,6 +2634,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     });
     if (!r.ok && (r as { error?: string }).error === 'app_bundle_root') return r;
     if (!r.ok && (r as { error?: string }).error === 'app_edit_data_migration') return {ok:false,code:'app_edit_data_migration'};
+    if (r.ok === false && r.error === 'app_invalid_manifest') return {ok:false,code:r.error};
     if (!r.ok) { const code = (r as { error?: string }).error || 'app_save_failed'; throw Object.assign(new Error(code), { code }); }
     return r;
   },
@@ -2710,7 +2868,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'skills.createFromUrl': async ({ name, description, url }) => {
     const r = await skills.createFromUrl(name ?? null, description ?? null, String(url || ''));
     if (!r.ok) return r;
-    return { skill: r.skill, skills: r.skills, seedModelText: r.seedModelText, seedMessage: r.seedMessage };
+    return { skill: r.skill, skills: r.skills, seedModelText: r.seedModelText, seedMessage: r.seedMessage,
+      importMetadataId: r.importMetadataId };
   },
 
   'skills.createFromDir': async ({ name, description, srcDir, force }) => {
@@ -2727,19 +2886,20 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   'skills.update': async ({ id, updates, skipRename }) => {
-    if (!skills.isValidSkillId(id)) throw new Error('invalid skill id');
+    if (!skills.isValidSkillId(id)) throw Object.assign(new Error('invalid skill id'), { code: 'invalid_skill_id' });
     const data = await skills.updateCustomSkill(id, updates || {}, { skipRename: !!skipRename });
-    if (!data) throw new Error('skill not found');
+    if (!data) throw Object.assign(new Error('skill not found'), { code: 'missing_dir' });
     return { skill: data };
   },
 
   'skills.updateForEdit': async ({ id, updates }) => {
-    if (!skills.isValidSkillId(id)) throw new Error('invalid skill id');
+    if (!skills.isValidSkillId(id)) throw Object.assign(new Error('invalid skill id'), { code: 'invalid_skill_id' });
     const data = await skills.applySkillMetadataForEdit(id, updates || {});
     if (!data.ok) {
       return {
         ok: false,
         error: data.reason || 'skill not found or read-only',
+        code: data.reason || (data.report?.ok === false ? 'quality_validation' : 'update_failed'),
         report: data.report,
       };
     }
@@ -2945,15 +3105,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'recycle.restore': async ({ id }, ctx) => {
     const res = await recycleBin.restoreRecycleBatch(ctx.userId, String(id || ''));
     if (!res.batch) throw _codedError('recycle_batch_not_found');
-    const changed = Array.from(new Set([
-      ...res.restored_paths,
-      ...res.skipped_paths,
-      ...res.reactivated_paths,
-    ]));
-    await _afterRecycleRestore(ctx, changed);
+    const changedPaths = new Set([...res.restored_paths, ...res.reactivated_paths]);
+    // Refresh existing files too, so a retry can repair stale local indexes.
+    const refreshPaths = new Set([...changedPaths, ...res.skipped_paths]);
+    await _afterRecycleRestore(ctx, [...refreshPaths]);
     return {
       ok: true,
-      changed: changed.length,
+      changed: changedPaths.size,
       restored: res.restored_paths.length,
       skipped: res.skipped_paths.length,
       reactivated: res.reactivated_paths.length,
@@ -3023,8 +3181,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   // Edit an existing text file (refuses to create).
-  'contexts.update': async ({ path, content }) => {
-    return contexts.updateContextFile(path || '', content || '');
+  'contexts.update': async ({ path, content, editRevision }) => {
+    if (typeof editRevision !== 'string' || !editRevision) return { ok: false, error: FILE_EDIT_CONFLICT };
+    return contexts.updateContextFile(path || '', content || '', editRevision);
   },
 
   // Save an uploaded file (binary-safe: pdf / docx / image / text). The shim
@@ -3179,6 +3338,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     await recordOpenSourceSupport(payload, ctx.userId);
   },
 
+  'prefs.getChatLinkBrowser': async (_args, ctx) => ({ browser: appConfig.getChatLinkBrowser(ctx.userId) }),
+  'prefs.setChatLinkBrowser': async ({ browser }, ctx) => ({ browser: appConfig.setChatLinkBrowser(ctx.userId, browser) }),
   'prefs.getTodoGrouping': async (_args, ctx) => ({ grouping: appConfig.getTodoGrouping(ctx.userId) }),
   'prefs.setTodoGrouping': async ({ grouping }, ctx) => ({ grouping: appConfig.setTodoGrouping(ctx.userId, grouping) }),
 
@@ -3297,7 +3458,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'auth.removeCredential': async ({ profileId }) => auth.removeCredential(profileId),
   'auth.testConnection': async ({ provider, model, profileId }) => auth.testConnection(provider, model, profileId),
   'auth.getConfig': async () => auth.getConfig(),
-  'auth.hasConfiguredModel': async () => auth.hasConfiguredModel(),
+  'auth.hasConfiguredModel': async () => auth.hasConfiguredModelAsync(),
   // OAuth flow — startOAuth kicks off a background login; renderer polls
   // via pollOAuthFlow, feeds prompt answers via submitOAuthInput.
   'auth.startOAuth':       async ({ provider, label }) => auth.startOAuth(provider, label),
@@ -3308,6 +3469,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // consent page renders where the user is already logged in).
   'auth.openExternal':     async ({ url }) => auth.openExternalUrl(url),
   // Priority list (entries) — ordered (provider, model, profile) tuples.
+  'auth.getEntryThinking': async ({ entryId }, ctx) => auth.getEntryThinking(ctx.userId, entryId),
+  'auth.setEntryThinking': async ({ entryId, model, level }, ctx) => auth.setEntryThinking(ctx.userId, entryId, model, level),
   'auth.listEntries':     async ({ includeUnavailable } = {}) => (
     auth.listEntries({ includeUnavailable: !!includeUnavailable })
   ),
@@ -3585,7 +3748,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       name: r.name,
       description: r.description,
       source: r.source,
-      enabled: r.package_name ? r.package_enabled !== false : !disabled.has(r.id),
+      enabled: !disabled.has(r.id) && r.package_enabled !== false,
       ...(r.package_name ? { package_name: r.package_name } : {}),
       ...(r.package_kind ? { package_kind: r.package_kind } : {}),
       ...(typeof r.package_enabled === 'boolean' ? { package_enabled: r.package_enabled } : {}),
@@ -3635,32 +3798,31 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   // ── User workspace (working directory) ──
   // Workspace handlers accept an optional scope hint:
-  //   `{ cid }`        → main resolves cid → conv.project_id → scope
+  //   `{ cid }`        → task binding, otherwise the task's project or default
   //   `{ projectId }`  → renderer-supplied scope (commander tab project chip,
   //                      where there's no cid yet)
   //   neither          → default scope
-  // When both are passed, cid takes precedence (it's the authoritative source
-  // — conv.project_id is the truth). Project membership is frozen at conv
-  // create time, so `cid → projectId` is a stable mapping.
+  // When both are passed, the task's actual membership takes precedence.
   'workspace.get': async (payload, ctx) => {
     const projectId = await _resolveWorkspaceScope(ctx.userId, payload);
-    return { path: userWorkspace.getWorkspacePath(ctx.userId, projectId) };
+    return { path: userWorkspace.getWorkspacePath(ctx.userId, projectId, payload?.cid, true) };
   },
   'workspace.getInfo': async (payload, ctx) => {
     const projectId = await _resolveWorkspaceScope(ctx.userId, payload);
-    return userWorkspace.getWorkspaceInfo(ctx.userId, projectId);
+    return userWorkspace.getWorkspaceInfo(ctx.userId, projectId, payload?.cid);
   },
   'workspace.set': async (payload, ctx) => {
     const target = payload?.path;
     if (!target || typeof target !== 'string') throw new Error('missing path');
     const projectId = await _resolveWorkspaceScope(ctx.userId, payload);
-    const result = userWorkspace.setWorkspacePath(ctx.userId, target, projectId);
+    const result = userWorkspace.setWorkspacePath(ctx.userId, target, projectId, payload?.cid);
     if (!result.ok) return { ok: false, error: (result as any).error };
     return { path: result.path };
   },
   'workspace.reset': async (payload, ctx) => {
     const projectId = await _resolveWorkspaceScope(ctx.userId, payload);
-    const result = userWorkspace.resetWorkspacePath(ctx.userId, projectId);
+    const result = userWorkspace.resetWorkspacePath(ctx.userId, projectId, payload?.cid);
+    if (!result.ok) return { ok: false, error: (result as { ok: false; error: string }).error };
     return { path: result.path };
   },
   'workspace.selectDirectory': async () => {
@@ -3669,7 +3831,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
   'workspace.openPath': async (payload, ctx) => {
     const projectId = await _resolveWorkspaceScope(ctx.userId, payload);
-    const result = await userWorkspace.openWorkspaceInFileManager(ctx.userId, projectId);
+    const result = await userWorkspace.openWorkspaceInFileManager(ctx.userId, projectId, payload?.cid);
     if (!result.ok) throw new Error((result as { ok: false; error: string }).error);
     return {
       path: result.path,
@@ -3734,32 +3896,40 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     };
   },
 
-  'workspace.deletePath': async (payload, ctx) => {
-    const target = payload?.path;
-    if (typeof target !== 'string' || !target) {
-      throw new Error('missing path');
+  'workspace.prepareDeletePath': async (payload, ctx) => {
+    const norm = _localPreviewPath(payload);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+      throw new Error('path is outside the user workspace');
     }
-    const norm = path.resolve(target);
+    return _workspaceDeleteSnapshot(norm);
+  },
+
+  'workspace.deletePath': async (payload, ctx) => {
+    const norm = _localPreviewPath(payload);
     if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
       throw new Error('path is outside the user workspace');
     }
 
-    let st: fs.Stats;
-    try { st = fs.statSync(norm); }
-    catch { return { ok: false, error: 'not_found' }; }
-    if (!st.isFile() && !st.isDirectory()) return { ok: false, error: 'not_supported' };
+    const current = _workspaceDeleteSnapshot(norm);
+    const conflict = { ok: false, error: 'file_delete_conflict', code: 'file_delete_conflict' };
+    if (!current.ok || current.deleteRevision !== payload?.deleteRevision) return conflict;
+    const remove = () => {
+      if (current.kind === 'dir') fs.rmSync(norm, { recursive: true });
+      else fs.unlinkSync(norm);
+    };
 
     try {
       if (typeof shell.trashItem === 'function') await shell.trashItem(norm);
-      else if (st.isDirectory()) fs.rmSync(norm, { recursive: true });
-      else fs.unlinkSync(norm);
-    } catch (err) {
-      try {
-        if (st.isDirectory()) fs.rmSync(norm, { recursive: true });
-        else fs.unlinkSync(norm);
+      else remove();
+    } catch {
+      // The OS call may have yielded while the selected path was replaced.
+      const after = _workspaceDeleteSnapshot(norm);
+      if (!after.ok || after.deleteRevision !== current.deleteRevision) {
+        return conflict;
       }
+      try { remove(); }
       catch {
-        return { ok: false, error: String((err as Error).message || 'delete failed') };
+        return { ok: false, error: 'delete_failed' };
       }
     }
 
@@ -3781,6 +3951,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const cid = payload?.cid;
     const name = payload?.name;
     if (typeof cid !== 'string' || !cid) throw new Error('missing cid');
+    if (typeof payload?.quotePath === 'string') {
+      const { resolveLocalQuoteFile } = await import('../features/group_chat/quote_files');
+      const file = await resolveLocalQuoteFile(ctx.userId, cid, payload.quotePath);
+      return file ? { ok: true, path: file } : { ok: false, error: 'not_found' };
+    }
     if (typeof name !== 'string' || !name) throw new Error('missing name');
     const r = chatAttachments.resolveAttachmentAbsPath(ctx.userId, cid, name);
     if (!r.ok) {
@@ -3850,7 +4025,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const MAX_TEXT_BYTES = 2 * 1024 * 1024;
     const htmlPreviewLayoutOnly = payload?.htmlPreviewLayoutOnly === true;
     if (payload?.preview === true && /\.(csv|tsv)$/i.test(norm)) {
-      return { ok: true, ...readTextPreview(norm), size: st.size };
+      try { return { ok: true, ...readTextPreview(norm, true), size: st.size }; }
+      catch (err) { return { ok: false, error: (err as Error).message }; }
     }
     if (!htmlPreviewLayoutOnly && st.size > MAX_TEXT_BYTES) {
       return { ok: false, error: 'too_large', size: st.size, cap: MAX_TEXT_BYTES };
@@ -3863,12 +4039,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         return { ok: false, error: String((err as Error).message || 'read failed') };
       }
     }
-    let text: string;
-    try { text = fs.readFileSync(norm, 'utf8'); }
+    try { return { ok: true, ...readEditableText(norm, MAX_TEXT_BYTES) }; }
     catch (err) { return { ok: false, error: String((err as Error).message || 'read failed') }; }
-    // Strip UTF-8 BOM so markdown / json don't render a leading invisible char.
-    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-    return { ok: true, text, size: st.size };
   },
 
   // The file viewer calls this before it loads an HTML page, so the page can
@@ -3918,14 +4090,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     }
   },
 
-  // Write a UTF-8 text file into the workspace (or current cid's attachment
-  // dir). Keep the original write scope and the same 2MB cap on
-  // the resulting bytes — the chat-md drawer is the sole caller today, and
-  // the file's job is "human edits the LLM's md output", so anything larger
-  // belongs in the OS editor (open via reveal).
+  // Save an existing preview's UTF-8 text in its original write scope.
   'produced.writeText': async (payload, ctx) => {
     const target = payload?.path;
     const content = payload?.content;
+    const editRevision = payload?.editRevision;
     if (typeof target !== 'string' || !target) {
       throw new Error('missing path');
     }
@@ -3941,13 +4110,15 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!isPathAllowed(norm, await _ipcFileSandboxAllowedRoots(ctx.userId, payload))) {
       throw new Error('path is outside the user workspace');
     }
-
+    if (typeof editRevision !== 'string' || !editRevision) return { ok: false, error: FILE_EDIT_CONFLICT };
+    let saved: { size: number; editRevision: string; text?: string };
     try {
-      fs.writeFileSync(norm, content, 'utf8');
+      const written = writeExistingTextSync(norm, content, editRevision, MAX_TEXT_BYTES);
+      saved = { size: written.size, editRevision: written.editRevision };
     } catch (err) {
       return { ok: false, error: String((err as Error).message || 'write failed') };
     }
-    return { ok: true, size: bytes };
+    return { ok: true, ...saved };
   },
 
   // Read the install data root (`<container>/data`) — read-only display
@@ -4004,6 +4175,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 // The runtime ensures a terminal `{ type: 'done' }` is always sent, even on
 // unexpected throws.
 
+function projectDesktopGroupEvent(uid: string, event: GroupEvent): GroupEvent {
+  return event.type === 'message'
+    ? { ...event, msg: projectProviderErrorDetail(uid, event.cid, event.msg) }
+    : event;
+}
+
 const streamHandlers: Record<string, StreamHandler> = {
   'search.global': async function* ({ query, limit, scope, projectId, chatSnippetRefs }, ctx, signal) {
     for await (const page of search.streamSearch(ctx.userId, typeof query === 'string' ? query : '', {
@@ -4027,6 +4204,7 @@ const streamHandlers: Record<string, StreamHandler> = {
     references,
     retry_message_id,
     client_msg_id,
+    form_submission,
   }, ctx, signal) {
     if (!safeId(cid)) {
       yield { type: 'error', text: 'invalid cid', admission_rejected: true };
@@ -4105,7 +4283,8 @@ const streamHandlers: Record<string, StreamHandler> = {
                 : {}),
             })
           : await groupChat.send({
-              userId: ctx.userId, cid, text, beforeDispatch,
+              userId: ctx.userId, cid, text, beforeDispatch, dispatchSignal: signal,
+              ...(form_submission === true ? { formSubmission: true as const } : {}),
               ...(modelText ? { model_text: modelText } : {}),
               ...(commander_mention_display === 'preserve' || commander_mention_display === 'hide_generated_prefix'
                 ? { commander_mention_display } : {}),
@@ -4119,15 +4298,8 @@ const streamHandlers: Record<string, StreamHandler> = {
             });
         admissionRejected = !!sendRes && 'admission_rejected' in sendRes && sendRes.admission_rejected === true;
         const receiptKey = conversationSendReceiptKey(ctx.userId, cid, client_msg_id);
-        if (receiptKey && (sendRes?.ok || admissionRejected)) {
-          conversationSendReceipts.set(receiptKey, {
-            status: sendRes?.ok ? 'accepted' : 'rejected',
-            expiresAt: Date.now() + 60_000,
-          });
-          if (conversationSendReceipts.size > 256) {
-            const oldest = conversationSendReceipts.keys().next();
-            if (!oldest.done) conversationSendReceipts.delete(oldest.value);
-          }
+        if (sendRes?.ok || admissionRejected) {
+          rememberConversationSendStatus(receiptKey, sendRes?.ok ? 'accepted' : 'rejected');
         }
       } catch (err) {
         sendErr = err;
@@ -4149,7 +4321,7 @@ const streamHandlers: Record<string, StreamHandler> = {
               log.info(`sendStream first process cid=${cid} actor=${(ev as any).actor || ''} kind=${(ev as any).data?.type || ''}`);
             }
           }
-          yield { type: 'event', event: { stream: 'group', data: ev } };
+          yield { type: 'event', event: { stream: 'group', data: projectDesktopGroupEvent(ctx.userId, ev) } };
         }
         if (sendDone) {
           if (sendErr) {
@@ -4162,6 +4334,10 @@ const streamHandlers: Record<string, StreamHandler> = {
               type: 'error',
               text: sendRes?.error || 'send failed',
               ...(admissionRejected ? { admission_rejected: true } : {}),
+              ...(sendRes && 'retry_unavailable' in sendRes && sendRes.retry_unavailable === true
+                ? { retry_unavailable: true } : {}),
+              ...(sendRes && 'retry_unconfirmed' in sendRes && sendRes.retry_unconfirmed === true
+                ? { retry_unconfirmed: true } : {}),
             };
             return;
           }
@@ -4228,7 +4404,7 @@ const streamHandlers: Record<string, StreamHandler> = {
                 log.info(`groupEvents first process cid=${cid} actor=${(ev as any).actor || ''} kind=${(ev as any).data?.type || ''}`);
               }
             }
-            yield ev;
+            yield projectDesktopGroupEvent(ctx.userId, ev);
             if (sawWorkActivity && groupChat.busIsQuiescent(ctx.userId, cid)) return;
           }
           if (sawWorkActivity && groupChat.busIsQuiescent(ctx.userId, cid)) return;
@@ -4243,7 +4419,7 @@ const streamHandlers: Record<string, StreamHandler> = {
       return;
     }
     for await (const ev of groupChat.streamEvents(ctx.userId, cid, { abortSignal: signal })) {
-      yield ev;
+      yield ev.type === 'done' ? ev : projectDesktopGroupEvent(ctx.userId, ev);
     }
   },
 
@@ -4475,10 +4651,14 @@ export function register(): void {
     const envelope = parseInvokeEnvelope(request);
     if (!envelope) return { ok: false, error: 'invalid ipc request', code: 'E_IPC_REQUEST' };
     const { channel, payload } = envelope;
+    if (channel === 'interactiveCli.reportPanelState'
+      && (event.senderFrame !== event.sender.mainFrame || previewWindows.isPreviewContents(event.sender))) {
+      return { ok: false, code: 'E_IPC_SENDER' };
+    }
     if ((channel === 'openSourceSupport.record' || channel.startsWith('voice.') || channel.startsWith('voiceInput.')) && (event.senderFrame !== event.sender.mainFrame || previewWindows.isPreviewContents(event.sender))) {
       return { ok: false, code: 'E_IPC_SENDER' };
     }
-    if ((channel.startsWith('desktop.') || channel.startsWith('webApps.') || channel.startsWith('previewWindows.') || channel === 'savedApps.openInApp' || ['workspace.statPath', 'produced.readText', 'produced.officePreviewHtml', 'produced.grantHtmlPreviewAssets'].includes(channel) || previewWindows.isPreviewContents(event.sender)) && event.senderFrame !== event.sender.mainFrame) return { ok: false, code: 'E_IPC_SENDER' };
+    if ((channel.startsWith('regionQuestions.') || channel.startsWith('desktop.') || channel.startsWith('webApps.') || channel.startsWith('previewWindows.') || channel === 'savedApps.openInApp' || ['workspace.statPath', 'produced.readText', 'produced.officePreviewHtml', 'produced.grantHtmlPreviewAssets'].includes(channel) || previewWindows.isPreviewContents(event.sender)) && event.senderFrame !== event.sender.mainFrame) return { ok: false, code: 'E_IPC_SENDER' };
     const handler = invokeHandlers[channel];
     if (!handler) return { ok: false, error: `unknown channel: ${channel}` };
     try {

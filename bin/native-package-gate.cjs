@@ -49,6 +49,8 @@ function firstExistingFile(nodeModules, label, candidates) {
   return existing[0];
 }
 
+const ONNX_RUNTIME_NAPI_DIR = 'napi-v6';
+
 function onnxRuntimePackage(nodeModules) {
   const packageJson = firstExistingFile(nodeModules, 'FastEmbed onnxruntime-node package.json', [
     'fastembed/node_modules/onnxruntime-node/package.json',
@@ -138,7 +140,7 @@ function nativePackageContract(nodeModules, platform, arch, onnxRuntime = null) 
   const sqlitePackage = mac ? `sqlite-vec-darwin-${arch}` : 'sqlite-vec-windows-x64';
   const canvasPackage = mac ? `canvas-darwin-${arch}` : 'canvas-win32-x64-msvc';
   const tokenizersPackage = mac ? 'tokenizers-darwin-universal' : 'tokenizers-win32-x64-msvc';
-  const onnxBase = `${onnxRuntime.base}/bin/napi-v6/${platform}/${arch}`;
+  const onnxBase = `${onnxRuntime.base}/bin/${ONNX_RUNTIME_NAPI_DIR}/${platform}/${arch}`;
   const onnxVersion = onnxRuntime.version;
 
   const specs = [
@@ -260,6 +262,7 @@ function verifyNativePackagePayload(nodeModules, platform, arch, options = {}) {
 }
 
 module.exports = {
+  ONNX_RUNTIME_NAPI_DIR,
   TARGETS,
   collectNativePayloadFiles,
   nativePackageContract,

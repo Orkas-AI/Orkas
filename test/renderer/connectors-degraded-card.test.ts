@@ -97,6 +97,33 @@ function openCardMenu(ctx: any, entry: any, instance: any) {
 }
 
 describe('connector setup assistance', () => {
+  it('activates and disables WooCommerce store management from the existing card menu without reconnecting', async () => {
+    const instance = { id: 'woocommerce', created_at: '2026-11-29T00:00:00Z', woocommerce_management_enabled: false };
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const invoke = vi.fn(async (channel: string, payload: any) => ({
+      ok: channel === 'connectors.set_woocommerce_management',
+      instance: { ...instance, woocommerce_management_enabled: payload.enabled },
+    }));
+    const ctx = loadConnectorsRenderer(invoke, confirm);
+    ctx.__setInstances([instance]);
+    const entry = { id: 'woocommerce', auth_mode: 'local_api' };
+    const { pop, items } = openCardMenu(ctx, entry, instance);
+    expect(pop.innerHTML).toContain('connectors.woocommerce.management_enable');
+    items.get('toggle-woo-management').click();
+    await Promise.resolve();
+    expect(invoke).not.toHaveBeenCalled();
+    await ctx._toggleWooCommerceManagement(instance);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('connectors.set_woocommerce_management', { enabled: true, created_at: instance.created_at });
+    const enabled = { ...instance, woocommerce_management_enabled: true };
+    const enabledMenu = openCardMenu(ctx, entry, enabled);
+    expect(enabledMenu.pop.innerHTML).toContain('connectors.woocommerce.management_disable');
+    await ctx._toggleWooCommerceManagement(enabled);
+    expect(invoke).toHaveBeenLastCalledWith('connectors.set_woocommerce_management', { enabled: false, created_at: instance.created_at });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(openCardMenu(ctx, { id: 'other' }, instance).items.has('toggle-woo-management')).toBe(false);
+    expect(ctx.__alerts).toEqual([]);
+  });
+
   it('keeps private IPC errors out of catalog, verification and install logs while retaining recovery', async () => {
     const privateError = new Error('private-shop-token https://private-shop.example/orders');
     const invoke = vi.fn(async () => { throw privateError; });

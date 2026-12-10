@@ -229,14 +229,20 @@ export function respondModelWebAssistPermission(contents: WebContents, id: strin
       error: 'This permission requires the user’s choice in the browser.' };
   }
   return request.finish(allowed) ? { ok: true, outcome: 'acted', allowed }
-    : { ok: false, code: 'stale_page' };
+    : { ok: false, code: 'stale_page', error: 'The permission request changed; observe the page again.' };
 }
 
 /** Trusted browser chrome can clear a site's remembered decision and retry. */
 export function resetWebAssistSitePermissions(contents: WebContents): boolean {
   const state = configured.get(contents.session);
   if (!state?.owner(contents)) return false;
-  const origin = originFor(contents.getURL());
+  resetOrigin(state, originFor(contents.getURL()));
+  return true;
+}
+
+type PermissionState = NonNullable<ReturnType<typeof configured.get>>;
+
+function resetOrigin(state: PermissionState, origin: string): void {
   state.revisions.set(origin, (state.revisions.get(origin) || 0) + 1);
   // Device/source menus do not enter the ordinary permission queue.
   for (const page of [...state.nativePages]) if (selections.get(page)?.origin === origin) selections.get(page)!.cancel();
@@ -245,5 +251,25 @@ export function resetWebAssistSitePermissions(contents: WebContents): boolean {
   }
   for (const key of state.choices.keys()) if (key.startsWith(`${origin}\u0000`)) state.choices.delete(key);
   for (const key of state.devices.keys()) if (key.startsWith(`${origin}\u0000`)) state.devices.delete(key);
-  return true;
+}
+
+/** Settings overview: the choices remembered in this browser session (they
+ * last until Orkas quits), one row per site and permission, sorted. */
+export function webAssistSitePermissionChoices(ses: Session): Array<{ origin: string; permission: string; label: string; allowed: boolean }> {
+  const state = configured.get(ses);
+  if (!state) return [];
+  return [...state.choices.entries()].flatMap(([key, allowed]) => {
+    const [origin, permission] = key.split('\u0000');
+    return origin && permission ? [{ origin, permission, label: namedPermission(permission), allowed }] : [];
+  }).sort((a, b) => a.origin.localeCompare(b.origin) || a.label.localeCompare(b.label));
+}
+
+/** Forget one site's choices, or every site's; pending requests are denied. */
+export function resetWebAssistOriginPermissions(ses: Session, origin?: string): number {
+  const state = configured.get(ses);
+  if (!state) return 0;
+  const origins = new Set([...state.choices.keys(), ...state.devices.keys()].map(key => key.split('\u0000')[0]));
+  const targets = origin === undefined ? [...origins] : [originFor(origin) || origin].filter(value => origins.has(value));
+  for (const target of targets) resetOrigin(state, target);
+  return targets.length;
 }

@@ -8,6 +8,38 @@ export const OFFICE_RENDER_ASSET_HOSTS: readonly string[] = Object.freeze([
 ]);
 
 export function hardenOfficeHtml(source: string, allowRenderAssets = false): string {
+  // The read-only viewer intentionally cannot load remote/relative styles.
+  // Remove these inert links before navigation rather than issuing requests
+  // that CSP must reject (OfficeCLI emits repeated external font links).
+  // The CSP below remains the security boundary; render-asset mode is unchanged.
+  let presentation = allowRenderAssets ? source : source.replace(
+    /<link\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi,
+    tag => {
+      const attributes = new Map<string, string>();
+      const pattern = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      for (const match of tag.slice(5, -1).matchAll(pattern)) {
+        attributes.set(match[1].toLowerCase(), match[2] ?? match[3] ?? match[4] ?? '');
+      }
+      return attributes.get('rel')?.toLowerCase().split(/\s+/).includes('stylesheet')
+        && !/^data:/i.test((attributes.get('href') || '').trim()) ? '' : tag;
+    },
+  );
+  if (!allowRenderAssets) presentation = presentation.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
+    (_tag, open: string, css: string, close: string) => open + css.replace(
+      /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)|"([^"]*)"|'([^']*)')[^;]*;/gi,
+      (rule, ...groups: unknown[]) => {
+        const target = groups.slice(0, 5).find(value => typeof value === 'string' && value.length);
+        return typeof target === 'string' && /^data:/i.test(target.trim()) ? rule : '';
+      },
+    ) + close,
+  );
+  if (!allowRenderAssets) presentation = presentation.replace(
+    /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi,
+    (tag, script: string) => script.includes('https://d.officecli.ai/fonts/css2?')
+      && script.includes('fams.forEach') && !script.includes('_katexLoading')
+      && !script.includes('__paginateWord') ? '' : tag,
+  );
   const assets = allowRenderAssets
     ? ` 'self' ${OFFICE_RENDER_ASSET_HOSTS.map(host => `https://${host}`).join(' ')}`
     : '';
@@ -25,7 +57,7 @@ export function hardenOfficeHtml(source: string, allowRenderAssets = false): str
     "form-action 'none'",
   ].join('; ');
   const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
-  const withoutBase = source
+  const withoutBase = presentation
     .replace(/<base\b[^>]*>/gi, '')
     .replace(
       /\b(href|src)\s*=\s*(["'])\s*javascript:[\s\S]*?\2/gi,

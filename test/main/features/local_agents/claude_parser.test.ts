@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildClaudeArgs, mapClaudeEvent, extractClaudeUsage } from '../../../../src/main/features/local_agents/backends/claude';
+import { buildClaudeArgs, claudeMcpPermissionCall, mapClaudeEvent, extractClaudeUsage } from '../../../../src/main/features/local_agents/backends/claude';
 
 describe('local_agents/backends/claude › mapClaudeEvent', () => {
   it('keeps interleaved subagent reports in their tool process without corrupting the main stream', () => {
@@ -755,6 +755,34 @@ describe('local_agents/backends/claude › Orkas permissions', () => {
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 4)).toEqual([
       '--model', 'opus', '--effort', 'high',
     ]);
+  });
+
+  // Request shapes captured 2026-11-28 from real Claude Code 2.1.332 and 2.0.0.
+  it.each([
+    {
+      label: '2.1 request with the configured server name',
+      request: { tool_name: 'mcp__orkas__orkas_list_skills', mcp_server: { name: 'orkas', source: 'dynamic' }, display_name: 'Orkas List Skills' },
+      server: 'orkas', tool: 'orkas_list_skills',
+    },
+    { label: '2.0.0 request with only the tool name', request: { tool_name: 'mcp__orkas__inner_browser' }, server: 'orkas', tool: 'inner_browser' },
+    { label: 'server name normalized in the tool name', request: { tool_name: 'mcp__My_Files__read_file', mcp_server: { name: 'My Files' } }, server: 'My Files', tool: 'read_file' },
+    { label: 'double underscore inside the configured name', request: { tool_name: 'mcp__a__b__run', mcp_server: { name: 'a__b' } }, server: 'a__b', tool: 'run' },
+    { label: 'tool name with its own underscores', request: { tool_name: 'mcp__github__create__issue' }, server: 'github', tool: 'create__issue' },
+  ])('identifies the MCP call in a $label', ({ request, server, tool }) => {
+    const input = { operation: 'observe' };
+    expect(claudeMcpPermissionCall(request, input)).toEqual({ mcpCall: { server, tool, input } });
+  });
+
+  it.each([
+    { tool_name: 'Bash' },
+    { tool_name: 'WebFetch', mcp_server: { name: 'orkas' } },
+    { tool_name: 'mcp__orkas' },
+    { tool_name: 'mcp____tool' },
+    { tool_name: 'mcp__orkas__' },
+    { tool_name: 42 },
+    {},
+  ])('leaves a non-MCP or incomplete name %o undescribed', (request) => {
+    expect(claudeMcpPermissionCall(request as any, {})).toEqual({});
   });
 
   it('adds optional hook events only when the selected binary advertises them', () => {

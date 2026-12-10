@@ -163,6 +163,7 @@ test.describe('settings persistence', () => {
     const languageSelect = orkas.page.locator('#settings-language-select');
     const notifications = orkas.page.locator('#settings-task-notifications-toggle');
     await expect(languageSelect).toHaveAttribute('data-value', 'en');
+    await expect(notifications).toHaveAccessibleName('System notifications');
     await expect(notifications).toBeChecked();
 
     await languageSelect.locator('.ai-select-trigger').click();

@@ -754,6 +754,92 @@ describe('project_tasks › persistence failure recovery', () => {
     expect(await pt.getTask(TEST_UID, pid, created.task.id)).toMatchObject({ origin_cid: 'next-execution', status: 'todo' });
     expect(changes).toHaveLength(1);
   });
+});
+
+// Requester decision 2026-11-30: dependencies become settable by Commander,
+// Agents and CLIs so "test, then approved review, then the next stage" holds;
+// auto-advance and Process now wait for them.
+describe('project_tasks › dependencies', () => {
+  async function tool(pid: string) {
+    const { createProjectTasksHandler } = await import('../../../src/main/features/project_tasks_tool_handler');
+    const { createProjectTasksTool } = await import('../../../src/core-agent/src/tools/project-tasks-tool');
+    const t = createProjectTasksTool(createProjectTasksHandler(TEST_UID, pid, 'c-deps', new Map()));
+    return async (input: Record<string, unknown>) => {
+      const result = await t.execute(input, { state: {} });
+      return { ...JSON.parse(result.content), isError: !!result.isError };
+    };
+  }
+
+  it('creates and replaces dependencies through the tool, and an empty list clears them', async () => {
+    const { pt, pid } = await setup();
+    const call = await tool(pid);
+    const test = await call({ action: 'create', content: 'Run the stage tests' });
+    const review = await call({ action: 'create', content: 'Approve the stage', depends_on: [test.task.id] });
+    expect(review.ok).toBe(true);
+    expect(review.task.depends_on).toEqual([test.task.id]);
+    const next = await call({ action: 'create', content: 'Start the next stage' });
+    expect((await call({ action: 'update', task_id: next.task.id, depends_on: [review.task.id, test.task.id] })).ok).toBe(true);
+    expect((await pt.getTask(TEST_UID, pid, next.task.id))?.depends_on).toEqual([review.task.id, test.task.id]);
+    expect((await call({ action: 'update', task_id: next.task.id, depends_on: [] })).ok).toBe(true);
+    expect((await pt.getTask(TEST_UID, pid, next.task.id))?.depends_on).toBeUndefined();
+  });
+
+  it('keeps concurrent tool edits from making two tasks wait on each other', async () => {
+    const { pt, pid } = await setup();
+    const first = await tool(pid);
+    const second = await tool(pid);
+    const a = (await first({ action: 'create', content: 'Prepare the result' })).task.id;
+    const b = (await second({ action: 'create', content: 'Check the result' })).task.id;
+    const edits = await Promise.all([
+      first({ action: 'update', task_id: a, depends_on: [b] }),
+      second({ action: 'update', task_id: b, depends_on: [a] }),
+    ]);
+    expect(edits.filter(edit => edit.ok)).toHaveLength(1);
+    expect(edits.find(edit => !edit.ok)?.error).toBe('dependency_cycle');
+    const tasks = await pt.listTasks(TEST_UID, pid);
+    expect(tasks.filter(task => pt.openDependencies(task, tasks).length === 0)).toHaveLength(1);
+  });
+
+  it('rejects unknown ids, the to-do itself and a cycle at the tool boundary', async () => {
+    const { pt, pid } = await setup();
+    const a = await pt.createTask(TEST_UID, pid, { content: 'A' });
+    const b = await pt.createTask(TEST_UID, pid, { content: 'B', depends_on: [(a as any).task.id] });
+    const aId = (a as any).task.id; const bId = (b as any).task.id;
+    const call = await tool(pid);
+    expect(await call({ action: 'create', content: 'C', depends_on: ['t_000000000000'] }))
+      .toMatchObject({ ok: false, error: 'dependency_not_found' });
+    expect(await call({ action: 'update', task_id: aId, depends_on: [aId] })).toMatchObject({ ok: false, error: 'dependency_self' });
+    expect(await call({ action: 'update', task_id: aId, depends_on: [bId] })).toMatchObject({ ok: false, error: 'dependency_cycle' });
+    expect((await pt.getTask(TEST_UID, pid, aId))?.depends_on).toBeUndefined();
+    // The store keeps its legacy sanitizing for direct callers.
+    expect((await pt.createTask(TEST_UID, pid, { content: 'D', depends_on: ['t_000000000000'] })).ok).toBe(true);
+    expect((await call({ action: 'update', task_id: aId, depends_on: 'B' })).error).toMatch(/depends_on must be a list/);
+  });
+
+  it('lists only open dependencies; a missing one counts as resolved', async () => {
+    const { pt, pid } = await setup();
+    const a = (await pt.createTask(TEST_UID, pid, { content: 'A' }) as any).task;
+    const b = (await pt.createTask(TEST_UID, pid, { content: 'B' }) as any).task;
+    const c = (await pt.createTask(TEST_UID, pid, { content: 'C', depends_on: [a.id, b.id] }) as any).task;
+    await pt.updateTask(TEST_UID, pid, a.id, { status: 'done' });
+    expect(pt.openDependencies(c, await pt.listTasks(TEST_UID, pid)).map((t) => t.id)).toEqual([b.id]);
+    await pt.deleteTask(TEST_UID, pid, b.id);
+    expect(pt.openDependencies(await pt.getTask(TEST_UID, pid, c.id) as any, await pt.listTasks(TEST_UID, pid))).toEqual([]);
+  });
+
+  it('describes the field where dependencies are written', async () => {
+    const { pid } = await setup();
+    const { createProjectTasksHandler } = await import('../../../src/main/features/project_tasks_tool_handler');
+    const { createProjectTasksTool } = await import('../../../src/core-agent/src/tools/project-tasks-tool');
+    const t = createProjectTasksTool(createProjectTasksHandler(TEST_UID, pid, 'c-deps', new Map()));
+    const field = (t.inputSchema as any).properties.depends_on;
+    expect(field).toMatchObject({ type: 'array', maxItems: 20 });
+    expect(field.description).toBe('Create/update: ids of to-dos in this scope that must be done first; '
+      + 'auto-advance and Process now wait for them. Update replaces the list; [] clears it.');
+  });
+});
+
+describe('project_tasks › model task view', () => {
 
   it('rejects a failed review write without notification, then releases the lock for independent edits and retry', async () => {
     const { pt, pid } = await setup();
@@ -815,6 +901,37 @@ describe('project_tasks › retired status compatibility', () => {
     expect(await pt.listTasks(TEST_UID, pid)).toEqual([created.task]);
   });
 
+  // A user who approves in the app changes only the status; the note written
+  // for review stays. The view says whose decision the current status is.
+  it('says when the user set the current status in the app, until a model changes it', async () => {
+    const { pt, pid } = await setup();
+    const created = await pt.createTask(TEST_UID, pid, { content: 'risk table', created_by: 'agent' });
+    if (!created.ok) throw new Error(created.error);
+    const id = created.task.id;
+    expect(pt.taskView(created.task)).not.toHaveProperty('status_changed_by');
+    const review = await pt.updateTask(TEST_UID, pid, id, { status: 'review', note: 'risk.json is ready, awaiting review' });
+    if (!review.ok) throw new Error(review.error);
+    expect(pt.taskView(review.task)).not.toHaveProperty('status_changed_by');
+
+    const approved = await pt.decideReview(TEST_UID, pid, id, 'approved');
+    if (!approved.ok) throw new Error(approved.error);
+    expect(pt.taskView(approved.task)).toMatchObject({
+      status: 'done', status_changed_by: 'user', note: 'risk.json is ready, awaiting review',
+    });
+    // A note-only edit by a model leaves the user's status decision in place.
+    const noted = await pt.updateTask(TEST_UID, pid, id, { note: 'risk.json approved' });
+    if (!noted.ok) throw new Error(noted.error);
+    expect(pt.taskView(noted.task)).toMatchObject({ status: 'done', status_changed_by: 'user' });
+    // A later status change by a model is no longer the user's.
+    const reopened = await pt.updateTask(TEST_UID, pid, id, { status: 'review' });
+    if (!reopened.ok) throw new Error(reopened.error);
+    expect(pt.taskView(reopened.task)).not.toHaveProperty('status_changed_by');
+
+    const own = await pt.createTask(TEST_UID, pid, { content: 'made in the editor' });
+    if (!own.ok) throw new Error(own.error);
+    expect(pt.taskView(own.task)).toMatchObject({ status: 'todo', status_changed_by: 'user' });
+  });
+
   it.each(['global', 'project'])('preserves legacy stages and context in %s across reads, edits, and restart', async (scope) => {
     const setupResult = await setup();
     const { pt } = setupResult;
@@ -828,7 +945,8 @@ describe('project_tasks › retired status compatibility', () => {
       });
       if (!created.ok) throw new Error('task fixture failed');
       const file = pid ? taskFile(pid, created.task.id) : globalTaskFile(created.task.id);
-      const legacy = { ...created.task, status: oldStatus, result_ref: 'progress.md', attachments: ['brief.txt'],
+      const { definition_updated_at: _newClock, ...legacyTask } = created.task;
+      const legacy = { ...legacyTask, status: oldStatus, result_ref: 'progress.md', attachments: ['brief.txt'],
         done_at: '2026-01-01T00:00:00.000Z' };
       const originalBytes = JSON.stringify(legacy);
       fs.writeFileSync(file, originalBytes);
@@ -847,7 +965,8 @@ describe('project_tasks › retired status compatibility', () => {
       // Editing advances updated_at; legacy content and its other timestamps survive.
       const { updated_at: previousUpdatedAt, content: _previousContent, ...preservedContext } = expected;
       expect(persisted).toMatchObject({ ...preservedContext, content: 'Input received' });
-      expect(Date.parse(persisted.updated_at)).toBeGreaterThanOrEqual(Date.parse(previousUpdatedAt));
+      expect(Date.parse(persisted.updated_at)).toBeGreaterThan(Date.parse(previousUpdatedAt));
+      expect(persisted.definition_updated_at).toBe(persisted.updated_at);
       expect(persisted).not.toHaveProperty('done_at');
       expect(persisted).not.toHaveProperty('result_ref');
       vi.resetModules();
@@ -896,12 +1015,16 @@ describe('project_tasks › single content compatibility', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
     expect((await pt.updateTask(TEST_UID, pid, tid, { content: content + '\n补充检查。' })).ok).toBe(true);
     const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
-    expect(persisted).toEqual({ ...metadata, ...responsibility, content: content + '\n补充检查。', updated_at: expect.any(String) });
+    expect(persisted).toEqual({ ...metadata, ...responsibility, content: content + '\n补充检查。',
+      updated_at: expect.any(String), definition_updated_at: expect.any(String) });
+    expect(persisted.definition_updated_at).toBe(persisted.updated_at);
     vi.resetModules();
     const reloaded = await import('../../../src/main/features/project_tasks');
     expect(await reloaded.getTask(TEST_UID, pid, tid)).toEqual(persisted);
     expect((await reloaded.updateTask(TEST_UID, pid, tid, { status: 'done' })).ok).toBe(true);
-    expect((await reloaded.getTask(TEST_UID, pid, tid))?.content).toBe(content + '\n补充检查。');
+    expect(await reloaded.getTask(TEST_UID, pid, tid)).toMatchObject({
+      content: content + '\n补充检查。', status: 'done', definition_updated_at: persisted.definition_updated_at,
+    });
   });
 
   it('prefers canonical content and rejects invalid replacements without changing storage', async () => {
@@ -964,13 +1087,15 @@ describe('previewed to-do cleanup', () => {
         updated_at: task.updated_at };
       const reopened = await pt.updateTask(TEST_UID, target, task.id, { status: 'progress' });
       if (!reopened.ok) throw new Error('fixture reopen failed');
-      expect(reopened.task.updated_at).toBe(task.updated_at);
+      expect(Date.parse(reopened.task.updated_at)).toBe(Date.parse(task.updated_at) + 1);
+      expect(reopened.task.status_changed_at).toBe(reopened.task.updated_at);
+      expect(reopened.task.definition_updated_at).toBe(task.definition_updated_at);
       expect(reopened.task.content).toBe(task.content);
       expect(await pt.deleteTask(TEST_UID, target, task.id, { expectedTask }))
         .toEqual({ ok: false, error: 'task_changed' });
       expect(await pt.getTask(TEST_UID, target, task.id)).toMatchObject({ content: 'Work to resume', status: 'progress' });
       // Choosing All statuses in a later review may intentionally remove it.
-      expect(await pt.deleteTask(TEST_UID, target, task.id, { expectedTask: { ...expectedTask, status: 'progress' } }))
+      expect(await pt.deleteTask(TEST_UID, target, task.id, { expectedTask: { ...expectedTask, status: 'progress', updated_at: reopened.task.updated_at } }))
         .toEqual({ ok: true });
       expect(await pt.getTask(TEST_UID, target, task.id)).toBeNull();
     } finally { vi.useRealTimers(); }
@@ -1276,8 +1401,8 @@ it('persists, updates, attaches, and deletes a to-do without any project', async
 it.each(['project', 'global'] as const)('keeps repeated %s updates read-only, then persists a real edit with the same status', async (scope) => {
     const { pt, pid: projectId } = await setup();
     const pid = scope === 'project' ? projectId : '';
-    const storage = await import('../../../src/main/storage');
-    const clock = vi.spyOn(storage, 'nowIso').mockReturnValue('2026-10-23T16:21:17');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-23T16:21:17Z'));
     try {
       const created = await pt.createTask(TEST_UID, pid, { content: 'Paused prerequisite' });
       if (!created.ok) throw new Error('task fixture failed');
@@ -1288,7 +1413,7 @@ it.each(['project', 'global'] as const)('keeps repeated %s updates read-only, th
       const modified = fs.statSync(file).mtimeMs;
       const events: unknown[] = [];
       pt.onTasksChanged(event => events.push(event));
-      clock.mockReturnValue('2026-10-23T16:21:58');
+      vi.setSystemTime(new Date('2026-10-23T16:21:58Z'));
 
       // Historical pause trace: todo_tasks.update sent the existing status.
       expect(await pt.updateTask(TEST_UID, pid, id, { status: 'todo' })).toEqual({ ok: true, task: before });
@@ -1308,12 +1433,12 @@ it.each(['project', 'global'] as const)('keeps repeated %s updates read-only, th
       expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
       expect(events).toEqual([]);
       expect(await pt.updateTask(TEST_UID, pid, id, { status: 'todo', content: 'Authorized revised requirement' }))
-        .toMatchObject({ ok: true, task: { content: 'Authorized revised requirement', updated_at: '2026-10-23T16:21:58' } });
+        .toMatchObject({ ok: true, task: { content: 'Authorized revised requirement', updated_at: '2026-10-23T16:21:58.000Z', status_changed_at: '2026-10-23T16:21:17.000Z' } });
       expect(events).toHaveLength(1);
       vi.resetModules();
       const reopened = await import('../../../src/main/features/project_tasks');
       expect(await reopened.getTask(TEST_UID, pid, id)).toMatchObject({ content: 'Authorized revised requirement', status: 'todo' });
-    } finally { clock.mockRestore(); }
+    } finally { vi.useRealTimers(); }
   });
 
 it.each(['progress', 'review', 'done'] as const)('does not refresh timestamps when reapplying %s', async status => {
@@ -1479,6 +1604,20 @@ it('keeps read-only task navigation associated with current local scope through 
 // bounded result note. The "since the user was last here" digest reads both to
 // say what finished, where the result is, and what is stuck.
 describe('project_tasks › status time and result note', () => {
+  it('opens a to-do with Unix seconds and legacy ISO times without changing its due date', async () => {
+    const { pt, pid } = await setup();
+    const created = await pt.createTask(TEST_UID, pid, { content: 'Draft the launch brief' });
+    if (!created.ok) throw new Error(created.error);
+    const id = created.task.id;
+    fs.writeFileSync(taskFile(pid, id), JSON.stringify({ ...created.task,
+      created_at: 1795399200, updated_at: '2026-11-23T11:00:00+08:00',
+      status_changed_at: 1795399200, due_at: '2026-11-30' }));
+
+    const read = await pt.getTask(TEST_UID, pid, id);
+    expect(read).toMatchObject({ created_at: '2026-11-23T02:00:00.000Z',
+      status_changed_at: '2026-11-23T02:00:00.000Z', due_at: '2026-11-30' });
+    expect(Date.parse(read!.updated_at)).toBe(1795402800000);
+  });
   it('stamps when the current status began, and only a status change moves it', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -1528,6 +1667,51 @@ describe('project_tasks › status time and result note', () => {
     const stored = await pt.getTask(TEST_UID, pid, id);
     expect(stored).not.toHaveProperty('note');
     expect(stored).not.toHaveProperty('note_kind');
+  });
+
+  // A pause is not a result or a blocker: on "pause, wait for me to come back"
+  // Commander wrote "project paused, waiting for the user" notes (2 of 6 runs,
+  // commander-benchmark-optimization P4). The CLI bridge mirrors this field.
+  it('asks for a concrete user action on a confirmed blocker and preserves guidance for results and pauses', async () => {
+    const { pid } = await setup();
+    const { createProjectTasksHandler } = await import('../../../src/main/features/project_tasks_tool_handler');
+    const { createProjectTasksTool } = await import('../../../src/core-agent/src/tools/project-tasks-tool');
+    const tool = createProjectTasksTool(createProjectTasksHandler(TEST_UID, pid, 'c-note', new Map()));
+    const { note, note_kind: kind } = (tool.inputSchema as any).properties;
+    expect(note.description).toContain('what was delivered and where');
+    expect(note.description).toContain('ask the user for a specific action');
+    expect(note.description).toContain('Explain the obstacle.');
+    expect(note.description).toContain('Not for a pause or a plan.');
+    expect(kind.description).toMatch(/blocker only for a confirmed obstacle requiring user action/i);
+    expect(kind.description).toContain('a specific check if the fix is unknown');
+  });
+
+  // Auto-advance selects only `todo` tasks (project_driver.ts nextActionableTask).
+  // A user's coordinating Agent created every hand-off as `progress`, so the
+  // enabled auto-advance never ran one (U005, 2026-11). The CLI bridge mirrors this field.
+  it('marks work not yet started as todo, because auto-advance runs only todo', async () => {
+    const { pid } = await setup();
+    const { createProjectTasksHandler } = await import('../../../src/main/features/project_tasks_tool_handler');
+    const { createProjectTasksTool } = await import('../../../src/core-agent/src/tools/project-tasks-tool');
+    const tool = createProjectTasksTool(createProjectTasksHandler(TEST_UID, pid, 'c-status', new Map()));
+    const status = (tool.inputSchema as any).properties.status.description as string;
+    expect(status).toContain('Create/update: use run target status, else todo if unstarted (only todo auto-advances).');
+  });
+
+  it('projects only the saved local note through result, blocker and clear', async () => {
+    const { pt, pid } = await setup();
+    const created = await pt.createTask(TEST_UID, pid, { content: 'Review the draft' });
+    if (!created.ok) throw new Error(created.error);
+    const id = created.task.id;
+    const readView = async () => pt.taskView((await pt.getTask(TEST_UID, pid, id))!);
+    expect(await pt.updateTask(TEST_UID, pid, id, { note: 'Original result', note_kind: 'result' })).toMatchObject({ ok: true });
+    expect(await readView()).toMatchObject({ note: 'Original result', note_kind: 'result' });
+    expect(await pt.updateTask(TEST_UID, pid, id, { note: 'Access needed', note_kind: 'blocker' })).toMatchObject({ ok: true });
+    expect(await readView()).toMatchObject({ note: 'Access needed', note_kind: 'blocker' });
+    expect(await pt.updateTask(TEST_UID, pid, id, { note: '' })).toMatchObject({ ok: true });
+    const cleared = await readView();
+    expect(cleared).not.toHaveProperty('note');
+    expect(cleared).not.toHaveProperty('note_kind');
   });
 
   it('round-trips 300 Unicode characters in a private result note', async () => {

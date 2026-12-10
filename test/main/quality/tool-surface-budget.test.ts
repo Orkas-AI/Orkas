@@ -53,7 +53,11 @@ const COMMANDER_DIRECTORY_BUDGET_TOKENS = 1_500;
 const COMMANDER_COMMON_INITIAL_BUDGET_TOKENS = 6_500;
 // The approved shared browser adds one initially active definition, including
 // task-turn retention. Keep its cost separate so the existing corpus cannot grow.
-const BROWSER_DEFINITION_BUDGET_TOKENS = 1_000;
+// 2026-11-27: requester raised it from 1000 to 1050 for the page-size field
+// (browser proposal D1); it measures 1050 with the field.
+// 2026-12-02: raised to 1200 for the requester-requested act batch field
+// (steps); it measures 1187 with the field, 1049 without.
+const BROWSER_DEFINITION_BUDGET_TOKENS = 1_200;
 
 // Capability inventory remains bounded independently of initial token overhead.
 // agent-initial-overhead.test.ts owns the uniform, fully assembled request budget.

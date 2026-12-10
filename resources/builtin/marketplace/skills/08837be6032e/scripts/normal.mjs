@@ -50,6 +50,11 @@ function erfcPositive(x) {
   return t * Math.exp(-x * x + 0.5 * (coefficients[0] + ty * d) - dd);
 }
 
+// Standard normal upper-tail probability P(Z >= z), from the same erfc kernel.
+export function normalUpperTail(z) {
+  return z >= 0 ? erfcPositive(z / Math.SQRT2) / 2 : 1 - erfcPositive(-z / Math.SQRT2) / 2;
+}
+
 // Caller validates 0 < confidenceLevel < 1. Every representable level in
 // that range has a critical value below 10; no arbitrary confidence presets.
 export function normalCritical(confidenceLevel) {

@@ -165,9 +165,9 @@ describe("Model Eval process-log policy", () => {
     expect(prose.finish()).toMatchObject({ passed: false });
   });
 
-  it('attributes native provider failures and retries without turning a failed request into a pass', () => {
+  it.each(['stream', 'complete'])('attributes native provider %s failures and retries without turning a failed request into a pass', operation => {
     const logs = createModelEvalLogCollector('context');
-    const failure = "[pi-provider] provider stream failed {\n  phase: 'before_response',\n  source: 'transport',\n  code: 'ECONNRESET',\n  elapsedMs: 5012,\n  aborted: false\n}\n";
+    const failure = `[pi-provider] provider ${operation} failed {\n  phase: 'before_response',\n  source: 'transport',\n  code: 'ECONNRESET',\n  elapsedMs: 5012,\n  aborted: false\n}\n`;
     const retry = "[agent-runner] retrying provider request { kind: 'connection_dropped', attempt: 1, maxRetries: 1, waitMs: 1187 }\n";
     const text = failure.repeat(3) + retry + failure.repeat(3);
     for (let offset = 0; offset < text.length; offset += 19) logs.ingest('stderr', text.slice(offset, offset + 19));
@@ -545,6 +545,9 @@ describe("Model Eval process-log policy", () => {
       '  input_parse: {',
       "    stream_json: 'strict',",
       "    tolerant_parse: 'unknown',",
+      "    json_root: 'object',",
+      '    stream_chars: 749,',
+      '    stream_chunks: 164,',
       '    parsed_input_matches: true',
       '  },',
       "  call_hash: '2c00439c3cb8',",
@@ -563,6 +566,8 @@ describe("Model Eval process-log policy", () => {
       record.replace("  runner_ref: 'a9008ca835625aa1d0447cd5',", "  secret: 'unclassified',"),
       record.replace("    tolerant_parse: 'unknown',", "    error: 'unclassified',"),
       record.replace("    stream_json: 'strict',", "    stream_json: 'unclassified',"),
+      record.replace("    json_root: 'object',", "    json_root: 'unexpected',"),
+      record.replace('    stream_chars: 749,', '    stream_chars: 1000000001,'),
       `${record}\n  batch_sequence: 11,`,
     ]) {
       const rejected = createModelEvalLogCollector('runtime');

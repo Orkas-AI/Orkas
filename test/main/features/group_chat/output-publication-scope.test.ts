@@ -275,8 +275,11 @@ describe('produced-file finalization is scoped by the managed-root boundary', ()
           imageStudioNativePngDelivery: opts.imageStudioNativePngDelivery,
         }).find(tool => tool.name === 'publish_outputs')!;
         const receipt = JSON.parse((await publish.execute({ paths: [candidate, note] }, { workingDir: wsRoot } as any)).content);
-        if (mode === 'ordinary') expect(receipt).toMatchObject({ published: 2 });
+        if (mode === 'ordinary') expect(receipt).toMatchObject({
+          evidence_scope: 'turn_output_selection', selection_complete: true, requested: 2, published: 2,
+        });
         else expect(receipt).toMatchObject({
+          evidence_scope: 'turn_output_selection', selection_complete: false, requested: 2,
           status: 'incomplete', published: 1, blocked_candidates: [candidate],
           next_action: expect.stringContaining('project.export'),
         });

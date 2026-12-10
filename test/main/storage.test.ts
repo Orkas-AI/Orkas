@@ -6,11 +6,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   nowIso, genUserId, genId12, safeId,
-  readJson, readJsonSync, writeJson, writeJsonSync, linkWithRetry,
-  writeTextAtomicSync, writeTextAtomicGuardedSync, appendJsonl, appendJsonlAtomic,
+  readJson, readJsonSync, writeJson, writeJsonSync, linkWithRetry, retryFileRead,
+  writeTextAtomicSync, writeTextAtomicGuardedSync, replaceTextAtomic, appendJsonl, appendJsonlAtomic,
+  onAtomicFileCommit,
   invalidateLineCount, rewriteJsonlLine, readJsonl, readJsonlPage, readJsonlPageWithOffsets,
   readJsonlWindow, readJsonlWindowAtMatch, readJsonlAppendRecord, __storageTestHooks,
 } from '../../src/main/storage';
+import { readEditableText } from '../../src/main/util/text-preview';
 
 let tmpDir: string;
 
@@ -27,6 +29,66 @@ function eperm(): NodeJS.ErrnoException {
   err.code = 'EPERM';
   return err;
 }
+
+describe('storage › bounded read retry', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('has no waiting or extra read on the successful path', async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(() => 'saved bytes');
+    await expect(retryFileRead(read)).resolves.toBe('saved bytes');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits asynchronously for 200 ms and then 1000 ms, retaining the last error on exhaustion', async () => {
+    vi.useFakeTimers();
+    const failures = ['UNKNOWN', 'EIO', 'EBUSY'].map(code => Object.assign(new Error(code), { code }));
+    const read = vi.fn(() => { throw failures[read.mock.calls.length - 1]; });
+    const pending = retryFileRead(read);
+    const result = expect(pending).rejects.toBe(failures[2]);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(199);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['UNKNOWN', 'EIO', 'EBUSY', 'EAGAIN', 'EINTR', 'EMFILE', 'ENFILE', 'EPERM', 'EACCES'])(
+    'allows bounded recovery from %s on any platform', async code => {
+      vi.useFakeTimers();
+      const read = vi.fn().mockRejectedValueOnce(Object.assign(new Error(code), { code })).mockResolvedValueOnce('recovered');
+      const result = retryFileRead(read);
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(result).resolves.toBe('recovered');
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['ENOENT', 'ENOTDIR', 'EISDIR', 'EINVAL', 'ENOSPC'])('does not retry %s', async code => {
+    vi.useFakeTimers();
+    const failure = Object.assign(new Error(code), { code });
+    const read = vi.fn(() => { throw failure; });
+    await expect(retryFileRead(read)).rejects.toBe(failure);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not retry errors outside the native read boundary even if their code looks retryable', async () => {
+    vi.useFakeTimers();
+    const failure = Object.assign(new Error('decode failed'), { code: 'EIO' });
+    const read = vi.fn(() => { throw failure; });
+    await expect(retryFileRead(read, { isReadFailure: () => false })).rejects.toBe(failure);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe('storage › timestamps & ids', () => {
   it('nowIso renders local time as YYYY-MM-DDTHH:MM:SS without TZ', () => {
@@ -293,6 +355,21 @@ describe('storage › JSON IO', () => {
 });
 
 describe('storage › writeTextAtomicSync', () => {
+  it('reports only committed writes with the final bytes already visible to subscribers', async () => {
+    const asyncPath = path.join(tmpDir, 'agent.json');
+    const textPath = path.join(tmpDir, 'SKILL.md');
+    const observed: Array<[string, string]> = [];
+    const unsubscribe = onAtomicFileCommit(file => observed.push([file, fs.readFileSync(file, 'utf8')]));
+    try {
+      await writeJson(asyncPath, { saved: true }, { shouldCommit: () => false });
+      expect(writeTextAtomicGuardedSync(textPath, 'rejected', () => false)).toBe(false);
+      expect(observed).toEqual([]);
+      await writeJson(asyncPath, { saved: true });
+      writeTextAtomicSync(textPath, 'committed');
+      expect(observed).toEqual([[asyncPath, '{\n  "saved": true\n}'], [textPath, 'committed']]);
+    } finally { unsubscribe(); }
+  });
+
   it('does not publish a superseded snapshot and cleans its temporary file', () => {
     const file = path.join(tmpDir, 'guarded.md');
     fs.writeFileSync(file, 'newer save');
@@ -332,6 +409,49 @@ describe('storage › writeTextAtomicSync', () => {
     const p = path.join(tmpDir, 'l.txt');
     writeTextAtomicSync(p, 'café', 'latin1');
     expect(fs.readFileSync(p, 'latin1')).toBe('café');
+  });
+});
+
+describe('storage › replaceTextAtomic', () => {
+  it('counts the original BOM in the saved byte limit and permits a fitting retry', async () => {
+    const file = path.join(tmpDir, 'orders.csv');
+    const original = Buffer.from('\uFEFFold');
+    fs.writeFileSync(file, original);
+    const maxBytes = 7;
+    const { editRevision } = readEditableText(file, maxBytes);
+
+    await expect(replaceTextAtomic(file, '12345', editRevision, maxBytes)).rejects.toThrow('too_large');
+    expect(fs.readFileSync(file)).toEqual(original);
+    const saved = await replaceTextAtomic(file, '1234', editRevision, maxBytes);
+    expect(fs.readFileSync(file)).toEqual(Buffer.from('\uFEFF1234'));
+    expect(readEditableText(file, maxBytes).editRevision).toBe(saved);
+    expect(fs.readdirSync(tmpDir)).toEqual(['orders.csv']);
+  });
+
+  it.each([false, true])('rechecks the revision after a sharing violation (changed: %s)', async (changed) => {
+    const file = path.join(tmpDir, 'note.txt');
+    fs.writeFileSync(file, 'original');
+    const maxBytes = 1024;
+    const { editRevision } = readEditableText(file, maxBytes);
+    const rename = vi.spyOn(nativeFs, 'renameSync').mockImplementationOnce(() => { throw eperm(); });
+    syncBuiltinESMExports();
+    try {
+      const saving = replaceTextAtomic(file, 'edited', editRevision, maxBytes);
+      if (changed) {
+        fs.writeFileSync(file, 'newer edit');
+        await expect(saving).rejects.toThrow('file_edit_conflict');
+        expect(fs.readFileSync(file, 'utf8')).toBe('newer edit');
+        expect(rename).toHaveBeenCalledTimes(1);
+      } else {
+        const savedRevision = await saving;
+        expect(readEditableText(file, maxBytes)).toMatchObject({ text: 'edited', editRevision: savedRevision });
+        expect(rename).toHaveBeenCalledTimes(2);
+      }
+      expect(fs.readdirSync(tmpDir)).toEqual(['note.txt']);
+    } finally {
+      rename.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 });
 

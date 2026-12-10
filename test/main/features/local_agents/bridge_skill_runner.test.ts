@@ -79,7 +79,8 @@ afterEach(() => {
 });
 
 describe('CLI bridge Skill runner', () => {
-  it.each(['missing', 'shadowed', 'inherited'])('runs nested Skill commands when system Node is %s', async (systemNode) => {
+  it.each([['missing', 'js'], ['shadowed', 'js'], ['inherited', 'js'], ['missing', 'cjs']])(
+    'runs nested Skill commands when system Node is %s using .%s', async (systemNode, ext) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-skill runtime-'));
     tempDirs.push(dir);
     const runtimeDir = path.join(dir, 'runtime 工具 bin');
@@ -97,7 +98,7 @@ describe('CLI bridge Skill runner', () => {
     }
     const skillDir = path.join(dir, 'skill');
     fs.mkdirSync(path.join(skillDir, 'scripts'), { recursive: true });
-    fs.writeFileSync(path.join(skillDir, 'scripts', 'run.js'), `
+    fs.writeFileSync(path.join(skillDir, 'scripts', `run.${ext}`), `
       module.exports = () => {
         const result = require('node:child_process').spawnSync('node',
           ['-e', 'process.stdout.write(JSON.stringify({ executable: process.execPath, value: 42 }))'],

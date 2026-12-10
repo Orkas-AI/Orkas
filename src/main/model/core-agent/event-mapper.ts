@@ -48,7 +48,7 @@ import {
   classifyTransientNetworkErrorForDisplay,
   isStorageFullError,
 } from '../../../core-agent/src/shared/errors';
-import { formatUserVisibleModelError } from './user-visible-errors';
+import { formatUserVisibleModelError, providerHttpErrorLabel, providerRejectionDetail } from './user-visible-errors';
 import { providerCredentialFailure } from '../../../core-agent/src/shared/provider-error-facts';
 import { sanitizeLogTextForUpload } from '../../util/log-sanitize';
 import { redactPaths } from '../../util/redact';
@@ -128,6 +128,7 @@ export interface MapCoreAgentEventsOptions {
    *  end on another provider than the run's primary label; a terminal error
    *  is attributed (and Orkas billing trusted) by the provider that produced it. */
   outcomeProviderId?: () => string | undefined;
+  outcomeModelLabel?: () => string | undefined;
   /** Whether development-only process diagnostics may be rendered. Defaults
    *  to false so a missing caller option cannot expose internal routing. */
   isDev?: boolean;
@@ -182,6 +183,7 @@ type AgentErrorMeta = {
   message: string;
   code?: string;
   statusCode?: number;
+  providerCode?: string;
 };
 
 function modelFailureDetails(
@@ -355,6 +357,7 @@ type ModelFailureTrackingState = {
   customEndpointConsecutiveFailures: number;
   consecutiveMaxTokensFailures: number;
   consecutiveRequestRejections: number;
+  customModelUnproductiveFailures: number;
 };
 
 /** Session-local terminal-failure guidance. The cached PersistentSession
@@ -371,6 +374,7 @@ function modelFailureTrackingState(scope: object): ModelFailureTrackingState {
     customEndpointConsecutiveFailures: 0,
     consecutiveMaxTokensFailures: 0,
     consecutiveRequestRejections: 0,
+    customModelUnproductiveFailures: 0,
   };
   modelFailureTrackingBySession.set(scope, created);
   return created;
@@ -448,36 +452,45 @@ function requestRejectionAdvice(
   return t('errors.model_request_rejected_repeated');
 }
 
-const MAX_PROVIDER_DETAIL_CHARS = 240;
-const LEADING_HTTP_STATUS_RE = /^(?:Error:\s*)?(?:HTTP\s*)?4\d\d\b[:\s-]*/i;
+/** Terminal outcomes where a user-configured custom model ran but produced no
+ * answer: an empty reply (including reasoning only) or the 30-minute
+ * no-progress stop. 2026-11-18..20 sample: one account's self-hosted models
+ * ended 19 runs with "empty response" and 2 with the no-progress stop, and the
+ * user left after two days of retries. Provider safety-filtered empties keep
+ * their own meaning and are not counted. */
+const CUSTOM_MODEL_UNPRODUCTIVE_FAILURE_CODES = new Set([
+  'empty_response',
+  'empty_response_normal',
+  'empty_response_unknown',
+  'idle_timeout',
+]);
+const CUSTOM_MODEL_UNPRODUCTIVE_THRESHOLD = 2;
 
-/** The provider's own explanation of a rejected request, for a provider the
- * user configured. The generic "rejected (HTTP 400)" copy cannot say which
- * part was refused; the provider's text usually does (unsupported image
- * input, unknown parameter, model name). It is shown to the user only: the
- * caller displays it separately from the localized status. */
-function providerRejectionDetail(error: AgentErrorMeta): string | undefined {
-  let text = String(error.message || '').trim().replace(LEADING_HTTP_STATUS_RE, '');
-  if (!text || /^status code\s*\(\s*no body\s*\)$/i.test(text)) return undefined;
-  if (/^[{[]/.test(text)) {
-    try {
-      const body = JSON.parse(text) as { error?: unknown; message?: unknown; detail?: unknown } | null;
-      const nested = body?.error;
-      const picked = [
-        nested && typeof nested === 'object' ? (nested as { message?: unknown }).message : nested,
-        body?.message,
-        body?.detail,
-      ].find((value): value is string => typeof value === 'string' && !!value.trim());
-      if (picked) text = picked;
-    } catch {
-      // Not JSON after all: show the bounded raw body.
-    }
+/** From the second consecutive such outcome in a session, suggest choosing a
+ * stronger model. Any other outcome breaks the streak. */
+function customModelUnproductiveAdvice(
+  tracking: ModelFailureTrackingState,
+  providerId: string | undefined,
+  failureCode: string,
+): string | null {
+  if (providerId !== 'custom' || !CUSTOM_MODEL_UNPRODUCTIVE_FAILURE_CODES.has(failureCode)) {
+    tracking.customModelUnproductiveFailures = 0;
+    return null;
   }
-  const clean = sanitizePublicReasoningSummary(text);
-  if (!clean) return undefined;
-  return clean.length > MAX_PROVIDER_DETAIL_CHARS
-    ? `${clean.slice(0, MAX_PROVIDER_DETAIL_CHARS).trimEnd()}…`
-    : clean;
+  tracking.customModelUnproductiveFailures += 1;
+  if (tracking.customModelUnproductiveFailures < CUSTOM_MODEL_UNPRODUCTIVE_THRESHOLD) return null;
+  return t('errors.custom_model_unproductive');
+}
+
+/** Host-terminal entry for outcomes decided outside the mapper (the client's
+ * no-progress stop), sharing the same session-scoped streak. */
+export function customModelUnproductiveNotice(
+  scope: object | undefined,
+  providerId: string | undefined,
+  failureCode: string,
+): string | null {
+  if (!scope) return null;
+  return customModelUnproductiveAdvice(modelFailureTrackingState(scope), providerId, failureCode);
 }
 
 function customEndpointDiagnostic(
@@ -501,6 +514,13 @@ function localizeKnownRunnerError(error: AgentErrorMeta, providerId?: string): s
   const raw = error.message || 'unknown error';
   const known = localizeKnownRunnerText(raw, error.code);
   if (known !== raw) return known;
+  // The endpoint refused the request as too large, and folding everything that
+  // may be dropped did not make it fit, or nothing could be dropped (a window
+  // smaller than the system prompt and tools). Requester-confirmed 2026-11-30.
+  // Host admission keeps its own CONTEXT_CAPACITY_INSUFFICIENT copy.
+  if (error.kind === 'context_overflow' && error.code !== 'CONTEXT_CAPACITY_INSUFFICIENT') {
+    return t('errors.model_context_window_too_small');
+  }
   return formatUserVisibleModelError(
     { message: raw, code: error.code, statusCode: error.statusCode },
     { ...(providerId ? { providerLabel: providerLabel(providerId) } : {}) },
@@ -737,6 +757,8 @@ export async function* mapCoreAgentEvents(
   let error: string | null = null;
   let failureDetails: ReturnType<typeof modelFailureDetails> | null = null;
   let errorDetail: string | undefined;
+  let providerResponse = false;
+  const previousProviderFailures: string[] = [];
   const skillReadByToolId = new Map<string, SkillReadEventMetadata>();
   const agentReadByToolId = new Map<string, AgentReadEventMetadata>();
   const delegationByToolId = new Map<string, { agent_id: string; agent_name: string }>();
@@ -757,6 +779,8 @@ export async function* mapCoreAgentEvents(
   let lastThinkingProgressMs = 0;
   let pendingUnphasedText: string[] = [];
   let allowsEmptyFinal = false;
+  // Provider that served the terminal result, for the textless-answer advice.
+  let doneProviderId: string | undefined;
   let hasAssistantText = finalText.length > 0;
 
   type AssistantTextPhase = 'commentary' | 'final_answer';
@@ -1176,7 +1200,8 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'retry': {
-        const friendly = friendlyRetryReason(ev.reason);
+        const statusLabel = providerHttpErrorLabel(ev.model || '', ev.httpStatus);
+        const friendly = statusLabel || friendlyRetryReason(ev.reason);
         const prefix = ev.attempt <= 1 ? t('model.retrying') : t('model.retrying_n', { attempt: ev.attempt });
         yield {
           type: 'progress',
@@ -1208,9 +1233,13 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'provider_fallback': {
+        const upstreamStatus = providerHttpErrorLabel(ev.fromModel || providerLabel(ev.providerId), ev.httpStatus);
+        if (upstreamStatus && previousProviderFailures.length < 8 && !previousProviderFailures.includes(upstreamStatus)) {
+          previousProviderFailures.push(upstreamStatus);
+        }
         yield {
           type: 'progress',
-          text: t(
+          text: upstreamStatus || t(
             ev.reason === 'no_first_event_timeout' ? 'model.timeout_fallback'
               : ev.reason === 'balance' ? 'model.balance_fallback'
                 : ev.reason === 'auth' ? 'model.credential_fallback' : 'model.provider_unavailable_fallback',
@@ -1285,6 +1314,7 @@ export async function* mapCoreAgentEvents(
           result.meta.termination?.status === 'waiting_input'
           || result.meta.termination?.status === 'handed_off'
         );
+        doneProviderId = opts.outcomeProviderId?.() || result.meta.provider;
         // Some custom/test providers omit provider_call. The run result is the
         // final structured fallback: failures cannot promote partial prose to
         // a final answer; successful no-tool completion can.
@@ -1306,7 +1336,12 @@ export async function* mapCoreAgentEvents(
         }
         if (result.meta.error) {
           const errorProviderId = opts.outcomeProviderId?.() || result.meta.provider;
-          error = localizeKnownRunnerError(result.meta.error, errorProviderId);
+          const upstreamStatus = errorProviderId
+            ? providerHttpErrorLabel(opts.outcomeModelLabel?.() || providerLabel(errorProviderId),
+              result.meta.error.statusCode)
+            : undefined;
+          providerResponse = !!upstreamStatus;
+          error = upstreamStatus || localizeKnownRunnerError(result.meta.error, errorProviderId);
           failureDetails = modelFailureDetails(
             result.meta.error,
             hasAssistantText,
@@ -1318,20 +1353,30 @@ export async function* mapCoreAgentEvents(
             result.meta.error,
             failureDetails.failureCode || '',
           );
-          if (endpointDiagnostic) error = endpointDiagnostic;
+          if (endpointDiagnostic) error = providerResponse ? `${error} ${endpointDiagnostic}` : endpointDiagnostic;
           const capAdvice = maxTokensAdvice(failureTracking, failureDetails.failureCode || '');
           if (capAdvice) error = `${error} ${capAdvice}`;
           const rejectionAdvice = requestRejectionAdvice(failureTracking, failureDetails.failureCode || '');
           if (rejectionAdvice) error = `${error} ${rejectionAdvice}`;
+          const unproductiveAdvice = customModelUnproductiveAdvice(
+            failureTracking,
+            errorProviderId,
+            failureDetails.failureCode || '',
+          );
+          if (unproductiveAdvice) error = `${error} ${unproductiveAdvice}`;
           if (
             errorProviderId
-            && REQUEST_REJECTION_FAILURE_CODES.has(failureDetails.failureCode || '')
+            && (providerResponse || REQUEST_REJECTION_FAILURE_CODES.has(failureDetails.failureCode || ''))
           ) {
-            const providerDetail = providerRejectionDetail(result.meta.error);
+            const providerDetail = sanitizePublicReasoningSummary(
+              [result.meta.error.providerCode, providerRejectionDetail(result.meta.error)].filter(Boolean).join(' · ')).slice(0, 240);
             // An unmapped status already shows the provider's text verbatim.
             if (providerDetail && !error.includes(providerDetail)) {
               errorDetail = t('errors.provider_reply_detail', { detail: providerDetail });
             }
+          }
+          if (providerResponse && previousProviderFailures.length) {
+            error = [...previousProviderFailures, error].join(' / ');
           }
           // meta.error is `{kind, message}` — cause/stack live on the
           // ProviderError that runner.ts already logged via `log.warn(...)`
@@ -1352,11 +1397,15 @@ export async function* mapCoreAgentEvents(
           }
           failureTracking.consecutiveMaxTokensFailures = 0;
           failureTracking.consecutiveRequestRejections = 0;
-          // The runner's terminal-round text is authoritative, including an
-          // empty value. Keeping deltas accumulated from an earlier tool round
-          // can otherwise turn a preamble into a successful final answer when
-          // the post-tool round emitted reasoning only.
-          const terminalText = localizeKnownRunnerText(result.text || '');
+          // Use the terminal round only. Responses can concatenate commentary
+          // and final text in result.text even after exposing their phases on
+          // the stream. The signed text blocks retain that distinction.
+          const rawText = result.text || '';
+          const hasTextSignatures = result.content?.some((block) =>
+            block.type === 'text' && !!block.textSignature);
+          const terminalText = localizeKnownRunnerText(rawText && hasTextSignatures
+            ? (await import('#core-agent')).selectAssistantDisplayText(result.content, rawText)
+            : rawText);
           finalText = terminalText.trim() ? terminalText : '';
           const termination = result.meta.termination;
           if (termination?.status === 'stopped' && termination.summaryIncomplete) {
@@ -1370,6 +1419,10 @@ export async function* mapCoreAgentEvents(
                 : t('model.stopped_summary_incomplete');
             finalText = [finalText, notice].filter(Boolean).join('\n\n');
           }
+          // An answer breaks the unproductive streak; a textless result is
+          // judged below, where it becomes an empty-response failure or an
+          // accepted host boundary.
+          if (finalText) failureTracking.customModelUnproductiveFailures = 0;
           if (
             finalText
             && result.meta.convergenceSignals?.includes('output_limit_unrecovered')
@@ -1397,17 +1450,23 @@ export async function* mapCoreAgentEvents(
   for (const event of flushPendingText('commentary')) yield event;
 
   if (error) {
-    yield { type: 'error', text: error, ...(errorDetail ? { detail: errorDetail } : {}), ...failureDetails };
+    yield { type: 'error', text: error, ...(providerResponse ? { providerResponse: true } : {}),
+      ...(errorDetail ? { detail: errorDetail } : {}), ...failureDetails };
   } else if (finalText) {
     yield { type: 'final', text: finalText };
   } else if (!allowsEmptyFinal) {
+    const emptyText = localizeKnownRunnerText('empty response');
+    const unproductiveAdvice = customModelUnproductiveAdvice(failureTracking, doneProviderId, 'empty_response');
     yield {
       type: 'error',
-      text: localizeKnownRunnerText('empty response'),
+      text: unproductiveAdvice ? `${emptyText} ${unproductiveAdvice}` : emptyText,
       failureKind: 'model',
       failureCode: 'empty_response',
       failurePhase: 'provider_wait',
     };
+  } else {
+    // An accepted host boundary (handoff, wait for input) is not a failure.
+    failureTracking.customModelUnproductiveFailures = 0;
   }
 
   return { finalText, error };

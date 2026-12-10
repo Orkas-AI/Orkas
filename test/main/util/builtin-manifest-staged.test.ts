@@ -12,6 +12,7 @@ function fixture() {
   const write = (file: string, body: string) => { const target = path.join(root, file); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, body); };
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
   git('init', '-q');
+  git('config', '--local', 'core.autocrlf', 'false');
   write('scripts/update-builtin-manifest.cjs', fs.readFileSync(path.resolve('scripts/update-builtin-manifest.cjs'), 'utf8'));
   write('bin/builtin-resource-gate.cjs', `const fs=require('node:fs'),path=require('node:path');
     module.exports={BUILTIN_MANIFEST_NAME:'_manifest.json',createBuiltinManifest(root){

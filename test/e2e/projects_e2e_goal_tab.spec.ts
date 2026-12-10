@@ -3,10 +3,9 @@ import path from 'node:path';
 
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 
-// The project goal and what changed since the last visit, in the real renderer
-// (Common/docs/plans/commander-project-continuity.md §3.6): the Goal tab of
-// Goal · Rules · Memory with its editor's optional criteria, and the What's new
-// workspace tab left of Tasks, recorded as seen once shown.
+import { holdInvokeResponse } from './fixtures/held-invoke-response';
+
+// Project goal edits and read-only current work in the native desktop.
 /** The isolated local identity seeded by the public native fixture. */
 const UID = 'account-e2e';
 
@@ -52,58 +51,11 @@ async function openProject(orkas: OrkasTestApp, projectId: string): Promise<void
   await expect(page.locator('#project-detail-title')).toBeVisible();
 }
 
-/** When the project page last showed the changes; Commander keeps its own time. */
-function seenRecord(orkas: OrkasTestApp, projectId: string): string | null {
-  const file = path.join(orkas.workspaceRoot, UID, 'local', 'projects', projectId, 'recap-state.json');
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).page_seen_at ?? null : null;
+function hasRecapState(orkas: OrkasTestApp, projectId: string): boolean {
+  return existsSync(path.join(orkas.workspaceRoot, UID, 'local', 'projects', projectId, 'recap-state.json'));
 }
 
-test('keeps project news and the saved goal hidden by default, with Rules still available', async ({ orkas }) => {
-  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Launch updates' });
-  const pid = project.project_id;
-  const savedGoal = 'Ship the launch checklist';
-  await orkas.electronApp!.evaluate(async (_electron, { uid, pid, goal }) => {
-    const req = (process as any).mainModule.require.bind((process as any).mainModule);
-    const goals = req('./src/main/features/project_goal.ts');
-    const saved = await goals.saveProjectGoal(uid, pid, { goal }, 'commander');
-    if (!saved.ok) throw new Error(saved.error);
-  }, { uid: UID, pid, goal: savedGoal });
-  const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
-    'conversations.create', { title: 'Launch checklist', projectId: pid });
-  await seedNews(orkas, pid, conversation.conversation_id, [NEWS[0]]);
-  expect(await orkas.invoke('projects.recap.get', { projectId: pid })).toEqual({ ok: true, enabled: false });
-  await openProject(orkas, pid);
-
-  const page = orkas.page!;
-  await expect(page.locator('#project-recap-tab')).toBeHidden();
-  await expect(page.locator('[data-project-panel="recap"]')).toBeHidden();
-  await expect(page.locator('[data-project-panel="tasks"]')).toBeVisible();
-  expect(await orkas.invoke('projects.goal.get', { projectId: pid })).toEqual({ ok: true, enabled: false });
-  await expect(page.locator('#project-goal-tab')).toBeHidden();
-  await expect(page.locator('[data-project-side-panel="goal"]')).toBeHidden();
-  await expect(page.locator('[data-project-side-panel="instructions"]')).toBeVisible();
-  await page.locator('[data-project-side-tab="memory"]').click();
-  await expect(page.locator('[data-project-side-panel="memory"]')).toBeVisible();
-  await page.locator('[data-project-side-tab="instructions"]').click();
-  await shot(orkas, 'project-goal-disabled');
-  expect(await orkas.invoke('projects.goal.set', { projectId: pid, goal: 'Unexpected replacement' }))
-    .toEqual({ ok: true, enabled: false });
-  const stored = await orkas.electronApp!.evaluate(async (_electron, { uid, pid }) => {
-    const req = (process as any).mainModule.require.bind((process as any).mainModule);
-    return (await req('./src/main/features/project_goal.ts').readProjectGoal(uid, pid))?.goal;
-  }, { uid: UID, pid });
-  expect(stored).toBe(savedGoal);
-  await shot(orkas, 'project-news-disabled', '.project-detail-main');
-  await page.locator('[data-project-tab="todo"]').click();
-  await expect(page.locator('[data-project-panel="todo"]')).toContainText(NEWS[0][0]);
-  expect(await orkas.invoke('projects.recap.markSeen', { projectId: pid,
-    computedAt: new Date().toISOString(), counts: { review: 1 } })).toMatchObject({ seen: false });
-  expect(seenRecord(orkas, pid)).toBeNull();
-});
-
 test.describe('project goal tab', () => {
-  test.use({ projectRecapTabEnabled: true });
-
   test('keeps an existing goal and the editor draft when the stored goal becomes unreadable', async ({ orkas }) => {
     const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Goal recovery' });
     const pid = project.project_id;
@@ -121,8 +73,7 @@ test.describe('project goal tab', () => {
 
     const unreadable = '{"goal":"interrupted';
     writeFileSync(file, unreadable);
-    expect.soft(await orkas.invoke('projects.goal.get', { projectId: pid }))
-      .toMatchObject({ ok: false, error: 'goal_read_failed' });
+    expect(await orkas.invoke('projects.goal.get', { projectId: pid })).toMatchObject({ ok: false });
     await editor.locator('#project-goal-save-btn').click();
     const alert = page.locator('.ui-dialog-overlay.open').filter({ hasText: "Couldn't save the goal" });
     await expect(alert).toBeVisible();
@@ -138,13 +89,6 @@ test.describe('project goal tab', () => {
       ok: true, goal: { goal: 'Revised target', success_criteria: ['Keep this criterion'],
         status: 'achieved', achieved_at: JSON.parse(original).achieved_at },
     });
-  });
-
-  test('does not create a seen file for an unknown project through IPC', async ({ orkas }) => {
-    const pid = 'p_missing';
-    expect(await orkas.invoke('projects.recap.markSeen', { projectId: pid,
-      computedAt: new Date().toISOString(), counts: { stuck: 1 } })).toMatchObject({ seen: false });
-    expect(seenRecord(orkas, pid)).toBeNull();
   });
 
   test('never saves an open goal editor into a different project after navigation', async ({ orkas }) => {
@@ -169,7 +113,7 @@ test.describe('project goal tab', () => {
     expect((await read(first.project_id)).goal.goal).toBe('First original');
   });
 
-  test("opens on What's new left of Tasks, records it seen, and edits the goal with optional criteria", async ({ orkas }) => {
+  test("opens What's new without recording a view and edits the goal with optional criteria", async ({ orkas }) => {
     const page = orkas.page!;
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(async () => { await (window as any).setLang('zh'); });
@@ -180,26 +124,52 @@ test.describe('project goal tab', () => {
     await orkas.invoke('projects.goal.set', {
       projectId: pid, goal: '三个月内把店铺月销做到 10 万', success_criteria: ['月销连续两个月不低于 10 万', '退货率不高于 5%'],
     });
-    // Nothing new yet: no What's new tab; the user leaves the project on To-do.
+    // A project opens on What's new even before it has any activity.
     const whatsNew = page.locator('#project-recap-tab');
     await openProject(orkas, pid);
-    await expect(whatsNew).toBeHidden();
+    await expect(whatsNew).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('[data-project-panel="recap"]')).toContainText('暂无动态');
     await page.locator('[data-project-tab="todo"]').click();
-    await page.evaluate(() => (window as any).setView('new-chat'));
     await seedNews(orkas, pid, elsewhere);
+    await page.evaluate(() => (window as any).setView('new-chat'));
+    const home = page.locator('#home-work');
+    await expect(page.locator('#panel-new-chat').getByRole('tab', { name: '动态' })).toHaveAttribute('aria-selected', 'true');
+    await expect(home).toContainText('需我关注');
+    await expect(home).toContainText('近期进展');
+    await expect(home).toContainText('Q4 店铺上新');
 
     await openProject(orkas, pid);
     // What's new is the first workspace tab, selected, with the change count.
     await expect(page.locator('.project-detail-tab-group', { has: whatsNew }).locator('.project-detail-tab:not([hidden])'))
-      .toHaveText([/新动态\s*3/, /任务/, /自动化/, /待办/]);
+      .toHaveText(['动态 3', /任务/, /自动化/, /待办/]);
     await expect(whatsNew).toHaveClass(/is-active/);
     const panel = page.locator('[data-project-panel="recap"]');
     await expect(panel).toBeVisible();
-    await expect(panel.locator('.home-row-title')).toHaveText(['店铺后台数据导出', 'Q4 新品清单', '竞品价格对比']);
-    await expect(panel.locator('.home-row-source')).toHaveText(['卡住了', '做完，等你确认', '已完成']);
-    // Shown in front of the user, it is recorded as seen.
-    await expect.poll(() => seenRecord(orkas, pid)).not.toBeNull();
+    await expect(panel.locator('.home-row-title')).toHaveText([/店铺后台数据导出|Q4 新品清单/, /店铺后台数据导出|Q4 新品清单/, '竞品价格对比']);
+    await expect(panel).toContainText('受阻');
+    await expect(panel).toContainText('待确认');
+    await expect(panel).toContainText('已完成');
+    expect(await orkas.invoke('projects.recap.get', { projectId: pid }))
+      .toMatchObject({ counts: { stuck: 1, review: 1, done: 1 } });
+    expect(hasRecapState(orkas, pid)).toBe(false);
     await shot(orkas, 'whats-new-zh', '.project-detail-main');
+    // In a narrow project pane, both status and type survive long row content.
+    await page.setViewportSize({ width: 1024, height: 760 });
+    const newsRow = panel.getByRole('button', { name: /Q4 新品清单/ });
+    const statusIcon = newsRow.locator('.updates-row-status-icon.is-todo-review');
+    await expect(statusIcon).toHaveCSS('width', '18px');
+    const label = newsRow.locator('.updates-row-status-label');
+    await expect(label).toHaveText('待确认');
+    const type = newsRow.locator('.updates-row-kind');
+    await expect(type).toHaveText('待办');
+    const iconBox = (await statusIcon.boundingBox())!;
+    const labelBox = (await label.boundingBox())!;
+    expect(iconBox.y + iconBox.height / 2).toBeLessThan(labelBox.y);
+    expect(iconBox.x + iconBox.width / 2).toBeCloseTo(labelBox.x + labelBox.width / 2, 0);
+    expect(await type.evaluate(element => element.getBoundingClientRect().right
+      <= element.closest('button')!.getBoundingClientRect().right)).toBe(true);
+    await shot(orkas, 'whats-new-narrow-zh', '[data-project-panel="recap"]');
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // The Goal tab holds the goal only.
     const tab = page.locator('[data-project-side-tab="goal"]');
@@ -211,11 +181,23 @@ test.describe('project goal tab', () => {
     await expect(page.locator('[data-project-side-tab="instructions"]')).toHaveText(/规则/);
     await shot(orkas, 'goal-tab-zh');
 
-    // Opening a row opens that to-do.
-    await panel.locator('.project-recap-row').nth(1).click();
-    await expect(page.locator('#todo-editor-modal')).toHaveClass(/open/);
-    await expect(page.locator('#project-todo-input')).toHaveValue('Q4 新品清单');
-    await page.locator('#project-todo-cancel').click();
+    // Opening an update reveals its card even if its column was collapsed.
+    const todoTab = page.locator('[data-project-tab="todo"]');
+    const reviewColumn = page.locator('#project-todo-list .todo-column.is-review');
+    const card = reviewColumn.locator('.project-todo-item').filter({ hasText: 'Q4 新品清单' });
+    const activityReviewGlyph = await statusIcon.innerHTML();
+    await todoTab.click();
+    const boardReviewIcon = reviewColumn.locator('.todo-status-icon.is-todo-review');
+    await expect(boardReviewIcon).toHaveCSS('width', '16px');
+    expect(await boardReviewIcon.innerHTML()).toBe(activityReviewGlyph);
+    await expect(card).toBeVisible();
+    await reviewColumn.locator('.todo-collapse').click();
+    await expect(card).toBeHidden();
+    await whatsNew.click();
+    await panel.getByRole('button', { name: /Q4 新品清单/ }).click();
+    await expect(todoTab).toHaveClass(/is-active/);
+    await expect(card).toBeVisible();
+    await expect(card).toHaveClass(/is-highlighted/);
     await expect(page.locator('#todo-editor-modal')).not.toHaveClass(/open/);
 
     // The editor: blank criteria rows are left out, and the goal saves.
@@ -247,44 +229,50 @@ test.describe('project goal tab', () => {
     expect((await orkas.invoke<{ goal: unknown }>('projects.goal.get', { projectId: pid })).goal).toBeNull();
     await shot(orkas, 'goal-empty-zh');
 
-    // Coming back with nothing new: no What's new tab, and To-do, which it
-    // took over, comes back.
+    // A regular visit starts on What's new again.
     await page.evaluate(() => (window as any).setView('new-chat'));
     await openProject(orkas, pid);
-    await expect(whatsNew).toBeHidden();
-    await expect(page.locator('[data-project-tab="todo"]')).toHaveClass(/is-active/);
+    await expect(whatsNew).toHaveAttribute('aria-selected', 'true');
 
-    // A to-do's project link on the To-dos page opens the project on To-do
-    // even with news; the news waits, unseen, until What's new is opened.
-    await seedNews(orkas, pid, elsewhere, [['整理库存', 'review', '库存表在资料库 stock.xlsx', 'result']]);
-    const seenBefore = seenRecord(orkas, pid);
+    // The to-do's project link opens the To-dos tab even with recent updates.
     await page.evaluate(() => (window as any).setView('todos'));
+    await seedNews(orkas, pid, elsewhere, [['整理库存', 'review', '库存表在资料库 stock.xlsx', 'result']]);
     // Cards name their project when grouped by status.
     await page.locator('#panel-todos [data-todo-group="status"]').click();
     await page.locator(`#panel-todos .project-todo-item[data-pid="${pid}"] [data-action="todo-project"]`).first().click();
     await expect(page.locator('#project-detail-title')).toBeVisible();
     await expect(whatsNew).toBeVisible();
-    await expect(whatsNew).toHaveText(/新动态\s*1/);
+    await expect(whatsNew).toHaveText('动态 4');
     await expect(page.locator('[data-project-tab="todo"]')).toHaveClass(/is-active/);
-    expect(seenRecord(orkas, pid)).toBe(seenBefore);
     await whatsNew.click();
-    await expect(page.locator('[data-project-panel="recap"] .home-row-title')).toHaveText(['整理库存']);
-    await expect.poll(() => seenRecord(orkas, pid)).not.toBe(seenBefore);
+    await expect(page.locator('[data-project-panel="recap"] .home-row-title').first()).toHaveText('整理库存');
+    expect(hasRecapState(orkas, pid)).toBe(false);
   });
 
-  test('opens a project without a goal or news on its rules, and fits long text in a narrow English window', async ({ orkas }) => {
+  test("defaults to What's new and Goal for empty projects and fits long text in narrow windows", async ({ orkas }) => {
     const page = orkas.page!;
     await page.evaluate(async () => { await (window as any).setLang('en'); });
+    await page.setViewportSize({ width: 1024, height: 700 });
     const { project: plain } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Client files' });
     await openProject(orkas, plain.project_id);
-    await expect(page.locator('[data-project-side-tab="instructions"]')).toHaveClass(/is-active/);
-    await expect(page.locator('#project-recap-tab')).toBeHidden();
-    await expect(page.locator('[data-project-side-tab="goal"]')).toBeVisible();
-    await page.locator('[data-project-side-tab="goal"]').click();
+    const panel = page.locator('#panel-project');
+    await expect(panel.getByRole('tab', { name: "What's new", selected: true })).toBeVisible();
+    await expect(panel.getByRole('tab', { name: 'Goal', selected: true })).toBeVisible();
+    const recap = page.locator('[data-project-panel="recap"]');
+    await expect(recap).toBeVisible();
+    await expect(recap).toContainText('No updates yet');
+    await expect(page.locator('#project-recap-tab .project-tab-private')).toBeHidden();
     await expect(page.locator('#project-goal-setup-btn')).toBeVisible();
-    await shot(orkas, 'goal-empty-en');
+    await shot(orkas, 'project-default-tabs-empty-en', '#panel-project');
 
-    await page.setViewportSize({ width: 1024, height: 700 });
+    const tasksTab = page.locator('[data-project-tab="tasks"]');
+    const rulesTab = page.locator('[data-project-side-tab="instructions"]');
+    await tasksTab.click();
+    await rulesTab.click();
+    await page.evaluate(pid => (window as any).loadProjectDetail(pid, { recordVisit: false }), plain.project_id);
+    await expect(tasksTab).toHaveAttribute('aria-selected', 'true');
+    await expect(rulesTab).toHaveAttribute('aria-selected', 'true');
+
     const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Launch' });
     const pid = project.project_id;
     const elsewhere = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'List', projectId: pid })
@@ -379,4 +367,279 @@ test.describe('project goal tab', () => {
     await expect(panel.locator('#project-goal-edit-btn')).toBeFocused();
     expect((await orkas.invoke<{ goal: { goal: string } }>('projects.goal.get', { projectId: project.project_id })).goal.goal).toBe(goal);
   });
+});
+
+const projectName = '海岸新品发布 · 动态预览';
+const review = '确认新品发布清单';
+const question = '选择新品首发渠道';
+const automationResult = '每周店铺表现简报';
+async function seedLocalUpdates(orkas: OrkasTestApp) {
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: projectName });
+  const pid = project.project_id;
+  await orkas.invoke('projects.goal.set', { projectId: pid, goal: '在本月完成海岸系列新品的首发准备。' });
+  const unread = await orkas.electronApp!.evaluate(async (_electron, { pid, review, question, automationResult }) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid = load('./src/main/features/users.ts').getActiveUserId();
+    const todos = load('./src/main/features/project_tasks.ts') as typeof import('../../src/main/features/project_tasks');
+    const chats = load('./src/main/features/chats.ts') as typeof import('../../src/main/features/chats');
+    const automations = load('./src/main/features/auto_tasks.ts') as typeof import('../../src/main/features/auto_tasks');
+    const updates = load('./src/main/features/project_updates.ts') as typeof import('../../src/main/features/project_updates');
+    const { appendJsonl, localIsoAt } = load('./src/main/storage.ts') as typeof import('../../src/main/storage');
+    const { conversationMessageFile } = load('./src/main/util/project-layout.ts') as typeof import('../../src/main/util/project-layout');
+    const now = Date.now();
+    for (const [content, status, note, noteKind] of [
+      [review, 'review', '发布清单已整理，共 12 款商品，其中 2 款需要确认定价。', 'result'],
+      ['获取店铺后台的库存数据', 'progress', '库存表尚未共享，拿到查看权限后即可继续核对。', 'blocker'],
+      ['补齐首发商品的英文卖点', 'todo'],
+      ['整理竞品价格与促销方案', 'done', '已核对 8 家店铺，推荐以双件组合作为首周优惠。', 'result'],
+      ['归档渠道会议纪要', 'done', '已汇总三个渠道的负责人和交付时间。', 'result'],
+    ] as const) {
+      const result = await todos.createTask(uid, pid, { content, status, created_by: 'agent' });
+      if (result.ok === false) throw new Error(`Could not seed a to-do: ${result.error}`);
+      if (note) {
+        const updated = await todos.updateTask(uid, pid, result.task.id, { note, note_kind: noteKind });
+        if (updated.ok === false) throw new Error(`Could not seed a to-do note: ${updated.error}`);
+      }
+    }
+
+    const unread: Array<{ cid: string; at: number }> = [];
+    const runs = [
+      ['task', 'waiting_input', question, '首发预算已经核算好。你希望优先在哪个渠道上线？'],
+      ['task', 'failed', '导出商品库存明细', '示例库存文件缺少 SKU 列。补齐该列后即可重新执行。'],
+      ['task', 'completed', '完成新品主图规格核对', '已核对全部 12 张主图，尺寸和留白均符合发布要求。'],
+      ['automation', 'waiting_input', '每日广告预算巡检', '发现两个计划接近预算上限。请确认优先检查哪个渠道。'],
+      ['automation', 'failed', '同步渠道销售日报', '示例数据源暂时不可用，本次日报未更新。'],
+      ['automation', 'completed', automationResult, '本周共售出 128 件商品，转化率比上周提高 0.4 个百分点。'],
+    ] as const;
+    for (const [index, [kind, status, title, body]] of runs.entries()) {
+      const at = now - (index + 2) * 60_000;
+      const startedAt = at - 10_000;
+      const { conversation_id: cid } = await chats.createConversation(uid, { title, projectId: pid });
+      const form = status === 'waiting_input' ? { form_id: `preview_${index}`, agent_id: 'commander', submitted: false,
+        fields: [{ id: 'channel', label: '发布渠道', type: 'select', required: true,
+          options: [{ value: 'store', label: '品牌独立站' }, { value: 'marketplace', label: '平台旗舰店' }] }] } : undefined;
+      await appendJsonl(conversationMessageFile(uid, cid, pid), {
+        id: `preview_message_${index}`, from: 'commander', to: ['user'], text: body, ts: localIsoAt(at), ...(form ? { form } : {}),
+      });
+      if (kind === 'automation') {
+        const automation = await automations.createTask(uid, { title, content: body, project_id: pid, enabled: false,
+          schedule: { type: 'daily', hour: 9, minute: 0 } });
+        if (automation.ok === false) throw new Error(`Could not seed an automation: ${automation.error}`);
+        await automations.recordRunStart(uid, automation.task.id, cid, new Date(startedAt).toISOString());
+        await automations.recordRunTerminal(uid, automation.task.id, cid, status, new Date(at).toISOString());
+      } else {
+        await updates.recordUpdateTerminal({ user_id: uid, conversation_id: cid, kind: 'task',
+          status, started_at_ms: startedAt, finished_at_ms: at, run_id: `preview_run_${index}` });
+      }
+      if (status === 'completed') unread.push({ cid, at });
+    }
+
+    return unread;
+  }, { pid, review, question, automationResult });
+
+  await orkas.page!.evaluate(async unread => {
+    const app = window as any;
+    await app.setLang('zh');
+    for (const { cid, at } of unread) app._handleTaskTerminalUnread({ type: 'terminal', conversation_id: cid,
+      status: 'completed', kind: 'task', finished_at_ms: at });
+    await app.loadProjects(true);
+    app.homeRefresh();
+  }, unread);
+  return pid;
+}
+test('opens local task, automation and to-do updates from their real desktop destinations', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const pid = await seedLocalUpdates(orkas);
+  const home = page.locator('#home-work');
+  const project = page.locator('#project-recap-list');
+  const openProject = () => page.locator(`#projects-list .project-row[data-pid="${pid}"]`).click();
+  const activityTab = page.getByRole('tab', { name: '动态' });
+  await activityTab.click();
+  await expect(home.getByRole('button', { name: new RegExp(review) })).toBeVisible();
+  await expect(activityTab).toHaveAttribute('aria-selected', 'true');
+
+  await openProject();
+  const attention = project.locator('.home-group').filter({ hasText: '需我关注' });
+  await expect(attention.locator('.updates-row')).toHaveCount(5);
+  await expect(attention.locator('.updates-row:nth-child(-n+3) .updates-row-status-label'))
+    .toHaveText(['待确认', '待回复', '待回复']);
+  const statusLabels = attention.locator('.updates-row-status-label');
+  await holdInvokeResponse(orkas.electronApp!, 'projects.updates.list');
+  try {
+    await attention.getByRole('button', { name: '展开其余 2 条' }).press('Enter');
+    await expect.poll(() => orkas.electronApp!.evaluate(() => (globalThis as any).__heldInvokeResponse.ready)).toBe(true);
+    await page.evaluate(pid => (window as any).loadProjectRecap(pid), pid);
+    await orkas.electronApp!.evaluate(() => (globalThis as any).__heldInvokeResponse.release());
+    await expect(statusLabels).toHaveCount(7);
+    await expect(attention.getByRole('button', { name: '收起' })).toBeFocused();
+  } finally {
+    await orkas.electronApp!.evaluate(() => {
+      const held = (globalThis as any).__heldInvokeResponse;
+      held.release();
+      held.restore();
+    });
+  }
+  expect((await statusLabels.allTextContents()).sort()).toEqual([
+    '待确认', '受阻', '待处理', '待回复', '已失败', '待回复', '已失败',
+  ].sort());
+  await expect(project.locator('.task-unread-dot')).toHaveCount(2);
+  await page.screenshot({ path: testInfo.outputPath('local-updates-project.png') });
+  await openProject();
+  await project.getByRole('button', { name: new RegExp(question) }).click();
+  await expect(page.locator('#chat-header-title')).toHaveText(question);
+  await expect(page.locator('.chat-input-form')).toContainText('发布渠道');
+  await openProject();
+  await project.getByRole('button', { name: new RegExp(automationResult) }).click();
+  await expect(page.locator('#chat-header-title')).toHaveText(automationResult);
+  await expect(page.getByText('本周共售出 128 件商品，转化率比上周提高 0.4 个百分点。')).toBeVisible();
+  await openProject();
+  await project.getByRole('button', { name: new RegExp(review) }).click();
+  await expect(page.locator('#project-todo-list .project-todo-item.is-highlighted')).toContainText(review);
+});
+
+test('refreshes Home and project to-do updates after an Electron relaunch', async ({ orkas }) => {
+  const pid = await seedLocalUpdates(orkas);
+  const reopened = await orkas.relaunch();
+  const reopenedHome = reopened.locator('#home-work');
+  await reopened.locator('#home-tab-activity').click();
+  await expect(reopenedHome.getByRole('button', { name: new RegExp(review) })).toBeVisible();
+  const addReview = (content: string) => orkas.invoke('projects.tasks.create', { projectId: pid, content, status: 'review' });
+  const homeReview = '确认最终交付日期';
+  await addReview(homeReview);
+  await expect(reopenedHome.getByRole('button', { name: homeReview })).toBeVisible();
+  await reopened.locator(`#projects-list .project-row[data-pid="${pid}"]`).click();
+  const reopenedProject = reopened.locator('#project-recap-list');
+  await expect(reopenedProject.getByRole('button', { name: homeReview })).toBeVisible();
+  const projectReview = '复核新品上架资料';
+  await addReview(projectReview);
+  await expect(reopenedProject.getByRole('button', { name: projectReview })).toBeVisible();
+});
+
+test('shows verified failures and stopped runs and opens a live blocked queue', async ({ orkas }, testInfo) => {
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: '桌面运行状态' });
+  const pid = project.project_id;
+  const { cid, taskId } = await orkas.electronApp!.evaluate(async (_electron, projectId) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid: string = load('./src/main/features/users.ts').getActiveUserId();
+    const chats = load('./src/main/features/chats.ts') as typeof import('../../src/main/features/chats');
+    const board = load('./src/main/features/group_chat/task_board.ts') as typeof import('../../src/main/features/group_chat/task_board');
+    const updates = load('./src/main/features/project_updates.ts') as typeof import('../../src/main/features/project_updates');
+    const { conversation_id: cid } = await chats.createConversation(uid, { title: '发布报价表', projectId });
+    const prior = await board.createTask(uid, cid, { assignee: 'commander', instruction: '生成报价表', createdBy: 'user' });
+    await board.finishTask(uid, cid, prior.task_id, 'failed');
+    const task = await board.createTask(uid, cid, { assignee: 'commander', instruction: '上传报价表',
+      createdBy: 'user', after: [prior.task_id] });
+    const at = Date.now() - 1000;
+    for (const [title, status] of [['汇总供应商报价', 'stopped'], ['导出库存', 'failed']] as const) {
+      const run = await chats.createConversation(uid, { title, projectId });
+      await updates.recordUpdateTerminal({ user_id: uid, conversation_id: run.conversation_id, run_id: status,
+        kind: 'task', status, started_at_ms: at - 500, finished_at_ms: at,
+        ...(status === 'failed' ? { failure: { failure_kind: 'model', failure_reason: 'model_error',
+          error_code: 'provider_network' } } : {}) });
+    }
+    return { cid, taskId: task.task_id };
+  }, pid);
+  const page = orkas.page!;
+  await page.evaluate(async projectId => {
+    const app = window as any;
+    await app.setLang('zh');
+    await app.loadProjects(true);
+    app.setView('project', projectId);
+  }, pid);
+  await page.locator('#project-recap-tab').click();
+  const feed = page.locator('#project-recap-list');
+  const blocked = feed.getByRole('button', { name: /发布报价表/ });
+  await expect(feed.getByRole('button', { name: /汇总供应商报价/ })).toContainText('已停止');
+  await expect(feed.getByRole('button', { name: /导出库存/ })).toContainText('网络连接异常');
+  await expect(blocked).toHaveCount(0);
+  const setBlocked = (shouldBlock: boolean) => orkas.electronApp!.evaluate(async (_electron, input) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid: string = load('./src/main/features/users.ts').getActiveUserId();
+    const board = load('./src/main/features/group_chat/task_board.ts') as typeof import('../../src/main/features/group_chat/task_board');
+    await (input.shouldBlock ? board.markBlocked : board.requeueBlocked)(uid, input.cid, input.taskId);
+  }, { cid, taskId, shouldBlock });
+  await setBlocked(true);
+  await expect(blocked).toContainText('受阻');
+  await expect(blocked).toContainText('上传报价表');
+  await feed.screenshot({ path: testInfo.outputPath('updates-run-states.png') });
+  await blocked.click();
+  const queueRow = page.locator(`#chat-task-board [data-task-id="${taskId}"]`);
+  await expect(queueRow.getByRole('button', { name: '直接开始' })).toBeVisible();
+  await expect(queueRow.getByRole('button', { name: '取消' })).toBeVisible();
+  await page.evaluate(projectId => (window as any).setView('project', projectId), pid);
+  await expect(blocked).toBeVisible();
+  await setBlocked(false);
+  await expect(blocked).toHaveCount(0);
+});
+
+test('shows healthy activity and a retry when ordinary task receipts are unreadable', async ({ orkas }, info) => {
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Release readiness' });
+  const pid = project.project_id;
+  const fixture = await orkas.electronApp!.evaluate(async (_electron, projectId) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid = load('./src/main/features/users.ts').getActiveUserId();
+    const tasks = load('./src/main/features/project_tasks.ts') as typeof import('../../src/main/features/project_tasks');
+    const chats = load('./src/main/features/chats.ts') as typeof import('../../src/main/features/chats');
+    const updates = load('./src/main/features/project_updates.ts') as typeof import('../../src/main/features/project_updates');
+    const auto = load('./src/main/features/auto_tasks.ts') as typeof import('../../src/main/features/auto_tasks');
+    const fs = load('node:fs') as typeof import('node:fs');
+    await tasks.createTask(uid, projectId, { content: 'Review the contract', status: 'review' });
+    const ordinary = await chats.createConversation(uid, { title: 'Ordinary task result', projectId });
+    const report = await chats.createConversation(uid, { title: 'Scheduled report', projectId });
+    const automation = await auto.createTask(uid, { project_id: projectId, title: 'Scheduled report', content: 'Prepare report',
+      enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 } });
+    if (!automation.ok) throw new Error('automation fixture unavailable');
+    const at = Date.now();
+    await auto.recordRunStart(uid, automation.task.id, report.conversation_id, new Date(at - 1000).toISOString());
+    await auto.recordRunTerminal(uid, automation.task.id, report.conversation_id, 'failed', new Date(at).toISOString());
+    await updates.recordUpdateTerminal({ user_id: uid, conversation_id: ordinary.conversation_id, kind: 'task',
+      run_id: 'regular', status: 'failed', started_at_ms: at - 1000, finished_at_ms: at });
+    const file = load('./src/main/paths.ts').userUpdateTerminalsFile(uid);
+    const original = fs.readFileSync(file, 'base64');
+    fs.writeFileSync(file, '{"history":');
+    return { file, original };
+  }, pid);
+  const page = orkas.page!;
+  const projectFeed = page.locator('#project-recap-list');
+  const homeFeed = page.locator('#home-groups');
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(async id => {
+      const app = window as any;
+      await app.setLang('zh');
+      await app.loadProjects(true);
+      await app.setView('project', id);
+    }, pid);
+    await page.locator('#project-recap-tab').click();
+    await expect(projectFeed).toContainText('Review the contract');
+    await expect(projectFeed).toContainText('Scheduled report');
+    await expect(projectFeed).not.toContainText('Ordinary task result');
+    await expect(projectFeed).toContainText('部分动态暂时无法加载。');
+    await expect(projectFeed.locator('[data-update-retry]')).toBeVisible();
+    await expect(page.locator('#project-recap-count')).toHaveText('');
+    await page.screenshot({ path: info.outputPath('partial-project-zh.png') });
+
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await page.evaluate(async () => { const app = window as any; await app.setLang('en'); await app.setView('new-chat'); });
+    await page.getByRole('tab', { name: 'Activity', exact: true }).click();
+    await expect(homeFeed).toContainText('Review the contract');
+    await expect(homeFeed).toContainText('Scheduled report');
+    await expect(homeFeed).not.toContainText('Ordinary task result');
+    await expect(homeFeed).toContainText('Some updates are temporarily unavailable.');
+    await expect(homeFeed.locator('[data-update-retry]')).toBeVisible();
+    await page.screenshot({ path: info.outputPath('partial-home-en.png') });
+
+    await orkas.electronApp!.evaluate((_electron, file) => {
+      const fs = (process as any).mainModule.require('node:fs');
+      if (fs.readFileSync(file, 'utf8') !== '{"history":') throw new Error('read mutated unavailable receipt');
+    }, fixture.file);
+  } finally {
+    await orkas.electronApp!.evaluate((_electron, input) => {
+      (process as any).mainModule.require('node:fs').writeFileSync(input.file, Buffer.from(input.original, 'base64'));
+    }, fixture);
+  }
+  await homeFeed.locator('[data-update-retry]').click();
+  await expect(homeFeed).toContainText('Ordinary task result');
+  await expect(homeFeed.locator('[data-update-retry]')).toHaveCount(0);
+  await expect(homeFeed).toContainText('Review the contract');
 });

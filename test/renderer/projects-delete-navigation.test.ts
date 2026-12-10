@@ -20,6 +20,7 @@ function loadProjectsRenderer(options: {
     console,
     setTimeout,
     clearTimeout,
+    AbortController,
     performance: { now: () => 1000 },
     currentView: 'project',
     currentCid: null,

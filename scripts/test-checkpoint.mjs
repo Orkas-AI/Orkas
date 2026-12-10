@@ -273,7 +273,7 @@ export async function runCheckpoint({ directory, resume, batches, args, executab
         : ['run', '--silent=passed-only', `--shard=${batch}/${batches}`, ...args], path.join(directory, reportFile));
       if (adapter) await adapter.finish(path.join(directory, reportFile), attempt, directory, false);
       report = readJson(path.join(directory, reportFile));
-      const stderrGap = attempt.exitCode === 0 && !await stderrMatches(path.join(directory, attempt.stderr), report?.stderr);
+      const stderrGap = !await stderrMatches(path.join(directory, attempt.stderr), report?.stderr);
       const certified = attempt.exitCode === 0 && validReport(report) && !stderrGap;
       if (await fingerprint() !== initial) changed = true;
       entry = { ...attempt, report: reportFile, reportHash: report ? await hashFile(path.join(directory, reportFile)) : '', certified, stderrGap };

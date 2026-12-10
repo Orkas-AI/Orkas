@@ -890,7 +890,8 @@ describe('shipVideoFile hints and overrides', () => {
   // when its pictures and words stand still for over half its length; footage that holds is not counted.
   // 2026-11-22: a site promo held its screenshots 59% of the time without writing product.json, and
   // explainers that named their topic there were stopped for diagrams that hold while the voice
-  // explains, so only still pictures count, whatever product.json says.
+  // explains, so still pictures count at half, whatever product.json says, and the page only
+  // with them past 90% (2026-12-07, below).
   describe('a video built from held stills', () => {
     function promo(root: string, product = true, scenes = [
       { id: 'hook', clips: [{ id: 'hook-shot', asset: 'shot', in: 0, dur: 2 }] },
@@ -924,7 +925,7 @@ describe('shipVideoFile hints and overrides', () => {
       const result = await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file });
       expect(result).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED' });
       const held = ((result as { issues?: Array<{ code: string; message: string }> }).issues ?? []).find((issue) => issue.code === 'DELIVERY_HELD_STILLS');
-      expect(held?.message).toMatch(/^6[0-9]% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with \.\/assets\/vendor\/screen-demo\.js \(timeline\.md\)\.$/);
+      expect(held?.message).toMatch(/^6[0-9]% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with \.\/assets\/vendor\/screen-demo\.js \(timeline\.md\); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words \(explainer\.md\)\.$/);
       expect(codes(result, 'warnings')).not.toContain('DELIVERY_MOSTLY_STATIC');
     }, 60_000);
 
@@ -942,7 +943,75 @@ describe('shipVideoFile hints and overrides', () => {
       expect(held?.message).toMatch(/^6[0-9]% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scene "screens" \(4\.0 s\)\. Make those scenes move/);
     }, 60_000);
 
-    it('only warns about a page drawn and held, even with its topic in product.json, and never counts footage that holds still', async () => {
+    /** Still for `stillSec`, then moving for `movingSec`. */
+    function holds(file: string, stillSec: number, movingSec = 0, colour = '0x336699'): void {
+      const sources = [`color=c=${colour}:s=360x640:r=30:d=${stillSec}`, ...(movingSec > 0 ? [`testsrc2=s=360x640:r=30:d=${movingSec}`] : [])];
+      ffmpeg([...sources.flatMap((source) => ['-f', 'lavfi', '-i', source]),
+        '-filter_complex', `${sources.map((_s, index) => `[${index}:v]`).join('')}concat=n=${sources.length}:v=1:a=0[v]`, '-map', '[v]',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', file]);
+    }
+    const heldIssue = (result: { issues?: unknown; warnings?: unknown }, key: 'issues' | 'warnings' = 'issues') =>
+      ((result[key] ?? []) as Array<{ code: string; message: string }>).find((issue) => issue.code === 'DELIVERY_HELD_STILLS');
+
+    // 2026-12-07: two explainers and a training video went out as cards of points or one diagram
+    // standing still 94–98% of the time, their pictures judged 7–35 of 100. A diagram whose parts
+    // come in as the voice names them measures 68–88% still, so the page has its own, higher line.
+    it('stops a video drawn in the page that stands still for over 90% of it, and gives it one round of changes', async () => {
+      const root = makeRoot();
+      const { production, video } = promo(root, false, [{ id: 'points', duration: 3 }, { id: 'summary', duration: 3 }]);
+      const ship = (file: string) => shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file });
+      const cards = path.join(production, 'render.mp4');
+      holds(cards, 6);
+      const stopped = await ship(cards);
+      expect(stopped).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED' });
+      expect(heldIssue(stopped)?.message).toMatch(/^(99|100)% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "(points|summary)" \(3\.0 s\), "(points|summary)" \(3\.0 s\)\. Make those scenes move, then render and deliver again: .* in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words \(explainer\.md\)\.$/);
+
+      const changed = path.join(production, 'render-2.mp4');
+      holds(changed, 6, 0, '0x993366');
+      const delivered = await ship(changed);
+      expect(delivered).toMatchObject({ ok: true });
+      expect(heldIssue(delivered, 'warnings')?.message).toMatch(/^(99|100)% of this video still stands still after one round of changes, in scenes "(points|summary)" \(3\.0 s\), "(points|summary)" \(3\.0 s\)\./);
+    }, 120_000);
+
+    it('lets out a page that moves for more than a tenth of the video', async () => {
+      const root = makeRoot();
+      const { production, video } = promo(root, false, [{ id: 'points', duration: 5 }, { id: 'summary', duration: 5 }]);
+      const file = path.join(production, 'render.mp4');
+      holds(file, 8.5, 1.5);
+      const result = await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file });
+      expect(result).toMatchObject({ ok: true });
+      expect(codes(result)).not.toContain('DELIVERY_HELD_STILLS');
+      expect(codes(result, 'warnings')).toContain('DELIVERY_MOSTLY_STATIC');
+    }, 60_000);
+
+    it('counts still pictures and the page together toward the page\'s line', async () => {
+      const root = makeRoot();
+      const { production, video } = promo(root, false, [
+        { id: 'hook', clips: [{ id: 'hook-shot', asset: 'shot', in: 0, dur: 2 }] },
+        { id: 'points', duration: 4 },
+      ]);
+      const file = path.join(production, 'render.mp4');
+      holds(file, 6);
+      const result = await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file });
+      expect(result).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED' });
+      expect(heldIssue(result)?.message).toMatch(/^(99|100)% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "points" \(4\.0 s\), "hook" \(2\.0 s\)\./);
+    }, 60_000);
+
+    it('asks the canvas about held pictures only, not about a page the user laid out', async () => {
+      const root = makeRoot();
+      const { production, video } = promo(root, false, [{ id: 'points', duration: 3 }, { id: 'summary', duration: 3 }]);
+      const file = path.join(production, 'render.mp4');
+      holds(file, 6);
+      const reviewHeldStills = vi.fn(async () => () => true);
+      const result = await shipVideoFile({
+        productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file, reviewHeldStills,
+      });
+      expect(result).toMatchObject({ ok: true });
+      expect(reviewHeldStills).not.toHaveBeenCalled();
+      expect(codes(result)).not.toContain('DELIVERY_HELD_STILLS');
+    }, 60_000);
+
+    it('only warns about a page drawn and held for part of the video, even with its topic in product.json, and never counts footage that holds still', async () => {
       // An explainer's diagrams are drawn in the page and hold while the voice explains them.
       const plain = makeRoot();
       const unpromoted = promo(plain, true, [

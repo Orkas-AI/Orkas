@@ -190,8 +190,7 @@ describe('global search conversation navigation', () => {
     expect(body.innerHTML).toContain('search-result');
   });
 
-  it('tracks the bounded entry that opened global search', () => {
-    const events: Array<{ action: string; data: Record<string, unknown> }> = [];
+  it('opens global search with a clean query and focuses the input', () => {
     const input: any = { value: 'old query', focus: vi.fn() };
     const overlay: any = { style: { display: 'none' } };
     const context: any = {
@@ -208,10 +207,6 @@ describe('global search conversation navigation', () => {
       _showSearchLoading: vi.fn(),
       _refreshSearchIndexStatus: vi.fn(),
       setTimeout: (fn: () => void) => { fn(); return 1; },
-      window: { Monitor: true },
-      Monitor: {
-        click: (action: string, data: Record<string, unknown>) => events.push({ action, data }),
-      },
     };
     vm.createContext(context);
     vm.runInContext(extractFunction(searchSource, 'openGlobalSearch'), context);
@@ -457,7 +452,7 @@ describe('global search conversation navigation', () => {
     expect(searchSource).toContain('historyTarget: {');
     expect(searchSource).not.toContain('_scrollToMsgIndex');
     expect(bootSource).toContain('{ searchTarget: opts.historyTarget }');
-    expect(bootSource).toContain('_revealConversationHistorySearchTarget(cid, opts.historyTarget)');
+    expect(bootSource).toContain('_navigateMountedConversationHistoryTarget(cid, opts.historyTarget)');
     expect(ipcSource).toContain('chats.getMessagesPageAtIndex(');
     expect(ipcSource).toContain('history_indexes: page.historyIndexes');
     // Bounded hit windows and complete bidirectional traversal are exercised
@@ -555,6 +550,44 @@ describe('global search conversation navigation', () => {
     expect(olderLoads).toBe(0);
     expect(added).toEqual(['search-flash', 'removed:search-flash']);
     expect(conversationSource).not.toContain("target.scrollIntoView({ block: 'center' })");
+  });
+
+  it('resolves an unmounted hit by identity and keeps an earlier lookup from overriding a newer mounted hit', () => {
+    const mounted = { dataset: { msgId: 'mounted-message', msgIndex: '23' } };
+    const container = { querySelectorAll: () => [mounted] };
+    const load = vi.fn();
+    const flash = vi.fn();
+    const onMiss = vi.fn();
+    const context: any = {
+      currentCid: 'task', _conversationHistoryLoad: null, _composerNavigationEpoch: 3,
+      document: { getElementById: () => container }, _msTs: () => 0,
+      _flashConversationHistorySearchTarget: flash, loadConversationHistory: load,
+    };
+    vm.createContext(context);
+    vm.runInContext([
+      extractFunction(conversationSource, '_findConversationHistorySearchTarget'),
+      extractFunction(conversationSource, '_revealConversationHistorySearchTarget'),
+      extractFunction(conversationSource, '_navigateMountedConversationHistoryTarget'),
+      extractFunction(conversationSource, '_isCurrentHistoryLoad'),
+    ].join('\n'), context);
+
+    const oldHit = { msgId: 'older-message', msgIndex: 23, onMiss };
+    context._navigateMountedConversationHistoryTarget('task', oldHit);
+    expect(flash).not.toHaveBeenCalled();
+    expect(onMiss).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledWith('task', { searchTarget: oldHit, keepLive: true });
+
+    const pending = { cid: 'task', container, keepLive: true, navigationEpoch: 3 };
+    context._conversationHistoryLoad = pending;
+    expect(context._isCurrentHistoryLoad(pending)).toBe(true);
+    context._navigateMountedConversationHistoryTarget('task', { msgId: 'mounted-message' });
+    expect(flash).toHaveBeenCalledWith(mounted);
+    expect(context._isCurrentHistoryLoad(pending)).toBe(false);
+    expect(load).toHaveBeenCalledOnce();
+
+    context._conversationHistoryLoad = pending;
+    context._composerNavigationEpoch += 2; // Left the task and returned before the first read finished.
+    expect(context._isCurrentHistoryLoad(pending)).toBe(false);
   });
 });
 

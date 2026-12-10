@@ -54,9 +54,153 @@ async function sendMultiMention(
   await page.locator('#chat-send-btn').click();
 }
 
+async function openPlannedProjectTask(page: Page, cid: string): Promise<void> {
+  await page.evaluate(async taskId => {
+    const app = window as any;
+    await app.loadConversations();
+    await app.setView('conversation', taskId);
+  }, cid);
+  await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+  await expect.poll(() => page.evaluate<string>('currentCid')).toBe(cid);
+}
+
+async function bindPlannedRecoveryProject(
+  app: import('./fixtures/orkas').OrkasTestApp, page: Page, cid: string,
+): Promise<void> {
+  const { project } = await app.invoke<{ project: { project_id: string } }>('projects.create', {
+    name: 'Local planned recovery',
+  });
+  const projectId = project.project_id;
+  const { agents } = await app.invoke<{ agents: Array<{ agent_id: string; name: string }> }>('agents.list');
+  for (const name of ['ContentWriter', 'UIDesigner', 'DeepResearcher']) {
+    const id = agents.find(agent => agent.name === name)?.agent_id;
+    expect(id, name).toBeTruthy();
+    await app.invoke('projects.bindings.add', { projectId, kind: 'agent', id });
+  }
+  const { conversation } = await app.invoke<{ conversation: { project_id: string } }>(
+    'conversations.move', { cid, projectId },
+  );
+  expect(conversation.project_id).toBe(projectId);
+  await openPlannedProjectTask(page, cid);
+}
+
 test.describe('task board scheduling (D29 planned dependencies)', () => {
   test.describe.configure({
     timeout: process.platform === 'win32' ? 120_000 : 60_000,
+  });
+
+  test('recovers an unstarted planned child and preserves the exact predecessor result on a later retry', async ({ modelOrkas: app, boardPage }) => {
+    test.setTimeout(120_000);
+    const cid = (await boardPage.locator('#conversation-list .conv-item').first().getAttribute('data-cid'))!;
+    await bindPlannedRecoveryProject(app, boardPage, cid);
+    type Row = { task_id: string; instruction: string; status: string; after?: string[]; retry_of_task_id?: string;
+      result_msg_id?: string; predecessor_results?: Array<{ task_id: string; result_msg_id: string }> };
+    const list = () => app.invoke<{ tasks: Row[]; recovered?: Row[] }>('groupChat.tasks.list', { cid });
+    const existing = new Set((await list()).tasks.map(row => row.task_id));
+    const planRows = async () => (await list()).tasks.filter(row => !existing.has(row.task_id));
+    const baseline = app.modelRequests.length;
+    app.setModelMode('controlled-slow');
+    app.setModelTextReplies(['Launch introduction delivered.']);
+    const original = '@ContentWriter write the launch introduction. @UIDesigner make the slides from it. @DeepResearcher check the claims in those slides.';
+    await sendMultiMention(boardPage, original);
+    await expect.poll(() => app.modelRequests.length).toBe(baseline + 2);
+    await expect.poll(async () => (await planRows()).map(row => row.status)).toEqual(['done', 'running', 'queued']);
+    const [first, second, third] = await planRows();
+    expect(third.after).toEqual([second.task_id]);
+    await boardPage.locator('#chat-input').fill('@UIDesigner Add the footer date as a separate follow-up.');
+    await boardPage.locator('#chat-input').press('Enter');
+    await expect.poll(async () => (await planRows()).filter(row => row.status === 'queued').length).toBe(2);
+
+    const page = await app.relaunch();
+    await openPlannedProjectTask(page, cid);
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: 'Launch introduction delivered.' })).toHaveCount(1);
+    const pending = page.locator(`#chat-task-board-list [data-task-id="${third.task_id}"]`);
+    const resume = pending.locator('[data-act="task-resend"]');
+    await expect(pending).toBeVisible();
+    await expect(pending.locator('.chat-queue-dep')).toContainText('UIDesigner');
+    await expect(resume).toBeDisabled();
+    await expect(pending.locator('[data-act="task-edit"]')).toHaveCount(0);
+    await expect(page.locator('#chat-task-board-list', { hasText: 'Add the footer date as a separate follow-up.' })).toContainText('Ready to resend');
+    await expect.poll(async () => (await list()).recovered?.find(row => row.task_id === third.task_id)?.after)
+      .toEqual([second.task_id]);
+    expect(await app.invoke('groupChat.tasks.sendNow', { cid, task_id: third.task_id, restore_plan: true })).toMatchObject({ ok: false });
+    expect(app.modelRequests).toHaveLength(baseline + 2);
+
+    app.setModelMode('success');
+    app.setModelTextReplies(['Slides from the launch introduction delivered.']);
+    const interrupted = page.locator('#chat-history .chat-message.assistant[data-interrupted="1"]');
+    await interrupted.hover();
+    await interrupted.locator('.bubble-retry-btn').click();
+    await expect.poll(async () => (await list()).tasks.find(row => row.retry_of_task_id === second.task_id)?.status)
+      .toBe('done');
+    await expect(resume).toBeEnabled();
+    expect(app.modelRequests).toHaveLength(baseline + 3);
+    app.setModelMode('controlled-slow');
+    await resume.click();
+    await expect.poll(() => app.modelRequests.length).toBe(baseline + 4);
+    expect(JSON.stringify(app.modelRequests.at(-1))).toContain('Slides from the launch introduction delivered.');
+    await expect.poll(async () => (await list()).tasks.find(row => row.task_id === third.task_id)?.status).toBe('running');
+    expect((await list()).tasks.find(row => row.task_id === first.task_id)?.status).toBe('done');
+    expect((await list()).recovered?.some(row => row.task_id === third.task_id)).toBe(false);
+    await expect(page.locator('#chat-history .chat-message.user', { hasText: original })).toHaveCount(1);
+
+    const reopened = await app.relaunch();
+    await openPlannedProjectTask(reopened, cid);
+    const afterRestart = await list();
+    const delivered = afterRestart.tasks.find(row => row.retry_of_task_id === second.task_id);
+    expect(delivered?.result_msg_id).toBeTruthy();
+    expect(afterRestart.tasks.find(row => row.task_id === third.task_id)?.predecessor_results).toEqual([
+      { task_id: delivered!.task_id, result_msg_id: delivered!.result_msg_id },
+    ]);
+    const history = await app.invoke<{ history: Array<{ id: string; task_id?: string }> }>('conversations.history', { cid });
+    const failedChild = history.history.slice().reverse().find(row => row.task_id === third.task_id);
+    expect(failedChild?.id).toBeTruthy();
+    const bubble = reopened.locator(`#chat-history .chat-message.assistant[data-msg-id="${failedChild!.id}"]`);
+    app.setModelMode('success');
+    app.setModelTextReplies(['Independent research delivered.']);
+    await reopened.locator('#chat-input').fill('@DeepResearcher Independently check the office hours.');
+    await reopened.locator('#chat-input').press('Enter');
+    await expect(reopened.locator('#chat-history .chat-message.assistant', { hasText: 'Independent research delivered.' })).toBeVisible();
+    await expect(reopened.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+
+    app.setModelTextReplies(['Slide claims verified.']);
+    await bubble.hover();
+    await bubble.locator('.bubble-retry-btn').click();
+    await expect(reopened.locator('#chat-history .chat-message.assistant', { hasText: 'Slide claims verified.' })).toBeVisible();
+    expect(app.modelRequests).toHaveLength(baseline + 6);
+    const isolated = JSON.stringify(app.modelRequests.at(-1));
+    expect(isolated).toContain(JSON.stringify('<task-retry mode="recover">').slice(1, -1));
+    expect(isolated.includes('Independent research delivered.')).toBe(false);
+    expect({
+      handoff: isolated.includes('<predecessor-task-result'),
+      result: isolated.includes('Slides from the launch introduction delivered.'),
+    }).toEqual({ handoff: true, result: true });
+    await expect.poll(async () => (await list()).tasks.find(row => row.retry_of_task_id === third.task_id)?.status).toBe('done');
+    expect((await list()).tasks.find(row => row.retry_of_task_id === third.task_id)?.after).toEqual([second.task_id]);
+    expect(await app.invoke('groupChat.tasks.sendNow', { cid, task_id: third.task_id, restore_plan: true })).toMatchObject({ ok: false });
+    expect(app.modelRequests).toHaveLength(baseline + 6);
+  });
+
+  test('keeps an explicitly cancelled planned child discarded after relaunch', async ({ modelOrkas: app, boardPage }) => {
+    const cid = (await boardPage.locator('#conversation-list .conv-item').first().getAttribute('data-cid'))!;
+    await bindPlannedRecoveryProject(app, boardPage, cid);
+    const list = () => app.invoke<{ recovered?: Array<{ task_id: string }> }>('groupChat.tasks.list', { cid });
+    const baseline = app.modelRequests.length;
+    app.setModelMode('controlled-slow');
+    await sendMultiMention(boardPage, '@ContentWriter write the intro. @UIDesigner build the slides from it.');
+    await expect.poll(() => app.modelRequests.length).toBe(baseline + 1);
+    const pending = boardPage.locator('#chat-task-board-list .chat-queue-item').filter({ has: boardPage.locator('.chat-queue-dep') });
+    await expect(pending).toHaveCount(1);
+    const taskId = (await pending.getAttribute('data-task-id'))!;
+    await pending.locator('[data-act="task-cancel"]').click();
+    await expect(pending.locator('[data-act="task-cancel"]')).toHaveCount(0);
+
+    const page = await app.relaunch();
+    await openPlannedProjectTask(page, cid);
+    await expect(page.locator('#chat-history .chat-message.assistant[data-interrupted="1"] .bubble-retry-btn')).toBeVisible();
+    expect((await list()).recovered?.find(row => row.task_id === taskId)).toBeUndefined();
+    expect(await app.invoke('groupChat.tasks.sendNow', { cid, task_id: taskId, restore_plan: true })).toMatchObject({ ok: false });
+    expect(app.modelRequests).toHaveLength(baseline + 1);
   });
 
   test('retracts when a serial multi-task run drains to one task', async ({
@@ -309,6 +453,37 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     await expect(board).toBeHidden();
   });
 
+  test('waits for the actual delegated result before starting a planned successor', async ({ modelOrkas: app, boardPage: page }, testInfo) => {
+    const before = app.modelRequests.length;
+    const fact = 'Verified revenue is 731 units.';
+    app.setDispatchPlanReplies([JSON.stringify({ tasks: [
+      { key: 't1', assignee: 'commander', part: 'Determine the verified revenue', after: [] },
+      { key: 't2', assignee: 'a1', part: 'Summarize the verified revenue', after: ['t1'] },
+    ], references: [], question: null })]);
+    app.setAgentHandoffScenario('78900d8758bc', 'Determine the verified revenue', fact, { holdAgentReply: true });
+    await sendMultiMention(page, 'Determine the verified revenue, then @ContentWriter summarize that revenue.');
+    try {
+      await expect.poll(() => app.hasPendingAgentHandoffReply(), { timeout: 20_000 }).toBe(true);
+      const board = page.locator('#chat-task-board');
+      const successor = board.locator('.chat-queue-item').filter({ hasText: 'Summarize the verified revenue' });
+      await expect(board).toBeVisible();
+      await expect(successor.locator('.chat-queue-dep')).toBeVisible();
+      expect(app.modelRequests).toHaveLength(before + 2);
+      await board.screenshot({ path: testInfo.outputPath('delegated-dependency-waiting.png') });
+      // The existing held specialist response remains intact. Only the next
+      // request receives a different scripted result.
+      app.setModelRequestScript(() => ({ text: 'Revenue summary prepared.' }));
+    } finally {
+      if (app.hasPendingAgentHandoffReply()) app.releaseAgentHandoffReply();
+    }
+    await expect.poll(() => app.modelRequests.length, { timeout: 20_000 }).toBe(before + 3);
+    const successorRequest = JSON.stringify(app.modelRequests.at(-1));
+    expect(successorRequest).toContain('predecessor-task-result');
+    expect(successorRequest).toContain(fact);
+    await expect(page.locator('#chat-history')).toContainText('Revenue summary prepared.', { timeout: 20_000 });
+    await expect(page.locator('#chat-task-board')).toBeHidden({ timeout: 20_000 });
+  });
+
   test('shows a send as running while it is planned, and Stop leaves no task (D29)', async ({
     modelOrkas, boardPage,
   }, testInfo) => {
@@ -323,6 +498,7 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     // Planning takes seconds: the message is already in history and the send
     // is visibly running, so the user can see it and stop it.
     await expect(page.locator('#chat-history .chat-message.user').last()).toContainText('STOP_WHILE_PLANNING');
+    await expect(page.locator('#chat-task-board').getByText('Arranging', { exact: true })).toBeVisible();
     const sendBtn = page.locator('#chat-send-btn');
     await expect(sendBtn).toHaveClass(/\bstreaming\b/);
     await page.screenshot({ path: testInfo.outputPath('planning-in-progress.png') });
@@ -807,6 +983,73 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     expect(app.modelRequests).toHaveLength(before + 1);
     await expect(page.locator('#chat-history')).not.toContainText('My unsaved changes');
   });
+
+  for (const acknowledged of [false, true]) {
+    test(`retries the original interrupted turn after relaunch ${acknowledged ? 'with an acknowledged Send now message' : 'before Send now is acknowledged'}`, async ({ modelOrkas: app, boardPage }) => {
+      test.setTimeout(140_000);
+      const cid = (await boardPage.locator('#conversation-list .conv-item').first().getAttribute('data-cid'))!;
+      const before = app.modelRequests.length;
+      const original = 'Draft the regional launch announcement.';
+      const correction = 'Use orchid as the launch color.';
+      const independent = 'Separately check the support desk hours.';
+      const input = boardPage.locator('#chat-input');
+      app.setModelMode('controlled-slow');
+      await input.fill(`@ContentWriter ${original}`);
+      await input.press('Enter');
+      await expect.poll(() => app.modelRequests.length).toBe(before + 1);
+      await input.fill(`@ContentWriter ${correction}`);
+      await input.press('Enter');
+      const row = boardPage.locator('#chat-task-board-list .chat-queue-item', { hasText: correction });
+      const taskId = await row.getAttribute('data-task-id');
+      await row.locator('[data-act="task-send-now"]').click();
+      await expect(boardPage.locator('#chat-history .chat-message.user', { hasText: correction })).toHaveCount(1);
+      type Task = { task_id: string; status: string; message_sent_at?: string; started_at?: string; absorbed_into_turn_id?: string };
+      const list = () => app.invoke<{ tasks: Task[] }>('groupChat.tasks.list', { cid });
+      const sent = (await list()).tasks.find(task => task.task_id === taskId);
+      expect(sent).toMatchObject({ status: 'queued', message_sent_at: expect.any(String) });
+      expect(sent?.started_at).toBeUndefined();
+      expect(sent?.absorbed_into_turn_id).toBeUndefined();
+      if (acknowledged) {
+        app.releaseControlledModelChunk();
+        app.finishControlledModelStream();
+        app.setModelMode('controlled-slow');
+        await expect.poll(() => app.modelRequests.length).toBe(before + 2);
+        await expect.poll(async () => (await list()).tasks.find(task => task.task_id === taskId)?.absorbed_into_turn_id)
+          .toEqual(expect.any(String));
+      }
+
+      const page = await app.relaunch();
+      await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+      const interrupted = page.locator('#chat-history .chat-message.assistant[data-interrupted="1"]');
+      const retry = async (reply: string) => {
+        app.setModelTextReplies([reply]);
+        await interrupted.hover();
+        await interrupted.locator('.bubble-retry-btn').click();
+        await expect(page.locator('#chat-history .chat-message.assistant', { hasText: reply })).toBeVisible();
+        await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+        const request = app.modelRequests.at(-1);
+        // The stub also exposes a normalized messages view of Responses input.
+        return JSON.stringify(request?.input ?? request?.messages);
+      };
+      app.setModelMode('success');
+      const resumed = await retry('The launch draft has resumed.');
+      app.setModelTextReplies(['The support desk opens at noon.']);
+      await page.locator('#chat-input').fill(`@ContentWriter ${independent}`);
+      await page.locator('#chat-input').press('Enter');
+      await expect(page.locator('#chat-history .chat-message.assistant', { hasText: 'The support desk opens at noon.' })).toBeVisible();
+      await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+      const recovered = await retry('The launch draft has recovered.');
+      expect(app.modelRequests).toHaveLength(before + (acknowledged ? 5 : 4));
+      expect(resumed).toContain(JSON.stringify('<task-retry mode="resume">').slice(1, -1));
+      expect(recovered).toContain(JSON.stringify('<task-retry mode="recover">').slice(1, -1));
+      for (const [mode, request] of [['resume', resumed], ['recover', recovered]]) {
+        expect(request).toContain(original);
+        expect(request.split(correction).length - 1, `${mode} model request`).toBe(1);
+        expect(request).not.toContain(independent);
+      }
+      await expect(page.locator('#chat-history .chat-message.user', { hasText: correction })).toHaveCount(1);
+    });
+  }
 
   for (const trigger of ['button', 'Shift+Enter']) {
     test(`sends an already-queued task into its matching active turn using ${trigger}`, async ({ modelOrkas, boardPage }, testInfo) => {

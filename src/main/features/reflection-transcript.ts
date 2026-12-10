@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { userSessionsDir, projectSessionsDir } from '../paths';
 import { cloudSessionFileFor, listProjectIds } from '../util/project-layout';
 import { createLogger } from '../logger';
+import { logErrorSummary } from '../util/log-redact';
 import { estimateBudgetTokens, estimateBudgetTokenQuarters } from '../util/token-estimate';
 import { historyMessageIndex, historyMessages, historyRecordText } from './chat-history-records';
 import { listConversations, type Conversation } from './chats';
@@ -17,7 +18,9 @@ const log = createLogger('reflection-transcript');
 
 // ── Evidence caps ────────────────────────────────────────────────
 
-export const MAX_CONVS = 5;
+/** Upper bound on conversations in one batch; the budget usually binds first. */
+export const MAX_CONVS = 20;
+const OMISSION_MARKER = '[Earlier messages omitted to fit the reflection input budget.]\n\n';
 export const MAX_TOKENS = 150_000;
 const SYSTEM_EVENT_TYPES: SignalType[] = ['form_left_blank', 'silence'];
 export const estimateTokens = estimateBudgetTokens;
@@ -44,10 +47,14 @@ export function listAgentGmemberFiles(
   const prefix = 'gmember-';
   const suffix = `-${agentId}.jsonl`;
   const out: Array<{ cid: string; file: string }> = [];
-  const dirs = [userSessionsDir(uid), ...listProjectIds(uid).map((pid) => projectSessionsDir(uid, pid))];
+  const dirs = [userSessionsDir(uid), ...listProjectIds(uid, true).map((pid) => projectSessionsDir(uid, pid))];
   for (const dir of dirs) {
     let names: string[];
-    try { names = fs.readdirSync(dir); } catch { continue; }
+    try { names = fs.readdirSync(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
     for (const name of names) {
       if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
       const cid = name.slice(prefix.length, -suffix.length);
@@ -70,6 +77,8 @@ interface TranscriptEntry {
 interface ConvSection {
   conv: Conversation;
   entries: TranscriptEntry[];
+  /** Project id shown on the heading, when the caller labels projects. */
+  project?: string;
 }
 
 // ── Message parsing ─────────────────────────────────────────────────────
@@ -151,11 +160,13 @@ function renderSignalEntry(sig: Signal): TranscriptEntry | null {
 // ── Session IO ──────────────────────────────────────────────────────────
 
 function readSessionJsonl(uid: string, sessionId: string): any[] {
-  let file: string;
-  try { file = cloudSessionFileFor(uid, sessionId); } catch { return []; }
+  const file = cloudSessionFileFor(uid, sessionId);
   let raw: string;
   try { raw = fs.readFileSync(file, 'utf8'); }
-  catch { return []; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
   const out: any[] = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -183,7 +194,8 @@ function formatConvSection(section: ConvSection): string {
   const c = section.conv;
   const dateBase = c.created_at ? Date.parse(c.created_at) : section.entries[0]?.ts || Date.now();
   const datePart = new Date(dateBase).toISOString().slice(0, 10);
-  const lines: string[] = [`### ${c.conversation_id} — ${c.title || '(untitled)'} (${datePart})`, ''];
+  const project = section.project ? ` · project ${section.project}` : '';
+  const lines: string[] = [`### ${c.conversation_id} — ${c.title || '(untitled)'} (${datePart})${project}`, ''];
   for (const e of section.entries) {
     lines.push(renderEntry(e));
     lines.push('');
@@ -202,6 +214,13 @@ export interface TranscriptResult {
   unavailable?: boolean;
   /** Evidence existed, but no complete message fit the input budget. */
   capacityExceeded?: boolean;
+  /** Last activity and id of the newest conversation this batch covered; the
+   *  caller's next cursor. Absent when no conversation was selected. */
+  through?: TranscriptCursor;
+  /** Eligible conversations left for a later batch. */
+  remaining: number;
+  /** Projects labelled on the conversations in `text`, first seen first. */
+  projectIds: string[];
   /** Sanity-check counters for callers / observability. */
   stats: {
     convsConsidered: number;
@@ -211,54 +230,91 @@ export interface TranscriptResult {
   };
 }
 
+/** Reading position: conversations whose last activity is after `ms`, or at
+ *  `ms` with an id after `cid`, are still unread. */
+export interface TranscriptCursor {
+  ms: number;
+  cid?: string;
+}
+
+export interface TranscriptOptions {
+  /** Tie-break for conversations whose last activity equals `sinceMs`. */
+  afterCid?: string;
+  /** Only conversations quiet since at least this time are read, so a
+   *  conversation is reflected once it has settled, not mid-task. */
+  idleBeforeMs?: number;
+  /** Which project to show on a conversation's heading (Commander's
+   *  reflection, which may write that project's memory); undefined omits it. */
+  projectLabel?: (projectId: string) => string | undefined;
+}
+
+/** Whether a conversation's dialogue belongs to this reflecting actor.
+ *  `_default` (Commander) owns every conversation not started by a legacy
+ *  bound agent; a named agent owns the conversations it joined. Membership
+ *  comes from the synced roster so rounds that ran on another device count;
+ *  local member-session files remain a fallback for older conversations. */
+export function conversationBelongsToAgent(conv: Conversation, agentId: string, memberSessionCids: ReadonlySet<string>): boolean {
+  if (agentId === '_default') return !conv.agent_id;
+  return conv.agent_id === agentId
+    || (conv.agent_ids ?? []).includes(agentId)
+    || memberSessionCids.has(conv.conversation_id);
+}
+
+/** Pure selection rule shared by the dirty check and the transcript: unread
+ *  after the cursor, settled for the idle window, and not running now. */
+export function isUnreadSettledConversation(
+  conv: Pick<Conversation, 'conversation_id' | 'processing'>,
+  lastActivityMs: number,
+  cursor: TranscriptCursor,
+  idleBeforeMs?: number,
+): boolean {
+  if (conv.processing || !Number.isFinite(lastActivityMs)) return false;
+  if (idleBeforeMs !== undefined && lastActivityMs > idleBeforeMs) return false;
+  if (lastActivityMs > cursor.ms) return true;
+  return lastActivityMs === cursor.ms && cursor.cid !== undefined && conv.conversation_id > cursor.cid;
+}
+
 /**
- * Build the activity transcript for one agent over a lookback window.
- * Returns `text: ''` (with `stats.convsIncluded === 0`) when nothing matches.
+ * Build one batch of reflection evidence for an agent: the oldest unread,
+ * settled conversations first, as many complete conversations as fit the
+ * budget. A first conversation that alone exceeds it keeps its newest
+ * messages. `through` is where the next batch starts, so nothing selected is
+ * skipped and nothing read is read again unless it gets new messages.
  *
  * @param uid       active user id
- * @param agentId   `_default` (no-agent / commander-only conversations) or a specific agent_id
- * @param sinceMs   selects recently active tasks; selected dialogue includes earlier messages
- * @param maxTokens safe conversation capacity after fixed prompt/tool/output reservations
+ * @param agentId   `_default` (Commander) or a specific agent_id
+ * @param sinceMs   cursor: last activity of the last conversation already read
+ * @param maxTokens safe evidence capacity after fixed prompt/tool reservations
  */
 export async function buildTranscript(
   uid: string,
   agentId: string,
   sinceMs: number,
   maxTokens = MAX_TOKENS,
+  opts: TranscriptOptions = {},
 ): Promise<TranscriptResult> {
   const isDefault = agentId === '_default';
+  const cursor: TranscriptCursor = { ms: sinceMs, ...(opts.afterCid !== undefined ? { cid: opts.afterCid } : {}) };
 
-  let convs: Conversation[] = [];
-  try { convs = await listConversations(uid); }
-  catch (err) {
-    log.warn(`listConversations failed uid=${uid}: ${(err as Error).message}`);
+  let convs: Conversation[];
+  const memberSessionCids = new Set<string>();
+  try {
+    convs = await listConversations(uid);
+    if (!isDefault) {
+      for (const { cid } of listAgentGmemberFiles(uid, agentId)) memberSessionCids.add(cid);
+    }
+  } catch (err) {
+    log.warn('Reflection conversation list unavailable', { error: logErrorSummary(err, { closed: true }) });
     return { ..._empty(), unavailable: true };
   }
-
-  // Cid → conv metadata lookup for both branches.
-  const convsMap = new Map<string, Conversation>();
-  for (const c of convs) convsMap.set(c.conversation_id, c);
-
-  let matched: Conversation[];
-  if (isDefault) {
-    // _default = commander-only convs (no agent bound). These have no
-    // gmember files; the gconv session is both user voice and "agent" reply.
-    matched = convs.filter((c) => !c.agent_id);
-  } else {
-    // Specific agent: filesystem-scan gmember files to find every conv the
-    // agent actually ran in — including ones it was dispatched into via
-    // plan_set where conv.agent_id != agentId. Orphan gmember files (conv
-    // deleted but sessions_sweep hasn't run) are skipped silently — sweep
-    // cleans them on next activateUser.
-    matched = [];
-    let orphans = 0;
-    for (const { cid } of listAgentGmemberFiles(uid, agentId)) {
-      const conv = convsMap.get(cid);
-      if (conv) matched.push(conv);
-      else orphans += 1;
-    }
-    if (orphans > 0) log.debug(`buildTranscript: ${orphans} orphan gmember file(s) for agent=${agentId} (conv deleted, awaiting sweep)`);
-  }
+  // The list's activity time is bumped on every append, so it is never older
+  // than the newest message; a minute of slack keeps this a safe prefilter
+  // that avoids opening the message index of conversations read long ago.
+  const matched = convs.filter((c) => {
+    if (!conversationBelongsToAgent(c, agentId, memberSessionCids) || c.processing) return false;
+    const listed = Date.parse(c.last_active_at || '');
+    return !Number.isFinite(listed) || listed + 60_000 >= sinceMs;
+  });
   if (!matched.length) return _empty();
 
   // Single signal query covers the whole window; we partition by cid below.
@@ -273,10 +329,10 @@ export async function buildTranscript(
       ...(isDefault ? {} : { aid: agentId }),
     });
   } catch (err) {
-    log.warn(`querySignals failed: ${(err as Error).message}`);
+    log.warn('Reflection signals unavailable', { error: logErrorSummary(err, { closed: true }) });
   }
 
-  // Index metadata first; read canonical bodies only for the five selected tasks.
+  // Index metadata first; read canonical bodies only for the batch.
   // A present canonical file is authoritative even if all its rows were deleted.
   const candidates: Array<{ conv: Conversation; lastTs: number;
     source: Awaited<ReturnType<typeof historyMessageIndex>>; legacy?: TranscriptEntry[] }> = [];
@@ -288,13 +344,30 @@ export async function buildTranscript(
         ? source.entries.reduce((last, row) => row.metadata.deleted_at ? last
           : Math.max(last, Date.parse(row.metadata.ts) || 0), 0)
         : legacy!.reduce((last, entry) => Math.max(last, entry.ts), 0);
-      if (lastTs >= sinceMs && (source.entries.length || legacy?.length)) {
+      if ((source.entries.length || legacy?.length)
+          && isUnreadSettledConversation(conv, lastTs, cursor, opts.idleBeforeMs)) {
         candidates.push({ conv, lastTs, source, legacy });
       }
     }
-    candidates.sort((a, b) => b.lastTs - a.lastTs || a.conv.conversation_id.localeCompare(b.conv.conversation_id));
+    candidates.sort((a, b) => {
+      if (a.lastTs !== b.lastTs) return a.lastTs - b.lastTs;
+      // Use the same ID ordering as the persisted cursor predicate.
+      const left = a.conv.conversation_id;
+      const right = b.conv.conversation_id;
+      if (left === right) return 0;
+      return left < right ? -1 : 1;
+    });
+    if (!candidates.length) return _empty();
+
+    const budget = Number.isFinite(maxTokens) ? Math.max(0, Math.min(MAX_TOKENS, Math.floor(maxTokens))) : 0;
+    const actor = isDefault ? 'commander' : agentId;
+    const header = `## Task conversations for ${actor} (activity since ${_fmtSinceLabel(sinceMs)}; earlier dialogue included)\n\n`;
+    let quarters = estimateBudgetTokenQuarters(header) + estimateBudgetTokenQuarters(OMISSION_MARKER);
     const sections: ConvSection[] = [];
-    for (const candidate of candidates.slice(0, MAX_CONVS)) {
+    let covered = 0;
+    let through: TranscriptCursor | undefined;
+    for (const candidate of candidates) {
+      if (covered >= MAX_CONVS) break;
       const { conv, source } = candidate;
       const entries: TranscriptEntry[] = candidate.legacy ?? (await historyMessages(uid, conv.conversation_id,
         source.entries.filter((row) => !row.metadata.deleted_at).map((row) => row.index), source))
@@ -310,13 +383,35 @@ export async function buildTranscript(
         if (entry) entries.push(entry);
       }
       entries.sort((a, b) => a.ts - b.ts);
-      if (entries.length) sections.push({ conv, entries });
+      const project = conv.project_id && opts.projectLabel ? opts.projectLabel(conv.project_id) : undefined;
+      const section: ConvSection = { conv, entries, ...(project ? { project } : {}) };
+      const cost = entries.length ? sectionQuarters(section) : 0;
+      // Later conversations wait for the next batch rather than being cropped;
+      // only a first conversation larger than the whole budget is cropped.
+      if (sections.length && quarters + cost > budget * 4) break;
+      quarters += cost;
+      if (entries.length) sections.push(section);
+      covered += 1;
+      through = { ms: candidate.lastTs, cid: conv.conversation_id };
     }
-    return fitTranscript(sections, candidates.length, agentId, sinceMs, maxTokens);
+    const result = sections.length
+      ? fitTranscript(sections, candidates.length, agentId, sinceMs, maxTokens)
+      : _empty();
+    // A first conversation whose newest message alone exceeds the budget is
+    // unavailable evidence, not a quiet window: the caller retries it and,
+    // after its failure streak, skips past it using `through`.
+    if (result.capacityExceeded) return { ...result, ...(through ? { through } : {}), remaining: candidates.length };
+    return { ...result, ...(through ? { through } : {}), remaining: candidates.length - covered };
   } catch {
     log.warn('Reflection conversation source unavailable');
     return { ..._empty(), unavailable: true };
   }
+}
+
+function sectionQuarters(section: ConvSection): number {
+  const heading = formatConvSection({ ...section, entries: [] }) + '\n\n';
+  return section.entries.reduce((sum, entry) => sum + estimateBudgetTokenQuarters(renderEntry(entry) + '\n\n'),
+    estimateBudgetTokenQuarters(heading));
 }
 
 /** Legacy-only recovery: read all participating actors, never duplicate an
@@ -328,7 +423,11 @@ function legacyConversationEntries(uid: string, conv: Conversation): TranscriptE
   const directory = path.dirname(cloudSessionFileFor(uid, conv.session_id));
   const prefix = `gmember-${conv.conversation_id}-`;
   let names: string[] = [];
-  try { names = fs.readdirSync(directory); } catch { return entries; }
+  try { names = fs.readdirSync(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return entries;
+    throw error;
+  }
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith('.jsonl')) continue;
     const actor = name.slice(prefix.length, -6);
@@ -350,11 +449,11 @@ function fitTranscript(sections: ConvSection[], considered: number, agentId: str
   sections.sort((a, b) => created(a) - created(b) || a.conv.conversation_id.localeCompare(b.conv.conversation_id));
   const actor = agentId === '_default' ? 'commander' : agentId;
   const header = `## Task conversations for ${actor} (activity since ${_fmtSinceLabel(sinceMs)}; earlier dialogue included)\n\n`;
-  const omission = '[Earlier messages omitted to fit the reflection input budget.]\n\n';
+  const omission = OMISSION_MARKER;
   const rows = sections.map((section) => {
     const heading = formatConvSection({ ...section, entries: [] }) + '\n\n';
     const messages = section.entries.map((entry) => renderEntry(entry) + '\n\n');
-    return { heading, headingCost: estimateBudgetTokenQuarters(heading), messages,
+    return { heading, headingCost: estimateBudgetTokenQuarters(heading), messages, project: section.project,
       costs: messages.map((text) => estimateBudgetTokenQuarters(text)), start: 0 };
   });
   let quarters = estimateBudgetTokenQuarters(header) + rows.reduce((sum, row) =>
@@ -376,7 +475,8 @@ function fitTranscript(sections: ConvSection[], considered: number, agentId: str
   if (!kept.length) return { ..._result('', considered, 0, dropped), capacityExceeded: true };
   const text = (header + (removed ? omission : '') + kept.map((row) =>
     row.heading + row.messages.slice(row.start).join('')).join('')).trimEnd();
-  return _result(text, considered, kept.length, dropped);
+  const projectIds = [...new Set(kept.flatMap((row) => row.project ? [row.project] : []))];
+  return { ..._result(text, considered, kept.length, dropped), projectIds };
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -386,7 +486,7 @@ function _fmtSinceLabel(ms: number): string {
 }
 
 function _empty(): TranscriptResult {
-  return { text: '', stats: { convsConsidered: 0, convsIncluded: 0, convsTruncated: 0, estimatedTokens: 0 } };
+  return { text: '', remaining: 0, projectIds: [], stats: { convsConsidered: 0, convsIncluded: 0, convsTruncated: 0, estimatedTokens: 0 } };
 }
 
 function _result(text: string, considered: number, included: number, truncated: number): TranscriptResult {
@@ -394,7 +494,7 @@ function _result(text: string, considered: number, included: number, truncated: 
   if (truncated > 0) {
     log.info(`transcript: ${included}/${considered} convs included, ${truncated} omitted or cropped (caps), ~${estimatedTokens} tokens`);
   }
-  return { text, stats: { convsConsidered: considered, convsIncluded: included, convsTruncated: truncated, estimatedTokens } };
+  return { text, remaining: 0, projectIds: [], stats: { convsConsidered: considered, convsIncluded: included, convsTruncated: truncated, estimatedTokens } };
 }
 
 // ── Test seam ───────────────────────────────────────────────────────────

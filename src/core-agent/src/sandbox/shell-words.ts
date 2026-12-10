@@ -19,6 +19,93 @@ export function tokenizePowerShellStructure(input: string): Tok[] {
   return scanWords(input, false, true)!;
 }
 
+/** Default lexing plus group braces: an unquoted `{` or `}` that forms a word
+ * on its own (followed by whitespace, a separator or the end) becomes an
+ * operator, as in POSIX `{ cmd; }` and a PowerShell block `{ cmd }`. Brace
+ * expansion (`{a,b}`), `{}` placeholders and quoted braces remain words. */
+export function tokenizeCommandGroups(input: string): Tok[] {
+  return scanWords(input, false, false, true)!;
+}
+
+/** A word of one pipeline stage, or a group brace from `tokenizeCommandGroups`. */
+export type CommandWord = string | { group: '{' | '}' };
+
+// After these words the next word is again a command. Loop and switch headers
+// (`for`, `foreach`, `case`, `select`, `switch`) bind a name or value instead.
+const COMMAND_POSITION_KEYWORDS = new Set(['if', 'then', 'elif', 'elseif', 'else', 'do', 'while', 'until', '!']);
+// A block after these words, or at command position, runs as commands: POSIX
+// groups and clauses, PowerShell statement blocks, ForEach-Object and the call
+// and dot-source operators. A block passed to any other command stays its data.
+const EXECUTABLE_BLOCK_HEADS = new Set([
+  ...COMMAND_POSITION_KEYWORDS, 'for', 'foreach', 'try', 'catch', 'finally', 'switch', 'trap', 'function',
+  'filter', 'foreach-object', '%', '&', '.',
+]);
+
+/** Drop reserved words and opening parentheses in front of a command, so the
+ * first word is the program that runs (`then rm x` → `rm x`). A command opened
+ * by a parenthesis ends where it closes: `(Get-Content a)[1..2] -join "`n"`
+ * runs `Get-Content a`, and the rest belongs to the enclosing expression. */
+export function commandPositionWords(words: readonly string[]): string[] {
+  const out = words.slice();
+  let open = 0;
+  while (out.length) {
+    if (COMMAND_POSITION_KEYWORDS.has(out[0].toLowerCase())) out.shift();
+    else if (out[0].startsWith('(')) {
+      const rest = out[0].replace(/^\(+/, '');
+      open += out[0].length - rest.length;
+      if (rest) out[0] = rest;
+      else out.shift();
+    } else break;
+  }
+  if (!open) return out;
+  for (let i = 0; i < out.length; i++) {
+    for (let j = 0; j < out[i].length; j++) {
+      if (out[i][j] === '(') open++;
+      else if (out[i][j] === ')' && --open === 0) {
+        const head = out[i].slice(0, j);
+        return [...out.slice(0, i), ...(head ? [head] : [])];
+      }
+    }
+  }
+  return out;
+}
+
+/** The simple commands one pipeline stage runs: split at the braces of
+ * executable blocks, each led by its program. Words inside a data block stay
+ * with the command that receives the block. */
+export function stageCommands(words: readonly CommandWord[]): string[][] {
+  const commands: string[][] = [];
+  const blocks: boolean[] = [];
+  let current: string[] = [];
+  let afterBlock = false;
+  const end = () => {
+    const command = commandPositionWords(current);
+    if (command.length) commands.push(command);
+    current = [];
+  };
+  for (const word of words) {
+    if (typeof word === 'string') {
+      current.push(word);
+    } else if (word.group === '{') {
+      const head = current[0]?.toLowerCase();
+      // `ForEach-Object -Begin { … } -Process { … }` keeps running its blocks.
+      const executable = (blocks.length === 0 || blocks[blocks.length - 1])
+        && (head === undefined || EXECUTABLE_BLOCK_HEADS.has(head) || (afterBlock && head.startsWith('-')));
+      blocks.push(executable);
+      if (executable) end();
+      else current.push('{');
+      afterBlock = false;
+    } else if (blocks.length === 0 || blocks.pop()) {
+      end();
+      afterBlock = true;
+    } else {
+      current.push('}');
+    }
+  }
+  end();
+  return commands;
+}
+
 /** Recognize only literal POSIX command lists. Unknown syntax falls back to
  * the existing conservative policy; this never evaluates or rewrites input.
  * Expansion-like bytes inside operands remain conservative too: shell builtins
@@ -57,7 +144,7 @@ function literalFileHeredoc(tokens: WordToken[]): { delimiter: string; stripTabs
   return file ? heredoc : null;
 }
 
-function scanWords(input: string, literal: boolean, powershellStructure = false): Tok[] | null {
+function scanWords(input: string, literal: boolean, powershellStructure = false, commandGroups = false): Tok[] | null {
   const toks: WordToken[] = [];
   let cur = '';
   let hasCur = false;
@@ -164,6 +251,9 @@ function scanWords(input: string, literal: boolean, powershellStructure = false)
 
     if (powershellStructure && (c === '{' || c === '}')) {
       flush(); toks.push({ type: 'op', value: c }); i++; continue;
+    }
+    if (commandGroups && !hasCur && (c === '{' || c === '}') && (i + 1 === n || /[\s;|&)]/.test(input[i + 1]))) {
+      toks.push({ type: 'op', value: c }); i++; continue;
     }
 
     if (literal && c === '\n') {

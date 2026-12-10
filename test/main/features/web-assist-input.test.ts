@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebContents } from 'electron';
-import { dispatchWebAssistPointer, consumeWebAssistPointerEvent, wakeWebAssistRendering, dispatchWebAssistKeys, consumeWebAssistKeyEvent } from '../../../src/main/features/web_assist_input';
+import { dispatchWebAssistPointer, consumeWebAssistPointerEvent, wakeWebAssistRendering, dispatchWebAssistKeys, consumeWebAssistKeyEvent, isWebAssistKeyEventPending } from '../../../src/main/features/web_assist_input';
 
 const target = { ok: true, pointer: { x: 200, y: 100, width: 1280, height: 800 } };
 function page(send = async (_method: string, _params: Record<string, unknown>) => ({}), attached = false) {
@@ -78,6 +78,47 @@ describe('target-scoped browser pointer failure recovery', () => {
     const retry = dispatchWebAssistPointer(contents, async () => target, () => null, () => 1);
     await vi.runAllTimersAsync();
     expect(await retry).toMatchObject({ ok: true });
+  });
+
+  it('tells the caller when the whole gesture goes out, and never for one that was not sent', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    const contents = page();
+    vi.mocked(contents.debugger.sendCommand).mockImplementation(async (_method, params: any) => { order.push(params.type); return {}; });
+    const gesture = async (mode: string) => {
+      order.length = 0;
+      const done = dispatchWebAssistPointer(contents, async () => target, () => null, () => 1, undefined, undefined, mode, () => order.push('sent'));
+      await vi.runAllTimersAsync();
+      expect(await done).toMatchObject({ ok: true });
+      return [...order];
+    };
+    expect(await gesture('click')).toEqual(['mouseMoved', 'mousePressed', 'sent', 'mouseReleased']);
+    expect(await gesture('hover')).toEqual(['sent', 'mouseMoved']);
+    expect(await gesture('double_click')).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased', 'mousePressed', 'sent', 'mouseReleased']);
+    const sent = vi.fn();
+    const covered = dispatchWebAssistPointer(contents, async () => ({ ok: false, code: 'element_obscured' }), () => null, () => 1, undefined, undefined, 'click', sent);
+    await vi.runAllTimersAsync();
+    expect(await covered).toMatchObject({ ok: false });
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('reports what covers the control when the cover outlasts the wait', async () => {
+    vi.useFakeTimers();
+    const contents = page();
+    const cover = { ok: false, code: 'element_obscured', error: 'Another element covers this control (covered_by).',
+      covered_by: 'dialog "Cookies"; controls: [e4 button "Accept"]', untrusted_content: true };
+    const result = dispatchWebAssistPointer(contents, async () => cover, () => null, () => 1);
+    await vi.runAllTimersAsync();
+    expect(await result).toEqual(cover);
+    expect(contents.debugger.sendCommand).not.toHaveBeenCalled();
+    // A cover that gave way to a moving target is no longer the reason.
+    let checks = 0;
+    const moving = dispatchWebAssistPointer(contents, async () => {
+      checks += 1;
+      return checks === 1 ? cover : { ok: true, pointer: { x: checks * 10, y: 50, width: 800, height: 600 } };
+    }, () => null, () => 1);
+    await vi.runAllTimersAsync();
+    expect(await moving).toMatchObject({ ok: false, code: 'element_not_ready' });
   });
 
   it('delivers native drags across the viewport boundary without a browser endpoint restriction', async () => {
@@ -234,7 +275,11 @@ describe('native keyboard and pointer controls', () => {
     let contents: WebContents;
     contents = page(async (_method, params) => {
       expect(consumeWebAssistKeyEvent(contents, { type: params.type, key: 'b' } as any)).toBe(false);
+      // Page zoom shortcuts check without consuming, so the activity watcher still recognizes it.
+      expect(isWebAssistKeyEventPending(contents, { type: params.type, key: 'b' } as any)).toBe(false);
+      expect(isWebAssistKeyEventPending(contents, { type: params.type, key: 'A' } as any)).toBe(true);
       expect(consumeWebAssistKeyEvent(contents, { type: params.type, key: 'a' } as any)).toBe(true);
+      expect(isWebAssistKeyEventPending(contents, { type: params.type, key: 'a' } as any)).toBe(false);
       expect(consumeWebAssistKeyEvent(contents, { type: params.type, key: 'a' } as any)).toBe(false);
       return {};
     });

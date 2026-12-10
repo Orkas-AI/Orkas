@@ -62,7 +62,7 @@ function mount(saved: object) {
   };
 }
 
-describe('OrkasOpen Star invitation reporting', () => {
+describe('Orkas Star invitation reporting', () => {
   it('counts first and later visible periods after a restart and on returning to the surface', () => {
     const ui = mount({ eligible: true, recorded: ['home:show', 'settings:show'] });
     ui.enterHome();

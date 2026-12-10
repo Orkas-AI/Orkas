@@ -124,6 +124,8 @@
   overflow: hidden;
 }
 .ai-select-search {
+  /* The popover is portaled outside the select; match its option text, not body. */
+  font-size: 13px;
   flex: none;
   display: flex;
   align-items: center;

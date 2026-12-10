@@ -1,3 +1,4 @@
+import { modelCatalogFixtureFile } from '../../helpers/model-catalog-fixture';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
@@ -841,11 +842,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
     ['openrouter', 'qwen/qwen3.7-flash', 'qwen/qwen3.8-flash', 'qwen/qwen3.7-plus'],
   ])('migrates %s %s only when the trusted catalog retires it and offers its replacement', async (provider, retired, replacement, retained) => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgupgradevisible';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     const publish = (ids: string[]) => storage.writeJsonSync(file, {
       version: 1,
       active: { immediate: { model_catalog: {
@@ -942,11 +942,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('accepts the complete capability-field matrix and rejects conflicts or invalid field types', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'configuredcapabilitymatrix';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     const cases: Array<{
       id: string;
       supportsVision?: unknown;
@@ -1020,11 +1019,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('accepts safe Server-configured providers and rejects unsafe or reserved definitions', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'configuredopenaiproviders';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1084,11 +1082,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('preserves every ordered Server override without a hard generation cap', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgtest';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1142,11 +1139,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('uses the public API fallback, normalizes catalog metadata, and restores fallback when withdrawn', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'publicapicatalogoverride';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     const builtin = [
       {
         id: 'orkas-llm-1.5',
@@ -1214,11 +1210,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('rejects malformed remote model descriptions as a whole provider override', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'publicapicataloginvaliddescription';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro'];
     const invalidDescriptions: unknown[] = ['', '   ', 'x'.repeat(501), 42, { zh: 'not-a-string' }];
     try {
@@ -1249,11 +1244,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('rejects malformed remote included-model arrays as a whole provider override', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'publicapicataloginvalid';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro'];
     const invalidLists: unknown[] = [
       ['valid', '   '],
@@ -1289,11 +1283,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('curatedModelsFor preserves Server model metadata fields', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgmetadata';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1359,11 +1352,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('uses only canonical Server model catalog fields', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgcanonical';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1409,11 +1401,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('curatedModelsFor reflects a Server model upgrade and removal', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgupgrade';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1444,11 +1435,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('resolves configured model ids by cloning a same-family pi-ai template', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgfallback';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1520,11 +1510,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('resolves configured model ids by cloning a Server-declared template and applying limits', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgtemplate';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1579,11 +1568,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('applies Server limits to exact pi-ai model matches', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgexactlimits';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {
@@ -1631,11 +1619,10 @@ describe('provider_catalog › CURATED_MODELS', () => {
 
   it('applies explicit Server vision declarations to exact and template models without changing omitted capabilities', async () => {
     const users = await import('../../../src/main/features/users');
-    const paths = await import('../../../src/main/paths');
     const storage = await import('../../../src/main/storage');
     const uid = 'modelcfgvisionoverride';
     users.activateUser(uid);
-    const file = paths.userRemoteConfigFile(uid);
+    const file = modelCatalogFixtureFile(uid);
     storage.writeJsonSync(file, {
       version: 1,
       active: {

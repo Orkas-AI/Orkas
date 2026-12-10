@@ -19,7 +19,9 @@ import {
   closeInteractiveCliSession,
   closeInteractiveCliSessionsForUser,
   listInteractiveCliSessions,
+  readInteractiveCliPanelState,
   readInteractiveCliSession,
+  reportInteractiveCliPanelState,
   sendInteractiveCliInput,
   startInteractiveCliSession,
   waitInteractiveCliSession,
@@ -58,6 +60,69 @@ async function eventually<T>(
 }
 
 describe('interactive CLI session privacy boundary', () => {
+  it('requires a current renderer reply for the owning conversation to report panel availability', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-panel-state-'));
+    tempRoots.push(cwd);
+    const events: Array<Record<string, unknown>> = [];
+    _setInteractiveCliBroadcastForTest((_channel, payload) => events.push(payload as Record<string, unknown>));
+    const { session_id: id } = startInteractiveCliSession({
+      uid: 'account-a', cid: 'task-a', presentation: 'agent_terminal', cwd,
+      command: TEST_NODE, args: ['-e', 'process.stdin.resume();'],
+    });
+    const requestId = () => events.filter(event => event.type === 'panel_state_request').at(-1)?.request_id;
+    const current = readInteractiveCliPanelState('account-a', 'task-a', id);
+    await expect(readInteractiveCliPanelState('account-a', 'task-b', id)).resolves.toBe('unknown');
+    expect(reportInteractiveCliPanelState('account-b', 'task-a', id, requestId(), 'available')).toBe(false);
+    expect(reportInteractiveCliPanelState('account-a', 'task-b', id, requestId(), 'available')).toBe(false);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, 'stale', 'available')).toBe(false);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'unknown')).toBe(false);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'not_displayed')).toBe(true);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'available')).toBe(true);
+    await expect(current).resolves.toBe('available');
+
+    const hidden = readInteractiveCliPanelState('account-a', 'task-a', id);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'not_displayed')).toBe(true);
+    await expect(hidden).resolves.toBe('not_displayed');
+
+    const disabled = readInteractiveCliPanelState('account-a', 'task-a', id);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'input_unavailable')).toBe(true);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'not_displayed')).toBe(true);
+    await expect(disabled).resolves.toBe('input_unavailable');
+    await expect(readInteractiveCliPanelState('account-a', 'task-a', id)).resolves.toBe('unknown');
+
+    const closing = readInteractiveCliPanelState('account-a', 'task-a', id);
+    closeInteractiveCliSession('account-a', id);
+    expect(reportInteractiveCliPanelState('account-a', 'task-a', id, requestId(), 'available')).toBe(false);
+    await expect(closing).resolves.toBe('unknown');
+  });
+
+  it('does not treat a submitted desktop prompt as pending while the next step runs', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-stdin-steps-'));
+    tempRoots.push(cwd);
+    const events: Array<Record<string, unknown>> = [];
+    _setInteractiveCliBroadcastForTest((_channel, payload) => events.push(payload as Record<string, unknown>));
+    const { session_id } = startInteractiveCliSession({
+      uid: 'account-a', cid: 'task-a', presentation: 'agent_terminal', cwd, command: TEST_NODE,
+      args: ['-e', [
+        "process.stdout.write('Enter password: ');",
+        "let step = 0; process.stdin.on('data', () => {",
+        "  if (step++ === 0) process.stdout.write('\\nWorking.\\n');",
+        "  else process.stdout.write('Continue? [y/n] ');",
+        '});',
+      ].join('')],
+    });
+    const read = () => readInteractiveCliSession('account-a', session_id);
+    expect((await eventually(read, view => view.prompt_kind === 'secret')).prompt_kind).toBe('secret');
+    const sent = sendInteractiveCliInput('account-a', session_id, 'fixture-password', { sensitive: true });
+    expect(sent.prompt_kind).toBeUndefined();
+    const working = await eventually(read, view => view.output.includes('Working.'));
+    expect(working.output).toContain('Enter password:');
+    expect(working.prompt_kind).toBeUndefined();
+    expect(events.filter(event => event.type === 'waiting_input')).toHaveLength(1);
+    sendInteractiveCliInput('account-a', session_id, '');
+    expect((await eventually(read, view => view.prompt_kind === 'confirm')).prompt_kind).toBe('confirm');
+  });
+
   it('uses the same configured Windows shell at actual interactive startup', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-interactive-shell-'));
     tempRoots.push(cwd);

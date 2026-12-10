@@ -23,7 +23,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
-import { userSavedAppsDir, savedAppDir, userAppEditsDir,webAppSandboxRoot,userLocalRoot,userAppDeletesDir, userCloudRoot } from '../paths';
+import { userSavedAppsDir, savedAppDir, userAppEditsDir, userAppSaveJournalsDir, webAppSandboxRoot, userLocalRoot, userAppDeletesDir, userCloudRoot } from '../paths';
 import { metadataAppType, normalizeAppType, type AppType } from './web_apps/data-contract';
 import { storedAppType } from './web_apps/commercial-entry';
 import * as chatArtifacts from './chat_artifacts';
@@ -34,8 +34,11 @@ import { t } from '../i18n';
 import { createLogger } from '../logger';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
+import { registerUserSwitchHook } from './user-switch-hooks';
 import { builtinAppRoot, acquireBuiltinApp, isBuiltinAppId, builtinAppDisplayTitle } from './builtin_apps';
+import { notifySavedAppReplaced } from './saved-app-replacements';
 import { atomicTmpPath, isAtomicWriteTempPath, renameWithRetrySync, writeTextAtomicSync } from '../storage';
+import { readAppDataMigrationId } from './web_apps/data';
 
 const log = createLogger('saved_apps');
 
@@ -62,7 +65,39 @@ const BUNDLE_EXCLUDED_DIRS: ReadonlySet<string> = new Set([
 ]);
 const SOURCE_BUNDLE_NAME = 'app-source.md';
 
-export type Result<T = {}> = ({ ok: true } & T) | { ok: false; error: string; code?: string; feature?: string; message?: string };
+type ManifestIssue = { path: (string | number)[]; message: string };
+export type Result<T = {}> = ({ ok: true } & T) | { ok: false; error: string; code?: string; feature?: string; message?: string; manifestIssues?: ManifestIssue[] };
+
+class InvalidAppManifest extends Error {
+  constructor(readonly issues: ManifestIssue[]) { super('app_invalid_manifest'); }
+}
+
+/** Validate the staged declaration against the same contract as native opening.
+ * Ordinary HTML needs no SDK declaration; successful local saves keep its bytes. */
+async function validateLocalManifest(dir: string): Promise<void> {
+  const { MANIFEST_FILE, MAX_MANIFEST_BYTES, manifestSchema } = await import('./web_apps/catalog');
+  const file = path.join(dir, MANIFEST_FILE);
+  let stat: fs.Stats;
+  try { stat = await fsp.lstat(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isFile()) throw new InvalidAppManifest([{ path: [], message: 'The SDK manifest must be a regular file.' }]);
+  if (stat.size > MAX_MANIFEST_BYTES) throw new InvalidAppManifest([{ path: [], message: `The SDK manifest must be at most ${MAX_MANIFEST_BYTES} bytes.` }]);
+  let value: unknown;
+  try { value = JSON.parse(await fsp.readFile(file, 'utf8')); }
+  catch { throw new InvalidAppManifest([{ path: [], message: 'The SDK manifest must contain readable, valid JSON.' }]); }
+  const parsed = manifestSchema.safeParse(value);
+  if (!parsed.success) {
+    // Strict-object diagnostics can contain arbitrary source keys. Report only
+    // schema paths and bounded schema-authored advice, not manifest values.
+    throw new InvalidAppManifest(parsed.error.issues.slice(0, 8).map(issue => ({
+      path: issue.path.map(part => typeof part === 'number' ? part : String(part)),
+      message: issue.code === 'unrecognized_keys' ? 'Remove unrecognized properties; use the SDK manifest schema.' : issue.message.slice(0, 240),
+    })));
+  }
+}
 type ResolveCode = 'bad_input' | 'forbidden' | 'not_found';
 
 export interface SavedAppMeta {
@@ -147,11 +182,11 @@ function stagingDir(destDir: string): string {
   activeStagingDirs.add(dir);
   return dir;
 }
-function sweepStagingDirs(root: string, names: readonly string[], retained?: ReadonlySet<string>): void {
+function sweepStagingDirs(root: string, names: readonly string[], pendingEdits: ReadonlySet<string>): void {
   for (const name of names) {
-    if (!STAGING_DIR_RE.test(name)) continue;
+    if (!STAGING_DIR_RE.test(name) || pendingEdits.has(name.slice(0, name.lastIndexOf('.')))) continue;
     const dir = path.join(root, name);
-    if (activeStagingDirs.has(dir) || retained?.has(dir)) continue;
+    if (activeStagingDirs.has(dir)) continue;
     try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) continue; }
     catch { continue; }
     activeStagingDirs.add(dir);
@@ -491,10 +526,25 @@ async function dataTarget(uid:string,cid:string,source:DataSource) {
 }
 /** Author-only recovery facts; records never enter model context. */
 export async function appDataImpact(uid:string,cid:string,source:DataSource):Promise<Result<{appId:string;records:number;version:number;fingerprint:string;tables:Array<{name:string;fields:string[];count:number}>}>>{
-  const context=await dataTarget(uid,cid,source);if(!context)return {ok:false,error:'app_edit_target_missing'};
-  let release:(()=>void)|undefined;
-  try{const dir=savedAppDir(uid,context.appId);const fingerprint=fingerprintApp(dir);const {key,file}=localDatabase(uid,context.appId);const runtime=await import('./web_apps/runtime');release=runtime.holdAppData(uid,key);await runtime.closeAppData(uid,key);const {LocalAppData}=await import('./web_apps/data');const database=new LocalAppData(file,userLocalRoot(uid),await appDefinition(dir));try{const info:any=await database.call('internal.inspect',{});return {ok:true,appId:context.appId,records:info.records,version:info.version,fingerprint,tables:info.tables};}finally{await database.close();}}
-  catch{return {ok:false,error:'app_edit_conflict'};}finally{release?.();}
+  const context = await dataTarget(uid, cid, source);
+  if (!context) return { ok: false, error: 'app_edit_target_missing' };
+  let release: (() => void) | undefined;
+  try {
+    const { key, file } = localDatabase(uid, context.appId);
+    const runtime = await import('./web_apps/runtime');
+    release = runtime.holdAppData(uid, key);
+    await runtime.closeAppData(uid, key);
+    if (!await prepareSavedAppForOpen(uid, context.appId)) return { ok: false, error: 'app_edit_conflict' };
+    const dir = savedAppDir(uid, context.appId);
+    const fingerprint = fingerprintApp(dir);
+    const { LocalAppData } = await import('./web_apps/data');
+    const database = new LocalAppData(file, userLocalRoot(uid), await appDefinition(dir));
+    try {
+      const info: any = await database.call('internal.inspect', {});
+      return { ok: true, appId: context.appId, records: info.records, version: info.version, fingerprint, tables: info.tables };
+    } finally { await database.close(); }
+  } catch { return { ok: false, error: 'app_edit_conflict' }; }
+  finally { release?.(); }
 }
 /** Consistent private SQLite export, create-only at the user-selected destination. */
 async function removeAppDataBackup(file: string): Promise<void> {
@@ -505,11 +555,27 @@ async function removeAppDataBackup(file: string): Promise<void> {
 }
 
 export async function exportAppData(uid:string,cid:string,source:DataSource,destination:string,expectedAppId?:string):Promise<Result>{
-  const context=await dataTarget(uid,cid,source);if(!context)return {ok:false,error:'app_edit_target_missing'};
-  if(expectedAppId!==undefined&&context.appId!==expectedAppId)return {ok:false,error:'app_edit_conflict'};
-  let release:(()=>void)|undefined,temporary='';
-  try{const {key,file}=localDatabase(uid,context.appId),runtime=await import('./web_apps/runtime');release=runtime.holdAppData(uid,key);await runtime.closeAppData(uid,key);temporary=file+'.backup-'+crypto.randomBytes(8).toString('hex');const {LocalAppData}=await import('./web_apps/data');const database=new LocalAppData(file,userLocalRoot(uid),await appDefinition(savedAppDir(uid,context.appId)));try{await database.call('internal.backup',{file:temporary});}finally{await database.close();}const users=await import('./users');if(users.getActiveUserId()!==uid)throw new Error('app_edit_conflict');await fsp.copyFile(temporary,destination,fs.constants.COPYFILE_EXCL);return {ok:true};}
-  catch{return {ok:false,error:'app_edit_data_export_failed'};}
+  const context = await dataTarget(uid, cid, source);
+  if (!context) return { ok: false, error: 'app_edit_target_missing' };
+  if (expectedAppId !== undefined && context.appId !== expectedAppId) return { ok: false, error: 'app_edit_conflict' };
+  let release: (() => void) | undefined;
+  let temporary = '';
+  try {
+    const { key, file } = localDatabase(uid, context.appId);
+    const runtime = await import('./web_apps/runtime');
+    release = runtime.holdAppData(uid, key);
+    await runtime.closeAppData(uid, key);
+    if (!await prepareSavedAppForOpen(uid, context.appId)) return { ok: false, error: 'app_edit_data_export_failed' };
+    temporary = file + '.backup-' + crypto.randomBytes(8).toString('hex');
+    const { LocalAppData } = await import('./web_apps/data');
+    const database = new LocalAppData(file, userLocalRoot(uid), await appDefinition(savedAppDir(uid, context.appId)));
+    try { await database.call('internal.backup', { file: temporary }); }
+    finally { await database.close(); }
+    const users = await import('./users');
+    if (users.getActiveUserId() !== uid) throw new Error('app_edit_conflict');
+    await fsp.copyFile(temporary, destination, fs.constants.COPYFILE_EXCL);
+    return { ok: true };
+  } catch { return { ok: false, error: 'app_edit_data_export_failed' }; }
   finally {
     try { if (temporary) await removeAppDataBackup(temporary); }
     finally { release?.(); }
@@ -547,8 +613,14 @@ type SaveTargetSource = { artifactId?: string; rootDir?: string; legacyRoot?: st
 async function findSaveTarget<T extends AppType | undefined>(
   uid: string, cid: string, source: SaveTargetSource,
   resolveType: (appId: string, known: AppType | undefined) => T | Promise<T>,
-  requireExisting = false,
+  options: { requireExisting?: boolean; pendingEdits?: ReadonlySet<string>; allowStoredTitleForDisplay?: true } = {},
 ) {
+  const { requireExisting, pendingEdits, allowStoredTitleForDisplay } = options;
+  const checkRecovery = (id: string) => {
+    if (pendingEdits && (pendingEdits.has(id) || hasPendingAppDatabase(localDatabase(uid,id).file))) {
+      throw new Error('app_edit_conflict');
+    }
+  };
   let id: string | undefined;
   if (source.artifactId) id = chatArtifacts.readArtifactMeta(uid, cid, source.artifactId, { strictSaveBinding: true })?.savedAppId;
   else if (source.rootDir) {
@@ -566,6 +638,7 @@ async function findSaveTarget<T extends AppType | undefined>(
   // A deleted explicit destination must not fall back to an unrelated original.
   if (id) {
     if (isBuiltinAppId(id)) throw new Error('app_save_binding_unavailable');
+    checkRecovery(id);
     const dir = savedAppDir(uid, safeAppId(id));
     if (!isRealSavedAppDirectory(dir, 'app_save_binding_unavailable')) {
       if (requireExisting) throw new Error('app_edit_target_missing');
@@ -574,12 +647,20 @@ async function findSaveTarget<T extends AppType | undefined>(
     const meta = readMeta(dir);
     return { appId: id, title: sanitiseTitle(meta.title), appType: await resolveType(id, metadataAppType(meta.appType)) };
   }
-  const edit = cid ? readEditTarget(uid, cid) : null;
+  const edit = cid ? readEditTarget(uid, cid, allowStoredTitleForDisplay) : null;
   if (edit) {
+    checkRecovery(edit.appId);
     const appType = await resolveType(edit.appId, edit.appType);
     const dir = savedAppDir(uid, edit.appId);
     if (isRealSavedAppDirectory(dir, 'app_save_binding_unavailable')) {
-      const title = sanitiseTitle(readMeta(dir).title);
+      let title: string;
+      try {
+        title = sanitiseTitle(readMeta(dir).title);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // The existing edit context retains the title seen when editing began.
+        title = sanitiseTitle(edit.title);
+      }
       return { ...edit, title, appType };
     }
     if (requireExisting) throw new Error('app_edit_target_missing');
@@ -595,18 +676,20 @@ async function findSaveTarget<T extends AppType | undefined>(
     return source.artifactId ? meta.sourceCid === cid && meta.sourceArtifactId === source.artifactId
       : sourceKeys.includes(meta.sourcePathKey!);
   });
-  return candidates.length === 1 ? { appId: candidates[0].id, title: candidates[0].title,
-    appType: await resolveType(candidates[0].id, candidates[0].appType) } : null;
+  if (candidates.length !== 1) return null;
+  const candidate = candidates[0];
+  checkRecovery(candidate.id);
+  return { appId: candidate.id, title: candidate.title, appType: await resolveType(candidate.id, candidate.appType) };
 }
 
 /** Unknown types remain unknown for UI labels; displaying an action grants no save authority. */
 export function getSaveTargetForDisplay(uid: string, cid: string, source: SaveTargetSource) {
-  return findSaveTarget(uid, cid, source, (_id, known) => known);
+  return findSaveTarget(uid, cid, source, (_id, known) => known, { allowStoredTitleForDisplay: true });
 }
 
 /** A source owns its save destination; writes must also resolve its capability identity. */
-export function getSaveTarget(uid: string, cid: string, source: SaveTargetSource, opts: { requireExisting?: boolean } = {}) {
-  return findSaveTarget(uid, cid, source, (id, known) => known ?? resolveSavedAppType(uid, id), !!opts.requireExisting);
+export function getSaveTarget(uid: string, cid: string, source: SaveTargetSource, opts: { requireExisting?: boolean; pendingEdits?: ReadonlySet<string> } = {}) {
+  return findSaveTarget(uid, cid, source, (id, known) => known ?? resolveSavedAppType(uid, id), opts);
 }
 
 /** Read an opaque code revision without exposing the saved directory. */
@@ -651,7 +734,6 @@ export async function saveFromArtifact(userId: string, cid: string, artifactId: 
 
 async function saveArtifact(userId: string, cid: string, artifactId: string, mode: SaveMode, recovery?:SaveRecovery, source?: PathSource, guard?: SaveGuard): Promise<Result<{ id: string; title: string; entry?:string }>> {
   if (guard && !guard.isActive()) return { ok: false, error: 'app_save_closed' };
-  recoverEditedSaves(userId);
   const resolved = source ? {ok:true as const,dirPath:source.rootDir} : chatArtifacts.resolveArtifactDir(userId, cid, artifactId);
   if (!resolved.ok) return { ok: false, error: (resolved as { error?: string }).error || 'artifact not found' };
   const srcDir = (resolved as { dirPath: string }).dirPath;
@@ -663,9 +745,15 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
   // Legacy type metadata remains readable; saving never changes application identity based on type.
   let appType: AppType;
   try {
+    const index = legacySaveIndex(userId);
+    await primeSavedAppRecovery(userId);
+    if (legacySaveIndexes.get(userId) !== index) throw new Error('app_edit_conflict');
+    const pendingEdits = recoverEditedSaves(userId);
     appType = source?.appType ?? await resolveArtifactAppType(userId, cid, artifactId, srcMeta);
     if (mode !== 'new') {
-      const target = await getSaveTarget(userId, cid, source ? {rootDir:source.rootDir,legacyRoot:source.bindingRoot} : {artifactId}, { requireExisting: !!guard });
+      if (recoveryPathExists(path.join(editContextDir(userId,cid),'save-journal.json'))) throw new Error('app_edit_conflict');
+      const target = await getSaveTarget(userId, cid, source ? {rootDir:source.rootDir,legacyRoot:source.bindingRoot} : {artifactId},
+        { requireExisting: !!guard, pendingEdits });
       if (target) {
         // Updating a durable destination preserves its capability identity;
         // another task's creation defaults belong only to new applications.
@@ -675,7 +763,7 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
     }
   } catch (err) {
     log.warn('saveFromArtifact edit binding unavailable', { error: logErrorSummary(err) });
-    return { ok: false, error: 'app_edit_target_missing' };
+    return { ok: false, error: (err as Error).message === 'app_edit_conflict' ? 'app_edit_conflict' : 'app_edit_target_missing' };
   }
   if (guard) {
     if (!guard.isActive()) return { ok: false, error: 'app_save_closed' };
@@ -703,7 +791,8 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
   }
 
   const tmpDir = stagingDir(destDir);
-  let release:(()=>void)|undefined,dataFile='',candidate='';
+  let release:(()=>void)|undefined,dataFile='',candidate='',migrationId='';
+  let journalPending = false;
   try {
     // Copy everything except the source `__orkas-meta.json` (we write a fresh
     // one stamped with the source provenance).
@@ -736,6 +825,7 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
     if (!fs.existsSync(path.join(tmpDir, entry))) {
       throw new Error('source artifact is missing index.html');
     }
+    if (appType === 'local') await validateLocalManifest(tmpDir);
     if (source && appType === 'web') {
       const {manifestSchema} = await import('./web_apps/catalog');
       const file = path.join(tmpDir,'orkas-app.json');
@@ -763,6 +853,7 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
     await fsp.mkdir(path.dirname(destDir), { recursive: true });
     if (mode === 'update' && context) {
       const local=localDatabase(userId,appId);dataFile=local.file;
+      if (hasPendingAppDatabase(dataFile)) throw new Error('app_edit_conflict');
       if(fs.existsSync(dataFile)){
         const runtime=await import('./web_apps/runtime');release=runtime.holdAppData(userId,local.key);await runtime.closeAppData(userId,local.key);
         const {LocalAppData}=await import('./web_apps/data');candidate=dataFile+'.backup-'+crypto.randomBytes(8).toString('hex');
@@ -771,7 +862,8 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
         try{const info:any=await original.call('internal.inspect',{});if(recovery&&(recovery.clearVersion!==info.version||recovery.clearFingerprint!==context.fingerprint))throw new Error('app_edit_conflict');await original.call('internal.backup',{file:candidate});}finally{await original.close();}
         if(recovery){const staged=new LocalAppData(candidate,userLocalRoot(userId),oldDefinition);try{await staged.call('internal.reset',{version:recovery.clearVersion});}finally{await staged.close();}}
         const database=new LocalAppData(candidate,userLocalRoot(userId),definition,200*1024*1024,true);
-        try{await database.call('internal.check',{});}catch{throw new Error('app_edit_data_migration');}finally{await database.close();}
+        migrationId = crypto.randomBytes(16).toString('hex');
+        try{await database.call('internal.sealMigration',{id:migrationId});}catch{throw new Error('app_edit_data_migration');}finally{await database.close();}
       }
       // No await between the comparison and swap: other main-process actions
       // cannot silently overwrite a newer save, rename or deletion.
@@ -780,21 +872,24 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
       if (!isRealSavedAppDirectory(destDir)) throw new Error('app_edit_target_missing');
       if (fingerprintApp(destDir) !== context.fingerprint) throw new Error('app_edit_conflict');
       const backup = `${tmpDir}.previous`;
-      const journal = {version:1,appId,temporary:path.basename(tmpDir),before:context.fingerprint,after:fingerprintApp(tmpDir),...(candidate?{dataCandidate:path.basename(candidate)}:{})};
-      const journalPath=path.join(editContextDir(userId,cid),'save-journal.json');
-      fs.mkdirSync(path.dirname(journalPath),{recursive:true});
-      const journalFd=fs.openSync(journalPath,'w',0o600);
-      try { fs.writeFileSync(journalFd,JSON.stringify(journal));fs.fsyncSync(journalFd); } finally {fs.closeSync(journalFd);}
+      const journal: SaveJournal = {
+        version: 2, appId, cid, temporary: path.basename(tmpDir), before: context.fingerprint, after: fingerprintApp(tmpDir),
+        ...(candidate ? { dataCandidate: path.basename(candidate), migrationId } : {}),
+      };
+      const journalPath = publishSaveJournal(userId, journal);
+      journalPending = true;
       fs.renameSync(destDir, backup);
       try {
         fs.renameSync(tmpDir, destDir);
         if(candidate){fs.renameSync(dataFile,dataFile+'.previous');try{fs.renameSync(candidate,dataFile);}catch(error){fs.renameSync(dataFile+'.previous',dataFile);throw error;}}
       } catch (err) { if(fs.existsSync(destDir))fs.rmSync(destDir,{recursive:true,force:true});fs.renameSync(backup, destDir);throw err; }
+      notifySavedAppReplaced(userId, appId);
       try {
         if (editContext?.appId === appId) refreshEditSnapshot(userId,cid,context,destDir);
         fs.rmSync(backup, { recursive: true, force: true });
         if(candidate)fs.rmSync(dataFile+'.previous',{force:true});
         fs.rmSync(journalPath,{force:true});
+        journalPending = false;
         if(candidate){const {key}=localDatabase(userId,appId);await (await import('./web_apps/runtime')).checkpointAppData(userId,key,dataFile,await appDefinition(destDir));}
       } catch (err) {
         // The save boundary already completed. Cleanup/presentation cannot
@@ -808,7 +903,9 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
       bindSave(userId,cid,artifactId,appId,source);
     }
   } catch (err) {
-    try { await fsp.rm(tmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    if (!journalPending) {
+      try { await fsp.rm(tmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
     if (mode !== 'update') {
       try { await fsp.rm(destDir, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
@@ -818,11 +915,14 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
       artifact_id: maskId(artifactId),
       error: logErrorSummary(err),
     });
-    return { ok: false, error: failureCode(err, 'app_save_failed') };
+    return { ok: false, error: failureCode(err, 'app_save_failed'),
+      ...(err instanceof InvalidAppManifest ? { manifestIssues: err.issues } : {}) };
   }
   finally {
     activeStagingDirs.delete(tmpDir);
-    try { if (candidate) await removeAppDataBackup(candidate); }
+    // Until recovery settles the journal, retain the evidence of an uninstalled
+    // candidate as well as any detached original.
+    try { if (candidate && !journalPending) await removeAppDataBackup(candidate); }
     finally { release?.(); }
   }
   if (mode === 'update') {
@@ -876,7 +976,9 @@ export async function saveFromPath(
 
 /** List the user's saved apps, newest save first. */
 export function listSavedApps(userId: string): SavedAppListItem[] {
-  const retained = recoverEditedSaves(userId);
+  let pendingEdits: ReadonlySet<string> | undefined;
+  try { pendingEdits = recoverEditedSaves(userId); }
+  catch (error) { log.warn('edited app save recovery unavailable', { error: logErrorSummary(error) }); }
   void recoverInterruptedDeletes(userId);
   void cleanupEditSnapshots(userId, true);
   const root = userSavedAppsDir(userId);
@@ -886,7 +988,7 @@ export function listSavedApps(userId: string): SavedAppListItem[] {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error('app_list_failed');
   }
-  sweepStagingDirs(root, names, retained);
+  if (pendingEdits) sweepStagingDirs(root, names, pendingEdits);
   const items: SavedAppListItem[] = [];
   for (const name of names) {
     if (name.startsWith('.')) continue;
@@ -1005,7 +1107,7 @@ export function resolveSavedAppFilePath(
     try { rel = safeSavedRelPath(trimmed); }
     catch (err) { return { ok: false, code: 'bad_input', error: (err as Error).message }; }
   }
-  if (rel === META_FILENAME || rel.startsWith(chatArtifacts.RESERVED_PREFIX)) {
+  if (chatArtifacts.isReservedArtifactAsset(rel)) {
     return { ok: false, code: 'not_found', error: 'not found' };
   }
   const ext = path.extname(rel).toLowerCase();
@@ -1031,10 +1133,10 @@ export function resolveSavedAppFilePath(
 /** Rename a saved app (rewrites `__orkas-meta.json`). */
 export function renameSavedApp(userId: string, appId: string, title: unknown): Result<{ title: string }> {
   if (isBuiltinAppId(appId)) return { ok: false, error: 'app_builtin_readonly' };
-  recoverEditedSaves(userId);
   let safeId: string;
   try { safeId = safeAppId(appId); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
+  if (!prepareSavedAppForUse(userId, safeId)) return { ok: false, error: 'app_rename_failed' };
   if (typeof title !== 'string' || !title.trim()) return { ok: false, error: 'title required' };
   const dir = savedAppDir(userId, safeId);
   if (!isRealSavedAppDirectory(dir)) return { ok: false, error: 'app not found' };
@@ -1055,10 +1157,10 @@ export function renameSavedApp(userId: string, appId: string, title: unknown): R
 type DeleteResult = Result & { recoveryPending?: true };
 export async function deleteSavedApp(userId: string, appId: string): Promise<DeleteResult> {
   if (isBuiltinAppId(appId)) return { ok: false, error: 'app_builtin_readonly' };
-  recoverEditedSaves(userId);
   let safeId: string;
   try { safeId = safeAppId(appId); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
+  if (!await prepareSavedAppForOpen(userId, safeId)) return { ok: false, error: 'app_delete_failed', recoveryPending: true };
   await deleteRecoveries.get(userId);
   return deleteLocalSavedApp(userId, safeId);
 }
@@ -1069,15 +1171,15 @@ async function deleteLocalSavedApp(userId: string, safeId: string): Promise<Dele
   // An unfinished delete owns its journal even after its request has returned.
   if (activeDeleteIntents.has(intent)) return pending;
   try {
-    if (deletePathExists(intent)) {
+    if (recoveryPathExists(intent)) {
       await recoverInterruptedDeletes(userId,safeId);
-      if (deletePathExists(intent)) {
+      if (recoveryPathExists(intent)) {
         const outstanding = readDeleteIntent(intent,safeId);
         const roots = [savedAppDir(userId,safeId), ...appDataDeleteRoots(userId,outstanding)
           .flatMap(entry => entry.staged ? [entry.root,entry.staged] : [entry.root])];
         // Local deletion remains idempotent while sync acknowledgement waits.
         // Preserve its original tombstones rather than replacing the journal.
-        return roots.some(deletePathExists) ? pending : {ok:true};
+        return roots.some(recoveryPathExists) ? pending : {ok:true};
       }
     }
   } catch (error) {
@@ -1231,7 +1333,7 @@ function clearDeleteIntent(file: string): void {
   try { fs.rmSync(file, { force: true }); }
   catch (err) { log.warn('saved app delete intent cleanup deferred', { error: logErrorSummary(err) }); }
 }
-function deletePathExists(file: string): boolean {
+function recoveryPathExists(file: string): boolean {
   try { fs.lstatSync(file); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
@@ -1330,46 +1432,277 @@ function refreshEditSnapshot(uid: string,cid: string,context: EditContext,source
   fs.rmSync(previous,{recursive:true,force:true});
 }
 
-function recoverEditedSaves(uid: string) {
-  const retained = new Set<string>();
-  const edits=userAppEditsDir(uid);
-  if(!fs.existsSync(edits))return retained;
-  for(const cid of fs.readdirSync(edits)) {
-    if(!/^[A-Za-z0-9_-]{1,128}$/.test(cid))continue;
-    const root=editContextDir(uid,cid),journalPath=path.join(root,'save-journal.json');
-    if(!fs.existsSync(journalPath)||fs.lstatSync(root).isSymbolicLink()||fs.lstatSync(journalPath).isSymbolicLink())continue;
-    try {
-      const journal=JSON.parse(fs.readFileSync(journalPath,'utf8'));
-      const appId=safeAppId(journal.appId);
-      if(journal.version!==1||!new RegExp('^'+appId+'\\.tmp-[a-f0-9]{8}$').test(journal.temporary)
-        || !/^[a-f0-9]{64}$/.test(journal.before)||!/^[a-f0-9]{64}$/.test(journal.after))throw new Error('invalid edit save journal');
-      const destination=savedAppDir(uid,appId),temporary=path.join(userSavedAppsDir(uid),journal.temporary),backup=temporary+'.previous';
-      retained.add(temporary); retained.add(backup);
-      const current = isRealSavedAppDirectory(destination) ? fingerprintApp(destination) : null;
-      const rollback = isRealSavedAppDirectory(backup) ? fingerprintApp(backup) : null;
-      if (current !== journal.before && current !== journal.after && (current !== null || rollback !== journal.before)) throw new Error('app_edit_conflict');
-      if(journal.dataCandidate){
-        if(!/^data\.sqlite\.backup-[a-f0-9]{16}$/.test(journal.dataCandidate))throw new Error('invalid data save journal');
-        const {file}=localDatabase(uid,appId),candidate=path.join(path.dirname(file),journal.dataCandidate);
-        if(fs.existsSync(candidate)){
-          if(isRealSavedAppDirectory(backup)){if(fs.existsSync(destination))fs.rmSync(destination,{recursive:true,force:true});fs.renameSync(backup,destination);}
-          if(fs.existsSync(file+'.previous')){fs.rmSync(file,{force:true});fs.renameSync(file+'.previous',file);}
-          for(const suffix of ['', '-wal','-shm'])fs.rmSync(candidate+suffix,{force:true});
-        }else if(fs.existsSync(file+'.previous'))fs.rmSync(file+'.previous',{force:true});
-      }
-      if(!fs.existsSync(destination)&&isRealSavedAppDirectory(backup)&&fingerprintApp(backup)===journal.before)fs.renameSync(backup,destination);
-      if(isRealSavedAppDirectory(destination)&&fingerprintApp(destination)===journal.after){
-        const context=readEditContext(uid,cid);if(context&&context.appId===appId)refreshEditSnapshot(uid,cid,context,destination);
-      }
-      fs.rmSync(temporary,{recursive:true,force:true});fs.rmSync(backup,{recursive:true,force:true});fs.rmSync(journalPath,{force:true});
-      retained.delete(temporary); retained.delete(backup);
-      log.info('edited app save recovery completed');
-    } catch(error) {log.warn('edited app save recovery deferred',{error:logErrorSummary(error)});}
+/** A detached database also guards the final SQLite open if an update started
+ * after the app was resolved or its recovery journal could not be read. */
+export function hasPendingAppDatabase(file: string): boolean {
+  return recoveryPathExists(file + '.previous');
+}
+
+export function prepareSavedAppForUse(uid: string, appId: string): boolean {
+  if (isBuiltinAppId(appId)) return true;
+  try {
+    const id = safeAppId(appId);
+    return !recoverEditedSaves(uid, id).has(id) && !hasPendingAppDatabase(localDatabase(uid, id).file);
+  } catch (error) {
+    log.warn('edited app save recovery unavailable', { error: logErrorSummary(error) });
+    return false;
   }
-  return retained;
+}
+
+export async function prepareSavedAppForOpen(uid: string, appId: string): Promise<boolean> {
+  if (isBuiltinAppId(appId)) return true;
+  const index = legacySaveIndex(uid);
+  try { await primeSavedAppRecovery(uid); }
+  catch (error) {
+    log.warn('edited app save recovery unavailable', { error: logErrorSummary(error) });
+    return false;
+  }
+  return legacySaveIndexes.get(uid) === index && prepareSavedAppForUse(uid, appId);
+}
+
+type SaveJournal = {
+  version: 1 | 2;
+  appId: string;
+  cid: string;
+  temporary: string;
+  before: string;
+  after: string;
+  dataCandidate?: string;
+  migrationId?: string;
+};
+type LegacySaveIndex = Map<string, Set<string>>;
+const legacySaveIndexes = new Map<string, { entries?: LegacySaveIndex; loading?: Promise<void> }>();
+
+function legacySaveIndex(uid: string) {
+  let index = legacySaveIndexes.get(uid);
+  if (!index) {
+    index = {};
+    legacySaveIndexes.set(uid, index);
+  }
+  return index;
+}
+
+registerUserSwitchHook('saved-app-save-recovery', (previousUid, nextUid) => {
+  // First login can adopt (move) the anonymous directory to a different uid.
+  legacySaveIndexes.delete(previousUid);
+  legacySaveIndexes.delete(nextUid);
+});
+
+function saveJournalPath(uid: string, appId: string): string {
+  return path.join(userAppSaveJournalsDir(uid), appId + '.json');
+}
+
+function publishSaveJournal(uid: string, journal: SaveJournal): string {
+  const file = saveJournalPath(uid, journal.appId);
+  const root = path.dirname(file);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(root).isDirectory() || !isPathAllowed(root, [userLocalRoot(uid)])
+    || recoveryPathExists(file)) throw new Error('app_edit_conflict');
+  const temporary = atomicTmpPath(file);
+  try {
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(journal)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    renameWithRetrySync(temporary, file);
+    editCleanupJournalOwners.get(uid)?.add(journal.cid);
+    return file;
+  } catch (error) {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* best-effort */ }
+    throw error;
+  }
+}
+
+function absent<T>(error: unknown, fallback: T): T {
+  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback;
+  throw error;
+}
+
+function isEditConversationId(cid: unknown): cid is string {
+  return typeof cid === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(cid);
+}
+
+function recordLegacyJournal(entries: LegacySaveIndex, cid: string, text: string) {
+  let appId: string;
+  try { appId = safeAppId(JSON.parse(text)?.appId); }
+  catch (error) {
+    // Retain torn pre-swap journals for snapshot cleanup to see.
+    log.warn('invalid legacy edit save journal', { error: logErrorSummary(error) });
+    return;
+  }
+  const cids = entries.get(appId) ?? new Set<string>();
+  cids.add(cid);
+  entries.set(appId, cids);
+}
+
+/** New saves never write here. Discover pre-upgrade intents once per active
+ * account without blocking Main on reads of historical conversation folders. */
+export function primeSavedAppRecovery(uid: string): Promise<void> {
+  const index = legacySaveIndex(uid);
+  if (index.entries) return Promise.resolve();
+  if (!index.loading) {
+    index.loading = (async () => {
+      const root = userAppEditsDir(uid);
+      const stat = await fsp.lstat(root).catch(error => absent(error, null));
+      if (stat && !stat.isDirectory()) throw new Error('invalid app edit root');
+      const entries: LegacySaveIndex = new Map();
+      for (const entry of stat ? await fsp.readdir(root, { withFileTypes: true }) : []) {
+        if (index.entries || legacySaveIndexes.get(uid) !== index) return;
+        if (!entry.isDirectory() || !isEditConversationId(entry.name)) continue;
+        const file = path.join(root, entry.name, 'save-journal.json');
+        const journal = await fsp.lstat(file).catch(error => absent(error, null));
+        if (journal?.isFile()) {
+          const text = await fsp.readFile(file, 'utf8').catch(error => absent(error, null));
+          if (text !== null) recordLegacyJournal(entries, entry.name, text);
+        }
+      }
+      index.entries ??= entries;
+    })().finally(() => { index.loading = undefined; });
+  }
+  return index.loading;
+}
+
+/** A synchronous list or rename can be the first consumer after upgrade. */
+function readLegacySaveIndex(uid: string): LegacySaveIndex {
+  const index = legacySaveIndex(uid);
+  if (index.entries) return index.entries;
+  const root = userAppEditsDir(uid);
+  const entries: LegacySaveIndex = new Map();
+  if (recoveryPathExists(root)) {
+    if (!fs.lstatSync(root).isDirectory()) throw new Error('invalid app edit root');
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !isEditConversationId(entry.name)) continue;
+      const file = path.join(root, entry.name, 'save-journal.json');
+      try {
+        if (fs.lstatSync(file).isFile()) recordLegacyJournal(entries, entry.name, fs.readFileSync(file, 'utf8'));
+      } catch (error) { absent(error, undefined); }
+    }
+  }
+  return index.entries = entries;
+}
+
+function readSaveJournal(file: string, appId: string, legacyCid?: string): SaveJournal {
+  if (!fs.lstatSync(path.dirname(file)).isDirectory() || !fs.lstatSync(file).isFile()) {
+    throw new Error('invalid edit save journal');
+  }
+  const journal = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const cid = legacyCid ?? journal?.cid;
+  if (journal?.appId !== appId || journal.version !== (legacyCid === undefined ? 2 : 1) || !isEditConversationId(cid)
+    || typeof journal.temporary !== 'string' || !journal.temporary.startsWith(appId + '.')
+    || !STAGING_DIR_RE.test(journal.temporary)
+    || typeof journal.before !== 'string' || !/^[a-f0-9]{64}$/.test(journal.before)
+    || typeof journal.after !== 'string' || !/^[a-f0-9]{64}$/.test(journal.after)
+    || (journal.dataCandidate !== undefined && (typeof journal.dataCandidate !== 'string' || !APP_DATA_CANDIDATE.test(journal.dataCandidate)))
+    || (journal.version === 2 && journal.dataCandidate !== undefined
+      && (typeof journal.migrationId !== 'string' || !/^[a-f0-9]{32}$/.test(journal.migrationId)))
+    || (journal.version === 2 && journal.dataCandidate === undefined && journal.migrationId !== undefined)) {
+    throw new Error('invalid edit save journal');
+  }
+  return { ...journal, cid };
+}
+
+function keyedSaveAppIds(uid: string): string[] {
+  const root = userAppSaveJournalsDir(uid);
+  if (!recoveryPathExists(root)) return [];
+  if (!fs.lstatSync(root).isDirectory()) throw new Error('invalid app save journal root');
+  return fs.readdirSync(root).filter(name => /^[A-Za-z0-9_-]{1,64}\.json$/.test(name)).map(name => name.slice(0, -5));
+}
+
+function recoverEditedSaves(uid: string, onlyAppId?: string): Set<string> {
+  const pending = new Set<string>();
+  const legacy = readLegacySaveIndex(uid);
+  const ids = onlyAppId ? [onlyAppId] : new Set([...legacy.keys(), ...keyedSaveAppIds(uid)]);
+  for (const appId of ids) {
+    try {
+      const keyed = saveJournalPath(uid, appId);
+      const found: { file: string; legacyCid?: string }[] = [];
+      if (recoveryPathExists(keyed)) found.push({ file: keyed });
+      for (const cid of legacy.get(appId) ?? []) {
+        const file = path.join(editContextDir(uid, cid), 'save-journal.json');
+        if (recoveryPathExists(file)) found.push({ file, legacyCid: cid });
+        else legacy.get(appId)?.delete(cid);
+      }
+      if (found.length === 0) { legacy.delete(appId); continue; }
+      if (found.length !== 1) throw new Error('ambiguous edit save journals');
+      const { file, legacyCid } = found[0];
+      const journal = readSaveJournal(file, appId, legacyCid);
+      const temporary = path.join(userSavedAppsDir(uid), journal.temporary);
+      if (activeStagingDirs.has(temporary)) {
+        pending.add(appId);
+        continue;
+      }
+      recoverEditedSave(uid, journal, temporary);
+      fs.rmSync(file, { force: true });
+      legacy.delete(appId);
+      log.info('edited app save recovery completed');
+    } catch (error) {
+      pending.add(appId);
+      log.warn('edited app save recovery deferred', { error: logErrorSummary(error) });
+    }
+  }
+  return pending;
+}
+
+function recoverEditedSave(uid: string, journal: SaveJournal, temporary: string): void {
+  const { appId, cid } = journal;
+  const destination = savedAppDir(uid, appId);
+  const backup = temporary + '.previous';
+  const revision = recoveryPathExists(destination) ? savedAppRevision(destination) : null;
+  const database = journal.dataCandidate === undefined ? null : inspectSaveDatabases(uid, appId, journal.dataCandidate);
+  const committed = revision === journal.after && (!database || (database.installed && !database.staged
+    && (database.detached || !recoveryPathExists(backup))));
+  if (committed) {
+    // An older runtime could create another database at the missing live path
+    // after a failed install. Only the staged transaction can attest a swap.
+    if (database && journal.version === 2
+      && readAppDataMigrationId(database.file, userLocalRoot(uid)) !== journal.migrationId) {
+      throw new Error('installed app database does not match the save journal');
+    }
+    if (database?.detached && journal.version === 1) throw new Error('legacy app database swap is ambiguous');
+    const context = readEditContext(uid, cid);
+    if (context?.appId === appId) refreshEditSnapshot(uid, cid, context, destination);
+  } else {
+    if (revision !== journal.before) {
+      if ((revision !== null && revision !== journal.after) || savedAppRevision(backup) !== journal.before) {
+        throw new Error('original saved app revision unavailable');
+      }
+    }
+    if (database && database.installed === database.detached) throw new Error('original app database unavailable or ambiguous');
+    if (revision !== journal.before) {
+      fs.rmSync(destination, { recursive: true, force: true });
+      fs.renameSync(backup, destination);
+    }
+    if (database?.detached) fs.renameSync(database.previous, database.file);
+  }
+  fs.rmSync(temporary, { recursive: true, force: true });
+  fs.rmSync(backup, { recursive: true, force: true });
+  if (database) {
+    if (committed && database.detached) fs.rmSync(database.previous);
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(database.candidate + suffix, { force: true });
+  }
+}
+
+function savedAppRevision(dir: string): string {
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('invalid saved app recovery directory');
+  return fingerprintApp(dir);
+}
+
+const APP_DATA_CANDIDATE = /^data\.sqlite\.backup-[a-f0-9]{16}$/;
+
+function inspectSaveDatabases(uid: string, appId: string, name: string) {
+  const { file } = localDatabase(uid, appId);
+  const candidate = path.join(path.dirname(file), name);
+  const previous = file + '.previous';
+  const usable = (databasePath: string) => {
+    if (!recoveryPathExists(databasePath)) return false;
+    if (!fs.lstatSync(databasePath).isFile()) throw new Error('invalid saved app recovery database');
+    fs.accessSync(databasePath, fs.constants.R_OK);
+    return true;
+  };
+  return { file, candidate, previous, installed: usable(file), detached: usable(previous), staged: usable(candidate) };
 }
 const editCleanupRunning = new Map<string, Promise<void>>();
 const editCleanupLast = new Map<string, number>();
+const editCleanupJournalOwners = new Map<string, Set<string>>();
 
 /** Snapshot ownership follows the edit conversation, including recycle recovery. */
 export function cleanupEditSnapshots(uid: string, background = false, cid?: string): Promise<void> {
@@ -1388,26 +1721,32 @@ export function cleanupEditSnapshots(uid: string, background = false, cid?: stri
       await recycle.withEditSnapshotRetention(uid, async () => {
         const retained = await chats.retainedConversationIdsForEditCleanup(uid);
         for (const cid of await recycle.retainedEditConversationIds(uid)) retained.add(cid);
+        // Keep the owners of interrupted saves, including saves that begin
+        // while the asynchronous sweep works through other conversations.
+        const journalOwners = new Set(keyedSaveAppIds(uid).map(id => readSaveJournal(saveJournalPath(uid, id), id).cid));
+        editCleanupJournalOwners.set(uid, journalOwners);
         for (const entry of candidates) {
-          if (!entry.isDirectory() || !/^[A-Za-z0-9_-]{1,128}$/.test(entry.name) || retained.has(entry.name)) continue;
+          if (!entry.isDirectory() || !isEditConversationId(entry.name) || retained.has(entry.name)) continue;
           const dir = editContextDir(uid, entry.name);
           const activeKey = JSON.stringify([uid, entry.name]);
           if (activeEditSaves.has(activeKey)) { deferredEditCleanup.add(activeKey); continue; }
           try { await fsp.lstat(path.join(dir, 'save-journal.json')); continue; }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          if (activeEditSaves.has(activeKey)) { deferredEditCleanup.add(activeKey); continue; }
+          if (journalOwners.has(entry.name)) continue;
           await fsp.rm(dir, { recursive: true, force: true });
         }
       });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log.warn('edit snapshot cleanup deferred', { error: logErrorSummary(error) });
     }
-  })().finally(() => { editCleanupRunning.delete(uid); });
+  })().finally(() => { editCleanupJournalOwners.delete(uid); editCleanupRunning.delete(uid); });
   editCleanupRunning.set(uid, run);
   return run;
 }
 
 function editContextDir(userId: string, cid: string): string {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(cid)) throw new Error('invalid cid');
+  if (!isEditConversationId(cid)) throw new Error('invalid cid');
   return path.join(userAppEditsDir(userId), cid);
 }
 function fingerprintApp(dir: string): string {
@@ -1441,12 +1780,20 @@ function readEditContext(userId: string, cid: string): EditContext | null {
     return {...data, appType: metadataAppType(data.appType)};
   } catch { return null; }
 }
-function readEditTarget(userId: string, cid: string) {
+function readEditTarget(userId: string, cid: string, allowStoredTitleForDisplay = false) {
   const context = readEditContext(userId, cid);
   if (!context && (fs.existsSync(path.join(editContextDir(userId, cid),'context.json')) || fs.existsSync(path.join(editContextDir(userId, cid),'snapshot')))) throw Object.assign(new Error(t('web_apps.error_E_CLOSED')), { code: 'app_edit_context_unavailable' });
   if (!context || isBuiltinAppId(context.appId)) return null;
   const dir = savedAppDir(userId, context.appId);
-  const persisted = isRealSavedAppDirectory(dir) ? storedAppType(dir) : undefined;
+  let persisted: AppType | undefined;
+  if (isRealSavedAppDirectory(dir)) {
+    try { persisted = storedAppType(dir); }
+    catch (error) {
+      // Presentation may retain the type of an already validated edit. A
+      // caller that requests save or execution authority still fails closed.
+      if (!allowStoredTitleForDisplay || !(error instanceof SyntaxError)) throw error;
+    }
+  }
   const appType = context.appType === 'web' || persisted === 'web' ? 'web' as const : context.appType ?? persisted;
   return { appId: context.appId, title: context.title, appType };
 }
@@ -1599,6 +1946,7 @@ async function openAppForEditing(userId: string, appId: string): Promise<Result<
   let safeId: string;
   try { safeId = safeAppId(appId); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
+  if (!await prepareSavedAppForOpen(userId, safeId)) return { ok: false, error: 'app_edit_conflict' };
   let dir: string;
   try { dir = readableAppDir(userId, safeId); }
   catch { return { ok: false, error: 'app not found' }; }

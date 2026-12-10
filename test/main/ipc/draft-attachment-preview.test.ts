@@ -133,7 +133,8 @@ describe('IPC draft attachment preview scope', () => {
       const editable = path.join(workspace, 'editable.txt');
       fs.writeFileSync(editable, 'before');
       expect(await call('workspace.statPath', { path: editable })).toMatchObject({ ok: true, readOnly: false });
-      expect(await call('produced.writeText', { path: editable, content: 'after' })).toMatchObject({ ok: true });
+      const { editRevision } = await call('produced.readText', { path: editable });
+      expect(await call('produced.writeText', { path: editable, content: 'after', editRevision })).toMatchObject({ ok: true });
       expect(fs.readFileSync(editable, 'utf8')).toBe('after');
     } finally { fs.rmSync(outside, { recursive: true, force: true }); }
   });

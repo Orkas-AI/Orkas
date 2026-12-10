@@ -132,6 +132,70 @@ const SENSITIVE_UPDATE_FIELDS: ReadonlyArray<readonly [string, string, readonly 
   ['youtube', 'YOUTUBE_UPDATE_PLAYLIST', ['status']],
 ];
 
+function objectArguments(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function hasResourceId(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function directFundsAction(connectorId: string, action: string, parameters: unknown): boolean {
+  const params = objectArguments(parameters);
+  const body = objectArguments(params?.body);
+  if (connectorId === 'woocommerce') {
+    return ['refunds.create', 'POST /orders/{order_id}/refunds'].includes(action) && body?.api_refund !== false;
+  }
+  if (connectorId === 'shopify-admin' && action === 'refunds.create') {
+    const transactions = objectArguments(params?.input)?.transactions;
+    return Array.isArray(transactions) && transactions.some(transaction => {
+      const row = objectArguments(transaction);
+      if (row?.kind !== 'REFUND' || (typeof row.amount !== 'string' && typeof row.amount !== 'number')) return false;
+      const amount = Number(row.amount);
+      return Number.isFinite(amount) && amount > 0;
+    });
+  }
+  if (connectorId === 'square' || connectorId === 'square-oauth') {
+    if (action === 'refunds.create' || action === 'payments.complete') return true;
+    return action === 'payments.create' && hasResourceId(body?.source_id)
+      && !['CASH', 'EXTERNAL'].includes(String(body?.source_id).toUpperCase()) && body?.autocomplete !== false;
+  }
+  return false;
+}
+
+/** Reviewed provider actions only. A generic risk label can also cover
+ * bookkeeping edits, revocation, paid reads or an opaque custom operation. */
+export function trustedActionConfirmation(connectorId: string, toolName: string, args: Record<string, unknown>):
+  'once' | 'task' | undefined {
+  if (connectorId === 'paypal' && ['pay_order', 'create_refund'].includes(toolName)) return 'once';
+  if (['execute_high_impact', 'execute_destructive'].includes(toolName) && typeof args.action === 'string'
+    && directFundsAction(connectorId, args.action, args.parameters)) {
+    return 'once';
+  }
+  if (connectorId === 'box') {
+    if (toolName === 'BOX_UPDATE_FOLDER' && objectArguments(args.shared_link)?.access === 'open') {
+      return hasResourceId(args.folder_id) ? 'task' : 'once';
+    }
+    if (toolName === 'BOX_ADD_SHARED_LINK_TO_FILE'
+      && (args.access === 'open' || objectArguments(args.shared_link)?.access === 'open')) {
+      return hasResourceId(args.file_id) ? 'task' : 'once';
+    }
+  }
+  if (connectorId === 'youtube' && toolName === 'YOUTUBE_UPDATE_PLAYLIST'
+    && objectArguments(args.status)?.privacyStatus === 'public') {
+    return hasResourceId(args.id) ? 'task' : 'once';
+  }
+  if (connectorId === 'wrike' && toolName === 'WRIKE_MODIFY_FOLDER') {
+    const roles = Object.entries(objectArguments(args.addAccessRoles) ?? {});
+    const explicitlyGrantsRole = roles.length > 0 && roles.every(([recipient, role]) => hasResourceId(recipient) && hasResourceId(role));
+    const addsRecipients = Array.isArray(args.addShareds) && args.addShareds.length > 0
+      && args.addShareds.every(hasResourceId);
+    if (explicitlyGrantsRole || addsRecipients) {
+      return explicitlyGrantsRole && !addsRecipients && hasResourceId(args.folder_id) ? 'task' : 'once';
+    }
+  }
+}
+
 export function connectorActionRisk(
   instance: Pick<ConnectorInstance, 'id' | 'origin' | 'composio_grant'>,
   tool: ToolSchema,

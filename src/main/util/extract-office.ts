@@ -283,6 +283,28 @@ function parsePresentationSlideRefs(zip: AdmZip): Array<{ path: string; number: 
     .map((path, index) => ({ path, number: index + 1 }));
 }
 
+/** Slide part names of a PPTX package in presentation order. */
+export function pptxSlidePartNames(zip: AdmZip): string[] {
+  return parsePresentationSlideRefs(zip).map((slide) => slide.path);
+}
+
+/** Package-internal relationship targets of one part, by relationship id. */
+export function packagePartRelationships(zip: AdmZip, partName: string): Map<string, string> {
+  const folder = partName.slice(0, Math.max(0, partName.lastIndexOf('/')));
+  const rels = readZipText(zip, `${folder}/_rels/${partName.slice(folder.length + 1)}.rels`);
+  const targets = new Map<string, string>();
+  const relRe = tagOpenRe('Relationship');
+  let relMatch: RegExpExecArray | null;
+  while ((relMatch = relRe.exec(rels))) {
+    const attrs = relMatch[1] || '';
+    if (/^external$/i.test(attrValue(attrs, 'TargetMode'))) continue;
+    const id = attrValue(attrs, 'Id');
+    const target = attrValue(attrs, 'Target');
+    if (id && target) targets.set(id, normalizeZipTarget(folder, target));
+  }
+  return targets;
+}
+
 export function xlsxBufferToMarkdown(buf: Buffer): string {
   const sheets = parseSpreadsheetSheets(buf);
   const sections: string[] = ['# Spreadsheet'];

@@ -2,6 +2,7 @@
  * alone would change every same-origin tab in the shared login session. */
 import { ipcMain, type IpcMainEvent, type WebContents } from 'electron';
 import { withOperationTimeout } from '../util/operation-timeout';
+import { MAX_PAGE_ZOOM } from './web_assist_page_size';
 
 interface Viewport {
   factor: number;
@@ -69,7 +70,7 @@ export function attachWebAssistViewport(contents: WebContents, factor: number): 
 }
 
 export function setWebAssistViewport(contents: WebContents, factor: number): Promise<void> {
-  if (!Number.isFinite(factor) || factor <= 0 || factor > 1) return Promise.reject(new Error('browser_viewport_unavailable'));
+  if (!Number.isFinite(factor) || factor <= 0 || factor > MAX_PAGE_ZOOM) return Promise.reject(new Error('browser_viewport_unavailable'));
   const state = viewports.get(contents);
   if (!state) return Promise.reject(new Error('browser_viewport_unavailable'));
   state.factor = factor;

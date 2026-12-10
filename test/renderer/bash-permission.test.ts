@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
+import { composerAccessorSource } from './composer-test-source';
 
 // jsdom/happy-dom aren't installed. The permission dialog is a template string
 // driven through querySelector / click / keydown, so this fake DOM parses that
@@ -233,6 +234,8 @@ interface HarnessOptions {
   // Dialogs whose `document.createElement` throws before elements work again
   // (the broken-dialog negative control).
   brokenDialogs?: number;
+  // Load the real process-rail wording (conversation.js), as index.html does.
+  processRail?: boolean;
 }
 
 function actOnDialog(overlay: FakeElement, user: UserAction) {
@@ -373,6 +376,16 @@ function loadHarness(
   };
   context.window.window = context.window;
   vm.createContext(context);
+  if (options.processRail) {
+    // conversation.js defers its page wiring while the document is loading;
+    // only its pure process-rail helpers are used here.
+    context.document = { readyState: 'loading', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null };
+    vm.runInContext(composerAccessorSource, context);
+    for (const module of ['strip-structural-blocks.js', 'conversation.js']) {
+      vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules', module), 'utf8'), context, { filename: module });
+    }
+    context.document = document;
+  }
   for (const module of ['dialogs.js', 'dropdown-placement.js', ...(options.preview ? [] : ['connectors.js']), 'connector-action-dialog.js', 'bash_permission.js']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules', module), 'utf8'), context, { filename: module });
   }
@@ -407,6 +420,7 @@ async function flush() {
 describe('connector actions share local operation permissions', () => {
   const action = {
     request_id: 'connector-request', cid: 'task-1', connector_id: 'feishu', can_allow_run: true,
+    allow_trusted_auto_approval: true,
     display_name: 'Feishu', account_label: 'Work account', tool_name: 'execute_high_impact',
     action_name: 'im.+messages-send',
     risk: 'H', sensitive_operation: 'external_action',
@@ -424,7 +438,8 @@ describe('connector actions share local operation permissions', () => {
     await flush();
     expect(h.dialogs[0].title).toBe(title);
     const table = JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/renderer/locales', `${locale}.json`), 'utf8'));
-    expect(h.dialogs[0].summary).toBe(`${connector}: Feishu\n${table['connectors.action_confirm.account']}: Work account\n${operation}: im.+messages-send`);
+    expect(h.dialogs[0].summary).toContain(`${connector}: Feishu\n${table['connectors.action_confirm.account']}: Work account\n${operation}: im.+messages-send`);
+    expect(h.dialogs[0].summary).toContain(table['bash.permission.grant_scope']);
     expect(h.document.body.textContent).not.toMatch(/connectors\.action_confirm\.|bash\.permission\./);
     const details = h.document.body.querySelector('.bash-permission-details')!;
     expect(details.tag).toBe('details');
@@ -474,7 +489,9 @@ describe('connector actions share local operation permissions', () => {
     const h = loadHarness('pending', undefined, { locale: 'zh' });
     h.emitPush('connectors:action-confirm', { ...action, arguments_preview: undefined });
     await flush();
-    expect(h.dialogs[0].message).toBe('连接器: Feishu\n账号: Work account\n操作: im.+messages-send查看详情{}');
+    expect(h.dialogs[0].message).toContain('连接器: Feishu\n账号: Work account\n操作: im.+messages-send');
+    expect(h.dialogs[0].message).toContain('任务授权仅覆盖此处显示的操作和目标。');
+    expect(h.dialogs[0].message).toContain('查看详情{}');
     h.document.body.querySelector('[data-act="cancel"]')!.click();
     await flush();
     expect(h.openDialogs()).toBe(0);
@@ -560,6 +577,32 @@ describe('connector actions share local operation permissions', () => {
       { channel: 'permissions.getLocalExec', payload: undefined },
       { channel: 'connectors.action_confirm_response', payload: { request_id: 'queued-connector', approved: true } },
     ]);
+  });
+
+  it.each(['confirm', 'cancel'])('waits for the user to %s a WooCommerce refund in Trusted mode', async (decision) => {
+    const h = loadHarness('pending', async channel => {
+      if (channel === 'permissions.getLocalExec') return { ok: true, mode: 'all_files_auto' };
+      return { handled: true };
+    });
+    const request = {
+      ...action,
+      connector_id: 'woocommerce',
+      display_name: 'WooCommerce',
+      action_name: 'refunds.create',
+      can_allow_run: false,
+      allow_trusted_auto_approval: false,
+    };
+    h.emitPush('connectors:action-confirm', request);
+    await flush();
+    expect(h.openDialogs()).toBe(1);
+    expect(h.invokeCalls.some(call => call.channel === 'connectors.action_confirm_response')).toBe(false);
+    const selector = decision === 'confirm' ? '[data-id="allow_once"]' : '[data-act="cancel"]';
+    h.document.body.querySelector(selector)!.click();
+    await flush();
+    expect(h.invokeCalls.at(-1)).toEqual({
+      channel: 'connectors.action_confirm_response',
+      payload: { request_id: request.request_id, approved: decision === 'confirm' },
+    });
   });
 
   it.each(['deny', 'save-failed'])('does not approve or widen trust after %s', async (scenario) => {
@@ -742,6 +785,98 @@ describe('renderer bash permission prompt', () => {
         permission_policy: 'ask',
       },
     }]);
+  });
+
+  describe('describes an external CLI MCP tool call in product words', () => {
+    // Codex 0.163 sends this wording, transport id and JSON preview with an
+    // MCP approval; before 2026-11-28 the dialog showed them all inline.
+    const codexRequest = (mcpCall: any, extra: Record<string, unknown> = {}) => ({
+      request_id: 'mcp-permission-1',
+      cid: 'task',
+      agent_name: 'Orkas Codex',
+      cli: 'codex',
+      tool: 'mcp_tool',
+      description: `Allow the ${mcpCall.server} MCP server to run tool "${mcpCall.tool || 'x'}"?`,
+      command: JSON.stringify(mcpCall.input || {}),
+      subject: mcpCall.server,
+      mcp_call: mcpCall,
+      can_allow_run: true,
+      permission_policy: 'inherit',
+      permission_policies: ['inherit', 'ask', 'full_access'],
+      ...extra,
+    });
+    const table = (locale: string) => JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/renderer/locales', `${locale}.json`), 'utf8'));
+    const withTarget = (locale: string, action: string, target: string) => table(locale)['chat.process.with_target']
+      .replace('{action}', table(locale)[action]).replace('{target}', target);
+    const requested = (locale: string, permission: string) => table(locale)['agents.cli_permission_requested']
+      .replace('{permission}', permission);
+
+    it.each(['zh', 'en'] as const)('names an Orkas skill run and keeps its arguments collapsed (%s)', async (locale) => {
+      const h = loadHarness('pending', undefined, { locale, processRail: true });
+      h.localAgentPushHandler(codexRequest({
+        server: 'orkas', tool: 'orkas_run_skill',
+        input: { skill: 'pdf-tools', script: 'scripts/merge.py', note: '<img src=x onerror=alert(1)>' },
+      }));
+      await flush();
+
+      expect(h.dialogs[0].summary).toBe(requested(locale, withTarget(locale, 'chat.process.action_use_skill', 'pdf-tools · scripts/merge.py')));
+      expect(h.dialogs[0].summary).not.toMatch(/Allow the|mcp_tool|orkas|[{}]/);
+      const details = h.document.body.querySelector('.bash-permission-details')!;
+      expect(details.tag).toBe('details');
+      expect(details.getAttribute('open')).toBeNull();
+      expect(details.textContent).toContain(table(locale)['connectors.action_confirm.details']);
+      const pre = details.children.find((child) => typeof child !== 'string' && child.tag === 'pre') as FakeElement;
+      expect(JSON.parse(pre.textContent)).toEqual({ skill: 'pdf-tools', script: 'scripts/merge.py', note: '<img src=x onerror=alert(1)>' });
+      expect([...details.descendants()].some((node) => node.tag === 'img')).toBe(false);
+      // The decision path is unchanged.
+      h.document.body.querySelector('[data-id="allow_once"]')!.click();
+      await flush();
+      expect(h.invokeCalls).toEqual([{
+        channel: 'localAgents.permissionResponse',
+        payload: { request_id: 'mcp-permission-1', decision: 'allow_once', permission_policy: 'inherit' },
+      }]);
+    });
+
+    it.each(['zh', 'en'] as const)('says a to-do change is a change, with its text only in the details (%s)', async (locale) => {
+      const h = loadHarness('pending', undefined, { locale, processRail: true });
+      h.localAgentPushHandler(codexRequest({ server: 'orkas', tool: 'todo_tasks', input: { action: 'create', content: 'Renew the domain' } }));
+      await flush();
+      expect(h.dialogs[0].summary).toBe(requested(locale, table(locale)['chat.process.action_update_todos']));
+      expect(h.dialogs[0].summary).not.toContain('Renew the domain');
+      expect(h.document.body.querySelector('.bash-permission-details')?.textContent).toContain('Renew the domain');
+    });
+
+    it('names a tool without arguments and omits the empty details', async () => {
+      const h = loadHarness('pending', undefined, { locale: 'en', processRail: true });
+      h.localAgentPushHandler(codexRequest({ server: 'orkas', tool: 'orkas_list_skills', input: {} }));
+      await flush();
+      expect(h.dialogs[0].summary).toBe(requested('en', table('en')['chat.process.action_view_skill']));
+      expect(h.document.body.querySelector('.bash-permission-details')).toBeNull();
+    });
+
+    it.each([
+      { label: 'with its tool (Claude Code)', call: { server: 'github', tool: 'create_issue', input: { repo: 'acme/app' } }, prefix: 'github · create_issue' },
+      { label: 'with only its server (unmatched Codex call)', call: { server: 'github', input: { repo: 'acme/app' } }, prefix: 'github' },
+    ])('describes a call to the user\'s own MCP server $label as a connector use', async ({ call, prefix }) => {
+      const h = loadHarness('pending', undefined, { locale: 'en', processRail: true });
+      h.localAgentPushHandler(codexRequest(call, { cli: 'claude', tool: 'mcp__github__create_issue', description: '', command: '', subject: '' }));
+      await flush();
+      expect(h.dialogs[0].summary.startsWith(requested('en', withTarget('en', 'chat.process.action_use_connector', prefix)))).toBe(true);
+      expect(h.dialogs[0].summary).not.toMatch(/mcp__|[{}]/);
+      expect(h.document.body.querySelector('.bash-permission-details')?.textContent).toContain('acme/app');
+    });
+
+    it.each([
+      { label: 'an Orkas call whose tool is unknown', processRail: true, call: { server: 'orkas', input: { skill: 'pdf-tools' } } },
+      { label: 'a window without the process rail', processRail: false, call: { server: 'orkas', tool: 'orkas_run_skill', input: { skill: 'pdf-tools' } } },
+    ])('keeps the CLI\'s own wording for $label', async ({ processRail, call }) => {
+      const h = loadHarness('pending', undefined, { locale: 'en', processRail });
+      const request = codexRequest(call);
+      h.localAgentPushHandler(request);
+      await flush();
+      expect(h.dialogs[0].summary).toBe(requested('en', ['mcp_tool', request.description, request.command, 'orkas'].join(' · ')));
+      expect(h.document.body.querySelector('.bash-permission-details')).toBeNull();
+    });
   });
 
   it('returns a changed CLI full-access level through the native approval response', async () => {
@@ -1406,7 +1541,7 @@ describe('global request attribution', () => {
 });
 
 describe('shell approval key facts and queued grants', () => {
-  it('counts an unresolved approval at receipt, presentation, and verdict with only closed diagnostics', async () => {
+  it('uses a one-time decision for the unresolved approval and clears the request', async () => {
     const h = loadHarness({ choice: 'allow_once' });
     h.pushHandler({
       request_id: 'private-request', cid: 'private-conversation', agent_id: 'private-agent-id',
@@ -1416,19 +1551,15 @@ describe('shell approval key facts and queued grants', () => {
       path_diagnostics: { operation: 'output_redirect', cause: 'assignment_expansion', count: 2, path: '/private-extra' },
     });
     await flush();
-    const events = h.monitorEvent.mock.calls.filter(([name]) => name.startsWith('bash_risk_prompt_'));
-    expect(events.map(([name]) => name)).toEqual([
-      'bash_risk_prompt_requested', 'bash_risk_prompt_presented', 'bash_risk_prompt_result',
+    expect(h.dialogs).toHaveLength(1);
+    expect(h.dialogs[0].allowRun).toBe(false);
+    expect(h.invokeCalls.filter(call => call.channel === 'bash.permission_response')).toEqual([
+      { channel: 'bash.permission_response', payload: { request_id: 'private-request', decision: 'allow_once' } },
     ]);
-    for (const [, data] of events) expect(data).toMatchObject({
-      has_unresolved_path: true, unresolved_path_operation: 'output_redirect',
-      unresolved_path_cause: 'assignment_expansion', unresolved_path_count: 2,
-    });
-    expect(events[2][1]).toMatchObject({ result: 'success', effective_decision: 'allow_once' });
-    expect(JSON.stringify(events)).not.toContain('private-');
+    expect(h.openDialogs()).toBe(0);
   });
 
-  it('falls back to safe categories for malformed or missing analysis and counts a queued cancellation only as a result', async () => {
+  it('drops a cancelled queued approval with malformed diagnostics while the current approval stays visible', async () => {
     const h = loadHarness('pending');
     h.pushHandler({ request_id: 'ordinary', reasons: ['destructive'] });
     h.pushHandler({ request_id: 'queued', unresolved_paths: true, reasons: [],
@@ -1436,14 +1567,13 @@ describe('shell approval key facts and queued grants', () => {
     await flush();
     h.cancelHandler({ request_ids: ['queued'] });
     await flush();
-    const unresolved = h.monitorEvent.mock.calls.filter(([, data]) => data.has_unresolved_path === true);
-    expect(unresolved.map(([name]) => name)).toEqual(['bash_risk_prompt_requested', 'bash_risk_prompt_result']);
-    expect(unresolved[1][1]).toMatchObject({ result: 'cancelled', unresolved_path_operation: 'unknown',
-      unresolved_path_cause: 'unknown', unresolved_path_count: 100 });
-    expect(JSON.stringify(unresolved)).not.toContain('private-');
-    expect(h.monitorEvent).toHaveBeenCalledWith('bash_risk_prompt_presented', expect.objectContaining({ has_unresolved_path: false }));
+    expect(h.dialogs).toHaveLength(1);
+    expect(h.openDialogs()).toBe(1);
     h.cancelHandler({ request_ids: ['ordinary'] });
     await flush();
+    expect(h.dialogs).toHaveLength(1);
+    expect(h.openDialogs()).toBe(0);
+    expect(h.invokeCalls.filter(call => call.channel === 'bash.permission_response')).toEqual([]);
   });
 
   it('shows the uncertain write, expression and folder ahead of the collapsed command preview', async () => {

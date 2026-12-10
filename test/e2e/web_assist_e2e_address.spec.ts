@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { expect, OrkasTestApp, test as base } from './fixtures/orkas';
+import { settleTaskBrowserPages } from './fixtures/web-assist-settle';
 
 // These journeys verify browser chrome and navigation, not GPU overlays.
 // Hidden native pages can otherwise emit Chromium mailbox errors.
@@ -74,6 +75,7 @@ test('a scheme-less loopback address recovers after its local service becomes re
       delete (globalThis as any).__loopbackWaitTool;
     }, { root, cid });
   } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
     await orkas.invoke('webAssist.close', {});
     server.closeAllConnections();
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
@@ -148,11 +150,17 @@ test('scrolled browser tabs stay in place through page updates, activation and t
 
     expect(await orkas.invoke<any>('webAssist.addTab', { conversationId: cid })).toMatchObject({ ok: true });
     await expect(tabs).toHaveCount(11);
-    expect(await scroll()).toBe(left);
+    // A new current tab scrolls into view, and so does the one after closing it
+    // (the strip clips a pixel of every tab's height).
+    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.last()).toBeInViewport({ ratio: 0.95 });
     const lastId = await tabs.last().getAttribute('data-tab-id');
     expect(await orkas.invoke<any>('webAssist.closeTab', { tabId: lastId })).toMatchObject({ ok: true });
     await expect(tabs).toHaveCount(10);
-    expect(await scroll()).toBe(left);
+    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.last()).toBeInViewport({ ratio: 0.95 });
+    // Past the current tab, the user's own scroll is kept again.
+    await strip.evaluate((node, left) => { node.scrollLeft = left; }, left);
 
     // Keyboard focus survives unrelated page updates and still closes its tab.
     const close = target.locator('.web-assist-tab-close');
@@ -256,6 +264,7 @@ for (const kind of ['URL', 'search'] as const) {
           contents.session.protocol.unhandle('https');
         }
       }, nativeId);
+      await settleTaskBrowserPages(orkas).catch(() => {});
       await orkas.invoke('webAssist.close', {});
     }
   });

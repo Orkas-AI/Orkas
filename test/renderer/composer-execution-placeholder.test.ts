@@ -1,4 +1,4 @@
-import { composerAccessorSource } from './composer-test-source';
+import { composerAccessorSource, composerDraftSource } from './composer-test-source';
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -14,15 +14,17 @@ function boot() {
   const listeners = new Map<string, Function[]>();
   const input = { value: '', placeholder: '', disabled: false, focus() {} };
   const classes = new Set<string>();
-  const button = { disabled: false, title: '', classList: {
+  const button = { disabled: false, attributes: {} as Record<string, string>, classList: {
     contains: (name: string) => classes.has(name),
     remove: (...names: string[]) => names.forEach(name => classes.delete(name)),
     toggle: (name: string, enabled: boolean) => enabled ? classes.add(name) : classes.delete(name),
-  } };
+  }, setAttribute(name: string, value: string) { this.attributes[name] = value; } };
   const label = { textContent: '', setAttribute() {}, removeAttribute() {} };
   const pending = new Map();
   const context: any = {
     console, setTimeout, clearTimeout, setInterval, clearInterval,
+    // No frame is painted here, so frame-deferred transcript checks stay pending.
+    requestAnimationFrame: () => 0,
     currentCid: 'c1', conversations: [], pendingConvs: pending, groupBusyConvs: new Map(), _composerInputs: new Map(),
     convAgentEnabledByCid: new Map(),
     isConvPending: (cid: string) => pending.has(cid),
@@ -76,9 +78,11 @@ describe('composer execution guidance', () => {
     app.pick('a');
     app.runtime([]);
     expect(app.input.placeholder).toBe(locales.zh['chat.input_placeholder']);
+    expect(app.button.attributes['aria-label']).toBe(locales.zh['chat.send_title']);
     app.context.pendingConvs.set('c1', {});
     app.context._updateConvSendUI('c1');
     expect(app.input.placeholder).toBe(locales.zh['chat.input_placeholder']);
+    expect(app.button.attributes['aria-label']).toBe(locales.zh['chat.stop_reply']);
   });
 
   it('updates immediately when switching between a busy Agent, an idle Agent and Commander', () => {
@@ -160,8 +164,8 @@ describe('composer execution guidance', () => {
     app.pick('b');
     expect(app.input.placeholder).toBe(disabled);
     app.context.convAgentEnabledByCid.clear();
-    app.context._isQueueItemEditing = () => true;
-    app.context._queueComposerSaving = new Set();
+    vm.runInContext(composerDraftSource, app.context);
+    vm.runInContext("_queueComposerEditCache = { cid: 'c1', edit: { taskId: 'queued-edit' } }", app.context);
     app.context._updateConvSendUI('c1');
     expect(app.input.placeholder).toBe(locales.zh['chat.queue_editing_placeholder']);
     app.pick('a');

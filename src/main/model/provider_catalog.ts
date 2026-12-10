@@ -776,6 +776,8 @@ export interface CustomOpenAICompatibleRuntimeConfig {
   baseUrl: string;
   contextWindow: number;
   maxTokens: number;
+  /** A saved override may equal the historical default numerically. */
+  contextWindowPinned?: boolean;
   /** Curated capability metadata. Vision defaults on for unknown custom
    * models; false explicitly disables image blocks. */
   supportsReasoning?: boolean;

@@ -47,7 +47,8 @@ import {
   type ToolDefSnapshot,
 } from './runner';
 import type { SkillSelectionInput } from './skill-registry';
-import { mapCoreAgentEvents } from './event-mapper';
+import { customModelUnproductiveNotice, mapCoreAgentEvents } from './event-mapper';
+import { providerModelLabel } from './user-visible-errors';
 import {
   evictEphemeralSession,
   getSessionForUser as _getCachedSessionForUser,
@@ -92,17 +93,18 @@ export async function* stopStreamOnAbort<T>(
 ): AsyncGenerator<T, void, unknown> {
   const iterator = events[Symbol.asyncIterator]();
   const aborted = Symbol('aborted');
-  let abortListener: (() => void) | null = null;
-  const abortPromise = new Promise<typeof aborted>((resolve) => {
-    abortListener = () => resolve(aborted);
-    if (signal.aborted) resolve(aborted);
-    else signal.addEventListener('abort', abortListener, { once: true });
-  });
+  let abortPendingRead: (() => void) | undefined;
+  const abortListener = () => abortPendingRead?.();
+  if (!signal.aborted) signal.addEventListener('abort', abortListener, { once: true });
 
   try {
     while (true) {
-      const next = iterator.next();
-      const result = await Promise.race([next, abortPromise]);
+      // A shared pending abort promise would retain a reaction for every read.
+      const result = signal.aborted ? aborted : await new Promise<IteratorResult<T> | typeof aborted>((resolve, reject) => {
+        abortPendingRead = () => resolve(aborted);
+        Promise.resolve(iterator.next()).then(resolve, reject);
+      });
+      abortPendingRead = undefined;
       if (result === aborted) {
         try {
           const pending = flushBeforeAbort?.();
@@ -125,7 +127,8 @@ export async function* stopStreamOnAbort<T>(
       yield result.value;
     }
   } finally {
-    if (abortListener) signal.removeEventListener('abort', abortListener);
+    abortPendingRead = undefined;
+    signal.removeEventListener('abort', abortListener);
   }
 }
 
@@ -753,6 +756,8 @@ export interface ModelRunLogDiagnostics {
   compactionCount: number;
   compactionAttemptCount: number;
   compactionFailureCount: number;
+  /** Distinct kinds of those failures, in first-seen order (host closed list). */
+  compactionFailureKinds: string[];
   /** Context-gate interventions on this run's event stream: provider-overflow
    * recoveries that retried, emergency folds applied pre-model, and emergency
    * passes that found nothing left to drop (the known L3 blind spot). */
@@ -937,6 +942,7 @@ export function createModelRunLogDiagnostics(nowMs = Date.now()): ModelRunLogDia
     compactionCount: 0,
     compactionAttemptCount: 0,
     compactionFailureCount: 0,
+    compactionFailureKinds: [],
     overflowRecoveryCount: 0,
     emergencyFoldCount: 0,
     emergencyNoDropCount: 0,
@@ -1423,8 +1429,15 @@ export function recordModelRawEventForLog(stats: ModelRunLogDiagnostics, ev: unk
     case 'context_status': {
       const phase = typeof e.phase === 'string' ? e.phase : '';
       if (phase.endsWith('_start')) stats.compactionAttemptCount += 1;
-      if (phase.endsWith('_failed')) stats.compactionFailureCount += 1;
       const statusData = (e.data && typeof e.data === 'object' ? e.data : {}) as Record<string, unknown>;
+      if (phase.endsWith('_failed')) {
+        stats.compactionFailureCount += 1;
+        const kind = statusData.failureKind;
+        if (typeof kind === 'string' && /^[a-z_]{1,32}$/.test(kind)
+          && stats.compactionFailureKinds.length < 16 && !stats.compactionFailureKinds.includes(kind)) {
+          stats.compactionFailureKinds.push(kind);
+        }
+      }
       // Context-gate hits, per phase. An overflow whose recovery found nothing
       // is not counted here: that run terminates with error_code
       // context_overflow, which already carries the signal.
@@ -1568,6 +1581,7 @@ export function summarizeModelRunForLog(stats: ModelRunLogDiagnostics, nowMs = D
     compactionCount: stats.compactionCount,
     compactionAttemptCount: stats.compactionAttemptCount,
     compactionFailureCount: stats.compactionFailureCount,
+    compactionFailureKinds: stats.compactionFailureKinds.length ? [...stats.compactionFailureKinds] : undefined,
     overflowRecoveryCount: stats.overflowRecoveryCount,
     emergencyFoldCount: stats.emergencyFoldCount,
     emergencyNoDropCount: stats.emergencyNoDropCount,
@@ -1798,6 +1812,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     sessionId = `anon-${genConversationId().slice(0, 8)}`,
     conversationHistory,
     resumeActiveTurn = false,
+    retryLocalCooldown,
     systemPrompt,
     agentName,
     workingDir,
@@ -1831,8 +1846,10 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     conversationTitleUpdatedAt,
     turnId,
     historyBoundaryMessageId,
+    predecessorHistoryRecords,
     outputDelivery,
     hostTodoRun,
+    automaticTodoTarget,
     projectId,
     onFileWritten,
     onShellFileObserved,
@@ -2066,6 +2083,21 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   // produced by an attempted model run; do not replace it with text matching.
   let modelRunStarted = false;
   let runnerBuildStarted = false;
+  // Session-scoped failure-advice key; the no-progress stop shares the
+  // mapper's custom-model streak, including when it surfaces after an error.
+  let unproductiveAdviceScope: object | undefined;
+  let outcomeProviderId: string | undefined;
+  let outcomeModelLabel: string | undefined;
+  const idleTimeoutTextWithAdvice = (): string => {
+    const base = idleTimeoutText();
+    const advice = customModelUnproductiveNotice(
+      unproductiveAdviceScope,
+      outcomeProviderId || adviceProviderId,
+      'idle_timeout',
+    );
+    return advice ? `${base} ${advice}` : base;
+  };
+  let adviceProviderId = '';
   try {
     log.info('model turn queued', turnLogContext);
     const sessionLockWaitStartedAt = Date.now();
@@ -2123,6 +2155,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     log.info('model turn build start', turnLogContext);
     const built = await buildRunner({
       sessionId,
+      ...(retryLocalCooldown ? { retryLocalCooldown: true } : {}),
       persistenceSignal: controller.signal,
       systemPrompt,
       userId,
@@ -2143,8 +2176,10 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(conversationTitleUpdatedAt ? { conversationTitleUpdatedAt } : {}),
       ...(turnId ? { turnId } : {}),
       ...(historyBoundaryMessageId ? { historyBoundaryMessageId } : {}),
+      predecessorHistoryRecords,
       ...(outputDelivery ? { outputDelivery } : {}),
       ...(hostTodoRun ? { hostTodoRun: true } : {}),
+      ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
       ...(message ? { userMessage: message } : {}),
       ...(currentUserMessage ? { currentUserMessage } : {}),
       ...(attachmentMetadata ? { attachmentMetadata } : {}),
@@ -2190,6 +2225,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       // when complete()/stream() actually picks a candidate, so the recorder
       // is always live by then.
       onCandidateChosen: (info) => {
+        outcomeProviderId = info.providerId;
+        outcomeModelLabel = providerModelLabel(info.providerId, info.modelId, info.profileId);
         recorder.setActiveCandidate(info);
       },
       onRequestFailure: (failure) => {
@@ -2249,6 +2286,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       agentDisplayNameById,
       connectorDisplayNameById,
     } = built;
+    unproductiveAdviceScope = failureTrackingScope;
+    adviceProviderId = providerId || '';
     turnLogContext = modelTurnContextForLog({
       userId,
       sessionId,
@@ -2433,6 +2472,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       userId,
       streamUnphasedText: !!cid,
       failureTrackingScope,
+      outcomeProviderId: () => outcomeProviderId,
+      outcomeModelLabel: () => outcomeModelLabel,
       isDev: false,
       workingDir,
       skillDisplayNameById,
@@ -2513,7 +2554,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       recorder.record(wallEvent as any);
       yield wallEvent;
     } else if (idleHit) {
-      errText = idleTimeoutText();
+      errText = idleTimeoutTextWithAdvice();
       terminalFailureCode = 'idle_timeout';
       terminalFailurePhase = idleHitPhase;
       const idleEvent: StreamEvent = {
@@ -2536,7 +2577,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       recorder.record(wallEvent as any);
       yield wallEvent;
     } else if (idleHit) {
-      errText = idleTimeoutText();
+      errText = idleTimeoutTextWithAdvice();
       terminalFailureCode = 'idle_timeout';
       terminalFailurePhase = idleHitPhase;
       log.warn('model turn idle timeout surfaced after stream error', { ...turnLogContext, error: logErrorSummary(err) });

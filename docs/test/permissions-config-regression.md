@@ -5,7 +5,7 @@
 本模块的 case 必须同时覆盖三类目标，不能只验证当前实现：
 
 1. **回归保护**：从代码分支、状态存储和 IPC 边界出发，防止已有安全逻辑被后续改动破坏。
-2. **用户结果**：从用户看到的提示、授权范围和任务结束后的状态出发，验证产品行为符合文案承诺；任务级授权只能覆盖弹窗明确展示且允许任务授权的风险类别，不能跨用户、任务、Agent 或更高风险类别扩大范围。
+2. **用户结果**：从用户看到的提示、授权范围和任务结束后的状态出发，验证任务级授权始终限定在原用户、任务、Agent 和弹窗所示的已验证范围。对精确目标授权，改用同类操作的另一个目标或开启新任务时，应重新确认。
 3. **问题挖掘**：主动组合并发、乱序、损坏配置、进程/任务终止和账号切换等状态，寻找单条正常链路覆盖不到的问题。新增 case 应说明它试图推翻什么假设；没有发现问题时，也要复查输入组合和观察点是否足够敏感。
 
 可有可无、与用户结果无关、只重复内部实现细节且不能提供独立故障定位价值的 case 应删除或合并。
@@ -13,7 +13,7 @@
 ## 自动化评测分层
 
 - **单元/集成测试**：覆盖权限配置的默认值、迁移和损坏回退，危险操作分类，审批结果校验，逐命令与任务级授权，以及 pending 请求在并发、停止任务、任务完成和账号切换时的收敛。
-- **E2E**: Exercise the three permission modes, single-use and task grants, renewed strict-category prompts, account-switch cancellation, and narrow-window key-fact display. Observe actual file effects and visible dialogs; IPC invocation alone is insufficient. Queued grant scope is additionally pinned at the Main and renderer boundaries.
+- **E2E**: Exercise the three permission modes, single-use and task grants, renewed prompts on a target or risk change, account-switch cancellation, and narrow-window key-fact display. Observe actual file effects and visible dialogs; IPC invocation alone is insufficient. Queued grant scope is additionally pinned at the Main and renderer boundaries.
 - **Benchmark**：当前审批结果和授权生命周期由客户端确定性执行，不依赖模型判断，因此不为该逻辑设置模型 benchmark。若未来由模型决定风险分类、提示内容或自动授权建议，则必须增加 benchmark，评估危险操作召回、误报、越权建议和多轮作用域保持，不能用静态单测代替。
 - **人工回归**：补充多语言、窄窗口、多显示器和系统权限等自动化环境难以稳定复现的体验检查。
 
@@ -28,14 +28,16 @@
 | 可区分请求到达、弹窗呈现和最终结果 | renderer 分别处于前台、后台、隐藏；以及 mode 查询中取消、排队取消、已呈现取消 | 生命周期严格为 `requested → presented → result`；未呈现取消没有 `presented`；每个请求只有一个终态 | Renderer contract + Electron E2E |
 | 埋点不能泄露确认内容 | 请求含命令、路径、request/cid/agent 标识、重复及未知 category | 三段事件只保留闭集 category、模式、可见性与耗时；序列化 payload 不含任何私有字段 | Renderer contract |
 | 敏感确认可就地切换工具执行权限 | 默认审批模式；六类敏感操作；选择三档之一后允许、拒绝、持久化失败 | 弹窗始终显示三档快速切换；允许时先成功持久化再执行，拒绝不改档，持久化失败则不执行 | Renderer contract + Electron E2E + IPC persistence |
-| 主机/全局包变更首次确认并可限定到本任务 | 三档权限模式；系统包管理器、用户/全局工具安装与项目内 npm/pnpm/yarn/bun/pip/uv/poetry/pipenv/cargo/go/bundler/composer/dotnet/swift 依赖对照；三个终端入口 | 只有跨出工作区、修改系统或用户工具链的命令出现 `system_package_change`；项目内依赖和 runner 不提示；选择“本任务内允许”后仅同一用户/任务/Agent 的该类别可继续 | Classifier accepted/rejected pair + Main integration + permission contract |
+| 主机/全局包变更执行前确认 | 三档权限模式；系统包管理器、用户/全局工具安装与项目内 npm/pnpm/yarn/bun/pip/uv/poetry/pipenv/cargo/go/bundler/composer/dotnet/swift 依赖对照；三个终端入口 | 只有修改系统或用户工具链的命令出现 `system_package_change`；项目内依赖和 runner 不提示；无法核实可复用目标的命令只提供单次允许 | Classifier accepted/rejected pair + Main integration + permission contract |
 | 浏览任务不能静默终止用户进程 | 默认审批模式；Windows `taskkill`、PowerShell `Stop-Process`、POSIX `kill`/`pkill`/`killall`；同时保留 signal-zero、帮助、列表与 `-WhatIf` 反例 | 终止命令先出现 `destructive` 确认；拒绝后命令的后续 shell 段也未执行；只读探测不弹确认 | Classifier accepted/rejected pair + Main integration sentinel |
 | 项目依赖和只读查询不能被误拦 | 项目内 install/add/remove/sync/lock/runner；原生包管理器 `search/show/list/info`；命令参数或输出文本含 `install` | 不出现系统/全局依赖变更确认；命令按其他既有权限规则执行 | Classifier accepted/rejected pair |
-| Network approval follows action and payload | Literal npm metadata, Git HTTPS ls-remote, reviewed gh queries and curl GET/HEAD with no implicit config; contrast uploads, custom headers/config, dynamic values and shell pipelines | Proven ordinary queries execute once without a dialog; sensitive/unknown variants retain approval and denial prevents execution | Host admission + classifier pairs |
+| Shell network approval retains its transport boundary | npm view, git ls-remote, gh queries and curl GET/HEAD, including commands with custom config, headers or local data | The shell cannot provide the public metadata transport proof. Shell network requests retain their existing mode rules and denial prevents execution. | Host admission + classifier pairs |
+| Controlled public metadata uses the narrower mode rule | Public npm latest-version or GitHub branch-ref HTTPS URLs through the built-in Web fetch | Standard and Trusted dispatch a bounded credential-free GET. Cautious asks for the exact target before dispatch. Denial, cancellation or disallowed redirects cannot dispatch a fallback. Raw shell network requests keep their existing rules. | Host bridge + transport contract |
+| In-scope sensitive files retain approval in specialized tools | PDF, Office and media input paths, including resolved aliases, in Cautious and Standard | Intrinsic sensitive-path checks run after scope admission and denial stops the read. Ordinary in-scope files execute directly. Cautious still refuses known out-of-scope paths. | Shared host admission + PDF integration + Electron E2E |
 | Git cleanup preserves unmerged work | Non-forced local branch -d versus -D/force, tags, reset/clean and worktree/history rollback | Only the exact non-forced branch operation gains ordinary treatment; stronger operations remain gated | Host admission + classifier pairs |
 | 安全边界弱化需确认且收紧权限不误报 | 默认审批模式；宽松 chmod、chown/chgrp/setfacl、关闭 TLS/主机校验、防火墙/Gatekeeper/SIP、PowerShell 执行策略/Defender 例外；同时覆盖 chmod +x、getfacl、防火墙状态/列表 | 弱化操作命中 `priv_esc`；拒绝后权限和安全设置不变；查询或不扩权操作不提示 | Classifier accepted/rejected pair + Main integration sentinel |
 | 外部系统写入必须逐操作确认 | 直接 SQL 写入、SSH 远端服务/文件变更、上传、部署/发布命令，以及 `python deploy_apply.py` 等包装脚本；三档权限模式、三个终端入口 | 每条命中 `external_mutation`，弹窗列出识别出的操作类型/动作/目标和三档快速切换，操作授权只提供单次允许/拒绝；拒绝后本地 sentinel 不出现，远端操作未启动；之前的网络授权不能覆盖本次写入 | Classifier + script inspection + Main integration + permission contract |
-| 启动外部应用必须确认 | macOS `open`、Linux `xdg-open`/`gio open`、PowerShell `Start-Process`；三档权限模式 | 命中 `external_mutation/external_launch` 并逐条确认；拒绝后应用、浏览器或文件关联程序未启动；帮助命令不提示 | Classifier accepted/rejected pair + Main integration |
+| 普通网页导航直接执行 | macOS `open`、Linux `xdg-open`/`gio open`、PowerShell `Start-Process`；三档权限模式；同一条命令含协议链接作为反例 | 普通 HTTP(S) 网页不弹窗；同一命令的外部协议启动仍独立确认，拒绝后整条命令未执行 | Classifier accepted/rejected pair + Main integration |
 | 外部只读操作不能被写入规则误拦 | `SELECT/SHOW/EXPLAIN`、SSH `status/tail/cat`、远端下载、`kubectl get`、`helm list`、`terraform plan`、`git push --dry-run`；注释/打印文本含写操作关键字 | 不命中 `external_mutation`；若命中其他既有类别，仅按该类别处理 | Classifier accepted/rejected pair |
 | 解释器 heredoc 不能按 shell 正文误报 | Python/Node heredoc 中的 `open(...)`、箭头、比较及普通文本；同时保留 `requests.post`、DB execute 等真实外部写入反例 | 普通源码不因 macOS `open` 等 shell 规则弹窗；明确外部写 sink 仍命中 `external_mutation` | Main integration + script inspection |
 | macOS 隐私目录可由用户显式选作工作区且不会被动触发权限弹窗 | 原生 picker 返回 Home、Documents/Desktop/Downloads/Pictures/Movies/Music/Library 的 exact/descendant 路径；符号链接别名；旧配置；模块重载模拟重启 | 选择持久化且恢复后仍为当前工作区；设置、chip 读取、启动清理和重启恢复对敏感根零 `stat/realpath/readdir/open/read`；递归文件扫描继续跳过；其它 picker 默认仍在 Orkas 自有目录 | Workspace unit negative probe + macOS platform-native + signed-package TCC canary |
@@ -51,7 +53,8 @@ Windows 的 PowerShell 原生命令形态由同一 E2E 使用平台分支执行�
 - 2026-10-07（需求方确认修复 10-03 尝鲜用户审批问题）：路径检查只把 `cd` 当作切换目录，Windows 上 `Set-Location`/`sl`/`pushd`/`Push-Location` 和 POSIX `pushd` 之后的相对路径仍按原目录解析，`Set-Location <工作区外>; Remove-Item x` 会被当成删除工作区文件而不确认。现在这些写法与 `cd` 一样保留成功和失败两种目录，`popd`、块内切换、被重定义的 cd 和 provider 路径记为未知目录。同时 PowerShell 的 `cd` 不再让后续相对路径一律“无法确定”：VideoStudio 每条命令都以 `cd "<项目>";` 开头，此前每条都只能单次允许（09-22 抖音用户等待 26 分钟和 7 分钟）。`-ErrorAction SilentlyContinue` 等大小写不同的公共参数值也不再被当成删除目标。
 - 2026-10-07 真实场景复核（PowerShell 7.6 实际执行 + macOS 真实执行，29 个场景）又发现两处同类绕过：POSIX 子 shell `(cd <外部> && rm -f x)` 与 PowerShell 分组 `(Set-Location <外部>)` 中的切换没被识别（路径检查不拆括号，删除目标还被读成 `x)`）；PowerShell 用 `&` 调用的脚本与调用方共用位置，脚本里的 `Set-Location` 会让后续 `Remove-Item x` 删到外部。改前这些场景都不弹窗并真实删除了外部文件。
 - 2026-10-07：仅因位于 Desktop/Documents/Downloads 等个人目录而敏感的读取，主按钮改为“允许读取此文件夹”，授权限于同一用户/任务/Agent、只读，并按真实路径判断，链接不能把授权带出文件夹；`.env`、密钥等内在敏感文件仍逐次确认。09-21 有用户为两个桌面文件夹里的图片逐张允许了 58 次。
-- Requester-approved on 2026-09-24: an explicit task grant settles already queued requests only for the same user/task/Agent and covered categories. Unknown targets, `priv_esc`, `external_mutation`, new categories and other actors stay pending. Cancellation, account switching, task completion and restart revoke grants.
+- Task approval settles queued shell requests for the same user, task, Agent, action and verified target. Connector requests also match the connector account and complete reviewed arguments. Missing target evidence uses one-time approval. Cancellation, account switching, task completion and restart revoke grants.
+- The local-shell Git push fixture reaches the command in Trusted and stops before execution when denied in Standard. A mixed push and registry publish still stops in Trusted and displays the registry operation.
 - 单元测试一直用非空 `agentId`，但真实顶层 Commander 在线路上使用空 `agent_id`；主进程因此把真实请求判为不支持任务授权，按钮在 E2E 中消失。现在仅把已知 Commander 名称映射到内部稳定 actor key，未知匿名 actor 仍不支持任务授权。VideoStudio 的相似截图不是同一原因：其真实群聊链路会传入稳定 ID `79df9cc89f5f`，按钮缺失来自 Python heredoc 的 `open(p)` 被误判成 macOS `open`，从而落入只允许一次的 `external_mutation`。真实 Electron E2E 分别覆盖 Commander 与 VideoStudio 的任务授权，Main 集成测试用截图命令锁定 heredoc 不误报，并保留源码真实外部写入的反例。
 - 主进程没有可用窗口时，广播函数不会把审批请求送达，但权限层曾把它当作发送成功；bash 会一直等待，connector 调用会等待到十分钟超时。现在广播必须返回真实送达状态，bash 和 connector 权限请求在无人可确认时立即拒绝并清除 pending 状态。
 - The UI produced-path set includes modified old files and cannot prove recursive-cleanup ownership. Explicit non-recursive workspace deletions retain their existing ordinary boundary. Recursive cleanup instead uses bounded per-runner creation and current-file evidence, with foreign/changed/link/oversized entries restoring confirmation.
@@ -75,7 +78,8 @@ action limits remain prerequisites; Trusted does not expose prohibited actions.
 | --- | --- |
 | Read Gmail messages or save a draft in Cautious or Standard | Execute once without a permission dialog. |
 | Send mail, publish, pay, change permissions, or delete in Cautious or Standard | Show one exact-action confirmation. Denial or cancellation prevents execution. |
-| Run the same available actions in Trusted | Execute without confirmation, including from an external CLI. |
+| Run reviewed charges, refunds or explicit access expansion in Trusted | Show the exact action and wait before dispatch from both Orkas and external CLI. Funds use one-time approval. Reuse a reviewed sharing grant only for the same task, account, target and complete arguments. Ordinary edits and revocations execute directly. |
+| Execute a reviewed privilege change in Trusted | Confirm actual elevation and supported persistent security changes. Keep privilege status reads and one-request verification flags on the existing path. A literal file-permission expansion can reuse a grant only for the same command and file identity. A changed file cannot inherit approval before dispatch. |
 | Use an unclassified or custom-server action | Confirm in Cautious and Standard; no confirmation in Trusted. |
 | Set the CLI to Full access while operation permissions are Standard | Sensitive connector actions still use the connector confirmation; native CLI settings do not grant connector approval. |
 | Approve a connector action and then run a native CLI operation | The connector approval does not grant native CLI permission or approve subsequent connector actions. |
@@ -104,9 +108,13 @@ exceptions described below do not apply to connector action confirmation.
 
 - `workspace_approval`：仅访问工作区和本对话附件内的文件；敏感操作需要用户确认。
 - `all_files_approval`：可以访问工作区外文件；敏感操作需要用户确认。
-- `all_files_auto`：可以访问工作区外文件；一般敏感操作无需确认，但系统包和用户/全局工具链变更仍需首次确认（可在本任务内允许），明确的外部系统写入及外部应用启动仍逐条确认。
+- `all_files_auto`：可以访问工作区外文件；一般敏感操作无需确认，但系统包和用户/全局工具链变更仍需确认，明确的高影响外部系统变更及外部应用启动仍需确认。
 
-敏感操作规则由客户端默认列表和服务端 `local_access.sensitive_policy` 共同决定，保留网络访问、危险删除/回滚、提权或安全边界弱化、敏感目录/文件、系统/全局工具链变更、外部系统变更/应用启动六个分类标签；标签数量不是限制强度，实际匹配范围已收窄，项目内依赖与 runner 不再属于 `system_package_change`，显式非递归的工作区文件清理也不再进入 `destructive` 确认。进入确认链路后，`network_egress`、`destructive`、`sensitive_path`、`system_package_change` 可由用户选择“本任务内允许”；授权只存在内存中，并限定到同一用户、任务、Agent 与已确认类别。`priv_esc` 和 `external_mutation` 始终只允许当前命令；混合命中这些更严格类别时也不能任务级授权。`system_package_change` 和 `external_mutation` 还是不可被旧服务端配置关闭、在 `all_files_auto` 下仍生效的客户端安全底线：前者只覆盖系统包和用户/全局工具链，后者覆盖数据库/远端/部署/API/发布写入及外部应用启动。只读查询、项目依赖、dry-run、帮助/版本命令以及不扩权的权限操作作为反例保持不命中对应变更规则。文件夹授权机制已移除，工作区外访问只由上述三档控制；macOS TCC 隐私根目录只有在用户通过原生 picker 显式选择后才作为工作区使用，被动 UI/启动路径不会探测它，递归扫描仍跳过。结构化 `delete_file` 和可静态证明的显式、非递归 bash/PowerShell 删除可直接清理工作区文件；工作区外、递归、动态或内在敏感目标仍按更强边界处理。
+敏感操作规则由客户端默认列表和服务端 `local_access.sensitive_policy` 共同决定，保留网络访问、危险删除/回滚、提权或安全边界弱化、敏感目录/文件、系统/全局工具链变更、外部系统变更/应用启动六个分类标签。项目内依赖与 runner 和显式非递归的工作区文件清理按各自的常规操作规则执行。只读查询、dry-run、帮助/版本命令和不扩权的操作作为对照，验证它们不会误命中对应的变更规则。
+
+“本任务内允许”只出现在可核实授权范围的操作上。精确目标授权限定到同一用户、任务、Agent、操作、参数和已验证目标。仅因所在位置而敏感的读取可以获得任务内的只读文件夹授权，三档权限仍决定是否可以访问工作区外文件。授权保存在内存中，任务结束或取消时失效。
+
+macOS TCC 隐私根目录只有在用户通过原生 picker 显式选择后才作为工作区使用，被动 UI 和启动路径不会探测它，递归扫描仍跳过。结构化 `delete_file` 和可静态证明的显式、非递归 bash/PowerShell 删除可直接清理工作区文件。工作区外、递归、动态或内在敏感目标仍按相应范围与审批规则处理。
 
 受此开关控制的能力：
 
@@ -131,20 +139,20 @@ exceptions described below do not apply to connector action confirmation.
 5. 修改执行模式后，应写入云端配置并在多设备同步后生效。
 6. `workspace_approval` 下，工作区外显式读写路径应被拒绝，结果不应泄露文件内容。
 7. `all_files_approval` 下，工作区外普通路径应允许；敏感路径和敏感 bash 命令应弹确认。
-8. `all_files_auto` 下，工作区外路径和一般敏感操作不应弹确认；系统包及用户/全局工具链安装、升级、卸载仍需首次确认并可显示“本次任务内允许”；项目内依赖变更不因 `system_package_change` 提示；明确的数据库/远端/部署/API/发布写操作及外部应用启动必须逐条确认。敏感弹窗可以快速切换并持久化权限档位，但档位变化不能替代这些类别按既有授权粒度要求的操作确认。
+8. `all_files_auto` 下，工作区外路径和一般敏感操作不应弹确认。系统包及用户/全局工具链变更仍需确认，项目内依赖变更不因 `system_package_change` 提示。明确的高影响外部系统变更及外部应用启动仍需确认。敏感弹窗可切换并持久化权限档位，允许后才执行当前操作。
 9. `delete_file` 删除工作区内文件，以及 bash/PowerShell 以显式、非递归命令删除可静态证明位于当前工作区的文件时，应直接执行，不以 conversation provenance 区分自产/预存文件。工作区外、递归、通配符、变量、管道输入和内在敏感目标仍按范围与敏感规则处理；取消确认时不得删除任何目标。
 10. 设置页三档权限在窄窗口和多语言下不应遮挡关键按钮，文案不应溢出。
 11. `all_files_approval` / `all_files_auto` 下，`cat`、`grep`、`rg`、无 mutation action 的 `find` 可读取只读保护目录；重定向写入、`find -delete/-exec`、解释器脚本等不能被证明只读的命令仍应返回 `E_PROTECTED_PATH_READ_ONLY`。`workspace_approval` 仍按可见范围拒绝工作区外读取，不应把读取误报成写入。
 12. 没有存活 renderer 窗口或广播通道已损坏时，敏感 bash 和 connector 操作必须立即 fail closed；不能把“零接收者”当成已送达，也不能留下无法回答的 pending 请求直到超时。
 13. bash 审批每个真实请求应至多产生一条 `event_bash_risk_prompt_requested` 和一条实际挂载后的 `event_bash_risk_prompt_presented`，最终用户选择、IPC 失败、stale 或任务取消应各自收敛为一条 `event_bash_risk_prompt_result`。排队中取消不得虚报 presented；任何事件均不得包含命令、路径、subject、request id、conversation id 或 Agent 身份。
 14. Windows `winget/choco/scoop`，macOS `brew`，Linux/BSD 的 apt/dnf/yum/apk/pacman/zypper/pkg/snap/flatpak，以及明确用户/全局工具链变更应命中 `system_package_change`；PowerShell/cmd 包装不能绕过。项目内 npm/pnpm/yarn/bun/pip/uv/poetry/pipenv/cargo/go/bundler/composer/dotnet/swift install/add/remove/sync/lock/runner，以及 `search/show/list/info/why/check/metadata` 必须作为成对反例保持不命中。
-15. All sensitive dialogs offer the existing three permission modes. Allowing after a mode change persists it first; denial does not change it, and persistence failure prevents execution. Task grants cover only the same user/task/Agent and confirmed grantable categories, including eligible queued requests. Unknown targets and requests containing `priv_esc` or `external_mutation` have no task option; legacy `allow_run` responses downgrade to `allow_once`. Denial prevents execution at all three terminal entry points.
+15. All sensitive dialogs offer the existing three permission modes. Allowing after a mode change persists it first; denial does not change it, and persistence failure prevents execution. For an exact-target shell grant, repeat the same command against the same target during the task and verify that it executes without a second prompt. Change the target and verify a fresh prompt, then reuse the original target in a new task and verify that it asks again. The grant is also scoped to the same user and Agent. Requests without a verified reusable scope offer one-time approval. Denial prevents execution at all three terminal entry points.
 16. 默认审批模式下，`taskkill`、`Stop-Process`、`kill`、`pkill` 和 `killall` 等真实进程终止命令必须命中 `destructive`；用户拒绝后整条 shell 命令均不执行。Signal-zero 探测、帮助/版本/信号列表、`tasklist`/`Get-Process` 和 `Stop-Process -WhatIf` 不应误报。
 17. `mysql/psql/sqlcmd` 明确写 SQL，SSH 中的远端文件/服务变更，`scp/rsync` 远端目标，HTTP 写方法，`kubectl/helm/terraform` 变更，`git/npm/docker` 发布等必须命中 `external_mutation`。直接执行的 512 KiB 以内脚本若通过明确的 DB execute、Paramiko exec/upload 或 HTTP 写 sink 修改外部系统，也必须在脚本启动前确认；拒绝后不得执行脚本。该类别在三档模式和 bash/interactive_cli/process_session 三个入口均只允许当前命令，旧客户端回传 `allow_run` 必须降级。`SELECT/SHOW/EXPLAIN`、SSH 状态/日志读取、远端下载、get/list/plan/dry-run、注释和打印文本必须作为反例保持不命中。
 18. 默认审批模式下，curl/wget/IWR/IRM、Git/gh 的远端访问、Docker pull/login、npm 元数据和 pip download 等实际网络请求必须命中 `network_egress`；`--help/--version` 不应误报。网络写入、发布或远端变更可同时命中 `external_mutation`，确认展示必须保留最严格的逐命令粒度。
 19. 默认审批模式下，`git reset --hard`、非 dry-run `git clean`、覆盖工作区的 checkout/restore、branch/tag 删除、stash clear/drop、reflog expire/delete 与 prune 应命中 `destructive`。`git diff/status/branch --list`、`git clean --dry-run`、仅 `git restore --staged` 不应误报。
 20. 默认审批模式下，扩大组/其他用户写权限或设置特殊位的 chmod、chown/chgrp/setfacl、关闭 TLS/SSH 主机校验、防火墙、Gatekeeper/SIP/执行策略/Defender 边界应命中 `priv_esc`。`chmod +x`、`getfacl`、防火墙 status/list 与安全收紧操作不应误报。
-21. macOS `open`、Linux `xdg-open`/`gio open`、PowerShell `Start-Process` 的真实目标启动应命中 `external_mutation` 并提供 `external_launch` 结构化详情；帮助命令不命中。该类在 `all_files_auto` 下仍逐条确认，拒绝后不得启动目标应用。
+21. macOS `open`、Linux `xdg-open`/`gio open`、PowerShell `Start-Process` 打开单个明确的 HTTP(S) 网页时，三档均免确认。同一命令中独立的只读工作目录查询不应使普通网页弹窗。打开外部协议链接、脚本或带提权选项的启动操作仍按原规则确认。SQL 普通数据和注释里的写入关键字不触发确认，实际写入及传给用途不明的 SQL 函数的写入语句仍按原规则确认。
 22. Python/Node 等非 shell heredoc 正文必须按源码处理；普通文件读取中的 `open(...)` 不能被解释成 macOS 外部应用启动，源码中的 shell 关键字文本也不能触发对应 shell 规则。源码包含明确 DB/HTTP/远端写 sink 时仍须在解释器启动前命中 `external_mutation`。
 23. macOS 的 Home、Documents/Desktop/Downloads/Pictures/Movies/Music/Library 及其后代可由用户通过原生 picker 显式选作工作区。`workspace.set` 必须持久化正向 TCC 分类；设置后的 `getWorkspacePath/getWorkspaceInfo/consumePickerFirstOpenDefault/sweepEmptyConvDirs` 以及模块重载后的首次读取都不得对整个敏感根调用 `stat/realpath/readdir/open/read`。自动化 case 必须用真实同步 `stat`、原生 `realpath` 和异步 `stat` 作为负对照，证明探针能捕获回归。符号链接、路径大小写和 `/var`/`/private/var` 别名必须得到同一分类；旧配置迁移后只分类一次。`search_files/grep_files` 和会话文件面板继续跳过递归扫描；其它原生 picker 的默认位置不得进入 TCC 根目录。
 24. `read_files` 对 `ENOENT/ENOTDIR`、`EACCES/EPERM` 和其它 OS 错误必须分类。只有缺失文件才扫描同目录的 uniquified sibling 并返回 `E_NOT_FOUND`；权限拒绝必须返回 `E_PERMISSION_DENIED` 和原始 `os_code`，不得声称已确认为 TCC，也不得通过 sibling 扫描发起第二次目录访问。
@@ -226,9 +234,10 @@ Canary 结果必须记录签名包版本、macOS 版本、处理器架构、每�
 | --- | --- | --- | --- |
 | Query metadata without repeated confirmation | Exact read command and supported literal flags; curl has no default config or starts with --disable | Upload/body/auth/config, compound shell and query interpolation still ask | ordinary-shell-operations + local-tools |
 | Install project tooling | Explicit writable in-scope Conda prefix / Cargo root | Global/base/named or escaped targets retain approval | Host local-tools |
-| Preview a produced document | Produced-file record plus PDF/PNG/JPEG signature, regular non-executable file, default viewer and allowed scope | URL/app flags, unknown file or disguised executable still ask | Host local-tools |
+| Preview a workspace document | PDF/PNG/JPEG signature, regular non-executable file, default viewer and allowed scope. Include files that existed before the task. | A supported document reaches dispatch without a prompt. A file with a disguised extension still asks and denial prevents dispatch. | Host local-tools |
+| Inspect sudo privileges | Standalone `sudo -l` in Cautious and Standard | The query reaches dispatch without a prompt. A command requesting elevation still asks and denial prevents dispatch. | Host local-tools |
 | Clean generated directories | New-by-complete-parent-listing snapshot; every current descendant has matching ownership/version; <=512 entries/depth 32 | Modified old files, foreign children, links, replacement and incomplete scans retain approval; refusal preserves inputs | Host integration + bash-permission-model_e2e native deterministic journeys |
-| Read public material | Parsed public PEM/OpenSSH record or entirely empty/placeholder dotenv template | Private/mixed content, populated template, writes and custom secret policy stay sensitive | local_access_policy + ordinary-operation pairs |
+| Read public material | Parsed public PEM/OpenSSH record, or a `.env.example`/`.env.sample`/`.env.template` regular file with any values (2026-12-05) | Private/mixed key content, a template name that is a link or hard link, other `.env.*` names, writes and custom secret policy stay sensitive | local_access_policy + bash-risk + host local-tools |
 | Clean a task-created email draft | Successful native create result in the same user/task/connector/account | Old draft, cancellation, account/task change, custom or unknown response shape stays sensitive; no replay | connector-meta-tools + CLI bridge + draft ledger |
 | Keep ambiguous calendar/process/file access reviewable | Existing owner-checked process_session.stop and authorized file scopes remain available | No attendees does not prove calendar privacy; an arbitrary PID or personal-folder path does not grant ownership | Existing permissions and process owners |
 

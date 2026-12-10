@@ -45,22 +45,24 @@ export const BUILTIN_AGENT_TOOL_SURFACE_CASES: readonly BuiltinAgentToolSurfaceC
   {
     agentId: '173d4235a431',
     name: 'ContentWriter',
-    configuredGroups: ['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'connectors'],
+    configuredGroups: ['workspace.read', 'workspace.write.output', 'workspace.execute.command', 'web', 'media.image', 'connectors'],
     groupRequirements: [
       { group: 'workspace.read', outcome: 'inspect supplied source packs', witnessTools: ['list_files'] },
       { group: 'workspace.write.output', outcome: 'persist evidence and requested editorial files', witnessTools: ['write_file'] },
       { group: 'workspace.execute.command', outcome: 'run deterministic content gates', witnessTools: ['bash', 'process_session'] },
       { group: 'web', outcome: 'research current or externally sourced claims', witnessTools: ['web_search', 'web_fetch'] },
+      { group: 'media.image', outcome: 'generate covers and conceptual illustrations for its own copy', witnessTools: ['generate_image'] },
       { group: 'connectors', outcome: 'prepare explicitly requested platform drafts through available connectors', witnessTools: ['list_connector_tools', 'call_connector_tool'] },
     ],
     overbroadReplacements: [
       { narrowGroup: 'workspace.write.output', broadGroup: 'workspace.write', newlyExposedTool: 'apply_patch' },
       { narrowGroup: 'workspace.execute.command', broadGroup: 'workspace.execute', newlyExposedTool: 'interactive_cli' },
+      { narrowGroup: 'media.image', broadGroup: 'media', newlyExposedTool: 'generate_video' },
     ],
-    requiredTools: ['read_files', 'list_files', 'write_file', 'bash', 'process_session', 'web_search', 'web_fetch', 'list_connector_tools', 'call_connector_tool'],
+    requiredTools: ['read_files', 'list_files', 'write_file', 'bash', 'process_session', 'web_search', 'web_fetch', 'list_connector_tools', 'call_connector_tool', 'generate_image'],
     forbiddenTools: [
       'apply_patch', 'delete_file', 'workspace_diff', 'interactive_cli',
-      'library', 'create_pptx', 'create_artifact', 'generate_image',
+      'library', 'create_pptx', 'create_artifact', 'image_studio', 'generate_video',
     ],
   },
   {
@@ -181,11 +183,12 @@ export const BUILTIN_AGENT_TOOL_SURFACE_CASES: readonly BuiltinAgentToolSurfaceC
   {
     agentId: 'e064dca9e1bd',
     name: 'SeoGeoAgent',
-    configuredGroups: ['workspace.read', 'workspace.write', 'workspace.execute.command', 'web', 'connectors'],
+    configuredGroups: ['workspace.read', 'workspace.write', 'workspace.execute.command', 'library', 'web', 'connectors'],
     groupRequirements: [
       { group: 'workspace.read', outcome: 'inspect site repositories and protected sibling files', witnessTools: ['list_files'] },
       { group: 'workspace.write', outcome: 'write reports and apply authorized source fixes', witnessTools: ['write_file', 'apply_patch'] },
       { group: 'workspace.execute.command', outcome: 'run deterministic SEO audit scripts', witnessTools: ['bash', 'process_session'] },
+      { group: 'library', outcome: 'find earlier reports and recorded decisions before new research', witnessTools: ['library'] },
       { group: 'web', outcome: 'perform public discovery and visibility probes', witnessTools: ['web_search', 'web_fetch'] },
       { group: 'connectors', outcome: 'read every enabled search-console source', witnessTools: ['list_connector_tools', 'call_connector_tool'] },
     ],
@@ -193,12 +196,12 @@ export const BUILTIN_AGENT_TOOL_SURFACE_CASES: readonly BuiltinAgentToolSurfaceC
       { narrowGroup: 'workspace.execute.command', broadGroup: 'workspace.execute', newlyExposedTool: 'interactive_cli' },
     ],
     requiredTools: [
-      'list_files', 'write_file', 'apply_patch', 'bash', 'process_session', 'web_search', 'web_fetch',
+      'list_files', 'write_file', 'apply_patch', 'bash', 'process_session', 'library', 'web_search', 'web_fetch',
       'list_connector_tools', 'call_connector_tool',
     ],
     forbiddenTools: [
       'interactive_cli',
-      'library', 'create_pptx', 'create_artifact', 'generate_image',
+      'create_pptx', 'create_artifact', 'generate_image',
     ],
   },
   {
@@ -410,18 +413,19 @@ export const RESOURCE_AGENT_TOOL_SURFACE_CASES: readonly BuiltinAgentToolSurface
   {
     agentId: '5dd962efb425',
     name: 'KnowledgeManager',
-    configuredGroups: ['workspace.read', 'workspace.write', 'workspace.execute.command', 'web', 'connectors'],
+    configuredGroups: ['workspace.read', 'workspace.write', 'workspace.execute.command', 'library', 'web', 'connectors'],
     groupRequirements: [
       { group: 'workspace.read', outcome: 'scan supplied folders and extract mixed source materials', witnessTools: ['list_files'] },
       { group: 'workspace.write', outcome: 'create and safely revise authorized local knowledge files', witnessTools: ['write_file', 'apply_patch'] },
       { group: 'workspace.execute.command', outcome: 'run authorized Obsidian CLI operations', witnessTools: ['bash', 'process_session'] },
+      { group: 'library', outcome: 'read the explicitly requested project Library as a source', witnessTools: ['library'] },
       { group: 'web', outcome: 'read and verify user-supplied source links without broadening the research scope', witnessTools: ['web_fetch', 'research_verify_citations'] },
       { group: 'connectors', outcome: 'search and update an authorized Notion workspace', witnessTools: ['list_connector_tools', 'call_connector_tool'] },
     ],
     overbroadReplacements: [
       { narrowGroup: 'workspace.execute.command', broadGroup: 'workspace.execute', newlyExposedTool: 'interactive_cli' },
     ],
-    requiredTools: ['list_files', 'read_files', 'write_file', 'apply_patch', 'bash', 'process_session', 'web_fetch', 'research_verify_citations', 'list_connector_tools', 'call_connector_tool'],
+    requiredTools: ['list_files', 'read_files', 'write_file', 'apply_patch', 'bash', 'process_session', 'library', 'web_fetch', 'research_verify_citations', 'list_connector_tools', 'call_connector_tool'],
     forbiddenTools: ['create_artifact', 'create_docx', 'generate_image'],
   },
   {

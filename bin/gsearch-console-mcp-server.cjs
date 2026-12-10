@@ -26,6 +26,28 @@ const INSPECT_URL = 'https://searchconsole.googleapis.com/v1/urlInspection/index
 const VALID_DIMENSIONS = ['query', 'page', 'country', 'device', 'date', 'searchAppearance'];
 const MAX_ROWS = 25000;
 const REQUEST_TIMEOUT_MS = 30000;  // explicit — node global fetch has no default timeout
+const MAX_ERROR_BYTES = 16 * 1024;
+const QUOTA_REASONS = new Set([
+  'quotaExceeded', 'dailyLimitExceeded', 'rateLimitExceeded', 'userRateLimitExceeded',
+  'concurrentLimitExceeded', 'servingLimitExceeded',
+]);
+
+const FAILURE_MESSAGES = {
+  E_TOOL_CALL_AUTH: 'Reconnect Google Search Console to restore access.',
+  E_TOOL_CALL_PERMISSION_DENIED: 'Check that your Google connection has Search Console read access and that the account can access the requested property.',
+  E_TOOL_CALL_RATE_LIMIT: 'Google Search Console reached a quota or rate limit. Try again after the limit resets.',
+  E_TOOL_CALL_UPSTREAM: 'Google Search Console could not complete the request.',
+  E_TOOL_CALL_TIMEOUT: 'The Google Search Console request timed out.',
+  E_TOOL_CALL_NETWORK: 'Could not reach Google Search Console. Check your connection.',
+  E_BAD_INPUT: 'Check the Search Console request parameters and use a property returned by list_sites.',
+};
+
+class SearchConsoleError extends Error {
+  constructor(code, message = FAILURE_MESSAGES[code]) {
+    super(message);
+    this.code = code;
+  }
+}
 
 // ── Tool definitions ──────────────────────────────────────────────────
 
@@ -95,26 +117,73 @@ const TOOLS = [
 
 // ── HTTP helper ───────────────────────────────────────────────────────
 
-async function gscFetch(url, init) {
-  if (!TOKEN) throw new Error('GOOGLE_ACCESS_TOKEN env var not set');
-  const res = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: {
-      Authorization: `Bearer ${TOKEN}`,
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers || {}),
-    },
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    // Google error shape: { error: { code, message, status } }. Surface so the model can react
-    // (401 → reconnect, 403 → not a verified owner / scope, 429 → backoff).
-    let detail = text;
-    try { detail = JSON.parse(text).error?.message || text; } catch { /* keep raw */ }
-    throw new Error(`Search Console API ${res.status}: ${detail}`);
+async function readForbiddenError(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(Buffer.concat(chunks, size).toString('utf8'))?.error;
+      size += value.byteLength;
+      if (size > MAX_ERROR_BYTES) return null;
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
+}
+
+async function googleErrorCode(response) {
+  if (response.status !== 403) {
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 401) return 'E_TOOL_CALL_AUTH';
+    if (response.status === 429) return 'E_TOOL_CALL_RATE_LIMIT';
+    if (response.status === 400) return 'E_BAD_INPUT';
+    if (response.status === 408 || response.status === 504) return 'E_TOOL_CALL_TIMEOUT';
+    return 'E_TOOL_CALL_UPSTREAM';
+  }
+
+  const error = await readForbiddenError(response);
+  const legacyReasons = Array.isArray(error?.errors) ? error.errors.map(item => item?.reason) : [];
+  const errorInfoReasons = Array.isArray(error?.details)
+    ? error.details.filter(item => item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo'
+      && item.domain === 'googleapis.com').map(item => item.reason)
+    : [];
+  const quota = legacyReasons.some(reason => QUOTA_REASONS.has(reason))
+    || errorInfoReasons.includes('RATE_LIMIT_EXCEEDED');
+  const permission = legacyReasons.includes('insufficientPermissions')
+    || errorInfoReasons.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT');
+  if (quota && !permission) return 'E_TOOL_CALL_RATE_LIMIT';
+  if (permission && !quota) return 'E_TOOL_CALL_PERMISSION_DENIED';
+  return 'E_TOOL_CALL_UPSTREAM';
+}
+
+async function gscFetch(url, init) {
+  if (!TOKEN) throw new SearchConsoleError('E_TOOL_CALL_AUTH');
+  let res;
+  try {
+    res = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (error) {
+    throw new SearchConsoleError(error?.name === 'TimeoutError' ? 'E_TOOL_CALL_TIMEOUT' : 'E_TOOL_CALL_NETWORK');
+  }
+  if (!res.ok) {
+    throw new SearchConsoleError(await googleErrorCode(res));
+  }
+  const text = await res.text();
   return text ? JSON.parse(text) : {};
 }
 
@@ -132,7 +201,7 @@ async function callTool(name, args) {
 
   if (name === 'query_search_analytics') {
     const siteUrl = String(args.siteUrl || '');
-    if (!siteUrl) throw new Error('siteUrl is required (from list_sites)');
+    if (!siteUrl) throw new SearchConsoleError('E_BAD_INPUT', 'siteUrl is required (from list_sites)');
     let dims = Array.isArray(args.dimensions) ? args.dimensions.filter((d) => VALID_DIMENSIONS.includes(d)) : [];
     if (!dims.length) dims = ['query'];
     // Default window: last 28 full days, ending 3 days ago (GSC data lag).
@@ -160,7 +229,7 @@ async function callTool(name, args) {
 
   if (name === 'list_sitemaps') {
     const siteUrl = String(args.siteUrl || '');
-    if (!siteUrl) throw new Error('siteUrl is required');
+    if (!siteUrl) throw new SearchConsoleError('E_BAD_INPUT', 'siteUrl is required (from list_sites)');
     const r = await gscFetch(`${WM_BASE}/sites/${encodeURIComponent(siteUrl)}/sitemaps`);
     return {
       sitemaps: (r.sitemap || []).map((s) => ({
@@ -174,7 +243,9 @@ async function callTool(name, args) {
   if (name === 'inspect_url') {
     const siteUrl = String(args.siteUrl || '');
     const inspectionUrl = String(args.inspectionUrl || '');
-    if (!siteUrl || !inspectionUrl) throw new Error('siteUrl and inspectionUrl are both required');
+    if (!siteUrl || !inspectionUrl) {
+      throw new SearchConsoleError('E_BAD_INPUT', 'siteUrl and inspectionUrl are both required');
+    }
     const body = { siteUrl, inspectionUrl, ...(args.languageCode ? { languageCode: String(args.languageCode) } : {}) };
     const r = await gscFetch(INSPECT_URL, { method: 'POST', body: JSON.stringify(body) });
     const idx = (r.inspectionResult || {}).indexStatusResult || {};
@@ -192,7 +263,7 @@ async function callTool(name, args) {
     };
   }
 
-  throw new Error(`Unknown tool: ${name}`);
+  throw new SearchConsoleError('E_BAD_INPUT', 'Unknown Search Console action.');
 }
 
 // ── MCP server wiring ─────────────────────────────────────────────────
@@ -207,9 +278,11 @@ async function main() {
     try {
       const result = await callTool(name, args || {});
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-    } catch (err) {
-      const msg = (err && err.message) || String(err);
-      return { content: [{ type: 'text', text: msg }], isError: true };
+    } catch (error) {
+      const failure = error instanceof SearchConsoleError;
+      const errorCode = failure ? error.code : 'E_TOOL_CALL_UPSTREAM';
+      const text = failure ? error.message : FAILURE_MESSAGES[errorCode];
+      return { content: [{ type: 'text', text }], isError: true, _meta: { orkas: { errorCode } } };
     }
   });
 

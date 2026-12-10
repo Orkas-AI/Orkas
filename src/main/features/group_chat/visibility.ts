@@ -13,6 +13,31 @@ import { COMMANDER_ID, USER_ID } from './state';
  * prompt-visible format. */
 export const GROUP_HISTORY_SOURCE_VERSION = 8;
 
+const HANDBACK_ENVELOPE_START = '<agent-handback>\n';
+const HANDBACK_ENVELOPE_END = '\n</agent-handback>';
+const HANDBACK_KINDS = new Set(['direct_agent_handback', 'terminal_agent_handback']);
+
+/** The request an Agent returned to Commander, from an Agent → Commander
+ * handback row. Rows written before handback_origin_message_id existed carry
+ * the same id only in the host-written `<agent-handback>` envelope
+ * (bus.ts `_buildAgentHandbackModelText`); read that envelope as a fallback. */
+export function handbackOriginMessageId(message: GroupMessage): string | undefined {
+  if (message.from === 'user' || !message.dispatch || !message.to?.includes(COMMANDER_ID)) return;
+  if (message.handback_origin_message_id) return message.handback_origin_message_id;
+  const text = message.model_text;
+  if (typeof text !== 'string' || !text.startsWith(HANDBACK_ENVELOPE_START)) return;
+  const end = text.indexOf(HANDBACK_ENVELOPE_END, HANDBACK_ENVELOPE_START.length - 1);
+  if (end < 0) return;
+  try {
+    const envelope = JSON.parse(text.slice(HANDBACK_ENVELOPE_START.length, end));
+    const origin = envelope?.origin_message_id;
+    return HANDBACK_KINDS.has(envelope?.kind) && envelope.owner_agent_id === message.from
+      && typeof origin === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(origin) ? origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function groupConversationHistorySource(cid: string, actorId = COMMANDER_ID): string {
   const source = `group-main-v${GROUP_HISTORY_SOURCE_VERSION}:${cid}`;
   return actorId === COMMANDER_ID ? source : `${source}:actor:${encodeURIComponent(actorId)}`;
@@ -25,6 +50,7 @@ export interface ChatUseSelection {
   /** Stable Skill tier chosen by the user. Older messages omit this and use
    * compatibility precedence; connectors never carry a Skill source. */
   source?: 'marketplace' | 'custom' | 'external' | 'global';
+  package_name?: string;
 }
 
 /** Immutable snapshot of one visible message referenced from another task.
@@ -43,6 +69,14 @@ export interface ChatMessageReference {
    * active model turn and never persists that machine-specific path. */
   attachments?: Array<{ name: string; kind?: string }>;
   produced?: string[];
+  /** Display snapshot for a cross-task reference. The Agent context keeps its existing excerpt. */
+  forwarded?: {
+    text?: string;
+    local_outputs?: string[];
+    local_attachments?: string[];
+    local_files?: Array<{ name: string; path: string }>;
+    artifacts?: GroupMessage['artifacts'];
+  };
 }
 
 /** Stable source taxonomy for a user-visible failed assistant bubble. UI
@@ -75,10 +109,18 @@ export interface TurnExecutionFacts {
 }
 
 export interface GroupMessage {
+  /** Immutable host-owned document batch; absent on ordinary messages. */
+  region_batch_id?: string;
+  /** Trusted result association, never inferred from answer text or order. */
+  region_item?: { batchId: string; regionId: string; attemptId: string; status?: 'completed' | 'failed' };
+  /** The persisted result of an actor turn. Older conversations use segment metadata. */
+  turn_end?: true;
   /** Stable per-message id (not jsonl line index). Used by dedupe. */
   id: string;
   /** ISO timestamp. */
   ts: string;
+  /** Exact Unix milliseconds. Older records may only carry the legacy ts. */
+  ts_ms?: number;
   /** Host receipt time for user-supplied local import sources. Optional for
    * legacy records; unlike the display timestamp, retains milliseconds. */
   received_at_ms?: number;
@@ -103,6 +145,23 @@ export interface GroupMessage {
    * correct request even when newer messages were written before the turn
    * finished. Older records may omit it and use chronological fallback. */
   source_message_id?: string;
+  /** On an Agent's handback to Commander: the request the Agent returned.
+   * Commander's next assignment points at the handback row, so this closes
+   * the causal chain from that request to the reassigned Agent's reply.
+   * Kept separate from source_message_id, whose consumers (retry, Activity,
+   * feedback) treat it as the row that triggered an actor reply. */
+  handback_origin_message_id?: string;
+  /** The original instruction selected by an explicit retry. */
+  retry_source_message_id?: string;
+  /** The failure selected by the user for this retry. */
+  retry_of_message_id?: string;
+  /** Send now publishes this message for one specific active turn. The task
+   * receipt records whether it was accepted there or ran independently. */
+  send_now?: { target_turn_id: string; task_id: string };
+  /** Send now messages already represented in this retry's context. */
+  retry_steer_message_ids?: string[];
+  /** This retry ran with a separate execution checkpoint. */
+  retry_isolated?: true;
   /** Conversation task-board row this end-of-turn reply settles
    * (task_board.ts). Optional; older records and non-terminal rows omit it.
    * Readers tolerate its absence — deletion tombstones drop it by design. */
@@ -127,6 +186,8 @@ export interface GroupMessage {
   failure_kind?: GroupMessageFailureKind;
   /** Stable low-cardinality reason paired with `failure_kind`. */
   failure_code?: string;
+  /** A host preflight stopped this request before it could execute work. */
+  execution_not_started?: true;
   /** Internal model-facing text. UI renders `display_text` or `text`; workers use this when
    * present so system-created messages can stay terse for humans while
    * preserving full instructions for the model. */
@@ -191,6 +252,8 @@ export interface GroupMessage {
    * canonical history can recover its task) but hidden from the user view,
    * since the user already saw the plan announcement. */
   dispatch?: boolean;
+  /** Host-only execution restriction, restored from the exact retry source. */
+  automatic_todo_target?: import('../project_task_record').AutomaticTodoTarget;
   /** Host-owned goal bound to this exact internal source message. Kept out of
    * dialogue projection; manual retry can restore it without parsing prose.
    * Optional for compatibility with records predating goal continuity. */

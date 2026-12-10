@@ -736,6 +736,7 @@ describe('local_agents/registry', () => {
   });
 
   it('coalesces concurrent forced discovery into one set of version processes', async () => {
+    const versionProcesses = vi.spyOn(versionProbe, 'detectVersionResult');
     const probeLog = path.join(tmpDir, 'probe-calls.log');
     // This version clears all floors, including the date-based OpenClaw and Cursor floors.
     const fake = writeCountingMockCli(path.join(tmpDir, 'counting-cli'), probeLog, '2026.11.1');
@@ -756,6 +757,8 @@ describe('local_agents/registry', () => {
 
     expect(second).toBe(first);
     expect(first.filter(e => !e.available).map(e => ({ type: e.type, error: e.error, path: e.path }))).toEqual([]);
+    // Discovery may return before Hermes's lower-priority probe has finished.
+    await Promise.all(versionProcesses.mock.results.map(result => result.value));
     const probes = fs.readFileSync(probeLog, 'utf8').trim().split(/\r?\n/).sort();
     // Each CLI uses --version once, and Hermes also tries its version subcommand.
     expect(probes).toEqual([...allCliTypes.map(() => '--version'), 'version']);

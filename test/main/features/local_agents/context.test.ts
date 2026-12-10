@@ -11,6 +11,7 @@ import {
   createCliContextPlan,
   isCliResumeRejectedMessage,
   materializeCliContext,
+  projectCliConversationContext,
 } from '../../../../src/main/features/local_agents/context';
 
 const XML_PROTOCOL = [
@@ -304,6 +305,21 @@ describe('local_agents/context › semantic CLI context', () => {
     const current = 'CURRENT ' + '界'.repeat(35_000);
     expect(materializeCliContext(createCliContextPlan({ durableInstructions: '', turnPrompt: current, recoveryContext }),
       { cli: 'codex', resumed: false }).prompt).toContain(current);
+  });
+
+  it('reports only the canonical messages actually included after fitting the context budget', () => {
+    const projected = projectCliConversationContext({ mode: 'incremental', turns: [
+      { id: '1', messages: [{ id: 'omitted', text: 'Older message.' }] },
+      { id: '2', messages: [
+        { id: 'blank', text: '  ' },
+        { id: 'clipped', text: '界'.repeat(30_000) + ' CLIPPED_TAIL' },
+        { id: 'latest', text: 'Latest message.' },
+      ] },
+    ] });
+    expect(projected.messageIds).toEqual(['clipped', 'latest']);
+    expect(projected.text).toContain('CLIPPED_TAIL');
+    expect(projected.text).toContain('Latest message.');
+    expect(projected.text).not.toContain('Older message.');
   });
 
   it('keeps host and core fixed ceilings in agreement', async () => {

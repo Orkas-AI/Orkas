@@ -689,6 +689,50 @@ describe('UIDesigner fast artifact validator', () => {
     }
   });
 
+  it('accepts live states a script assigns through setAttribute or the dataset property', () => {
+    // Luna baseline 2026-12-07 set states both ways and was rejected twice.
+    const scriptedLiveHtml = (loadingLine: string) => `<!doctype html><html><head><title>Live project status</title></head><body><main>
+      <h1>项目状态</h1>
+      <p>最后更新：<time data-field="lastUpdated" datetime="2026-12-07T12:00:00Z">刚刚</time></p>
+      <p id="status" role="status"></p>
+    </main><script>
+      const root = document.documentElement;
+      const status = document.getElementById('status');
+      function showLoading() { ${loadingLine} status.textContent = '加载中…'; }
+      function showEmpty() { root.dataset.liveState = "empty"; status.textContent = '暂无项目'; }
+      function showFailed() { root.setAttribute("data-ui-state","failed-refresh"); status.textContent = '刷新失败，请重试'; }
+      function showStale() { root.dataset.uiState='stale'; status.textContent = '数据已过期'; }
+    </script></body></html>`;
+
+    for (const loadingLine of [
+      "root.setAttribute('data-live-state', 'loading');",
+      'root.dataset.liveState = "loading";',
+      "root.setAttribute('data-state', 'pending');",
+    ]) {
+      const result = run(makeArtifact({ html: scriptedLiveHtml(loadingLine) }), ['live-ready']);
+      expect(result.status, loadingLine).toBe(0);
+      expect(result.report.checks, loadingLine).toMatchObject({
+        'expect-live-loading': true,
+        'expect-live-empty': true,
+        'expect-live-failed-refresh': true,
+        'expect-live-stale-partial': true,
+      });
+    }
+
+    // Another attribute, a longer property name, or a comparison does not set the state.
+    for (const loadingLine of [
+      "root.setAttribute('data-live-state-label', 'loading');",
+      "root.setAttribute('aria-label', 'loading');",
+      'root.dataset.liveStateLabel = "loading";',
+      "if (root.dataset.liveState === 'loading') {}",
+    ]) {
+      const result = run(makeArtifact({ html: scriptedLiveHtml(loadingLine) }), ['live-ready']);
+      expect(result.status, loadingLine).toBe(1);
+      expect(result.report.checks['expect-live-loading'], loadingLine).toBe(false);
+      expect(result.report.checks['expect-live-empty'], loadingLine).toBe(true);
+    }
+  });
+
   it('does not accept a prose or comment-only inventory as live-state implementation', () => {
     const result = run(makeArtifact({
       html: `<!doctype html><html><head><title>Live plan</title></head><body><main>

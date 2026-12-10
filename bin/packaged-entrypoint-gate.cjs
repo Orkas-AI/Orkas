@@ -16,6 +16,8 @@ const CONNECTOR_CATALOG_ENTRYPOINTS = Object.freeze([
   'gcal-mcp-server.cjs',
   'gdocs-mcp-server.cjs',
   'google-workspace-mcp-server.cjs',
+  'sharepoint-graph-mcp-server.cjs',
+  'zoho-business-mcp-server.cjs',
   'gsearch-console-mcp-server.cjs',
   'gsheets-mcp-server.cjs',
   'gtasks-mcp-server.cjs',
@@ -24,6 +26,7 @@ const CONNECTOR_CATALOG_ENTRYPOINTS = Object.freeze([
 ]);
 
 const CONNECTOR_CATALOG_SOURCE_FILES = Object.freeze([
+  'src/main/features/connectors/catalog-official-apis.ts',
   'src/main/features/connectors/catalog.ts',
   'src/main/features/connectors/catalog-google.ts',
   'src/main/features/connectors/catalog-direct-commerce.ts',
@@ -136,6 +139,7 @@ const PACKAGED_BIN_HELPERS = Object.freeze([
   'amazon-api-contracts.cjs',
   'square-business-api.cjs',
   'square-api-contracts.cjs',
+  'square-hosted-mcp.cjs',
   'ebay-signature.cjs',
   'ebay-business-api.cjs',
   'ebay-api-contracts.cjs',
@@ -147,6 +151,7 @@ const PACKAGED_BIN_HELPERS = Object.freeze([
   'constant-contact-api-contracts.cjs',
   'woocommerce-business-api.cjs',
   'woocommerce-api-contracts.cjs',
+  'woocommerce-merchant-management.cjs',
   'commercelayer-business-api.cjs',
   'commercelayer-api-contracts.cjs',
   'shopify-business-api.cjs',
@@ -635,12 +640,14 @@ function verifyPackagedConnectorRuntime(pcRoot, options = {}) {
     for (const name of CONNECTOR_RUNTIME_ENTRYPOINTS) {
       const entry = path.join(pcRoot, 'bin', name);
       requiredFile(`connector runtime entrypoint bin/${name}`, entry);
-      const result = spawnSync(nodeExecutable, [entry], {
+      const zoho = name === 'zoho-business-mcp-server.cjs';
+      const result = spawnSync(nodeExecutable, zoho ? [entry, 'desk'] : [entry], {
         cwd: pcRoot,
         env: {
           ...baseEnv,
           ELECTRON_RUN_AS_NODE: '1',
           ...profile.env,
+          ...(zoho ? { ZOHO_ACCESS_TOKEN: 'packaging-smoke-fixture', ZOHO_REGION: 'us' } : {}),
         },
         input: CONNECTOR_RUNTIME_SMOKE_REQUEST,
         encoding: 'utf8',

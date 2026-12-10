@@ -32,11 +32,14 @@ vi.mock('../../../src/main/model/client', () => ({
 // the auto-title hook in `groupChat.send`.
 
 let tmpDir: string;
+let installDir: string;
 let prevWs: string | undefined;
 const TEST_UID = 'u1';
 
 beforeEach(async () => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-chats-'));
+  installDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-chats-'));
+  tmpDir = path.join(installDir, 'data');
+  fs.mkdirSync(tmpDir);
   prevWs = process.env.ORKAS_WORKSPACE_ROOT;
   process.env.ORKAS_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
@@ -49,13 +52,82 @@ beforeEach(async () => {
 afterEach(async () => {
   await drainMainRuntimeForTest();
   await (await import('../../../src/main/features/conversation-history-client')).closeConversationHistoryWorker();
-  process.env.ORKAS_WORKSPACE_ROOT = prevWs;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (prevWs === undefined) delete process.env.ORKAS_WORKSPACE_ROOT;
+  else process.env.ORKAS_WORKSPACE_ROOT = prevWs;
+  fs.rmSync(installDir, { recursive: true, force: true });
 });
 
 async function loadChats() {
   return import('../../../src/main/features/chats');
 }
+
+describe('chats › createConversation', () => {
+  it('reopens an existing task at its saved workspace path after its title changes', async () => {
+    const chats = await loadChats();
+    const { getWorkspacePath } = await import('../../../src/main/features/user_workspace');
+    const { setWorkspaceDirOnce } = await import('../../../src/main/features/group_chat/state');
+    const { listConversationOutputs } = await import('../../../src/main/features/conversation_outputs');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title: 'Weekly report' });
+    const original = path.join(getWorkspacePath(TEST_UID), 'weekly-report');
+    await setWorkspaceDirOnce(TEST_UID, cid, 'weekly-report');
+    fs.mkdirSync(original, { recursive: true });
+    const report = path.join(original, 'report.txt');
+    fs.writeFileSync(report, 'Original report');
+    await chats.updateConversation(TEST_UID, cid, { title: 'Archived report' });
+
+    const result = await listConversationOutputs(TEST_UID, cid);
+    expect(result.root).toBe(original);
+    expect(result.items.map(item => item.path)).toEqual([report]);
+    expect(fs.readFileSync(report, 'utf8')).toBe('Original report');
+  });
+
+  it.each([
+    ['Chinese', '界'.repeat(48), '界'.repeat(32)],
+    ['a supplementary character at the boundary', 'a'.repeat(31) + '𠀀' + 'b', 'a'.repeat(31)],
+  ])('creates a bounded, readable workspace folder for %s', async (_description, title, titlePrefix) => {
+    const chats = await loadChats();
+    const { getConversationWorkspacePath } = await import('../../../src/main/features/group_chat/conv_workspace');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, {
+      title, conversationId: 'imported-task-' + 'a'.repeat(70),
+    });
+    const directory = await getConversationWorkspacePath(TEST_UID, cid);
+    const basename = path.basename(directory);
+    expect(basename).toMatch(new RegExp('^' + titlePrefix + '~[0-9a-f]{16}$'));
+    expect(basename.length).toBeLessThanOrEqual(49);
+    expect(Buffer.byteLength(basename)).toBeLessThanOrEqual(113);
+    expect(Buffer.from(basename).toString('utf8')).toBe(basename);
+    fs.mkdirSync(directory, { recursive: true });
+    const report = path.join(directory, 'report.txt');
+    fs.writeFileSync(report, 'Completed report');
+    expect(fs.readFileSync(report, 'utf8')).toBe('Completed report');
+  });
+
+  it('completes an interrupted automation conversation with the same identity and refuses to revive it after deletion', async () => {
+    const chats = await loadChats();
+    const { conversationMessageFile } = await import('../../../src/main/util/project-layout');
+    const cid = 'autoCreate123', taskId = 'at_12345678';
+    const opts = { conversationId: cid, originAutoTaskId: taskId, title: 'Automation run' };
+    const msgFile = conversationMessageFile(TEST_UID, cid, null);
+    const fsPromises = (await import('node:fs/promises')).default;
+    const writeFile = fsPromises.writeFile;
+    const failure = vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (...args) => {
+      if (String(args[0]) === msgFile) throw Object.assign(new Error('busy message file'), { code: 'EBUSY' });
+      await writeFile(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(chats.createConversation(TEST_UID, opts)).rejects.toHaveProperty('code', 'EBUSY');
+      expect(await chats.getConversationMetadata(TEST_UID, cid)).toMatchObject({ origin_auto_task_id: taskId });
+    } finally { failure.mockRestore(); syncBuiltinESMExports(); }
+    await expect(chats.createConversation(TEST_UID, opts)).resolves.toMatchObject({ conversation_id: cid });
+    expect(fs.readFileSync(msgFile, 'utf8')).toBe('');
+    await expect(chats.createConversation(TEST_UID, { ...opts, originAutoTaskId: 'at_87654321' })).rejects.toThrow('automation conversation unavailable');
+    await chats.deleteConversation(TEST_UID, cid);
+    await expect(chats.createConversation(TEST_UID, opts)).rejects.toThrow('automation conversation unavailable');
+    expect(await chats.getConversationMetadata(TEST_UID, cid)).toBeNull();
+  });
+
+});
 
 describe('local deletion ownership and explicit restoration', () => {
   it('keeps neighboring task sessions while removing every owned sidecar', async () => {
@@ -764,10 +836,13 @@ describe('chats › setConversationPinned', () => {
   it('unpins a conversation and removes pinned_at from the persisted index', async () => {
     const chats = await loadChats();
     const conv = await chats.createConversation(TEST_UID, { title: 'pin me' });
-    await chats.setConversationPinned(TEST_UID, conv.conversation_id, true);
+    vi.setSystemTime(Date.now() + 60_000);
+    const pinned = await chats.setConversationPinned(TEST_UID, conv.conversation_id, true)
+      .finally(() => vi.useRealTimers());
 
     const unpinned = await chats.setConversationPinned(TEST_UID, conv.conversation_id, false);
     expect(unpinned?.pinned_at).toBeUndefined();
+    expect(Date.parse(unpinned!.pin_state_updated_at!)).toBeGreaterThan(Date.parse(pinned!.pin_state_updated_at!));
 
     const idx = JSON.parse(fs.readFileSync(
       path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json'), 'utf-8'));
@@ -781,6 +856,36 @@ describe('chats › setConversationPinned', () => {
 });
 
 describe('chats › targeted conversation lookup', () => {
+  it('keeps legacy automation bindings in scope and detects a move to an empty project', async () => {
+    const chats = await loadChats();
+    const projects = await import('../../../src/main/features/projects');
+    const first = await projects.createProject(TEST_UID, 'Legacy owner');
+    const second = await projects.createProject(TEST_UID, 'Empty destination');
+    if (!first.ok || !second.ok) throw new Error('project setup failed');
+    const owner = first.project.project_id;
+    const other = second.project.project_id;
+    const global = await chats.createConversation(TEST_UID, { title: 'Legacy project conversation' });
+    const globalIndex = path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json');
+    // Before project indexes, the global index declared the project membership.
+    fs.writeFileSync(globalIndex, JSON.stringify({ items: [{ ...global, project_id: owner }] }));
+    expect(await chats.getBoundAutomationConversation(TEST_UID, global.conversation_id, owner))
+      .toMatchObject({ conversation_id: global.conversation_id, project_id: owner });
+    expect(await chats.getBoundAutomationConversation(TEST_UID, global.conversation_id, null)).toBeNull();
+
+    const indexed = await chats.createConversation(TEST_UID, { projectId: owner });
+    expect(await chats.getBoundAutomationConversation(TEST_UID, indexed.conversation_id, other)).toBeNull();
+  });
+
+  it('does not treat a missing index row as deleted when its recovery metadata remains', async () => {
+    const chats = await loadChats();
+    const bound = await chats.createConversation(TEST_UID, { title: 'Bound history' });
+    const root = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    fs.writeFileSync(path.join(root, '_index.json'), '[]');
+    expect(fs.existsSync(path.join(root, bound.conversation_id, 'meta.json'))).toBe(true);
+    await expect(chats.getBoundAutomationConversation(TEST_UID, bound.conversation_id, null))
+      .rejects.toThrow('Automation conversation missing from index');
+  });
+
   it('uses a validated project/global hint without opening unrelated indexes', async () => {
     const chats = await loadChats();
     const projects = await import('../../../src/main/features/projects');
@@ -1068,19 +1173,18 @@ describe('chats › index repair', () => {
     const globalOld = await chats.createConversation(TEST_UID, { title: 'global old' });
     const collapsedToday = await chats.createConversation(TEST_UID, { title: 'collapsed today', projectId: pid });
     const collapsedOld = await chats.createConversation(TEST_UID, { title: 'collapsed old', projectId: pid });
-    const backdate = (indexFile: string, cid: string) => {
+    const projectIndex = path.join(tmpDir, TEST_UID, 'cloud', 'projects', pid, 'chats', '_index.json');
+    const writeActivity = (indexFile: string, cid: string, updatedAt: string, createdAt?: string) => {
       const rows = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
       const row = rows.find((r: any) => r.conversation_id === cid);
-      row.created_at = '2020-01-01T00:00:00.000Z';
-      row.updated_at = '2020-01-01T00:00:00.000Z';
-      row.participant_summary_updated_at = row.updated_at;
+      if (createdAt) row.created_at = createdAt;
+      row.updated_at = updatedAt;
+      row.participant_summary_updated_at = updatedAt;
       fs.writeFileSync(indexFile, JSON.stringify(rows, null, 2));
     };
-    backdate(path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json'), globalOld.conversation_id);
-    backdate(
-      path.join(tmpDir, TEST_UID, 'cloud', 'projects', pid, 'chats', '_index.json'),
-      collapsedOld.conversation_id,
-    );
+    const old = '2020-01-01T00:00:00.000Z';
+    writeActivity(path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json'), globalOld.conversation_id, old, old);
+    writeActivity(projectIndex, collapsedOld.conversation_id, old, old);
     chats.invalidateConversationCaches(TEST_UID);
     // Late yesterday/today windows approach 48h; a one-hour DST fallback
     // can extend the two local days to 49h.
@@ -1108,6 +1212,12 @@ describe('chats › index repair', () => {
     expect(startup.loaded_project_ids).toEqual([]);
     expect(startup.project_pagination).toEqual({});
     expect(startup.unprojected_pagination).toEqual({ total: 2, next_offset: null });
+
+    writeActivity(projectIndex, collapsedOld.conversation_id, new Date().toISOString());
+    chats.invalidateConversationCaches(TEST_UID);
+    const resumed = await chats.listStartupConversations(TEST_UID, { activeSinceMs });
+    expect(resumed.conversations.map(c => c.conversation_id)).toContain(collapsedOld.conversation_id);
+    expect(resumed.loaded_project_ids).toEqual([]);
   });
 
   it.each([false, true])('loads all old pinned tasks including collapsed projects and later pages (recent cutoff: %s)', async (withCutoff) => {
@@ -1236,6 +1346,17 @@ describe('chats › index repair', () => {
     expect(projectSecond.conversations).toHaveLength(5);
     expect(new Set([...projectFirst.conversations, ...projectSecond.conversations]
       .map((c) => c.conversation_id)).size).toBe(15);
+    const olderActive = projectRows[14];
+    olderActive.updated_at = new Date(now + 1000).toISOString();
+    olderActive.participant_summary_updated_at = olderActive.updated_at;
+    fs.writeFileSync(projectIndex, JSON.stringify(projectRows, null, 2));
+    chats.invalidateConversationCaches(TEST_UID);
+    const liveProject = await chats.listProjectConversationPage(TEST_UID, pid, 0);
+    expect(liveProject.conversations[0].conversation_id).toBe(olderActive.conversation_id);
+    expect(liveProject.conversations.some(c => c.conversation_id === projectRows[13].conversation_id)).toBe(false);
+    const liveSidebar = await chats.listStartupConversations(TEST_UID, { expandedProjectIds: [pid] });
+    expect(liveSidebar.conversations.filter(c => c.project_id === pid).map(c => c.conversation_id).sort())
+      .toEqual(liveProject.conversations.map(c => c.conversation_id).sort());
 
     const unprojectedFirst = await chats.listUnprojectedConversationPage(TEST_UID, 0);
     const unprojectedSecond = await chats.listUnprojectedConversationPage(TEST_UID, 10);
@@ -1935,7 +2056,7 @@ describe('chats › deleteConversation', () => {
     expect(fs.existsSync(own)).toBe(false);
     expect(fs.existsSync(other)).toBe(true);
   });
-  it('removes only the deleted task directory binding and preserves project files and other bindings', async () => {
+  it('removes local configuration for the deleted task and preserves other tasks and accounts', async () => {
     const chats = await loadChats();
     const removed = await chats.createConversation(TEST_UID);
     const retained = await chats.createConversation(TEST_UID);
@@ -1949,9 +2070,19 @@ describe('chats › deleteConversation', () => {
     await state.setCodingProjectDir(TEST_UID, retained.conversation_id, project, { explicit: true });
     await state.setCodingProjectDir('other-account', removed.conversation_id, project, { explicit: true });
     expect(fs.existsSync(paths.localCliDirectoryFile(TEST_UID, removed.conversation_id))).toBe(true);
+    const removedThinking = paths.conversationThinkingFile(TEST_UID, removed.conversation_id);
+    const retainedThinking = paths.conversationThinkingFile(TEST_UID, retained.conversation_id);
+    const otherThinking = paths.conversationThinkingFile('other-account', removed.conversation_id);
+    for (const file of [removedThinking, retainedThinking, otherThinking]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}');
+    }
 
     expect(await chats.deleteConversation(TEST_UID, removed.conversation_id)).toBe(true);
     expect(fs.existsSync(paths.localCliDirectoryFile(TEST_UID, removed.conversation_id))).toBe(false);
+    expect(fs.existsSync(removedThinking)).toBe(false);
+    expect(fs.existsSync(retainedThinking)).toBe(true);
+    expect(fs.existsSync(otherThinking)).toBe(true);
     expect((await state.readState(TEST_UID, retained.conversation_id)).coding_project_dir).toBe(project);
     expect((await state.readState('other-account', removed.conversation_id)).coding_project_dir).toBe(project);
     expect(fs.readFileSync(source, 'utf8')).toBe('user project content');

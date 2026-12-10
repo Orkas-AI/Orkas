@@ -22,6 +22,7 @@ const messages: Record<string, string> = {
   app_save_inspection_required: 'Updating requires the app_id and expected_revision returned by inspection.',
   app_save_binding_unavailable: 'The saved destination cannot be resolved. Restore its source binding or explicitly save a new copy.',
   app_edit_data_migration: 'The update is incompatible with existing data. Use the source task save action to review export and recovery options.',
+  app_invalid_manifest: 'The SDK manifest (orkas-app.json) is invalid. Correct the reported fields and save again. Any existing saved version and its data are retained.',
   app_save_failed: 'The application could not be saved. Its existing saved version is retained.',
 };
 function failure(code: string) {
@@ -78,7 +79,8 @@ export async function saveApplication(scope: AppSaveScope, input: Record<string,
       ? await saved.saveFromArtifact(scope.userId, scope.cid, artifact, mode as 'auto' | 'new' | 'update', undefined, undefined, guard)
       : await saved.saveFromPath(scope.userId, targetPath!, { sourceCid: scope.cid,
         mode: mode as 'auto' | 'new' | 'update', fenceRoots: scope.roots, guard });
-    if (result.ok === false) return failure(result.error);
+    if (result.ok === false) return { ...failure(result.error),
+      ...(result.manifestIssues ? { manifestIssues: result.manifestIssues } : {}) };
     // A completed durable write stays successful even if its task stops afterward.
     return { ok: true as const, status: 'saved' as const, action: target ? 'updated' as const : 'created' as const,
       app: { id: result.id, title: result.title.slice(0, 160) },

@@ -42,7 +42,7 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
         observed.push({ input: structuredClone(input), result });
         return result;
       };
-      const good = { action: 'create', name: 'Recovery project', todos: ['Check the result'] };
+      const good = { action: 'create', archive_current_task: true, name: 'Recovery project', todos: ['Check the result'] };
       const bad = { ...good, target_project: invalidTarget };
       vi.stubGlobal('fetch', vi.fn(async (input, init) => {
         const request = new Request(input, init);
@@ -114,7 +114,8 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       // that optional destination fields are not forced into nullable inputs.
       expect(declared.strict).not.toBe(true);
       expect(declared.parameters.required).toEqual(['action']);
-      expect(declared.parameters.properties.action.description).toMatch(/create:.*file this conversation.*turn ends/i);
+      expect(declared.parameters.properties.action.description).toMatch(/create:.*keep this conversation in place unless archive_current_task is true/i);
+      expect(declared.parameters.properties.archive_current_task).toMatchObject({ type: 'boolean', default: false });
       expect(declared.parameters.properties.target_project).toMatchObject({
         type: 'string',
         description: expect.stringMatching(/required for move_conversation.*add_agents.*omit to use the current project.*omit for all other actions/i),

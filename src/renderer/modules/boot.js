@@ -127,6 +127,7 @@ async function bootApp() {
     ]));
 
     _bootFailureStage = 'restore_view';
+    composerRestoreNewChatDraft(currentUserId);
     _restoreLastView();
     if (typeof _consumePendingTaskNotificationConversation === 'function') {
       _consumePendingTaskNotificationConversation();
@@ -420,7 +421,8 @@ function setView(view, cid, opts = {}) {
   if (typeof _resetSkillsDetailForNavigation === 'function') {
     _resetSkillsDetailForNavigation();
   }
-  if (opts.forceEnter || currentView !== view || (view === 'conversation' && currentCid !== cid)) {
+  const enteringView = opts.forceEnter || currentView !== view;
+  if (enteringView || (view === 'conversation' && currentCid !== cid)) {
     _bootLog.info('view change', { view, cid: cid || undefined });
   }
   if (view !== currentView || cid !== currentCid) _composerNavigationEpoch++;
@@ -499,8 +501,8 @@ function setView(view, cid, opts = {}) {
     } else if (!streamBubbleAlive) {
       loadConversationHistory(cid, opts.historyTarget ? { searchTarget: opts.historyTarget } : undefined);
     } else {
-      if (opts.historyTarget && typeof _revealConversationHistorySearchTarget === 'function') {
-        _revealConversationHistorySearchTarget(cid, opts.historyTarget);
+      if (opts.historyTarget && typeof _navigateMountedConversationHistoryTarget === 'function') {
+        _navigateMountedConversationHistoryTarget(cid, opts.historyTarget);
       }
       // This transcript is already mounted, so it has no history-load
       // completion callback to schedule the secondary turn-navigation index.
@@ -520,7 +522,8 @@ function setView(view, cid, opts = {}) {
     // hide the panel when it has none) — an idle conversation never reaches
     // the runtime-state sync points that would otherwise repaint it, so
     // without this the previous session's board stayed on screen.
-    if (window.TaskBoard) window.TaskBoard.sync(cid);
+    if (opts.queueTaskId && window.TaskBoard?.reveal) window.TaskBoard.reveal(cid, opts.queueTaskId);
+    else if (window.TaskBoard) window.TaskBoard.sync(cid);
     // Attachment chips: bind the "+" button once, redraw chip area for the
     // current cid, and resync with the server in case the previous visit
     // left files on disk without their dataUrl.
@@ -536,7 +539,7 @@ function setView(view, cid, opts = {}) {
     // Reset the new-chat ephemeral recipient back to commander every time
     // the landing page is entered — the user explicitly asked for a clean
     // slate here, so prior in-session picks don't leak forward.
-    if (typeof onEnterNewChatView === 'function') onEnterNewChatView();
+    if (typeof onEnterNewChatView === 'function') onEnterNewChatView(enteringView);
     // Draft attachment chips (commander tab's local `main_chat/` pool): re-paint
     // from the in-memory Map immediately, and re-sync with disk in case a prior
     // session left files on disk without a dataUrl.
@@ -641,15 +644,14 @@ function setView(view, cid, opts = {}) {
     // `cid` arg is repurposed as `pid` for this view (single second-arg
     // slot kept; the function only inspects it for 'conversation' above).
     currentCid = null;
-    const entry = typeof primeProjectDetailShell === 'function' ? primeProjectDetailShell(cid || '') : null;
+    const entry = typeof primeProjectDetailShell === 'function'
+      ? primeProjectDetailShell(cid || '', opts.projectTab) : null;
     _deferSidebarNavWork('project-tab-load', () => {
       if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
       _loadViewFeature('project', 'project', () => {
         if (!_isProjectSelected(cid || '') || entry?.controller.signal.aborted) return;
         entry?.controller.abort();
-        if (typeof loadProjectDetail === 'function') {
-          loadProjectDetail(cid || '', { refreshShared: true, projectTab: entry?.tab });
-        }
+        if (typeof loadProjectDetail === 'function') loadProjectDetail(cid || '', { refreshShared: true, projectTab: entry?.tab ?? opts.projectTab });
       });
     });
   } else {

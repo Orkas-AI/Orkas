@@ -15,11 +15,13 @@ async function openPersonalMemory(page: Page): Promise<void> {
   await openDataSettings(page);
   await page.locator('#memory-entry-card').click();
   await expect(page.locator('#panel-memory')).toHaveClass(/\bactive\b/);
-  await expect(page.locator('#memory-page .memory-section')).toHaveCount(2);
+  // Since 2026-11-26 the page holds one editable store, "about you".
+  await expect(page.locator('#memory-page [data-mem-action="add"]')).toHaveCount(1);
+  await expect(page.locator('#memory-page [data-mem-action="add"][data-mem-target="user"]')).toBeVisible();
 }
 
 test.describe('secondary user surfaces', () => {
-  settingsTest('imports reviewed memory into separate user and shared scopes', async ({ orkas }) => {
+  settingsTest('imports reviewed memory about the user', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
     await openPersonalMemory(page);
@@ -40,25 +42,20 @@ test.describe('secondary user surfaces', () => {
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(0)).not.toHaveClass(/\bis-off\b/);
     await expect(rows.nth(1)).not.toHaveClass(/\bis-off\b/);
-    await rows.nth(0).locator('[data-mem-action="set-target"][data-mem-target="user"]').click();
-    await page.locator('.memory-modal-overlay:visible .memory-import-row').nth(1)
-      .locator('[data-mem-action="set-target"][data-mem-target="shared"]').click();
+    // A line the user unticks is not imported.
+    await rows.nth(1).locator('[data-mem-action="toggle-keep"]').click();
+    await expect(page.locator('.memory-modal-overlay:visible .memory-import-row').nth(1)).toHaveClass(/\bis-off\b/);
     await page.locator('.memory-modal-overlay:visible #memory-review-merge').click();
     await expect(page.locator('.memory-modal-overlay:visible')).toHaveCount(0);
 
     const userSection = page.locator('.memory-section', {
       has: page.locator('[data-mem-action="add"][data-mem-target="user"]'),
     });
-    const sharedSection = page.locator('.memory-section', {
-      has: page.locator('[data-mem-action="add"][data-mem-target="shared"]'),
-    });
     await expect(userSection).toContainText('E2E prefers release notes with a concise summary.');
-    await expect(sharedSection).toContainText('The E2E release checklist is the durable source of truth.');
+    await expect(userSection).not.toContainText('The E2E release checklist is the durable source of truth.');
 
     const userMemory = await orkas.invoke<{ entries: string[] }>('memory.list', { target: 'user' });
-    const sharedMemory = await orkas.invoke<{ entries: string[] }>('memory.list', { target: 'shared' });
-    expect(userMemory.entries).toContain('E2E prefers release notes with a concise summary.');
-    expect(sharedMemory.entries).toContain('The E2E release checklist is the durable source of truth.');
+    expect(userMemory.entries).toEqual(['E2E prefers release notes with a concise summary.']);
   });
 
   settingsTest('creates, edits, persists, exports, and deletes personal memory', async ({ orkas }) => {

@@ -334,6 +334,31 @@ describe('skill-registry › lazy shared Skill prompt policy', () => {
     expect(external[0].package_enabled).toBe(false);
   });
 
+  it('selects the requested package even when packages contain the same skill ID', async () => {
+    writePackage('first-package', ['skills']);
+    writePackage('chosen-package', ['skills']);
+    writeSkill(path.join(pkgsDir(), 'first-package', 'skills'), 'shared-id', 'Same Skill', 'from first package');
+    writeSkill(path.join(pkgsDir(), 'chosen-package', 'skills'), 'shared-id', 'Same Skill', 'from chosen package');
+
+    const { getSystemPromptBlock, listOpenSkillsByTier } = await loadRegistry();
+    const { external } = await listOpenSkillsByTier(TEST_UID);
+    expect(external.map((row) => row.package_name)).toEqual(['first-package', 'chosen-package']);
+    const selection = { id: 'shared-id', source: 'external' as const, package_name: 'chosen-package' };
+    const bindings = new Map();
+    const text = await getSystemPromptBlock({ allowlist: [], forceOpenSkillRefs: [selection], runtimeBindings: bindings });
+    expect(text).toContain('from chosen package');
+    expect(text).not.toContain('from first package');
+    expect(bindings.get('shared-id')?.entry).toBe(path.join(pkgsDir(), 'chosen-package', 'skills', 'shared-id', 'SKILL.md'));
+
+    const registryPath = path.join(pkgsDir(), '_registry.json');
+    const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+    registry.packages[1].enabled = false;
+    fs.writeFileSync(registryPath, JSON.stringify(registry));
+    expect(await getSystemPromptBlock({ allowlist: [], forceOpenSkillRefs: [selection] })).toBe('');
+    expect(await getSystemPromptBlock({ allowlist: [], forceOpenSkillRefs: [{ id: 'shared-id', source: 'external' }] }))
+      .toContain('from first package');
+  });
+
   it('listOpenSkillsByTier returns empty global when the preference is off', async () => {
     writeSkill(path.join(homeDir(), '.claude', 'skills'), 'claude-skill', 'claude-skill', 'global skill');
     const config = await import('../../../src/main/features/config');

@@ -81,14 +81,16 @@ export async function copyLocalFileAtomic(
   source: string,
   target: string,
   expected?: Pick<LocalImportSource, 'bytes' | 'mtimeMs'>,
-): Promise<void> {
+  mode?: number,
+): Promise<fs.Stats | undefined> {
   await fsp.mkdir(path.dirname(target), { recursive: true });
   const temp = path.join(
     path.dirname(target),
     `.orkas-import-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`,
   );
+  let publishedStat: fs.Stats | undefined;
   try {
-    await fsp.copyFile(source, temp);
+    await fsp.copyFile(source, temp, mode);
     if (expected) {
       const [sourceAfter, tempAfter] = await Promise.all([fsp.stat(source), fsp.stat(temp)]);
       if (
@@ -101,6 +103,7 @@ export async function copyLocalFileAtomic(
           code: 'E_IMPORT_SOURCE_CHANGED',
         });
       }
+      publishedStat = tempAfter;
     }
     try {
       // Publish the completed inode without replacing a path that appeared
@@ -116,6 +119,7 @@ export async function copyLocalFileAtomic(
       }
       throw err;
     }
+    return publishedStat;
   } finally {
     await fsp.rm(temp, { force: true }).catch(() => {});
   }
@@ -149,6 +153,71 @@ export function copyLocalEntryExclusiveSync(source: string, target: string, dire
     } catch { /* best-effort rollback of an owned partial copy */ }
     throw error;
   }
+}
+
+function moveLocalEntryExclusiveSync(source: string, target: string, directory: boolean): void {
+  const original = fs.lstatSync(source, { bigint: true });
+  if (directory ? !original.isDirectory() : !original.isFile()) {
+    throw new Error('source is no longer a movable file or directory');
+  }
+  if (directory && process.platform === 'win32') {
+    // Windows rename refuses to replace a directory. Treat an occupied
+    // destination as a collision even when the OS reports access denied.
+    try { fs.renameSync(source, target); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code === 'EPERM' || code === 'EACCES' || code === 'ENOTEMPTY' || code === 'ENOTDIR')
+        && fs.lstatSync(target, { throwIfNoEntry: false })) {
+        throw Object.assign(new Error('target_exists'), { code: 'EEXIST' });
+      }
+      throw error;
+    }
+    return;
+  }
+
+  // A hard link publishes the original inode exclusively without copying
+  // file bytes. POSIX directory rename can replace an empty directory, so
+  // reserve the destination with mkdir before doing that rename.
+  if (directory) fs.mkdirSync(target);
+  else fs.linkSync(source, target);
+  const owned = directory ? fs.lstatSync(target, { bigint: true }) : original;
+  try {
+    const current = fs.lstatSync(source, { bigint: true });
+    const published = fs.lstatSync(target, { bigint: true });
+    if (current.dev !== original.dev || current.ino !== original.ino
+      || published.dev !== owned.dev || published.ino !== owned.ino) {
+      throw new Error('source or destination changed before move');
+    }
+    if (directory) fs.renameSync(source, target);
+    else fs.unlinkSync(source);
+  } catch (error) {
+    try {
+      const current = fs.lstatSync(target, { bigint: true });
+      const remaining = fs.lstatSync(source, { bigint: true });
+      if (current.dev === owned.dev && current.ino === owned.ino
+        && remaining.dev === original.dev && remaining.ino === original.ino) {
+        if (directory) fs.rmdirSync(target);
+        else fs.unlinkSync(target);
+      }
+    } catch { /* Preserve a competing entry or recoverable destination. */ }
+    throw error;
+  }
+}
+
+/** Claim and move to the first available name in one synchronous mutation. */
+export function moveLocalEntryToAvailablePathSync(
+  source: string, candidates: Iterable<string>, directory: boolean,
+): string | undefined {
+  for (const candidate of candidates) {
+    try {
+      if (fs.lstatSync(candidate, { throwIfNoEntry: false })) continue;
+      moveLocalEntryExclusiveSync(source, candidate, directory);
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  return undefined;
 }
 
 export interface LocalEntryRevision {
@@ -283,15 +352,29 @@ export function localEntryRevisionMatches(
 ): boolean {
   if (!revision?.entries.length || revision.entries.length > MAX_REVISION_ENTRIES) return false;
   try {
+    const expected = new Set(revision.entries.map(entry => entry.relative));
+    let remainingChildren = expected.size - 1;
     let buffer: Buffer | undefined;
     return revision.entries.every(({ relative, stamp, digest }) => {
       if (performance.now() > deadline) return false;
       const absolute = path.join(revision.root, relative);
       const stat = fs.lstatSync(absolute, { bigint: true });
       if (revisionStamp(stat) !== stamp) return false;
-      return !verifyContents || stat.isDirectory() || (digest !== undefined && revisionDigestSync(absolute, stat, stamp,
+      if (stat.isDirectory()) {
+        // A new child can leave the directory's stat stamp unchanged.
+        const directory = fs.opendirSync(absolute);
+        try {
+          let child: fs.Dirent | null;
+          while ((child = directory.readSync())) {
+            if (--remainingChildren < 0 || performance.now() > deadline
+              || !expected.has(path.join(relative, child.name))) return false;
+          }
+        } finally { directory.closeSync(); }
+        return true;
+      }
+      return !verifyContents || (digest !== undefined && revisionDigestSync(absolute, stat, stamp,
         buffer ??= Buffer.allocUnsafe(REVISION_READ_BYTES), deadline) === digest);
-    });
+    }) && remainingChildren === 0 && performance.now() <= deadline;
   } catch { return false; }
 }
 

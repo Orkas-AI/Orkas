@@ -41,7 +41,8 @@ app.on('window-all-closed', () => app.quit());
 `;
 
 const renderer = path.resolve(__dirname, '../../src/renderer');
-const assets = new Set(['style.css', ...['logger', 'i18n', 'icons', 'dropdown-placement', 'utils', 'library-transfer'].map(name => `modules/${name}.js`)]);
+const modules = ['logger', 'i18n', 'icons', 'dropdown-placement', 'utils', 'dialogs', 'library-transfer'];
+const assets = new Set(['style.css', ...modules.map(name => `modules/${name}.js`)]);
 const test = base.extend<{ transferPage: Page }>({
   transferPage: async ({}, use, info) => {
     const tables = Object.fromEntries(['en', 'zh'].map(lang => [lang, JSON.parse(readFileSync(path.join(renderer, `locales/${lang}.json`), 'utf8'))]));
@@ -52,7 +53,7 @@ const test = base.extend<{ transferPage: Page }>({
         res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'");
         res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"></head><body>
           <script src="/__boot.js"></script>
-          ${['logger', 'i18n', 'icons', 'dropdown-placement', 'utils', 'library-transfer'].map(name => `<script src="/modules/${name}.js"></script>`).join('')}
+          ${modules.map(name => `<script src="/modules/${name}.js"></script>`).join('')}
           </body></html>`); return;
       }
       if (url.pathname === '/__boot.js') { res.setHeader('content-type', 'text/javascript; charset=utf-8'); res.end('window.__orkasI18nBoot=' + JSON.stringify({ lang: 'en', tables })); return; }
@@ -104,7 +105,11 @@ const test = base.extend<{ transferPage: Page }>({
           },
           log: (record: any) => w.logs.push(record),
         };
-        w.uiToast = (message: string, options: any) => w.toasts.push({ message, options });
+        const renderToast = w.uiToast;
+        w.uiToast = (message: string, options: any) => {
+          w.toasts.push({ message, options });
+          if (w.showToast) return renderToast(message, options);
+        };
         w.begin = (extra = {}) => w.LibraryTransfer.open({ source: { scope: 'global' }, paths: ['note.md'],
           onComplete: (result: any) => { w.receipts.push(result); if (w.failRefresh) throw new Error('PRIVATE_TRANSFER_CONTENT_MARKER'); }, ...extra });
         w.finish = (result = { ok: true, succeeded: 1, failed: 0, results: [{ ok: true, source: 'note.md', destination: 'archive/note.md' }] }) => w.pending.shift().resolve(result);
@@ -151,6 +156,27 @@ test('the in-flight request owns its mode, destination and receipt', async ({ tr
   expect(state.requests).toEqual([{ mode: 'move', source: { scope: 'global' }, paths: ['note.md'], destination: { scope: 'global', dir: 'archive' } }]);
   expect(state.receipts[0]).toMatchObject({ mode: 'move', destination: state.requests[0].destination });
   expect(state.toast.message).toContain('Moved');
+});
+
+test('a long numbered filename stays readable in the success toast at a narrow viewport', async ({ transferPage: page }, info) => {
+  await page.setViewportSize({ width: 500, height: 600 });
+  await open(page);
+  await page.locator('[data-folder-path="archive"]').click();
+  await confirm(page).click();
+  const name = 'QuarterlyFinancialForecast'.repeat(5) + '-2.md';
+  await page.evaluate(name => {
+    const w = window as any;
+    w.showToast = true;
+    w.finish({ ok: true, succeeded: 1, failed: 0, results: [
+      { ok: true, source: 'note.md', destination: 'archive/' + name },
+    ] });
+  }, name);
+  const toast = page.getByRole('status').filter({ hasText: name });
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText('Moved');
+  const bounds = await toast.boundingBox();
+  expect(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 500 && bounds.y + bounds.height <= 600).toBe(true);
+  await toast.screenshot({ path: info.outputPath('numbered-move-narrow-toast.png') });
 });
 
 test('a destination reload cannot reopen the destructive submit while it is pending', async ({ transferPage: page }) => {

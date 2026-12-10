@@ -54,6 +54,7 @@ function renderMessageAttachments(names: string[], cid: string): string {
       .replaceAll('>', '&gt;'),
   });
   vm.runInContext(`
+    ${extractFunction('_renderMessageAttachmentChip')}
     ${extractFunction('_renderMessageAttachmentsHtml')}
     globalThis.renderMessageAttachments = _renderMessageAttachmentsHtml;
   `, context);

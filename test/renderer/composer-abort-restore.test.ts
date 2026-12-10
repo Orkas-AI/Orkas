@@ -148,6 +148,20 @@ const AUTHORED = {
 };
 
 describe('composer restore after a user stop', () => {
+  it('restores the exact edited source instead of an earlier send or its original snapshot', () => {
+    const { context, input } = loadQueueDraft();
+    context.currentCid = 'conv-a';
+    context._rememberSentComposerSnapshot('conv-a', { text: 'Finished first message' });
+    context._rememberComposerStopSource('conv-a', { client_msg_id: 'queued' }, { text: 'Original follow-up' });
+    context._rememberComposerStopSource('conv-a', { message_id: 'followup' }, { text: 'Edited follow-up' });
+    expect(context._restoreSentComposerSnapshot('conv-a', { message_id: 'unknown' })).toBe(false);
+    expect(input.value).toBe('');
+    const stopped = { message_id: 'followup', client_msg_id: 'queued' };
+    expect(context._restoreSentComposerSnapshot('conv-a', stopped)).toBe(true);
+    expect(input.value).toBe('Edited follow-up');
+    expect(context._restoreSentComposerSnapshot('conv-a', stopped)).toBe(false);
+  });
+
   it('hands the authored message back with its chips', () => {
     const { context, input, stored, attachmentsByCid, recipientsByCid, quotesByCid } = loadQueueDraft();
     context.currentCid = 'conv-a';
@@ -256,9 +270,12 @@ describe('composer restore after a user stop', () => {
 });
 
 describe('stop and settlement wiring', () => {
-  function runAbort(options: Record<string, unknown>, tracked = true) {
+  const source = { message_id: 'stopped-message', client_msg_id: 'original-submission' };
+  function runAbort(options: Record<string, unknown>, tracked = true, response = { ok: true, stopped_sources: [source] }) {
     const restore = vi.fn();
+    const owner = { settled: false };
     const context: any = {
+      _taskSurfaceAbortRefreshOwners: new Map([['conv-a', owner]]),
       Map,
       Set,
       Promise,
@@ -273,10 +290,10 @@ describe('stop and settlement wiring', () => {
       _stopRuntimeActorRecovery: vi.fn(),
       _stopGroupEventObserver: vi.fn(),
       setGroupConversationBusy: vi.fn(),
-      apiFetch: vi.fn(async () => ({})),
+      apiFetch: vi.fn(async () => ({ json: async () => response })),
       _cancelChatSendPreflight: vi.fn(),
       _refreshTaskSurfacesAfterAbort: vi.fn(),
-      _beginTaskSurfaceAbortRefresh: vi.fn(() => ({ settled: false })),
+      _beginTaskSurfaceAbortRefresh: vi.fn(() => owner),
       _updateConvSidebarBadge: vi.fn(),
       _updateConvSendUI: vi.fn(),
       _streamingMarkAborted: vi.fn(),
@@ -289,16 +306,28 @@ describe('stop and settlement wiring', () => {
       ${extractFunction('_settleConversationPlaceholdersOnAbort')}
       ${extractFunction('abortConvStream')}
     `, context, { filename: 'abort.js' });
-    context.abortConvStream('conv-a', options);
-    return { restore, context };
+    const stopped = context.abortConvStream('conv-a', options);
+    return { restore, context, stopped };
   }
 
-  it('restores only when the user pressed stop', () => {
-    expect(runAbort({ userInitiated: true }).restore).toHaveBeenCalledWith('conv-a');
+  it('restores only the source confirmed by a user stop receipt', async () => {
+    const manual = runAbort({ userInitiated: true });
+    expect(manual.restore).not.toHaveBeenCalled();
+    await manual.stopped;
+    expect(manual.restore).toHaveBeenCalledExactlyOnceWith('conv-a', source);
     // Conversation delete and missing-conversation recovery also abort; neither
     // is an edit intent, so the composer must be left alone.
     expect(runAbort({}).restore).not.toHaveBeenCalled();
   });
+
+  it.each([[], [source, { message_id: 'another-message', client_msg_id: 'another-submission' }]])(
+    'keeps the composer intact when a single interrupted source is unavailable (sources=%j)',
+    async (...sources) => {
+      const manual = runAbort({ userInitiated: true }, true, { ok: true, stopped_sources: sources });
+      await manual.stopped;
+      expect(manual.restore).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([true, false])('leaves the stream and question state to the task lifecycle on a user stop (tracked=%s)', tracked => {
     const { context } = runAbort({ userInitiated: true }, tracked);
@@ -360,7 +389,7 @@ describe('stop and settlement wiring', () => {
 
 
 function loadAbortTaskSurfaceLifecycle() {
-  const abortReplies: Array<() => void> = [];
+  const abortReplies: Array<(source?: { message_id: string }) => void> = [];
   const owners = new Map();
   const resync = vi.fn();
   const streams: Array<{ read: ReturnType<typeof vi.fn>; event: (event: unknown) => void; finish: () => void }> = [];
@@ -394,7 +423,10 @@ function loadAbortTaskSurfaceLifecycle() {
     _restoreSentComposerSnapshot: vi.fn(), _updateConvSidebarBadge: vi.fn(),
     _updateConvSendUI: vi.fn(), stopPolling: vi.fn(),
     document: { getElementById: () => null },
-    uiConfirm: vi.fn(async () => true), uiAlert: vi.fn(async () => {}),
+    currentUserId: 'local-fixture',
+    conversations: [{ conversation_id: 'project-task', project_id: 'project-owner', title: 'Project task' }],
+    getCachedProject: () => ({ name: 'Local project' }),
+    uiConfirmDanger: vi.fn(async () => true), uiAlert: vi.fn(async () => {}),
     t: (key: string) => key, _projectIdForConversation: () => 'project-owner',
     _removeConversationFromSidebar: vi.fn(), _logConversationManageResult: vi.fn(),
     _convLog: { warn: vi.fn() }, setView: vi.fn(),
@@ -405,7 +437,7 @@ function loadAbortTaskSurfaceLifecycle() {
     '_pendingFloorResetByCid', '_latestInFlight', '_latestActiveTurns',
     '_liveDisplayWatermarks', '_conversationInfoFileRefreshTimers',
     '_quotesByCid', '_groupMembersCache', '_settledConvTurns',
-    '_chatAttachmentRevisions', 'pollMsgCounts',
+    '_chatAttachmentRevisions', 'pollMsgCounts', '_unconfirmedQueuedComposerSends', '_queuedComposerRecipientChoices',
   ]) context[key] = new Map();
   context._offViewLiveDisplayDirty = new Set();
   context._failedConvs = new Set();
@@ -433,7 +465,7 @@ function loadAbortTaskSurfaceLifecycle() {
       return Promise.resolve({ ok: true, body: { getReader: () => ({ read }) } });
     }
     if (url.endsWith('/abort')) return new Promise(resolve => {
-      abortReplies.push(() => resolve({ ok: true }));
+      abortReplies.push(source => resolve({ ok: true, json: async () => ({ ok: true, stopped_sources: source ? [source] : [] }) }));
     });
     return Promise.resolve({
       ok: context.deletionSucceeds,
@@ -446,6 +478,7 @@ function loadAbortTaskSurfaceLifecycle() {
     extractFunction('_forgetConversationRuntime'),
     extractFunction('_beginTaskSurfaceAbortRefresh'),
     extractFunction('_refreshTaskSurfacesAfterAbort'),
+    extractFunction('_queuedComposerSendKey'),
     extractFunction('_forgetCidRecipient'),
     extractFunction('_settleConversationPlaceholdersOnAbort'),
     extractFunction('_taskBoardEventBypassesViewGuard'),
@@ -458,6 +491,7 @@ function loadAbortTaskSurfaceLifecycle() {
     extractFunction('_makeStreamPaintYield'),
     extractFunction('_observeConversationRunFromPlanAction'),
     extractFunction('abortConvStream'),
+    'async ' + extractFunction('_conversationConfirmationDetails'),
     'async ' + extractFunction('_deleteConversationWithConfirm'),
   ].join('\n'), context);
   context._forgetConvLocal = vi.fn((cid: string) => context._forgetCidRecipient(cid));
@@ -548,7 +582,8 @@ describe('abort task-surface refresh lifetime', () => {
     const { context, resync, owners, abortReplies } = loadAbortTaskSurfaceLifecycle();
     context.abortConvStream('project-task', { userInitiated: true });
     expect(resync).toHaveBeenCalledExactlyOnceWith('project-task');
-    abortReplies[0]();
+    const source = { message_id: 'project-source' };
+    abortReplies[0](source);
     await vi.advanceTimersByTimeAsync(0);
     expect(resync).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1499);
@@ -556,7 +591,7 @@ describe('abort task-surface refresh lifetime', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(resync).toHaveBeenCalledTimes(3);
     expect(owners.size).toBe(0);
-    expect(context._restoreSentComposerSnapshot).toHaveBeenCalledExactlyOnceWith('project-task');
+    expect(context._restoreSentComposerSnapshot).toHaveBeenCalledExactlyOnceWith('project-task', source);
   });
 
   it('preserves failed-delete recovery and cancels delayed work only after successful retry', async () => {
@@ -584,14 +619,15 @@ describe('abort task-surface refresh lifetime', () => {
 
   it('keeps other conversations alive and rejects a late old abort after the same cid is restored', async () => {
     const { context, owners, resync, abortReplies } = loadAbortTaskSurfaceLifecycle();
-    context.abortConvStream('project-task');
+    context.abortConvStream('project-task', { userInitiated: true });
     context.abortConvStream('other-task');
     context._forgetCidRecipient('project-task');
     context.abortConvStream('project-task');
     const restoredOwner = owners.get('project-task');
     const beforeOldReply = resync.mock.calls.length;
-    abortReplies[0]();
+    abortReplies[0]({ message_id: 'old-project-source' });
     await vi.advanceTimersByTimeAsync(0);
+    expect(context._restoreSentComposerSnapshot).not.toHaveBeenCalled();
     expect(resync).toHaveBeenCalledTimes(beforeOldReply);
     expect(owners.get('project-task')).toBe(restoredOwner);
     abortReplies[1]();

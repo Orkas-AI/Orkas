@@ -10,7 +10,11 @@ describe('public connector boundary', () => {
   it('keeps public OAuth modes and confines credit metering to Composio', () => {
     for (const entry of CONNECTOR_CATALOG) {
       expect(['server_bridge', 'mcp_dcr', 'composio', 'local_cli', 'local_api']).toContain(entry.auth_mode);
-      expect(entry.icon_svg).toMatch(/^<svg\b/);
+      if (entry.id === 'openseo') {
+        expect(entry.icon_asset).toBe('openseo');
+      } else {
+        expect(entry.icon_svg, entry.id).toMatch(/^<svg\b/);
+      }
       if (entry.auth_mode === 'composio') {
         expect(entry).toMatchObject({
           requires_credits: true,
@@ -20,7 +24,15 @@ describe('public connector boundary', () => {
         expect(entry.oauth).toBeUndefined();
         continue;
       }
-      if (entry.auth_mode === 'mcp_dcr') {
+      if (entry.auth_mode === 'mcp_dcr' && entry.id === 'square-oauth') {
+        expect(entry.oauth_resource_url).toBe('https://mcp.squareup.com/mcp');
+        expect(entry.transport_template).toMatchObject({
+          kind: 'stdio', command: '${ORKAS_NODE}',
+          args: ['${ORKAS_PC_DIR}/bin/direct-commerce-mcp-server.cjs'],
+          oauth_env_key: 'ORKAS_SQUARE_MCP_ACCESS_TOKEN',
+          proxy_target_url: entry.oauth_resource_url,
+        });
+      } else if (entry.auth_mode === 'mcp_dcr') {
         expect(entry.transport_template?.kind).toBe('streamable-http');
         expect(entry.transport_template && 'url' in entry.transport_template
           ? entry.transport_template.url

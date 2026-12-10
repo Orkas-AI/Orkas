@@ -18,11 +18,15 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
   let original: unknown;
   let readFailureCaptured = false;
   let responseFacts: Error | undefined;
+  let contextRejectionMessage: string | undefined;
   let rejectedInput: ResponsesRejectedInput | undefined;
   let owner: object;
   return {
     get rejectedInputIndex(): number | undefined { return rejectedInput?.index; },
     get rejectedInput(): ResponsesRejectedInput | undefined { return rejectedInput; },
+    contextRejectionMessage(cause: Error | undefined): string | undefined {
+      return cause === responseFacts ? contextRejectionMessage : undefined;
+    },
     rethrow(error: unknown): never {
       original = error;
       throw error;
@@ -33,13 +37,20 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
         original = undefined;
         readFailureCaptured = false;
         responseFacts = undefined;
+        contextRejectionMessage = undefined;
         rejectedInput = undefined;
         try {
           const response = await next(input, init);
+          if (owner !== requestOwner) return response;
           if (response.status >= 400) {
             responseFacts = Object.assign(new Error('Provider HTTP error'), { status: response.status, retryAfterMs: providerRetryAfterMs({ headers: response.headers }), providerRequestRejected: true });
-            const detail = await readErrorBody(response, init?.signal, input => { rejectedInput = input; });
-            if (detail) Object.assign(responseFacts, { error: detail });
+            const detail = await readErrorBody(response, init?.signal, input => {
+              if (owner === requestOwner) rejectedInput = input;
+            });
+            if (detail && owner === requestOwner) {
+              Object.assign(responseFacts, { error: detail.facts });
+              if (response.status === 400 || response.status === 413) contextRejectionMessage = detail.message;
+            }
           } else if (streamProtocol && response.body && (streamProtocol === 'openai-codex-responses'
             || response.headers.get('content-type')?.toLowerCase().includes('text/event-stream'))) {
             const retainReadFailure = (error: unknown) => {
@@ -67,7 +78,7 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
           }
           return response;
         } catch (error) {
-          original = error;
+          if (owner === requestOwner) original = error;
           throw error;
         }
       };
@@ -91,7 +102,7 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
 }
 
 /** Bounded inspection of rejected HTTP JSON. */
-async function readErrorBody(response: Response, signal?: AbortSignal | null, observeInput?: (input: ResponsesRejectedInput) => void): Promise<object | undefined> {
+async function readErrorBody(response: Response, signal?: AbortSignal | null, observeInput?: (input: ResponsesRejectedInput) => void): Promise<{ facts: object; message?: string } | undefined> {
   const limit = 16 * 1024;
   if (signal?.aborted || !response.headers.get('content-type')?.toLowerCase().includes('application/json')
     || Number(response.headers.get('content-length')) > limit) return;
@@ -118,9 +129,8 @@ async function readErrorBody(response: Response, signal?: AbortSignal | null, ob
       chunks.push(part.value);
     }
     const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    // Only structured fields leave this function; error prose cannot become a
-    // nested serialized envelope and cannot override the actual HTTP status.
-    const error = body && typeof body === 'object' ? (body as { error?: unknown }).error : undefined;
+    const envelope = body && typeof body === 'object' ? body as Record<string, unknown> : undefined;
+    const error = envelope?.error;
     const param = error && typeof error === 'object' ? (error as { param?: unknown }).param : undefined;
     const rejected = responsesRejectedInput(param);
     if (rejected) observeInput?.(rejected);
@@ -128,7 +138,10 @@ async function readErrorBody(response: Response, signal?: AbortSignal | null, ob
     if (rejectionHasOutput(body)) codes.push('PROVIDER_OUTPUT_UNCERTAIN');
     let detail: object = { retryAfterMs: providerRetryAfterMs(body) };
     for (const code of codes.reverse()) detail = { code, cause: detail };
-    return detail;
+    // Keep the explicit message separate from codes, telemetry, and SDK-formatted text.
+    const message = error && typeof error === 'object'
+      ? (error as { message?: unknown }).message : envelope?.message;
+    return { facts: detail, message: typeof message === 'string' ? message : undefined };
   } catch { return; }
   finally {
     clearTimeout(timer);

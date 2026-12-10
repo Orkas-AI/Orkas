@@ -1,8 +1,15 @@
 # Content series and response copy
 
-Use only the requested extension. Both use the working brief, evidence policy
-and editing pipeline in the entrypoint; neither starts a separate fact-checking
-or writing process.
+Use the relevant guidance with the working brief, evidence policy, and editing
+pipeline in the entrypoint.
+
+## Content series
+
+Give each standalone piece a distinct reader question, takeaway, or purpose.
+Use `draft` for finished pieces and develop each angle in the body. Reuse shared
+facts where relevant while preserving their scope and certainty. For versions of
+the same piece, such as translations, rewrites, or channel adaptations, preserve
+the core message as requested.
 
 ## Content calendar
 
@@ -12,9 +19,7 @@ nonblocking choices explicitly; do not invent a campaign event or approved claim
 
 Balance recurring pillars, platform rhythm, key dates and flexible slots against
 actual capacity. Give each slot a specific topic, hook or reader question,
-format, desired reader action, evidence needs and media requirements. Avoid
-repeating one idea under slightly different titles. Reuse supplied facts across
-a series without making them broader or more certain in later posts.
+format, desired reader action, evidence needs and media requirements.
 
 Deliver the calendar, usually as:
 
@@ -23,9 +28,8 @@ Deliver the calendar, usually as:
 
 Include cadence, pillar mix and material assumptions when they explain the plan;
 note flexible slots and production/review risks only when relevant. If the user
-requests finished posts as well as placement, deliver every requested draft:
-a table of topics is not a substitute. Apply the normal drafting and format
-rules to each post rather than returning only hooks or outlines.
+requests finished pieces as well as placement, deliver every requested draft:
+a table of topics is not a substitute.
 
 Calendar authoring does not authorize scheduling, reminders or publishing.
 

@@ -712,7 +712,7 @@ function renderAgentsGrid(agents) {
 
   const useTitle = escapeHtml(t('agents.use_tooltip'));
   const useLabel = escapeHtml(t('agents.use'));
-  const moreTitle = escapeHtml(t('agents.more_actions'));
+  const moreTitle = escapeHtml(t('common.more'));
   const lang = getLang();
   const customChipLabel = t('agents.custom_group');
   const marketplaceGroupLabel = (() => {
@@ -797,7 +797,7 @@ function renderAgentsGrid(agents) {
     const deliveryCount = _agentDeliveryCount(a);
     const descClass = desc ? 'agent-card-desc' : 'agent-card-desc is-empty';
     const descText = desc || t('agents.placeholder_unset');
-    const moreBtn = (isMock || isCommander) ? '' : `<button type="button" class="agent-card-more" data-agent-more title="${moreTitle}" aria-label="${moreTitle}">⋯</button>`;
+    const moreBtn = (isMock || isCommander) ? '' : `<button data-action-tooltip type="button" class="agent-card-more" data-agent-more aria-label="${moreTitle}">⋯</button>`;
     const avatarHtml = renderAvatarHtml(a.icon, a.color, { size: 32, seed: a.agent_id, extraClass: 'agent-card-avatar' });
     // CLI brand chip on the bottom row, shared with the play button.
     const cliChip = (a.runtime && a.runtime.kind === 'cli')
@@ -1401,17 +1401,16 @@ function _agentDetailListIconHtml(kind) {
   return '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2.5" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 }
 
-function _agentMemoryListItemHtml(text, editable) {
+// The per-Agent memory is read-only to the model since the 2026-11-26 memory
+// redesign; the user may still remove an entry, but no longer adds or edits.
+function _agentMemoryListItemHtml(text, removable) {
   if (!text) return '';
   const removeTitle = _agentLabel('agents.memory_remove', '删除记忆', 'Remove memory', 'メモリを削除');
-  const editTitle = _agentLabel('agents.memory_edit', '修改记忆', 'Edit memory', 'メモリを編集');
   return `
     <div class="agents-detail-list-item">
       <span class="agents-detail-list-icon is-memory" aria-hidden="true">${_agentDetailListIconHtml('memory')}</span>
-      ${editable
-        ? `<button type="button" class="agents-detail-list-text is-action" data-agent-memory-edit="${escapeHtml(text)}" title="${escapeHtml(editTitle)}">${escapeHtml(text)}</button>`
-        : `<span class="agents-detail-list-text">${escapeHtml(text)}</span>`}
-      ${editable ? `<button type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(text)}" title="${escapeHtml(removeTitle)}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
+      <span class="agents-detail-list-text">${escapeHtml(text)}</span>
+      ${removable ? `<button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(text)}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
     </div>
   `;
 }
@@ -1425,7 +1424,7 @@ function _agentEditableListItemHtml(text, index, key) {
     <div class="agents-detail-list-item">
       <span class="agents-detail-list-icon is-${escapeHtml(iconKind)}" aria-hidden="true">${_agentDetailListIconHtml(iconKind)}</span>
       <button type="button" class="agents-detail-list-text is-action" data-agent-list-edit="${escapeHtml(key)}" data-agent-list-index="${index}" title="${escapeHtml(editTitle)}">${escapeHtml(text)}</button>
-      <button type="button" class="agents-memory-chip-remove" data-agent-list-remove="${escapeHtml(key)}" data-agent-list-index="${index}" title="${escapeHtml(removeTitle)}" aria-label="${escapeHtml(removeTitle)}">×</button>
+      <button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-list-remove="${escapeHtml(key)}" data-agent-list-index="${index}" aria-label="${escapeHtml(removeTitle)}">×</button>
     </div>
   `;
 }
@@ -1654,17 +1653,7 @@ function _renderAgentDetailMemory(agent, editing = false) {
     .filter(Boolean)
     .slice(0, 20);
   const canEditMemory = !!editing && _canEditAgentMemory(agent);
-  section.style.display = (memoryTags.length || canEditMemory) ? '' : 'none';
-  section.querySelector('[data-agent-memory-add]')?.remove();
-  const title = section.querySelector('.agents-detail-label');
-  if (title && canEditMemory) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'agents-memory-add';
-    btn.dataset.agentMemoryAdd = '';
-    btn.textContent = _agentLabel('agents.memory_add', '添加', 'Add', '追加');
-    title.appendChild(btn);
-  }
+  section.style.display = memoryTags.length ? '' : 'none';
   host.innerHTML = memoryTags.map((tag) => _agentMemoryListItemHtml(tag, canEditMemory)).join('');
   if (canEditMemory) _wireAgentMemoryControls(section, agent);
 }
@@ -1675,20 +1664,6 @@ function _agentMemoryFailureText(res, fallback) {
   const error = String((res && res.error) || '');
   if (/^memory full/i.test(error)) return t('memory.error_full');
   return fallback;
-}
-
-async function _agentMemoryAdd(agent, text) {
-  if (_isCommanderAgent(agent)) {
-    return window.orkas.invoke('memory.add', { target: 'agent', agentId: _COMMANDER_AGENT_ID, content: text });
-  }
-  return window.orkas.invoke('agents.memory.add', { agent_id: agent.agent_id, content: text });
-}
-
-async function _agentMemoryUpdate(agent, oldText, text) {
-  if (_isCommanderAgent(agent)) {
-    return window.orkas.invoke('memory.replace', { target: 'agent', agentId: _COMMANDER_AGENT_ID, oldText, content: text });
-  }
-  return window.orkas.invoke('agents.memory.update', { agent_id: agent.agent_id, old_text: oldText, content: text });
 }
 
 async function _agentMemoryRemove(agent, text) {
@@ -1720,32 +1695,6 @@ async function _applyAgentMemoryChange(agent, write) {
 }
 
 function _wireAgentMemoryControls(host, agent) {
-  host.querySelectorAll('[data-agent-memory-add]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      const label = _agentLabel('agents.memory_add_prompt', '请输入要添加的记忆', 'Enter memory to add', '追加するメモリを入力');
-      const content = typeof uiPrompt === 'function'
-        ? await uiPrompt(label, '')
-        : window.prompt(label, '');
-      const text = (content || '').trim();
-      if (!text) return;
-      await _applyAgentMemoryChange(agent, () => _agentMemoryAdd(agent, text));
-    });
-  });
-  host.querySelectorAll('[data-agent-memory-edit]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      const oldText = btn.getAttribute('data-agent-memory-edit') || '';
-      if (!oldText) return;
-      const label = _agentLabel('agents.memory_edit_prompt', '修改记忆', 'Edit memory', 'メモリを編集');
-      const content = typeof uiPrompt === 'function'
-        ? await uiPrompt(label, oldText)
-        : window.prompt(label, oldText);
-      const text = (content || '').trim();
-      if (!text || text === oldText) return;
-      await _applyAgentMemoryChange(agent, () => _agentMemoryUpdate(agent, oldText, text));
-    });
-  });
   host.querySelectorAll('[data-agent-memory-remove]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.preventDefault();
@@ -2404,13 +2353,12 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
     permissionOptions.unshift({ value: '', label: t('agents.cli_permission_inherit') });
   }
   if (currentPermission && !permissionOptions.some(option => option.value === currentPermission)) {
-    permissionOptions.push({ value: currentPermission, label: currentPermission });
+    // Preserve the ability to clear a historical override without presenting
+    // an unsupported policy as an effective permission level.
+    permissionOptions.push({ value: currentPermission, label: t('agents.cli_permission_unsupported_saved') });
   }
-  if (info.can_select_permission === false && !currentPermission) {
-    permissionOptions.length = 0;
-    permissionOptions.push({ value: '', label: t('agents.cli_permission_managed') });
-  }
-  const hidePermissionControl = String(info.fixed_permission_policy || '') === 'full_access';
+  const hidePermissionControl = !!info.fixed_permission_policy
+    || (info.can_select_permission === false && !currentPermission);
   const statusNote = info.status === 'ready'
     ? ''
     : `<div class="agents-detail-cli-note is-warning">${escapeHtml(
@@ -2614,7 +2562,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         }
       },
     });
-    disableSelect(permissionMount, !canEdit || (info.can_select_permission === false && !currentPermission));
+    disableSelect(permissionMount, !canEdit);
   }
 
 }
@@ -3744,6 +3692,9 @@ let _agentPickerTab = 'agents';
 let _agentPickerOpenSeq = 0;
 let _agentPickerLoadedTabs = new Set();
 const _agentPickerTabLoads = new Map();
+const _pickerExpandedSkillPackages = new Set();
+const _pickerSkillPackageLimits = new Map();
+const _PICKER_SKILL_PACKAGE_PAGE_SIZE = 12;
 let _pickerProjectContextLoading = false;
 let _pickerProjectContextSeq = 0;
 const _AGENT_PICKER_TAB_ORDER = ['agents', 'skills', 'connectors', 'library'];
@@ -3773,7 +3724,7 @@ function _agentPickerAllowsCliEntry(anchorId) {
 function _agentPickerVisibleTabs(anchorId) {
   // Skills and connectors use the same visible picker surface for commander
   // and agent recipients; runtime capability gates live in the main process.
-  return _AGENT_PICKER_TAB_ORDER.filter((tab) => tab !== 'library' || _agentPickerAllowsLibrary(anchorId));
+  return _AGENT_PICKER_TAB_ORDER.filter(tab => tab !== 'library' || _agentPickerAllowsLibrary(anchorId));
 }
 
 function _agentPickerSearchPlaceholder() {
@@ -3783,20 +3734,20 @@ function _agentPickerSearchPlaceholder() {
   return t('agent_picker.search_placeholder');
 }
 
-function _updateAgentPickerChrome() {
+function _updateAgentPickerChrome(visibleTabs) {
   const picker = document.getElementById('agent-picker');
   if (!picker) return;
-  const visibleTabs = new Set(_agentPickerVisibleTabs(picker.dataset.anchorId || ''));
+  visibleTabs ||= _agentPickerVisibleTabs(picker.dataset.anchorId || '');
   picker.querySelectorAll('[data-agent-picker-tab]').forEach((btn) => {
     const tab = btn.dataset.agentPickerTab || 'agents';
-    const visible = visibleTabs.has(tab);
-    btn.style.display = visible ? '' : 'none';
+    const visible = visibleTabs.includes(tab);
+    btn.hidden = !visible;
     const active = visible && tab === _agentPickerTab;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.tabIndex = active ? 0 : -1;
+    if (active) document.getElementById('agent-picker-list')?.setAttribute('aria-labelledby', btn.id);
   });
-  const tabsEl = picker.querySelector('.skill-picker-tabs');
-  if (tabsEl) tabsEl.style.gridTemplateColumns = `repeat(${Math.max(1, visibleTabs.size)}, minmax(0, 1fr))`;
   const search = document.getElementById('agent-picker-search');
   if (search) search.placeholder = _agentPickerSearchPlaceholder();
   // Picking an agent and connecting a new CLI are different jobs, so the entry
@@ -3815,9 +3766,12 @@ function _setAgentPickerTab(tab, opts = {}) {
   const normalized = _normalizeAgentPickerTab(tab);
   _agentPickerTab = visibleTabs.includes(normalized) ? normalized : 'agents';
   const search = document.getElementById('agent-picker-search');
-  if (search && !opts.keepSearch) search.value = '';
-  _updateAgentPickerChrome();
+  if (search && !opts.keepSearch) {
+    search.value = '';
+    _pickerSkillPackageLimits.clear();
+  }
   _renderAgentPickerList(search ? search.value : '');
+  picker?.querySelector('[role="tab"][aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   _ensureAgentPickerTabData(_agentPickerTab, _agentPickerOpenSeq);
   if (opts.focusSearch !== false) setTimeout(() => search?.focus(), 0);
 }
@@ -3878,13 +3832,13 @@ function _ensureAgentPickerTabData(tab, openSeq) {
   return run;
 }
 
-function _moveAgentPickerTab(delta) {
+function _moveAgentPickerTab(delta, opts) {
   const picker = document.getElementById('agent-picker');
   const tabs = _agentPickerVisibleTabs(picker?.dataset.anchorId || '');
   const cur = tabs.indexOf(_agentPickerTab);
   const idx = cur >= 0 ? cur : 0;
   const next = (idx + delta + tabs.length) % tabs.length;
-  _setAgentPickerTab(tabs[next]);
+  _setAgentPickerTab(tabs[next], opts);
 }
 
 function _agentPickerProjectExists(projectId) {
@@ -3983,6 +3937,8 @@ async function _openAgentPicker(anchorBtn, entryPoint = 'unknown') {
   _setAgentPickerAnchorOpen(anchorBtn, true);
   const openSeq = ++_agentPickerOpenSeq;
   _agentPickerLoadedTabs = new Set();
+  _pickerExpandedSkillPackages.clear();
+  _pickerSkillPackageLimits.clear();
   // Reset project scope synchronously before painting. For project-bound
   // composers this flips the list to a loading shell immediately, so stale
   // unrestricted rows from the previous picker session are never clickable
@@ -4046,10 +4002,11 @@ function _renderAgentPickerListRows(filterText) {
   const picker = document.getElementById('agent-picker');
   if (!listEl) return;
   const anchorId = picker?.dataset.anchorId || '';
-  if (!_agentPickerVisibleTabs(anchorId).includes(_agentPickerTab)) {
+  const visibleTabs = _agentPickerVisibleTabs(anchorId);
+  if (!visibleTabs.includes(_agentPickerTab)) {
     _agentPickerTab = 'agents';
   }
-  _updateAgentPickerChrome();
+  _updateAgentPickerChrome(visibleTabs);
   _refreshAgentPickerSelection();
   if (_agentPickerTab === 'skills') {
     if (typeof loadSkills !== 'function') {
@@ -4165,9 +4122,57 @@ function _pickerMatchScore(q, name) {
   return 3;
 }
 
+function _renderPickerSkillItem(skill, desc, packageName = '') {
+  const name = skill.name || skill.id;
+  const attrs = `data-kind="skill" data-id="${escapeHtml(skill.id)}" data-name="${escapeHtml(name)}"`;
+  const label = `<span class="skill-picker-item-name">${escapeHtml(name)}</span>`;
+  const detail = desc ? `<span class="skill-picker-item-desc">${escapeHtml(desc)}</span>` : '';
+  if (packageName) {
+    return `<button type="button" class="skill-picker-item is-package-skill" ${attrs} data-skill-package="${escapeHtml(packageName)}" title="${escapeHtml(name)}">${label}${detail}</button>`;
+  }
+  return `<div class="skill-picker-item" ${attrs}>${label}${detail}</div>`;
+}
+
+function _renderPickerSkillPackages(openRows, query, lang) {
+  const packages = new Map((typeof _packagesCache !== 'undefined' ? (_packagesCache || []) : [])
+    .map((pkg) => [pkg.name, pkg.display_name || pkg.name]));
+  const grouped = new Map();
+  for (const skill of openRows) {
+    const packageName = skill.package_name;
+    if (skill.source !== 'external' || !packageName || skill.package_enabled === false) continue;
+    const displayName = packages.get(packageName) || packageName;
+    if (query && !_matchPickerItem(query, displayName, '', packageName)
+        && !_matchPickerItem(query, skill.name, skill.description, skill.id)) continue;
+    if (!grouped.has(packageName)) grouped.set(packageName, { displayName, skills: [] });
+    grouped.get(packageName).skills.push(skill);
+  }
+  return [...grouped.entries()].sort(([, a], [, b]) => a.displayName.localeCompare(b.displayName, lang))
+    .map(([packageName, { displayName, skills }]) => {
+      const name = escapeHtml(displayName);
+      const packageAttr = `data-skill-package="${escapeHtml(packageName)}"`;
+      const expanded = !!query || skills.length === 1 || _pickerExpandedSkillPackages.has(packageName);
+      const count = escapeHtml(t('settings.packages.skills_count', { count: skills.length }));
+      const header = query || skills.length === 1
+        ? `<div class="skill-picker-group-label is-package-label" title="${name}">${name}</div>`
+        : `<button type="button" class="skill-picker-item is-package-toggle" data-kind="skill-package-toggle" data-id="${escapeHtml(packageName)}" ${packageAttr} aria-expanded="${expanded}" title="${name}">
+            ${window.uiIconHtml(expanded ? 'chevron-down' : 'chevron-right', 'skill-picker-package-chevron')}
+            <span class="skill-picker-item-meta"><span class="skill-picker-item-name">${name}</span><span class="skill-picker-item-time">${count}</span></span>
+          </button>`;
+      if (!expanded) return header;
+      const limit = _pickerSkillPackageLimits.get(packageName) || _PICKER_SKILL_PACKAGE_PAGE_SIZE;
+      skills.sort((a, b) => _pickerMatchScore(query, a.name || a.id) - _pickerMatchScore(query, b.name || b.id)
+        || (a.name || a.id).localeCompare(b.name || b.id, lang));
+      const visible = skills.slice(0, limit).map((skill) => _renderPickerSkillItem(skill, (skill.description || '').trim(), packageName));
+      const more = limit < skills.length
+        ? `<button type="button" class="skill-picker-item is-package-more" data-kind="skill-package-more" data-id="${escapeHtml(packageName)}" ${packageAttr}>${escapeHtml(t('common.more'))}</button>`
+        : '';
+      return header + visible.join('') + more;
+    }).join('');
+}
+
 function _renderSkillPickerList(listEl, filterText, anchorId) {
   const lang = getLang();
-  const q = (filterText || '').toLowerCase();
+  const q = (filterText || '').trim().toLowerCase();
   const trustedDesc = (s) => pickDesc(s, lang);
   const openDesc = (s) => s.description || '';
   const applyFilter = (list, descOf) => q
@@ -4177,14 +4182,13 @@ function _renderSkillPickerList(listEl, filterText, anchorId) {
     : list;
 
   const trusted = applyFilter((_skillsCache || []).filter((s) => s.enabled !== false), trustedDesc);
-  // Global open-tier skills share the same picker surface as trusted skills.
-  // External package internals stay package-scoped in user UI; the agent layer
-  // can still see package-provided SKILL.md files when composing a task.
   const openRows = (typeof _openSkillsCache !== 'undefined' && Array.isArray(_openSkillsCache))
-    ? applyFilter(_openSkillsCache.filter((s) => s.source === 'global' && s.enabled !== false), openDesc)
+    ? _openSkillsCache.filter((s) => s.enabled !== false)
     : [];
+  const globalRows = applyFilter(openRows.filter((s) => s.source === 'global'), openDesc);
+  const packagesHtml = anchorId === 'auto-recipient-chip' ? '' : _renderPickerSkillPackages(openRows, q, lang);
 
-  if (!trusted.length && !openRows.length) {
+  if (!trusted.length && !globalRows.length && !packagesHtml) {
     listEl.innerHTML = `<div class="skill-picker-empty">${escapeHtml(t('skills.no_match'))}</div>`;
     return;
   }
@@ -4194,22 +4198,13 @@ function _renderSkillPickerList(listEl, filterText, anchorId) {
     const source = (typeof normalizeCatalogSource === 'function') ? normalizeCatalogSource(s.source) : s.source;
     (groups[source] || groups.custom).push(s);
   }
-  const globalRows = openRows.filter((s) => s.source === 'global');
-
   const groupHtml = (label, list, descOf) => {
     if (!list.length) return '';
     return `<div class="skill-picker-group-label">${escapeHtml(label)}</div>` +
-      list.map((s) => {
-        const desc = (descOf(s) || '').trim();
-        const name = s.name || s.id;
-        return `
-        <div class="skill-picker-item" data-kind="skill" data-id="${escapeHtml(s.id)}" data-name="${escapeHtml(name)}">
-          <div class="skill-picker-item-name">${escapeHtml(name)}</div>
-          ${desc ? `<div class="skill-picker-item-desc">${escapeHtml(desc)}</div>` : ''}
-        </div>`;
-      }).join('');
+      list.map((s) => _renderPickerSkillItem(s, (descOf(s) || '').trim())).join('');
   };
   listEl.innerHTML = groupHtml(t('skills.source_custom'), groups.custom, trustedDesc)
+    + (packagesHtml ? `<div class="skill-picker-group-label">${escapeHtml(t('skills.external_group'))}</div>${packagesHtml}` : '')
     + groupHtml(t('skills.source_marketplace'), groups.marketplace, trustedDesc)
     + groupHtml(t('skills.global_group'), globalRows, openDesc);
   _bindAgentPickerListItems(listEl, anchorId);
@@ -4410,13 +4405,19 @@ function _renderLibraryPickerList(listEl, filterText, anchorId) {
 
 function _bindAgentPickerListItems(listEl, anchorId) {
   for (const el of listEl.querySelectorAll('[data-id]')) {
-    el.addEventListener('click', async () => {
+    el.addEventListener('click', async (event) => {
+      if (el.dataset.kind === 'skill-package-toggle' || el.dataset.kind === 'skill-package-more') {
+        event.stopPropagation();
+        _activatePickerSkillPackageControl(listEl, el);
+        return;
+      }
       const sourceType = el.dataset.pickerSourceType === 'keyboard' ? 'keyboard' : 'mouse';
       delete el.dataset.pickerSourceType;
-      const multi = _isMultiRecipientPicker(anchorId) && (el.dataset.kind || 'agent') === 'agent' && !_atKeyMark;
+      const kind = el.dataset.kind || 'agent';
+      const multi = _isMultiRecipientPicker(anchorId) && kind === 'agent' && !_atKeyMark;
       if (!multi) _closeAgentPicker({ preserveAtKey: true });
       await _triggerPickerItem(
-        el.dataset.kind || 'agent',
+        kind,
         el.dataset.id,
         el.dataset.name,
         anchorId,
@@ -4432,9 +4433,53 @@ function _bindAgentPickerListItems(listEl, anchorId) {
       const idx = Array.prototype.indexOf.call(all, el);
       if (idx >= 0) _setAgentPickerActive(idx);
     });
+    if (el.dataset.skillPackage) el.addEventListener('keydown', _onPickerSkillPackageKeydown);
   }
   _setAgentPickerActive(0);
   _refreshAgentPickerSelection();
+}
+
+function _activatePickerSkillPackageControl(listEl, control) {
+  const { kind, skillPackage } = control.dataset;
+  const isMore = kind === 'skill-package-more';
+  const limit = _pickerSkillPackageLimits.get(skillPackage) || _PICKER_SKILL_PACKAGE_PAGE_SIZE;
+  if (isMore) {
+    _pickerSkillPackageLimits.set(skillPackage, limit + _PICKER_SKILL_PACKAGE_PAGE_SIZE);
+  } else if (_pickerExpandedSkillPackages.delete(skillPackage)) {
+    _pickerSkillPackageLimits.delete(skillPackage);
+  } else {
+    _pickerExpandedSkillPackages.add(skillPackage);
+  }
+  const search = document.getElementById('agent-picker-search');
+  const scrollTop = listEl.scrollTop;
+  _renderAgentPickerList(search?.value || '');
+  listEl.scrollTop = scrollTop;
+  const items = [...listEl.querySelectorAll('.skill-picker-item[data-id]')];
+  const next = items.filter((item) => item.dataset.skillPackage === skillPackage
+    && item.dataset.kind === (isMore ? 'skill' : kind))[isMore ? limit : 0];
+  if (next) {
+    _setAgentPickerActive(items.indexOf(next));
+    next.focus({ preventScroll: true });
+  }
+}
+
+function _onPickerSkillPackageKeydown(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const list = document.getElementById('agent-picker-list');
+    const items = [...list.querySelectorAll('.skill-picker-item[data-id]')];
+    _setAgentPickerActive(items.indexOf(event.currentTarget));
+    _moveAgentPickerActive(event.key === 'ArrowDown' ? 1 : -1);
+    const active = list.querySelector('.skill-picker-item.active');
+    (active?.dataset.skillPackage ? active : document.getElementById('agent-picker-search'))?.focus();
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    const anchorId = document.getElementById('agent-picker')?.dataset.anchorId;
+    _closeAgentPicker();
+    _focusInput(_composerRecipientInput(_targetFromPickerAnchor(anchorId)));
+  }
 }
 
 function _isMultiRecipientPicker(anchorId) {
@@ -4574,7 +4619,8 @@ async function _triggerPickerItem(kind, itemId, itemName, anchorId, dataset, sou
   if (kind === 'skill') {
     const skillId = String(itemId || itemName || '');
     _consumeAtKeyChar();
-    setChatSkill(target, itemId, itemName || itemId);
+    const packageName = dataset?.skillPackage;
+    setChatSkill(target, itemId, itemName || itemId, packageName ? 'external' : undefined, packageName);
     const inputId = target === 'new-chat'
       ? 'new-chat-input'
       : (target === 'project' ? 'project-chat-input' : (target === 'auto' ? 'auto-task-input' : 'chat-input'));
@@ -4707,23 +4753,22 @@ async function _triggerAgent(agentId, agentName, anchorId) {
 
 // `@`-keystroke bookkeeping so a successful picker selection can remove the
 // `@` the user just typed. Cleared on every open; consumed on selection.
-let _atKeyMark = null; // { inputId, posAfter } | null
+let _atKeyMark = null; // { inputId, cid, posAfter, snapshot } | null
 
-// D9 inline mention: complete the `@` the user just typed with the picked
-// display name plus a trailing space, cursor after it. The `@` stays in the
-// text (it IS the dispatch marker); the rich composer turns it into the same
-// atomic chip used for Skills and Connectors through the normal input event.
+// Complete the typed @ at the caret.
 function _insertInlineMention(name) {
   const m = _atKeyMark;
   _atKeyMark = null;
   if (!m || !name || (m.snapshot && !m.snapshot.matches())) return;
   const ta = document.getElementById(m.inputId);
   if (!ta) return;
+  const text = composerText(ta);
   const atIdx = m.posAfter - 1;
-  if (atIdx < 0 || composerText(ta).charAt(atIdx) !== '@') return;
-  const insert = `${name} `;
-  composerSetText(ta, composerText(ta).slice(0, m.posAfter) + insert + composerText(ta).slice(m.posAfter));
-  const caret = m.posAfter + insert.length;
+  if (atIdx < 0 || text.charAt(atIdx) !== '@') return;
+  const before = text.slice(0, atIdx);
+  const insert = `@${name} `;
+  composerSetText(ta, before + insert + text.slice(m.posAfter));
+  const caret = atIdx + insert.length;
   try { composerSetSelection(ta, caret, caret); } catch (_) {}
   if (typeof autoGrow === 'function') autoGrow(ta, 200);
   composerNotify(ta);
@@ -4799,6 +4844,7 @@ function _atKeyOpener(chipId) {
       } catch (_) {}
       _atKeyMark = {
         inputId: ta.id || '',
+        cid: ta.id === 'chat-input' && typeof currentCid !== 'undefined' ? currentCid : '',
         snapshot: composerSnapshot(ta),
         posAfter: typeof composerSelection(ta).start === 'number' ? composerSelection(ta).start : 0,
       };
@@ -4858,6 +4904,12 @@ function bindAgentPickers() {
       e.stopPropagation();
       _setAgentPickerTab(btn.dataset.agentPickerTab || 'agents');
     });
+    btn.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229 || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      _moveAgentPickerTab(event.key === 'ArrowRight' ? 1 : -1, { focusSearch: false });
+      btn.parentElement.querySelector('[aria-selected="true"]')?.focus();
+    });
   });
   // Coding-CLI entry. It leaves the picker rather than selecting from it, so it
   // closes first and hands off to the external-only dialog the AI Team header
@@ -4883,6 +4935,7 @@ function bindAgentPickers() {
   }
   const searchInput = document.getElementById('agent-picker-search');
   searchInput?.addEventListener('input', () => {
+    _pickerSkillPackageLimits.clear();
     _renderAgentPickerList(searchInput.value);
   });
   searchInput?.addEventListener('keydown', (e) => {
@@ -4931,8 +4984,13 @@ function bindAgentPickers() {
       const anchorId = picker.dataset.anchorId;
       const anchorEl = anchorId ? document.getElementById(anchorId) : null;
       if (anchorEl && anchorEl.contains(e.target)) return;
-      _atKeyMark = null;
+      // `false?.contains` still throws, so a non-member close must yield null.
+      const input = picker.dataset.memberPicked === '1' ? _composerRecipientInput(_targetFromPickerAnchor(anchorId)) : null;
       _closeAgentPicker();
+      if (input?.contains(e.target)) {
+        composerSetSelection(input, composerText(input).length);
+        focusChatRichComposer(input);
+      }
     });
     window.addEventListener('i18n-change', () => {
       _updateAgentPickerChrome();

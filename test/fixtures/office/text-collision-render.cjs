@@ -14,7 +14,12 @@ const shape = (id, x, y, text, css = '') => `<div class="shape" data-path="/slid
 // roughly 12px on macOS at this font size). Keep the fixture's overlap real in
 // either layout engine instead of relying on the wider macOS fallback.
 const overlap = shape(1, 10, 10, 'ABCDEFG') + shape(2, 75, 10, 'XYZ');
+const table = (top, bg, fg) => '<div class="table-container" data-path="/slide[1]/table[@id=9]" style="position:absolute;left:30px;top:' + top + 'px;width:300px;height:90px"><table class="slide-table" style="border-collapse:collapse;width:300px">' +
+  [1, 2, 3].map(row => '<tr style="height:40px"><td data-cell-path="/slide[1]/table[@id=9]/row[' + row + ']/cell[1]" style="background:' + bg + ';color:' + fg + ';padding:4px"><span>Record ' + row + '</span></td></tr>').join('') + '</table></div>';
 const cases = {
+  clippedTable: table(530, '#18332D', '#18332D'),
+  visibleTable: table(100, '#ffffff', '#17324d'),
+  partiallyAssessedTable: table(100, 'transparent', '#17324d'),
   collision: overlap,
   observedCjkPair: shape(100114, 91.2, 494.4, '需要客户确认的信息', 'width:220.8px;font: bold 24px/24px "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif')
     + shape(100115, 297.6, 491.52, '目标部门 · 可接入知识源 · 安全合规要求 · 试点成功口径 · 项目联系人', 'width:796.8px;font:22.667px/22.667px "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif'),

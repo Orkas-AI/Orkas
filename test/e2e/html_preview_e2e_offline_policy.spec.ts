@@ -278,23 +278,35 @@ test.describe('local HTML preview', () => {
     const release = await holdFirstHtmlResponse(orkas.electronApp!,
       '<!doctype html><main id="ready">preview-ready</main>');
     try {
-      // This resolves after layout IPC, while the HTML response remains held.
+      // Keep the document response pending while the viewer lays out the iframe.
       const preview = await orkas.openPreview(() => appPage.evaluate((pathValue) => (
         (window as any).openChatFileViewer(pathValue, 'loading-preview.html')
       ), htmlPath));
 
-      let viewer = preview.locator('.chat-file-viewer');
+      const viewer = preview.locator('.chat-file-viewer');
       const body = viewer.locator('.chat-file-viewer-body');
+      const frame = body.locator('.chat-file-viewer-html');
+      const loading = body.getByRole('status');
       await expect(viewer).toHaveClass(/is-open/);
       await expect(body).toHaveAttribute('aria-busy', 'true');
-      await expect(body.locator('.chat-file-viewer-loading')).toBeVisible();
-      await expect(body.locator('.chat-file-viewer-html')).toHaveCSS('visibility', 'hidden');
+      await expect(loading).toBeVisible();
+      // Chromium must be able to render the iframe to finish loading it.
+      await expect(frame).toBeVisible({ timeout: 2_000 });
+      const blocked = await frame.evaluate(iframe => {
+        const bounds = iframe.getBoundingClientRect();
+        const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        return {
+          overlayReceivesInput: Boolean(target?.closest('[role="status"]')),
+          frameInert: Boolean(iframe.closest('[inert]')),
+        };
+      });
+      expect(blocked).toEqual({ overlayReceivesInput: true, frameInert: true });
 
       await release();
       await expect(body).not.toHaveAttribute('aria-busy', 'true');
-      await expect(body.locator('.chat-file-viewer-loading')).toHaveCount(0);
-      await expect(body.locator('.chat-file-viewer-html')).toHaveCSS('visibility', 'visible');
-      await expect(body.locator('iframe').contentFrame().locator('#ready')).toHaveText('preview-ready');
+      await expect(loading).toHaveCount(0);
+      expect(await frame.evaluate(iframe => Boolean(iframe.closest('[inert]')))).toBe(false);
+      await expect(frame.contentFrame().locator('#ready')).toHaveText('preview-ready');
     } finally {
       await release();
     }

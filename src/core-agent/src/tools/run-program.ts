@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { relative, sep } from "node:path";
 
 import { programWorkerPool } from "./run-program-worker-pool.js";
-import type { ProgramChildResult, ProgramErrorDiagnostic } from "./run-program-protocol.js";
+import type { ProgramChildResult, ProgramErrorDiagnostic, UnavailableProgramTool } from "./run-program-protocol.js";
 
 import {
   type AgentTool,
@@ -39,6 +39,8 @@ export type ProgrammaticToolAuthorization =
 export type ProgrammaticToolPolicy = {
   /** Static, host-owned eligibility used to construct the injected tools object. */
   isEligible(name: string): boolean;
+  /** Optional description-only projection of the same Host eligibility policy. */
+  eligibilityMode?: (name: string) => "allow" | "conditional" | undefined;
   /** Per-call authorization. This never replaces the target tool's own gates. */
   authorize(
     name: string,
@@ -98,6 +100,10 @@ export const DEFAULT_RUN_PROGRAM_LIMITS: Readonly<RunProgramLimits> = Object.fre
 
 export type CreateRunProgramToolOptions = {
   listToolNames: () => string[];
+  /** The Host exposes eligibility tags on active provider definitions. */
+  eligibilityMarkers?: boolean;
+  /** Diagnostics only. Undefined means the tool is unregistered. */
+  directToolAvailability?: (name: string) => boolean | undefined;
   invokeTool: (
     name: string,
     input: Record<string, unknown>,
@@ -197,11 +203,11 @@ export function createRunProgramTool(opts: CreateRunProgramToolOptions): AgentTo
       path: {
         type: "string",
         description:
-          "Workspace-visible UTF-8 QuickJS source to execute exactly as saved in the same sandbox. Use instead of code, not together.",
+          `Workspace-visible UTF-8 QuickJS source to execute exactly as saved in the same sandbox. Use instead of code, not together. Max ${limits.maxSourceChars} UTF-16 code units.`,
       },
     } : {}),
   };
-  const description = programmaticToolDescription(limits);
+  const description = programmaticToolDescription(limits, opts.eligibilityMarkers);
   return {
     name: RUN_PROGRAM_TOOL_NAME,
     description,
@@ -379,7 +385,9 @@ async function runProgram(
       deadline,
       signal: programAbort.signal,
       invoke: async (name, inputJson) => {
-        // Track the invocation lifetime across queued calls and returned errors.
+        // Track the host invocation lifetime, including semaphore waiters and
+        // returned validation errors. Receipt counters alone cannot tell which
+        // calls have actually settled.
         unsettledToolCalls += 1;
         try {
           return await invokeFromProgram(name, inputJson);
@@ -393,7 +401,10 @@ async function runProgram(
       return incomplete(fatalAfterSettlement.code, fatalAfterSettlement.reason, fatalAfterSettlement.directCallAllowed);
     }
     if (settled.status === "failed") {
-      return incomplete(settled.code, settled.message, undefined, settled.error);
+      const message = settled.unavailableTool
+        ? describeUnavailableProgramTool(settled.message, settled.unavailableTool, opts.directToolAvailability)
+        : settled.message;
+      return incomplete(settled.code, message, undefined, settled.error);
     }
     if (unsettledToolCalls > 0) {
       const count = unsettledToolCalls;
@@ -429,8 +440,10 @@ async function runProgram(
   } finally {
     clearTimeout(deadlineTimer);
     disposed = true;
-    // Cancel queued or running children when the program ends, including
-    // after reporting an incomplete result.
+    // A program that returned while a child call it never awaited is still
+    // running must not leave that child alive with a live signal or allow
+    // queued work to start. Retain the existing cancellation boundary even
+    // when a result is incomplete (2026-08-28 review C-1).
     if (!programAbort.signal.aborted) {
       programAbort.abort(Object.assign(new Error("program finished"), { code: "E_PROGRAM_ABORTED" }));
     }
@@ -643,10 +656,32 @@ function programmaticToolNames(listToolNames: () => string[]): string[] {
   }
 }
 
+function describeUnavailableProgramTool(
+  message: string,
+  { name, suggestion }: UnavailableProgramTool,
+  directToolAvailability: CreateRunProgramToolOptions["directToolAvailability"],
+): string {
+  let availableDirectly: boolean | undefined;
+  try { availableDirectly = directToolAvailability?.(name); }
+  catch { availableDirectly = false; }
+  const unavailable = `tools.${name} is unavailable inside run_program.`;
+  if (availableDirectly === true) return `${message} ${unavailable} Call ${name} directly.`.slice(0, 800);
+  const guidance = availableDirectly === undefined && suggestion
+    ? `Unknown tools.${name}. Did you mean tools.${suggestion}?`
+    : unavailable;
+  return `${message} ${guidance}`.slice(0, 800);
+}
+
 function programmaticToolDescription(
   limits: RunProgramLimits,
+  eligibilityMarkers = false,
 ): string {
-  return `Bounded QuickJS for in-memory logic unavailable from a Host tool, or to combine/branch/batch/reduce Host-tool results (${limits.maxToolCalls} calls/${limits.maxConcurrentToolCalls} concurrent/${formatLimitDuration(limits.maxWallMs)}/${formatLimitBytes(limits.maxToolResultBytes)} each/${formatLimitBytes(limits.maxAggregateToolResultBytes)} total). Call one Host operation directly. Use bash for local files, shell/CLI, Python, Node, native dependencies/scripts. Eligible calls: tools.<exact_snake_case_name>(direct args); check {ok,content}. tool_load reveals schemas, not permission; child policy/concurrency apply. No Node/I/O. Emit a compact result.`;
+  const bounds = `${limits.maxToolCalls} calls/${limits.maxConcurrentToolCalls} concurrent/${formatLimitDuration(limits.maxWallMs)}/${formatLimitBytes(limits.maxToolResultBytes)} each/${formatLimitBytes(limits.maxAggregateToolResultBytes)} total`;
+  const transfer = "Pass tool data without retyping.";
+  if (eligibilityMarkers) {
+    return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host results (${bounds}). Call one Host operation directly. Use bash for local files, CLI, Python, Node, native scripts. Tags: [run_program] eligible; [run_program: conditional] needs per-call authorization; unmarked direct-only. tools.<name>(args). ${transfer} tool_load reveals schemas, not permission. No Node/I/O. Emit compact results.`;
+  }
+  return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host-tool results (${bounds}). Call one Host operation directly. Use bash for local files, shell/CLI, Python, Node, native dependencies/scripts. Eligible: tools.<exact_snake_case_name>(direct args); check {ok,content}. ${transfer} tool_load reveals schemas, not permission; child policy/concurrency apply. No Node/I/O. Emit a compact result.`;
 }
 
 function formatLimitDuration(ms: number): string {
@@ -683,13 +718,12 @@ function createLinkedAbortController(parent: AbortSignal | undefined): AbortCont
 }
 
 function compactWorkspacePath(filePath: string, workingDir: string | undefined): string {
-  if (workingDir) {
-    const candidate = relative(workingDir, filePath);
-    if (candidate && candidate !== ".." && !candidate.startsWith(`..${sep}`) && !isAbsolute(candidate)) {
-      return candidate.split(sep).join("/");
-    }
-  }
-  return basename(filePath);
+  // This is an actionable file identity, not a display label. Sibling
+  // directories need their full relative path; on another Windows volume
+  // relative() already returns an absolute target. Keep same-directory
+  // paths compact without turning distinct files into the same basename.
+  const candidate = workingDir ? relative(workingDir, filePath) : filePath;
+  return (candidate || ".").split(sep).join("/");
 }
 
 function compactChangedFiles(

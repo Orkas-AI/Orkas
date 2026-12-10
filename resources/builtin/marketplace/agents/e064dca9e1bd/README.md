@@ -10,7 +10,7 @@ A built-in agent ships as **platform marketplace content** (DB + COS, `default_i
 ## Layout
 
 ```
-agent.json                       # workflow (6 modes) / skill_list / inputs(url, repo_path) / category=data / output_format=dashboard
+agent.json                       # workflow (7 modes) / skill_list / inputs(request, url, repo_path) / category=data / output_format=dashboard
 skills/                          # all agent-private (ownerAgent: e064dca9e1bd), Python stdlib-only, via bin/run-skill.cjs
   seo-crawl/        crawl.py + url_safety.py   # fetch (SSRF-guarded, proxy-aware) or --file; ~30 on-page fields + text_sample + robots
   seo-tech-audit/   audit.py                   # technical findings + health score
@@ -32,6 +32,9 @@ skills/                          # all agent-private (ownerAgent: e064dca9e1bd),
 - **apply** (needs a local repo path): edit source (title/meta/canonical/alt/headings/robots/sitemap/llms.txt/JSON-LD) under a confirm gate + `changelog.jsonl`, then re-test edited files via `seo-crawl --file`. Never commits/publishes.
 - **content**: brief → write/optimize (answer-first, quotable, FAQ schema) → self-check → DRAFT (publishing = apply + confirmation).
 - **backlink**: value one or more link offers via `seo-backlink-value` (`--op evaluate|rank`). The agent acquires metrics itself: connected SEO provider → free Tranco rank/history + RDAP registration + `site:` count via `web_fetch`/`web_search` (passed as `proxies`, result labelled `public_proxy`) → user; paid tools' web UIs are never scraped.
+- **teardown** (how a competitor earns search/AI traffic, what to adopt): research, not a diagnosis of the competitor. Starts from earlier Library/workspace reports, establishes the channel mix and brand share before page mechanics, checks which page groups actually rank, maps each mechanism to the user's measured page groups (already tried / already decided are findings), and delivers conclusion first with at most five adopt/adapt/skip mechanisms. Contract: `seo-report` SKILL.md, "Competitor teardown".
+
+Every mode first searches `library`, the workspace and project history for earlier reports and decisions on the site or competitor, and names what it built on.
 
 ## Test
 

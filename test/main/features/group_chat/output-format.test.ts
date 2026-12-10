@@ -110,11 +110,10 @@ describe('named Agent execution ownership', () => {
       .toBeLessThan(prompt.indexOf('## Runtime injection'));
     expect(prompt).not.toContain('Plan/upstream/downstream state belongs to the bus/commander.');
     expect(prompt).not.toMatch(/current-task execution Plan|Use an execution Plan|manage_execution_plan/i);
-    const boundary = prompt.indexOf('or granted permissions, you must hand the task back to the commander');
+    const boundary = prompt.indexOf('<handback reason="capability_boundary" />');
     expect(boundary).toBeGreaterThanOrEqual(0);
     expect(boundary).toBeLessThan(prompt.indexOf('## Runtime injection'));
-    expect(prompt).toContain('preserved progress, and facts needed to continue');
-    expect(prompt).toContain('The commander decides how to continue');
+    expect(prompt).toContain('result or source reference needed to continue');
     expect(prompt).toContain('that handing off cannot resolve');
     expect(prompt).toContain('Do not hand back merely for missing input, a recoverable failure');
     expect(prompt).toContain('The `cross_session_memory` tool contract owns durability, destination, and write permissions.');
@@ -421,7 +420,7 @@ describe('group_chat plan interaction prompt hints', () => {
     expect(prompt).toContain('<plan-interaction status="closed" />');
     expect(prompt).not.toContain('internal result marker');
     expect(prompt).toMatch(/at most 2-3 focused fields or questions/i);
-    expect(/output exactly one `<agent-input-form>`/i.test(prompt)).toBe(channel === 'form');
+    expect(/use exactly one `<agent-input-form>` block to collect user input/i.test(prompt)).toBe(channel === 'form');
     expect(prompt.indexOf('### Plan interaction')).toBeLessThan(prompt.indexOf('## Runtime injection'));
   });
 });
@@ -430,7 +429,9 @@ describe('group_chat agent input-channel prompt blocks', () => {
   it('renders one compact platform-default form shape', () => {
     const protocol = _buildInputChannelProtocolForTest('form');
     expect(protocol).toContain('### Input channel: form');
-    expect(protocol).toContain('Plain-text questions, numbered question lists, and "please confirm/tell me" prose are not input channels.');
+    expect(protocol).toContain('use exactly one `<agent-input-form>` block to collect user input.');
+    expect(protocol).toContain('Ordinary conversational text may precede the form');
+    expect(protocol).toContain('put all questions requiring user input inside the form');
     expect(protocol).toContain('Prefer one plain question in a field label');
     expect(protocol).toContain('use multiple fields only for distinct typed values');
     expect(protocol).toContain('Do not replace the form with a "need these details" section.');

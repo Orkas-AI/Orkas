@@ -24,6 +24,7 @@
  * `todo_tasks` tool resolves before calling here).
  */
 
+import { emitActivityNotification } from '../util/activity-notification-events';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -40,16 +41,23 @@ import {
   userTaskFile,
   userTaskAttachmentsDir,
   userCloudRoot,
+  userLocalRoot,
+  taskAttachmentEditDir,
 } from '../paths';
-import { nowIso, readJson, writeJson } from '../storage';
+import { readJson, writeBytesAtomic, writeJson } from '../storage';
+import { commitTodoAttachmentEdit, editedAttachmentNames, requireTaskAttachmentDirectory,
+  validateTodoAttachmentDraftId, type TodoAttachmentEdit } from './todo_attachment_edit';
+import { nextRecordRevision, recordDefinition, recordRevision } from './record_revision';
 import { FileSnapshotCache, mapFileSnapshots } from '../util/file-snapshot';
 import { createLogger } from '../logger';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { taskContent } from '../util/project-task-content';
 import { isTaskNoteWithinLimit } from '../../core-agent/src/shared/task-note-limit';
-import { clampStr, isCommanderTaskOwner, isDueDate, orderTaskAttachments, normaliseTask as _normaliseTask, sanitiseTaskAttachmentName as _sanitiseAttachmentName,
-  matchesTaskDeleteExpectation, type TaskDeleteExpectation,
-  TASK_NOTE_KINDS, TASK_STATUSES as STATUSES } from './project_task_record';
+import { clampStr, isCommanderTaskOwner, isDueDate, orderTaskAttachments, normaliseTask as _normaliseTask, readTaskRecordStrict, sanitiseTaskAttachmentName as _sanitiseAttachmentName,
+  matchesEditorTaskCreate, matchesTaskDeleteExpectation, type TaskDeleteExpectation, matchesTaskOwner, type TaskOwnerReference,
+  matchesTaskRunExpectation, type TaskRunExpectation,
+  checkTaskEditorBase, TaskEditorConflict, todoActivityNotificationStatus, type TaskEditorBase,
+  COMPLETED_TODO_VISIBLE_MS, TASK_NOTE_KINDS, TASK_STATUSES as STATUSES } from './project_task_record';
 import { ALLOWED_EXTENSIONS } from './chat_attachments';
 import * as projects from './projects';
 import * as agents from './agents';
@@ -82,6 +90,7 @@ export interface ProjectTask {
   attachments?: string[];
   created_at: string;
   updated_at: string;
+  definition_updated_at?: string;
   done_at?: string;
   /** Local calendar day (`YYYY-MM-DD`) the user wants this done by. */
   due_at?: string;
@@ -99,6 +108,8 @@ export interface ProjectTask {
   note_kind?: TaskNoteKind;
 }
 
+export type ProjectTaskRead = ProjectTask;
+
 export type TaskError =
   | 'project_not_found'
   | 'task_not_found'
@@ -112,12 +123,15 @@ export type TaskError =
   | 'bad_status'
   | 'status_conflict'
   | 'owner_not_bound'
+  | 'dependency_not_found'
+  | 'dependency_self'
+  | 'dependency_cycle'
   | 'id_taken'
   | 'task_changed'
   | 'delete_failed';
 
 const TASK_ID_RE = /^t_[a-f0-9]{12}$/;
-const _createLocks = new Map<string, Mutex>();
+const _taskScopeLocks = new Map<string, Mutex>();
 const _taskUpdateLocks = new Map<string, Mutex>();
 
 function _tasksDir(uid: string, pid: string): string {
@@ -173,14 +187,14 @@ function validateTaskContent(input: TaskContentInput): TaskError | null {
   return content.length > TASK_CONTENT_MAX ? 'content_too_long' : null;
 }
 
-async function withCreateLock<T>(uid: string, pid: string, fn: () => Promise<T>): Promise<T> {
+async function withTaskScopeLock<T>(uid: string, pid: string, fn: () => Promise<T>): Promise<T> {
   const key = `${uid}\0${pid}`;
-  const lock = _createLocks.get(key) || new Mutex();
-  _createLocks.set(key, lock);
+  const lock = _taskScopeLocks.get(key) || new Mutex();
+  _taskScopeLocks.set(key, lock);
   try {
     return await lock.runExclusive(fn);
   } finally {
-    if (_createLocks.get(key) === lock && !lock.isLocked()) _createLocks.delete(key);
+    if (_taskScopeLocks.get(key) === lock && !lock.isLocked()) _taskScopeLocks.delete(key);
   }
 }
 
@@ -269,7 +283,7 @@ async function _resolveOwner(
 
 /** List one scope's tasks (directory scan). Empty pid selects the global scope.
  *  Backlog order = created_at asc. Missing project / tasks dir → []. */
-export async function listTasks(uid: string, pid: string): Promise<ProjectTask[]> {
+export async function listTasks(uid: string, pid: string): Promise<ProjectTaskRead[]> {
   return listLocalTasksForMigration(uid, pid);
 }
 
@@ -293,7 +307,7 @@ export async function listTaskSearchRows(
   return rows.filter((row): row is TaskSearchRow => row !== null);
 }
 
-export interface OpenTaskRow extends ProjectTask {
+export interface OpenTaskRow extends ProjectTaskRead {
   project_id: string;
   project_name: string;
 }
@@ -313,9 +327,9 @@ export function compareDueFirst(a: Pick<ProjectTask, 'due_at'>, b: Pick<ProjectT
 // visible, on task events; to-dos only accumulate. Each file's parsed task is
 // kept against its identity, size and change times, so a listing re-reads
 // only files that changed, whoever wrote them (to-do edits, a synced copy by
-// rename, an in-place conflict rewrite). A done to-do keeps only its marker.
+// rename, an in-place conflict rewrite). Recently completed rows also feed news.
 // Per account, only the scopes and files seen by the latest listing are kept.
-type OpenTaskFile = { signature: string; open: ProjectTask | null };
+type OpenTaskFile = { signature: string; task: ProjectTask | null };
 const _openTaskFiles = new Map<string, Map<string, Map<string, OpenTaskFile>>>();
 
 async function _openTasksInScope(
@@ -327,7 +341,7 @@ async function _openTasksInScope(
   catch { return []; }
   const files = entries.filter(e => e.isFile() && e.name.endsWith('.json')
     && TASK_ID_RE.test(e.name.slice(0, -'.json'.length)));
-  const open = new Array<ProjectTask | null>(files.length).fill(null);
+  const rows = new Array<ProjectTask | null>(files.length).fill(null);
   let next = 0;
   // A fixed worker set bounds both stat and cold JSON reads. Display limits
   // still apply after the complete, correctly ordered responsibility view.
@@ -343,13 +357,15 @@ async function _openTasksInScope(
       let entry = cached;
       if (cached?.signature !== signature) {
         const task = await _readTask(uid, pid, tid);
-        entry = { signature, open: task && task.status !== 'done' ? task : null };
+        entry = { signature, task: task && (task.status !== 'done' ||
+          Date.parse(task.status_changed_at || task.done_at || task.updated_at) >= Date.now() - COMPLETED_TODO_VISIBLE_MS)
+          ? task : null };
       }
       kept.set(file, entry!);
-      open[index] = entry!.open;
+      rows[index] = entry!.task;
     }
   }));
-  return open.filter((task): task is ProjectTask => task !== null);
+  return rows.filter((task): task is ProjectTask => task !== null);
 }
 
 /** Unfinished local to-dos across global and project scopes, newest first. */
@@ -357,42 +373,51 @@ export async function listOpenTasks(
   uid: string,
   limit?: number,
 ): Promise<{ tasks: OpenTaskRow[]; total: number; project_count: number }> {
+  const { rows, projectCount } = await _listAccountTaskRows(uid);
+  const touched = (task: ProjectTask) => recordRevision(task.updated_at) || recordRevision(task.created_at);
+  rows.sort((a, b) => compareDueFirst(a, b) || touched(b) - touched(a) || a.id.localeCompare(b.id));
+  return {
+    tasks: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
+    total: rows.length,
+    project_count: projectCount,
+  };
+}
+
+/** The news feed uses the same responsibility and file-snapshot boundaries. */
+type ProjectNameRows = Awaited<ReturnType<typeof projects.listProjectNameRows>>;
+export async function listTasksForUpdates(uid: string, pid: string | undefined, projectNames: ProjectNameRows): Promise<OpenTaskRow[]> {
+  return (await _listAccountTaskRows(uid, { pid, projectNames })).rows;
+}
+
+async function _listAccountTaskRows(uid: string, updates?: { pid?: string; projectNames: ProjectNameRows }) {
   const scopes: Array<{ pid: string; name: string }> = [
     { pid: '', name: '' },
-    ...(await projects.listProjectNameRows(uid)).map((project) => ({
+    ...(updates?.projectNames ?? await projects.listProjectNameRows(uid)).map((project) => ({
       pid: project.project_id,
       name: project.name || '',
     })),
   ];
   const rows: OpenTaskRow[] = [];
   const previousFiles = _openTaskFiles.get(uid);
-  const keptFiles = new Map<string, Map<string, OpenTaskFile>>();
+  const keptFiles = updates?.pid ? new Map(previousFiles) : new Map<string, Map<string, OpenTaskFile>>();
   for (const scope of scopes) {
-    let tasks: ProjectTask[];
+    if (updates?.pid && updates.pid !== scope.pid) continue;
+    let tasks: ProjectTaskRead[];
     try {
       const kept = new Map<string, OpenTaskFile>();
       tasks = await _openTasksInScope(uid, scope.pid, previousFiles?.get(scope.pid), kept);
       keptFiles.set(scope.pid, kept);
-
     } catch (err) {
       log.warn(`open to-do scope skipped user=${maskId(uid)} scope=${_scopeLog(scope.pid)}`, { error: logErrorSummary(err) });
       continue;
     }
     for (const task of tasks) {
-      if (task.status === 'done') continue;
+      if (!updates && task.status === 'done') continue;
       rows.push({ ...task, project_id: scope.pid, project_name: scope.name });
     }
   }
   _openTaskFiles.set(uid, keptFiles);
-  const touched = (task: ProjectTask) => task.updated_at || task.created_at || '';
-  // Dated work leads, soonest first, so an overdue item is never buried by
-  // whatever was touched last; undated items keep the recently-touched order.
-  rows.sort((a, b) => compareDueFirst(a, b) || touched(b).localeCompare(touched(a)) || a.id.localeCompare(b.id));
-  return {
-    tasks: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
-    total: rows.length,
-    project_count: scopes.length - 1,
-  };
+  return { rows, projectCount: scopes.length - 1 };
 }
 
 /** Local snapshot for the initial owner import; never pulls from Server. */
@@ -408,18 +433,16 @@ export async function listLocalTasksForMigration(uid: string, pid: string): Prom
     const tid = e.name.slice(0, -'.json'.length);
     if (TASK_ID_RE.test(tid)) ids.push(tid);
   }
-  // Migration checkpoints must describe the file exactly, without private
-  // display defaults, so shared sync can compare accepted imports on retry.
   const tasks = (await Promise.all(ids.map((tid) => _readTask(uid, pid, tid))))
     .filter((t): t is ProjectTask => t !== null);
   // created_at asc, id asc as a tiebreaker so ordering is DETERMINISTIC across
   // reloads (same-ms tasks won't jump around the list on refresh).
-  tasks.sort((a, b) => (a.created_at || '').localeCompare(b.created_at || '') || a.id.localeCompare(b.id));
+  tasks.sort((a, b) => recordRevision(a.created_at) - recordRevision(b.created_at) || a.id.localeCompare(b.id));
   return tasks;
 }
 
 /** Read a single task (normalised) or null if missing/malformed. */
-export async function getTask(uid: string, pid: string, tid: string): Promise<ProjectTask | null> {
+export async function getTask(uid: string, pid: string, tid: string): Promise<ProjectTaskRead | null> {
   if (!TASK_ID_RE.test(tid)) return null;
   if (!(await _scopeExists(uid, pid))) return null;
   return _readTask(uid, pid, tid);
@@ -458,8 +481,15 @@ export interface ProjectTaskView {
   due_at?: string;
   note?: string;
   note_kind?: TaskNoteKind;
+  /** The user set the current status in the app, as their own decision. */
+  status_changed_by?: 'user';
 }
-export function taskView(t: ProjectTask): ProjectTaskView {
+export function taskReadNote(t: ProjectTaskRead): Pick<ProjectTask, 'note' | 'note_kind'> {
+  const { note, note_kind } = t;
+  return note ? { note, note_kind: note_kind || 'result' } : {};
+}
+
+export function taskView(t: ProjectTaskRead): ProjectTaskView {
   return {
     id: t.id,
     content: t.content,
@@ -473,7 +503,8 @@ export function taskView(t: ProjectTask): ProjectTaskView {
     created_at: t.created_at,
     updated_at: t.updated_at,
     ...(t.done_at ? { done_at: t.done_at } : {}),
-    ...(t.note ? { note: t.note, note_kind: t.note_kind || 'result' } : {}),
+    ...taskReadNote(t),
+    ...(t.status_changed_by === 'user' ? { status_changed_by: 'user' as const } : {}),
   };
 }
 
@@ -489,12 +520,89 @@ export interface CreateTaskInput extends TaskContentInput {
   created_by?: string;
   /** Host-only: the conversation of the tool call creating it. */
   change_cid?: string;
-  /** Caller-supplied id so the editor can upload attachments to a draft task dir
-   *  BEFORE the task JSON exists (the renderer pre-allocates it); create then
-   *  adopts whatever landed in that dir. Must be a fresh `t_<12hex>`. */
+  /** A fresh `t_<12hex>` for a new editor submission. Draft attachments and
+   *  retries of the same submission use this ID. */
   id?: string;
   /** Renderer selection order; directory membership remains authoritative. */
   attachment_order?: string[];
+}
+
+/** To-dos this one waits for that are not done yet. A dependency that no
+ *  longer exists counts as resolved, as it does for auto-advance. */
+export function openDependencies(task: Pick<ProjectTask, 'depends_on'>, tasks: readonly ProjectTask[]): ProjectTask[] {
+  const deps = Array.isArray(task.depends_on) ? task.depends_on : [];
+  if (!deps.length) return [];
+  const byId = new Map(tasks.map((item) => [item.id, item]));
+  return deps.map((id) => byId.get(id)).filter((dep): dep is ProjectTask => !!dep && dep.status !== 'done');
+}
+
+/** Admission uses the existing snapshot for known dependencies and verifies
+ * only missing ids. Share the results within one selection pass so multiple
+ * candidates waiting for the same omitted task incur just one local lookup. */
+export function createTaskDependencyCheck(uid: string, pid: string, tasks: readonly ProjectTask[]) {
+  let byId: Map<string, ProjectTask> | undefined;
+  const missing = new Map<string, boolean>();
+  let project: ReturnType<typeof projects.getProject> | undefined;
+  let warned = false;
+  return async (task: Pick<ProjectTask, 'depends_on'>): Promise<boolean> => {
+    if (!task.depends_on?.length) return true;
+    byId ??= new Map(tasks.map(item => [item.id, item]));
+    for (const id of task.depends_on) {
+      const known = byId.get(id);
+      if (known) {
+        if (known.status !== 'done') return false;
+        continue;
+      }
+      if (!missing.has(id)) {
+        let resolved = false;
+        try {
+          if (!TASK_ID_RE.test(id)) throw new Error('invalid dependency id');
+          const scope = pid ? await (project ??= projects.getProject(uid, pid)) : null;
+          if (pid && !scope) throw new Error('task scope unavailable');
+          const dependency = await readTaskRecordStrict(_taskFile(uid, pid, id), id);
+          resolved = !dependency || dependency.status === 'done';
+        } catch (error) {
+          // A damaged backlog should not emit one warning per missing id on
+          // every automatic tick.
+          if (!warned) {
+            warned = true;
+            log.warn('task dependency unavailable', { scope: _scopeLog(pid), error: logErrorSummary(error) });
+          }
+        }
+        missing.set(id, resolved);
+      }
+      if (!missing.get(id)) return false;
+    }
+    return true;
+  };
+}
+
+/** Dependencies a tool sets explicitly on create or update: unique ids of
+ *  existing to-dos in the same scope, never the to-do itself, and never a
+ *  cycle. A cycle would keep every member waiting, because auto-advance and
+ *  Process now run a to-do only after its dependencies are done. The store
+ *  itself keeps its legacy sanitizing (createTask drops malformed ids). */
+export async function validateDependencies(
+  uid: string, pid: string, tid: string | undefined, raw: unknown,
+): Promise<{ ok: true; ids: string[] } | { ok: false; error: TaskError }> {
+  if (!Array.isArray(raw)) return { ok: false, error: 'dependency_not_found' };
+  const ids = [...new Set(raw.map((id) => (typeof id === 'string' ? id.trim() : '')))];
+  if (!ids.length) return { ok: true, ids: [] };
+  if (tid && ids.includes(tid)) return { ok: false, error: 'dependency_self' };
+  const byId = new Map((await listTasks(uid, pid)).map((task) => [task.id, task]));
+  if (ids.some((id) => !TASK_ID_RE.test(id) || !byId.has(id))) return { ok: false, error: 'dependency_not_found' };
+  if (tid) {
+    const seen = new Set<string>();
+    const stack = [...ids];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (id === tid) return { ok: false, error: 'dependency_cycle' };
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const next of byId.get(id)?.depends_on || []) stack.push(next);
+    }
+  }
+  return { ok: true, ids };
 }
 
 /** The app's own editor creates as the user; tools pass their own `created_by`. */
@@ -504,7 +612,7 @@ function _createdByUser(input: CreateTaskInput): boolean {
 
 export async function createTask(
   uid: string, pid: string, input: CreateTaskInput,
-  options: { beforeWrite?: () => void } = {},
+  options: { beforeWrite?: () => void; editorCreate?: boolean } = {},
 ): Promise<{ ok: true; task: ProjectTask; alreadyExists: boolean } | { ok: false; error: TaskError }> {
   if (!(await _scopeExists(uid, pid))) return { ok: false, error: 'project_not_found' };
   options.beforeWrite?.();
@@ -520,16 +628,12 @@ export async function createTask(
     : [];
 
   const requestedStatus = input.status || 'todo';
-  return withCreateLock(uid, pid, async () => {
+  const { editorCreate = false } = options;
+  return withTaskScopeLock(uid, pid, async () => {
     options.beforeWrite?.();
-    // A caller-supplied id lets the editor stage attachments before the task
-    // JSON exists. Validate collisions under the same create lock that owns
-    // content de-duplication so concurrent creates cannot steal a draft.
+    // The editor uses the same id for staged attachments and creation retries.
     const suppliedId = typeof input.id === 'string' && TASK_ID_RE.test(input.id) ? input.id : '';
-    if (suppliedId && fs.existsSync(_taskFile(uid, pid, suppliedId))) {
-      return { ok: false as const, error: 'id_taken' as const };
-    }
-    if (!suppliedId && OPEN_STATUSES.has(requestedStatus)) {
+    if (!editorCreate && !suppliedId && OPEN_STATUSES.has(requestedStatus)) {
       const canonicalContent = canonicalOpenTaskContent(content);
       const existing = (await listTasks(uid, pid)).find((task) => (
         OPEN_STATUSES.has(task.status)
@@ -545,7 +649,7 @@ export async function createTask(
     return withTaskUpdateLock(uid, pid, id, async () => {
       options.beforeWrite?.();
       const attachments = suppliedId ? orderTaskAttachments(_scanAttachmentsDir(uid, pid, id), input.attachment_order) : [];
-      const now = nowIso();
+      const now = nextRecordRevision();
       const task: ProjectTask = {
         id,
         content,
@@ -553,6 +657,7 @@ export async function createTask(
         created_by: clampStr(input.created_by, 200) || 'user',
         created_at: now,
         updated_at: now,
+        definition_updated_at: now,
         status_changed_at: now,
         ...(_createdByUser(input) ? { status_changed_by: 'user' as const } : {}),
         ...(typeof input.change_cid === 'string' && input.change_cid ? { last_change_cid: input.change_cid } : {}),
@@ -562,7 +667,15 @@ export async function createTask(
         ...(attachments.length ? { attachments } : {}),
         ...(input.due_at ? { due_at: input.due_at } : {}),
       };
+      if (suppliedId && fs.existsSync(_taskFile(uid, pid, suppliedId))) {
+        const existing = editorCreate ? await _readTask(uid, pid, suppliedId) : null;
+        return existing && matchesEditorTaskCreate(existing, task)
+          ? { ok: true, task: existing, alreadyExists: true }
+          : { ok: false, error: 'id_taken' };
+      }
       await _writeTask(uid, pid, task);
+      const status = todoActivityNotificationStatus(task, null);
+      if (status) emitActivityNotification({ user_id: uid, status });
       log.info('created', { user: maskId(uid), scope: _scopeLog(pid), tid: maskId(task.id), status: task.status });
       return { ok: true, task, alreadyExists: false };
     });
@@ -571,6 +684,8 @@ export async function createTask(
 
 export interface UpdateTaskPatch extends TaskContentInput {
   attachment_order?: string[];
+  /** Replaces the to-dos this one waits for; an empty list clears them. */
+  depends_on?: string[];
   status?: TaskStatus;
   owner_agent?: string;
   owner_agent_id?: string;
@@ -590,17 +705,42 @@ export interface UpdateTaskPatch extends TaskContentInput {
   origin_cid?: string;
 }
 
+/** Dependency edits from tools share one project graph. Keep its cycle check
+ * and write together even when two calls edit different tasks. */
+export async function updateTaskFromTool(
+  uid: string, pid: string, tid: string, patch: UpdateTaskPatch, beforeWrite: () => void,
+): ReturnType<typeof updateTask> {
+  if (patch.depends_on === undefined) {
+    beforeWrite();
+    return updateTask(uid, pid, tid, patch, { beforeWrite });
+  }
+  return withTaskScopeLock(uid, pid, async () => {
+    const deps = await validateDependencies(uid, pid, tid, patch.depends_on);
+    if (deps.ok === false) return deps;
+    beforeWrite();
+    return updateTask(uid, pid, tid, { ...patch, depends_on: deps.ids }, { beforeWrite });
+  });
+}
+
 export async function updateTask(
   uid: string, pid: string, tid: string, patch: UpdateTaskPatch,
   // Host-only optimistic guard: compare and write under the same task lock.
-  options: { expectedStatus?: TaskStatus; beforeWrite?: () => void } = {},
+  options: { expectedStatus?: TaskStatus; expectedOwner?: TaskOwnerReference; expectedRun?: TaskRunExpectation; beforeWrite?: () => void;
+    editorBase?: TaskEditorBase; attachmentEdit?: TodoAttachmentEdit } = {},
 ): Promise<{ ok: true; task: ProjectTask } | { ok: false; error: TaskError }> {
   if (!TASK_ID_RE.test(tid)) return { ok: false, error: 'task_not_found' };
+  if (patch.depends_on !== undefined) {
+    // Same sanitizing as createTask; tool input is validated by validateDependencies first.
+    const ids = Array.isArray(patch.depends_on) ? patch.depends_on : [];
+    patch = { ...patch, depends_on: [...new Set(ids.filter((id) => typeof id === 'string' && TASK_ID_RE.test(id)))] };
+  }
   return withTaskUpdateLock(uid, pid, tid, async () => {
     if (!(await _scopeExists(uid, pid))) return { ok: false, error: 'project_not_found' };
     const cur = await _readTask(uid, pid, tid);
     if (!cur) return { ok: false, error: 'task_not_found' };
-    if (options.expectedStatus !== undefined && cur.status !== options.expectedStatus) {
+    if ((options.expectedStatus !== undefined && cur.status !== options.expectedStatus)
+        || (options.expectedOwner !== undefined && !matchesTaskOwner(cur, options.expectedOwner))
+        || (options.expectedRun && !await matchesTaskRunExpectation(cur, options.expectedRun))) {
       return { ok: false, error: 'status_conflict' };
     }
 
@@ -657,19 +797,27 @@ export async function updateTask(
         next.note_kind = kind;
       }
     }
-    if (patch.attachment_order !== undefined) {
-      const names = orderTaskAttachments(_scanAttachmentsDir(uid, pid, tid), patch.attachment_order);
+    if (patch.depends_on !== undefined) {
+      if (patch.depends_on.length) next.depends_on = patch.depends_on;
+      else delete next.depends_on;
+    }
+    if (options.attachmentEdit || patch.attachment_order !== undefined) {
+      const names = options.attachmentEdit
+        ? editedAttachmentNames(cur.attachments || [], patch.attachment_order, options.attachmentEdit)
+        : orderTaskAttachments(cur.attachments || [], patch.attachment_order);
       if (names.length) next.attachments = names; else delete next.attachments;
     }
+    if (options.editorBase) checkTaskEditorBase(options.editorBase, cur, next);
     // Validate the whole patch under the task lock before treating it as a
-    // no-op. Reapplying state must not rewrite timestamps or notify listeners.
-    if (isDeepStrictEqual(next, cur)) return { ok: true, task: cur };
-    if (patch.status !== undefined) {
-      if (patch.status === 'done') next.done_at = nowIso();
-      else delete next.done_at;
-    }
+    // no-op. Reapplying state must not rewrite timestamps or trigger sync.
+    if (!options.attachmentEdit && isDeepStrictEqual(next, cur)) return { ok: true, task: cur };
+    const updatedAt = nextRecordRevision(cur.updated_at, cur.definition_updated_at, cur.status_changed_at, cur.done_at);
+    next.definition_updated_at = !options.attachmentEdit && isDeepStrictEqual(recordDefinition(cur, 'todo'), recordDefinition(next, 'todo'))
+      ? cur.definition_updated_at ?? cur.updated_at : updatedAt;
     if (next.status !== cur.status) {
-      next.status_changed_at = nowIso();
+      if (next.status === 'done') next.done_at = updatedAt;
+      else delete next.done_at;
+      next.status_changed_at = updatedAt;
       if (patch.status_actor === 'user') next.status_changed_by = 'user';
       else delete next.status_changed_by;
     }
@@ -677,9 +825,15 @@ export async function updateTask(
       if (typeof patch.change_cid === 'string' && patch.change_cid) next.last_change_cid = patch.change_cid;
       else delete next.last_change_cid;
     }
-    next.updated_at = nowIso();
-    options.beforeWrite?.();
-    await _writeTask(uid, pid, next);
+    next.updated_at = updatedAt;
+    const write = () => {
+      options.beforeWrite?.();
+      return _writeTask(uid, pid, next);
+    };
+    if (options.attachmentEdit) await commitTodoAttachmentEdit(uid, pid, tid, options.attachmentEdit, write);
+    else await write();
+    const status = todoActivityNotificationStatus(next, cur);
+    if (status) emitActivityNotification({ user_id: uid, status });
     log.info('updated', { user: maskId(uid), scope: _scopeLog(pid), tid: maskId(tid), status: next.status });
     return { ok: true, task: next };
   });
@@ -756,11 +910,9 @@ export async function deleteTask(
 
 // ── Attachments ─────────────────────────────────────────────────────────────
 // Files a task carries into the conversation it starts (manual Run / the driver),
-// mirroring auto_tasks. The directory `task_attachments/<tid>/` is the source of
-// truth; the task JSON caches the sanitized name list (drives the row indicator
-// and the fire-copy) and is re-derived from the dir on every upload/delete so the
-// two never drift. The editor uploads to a pre-allocated tid before the task JSON
-// exists (a "draft"); create() then adopts whatever is in that dir.
+// A saved task owns its attachment list. On a receiving device the JSON and
+// file bytes can arrive separately. Only draft creation adopts a directory
+// inventory because an unsaved task has no attachment list yet.
 
 // Reject anything that would blow up local disk on a single write. Per-kind caps
 // are re-checked by the composer's manifest builder when the files are read back
@@ -785,15 +937,15 @@ function _scanAttachmentsDir(uid: string, pid: string, tid: string): string[] {
   return out;
 }
 
-// Re-derive the task JSON's cached attachment list from the dir (authoritative).
-// Caller holds the task update lock through file persistence and this refresh.
-// No-op when the task JSON doesn't exist yet (a draft — create() adopts the dir).
-async function _syncAttachmentList(uid: string, pid: string, tid: string): Promise<void> {
+// Apply only the explicit file edit under the task update lock.
+async function _updateAttachmentList(uid: string, pid: string, tid: string, name: string, add: boolean): Promise<void> {
   const cur = await _readTask(uid, pid, tid);
   if (!cur) return;
-  const names = orderTaskAttachments(_scanAttachmentsDir(uid, pid, tid), cur.attachments);
-  if (names.length) cur.attachments = names; else delete cur.attachments;
-  cur.updated_at = nowIso();
+  const names = new Set(cur.attachments);
+  if (add) names.add(name); else names.delete(name);
+  if (names.size) cur.attachments = [...names]; else delete cur.attachments;
+  cur.updated_at = nextRecordRevision(cur.updated_at, cur.definition_updated_at, cur.status_changed_at);
+  cur.definition_updated_at = cur.updated_at;
   await _writeTask(uid, pid, cur);
 }
 
@@ -805,12 +957,14 @@ export async function listTaskAttachments(uid: string, pid: string, tid: string)
 
 /** Resolve an existing local file for preview, including unsaved task drafts.
  * No copy/download is needed; reject redirects outside its exact account scope. */
-export async function resolveTaskAttachmentPath(uid: string, pid: string, tid: string, name: string): Promise<string | null> {
+export async function resolveTaskAttachmentPath(uid: string, pid: string, tid: string, name: string, draftId?: string): Promise<string | null> {
   if (!TASK_ID_RE.test(tid) || !name || _sanitiseAttachmentName(name) !== name || !(await _scopeExists(uid, pid))) return null;
-  const file = path.join(_taskAttachmentsDir(uid, pid, tid), name);
+  const dir = draftId === undefined ? _taskAttachmentsDir(uid, pid, tid)
+    : taskAttachmentEditDir(uid, pid, tid, validateTodoAttachmentDraftId(draftId));
+  const file = path.join(dir, name);
   try {
-    const cloud = userCloudRoot(uid);
-    const expected = path.join(await fsp.realpath(cloud), path.relative(cloud, file));
+    const root = draftId === undefined ? userCloudRoot(uid) : userLocalRoot(uid);
+    const expected = path.join(await fsp.realpath(root), path.relative(root, file));
     if (await fsp.realpath(file) !== expected || !(await fsp.lstat(file)).isFile()) return null;
     return file;
   } catch { return null; }
@@ -828,6 +982,23 @@ export async function uploadTaskAttachment(
     // deletion. Keep existence, bytes and metadata in the deletion's lock.
     if (options.requireTask && !await getTask(uid, pid, tid)) return { ok: false as const, error: 'task_not_found' };
     return _uploadTaskAttachment(uid, pid, tid, name, buf, options);
+  });
+}
+
+/** Files selected while editing a saved task stay outside the task and sync. */
+export async function stageTaskAttachment(uid: string, pid: string, tid: string, draftId: string, name: string, buf: Buffer) {
+  validateTodoAttachmentDraftId(draftId);
+  if (!TASK_ID_RE.test(tid)) throw new Error('invalid taskId');
+  return withTaskUpdateLock(uid, pid, tid, async () => {
+    if (!await getTask(uid, pid, tid)) throw new Error('task_not_found');
+    const safe = _sanitiseAttachmentName(name);
+    if (!safe) throw new Error('invalid_name');
+    if (!_attachmentExtOk(safe)) throw new Error('unsupported_type');
+    if (!Buffer.isBuffer(buf) || buf.length > TASK_ATTACHMENT_MAX_BYTES) throw new Error('too_large');
+    const dir = taskAttachmentEditDir(uid, pid, tid, draftId);
+    requireTaskAttachmentDirectory(dir, userLocalRoot(uid));
+    await writeBytesAtomic(path.join(dir, safe), buf);
+    return { name: safe };
   });
 }
 
@@ -856,8 +1027,7 @@ async function _uploadTaskAttachment(
     log.warn('attachment upload', { user: maskId(uid), scope: _scopeLog(pid), tid: maskId(tid), attachment: logPathRef(safe), error: logErrorSummary(err) });
     return { ok: false, error: 'write_failed' };
   }
-  await _syncAttachmentList(uid, pid, tid);
-
+  await _updateAttachmentList(uid, pid, tid, safe, true);
   log.info('attachment uploaded', { user: maskId(uid), scope: _scopeLog(pid), tid: maskId(tid), attachment: logPathRef(safe), bytes: buf.length });
   return { ok: true, name: safe };
 }
@@ -881,16 +1051,27 @@ async function _deleteTaskAttachment(
     log.warn('attachment delete', { user: maskId(uid), scope: _scopeLog(pid), tid: maskId(tid), attachment: logPathRef(safe), error: logErrorSummary(err) });
     return { ok: false };
   }
-  await _syncAttachmentList(uid, pid, tid);
-
+  await _updateAttachmentList(uid, pid, tid, safe, false);
   return { ok: true };
 }
 
-/** Discard a whole draft attachment dir — the editor's "cancel" for a task that
- *  was never saved. Refuses to touch a live task's files (that goes through
- *  deleteTaskAttachment / deleteTask). */
-export async function discardTaskAttachmentDraft(uid: string, pid: string, tid: string): Promise<{ ok: boolean }> {
+/** Discard the editor's draft. The legacy create draft must still be unclaimed. */
+export async function discardTaskAttachmentDraft(uid: string, pid: string, tid: string, draftId?: string): Promise<{ ok: boolean }> {
   if (!TASK_ID_RE.test(tid)) return { ok: false };
+  if (draftId !== undefined) {
+    const dir = taskAttachmentEditDir(uid, pid, tid, validateTodoAttachmentDraftId(draftId));
+    return withTaskUpdateLock(uid, pid, tid, async () => {
+      requireTaskAttachmentDirectory(dir, userLocalRoot(uid));
+      // Leave a failed rollback's backups intact for recovery.
+      const files = await fsp.readdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      if (files.some(name => name.startsWith('.save-'))) return { ok: false };
+      await fsp.rm(dir, { recursive: true, force: true });
+      return { ok: true };
+    });
+  }
   return withTaskUpdateLock(uid, pid, tid, async () => {
     if (fs.existsSync(_taskFile(uid, pid, tid))) return { ok: false };
     try { fs.rmSync(_taskAttachmentsDir(uid, pid, tid), { recursive: true, force: true }); }

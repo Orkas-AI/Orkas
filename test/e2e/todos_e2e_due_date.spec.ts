@@ -29,8 +29,134 @@ const test = base.extend({
   },
 });
 
+for (const edit of ['different fields', 'same field', 'same value'] as const) {
+  test(`protects the latest to-do during concurrent edits of ${edit}`, async ({ orkas }, info) => {
+    const page = orkas.page!;
+    await page.evaluate(() => (window as any).setLang('zh'));
+    const { project } = await orkas.invoke<any>('projects.create', { name: 'Concurrent to-do edits' });
+    const projectId = project.project_id;
+    const original = 'Draft the release checklist';
+    const latest = 'Include the Windows checklist';
+    const myDraft = 'Include the macOS checklist';
+    const { task } = await orkas.invoke<any>('projects.tasks.create', {
+      projectId, content: original, due_at: '2099-03-02',
+    });
+    const taskId = task.id;
+    const read = async () => (await orkas.invoke<any>('projects.tasks.list', { projectId }))
+      .tasks.find((item: any) => item.id === taskId);
+    await page.evaluate(pid => (window as any).setView('project', pid), projectId);
+    await page.locator('[data-project-tab="todo"]').click();
+    const card = page.locator(`#project-todo-list .project-todo-item[data-tid="${taskId}"]`);
+    await expect(card).toContainText(original);
+    await card.hover();
+    await card.locator('[data-action="todo-menu"]').click();
+    await page.locator('.context-menu-item', { hasText: '编辑' }).click();
+    const input = page.locator('#project-todo-input');
+    await expect(input).toHaveValue(original);
+    await orkas.invoke('projects.tasks.update', { projectId, taskId, content: latest });
+    await expect(card).toContainText(latest);
+    const save = page.locator('#project-todo-save');
+    if (edit !== 'different fields') await input.fill(edit === 'same field' ? myDraft : latest);
+    await page.locator('#project-todo-due').fill('2099-03-09');
+    await save.click();
+    const editor = page.locator('#todo-editor-modal');
+    if (edit === 'same field') {
+      const conflict = page.locator('.ui-dialog-overlay.open', { hasText: latest });
+      await expect(conflict).toBeVisible();
+      await expect(conflict.locator('[data-act="ok"]')).toBeInViewport();
+      await conflict.locator('.ui-dialog').screenshot({ path: info.outputPath('todo-edit-conflict.png') });
+      expect(await read()).toMatchObject({ content: latest, due_at: '2099-03-02' });
+      await expect(input).toHaveValue(myDraft);
+      await conflict.locator('[data-act="cancel"]').click();
+      await expect(input).toHaveValue(myDraft);
+      await save.click();
+      await expect(conflict).toBeVisible();
+      await conflict.locator('[data-act="ok"]').click();
+      await expect(input).toHaveValue(myDraft);
+      expect(await read()).toMatchObject({ content: latest, due_at: '2099-03-02' });
+      const newer = 'Include both the Windows and Linux checklists';
+      await orkas.invoke('projects.tasks.update', { projectId, taskId, content: newer });
+      await save.click();
+      const freshConflict = page.locator('.ui-dialog-overlay.open', { hasText: newer });
+      await expect(freshConflict).toBeVisible();
+      expect(await read()).toMatchObject({ content: newer, due_at: '2099-03-02' });
+      await freshConflict.locator('[data-act="ok"]').click();
+      await save.click();
+    }
+    await expect(editor).not.toHaveClass(/\bopen\b/);
+    expect(await read()).toMatchObject({ content: edit === 'same field' ? myDraft : latest, due_at: '2099-03-09' });
+  });
+}
+
+test('creates independent to-dos for separate submissions with the same content', async ({ orkas }) => {
+  const page = orkas.page!;
+  const content = 'Submit the weekly progress report';
+  const modal = page.locator('#todo-editor-modal');
+  await openSidebarEntry(page, '#todos-btn');
+  const create = async (date: string) => {
+    await page.locator('#todos-add-btn').click();
+    await page.locator('#project-todo-input').fill(content);
+    await page.locator('#project-todo-due').fill(date);
+    await page.locator('#project-todo-save').click();
+    await expect(modal).not.toHaveClass(/\bopen\b/);
+  };
+  const tasks = async () => (await orkas.invoke<{ tasks: Array<{ id: string; content: string; due_at: string }> }>(
+    'projects.tasks.list', {},
+  )).tasks.filter(task => task.content === content);
+
+  await create('2099-02-27');
+  await create('2099-03-06');
+  await create('2099-03-06');
+  await expect(page.locator('#todos-content .project-todo-item', { hasText: content })).toHaveCount(3);
+  const saved = await tasks();
+  expect(saved.map(task => task.due_at).sort()).toEqual(['2099-02-27', '2099-03-06', '2099-03-06']);
+  expect(new Set(saved.map(task => task.id)).size).toBe(3);
+  const finished = saved.find(task => task.due_at === '2099-02-27')!;
+  await orkas.invoke('projects.tasks.complete', { taskId: finished.id });
+  await create(finished.due_at);
+  const weekly = (await tasks()).filter(task => task.due_at === finished.due_at);
+  expect(weekly).toHaveLength(2);
+  expect(weekly).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: finished.id, status: 'done' }),
+    expect.objectContaining({ status: 'todo' }),
+  ]));
+});
+
+test('recovers a saved to-do after its create response is lost', async ({ orkas }) => {
+  const page = orkas.page!;
+  await openSidebarEntry(page, '#todos-btn');
+  const content = 'Confirm the next report deadline';
+  const list = async () => (await orkas.invoke<{ tasks: Array<{ id: string; content: string }> }>(
+    'projects.tasks.list', {},
+  )).tasks.filter(task => task.content === content);
+  const modal = page.locator('#todo-editor-modal');
+  await page.locator('#todos-add-btn').click();
+  await page.locator('#project-todo-input').fill(content);
+  await orkas.electronApp!.evaluate(({ ipcMain }) => {
+    const handler = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+    ipcMain.removeHandler('orkas.invoke');
+    ipcMain.handle('orkas.invoke', async (event, packet) => {
+      if (packet.channel !== 'projects.tasks.create') return handler(event, packet);
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', handler);
+      const receipt = await handler(event, packet);
+      return receipt?.ok ? { ok: false, error: 'Controlled lost create response' } : receipt;
+    });
+  });
+  await page.locator('#project-todo-save').click();
+  const alert = page.locator('.ui-dialog-overlay.open').last();
+  await expect(alert.locator('.ui-dialog-message')).toBeVisible();
+  await expect(modal).toHaveClass(/\bopen\b/);
+  const committed = await list();
+  expect(committed).toHaveLength(1);
+  await alert.locator('[data-act="ok"]').click();
+  await page.locator('#project-todo-save').click();
+  await expect(modal).not.toHaveClass(/\bopen\b/);
+  expect(await list()).toEqual(committed);
+});
+
 for (const language of ['zh', 'en']) {
-  test(`keeps due-day attention visible until completion or rescheduling across entry points (${language})`, async ({ orkas }, info) => {
+  test(`keeps due-day attention visible until completion or rescheduling on the sidebar and boards (${language})`, async ({ orkas }, info) => {
     const page = orkas.page!;
     await page.evaluate(lang => (window as any).setLang(lang), language);
     await page.setViewportSize({ width: language === 'zh' ? 1024 : 1440, height: language === 'zh' ? 720 : 900 });
@@ -53,9 +179,7 @@ for (const language of ['zh', 'en']) {
       content: 'Future responsibility', due_at: dates.tomorrow });
     await expect(page.locator('#todos-due-dot')).toBeVisible();
     await openSidebarEntry(page, '#new-chat-btn');
-    const homeRow = page.locator(`[data-home-todo="${task.id}"]`);
-    await expect(homeRow.locator('.todo-due-dot')).toBeVisible();
-    await expect(homeRow).not.toContainText(language === 'zh' ? '已逾期' : 'Overdue');
+    await expect(page.locator('#todos-due-dot')).toBeVisible();
     await page.screenshot({ path: info.outputPath(`due-home-${language}.png`) });
     await openSidebarEntry(page, '#todos-btn');
     const chip = page.locator(`.todo-scope-chip[data-pid="${pid}"]`);
@@ -63,6 +187,7 @@ for (const language of ['zh', 'en']) {
     await chip.click();
     const card = page.locator(`#todos-content [data-tid="${task.id}"]`);
     await expect(card.locator('.todo-due-dot')).toBeVisible();
+    await expect(card).not.toContainText(language === 'zh' ? '已逾期' : 'Overdue');
     await page.screenshot({ path: info.outputPath(`due-board-${language}.png`) });
     // Reading is not acknowledgement of an unfinished deadline.
     await expect(page.locator('#todos-due-dot')).toBeVisible();

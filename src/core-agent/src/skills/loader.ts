@@ -9,6 +9,7 @@ import { errorCodeForLog } from "../shared/errors.js";
 const log = createLogger("skill-loader");
 
 interface SkillOrkasMeta {
+  imported_name?: string;
   descriptions?: { zh?: string; en?: string; [lang: string]: string | undefined };
   description_zh?: string;
   description_en?: string;
@@ -159,7 +160,7 @@ export class SkillLoader {
     const ownerAgent = (typeof data.ownerAgent === "string" && data.ownerAgent.trim()) || undefined;
     return {
       id,
-      name: declaredName,
+      name: sidecar.imported_name === declaredName ? id : declaredName,
       // Platform-managed packages own their localized descriptions directly
       // in SKILL.md. A sidecar pair remains a compatibility fallback for
       // custom and older external packages, and a single portable

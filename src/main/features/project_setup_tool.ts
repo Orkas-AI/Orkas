@@ -1,4 +1,4 @@
-/** One Commander-bound executor for giving this conversation's work a project. */
+/** One Commander-bound executor for project creation and conversation filing. */
 import { z } from 'zod';
 import type { AgentTool } from '../../core-agent/src/tools/base';
 import * as filing from './conversation_filing';
@@ -8,9 +8,13 @@ import * as projects from './projects';
 import { getActiveUserId } from './users';
 import { createLogger } from '../logger';
 import { logErrorSummary, maskId } from '../util/log-redact';
-import { projectGoalAndRecapEnabled } from '../util/project-feature-flags';
 
 const log = createLogger('project-setup-tool');
+
+const standaloneProjectCreatedListeners: Array<(event: { userId: string; projectId: string }) => void> = [];
+export function onStandaloneProjectCreated(listener: (event: { userId: string; projectId: string }) => void): void {
+  standaloneProjectCreatedListeners.push(listener);
+}
 
 /** Enough to open a backlog, not a planning surface: `todo_tasks` owns the rest. */
 const MAX_INITIAL_TODOS = 10;
@@ -24,7 +28,7 @@ const MAX_GOAL_CHARS = projectGoal.GOAL_MAX_CHARS;
 const ACTIONS = ['create', 'rename', 'set_goal', 'move_conversation', 'remove_conversation', 'add_agents'] as const;
 /** Fields each action reads; the rest are reported as ignored. */
 const ACTION_FIELDS: Readonly<Record<typeof ACTIONS[number], readonly string[]>> = {
-  create: ['name', 'todos', 'goal', 'success_criteria'],
+  create: ['name', 'todos', 'goal', 'success_criteria', 'archive_current_task'],
   rename: ['name'],
   set_goal: ['goal', 'success_criteria', 'status'],
   move_conversation: ['target_project'],
@@ -34,6 +38,7 @@ const ACTION_FIELDS: Readonly<Record<typeof ACTIONS[number], readonly string[]>>
 
 const schema = z.object({
   action: z.enum(ACTIONS),
+  archive_current_task: z.boolean().optional(),
   target_project: z.string().trim().min(1).max(128).optional(),
   agents: z.array(z.string().trim().min(1).max(128)).min(1).max(MAX_AGENTS).optional(),
   name: z.string().min(1).max(MAX_PROJECT_NAME_CHARS).optional(),
@@ -51,6 +56,59 @@ type AgentAddResult = (
   | { status: 'failed' | 'unconfirmed'; agent_id?: string; error: string }
 ) & { agent: string };
 
+type AgentAddCheck = 'disabled' | 'present' | 'binding';
+
+/** Resolve available local Agents consistently for the directory and save. */
+function agentAddCheck(
+  agents: typeof import('./agents'),
+  agent: import('./agents').AgentSummary,
+  bound: ReadonlySet<string>,
+): AgentAddCheck {
+  if (!agent.enabled) return 'disabled';
+  if (bound.has(agent.agent_id) || agents.agentPrioritySource(agent) === 'builtin') return 'present';
+  return 'binding';
+}
+
+type RosterAgent = import('./agents').AgentSummary;
+export type AddableProjectAgent = { agent_id: string; name: string; needsId: boolean };
+
+/** Exact IDs take precedence over names, including names of unavailable Agents. */
+function agentReferenceLookup(roster: readonly RosterAgent[]) {
+  const ids = new Map(roster.map(agent => [agent.agent_id, agent]));
+  const names = new Map<string, RosterAgent[]>();
+  for (const agent of roster) {
+    const matches = names.get(agent.name);
+    if (matches) matches.push(agent);
+    else names.set(agent.name, [agent]);
+  }
+  return (ref: string) => {
+    const exact = ids.get(ref);
+    return exact ? [exact] : names.get(ref) ?? [];
+  };
+}
+
+/** Account Agents that `add_agents` would add to this project now, in
+ * catalog order. Commander's Agent directory names them so a request for one
+ * is not mistaken for an unavailable Agent. */
+export async function addableProjectAgents(
+  userId: string,
+  projectId: string,
+): Promise<AddableProjectAgent[]> {
+  const project = await projects.getProject(userId, projectId);
+  if (!project) return [];
+  const agents = await import('./agents');
+  const [roster, bindings] = await Promise.all([agents.listAgentSummaries(), projects.getBindings(userId, projectId)]);
+  const bound = new Set(bindings.agents);
+  const lookup = agentReferenceLookup(roster);
+  return roster
+    .filter(agent => agentAddCheck(agents, agent, bound) === 'binding')
+    .map((agent) => {
+      const name = agent.name || agent.agent_id;
+      const matches = lookup(name.trim());
+      return { agent_id: agent.agent_id, name, needsId: matches.length !== 1 || matches[0] !== agent };
+    });
+}
+
 async function addExistingAgents(
   userId: string,
   project: projects.Project,
@@ -60,6 +118,7 @@ async function addExistingAgents(
   const pid = project.project_id;
   const agents = await import('./agents');
   const roster = await agents.listAgentSummaries();
+  const lookup = agentReferenceLookup(roster);
   const initial = await projects.getBindings(userId, pid);
   const bound = new Set(initial.agents);
   const results: AgentAddResult[] = [];
@@ -68,8 +127,7 @@ async function addExistingAgents(
       results.push({ agent: ref, status: 'failed', error: signal?.aborted ? 'cancelled' : 'account_changed' });
       continue;
     }
-    const exactId = roster.find(entry => entry.agent_id === ref);
-    const matches = exactId ? [exactId] : roster.filter(entry => entry.name === ref);
+    const matches = lookup(ref);
     if (matches.length !== 1) {
       results.push(!matches.length && bound.has(ref)
         ? { agent: ref, agent_id: ref, status: 'already_present' }
@@ -78,13 +136,12 @@ async function addExistingAgents(
     }
     const agent = matches[0];
     const identity = { agent: ref, agent_id: agent.agent_id };
-    if (!agent.enabled) {
+    const check = agentAddCheck(agents, agent, bound);
+    if (check === 'disabled') {
       results.push({ ...identity, status: 'failed', error: 'agent_disabled' });
       continue;
     }
-    // Built-in Agents are available in every project without being added.
-    if (bound.has(agent.agent_id)
-        || agents.agentPrioritySource(agent) === 'builtin') {
+    if (check === 'present') {
       results.push({ ...identity, status: 'already_present' });
       continue;
     }
@@ -114,19 +171,22 @@ export function createProjectSetupTool(opts: {
   /** The project this conversation already belongs to, when it has one. */
   projectId?: string | null;
 }): AgentTool {
-  const goalsEnabled = projectGoalAndRecapEnabled();
   return {
     name: 'project_setup',
-    description: `Create or rename a project, ${goalsEnabled ? 'set its goal, ' : ''}add existing Agents, or move the current conversation into or out of a project. `
+    description: `Create or rename a project, set its goal, add existing Agents, or move the current conversation into or out of a project. `
       + 'Conversation moves apply at turn end. Use `todo_tasks` for backlog changes.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: goalsEnabled ? [...ACTIONS] : ACTIONS.filter(action => action !== 'set_goal'),
-          description: `create: new project and file this conversation when the turn ends. ${goalsEnabled ? 'rename/set_goal' : 'rename'}: current or new project. `
-            + 'move_conversation/remove_conversation: change conversation membership only. add_agents: add existing Agents, keep the conversation where it is.',
+          enum: [...ACTIONS],
+          description: `create: new project; keep this conversation in place unless archive_current_task is true. rename/set_goal: current or pending project. `
+            + 'move_conversation/remove_conversation: change membership. add_agents: add existing Agents; no move.',
+        },
+        archive_current_task: {
+          type: 'boolean', default: false,
+          description: 'Create only. Default false, keeping the current task in place. True files an unfiled task and its member Agents at turn end; use only when the user requests it.',
         },
         target_project: {
           type: 'string', minLength: 1, maxLength: 128,
@@ -150,27 +210,26 @@ export function createProjectSetupTool(opts: {
           description: 'create only: the work to open the backlog with, one item per entry. '
             + 'They land in the new project, not the account-wide backlog.',
         },
-        ...(goalsEnabled ? {
-          goal: {
-            type: 'string',
-            maxLength: MAX_GOAL_CHARS,
-            description: 'create/set_goal: what the project is for, in one to three sentences in the user\'s language, '
-              + 'from what the user said or agreed to. Every conversation in the project receives it. '
-              + 'Omit when they stated none; set_goal keeps it when omitted and clears it when empty.',
-          },
-          success_criteria: {
-            type: 'array',
-            items: { type: 'string', minLength: 1, maxLength: projectGoal.SUCCESS_CRITERION_MAX_CHARS },
-            maxItems: projectGoal.SUCCESS_CRITERIA_MAX,
-            description: 'create/set_goal: how the user will know the goal is reached, one checkable statement each, '
-              + 'only as the user stated or agreed to; omit when they gave none. set_goal replaces the list; [] removes it.',
-          },
-          status: {
-            type: 'string',
-            enum: [...projectGoal.GOAL_STATUSES],
-            description: 'set_goal only: achieved once the user agrees the goal is reached; active reopens it. Omitted keeps it.',
-          },
-        } : {}),
+        goal: {
+          type: 'string',
+          maxLength: MAX_GOAL_CHARS,
+          description: 'create/set_goal: what the project is for, in one to three sentences in the user\'s language, '
+            + 'from what the user said or agreed to. Every conversation in the project receives it. '
+            + 'Omit when they stated none; set_goal keeps it when omitted and clears it when empty.',
+        },
+        success_criteria: {
+          type: 'array',
+          items: { type: 'string', minLength: 1, maxLength: projectGoal.SUCCESS_CRITERION_MAX_CHARS },
+          maxItems: projectGoal.SUCCESS_CRITERIA_MAX,
+          description: 'create/set_goal: how the user will know the goal is reached, one checkable statement each, '
+            + 'only as the user stated or agreed to; omit when they gave none. set_goal replaces the list; [] removes it.',
+        },
+        status: {
+          type: 'string',
+          enum: [...projectGoal.GOAL_STATUSES],
+          description: 'set_goal only: achieved when the user confirms every criterion (including approval of all required results), '
+            + 'confirms the whole goal if none are set, or explicitly agrees to mark it achieved. Your own assessment alone is not enough. active reopens it. Omitted keeps it.',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -183,7 +242,7 @@ export function createProjectSetupTool(opts: {
       if (input && typeof input === 'object' && 'action' in input && input.action === 'create'
         && 'target_project' in input && input.target_project !== undefined) {
         return fail(
-          'Omit target_project to create a new project and file this conversation in it. '
+          'Omit target_project to create a new project. Set archive_current_task to true only to file this conversation in it. '
           + 'To file this conversation in an existing project, use move_conversation with target_project.',
           { code: 'E_PROJECT_SETUP_TARGET_ON_CREATE', action: 'create', field: 'target_project' },
         );
@@ -193,14 +252,12 @@ export function createProjectSetupTool(opts: {
         return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; '));
       }
       const action = parsed.data.action;
-      if (!goalsEnabled && (action === 'set_goal' || (action === 'create'
-        && (parsed.data.goal !== undefined || parsed.data.success_criteria !== undefined || parsed.data.status !== undefined)))) {
-        const recovery = action === 'create' ? ' Omit goal, success_criteria and status to create the project.' : '';
-        return fail(`Saved project goals are unavailable while the Goal tab is off.${recovery}`, { code: 'E_PROJECT_GOAL_DISABLED' });
-      }
       // Never silently discard an explicit destination and execute a different mutation.
       if (!ACTION_FIELDS[action].includes('target_project') && parsed.data.target_project !== undefined) {
         return fail('target_project is only valid for move_conversation and add_agents');
+      }
+      if (action !== 'create' && parsed.data.archive_current_task !== undefined) {
+        return fail('archive_current_task is only valid for create', { field: 'archive_current_task', action });
       }
       if (action !== 'add_agents' && parsed.data.agents !== undefined) {
         return fail('agents is only valid for add_agents', { field: 'agents', action });
@@ -315,19 +372,26 @@ export function createProjectSetupTool(opts: {
       }
 
       if (!parsed.data.name) return fail('name is required to create a project');
-      const filed = await filing.fileConversationUnderNewProject(
-        opts.userId, opts.cid, parsed.data.name,
-        // A model turn cannot relocate its own conversation: the relocation
-        // refuses while this turn holds the session files open. The host
-        // completes it once the conversation goes quiescent.
-        { moveNow: false, uniquifyName: true },
-      );
-      if (!filed.ok) {
-        const error = (filed as { error: string }).error;
-
-        return fail(error);
+      const archive = parsed.data.archive_current_task === true;
+      let project: projects.Project;
+      let bound: string[] = [];
+      let unbound: string[] = [];
+      if (archive) {
+        // The host relocates at the quiescent boundary after this turn.
+        const filed = await filing.fileConversationUnderNewProject(
+          opts.userId, opts.cid, parsed.data.name,
+          { moveNow: false, uniquifyName: true },
+        );
+        if (filed.ok === false) return fail(filed.error);
+        ({ project, bound, unbound } = filed.result);
+      } else {
+        const created = await filing.createUniquelyNamedProject(opts.userId, parsed.data.name, true);
+        if (created.ok === false) return fail(created.error);
+        project = created.project;
+        for (const listener of standaloneProjectCreatedListeners) {
+          try { listener({ userId: opts.userId, projectId: project.project_id }); } catch { /* the project is already saved */ }
+        }
       }
-      const { project, bound, unbound } = (filed as { result: filing.ConversationFilingResult }).result;
 
       // The goal is the project's own record, not its rules: the goal tab shows
       // it and every conversation in the project receives it. A failed save is
@@ -356,7 +420,7 @@ export function createProjectSetupTool(opts: {
         }
       }
 
-      filing.setPendingConversationFilingTodoCount(opts.userId, opts.cid, project.project_id, created.length);
+      if (archive) filing.setPendingConversationFilingTodoCount(opts.userId, opts.cid, project.project_id, created.length);
 
       log.info(`project set up uid=${maskId(opts.userId)} cid=${maskId(opts.cid)} pid=${maskId(project.project_id)}`
         + ` todos=${created.length} rejected=${rejected.length} bound=${bound.length}`);
@@ -368,8 +432,8 @@ export function createProjectSetupTool(opts: {
           // The host may have suffixed a duplicate name, so tell the user what
           // the project is actually called.
           project_name: project.name,
-          // Not moved yet: the relocation runs when this turn ends.
-          applies: 'when_this_turn_ends',
+          archive_current_task: archive,
+          applies: archive ? 'when_this_turn_ends' : 'now',
           todos_created: created.length,
           ...(rejected.length ? { todos_rejected: rejected } : {}),
           ...(goalSaved !== undefined ? { goal_saved: goalSaved } : {}),

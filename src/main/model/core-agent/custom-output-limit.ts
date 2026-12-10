@@ -2,14 +2,13 @@
  * replay an accepted HTTP response. Learned fields are process-local only. */
 import { createHash } from 'node:crypto';
 import { createLogger } from '../../logger';
+import { readRejectedProviderParameter } from './provider-parameter-rejection';
 
 const log = createLogger('custom-output-limit');
 type Field = 'max_tokens' | 'max_completion_tokens';
 const FIELDS: readonly Field[] = ['max_tokens', 'max_completion_tokens'];
 const CACHE_LIMIT = 128;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const ERROR_BYTES = 16 * 1024;
-const ERROR_READ_MS = 2000;
 const learned = new Map<string, { field: Field; expires: number; version: number }>();
 let version = 0;
 
@@ -26,45 +25,6 @@ function swap(body: Record<string, unknown>, from: Field, to: Field): Record<str
   const next = { ...body, [to]: body[from] };
   delete next[from];
   return next;
-}
-
-/** Inspect only a bounded clone of a JSON rejection. A slow/malformed body
- * remains the SDK's original response; inspection cannot extend indefinitely. */
-async function unsupportedField(response: Response, field: Field, signal?: AbortSignal | null): Promise<boolean> {
-  if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')
-    || Number(response.headers.get('content-length')) > ERROR_BYTES || signal?.aborted) return false;
-  const reader = response.clone().body?.getReader();
-  if (!reader) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stop: () => void = () => {};
-  const stopped = new Promise<undefined>(resolve => {
-    stop = () => resolve(undefined);
-    timer = setTimeout(stop, ERROR_READ_MS);
-    signal?.addEventListener('abort', stop, { once: true });
-  });
-  try {
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    for (;;) {
-      const part = await Promise.race([reader.read(), stopped]);
-      if (!part) return false;
-      if (part.done) break;
-      bytes += part.value.byteLength;
-      if (bytes > ERROR_BYTES) return false;
-      chunks.push(part.value);
-    }
-    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    return record(parsed) && record(parsed.error)
-      && parsed.error.code === 'unsupported_parameter' && parsed.error.param === field;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', stop);
-    // Awaiting cancellation of a tee branch can wait for the original SDK
-    // branch to finish. It has not been handed to the SDK yet.
-    void reader.cancel().catch(() => {});
-  }
 }
 
 export function createCustomOutputLimitCompatibility(config: {
@@ -102,7 +62,9 @@ export function createCustomOutputLimitCompatibility(config: {
         if (!record(body)) return response;
         const field = limitField(body);
         const key = keyFor(body);
-        if (!field || !key || !await unsupportedField(response, field, init.signal) || init.signal?.aborted) return response;
+        if (!field || !key) return response;
+        const error = await readRejectedProviderParameter(response, init.signal);
+        if (error?.code !== 'unsupported_parameter' || error.param !== field || init.signal?.aborted) return response;
         const cached = get(key);
         if (cached?.field === field && cached.version <= startedVersion) learned.delete(key);
         const alternate: Field = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';

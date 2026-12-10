@@ -393,8 +393,14 @@ function checkLiveReadyExpectation(html) {
   const scripts = [...source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
     .map((match) => match[1])
     .join('\n');
+  // A state is named in markup, or assigned to the same attribute by a script
+  // through setAttribute or its dataset property (a comparison is not one).
   const exactDomStates = new Set(
-    [...source.matchAll(/\bdata-(?:(?:live|ui)-)?state=["']([^"']+)["']/gi)]
+    [
+      ...source.matchAll(/\bdata-(?:(?:live|ui)-)?state=["']([^"']+)["']/gi),
+      ...scripts.matchAll(/\.setAttribute\s*\(\s*["']data-(?:(?:live|ui)-)?state["']\s*,\s*["']([^"']+)["']\s*\)/gi),
+      ...scripts.matchAll(/\.dataset\.(?:liveState|uiState|state)\s*=(?!=)\s*["']([^"']+)["']/g),
+    ]
       .map((match) => normalizedState(match[1]))
       .filter((value) => /^[a-z][a-z0-9-]*$/.test(value)),
   );

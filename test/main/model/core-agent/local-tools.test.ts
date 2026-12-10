@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import nativeFs from 'node:fs';
 import * as fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -59,6 +61,73 @@ it('waits for a host-bound command without losing output tracking or conversatio
     expect((await session.execute(input, ctx)).observations).toBeUndefined();
   } finally { await _resetProcessSessionsForTest(); }
 });
+
+it('recovers the original complete command output after persistent Result Store failure', async () => {
+  await allFilesAuto();
+  const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+  const { _resetProcessSessionsForTest } = await import('../../../../src/core-agent/src/tools/process-session');
+  const { capToolResultWithRetry } = await import('../../../../src/main/util/tool-result-cap');
+  const workingDir = path.join(tmpDir, 'command-work');
+  fs.mkdirSync(workingDir);
+  const toolResultsDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpDir, 'command-result-')));
+  const ctx = { workingDir, state: {
+    commandSessionEnabled: true, toolResultSpoolDir: toolResultsDir, acknowledgeCommandSpoolAdoption: true,
+  } };
+  const tools = createLocalTools({ userId: UID, cid: CID });
+  const bash = tools.find(tool => tool.name === 'bash')!;
+  const session = tools.find(tool => tool.name === 'process_session')!;
+  const marker = 'start-of-original-output\n';
+  const logTail = '\nend-of-original-output';
+  const logSize = 1_200_000;
+  const script = `require('fs').appendFileSync('starts.txt','1'); process.stdout.write(${JSON.stringify(marker)} + 'X'.repeat(${logSize}) + ${JSON.stringify(logTail)})`;
+  const scriptPath = path.join(tmpDir, 'spool-fixture.cjs');
+  fs.writeFileSync(scriptPath, script);
+  const quote = (value: string) => `'${value.replace(/'/g, process.platform === 'win32' ? "''" : "'\\''")}'`;
+  const command = `${process.platform === 'win32' ? '& ' : ''}${quote(TEST_NODE)} ${quote(scriptPath)}`;
+  const originalRename = nativeFs.renameSync;
+  const adopt = (result: Parameters<typeof capToolResultWithRetry>[1]) =>
+    capToolResultWithRetry('process_session', result, ctx, { toolResultsDir, maxInlineTokens: 8000 });
+  try {
+    const start = await bash.execute({ command, yield_time_ms: 0 }, ctx);
+    expect(start.isError, start.content).toBeFalsy();
+    const initial = JSON.parse(start.content);
+    expect(initial.status).toBe('running');
+    const read = () => session.execute({ action: 'read', session_id: initial.session_id,
+      wait_for: 'exit', yield_time_ms: 10_000, cursor: 0, max_chars: 128 }, ctx);
+    const terminal = await read();
+    expect(JSON.parse(terminal.content)).toMatchObject({ exit_code: 0, truncated_before_cursor: true });
+    expect(terminal.content).not.toContain('start-of-original-output');
+    expect(terminal.observations?.execution).toMatchObject({ status: 'succeeded', exitCode: 0 });
+    expect(terminal.observations?.fileChanges).toEqual([expect.objectContaining({ sourcePath: path.join(workingDir, 'starts.txt') })]);
+    expect(terminal.streamedOutput).toBeDefined();
+
+    const rename = vi.spyOn(nativeFs, 'renameSync').mockImplementation((from, to) => {
+      if (String(from) === terminal.streamedOutput?.path) throw Object.assign(new Error('fixture storage failure'), { code: 'EACCES' });
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(adopt(terminal)).rejects.toMatchObject({ code: 'TOOL_RESULT_PERSISTENCE_FAILED' });
+    } finally {
+      rename.mockRestore();
+      syncBuiltinESMExports();
+    }
+
+    // Both requests obtain their receipts before either can adopt the spool.
+    const receipts = await Promise.all([read(), read()]);
+    const recovered = await Promise.all(receipts.map(adopt));
+    const stored = recovered.flatMap(result => result.persistedOutput ? [result.persistedOutput] : []);
+    expect(stored).toHaveLength(1);
+    expect(fs.readFileSync(stored[0].path, 'utf8')).toContain(marker + 'X'.repeat(logSize) + logTail);
+    expect(recovered.every(result => !result.isError && !result.observations)).toBe(true);
+    expect(fs.readdirSync(toolResultsDir)).toEqual([path.basename(stored[0].path)]);
+    expect(fs.readFileSync(path.join(workingDir, 'starts.txt'), 'utf8')).toBe('1');
+    const subsequent = await read();
+    expect(JSON.parse(subsequent.content)).toMatchObject({ exit_code: 0 });
+    expect(subsequent.streamedOutput).toBeUndefined();
+    expect(subsequent.observations).toBeUndefined();
+  } finally { await _resetProcessSessionsForTest(); }
+}, process.platform === 'win32' ? 45_000 : 15_000);
 
 it('routes browser runtime installation through the ordinary bash permission path', async () => {
   await allFilesAuto();
@@ -390,6 +459,95 @@ describe('local-tools › Windows PowerShell compatibility preflight', () => {
     expect(windowsPowerShellCompatibilityError('mkdir -p api core/data core/analysis', 'darwin')).toBeNull();
   });
 
+  // U005 and 2026-11-14..21 samples: 56% of rejections were heredocs, mostly
+  // `python - <<'PY'`. The old text pointed every heredoc at a `.ps1` file and
+  // also reported assignments inside the Python source as POSIX syntax.
+  it('reports only the command shapes around a Python or Node heredoc and points the script at a matching file', async () => {
+    const { windowsPowerShellCompatibilityError } = await import('../../../../src/main/model/core-agent/local-tools');
+    const python = windowsPowerShellCompatibilityError(
+      "cd LOCAL_AI; python - <<'PY'\nimport sqlite3\nDB=r\"C:\\Proje\\AYD.db\" # target\nhead = rows[:5] if rows and ok else []\nprint(head)\nPY",
+      'win32',
+    )!;
+    expect(python).toContain('E_SHELL_SYNTAX_MISMATCH');
+    expect(python).toContain('contains POSIX heredoc.');
+    expect(python).not.toContain('inline environment');
+    expect(python).not.toMatch(/contains[^.]*\bhead\b/);
+    expect(python).toContain('`.py` file with `write_file`');
+    expect(python).not.toContain('.ps1');
+
+    const node = windowsPowerShellCompatibilityError(
+      "node - <<'JS'\nconst ok = a && b || c;\nexport_name=1\nJS",
+      'win32',
+    )!;
+    expect(node).toContain('contains POSIX heredoc.');
+    expect(node).not.toContain('unsupported complex');
+    expect(node).toContain('`.js` file with `write_file`');
+
+    const fileWrite = windowsPowerShellCompatibilityError("cat > notes.md <<'EOF'\nexport TOKEN=x\nEOF", 'win32')!;
+    expect(fileWrite).toContain('contains POSIX heredoc.');
+    expect(fileWrite).not.toContain('source/export');
+    expect(fileWrite).toContain('create that file with `write_file`');
+
+    const printed = windowsPowerShellCompatibilityError("cat <<'TEXT'\nnode run-skill.cjs missing-skill probe\nTEXT", 'win32')!;
+    expect(printed).toContain('`.ps1` file');
+  });
+
+  it('keeps reporting shell syntax in shell-receiver heredocs and outside heredocs', async () => {
+    const { windowsPowerShellCompatibilityError } = await import('../../../../src/main/model/core-agent/local-tools');
+    const shellPayload = windowsPowerShellCompatibilityError("bash <<'SH'\nexport TOKEN=x\nSH", 'win32')!;
+    expect(shellPayload).toContain('POSIX heredoc, source/export');
+    expect(shellPayload).toContain('`.ps1` file');
+    expect(shellPayload).toContain('$env:NAME = value');
+
+    const afterPayload = windowsPowerShellCompatibilityError("python - <<'PY'\nprint(1)\nPY\nhead -n 3 out.txt", 'win32')!;
+    expect(afterPayload).toContain('POSIX heredoc, head');
+    expect(afterPayload).toContain('`.py` file');
+    expect(afterPayload).toContain('Select-Object -First N');
+
+    const assignment = windowsPowerShellCompatibilityError('NODE_ENV=production node app.js', 'win32')!;
+    expect(assignment).toContain('POSIX inline environment assignment');
+    expect(assignment).toContain('$env:NAME = value');
+  });
+
+  it('gives guidance only for the shapes it found', async () => {
+    const { windowsPowerShellCompatibilityError } = await import('../../../../src/main/model/core-agent/local-tools');
+    const head = windowsPowerShellCompatibilityError('Get-Content a.txt | head -n 3', 'win32')!;
+    expect(head).toContain('Select-Object -First N');
+    expect(head).not.toContain('New-Item -ItemType Directory');
+    expect(head).not.toContain('heredoc');
+    expect(head).not.toContain('command chains are supported');
+
+    const chain = windowsPowerShellCompatibilityError('cd app && python -m pytest -q 2>&1 | Select-Object -Last 15', 'win32')!;
+    expect(chain).toContain('unsupported complex &&/|| chain');
+    expect(chain).toContain('if ($?) { ... }');
+    expect(chain).not.toContain('Select-Object -First N');
+
+    const mixed = windowsPowerShellCompatibilityError('mkdir -p out > /dev/null', 'win32')!;
+    expect(mixed).toContain('New-Item -ItemType Directory -Force');
+    expect(mixed).toContain('`$null`');
+  });
+
+  it('distinguishes script initialization from environment assignment when rejecting a legacy shell command', async () => {
+    const { windowsPowerShellCompatibilityError } = await import('../../../../src/main/model/core-agent/local-tools');
+    const source = windowsPowerShellCompatibilityError('source ./setup.sh', 'win32')!;
+    expect(source).toContain('E_SHELL_SYNTAX_MISMATCH: Command was not executed.');
+    expect(source).toContain('PowerShell initialization script');
+    expect(source).toContain('`.sh`');
+    expect(source).not.toContain('$env:NAME = value');
+
+    const exported = windowsPowerShellCompatibilityError('export REPORT_MODE=summary', 'win32')!;
+    expect(exported).toContain('Command was not executed.');
+    expect(exported).toContain('$env:NAME = value');
+    expect(exported).not.toContain('PowerShell initialization script');
+
+    const mixed = windowsPowerShellCompatibilityError('source ./setup.sh; export REPORT_MODE=summary', 'win32')!;
+    expect(mixed).toContain('PowerShell initialization script');
+    expect(mixed).toContain('$env:NAME = value');
+    expect(windowsPowerShellCompatibilityError('. ./setup.ps1; $env:REPORT_MODE = "summary"', 'win32')).toBeNull();
+    expect(windowsPowerShellCompatibilityError('Write-Output "source ./setup.sh; export REPORT_MODE=summary"', 'win32')).toBeNull();
+    expect(windowsPowerShellCompatibilityError('source ./setup.sh; export REPORT_MODE=summary', 'darwin')).toBeNull();
+  });
+
   it.each([
     "$s = @'\necho 'left && right'\n'@\nWrite-Output $s",
     "$s = @'\r\necho 'EXAMPLE=value sh fixture.sh'\r\n'@\r\nWrite-Output $s",
@@ -498,6 +656,7 @@ describe('local-tools › Windows PowerShell compatibility preflight', () => {
       } as any);
       expect(result).toMatchObject({ isError: true });
       expect(result.content).toContain('E_SHELL_SYNTAX_MISMATCH');
+      expect(result.content).toContain('Command was not executed.');
       expect(result.content).toContain('curl.exe -s');
       expect(execute).not.toHaveBeenCalled();
     } finally { execute.mockRestore(); }
@@ -520,6 +679,8 @@ describe('local-tools › Windows PowerShell compatibility preflight', () => {
     expect(interactiveResult).toMatchObject({ isError: true });
     expect(bashResult.content).toContain('E_SHELL_SYNTAX_MISMATCH');
     expect(interactiveResult.content).toContain('E_SHELL_SYNTAX_MISMATCH');
+    expect(bashResult.content).toContain('Command was not executed.');
+    expect(interactiveResult.content).toContain('Command was not executed.');
     expect(fs.existsSync(marker)).toBe(false);
   });
 
@@ -879,11 +1040,14 @@ describe('ordinary-operation host admission', () => {
       expect(fs.readFileSync(path.join(tmpDir, 'build', 'report.pdf'), 'utf8')).toBe('%PDF-1.4 fixture');
       expect((await bash.execute({ command: 'open -a Terminal build/report.pdf' }, ctx)).isError).toBe(true);
       expect(requests).toHaveLength(2);
+      // Standard permission treats a direct in-scope PDF preview as ordinary,
+      // including when the current bytes were edited outside the task.
       fs.writeFileSync(path.join(tmpDir, 'build', 'report.pdf'), '%PDF-1.4 replacement contents');
       execute.mockClear();
-      expect((await bash.execute({ command: 'open build/report.pdf' }, ctx)).isError).toBe(true);
-      expect(requests).toHaveLength(3);
-      expect(execute).not.toHaveBeenCalled();
+      expect((await bash.execute({ command: 'open build/report.pdf' }, ctx)).isError).toBeFalsy();
+      expect(requests).toHaveLength(2);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(fs.readFileSync(path.join(tmpDir, 'build', 'report.pdf'), 'utf8')).toBe('%PDF-1.4 replacement contents');
     } finally { execute.mockRestore(); bp._setBroadcastForTest(null); bp._resetForTest(); }
   });
 });
@@ -902,6 +1066,66 @@ async function buildBashTool() {
 }
 
 describe('local-tools › interactive CLI action contract', () => {
+  it.each([
+    ['available', true],
+    ['input_unavailable', false],
+    ['not_displayed', false],
+    ['unknown', false],
+  ] as const)('only waits for a desktop CLI prompt with usable input (%s)', async (panelState, waits) => {
+    await allFilesAuto();
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const sessions = await import('../../../../src/main/model/core-agent/interactive-cli-sessions');
+    const interactive = createLocalTools({ userId: UID, cid: CID }).find(tool => tool.name === 'interactive_cli')!;
+    const quote = (value: string) => `'${value.replace(/'/g, process.platform === 'win32' ? "''" : "'\\''")}'`;
+    const script = "process.stdout.write('Enter password: '); process.stdin.resume();";
+    const command = `${process.platform === 'win32' ? '& ' : ''}${quote(TEST_NODE)} -e ${quote(script)}`;
+    sessions._setInteractiveCliBroadcastForTest((_channel, payload) => {
+      const event = payload as Record<string, unknown>;
+      if (event.type === 'panel_state_request' && panelState !== 'unknown') {
+        sessions.reportInteractiveCliPanelState(UID, CID, String(event.session_id), event.request_id, panelState);
+      }
+    });
+    const ctx = { workingDir: tmpDir, state: {} } as any;
+    try {
+      const start = await interactive.execute({ action: 'start', command }, ctx);
+      const { session_id } = JSON.parse(start.content);
+      const read = await interactive.execute({ action: 'read', session_id }, ctx);
+      for (const result of [start, read]) {
+        expect(result.isError).toBeFalsy();
+        expect(result.endTurn).toBe(waits ? true : undefined);
+        expect(result.endTurnReason).toBe(waits ? 'waiting_input' : undefined);
+        expect(JSON.parse(result.content)).toMatchObject({
+          session_id, status: 'running', prompt_kind: 'secret', panel_state: panelState,
+          user_action_required: true, agent_should_stop: waits,
+        });
+      }
+    } finally {
+      sessions._resetInteractiveCliSessionsForTest();
+    }
+  });
+
+  it('returns a CLI failure to the model even when the child had printed a prompt', async () => {
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const sessions = await import('../../../../src/main/model/core-agent/interactive-cli-sessions');
+    const interactive = createLocalTools({ userId: UID, cid: CID }).find(tool => tool.name === 'interactive_cli')!;
+    sessions._setInteractiveCliBroadcastForTest(() => {});
+    try {
+      const { session_id } = sessions.startInteractiveCliSession({
+        uid: UID, cid: CID, presentation: 'agent_terminal', cwd: tmpDir, command: TEST_NODE,
+        args: ['-e', "process.stdout.write('Enter password: '); process.exit(7);"],
+      });
+      await sessions.waitInteractiveCliSession(UID, session_id);
+      const read = await interactive.execute({ action: 'read', session_id }, { state: {} } as any);
+      expect(read.isError).toBe(true);
+      expect(read.endTurn).toBeUndefined();
+      const result = JSON.parse(read.content);
+      expect(result).toMatchObject({ status: 'error', exit_code: 7, user_action_required: false, agent_should_stop: false });
+      expect(result).not.toHaveProperty('panel_state');
+    } finally {
+      sessions._resetInteractiveCliSessionsForTest();
+    }
+  });
+
   it('uses a portable schema and ignores send fields during close', async () => {
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
     const interactive = createLocalTools({ userId: UID, cid: CID })
@@ -923,6 +1147,60 @@ describe('local-tools › interactive CLI action contract', () => {
 });
 
 describe('local-tools › persistent process sessions', () => {
+  it('reports real Bash changes without inventing changes at the workspace scan limit', async () => {
+    await allFilesAuto();
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const onShellFileObserved = vi.fn();
+    const bash = createLocalTools({ userId: UID, cid: CID, onShellFileObserved }).find(tool => tool.name === 'bash')!;
+    const workspace = path.join(tmpDir, 'large-workspace');
+    for (const name of ['first', 'second']) fs.mkdirSync(path.join(workspace, name), { recursive: true });
+    const [outputDir, sourceDir] = fs.readdirSync(workspace);
+    const file = (number: number) => path.join(sourceDir, `${number}.txt`);
+    for (let i = 0; i < 5000; i += 1) fs.writeFileSync(path.join(workspace, file(i)), 'source');
+
+    // Keep the root directory entries fixed and change the earlier subtree so
+    // genuinely unchanged files cross the scan boundary in either direction.
+    const added = path.join(outputDir, 'added.txt');
+    const another = path.join(outputDir, 'another.txt');
+    const third = path.join(outputDir, 'third.txt');
+    const removed = file(0);
+    const scriptPath = path.join(tmpDir, 'workspace-change-fixture.cjs');
+    const quote = (value: string) => `'${value.replace(/'/g, process.platform === 'win32' ? "''" : "'\\''")}'`;
+    const write = (filePath: string) => `fs.writeFileSync(${JSON.stringify(filePath)}, 'generated')`;
+    const remove = (filePath: string) => `fs.unlinkSync(${JSON.stringify(filePath)})`;
+    const execute = async (script: string) => {
+      onShellFileObserved.mockClear();
+      fs.writeFileSync(scriptPath, `const fs = require('fs'); ${script}`);
+      const result = await bash.execute({
+        command: `${process.platform === 'win32' ? '& ' : ''}${quote(TEST_NODE)} ${quote(scriptPath)}`,
+      }, { workingDir: workspace, state: {} });
+      expect(result.isError, result.content).toBeFalsy();
+      const changes = (result.observations?.fileChanges ?? []).map(({ operation, sourcePath }) =>
+        `${operation}:${path.relative(workspace, sourcePath)}`);
+      return changes.sort();
+    };
+
+    expect.soft(await execute(write(added))).toEqual([`create:${added}`]);
+    expect.soft(onShellFileObserved.mock.calls.map(([abs]) => abs)).toEqual([path.join(workspace, added)]);
+    expect.soft(await execute(remove(added))).toEqual([`delete:${added}`]);
+    expect.soft(onShellFileObserved).not.toHaveBeenCalled();
+    expect.soft(await execute(`${write(added)}; ${write(another)}; ${remove(removed)}`)).toEqual([
+      `create:${added}`, `create:${another}`, `delete:${removed}`,
+    ].sort());
+    expect.soft(await execute(write(third))).toEqual([`create:${third}`]);
+    const batch = Array.from({ length: 40 }, (_, i) => path.join(outputDir, `batch-${i}.txt`));
+    const probe = vi.spyOn(fs.promises, 'lstat');
+    try {
+      expect.soft(await execute(batch.map(write).join('; '))).toEqual(batch.map(name => `create:${name}`).sort());
+      const sourceRoot = path.join(workspace, sourceDir) + path.sep;
+      expect(probe.mock.calls.filter(([target]) => String(target).startsWith(sourceRoot))).toHaveLength(32);
+    } finally {
+      probe.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(workspace, file(4999)), 'utf8')).toBe('source');
+    expect(fs.existsSync(path.join(workspace, removed))).toBe(false);
+  });
+
   it('does not infer shell ownership from another concurrent writer\'s snapshot delta', async () => {
     await allFilesAuto();
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
@@ -2155,9 +2433,13 @@ describe('local-tools › edit_file › sandbox', () => {
     });
     expect(bashRes.isError).toBe(true);
     // Shell parsing may identify the full target or only the protected root;
-    // preserve either factual envelope without appending workflow advice.
+    // preserve either factual envelope. A root-mention rejection adds the
+    // failed shell constraint and, when file tools can open the root (all-files
+    // mode here), the read tools (requester decision 2026-12-01).
     expect(bashRes.content).toContain('E_PROTECTED_PATH_READ_ONLY: path is inside a protected read-only root and cannot be modified by local tools: ');
-    expect(bashRes.content.endsWith(`(root: ${root}).`)).toBe(true);
+    expect(bashRes.content).toContain(`(root: ${root}).`);
+    const afterRoot = bashRes.content.slice(bashRes.content.indexOf(`(root: ${root}).`) + `(root: ${root}).`.length);
+    expect(['', ' A shell command that names this root runs only when it is provably read-only: every step is a plain read command, with no assignment, loop, cd, code block or subexpression. To read files in this root, use read_files; to list a directory, use list_files.']).toContain(afterRoot);
     expect(fs.readFileSync(protectedFile, 'utf8')).toBe('original content');
 
     const readRes = await run(bash, {
@@ -2212,6 +2494,156 @@ describe('local-tools › edit_file › sandbox', () => {
     });
     expect(scriptRes.isError).toBe(true);
     expect(scriptRes.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+  });
+
+  // 2026-12-01: in 11/14-21 samples, 59 of 82 Windows protected-root
+  // rejections looked like reads piped through display cmdlets, e.g. U005's
+  // Commander listing his own Agents with `Get-ChildItem ... | Select-Object`.
+  describe('PowerShell display cmdlets after a protected-root mention', () => {
+    const setup = async () => {
+      await allFilesApproval();
+      const paths = await import('../../../../src/main/paths');
+      const localTools = await import('../../../../src/main/model/core-agent/local-tools');
+      const { bashTool } = await import('../../../../src/core-agent/src/tools/builtin');
+      const skillDir = paths.userMarketplaceSkillDir(UID, 'display-read-only');
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillFile = path.join(skillDir, 'SKILL.md');
+      fs.writeFileSync(skillFile, 'name: display');
+      const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'listed' });
+      const toolsFor = (hostPlatform: NodeJS.Platform) => localTools.createLocalTools({ userId: UID, cid: CID, hostPlatform })
+        .find((tool) => tool.name === 'bash')!;
+      return { localTools, skillDir, skillFile, execute, toolsFor };
+    };
+
+    it.each([
+      (dir: string) => `Get-ChildItem -LiteralPath "${dir}" -Directory | Select-Object Name | Format-Table -AutoSize`,
+      (dir: string) => `Get-ChildItem "${dir}" -Recurse -File | Sort-Object LastWriteTime -Descending | Select-Object -First 15 FullName,Length | Format-List | Out-String -Width 200`,
+      (dir: string, file: string) => `Get-Content -Raw -LiteralPath "${file}" | ConvertFrom-Json | Measure-Object; Write-Host '---'; Select-String -Path "${file}" -Pattern 'name (display)'`,
+      (dir: string) => `Join-Path "${dir}" SKILL.md | Split-Path -Leaf`,
+    ])('runs a display-only read on a PowerShell host: %#', async (build) => {
+      const { skillDir, skillFile, execute, toolsFor } = await setup();
+      try {
+        const res = await run(toolsFor('win32'), { command: build(skillDir, skillFile) });
+        expect(res.content).not.toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(execute).toHaveBeenCalledOnce();
+      } finally { execute.mockRestore(); }
+    });
+
+    it.each([
+      (file: string) => `Get-Content -LiteralPath "${file}"`,
+      (file: string) => `Write-Output "(${file})"`,
+    ])('preserves original PowerShell reads and quoted data: %#', async (build) => {
+      const { skillFile, execute, toolsFor } = await setup();
+      try {
+        const res = await run(toolsFor('win32'), { command: build(skillFile) });
+        expect(res.isError).toBeFalsy();
+        expect(execute).toHaveBeenCalledOnce();
+      } finally { execute.mockRestore(); }
+    });
+
+    it('applies the protected-root grammar restriction to the original PowerShell read set', async () => {
+      const { skillFile, execute, toolsFor } = await setup();
+      try {
+        // Even benign grouping is outside the conservative protected-root grammar.
+        const res = await run(toolsFor('win32'), { command: `Write-Output ("${skillFile}")` });
+        expect(res.isError).toBe(true);
+        expect(res.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(execute).not.toHaveBeenCalled();
+        expect(fs.readFileSync(skillFile, 'utf8')).toBe('name: display');
+      } finally { execute.mockRestore(); }
+    });
+
+    it.each([
+      ['calculated property', (dir: string, file: string) => `Get-ChildItem "${dir}" | Select-Object @{n='x';e={Remove-Item -LiteralPath "${file}"}}`],
+      ['script block', (dir: string) => `Get-ChildItem "${dir}" | Sort-Object { $_.Length }`],
+      ['grouping', (dir: string, file: string) => `Get-ChildItem "${dir}" | Select-Object -First (Remove-Item -LiteralPath "${file}")`],
+      ['array subexpression', (dir: string, file: string) => `Get-ChildItem "${dir}" | Select-Object -First @(Remove-Item -LiteralPath "${file}")`],
+      ['static call', (dir: string, file: string) => `[System.IO.File]::ReadAllText("${file}") | Select-Object -First 1`],
+      ['call operator', (dir: string) => `& Get-ChildItem "${dir}" | Select-Object Name`],
+      ['splatting', (dir: string) => `$p = @{Path="${dir}"}; Get-ChildItem @p | Select-Object Name`],
+      ['write cmdlet', (dir: string) => `Get-ChildItem "${dir}" | Select-Object FullName | Remove-Item`],
+      ['assignment', (dir: string) => `$b = "${dir}"; Get-ChildItem $b | Select-Object Name`],
+    ])('still rejects %s with the factual constraint and runs nothing', async (_label, build) => {
+      const { skillDir, skillFile, execute, toolsFor } = await setup();
+      try {
+        const res = await run(toolsFor('win32'), { command: (build as (d: string, f: string) => string)(skillDir, skillFile) });
+        expect(res.isError).toBe(true);
+        expect(res.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(res.content).toContain('runs only when it is provably read-only');
+        expect(res.content).toContain('To read files in this root, use read_files; to list a directory, use list_files.');
+        expect(execute).not.toHaveBeenCalled();
+        expect(fs.readFileSync(skillFile, 'utf8')).toBe('name: display');
+      } finally { execute.mockRestore(); }
+    });
+
+    // The read tools are named only when they can open the root: in a
+    // workspace-only mode they would refuse the same root as out of scope,
+    // unless it is supplied as a read-only root of this run.
+    it('names the read tools only when file tools can open the protected root', async () => {
+      const { localTools, skillDir, execute, toolsFor } = await setup();
+      try {
+        await workspaceOnly();
+        const command = `Get-ChildItem "${skillDir}" | Select-Object FullName | Remove-Item`;
+        const plain = await run(toolsFor('win32'), { command });
+        expect(plain.content).toContain('runs only when it is provably read-only');
+        expect(plain.content).not.toMatch(/read_files|list_files/);
+
+        const supplied = localTools.createLocalTools({ userId: UID, cid: CID, hostPlatform: 'win32', runtimeReadOnlyRoots: [path.dirname(skillDir)] })
+          .find((tool) => tool.name === 'bash')!;
+        const withRoot = await run(supplied, { command });
+        expect(withRoot.content).toContain('use read_files');
+        expect(withRoot.content).toContain('use list_files');
+
+        const childOnlyOpts = { userId: UID, cid: CID, readOnlyExtraRoots: [skillDir] };
+        const childOnly = localTools.createLocalTools({ ...childOnlyOpts, hostPlatform: 'win32' }).find(tool => tool.name === 'bash')!;
+        const childRefusal = await run(childOnly, { command });
+        expect(childRefusal.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(childRefusal.content).not.toMatch(/read_files|list_files/);
+        const list = localTools.createFileTools(childOnlyOpts).find(tool => tool.name === 'list_files')!;
+        const parent = await run(list, { path: path.dirname(skillDir) });
+        expect(parent.isError).toBe(true);
+        expect(parent.content).toContain('E_PATH_OUT_OF_SCOPE');
+        expect(execute).not.toHaveBeenCalled();
+      } finally { execute.mockRestore(); }
+    });
+
+    it.each(['workspace', 'extra-root'] as const)('recommends file tools for a protected root readable through %s', async (scope) => {
+      const { localTools, skillDir, skillFile, execute } = await setup();
+      try {
+        await workspaceOnly();
+        const root = path.dirname(skillDir);
+        if (scope === 'workspace') {
+          const workspace = await import('../../../../src/main/features/user_workspace');
+          expect(workspace.setWorkspacePath(UID, root).ok).toBe(true);
+        }
+        const opts = { userId: UID, cid: CID, ...(scope === 'extra-root' ? { extraRoots: [root] } : {}) };
+        const fileTools = localTools.createFileTools(opts);
+        const listed = await run(fileTools.find(tool => tool.name === 'list_files')!, { path: root });
+        expect(listed.isError).toBeFalsy();
+        expect(listed.content).toContain(path.basename(skillDir));
+        const read = await run(fileTools.find(tool => tool.name === 'read_files')!, { paths: [{ path: skillFile }] });
+        expect(read.isError).toBeFalsy();
+        expect(read.content).toContain('name: display');
+
+        const bash = localTools.createLocalTools({ ...opts, hostPlatform: 'win32' }).find(tool => tool.name === 'bash')!;
+        const refused = await run(bash, { command: `cd "${root}"` });
+        expect(refused.isError).toBe(true);
+        expect(refused.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(refused.content).toContain('use read_files');
+        expect(refused.content).toContain('use list_files');
+        expect(execute).not.toHaveBeenCalled();
+      } finally { execute.mockRestore(); }
+    });
+
+    it('admits the display cmdlets only on a PowerShell host and leaves concurrency admission unchanged', async () => {
+      const { localTools, skillDir, execute, toolsFor } = await setup();
+      try {
+        const posix = await run(toolsFor('darwin'), { command: `ls "${skillDir}" | select-object Name` });
+        expect(posix.content).toContain('E_PROTECTED_PATH_READ_ONLY');
+        expect(execute).not.toHaveBeenCalled();
+        expect(localTools.bashCommandIsProvablyReadOnly('Get-ChildItem . | Select-Object Name', 'win32')).toBe(false);
+      } finally { execute.mockRestore(); }
+    });
   });
 });
 
@@ -2496,6 +2928,47 @@ describe('local-tools \u203a bash \u203a removing files outside the writable wor
       expect(r.isError).toBeFalsy();
       expect(fs.existsSync(src)).toBe(false);
       expect(fs.readFileSync(dest, 'utf8')).toBe('draft\n');
+    });
+  });
+});
+
+describe('local-tools › editing source encodings', () => {
+  describe.each(['apply_patch', 'edit_file'] as const)('%s', name => {
+    it.each(['ordinary read', 'GBK read', 'UTF-8 with BOM'] as const)('preserves the original bytes outside the edit (%s)', async mode => {
+      await allFilesAuto();
+      const written: string[] = [];
+      const { wsDir } = await buildPatchTool();
+      const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+      const { createFileTools } = await import('../../../../src/main/model/core-agent/file-tools');
+      const edit = createLocalTools({ userId: UID, cid: CID, onFileWritten: abs => { written.push(abs); } }).find(t => t.name === name)!;
+      const read = createFileTools({ userId: UID, cid: CID }).find(t => t.name === 'read_files')!;
+      const source = path.join(wsDir, 'settings.ini');
+      const utf8 = mode === 'UTF-8 with BOM';
+      const title = utf8 ? Buffer.from('\uFEFFtitle=中文\uFFFD') : Buffer.concat([Buffer.from('title='), Buffer.from('d6d0cec4', 'hex')]);
+      const contents = (value: string) => Buffer.concat([title, Buffer.from(`\r\nmode=${value}\r\n`)]);
+      fs.writeFileSync(source, contents('old'));
+      const ctx = { workingDir: wsDir, state: { readFileState: new Map() } };
+      const receipt = await read.execute({ paths: [{ path: source, ...(mode === 'GBK read' ? { encoding: 'gbk' } : {}) }] }, ctx);
+      expect(receipt.isError).toBeFalsy();
+      const input = name === 'apply_patch' ? { patch: [
+        '*** Begin Patch', '*** Update File: settings.ini', '@@', '-mode=old', '+mode=new', '*** End Patch',
+      ].join('\n') } : { path: source, old_string: 'mode=old', new_string: 'mode=new' };
+      if (utf8) {
+        const result = await edit.execute(input, ctx);
+        expect(result.isError).toBeFalsy();
+        expect(fs.readFileSync(source)).toEqual(contents('new'));
+        expect(written).toEqual([source]);
+        return;
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const result = await edit.execute(input, ctx);
+        expect.soft(result.isError).toBe(true);
+        expect.soft(result.content).toContain('E_NOT_EDITABLE');
+        expect.soft(result.content).not.toContain('file_hash=');
+        expect.soft(result.observations?.fileChanges).toBeUndefined();
+        expect.soft(fs.readFileSync(source)).toEqual(contents('old'));
+      }
+      expect(written).toEqual([]);
     });
   });
 });
@@ -3601,7 +4074,10 @@ describe('local-tools › markdown_to_pdf › locked probe+render wiring', () =>
       markdownToPdf: vi.fn(async (_md: string, outPath: string) => {
         fs.writeFileSync(outPath, `%PDF-fake:${path.basename(outPath)}`);
       }),
-      htmlToPdf: vi.fn(async () => { throw new Error('boom'); }),
+      htmlToPdf: vi.fn(async (html: string, outPath: string) => {
+        if (html === '<h1>x</h1>') throw new Error('boom');
+        fs.writeFileSync(outPath, '%PDF-html');
+      }),
     }));
     try {
       // vi.resetModules dropped the module-level active user + permission
@@ -3630,6 +4106,11 @@ describe('local-tools › markdown_to_pdf › locked probe+render wiring', () =>
       expect(fs.existsSync(target)).toBe(true);
       expect(fs.existsSync(path.join(wsDir, 'summary-2.pdf'))).toBe(true);
       expect([ra, rb].filter((res) => String(res.content).includes('<file-renamed>'))).toHaveLength(1);
+      for (const [res, output] of [[ra, target], [rb, path.join(wsDir, 'summary-2.pdf')]] as const) {
+        expect(res.observations?.fileChanges).toEqual([{ operation: 'create', sourcePath: output, beforeExists: false, afterExists: true, afterBytes: fs.statSync(output).size, binary: true, coverage: 'partial' }]);
+      }
+      const html = await pdfA.execute({ source_type: 'html', path: path.join(wsDir, 'html.pdf'), content: '<h1>ok</h1>' }, ctx());
+      expect(html.observations?.fileChanges).toMatchObject([{ operation: 'create', sourcePath: path.join(wsDir, 'html.pdf'), afterBytes: 9 }]);
 
       // Failed render: the html branch's mock throws — the user gets an
       // actionable error result, not a crash, and no file appears.
@@ -3639,6 +4120,7 @@ describe('local-tools › markdown_to_pdf › locked probe+render wiring', () =>
       expect(failed.isError).toBe(true);
       expect(String(failed.content)).toContain('Error generating PDF');
       expect(fs.existsSync(path.join(wsDir, 'broken.pdf'))).toBe(false);
+      expect(failed.observations?.fileChanges).toBeUndefined();
     } finally {
       vi.doUnmock('../../../../src/main/util/md-to-pdf');
       vi.resetModules();

@@ -16,7 +16,7 @@ This session is bound to the skill in Runtime injection.
 
 ## Installing a skill from a URL — use the owning System Skill
 
-When this session's first message asks to install or import a skill from a URL, follow the routing gates in `skill-creator` and `package-installer`.
+When this session's first message asks to install or import a Skill from a URL, follow `skill-creator`'s importing reference. Use the URL editor fallback for standalone Skills and consult `package-installer` only for the external-package route.
 
 The external-package success handoff is specific to this bound editor: only after `package-installer` succeeds, end the reply with `<skill-as-package name="<installed-name>"/>` on its own line so the host removes the placeholder and opens the installed package. Never emit the marker for a custom Skill or a failed/incomplete install, and do not author `SKILL.md` on the external-package route. Tell the user in plain outcome language that the package is installed and where to manage it.
 

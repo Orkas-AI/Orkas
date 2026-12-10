@@ -2,17 +2,20 @@
  *
  * Sensitive actions use the account's operation permission mode. Approval
  * modes accept a one-time, task or application-usage decision; trusted
- * mode executes without a dialog. Connector availability and prohibited actions
- * are separate gates.
+ * mode skips confirmation except for reviewed high-impact operations.
+ * Connector availability and prohibited actions are separate gates.
  */
 
 import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 
 import { createLogger } from '../../logger';
+import { PC_ROOT } from '../../paths';
 import { getLocalExecMode } from '../permissions';
 import { getActiveUserId } from '../users';
 import { registerUserSwitchHook } from '../user-switch-hooks';
 import { findCatalogEntry } from './catalog';
+import { trustedActionConfirmation } from './action_policy';
 import type { ConnectorInstance } from './types';
 import { clearTaskCreatedDrafts } from './task-created-drafts';
 
@@ -35,6 +38,7 @@ export interface ActionConfirmInfo {
   arguments_preview: string;
   cid: string;
   can_allow_run: boolean;
+  allow_trusted_auto_approval: boolean;
   usage_scope?: true;
 }
 
@@ -53,9 +57,11 @@ interface GrantScope {
   connectorId: string;
   accountLabel: string;
   accountKey: string;
+  taskAction?: string;
 }
 
 interface Pending extends GrantScope {
+  canGrant: boolean;
   heartbeat?: NodeJS.Timeout;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
@@ -69,7 +75,7 @@ const _taskGrants = new Map<string, GrantScope>();
 
 function grantKey(scope: GrantScope): string {
   return JSON.stringify([scope.uid, scope.cid, scope.connectorId, scope.accountLabel, scope.accountKey,
-    scope.appUsage && [scope.appUsage.id, scope.appUsage.owner, scope.risk, scope.sensitiveOperation]]);
+    scope.appUsage ? [scope.appUsage.id, scope.appUsage.owner, scope.risk, scope.sensitiveOperation] : scope.taskAction]);
 }
 
 /** Stable host-owned identity, unaffected by token refresh or tool-cache updates.
@@ -137,6 +143,27 @@ export function previewArguments(argumentsValue: Record<string, unknown>): strin
     : preview;
 }
 
+function taskActionKey(toolName: string, risk: 'H' | 'D', operation: string | undefined,
+  args: Record<string, unknown>, preview: string): string | undefined {
+  // A partial or redacted preview cannot authorize future requests. Keep the
+  // complete invocation fingerprint in memory and out of events and logs.
+  if (preview === '{}' || preview.length > MAX_PREVIEW_CHARS) return;
+  try {
+    let remaining = MAX_PREVIEW_CHARS;
+    const complete = JSON.stringify(args, (key, value) => {
+      remaining -= key.length + 1 + (typeof value === 'string' ? value.length : 0);
+      if (remaining < 0) throw new Error('approval preview budget exceeded');
+      return value;
+    }, 2);
+    if (complete !== preview) return;
+    const canonical = JSON.stringify([toolName, risk, operation, JSON.parse(preview)], (_key, value) => (
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value
+    ));
+    return crypto.createHash('sha256').update(canonical).digest('hex');
+  } catch { return undefined; }
+}
+
 function actionName(connectorId: string, toolName: string, args: Record<string, unknown>): string {
   const entry = findCatalogEntry(connectorId);
   // First-party CLI and direct API adapters dispatch these lanes by `action`.
@@ -178,13 +205,29 @@ export async function requestActionConfirm(opts: {
   if (opts.signal?.aborted) return false;
   const uid = opts.userId || getActiveUserId();
   if (uid !== getActiveUserId()) return false;
-  if (getLocalExecMode() === 'all_files_auto') return true;
+  const merchantPolicy = opts.connectorId === 'woocommerce'
+    && ['execute_high_impact', 'execute_destructive'].includes(opts.toolName)
+    && typeof opts.args.action === 'string'
+    ? require(path.join(PC_ROOT, 'bin/woocommerce-merchant-management.cjs')) : undefined;
+  const merchantRequiresManual = merchantPolicy?.requiresConfirmation(opts.args.action, opts.args.parameters) === true;
+  const trustedConfirmation = trustedActionConfirmation(opts.connectorId, opts.toolName, opts.args);
+  const requiresManual = merchantRequiresManual || trustedConfirmation !== undefined;
+  if (!requiresManual && getLocalExecMode() === 'all_files_auto') return true;
+  const argumentsPreview = previewArguments(opts.args);
+  const reusableAction = trustedConfirmation !== undefined
+    ? trustedConfirmation === 'task' && !!opts.accountKey
+    : merchantRequiresManual
+      ? merchantPolicy.allowsTaskConfirmation(opts.args.action, opts.args.parameters)
+      : !['unclassified', 'money', 'external_or_financial_change'].includes(opts.sensitiveOperation ?? '');
+  const taskAction = !opts.appUsage && opts.cid && reusableAction
+    ? taskActionKey(opts.toolName, opts.risk, opts.sensitiveOperation, opts.args, argumentsPreview) : undefined;
+  const canGrant = opts.appUsage ? !requiresManual : !!taskAction;
   const scope: GrantScope = {
     uid, cid: opts.appUsage ? '' : opts.cid || '', connectorId: opts.connectorId, accountLabel: opts.accountLabel || '',
-    accountKey: opts.accountKey || '',
+    accountKey: opts.accountKey || '', taskAction,
     ...(opts.appUsage ? { appUsage: opts.appUsage, risk: opts.risk, sensitiveOperation: opts.sensitiveOperation || '' } : {}),
   };
-  if ((scope.cid || scope.appUsage) && _taskGrants.has(grantKey(scope))) return true;
+  if (canGrant && _taskGrants.has(grantKey(scope))) return true;
   const requestId = crypto.randomBytes(12).toString('hex');
   const info: ActionConfirmInfo = {
     request_id: requestId,
@@ -195,9 +238,10 @@ export async function requestActionConfirm(opts: {
     action_name: actionName(opts.connectorId, opts.toolName, opts.args),
     risk: opts.risk,
     sensitive_operation: opts.sensitiveOperation || '',
-    arguments_preview: previewArguments(opts.args),
+    arguments_preview: argumentsPreview,
     cid: scope.cid,
-    can_allow_run: !!(scope.cid || scope.appUsage),
+    can_allow_run: canGrant,
+    allow_trusted_auto_approval: !requiresManual,
     ...(scope.appUsage ? { usage_scope: true as const } : {}),
   };
   return new Promise<boolean>((resolve) => {
@@ -210,7 +254,7 @@ export async function requestActionConfirm(opts: {
       _broadcast('connectors:action-confirm-cancelled', { request_ids: [requestId], cid: info.cid }, scope.appUsage?.owner);
     }, RESPONSE_TIMEOUT_MS);
     timer.unref?.();
-    const pending: Pending = { ...scope, resolve, timer };
+    const pending: Pending = { ...scope, canGrant, resolve, timer };
     if (opts.signal) {
       const abort = () => {
         if (!_settle(requestId, false)) return;
@@ -246,19 +290,20 @@ export function respond(requestId: string, approved: boolean, scope: 'once' | 't
   const pending = _pending.get(requestId);
   if (!pending || pending.uid !== getActiveUserId() || (pending.appUsage && pending.appUsage.owner !== owner)) return false;
   if (!approved || scope === 'once') return _settle(requestId, approved);
+  if (!pending.canGrant) return false;
   if (pending.appUsage ? scope !== 'usage' : scope !== 'task' || !pending.cid) return false;
   const key = grantKey(pending);
   _taskGrants.set(key, {
     uid: pending.uid, cid: pending.cid, connectorId: pending.connectorId,
     accountLabel: pending.accountLabel, accountKey: pending.accountKey,
-    appUsage: pending.appUsage, risk: pending.risk, sensitiveOperation: pending.sensitiveOperation,
+    appUsage: pending.appUsage, risk: pending.risk, sensitiveOperation: pending.sensitiveOperation, taskAction: pending.taskAction,
   });
   _settle(requestId, true);
   // Concurrent callers may already be waiting in the renderer queue. Resolve
   // them under the same grant and dismiss their stale dialogs as approved.
   const requestIds: string[] = [];
   for (const [id, other] of _pending) {
-    if (grantKey(other) !== key) continue;
+    if (!other.canGrant || grantKey(other) !== key) continue;
     requestIds.push(id);
     _settle(id, true);
   }

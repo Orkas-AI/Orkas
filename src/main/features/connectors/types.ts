@@ -59,6 +59,8 @@ export interface ConnectorActionPolicy {
   confirmation: 'none' | 'preview' | 'fresh' | 'destructive';
   sensitive_operation?: string;
   max_batch_size: number;
+  /** Additional vendor scopes for this action. The connection can work without them. */
+  oauth_scopes?: string[];
 }
 
 /** Connector status. Every value records an outcome that actually happened — no state here is
@@ -146,6 +148,8 @@ export interface ConnectorInstance {
    *  The manager rewrites the transport env at spawn time using `oauth_grant.access_token`;
    *  refresh logic in `oauth.ts::refreshIfStale` runs before connect / after a 401. */
   oauth_grant?: OAuthGrant;
+  /** Persisted with the encrypted OAuth grant so interrupted cleanup can resume. */
+  oauth_revocation?: { disconnect_grant_id?: string; replaced_grant_ids?: string[] };
   /** Legacy incoming-webhook targets retained for decrypting existing connections. */
   discord_webhook_targets?: DiscordWebhookTarget[];
   /** DCR-issued client identity for MCP-spec auth (`auth_mode === 'mcp_dcr'`). The public build
@@ -376,6 +380,8 @@ export interface OAuthGrant {
   /** Optional human-readable label (e.g. the email associated with the grant). Filled by
    *  per-provider modules' `fetch_account_label()` after exchange. */
   account_label?: string;
+  /** Data center and product authorized by Zoho. Supplied only by the Server OAuth bridge. */
+  zoho_context?: { region: string; catalog_id: string };
 }
 
 export interface ComposioGrant {
@@ -397,7 +403,7 @@ export type CatalogCategory =
 
 export type AuthMode = 'server_bridge' | 'mcp_dcr' | 'composio' | 'local_cli' | 'local_api';
 
-export interface LocalCliConfig {
+export interface NpmLocalCliConfig {
   provider: 'wecom' | 'lark' | 'dingtalk' | 'xero';
   /** Lark CLI serves both the China Feishu and international Lark brands. */
   brand?: 'feishu' | 'lark';
@@ -409,6 +415,14 @@ export interface LocalCliConfig {
    *  surfaces remain unavailable even when a future CLI release adds them. */
   allowed_domains: string[];
 }
+
+export type LocalCliConfig = NpmLocalCliConfig | {
+  provider: 'wps365';
+  package_name: string;
+  package_version: string;
+  executable: string;
+  allowed_domains: string[];
+};
 
 export interface LocalApiConfig {
   provider:
@@ -524,6 +538,10 @@ export interface CatalogEntry extends LocalizedCatalogCopy<'description'> {
    *  when that happens the token exchange still succeeds but downstream APIs fail with 403s.
    *  Entries that set this are rejected immediately after OAuth if any required scope is absent. */
   required_oauth_scopes?: string[];
+  /** Use the published Orkas client metadata document when the provider requires it. */
+  oauth_client_metadata?: true;
+  /** Exact OAuth resource for a built-in stdio adapter that wraps a hosted MCP server. */
+  oauth_resource_url?: string;
   /** Exact MCP tool names this catalog connector may expose and execute. The provider remains
    *  authoritative for account/role permissions, but a newly added upstream tool is denied until
    *  Orkas has reviewed and pinned it here. Omit only for legacy catalog entries whose tool
@@ -539,11 +557,11 @@ export interface CatalogEntry extends LocalizedCatalogCopy<'description'> {
   connection_setup?: CatalogConnectionSetup;
   /** Bundled, on-demand setup notes for this exact connection method; not a Skill. */
   setup_guide_id?: string;
-  /** Multiple provider editions/environments shown under one product card. Each variant remains
+  /** Multiple authorization methods or provider editions shown under one product card. Each variant remains
    *  a real, independently version-safe catalog id; older clients ignore unknown variants. */
   connection_variants?: CatalogConnectionVariant[];
   /** Controls selector copy. Region/edition choices must not inherit Sandbox warnings. */
-  connection_variant_kind?: 'environment' | 'region';
+  connection_variant_kind?: 'environment' | 'region' | 'method';
   /** Hide this concrete variant as its own card; `catalog_parent_id` owns its UI surface. */
   catalog_parent_id?: string;
   /** MCP server config + how the access_token maps into env / headers. Null when this entry is

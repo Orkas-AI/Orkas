@@ -8,13 +8,14 @@ const projectSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/m
 
 function harness(invoke: (channel: string, args: any) => Promise<any>) {
   const error = { hidden: true };
+  const failedScopes = { textContent: '' };
   const busy: string[] = [];
   const warnings: string[] = [];
   const context = vm.createContext({
     currentView: 'todos', setTimeout, clearTimeout,
     document: {
       readyState: 'loading', addEventListener() {},
-      getElementById: (id: string) => id === 'todos-error' ? error : { setAttribute: (_: string, value: string) => busy.push(value) },
+      getElementById: (id: string) => id === 'todos-error' ? error : id === 'todos-error-scopes' ? failedScopes : { setAttribute: (_: string, value: string) => busy.push(value) },
     },
     window: { orkas: { invoke } },
     t: (key: string) => key,
@@ -27,7 +28,7 @@ function harness(invoke: (channel: string, args: any) => Promise<any>) {
   // This layer owns request ordering/state; real rendering and IPC are covered
   // by todos_e2e_board. Do not let the fixture supply computed task data.
   vm.runInContext('_renderGlobalTodos = () => {}', context);
-  return { context, error, warnings, busy, groups: () => JSON.parse(vm.runInContext('JSON.stringify(_globalTodoGroups)', context)) };
+  return { context, error, failedScopes, warnings, busy, groups: () => JSON.parse(vm.runInContext('JSON.stringify(_globalTodoGroups)', context)) };
 }
 
 /** An account with two projects whose task lists the test mutates between
@@ -295,7 +296,7 @@ describe('global backlog scope refresh', () => {
     },
   );
 
-  it('keeps the last painted view when a scope reload fails, then reloads everything on the next change', async () => {
+  it('retains a failed scope while refreshing healthy scopes and retries only the failed scope', async () => {
     const f = backlogFixture();
     await f.context.loadGlobalTodos();
     f.failing.add('b');
@@ -305,16 +306,26 @@ describe('global backlog scope refresh', () => {
     expect(f.sections()).toEqual([['Alpha', 'todo'], ['Beta', 'todo']]);
     expect(f.busy.at(-1)).toBe('false');
 
-    f.failing.clear();
+    f.tasks.a = [{ id: 'a1', title: 'a', status: 'review' }];
     f.calls.length = 0;
-    await f.context._refreshGlobalTodos('b');
-    expect(f.calls[0]).toBe('projects.list:-');
+    await f.context._refreshGlobalTodos('a');
+    expect(f.calls.filter(call => call.startsWith('projects.tasks.list:'))).toEqual(['projects.tasks.list:a']);
+    expect(f.sections()).toEqual([['Alpha', 'review'], ['Beta', 'todo']]);
+    expect(f.failedScopes.textContent).toContain('Beta');
+    expect(f.error.hidden).toBe(false);
+    f.failing.clear();
+    f.tasks.b = [];
+    f.calls.length = 0;
+    await f.context._retryGlobalTodos();
+    expect(f.calls.filter(call => call.startsWith('projects.tasks.list:'))).toEqual(['projects.tasks.list:b']);
+    expect(f.calls).not.toContain('projects.list:-');
+    expect(f.sections()).toEqual([['Alpha', 'review']]);
     expect(f.error.hidden).toBe(true);
   });
 });
 
 describe('global backlog refresh and recovery', () => {
-  it('retains the last complete view when one project fails, then retries without duplicating tasks', async () => {
+  it('accepts fresh results from healthy projects while retaining only the failed project snapshot', async () => {
     let fail = false;
     const h = harness(async (channel, args) => {
       if (channel === 'projects.list') return { ok: true, projects: [{ project_id: 'a', name: 'Alpha' }, { project_id: 'b', name: 'Beta' }] };
@@ -330,12 +341,68 @@ describe('global backlog refresh and recovery', () => {
     await h.context.loadGlobalTodos();
     expect(h.error.hidden).toBe(false);
     expect(h.warnings).toEqual(['load global todos failed']);
-    expect(h.groups().map((group: any) => group.tasks[0].status)).toEqual(['todo', 'todo']);
+    expect(h.groups().map((group: any) => group.tasks[0].status)).toEqual(['review', 'todo']);
+    expect(h.failedScopes.textContent).toContain('Beta');
     fail = false;
     await h.context.loadGlobalTodos();
     expect(h.error.hidden).toBe(true);
     expect(h.groups().flatMap((group: any) => group.tasks)).toHaveLength(2);
     expect(h.busy.at(-1)).toBe('false');
+  });
+
+  it('shows healthy projects on first load even if global and another project cannot be read', async () => {
+    const f = backlogFixture();
+    f.failing.add('');
+    f.failing.add('a');
+    await f.context.loadGlobalTodos();
+    expect(f.sections()).toEqual([['Beta', 'todo']]);
+    expect(f.failedScopes.textContent).toContain('todo.global');
+    expect(f.failedScopes.textContent).toContain('Alpha');
+    expect(f.error.hidden).toBe(false);
+    f.failing.clear();
+    f.calls.length = 0;
+    await f.context._retryGlobalTodos();
+    expect(f.calls.filter(call => call.startsWith('projects.tasks.list:')).sort()).toEqual(['projects.tasks.list:-', 'projects.tasks.list:a']);
+    expect(f.sections()).toEqual([['Alpha', 'todo'], ['Beta', 'todo']]);
+    expect(f.error.hidden).toBe(true);
+  });
+
+  it('retains the last view when the project catalog itself fails, and removes a deleted scope on recovery', async () => {
+    let catalogFails = false;
+    let projects = [{ project_id: 'a', name: 'Alpha' }, { project_id: 'b', name: 'Beta' }];
+    const calls: string[] = [];
+    const h = harness(async (channel, args) => {
+      calls.push(channel);
+      if (channel === 'projects.list') return catalogFails ? { ok: false } : { ok: true, projects };
+      if (channel === 'agents.list') return { agents: [] };
+      if (channel === 'projects.bindings.list') return { ok: true, agentDetails: [] };
+      if (channel === 'projects.tasks.list') return { ok: true, tasks: args.projectId ? [{ id: args.projectId, status: 'todo' }] : [] };
+      return { ok: true };
+    });
+    await h.context.loadGlobalTodos();
+    catalogFails = true;
+    await h.context.loadGlobalTodos();
+    expect(h.groups().map((group: any) => group.project.name)).toEqual(['Alpha', 'Beta']);
+    expect(h.error.hidden).toBe(false);
+    catalogFails = false;
+    projects = projects.filter(project => project.project_id === 'a');
+    calls.length = 0;
+    await h.context._retryGlobalTodos();
+    expect(calls[0]).toBe('projects.list');
+    expect(h.groups().map((group: any) => group.project.name)).toEqual(['Alpha']);
+    expect(h.error.hidden).toBe(true);
+  });
+
+  it('does not reuse a failed project snapshot from a different account', async () => {
+    const f = backlogFixture();
+    f.context.currentUserId = 'first';
+    await f.context.loadGlobalTodos();
+    f.context.currentUserId = 'second';
+    f.failing.add('a');
+    f.tasks.b = [{ id: 'other', title: 'second account', status: 'done' }];
+    await f.context.loadGlobalTodos();
+    expect(f.sections()).toEqual([['Beta', 'done']]);
+    expect(f.error.hidden).toBe(false);
   });
 
   it('does not let a delayed pre-delete response restore a task after a successful reload', async () => {
@@ -429,6 +496,29 @@ describe('opening a to-do from a shortcut', () => {
     await f.context.loadGlobalTodos();
     expect(f.error.hidden).toBe(true);
     expect(vm.runInContext('_globalTodoPendingFocus', f.context)).toBe(null);
+  });
+
+  it('keeps a notification target pending during a failed scope read, then reveals it after recovery', async () => {
+    const f = backlogFixture();
+    const notices: string[] = [];
+    const target = todoRow('b1', true);
+    target.dataset.pid = 'b';
+    const host = { setAttribute() {}, querySelectorAll: () => [target] };
+    f.context.setView = () => {};
+    f.context.uiToast = (message: string) => notices.push(message);
+    f.context.document.getElementById = (id: string) => id === 'todos-error' ? f.error : host;
+    f.failing.add('b');
+    f.context.focusTodo('b', 'b1', { entryPoint: 'todo_notification', reportMissing: true });
+    await f.context.loadGlobalTodos();
+    expect(notices).toEqual([]);
+    expect(target.classes.has('is-highlighted')).toBe(false);
+    // The by-project view falls back to the first visible scope while B is unavailable.
+    vm.runInContext("_globalTodoActiveScope = 'a'", f.context);
+    f.failing.clear();
+    await f.context._retryGlobalTodos();
+    expect(vm.runInContext('_globalTodoActiveScope', f.context)).toBe('b');
+    expect(target.classes.has('is-highlighted')).toBe(true);
+    expect(notices).toEqual([]);
   });
 
   it('reports a notification target removed between validation and page load', async () => {

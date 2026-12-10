@@ -1,7 +1,7 @@
 import { openSidebarEntry, expect, test } from './fixtures/orkas';
 
 for (const language of ['zh', 'en']) {
-  test(`shows framed empty lanes and usable collapsed strips on every todo board (${language})`, async ({ orkas }, testInfo) => {
+  test(`shows framed empty groups and readable full-width collapsed headers on every todo board (${language})`, async ({ orkas }, testInfo) => {
     const page = orkas.page!;
     await page.evaluate(lang => (window as any).setLang(lang), language);
     await page.setViewportSize({ width: language === 'zh' ? 1440 : 1024, height: language === 'zh' ? 900 : 720 });
@@ -35,13 +35,15 @@ for (const language of ['zh', 'en']) {
       const done = board.locator('.todo-column.is-done');
       const completed = done.locator(`.project-todo-item[data-tid="${task.id}"]`);
       await expect(done.locator('.todo-collapse')).toHaveAttribute('aria-expanded', 'false');
-      await expect(done).toHaveCSS('width', '40px');
-      await expect(done).toHaveCSS('height', '96px');
-      await expect(done.locator('.todo-collapse-label')).toHaveCSS('writing-mode', 'vertical-rl');
+      const boardWidth = await board.evaluate(element => element.getBoundingClientRect().width);
+      expect((await done.boundingBox())!.width).toBeCloseTo(boardWidth, 0);
+      expect((await done.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+      await expect(done.locator('.todo-collapse-label')).toHaveCSS('writing-mode', 'horizontal-tb');
+      await expect(done.locator('.project-detail-tab-count')).toHaveText('1');
       await expect(completed).toBeHidden();
       await page.screenshot({ path: testInfo.outputPath(`empty-lanes-${entry}-${language}.png`) });
 
-      // A collapsed lane keeps its work accessible and gives space back again.
+      // A collapsed group keeps its work accessible and releases vertical space.
       await done.locator('.todo-collapse').click();
       await expect(completed).toBeVisible();
       await expect.poll(async () => (await done.boundingBox())?.width || 0).toBeGreaterThanOrEqual(190);
@@ -51,21 +53,22 @@ for (const language of ['zh', 'en']) {
       await toggle.focus();
       await page.keyboard.press('Enter');
       await expect(empty).toBeHidden();
-      await expect(review).toHaveCSS('width', '40px');
-      await expect(review).toHaveCSS('height', '96px');
+      expect((await review.boundingBox())!.width).toBeCloseTo(boardWidth, 0);
+      expect((await review.boundingBox())!.height).toBeGreaterThanOrEqual(40);
       await expect(toggle).toHaveAccessibleName(language === 'zh' ? /^待确认\s*0$/ : /^Awaiting confirmation\s*0$/);
       await expect(toggle).toHaveAttribute('title', language === 'zh' ? '待确认' : 'Awaiting confirmation');
       const countFits = await toggle.locator('.project-detail-tab-count').evaluate(count => {
         const strip = count.closest('.todo-column')!.getBoundingClientRect();
         const number = count.getBoundingClientRect();
-        return number.height > 0 && number.bottom < strip.bottom;
+        return number.height > 0 && number.bottom < strip.bottom
+          && number.left >= strip.left && number.right <= strip.right;
       });
       expect(countFits).toBe(true);
       await page.keyboard.press('Enter');
       await expect(empty).toBeVisible();
       await expect(toggle).toBeFocused();
 
-      // Closing the remaining lanes should keep all four strips the same size.
+      // Every collapsed group spans the list in vertical workflow order.
       for (const status of ['todo', 'progress', 'review']) {
         await board.locator(`.todo-column.is-${status} .todo-collapse`).click();
       }
@@ -73,12 +76,13 @@ for (const language of ['zh', 'en']) {
       await expect(strips).toHaveCount(4);
       const bounds = await strips.evaluateAll(columns =>
         columns.map(column => {
-          const { top, height } = column.getBoundingClientRect();
-          return { top, height };
+          const { top, bottom, height, width } = column.getBoundingClientRect();
+          return { top, bottom, height, width };
         }),
       );
-      expect(bounds.map(({ height }) => height)).toEqual([96, 96, 96, 96]);
-      expect(new Set(bounds.map(({ top }) => top)).size).toBe(1);
+      expect(bounds.every(({ height, width }) => height >= 40 && Math.abs(width - boardWidth) <= 1)).toBe(true);
+      expect(bounds.every(({ top }, index) => index === 0 || top >= bounds[index - 1].bottom)).toBe(true);
+      expect(await host.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
       await page.screenshot({ path: testInfo.outputPath(`collapsed-lanes-${entry}-${language}.png`) });
     }
   });

@@ -46,6 +46,7 @@ type OrkasOptions = {
   /** Exercise native capture on machines/evaluators without GPU compositing. */
   softwareRendering?: boolean;
   captureRendererErrorWindows?: boolean;
+  traceDomSnapshots?: boolean;
   /** Keep storage-location probes isolated while allowing a non-temporary parent. */
   rootParent?: string;
   configuredModel?: boolean;
@@ -87,6 +88,7 @@ export type CliStubState = {
   modelListCalls: number;
   modelListResponses: number;
   codexResumeHangs?: number;
+  codexHoldThreadStart?: boolean;
   codexThreadRequests?: Array<{ method: string; pid: number }>;
   hermesFault?: 'version_unknown' | 'initialize_exit';
   hermesInitializations?: number;
@@ -154,6 +156,7 @@ type ModelToolScenario =
     purpose: string;
     invalidStartFirst: boolean;
     invalidStartIssued: boolean;
+    staleSelector: boolean;
     issued: boolean;
     toolLoadRequested: boolean;
   }
@@ -220,7 +223,7 @@ type ModelToolScenario =
   }
   | {
     kind: 'project-instructions';
-    instructions: string;
+    edit: { old_text?: string; new_text: string };
     finalText: string;
     beforeTool?: Promise<void>;
   }
@@ -331,6 +334,7 @@ for (const candidate of [
   'E2E_CLI_RESTART_STALE_BINDING',
   'E2E_CLI_SEND_NOW_ACTIVE',
   'E2E_CLI_SEND_NOW_FOLLOWUP',
+  'E2E_CLI_CHECKPOINT_CRASH',
   'E2E_OPENCODE_CUSTOM_PROJECT_DIR',
   'E2E_OPENCODE_FAILED_FILE_EDIT',
 ]) {
@@ -349,7 +353,16 @@ const invocation = {
 };
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 
-if (marker === 'E2E_CLI_SEND_NOW_ACTIVE') {
+if (marker === 'E2E_CLI_CHECKPOINT_CRASH') {
+  state.invocations.push(invocation);
+  writeState(state);
+  if (resumeSessionId && prompt.includes('<task-retry mode="resume">')) {
+    emit({ type: 'text', sessionID: sessionId, part: { text: 'E2E_CLI_CHECKPOINT_RESUMED' } });
+  } else {
+    emit({ type: 'step_start', sessionID: sessionId, part: { id: 'checkpoint-step' } });
+    setInterval(() => {}, 250);
+  }
+} else if (marker === 'E2E_CLI_SEND_NOW_ACTIVE') {
   state.invocations.push(invocation);
   writeState(state);
   setTimeout(() => {
@@ -591,6 +604,13 @@ input.on('line', line => {
   });
   writeState(state);
   send({ type: 'system', subtype: 'init', session_id: sessionId });
+  if (prompt.includes('E2E_CLI_CHECKPOINT_CRASH')) {
+    if (resumeSessionId && prompt.includes('<task-retry mode="resume">')) {
+      send({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'E2E_CLI_CHECKPOINT_RESUMED' }] } });
+      send({ type: 'result', subtype: 'success', session_id: sessionId, result: 'E2E_CLI_CHECKPOINT_RESUMED' });
+    }
+    return;
+  }
   if (prompt.includes('E2E_CLAUDE_STREAM_BODY')) {
     const id = 'claude-stream-body';
     const partial = event => send({ type: 'stream_event', event });
@@ -769,7 +789,14 @@ input.on('line', line => {
       : '';
     threadId = resumedThreadId || 'codex-e2e-' + String(++state.nextSession);
     writeState(state);
-    send({ id: message.id, result: { threadId } });
+    const respond = () => {
+      if (message.method === 'thread/start' && readState().codexHoldThreadStart) {
+        setTimeout(respond, 25);
+        return;
+      }
+      send({ id: message.id, result: { threadId } });
+    };
+    respond();
     return;
   }
   if (message.method === 'turn/start') {
@@ -790,6 +817,13 @@ input.on('line', line => {
     send({ method: 'turn/started', params: {
       threadId, turn: { id: turnId, status: 'inProgress' },
     } });
+    if (prompt.trimEnd().endsWith('E2E_CODEX_READ_SHARED_ATTACHMENT') || prompt.includes('E2E_CODEX_READ_DELEGATED_SHARED_ATTACHMENT')) {
+      const attachment = prompt.split('\n').find(line => line.startsWith('- ') && line.endsWith('cli-supplier-rates.txt'));
+      let contents = 'E2E_SHARED_ATTACHMENT_UNAVAILABLE';
+      try { if (attachment) contents = fs.readFileSync(attachment.slice(2), 'utf8'); } catch {}
+      finish(contents);
+      return;
+    }
     // A cancelled turn can appear in canonical recovery history. Only the
     // current synthetic task selects the post-Stop response; old hang/question
     // markers must not make this fresh request hang again.
@@ -811,6 +845,13 @@ input.on('line', line => {
       } } });
     }
     if (prompt.includes('E2E_CODEX_CRASH_PROCESS')) {
+      if (resumedThreadId && prompt.includes('<task-retry mode="resume">')) {
+        finish('E2E_CODEX_CRASH_RESUMED');
+        return;
+      }
+      const state = readState();
+      state.toolExecutions += 1;
+      writeState(state);
       const item = { id: 'crash-tool', type: 'commandExecution', command: 'fixture-check' };
       send({ method: 'item/started', params: { threadId, turnId, item } });
       send({ method: 'item/completed', params: { threadId, turnId, item: {
@@ -868,7 +909,10 @@ function seedWorkspace(workspaceRoot: string, seedLanguage: OrkasOptions['seedLa
 
 
 /** First line of the D29 dispatch-planner prompt (PC/src/main/prompts/dispatch_planner.md). */
-const DISPATCH_PLANNER_MARKER = 'You split one user message from a group chat into tasks';
+const DISPATCH_PLANNER_MARKERS = [
+  'You split one user message from a group chat into tasks',
+  'You split one user message from a shared task chat into tasks',
+];
 
 /** Concatenated text of every message in a chat-completions request. */
 function requestPromptText(requestBody: Record<string, unknown>): string {
@@ -1183,7 +1227,7 @@ export class OrkasTestApp {
 
     await app.context().tracing.start({
       screenshots: true,
-      snapshots: true,
+      snapshots: this.options.traceDomSnapshots ?? true,
       sources: true,
     });
 
@@ -1652,7 +1696,11 @@ export class OrkasTestApp {
     };
   }
 
-  setInteractiveCliScenario(command: string, purpose: string, options: { invalidStartFirst?: boolean } = {}): void {
+  setInteractiveCliScenario(
+    command: string,
+    purpose: string,
+    options: { invalidStartFirst?: boolean; staleSelector?: boolean } = {},
+  ): void {
     if (!this.modelStub) throw new Error('The local model stub is not enabled for this fixture');
     if (!command.trim() || !purpose.trim()) {
       throw new Error('The interactive CLI scenario requires a command and purpose');
@@ -1664,6 +1712,7 @@ export class OrkasTestApp {
       purpose,
       invalidStartFirst: options.invalidStartFirst === true,
       invalidStartIssued: false,
+      staleSelector: options.staleSelector === true,
       issued: false,
       toolLoadRequested: false,
     };
@@ -1915,19 +1964,20 @@ export class OrkasTestApp {
     };
   }
 
+  /** One project_instructions edit: `old_text` replaces that passage; without it the text is appended. */
   setProjectInstructionsScenario(
-    instructions: string,
+    edit: { old_text?: string; new_text: string },
     finalText: string,
     options: { beforeTool?: Promise<void> } = {},
   ): void {
     if (!this.modelStub) throw new Error('The local model stub is not enabled for this fixture');
-    if (!instructions.trim() || !finalText.trim()) {
-      throw new Error('The project-instructions scenario requires full replacement text and a final reply');
+    if (!edit.new_text.trim() || !finalText.trim()) {
+      throw new Error('The project-instructions scenario requires edit text and a final reply');
     }
     this.modelToolScenarioRequestStart = this.modelRequests.length;
     this.modelToolScenario = {
       kind: 'project-instructions',
-      instructions,
+      edit,
       finalText,
       beforeTool: options.beforeTool,
     };
@@ -3025,7 +3075,7 @@ export class OrkasTestApp {
         }
 
         const requestText = JSON.stringify(requestBody);
-        if (requestText.includes(DISPATCH_PLANNER_MARKER)) {
+        if (DISPATCH_PLANNER_MARKERS.some(marker => requestText.includes(marker))) {
           const index = this.modelRequests.lastIndexOf(requestBody);
           if (index >= 0) this.modelRequests.splice(index, 1);
           this.dispatchPlannerRequests.push(requestBody);
@@ -3171,7 +3221,8 @@ export class OrkasTestApp {
             finishImmediately(toolCallEvents(
               'call-e2e-invalid-interactive-start',
               'interactive_cli',
-              { action: 'start', session_id: 'cli-not-created', command: scenario.command, purpose: scenario.purpose },
+              // Only a non-string or a running session's ID still conflicts.
+              { action: 'start', session_id: 7, command: scenario.command, purpose: scenario.purpose },
             ));
           } else if (!scenario.issued) {
             scenario.issued = true;
@@ -3183,6 +3234,7 @@ export class OrkasTestApp {
                 command: scenario.command,
                 purpose: scenario.purpose,
                 max_lifetime_ms: 600_000,
+                ...(scenario.staleSelector ? { session_id: 'cli-not-created' } : {}),
               },
             ));
           } else {
@@ -3416,7 +3468,7 @@ export class OrkasTestApp {
             const eventsForTool = toolCallEvents(
               'call-e2e-project-instructions',
               'project_instructions',
-              { instructions: scenario.instructions },
+              { ...scenario.edit },
             );
             if (scenario.beforeTool) {
               void scenario.beforeTool.then(() => {
@@ -3758,6 +3810,7 @@ export async function openSidebarEntry(page: Page, selector: string): Promise<vo
 
 type OrkasFixtures = {
   projectRecapTabEnabled: boolean;
+  traceDomSnapshots: boolean;
   orkas: OrkasTestApp;
   appPage: Page;
   modelOrkas: OrkasTestApp;
@@ -3770,9 +3823,10 @@ type OrkasFixtures = {
 };
 
 export const test = base.extend<OrkasFixtures>({
+  traceDomSnapshots: [true, { option: true }],
   projectRecapTabEnabled: [false, { option: true }],
-  orkas: async ({ projectRecapTabEnabled }, use, testInfo) => {
-    const app = new OrkasTestApp(testInfo, { projectRecapTabEnabled });
+  orkas: async ({ projectRecapTabEnabled, traceDomSnapshots }, use, testInfo) => {
+    const app = new OrkasTestApp(testInfo, { projectRecapTabEnabled, traceDomSnapshots });
     try {
       await app.launch();
       await use(app);

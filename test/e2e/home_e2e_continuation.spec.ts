@@ -1,150 +1,118 @@
 import { expect, test } from './fixtures/orkas';
 import path from 'node:path';
 
-// Commander home (PATTERNS.md P15): an open to-do or a finished run the user
-// has not opened turns the New task view into its populated state. The
-// greeting and composer keep their place at the top in both states; the work
-// to pick up is listed below them. Opening a run takes the user to it and it
-// leaves the home; opening a to-do lands on the To-dos page on that to-do.
-// The empty state's layout is covered by the landing case in
-// composer_e2e_interactions.spec.ts.
-test.describe('Commander home continuation', () => {
+test.describe('New task updates', () => {
 
-  test('expands all remaining work with accurate counts and preserves expansion on refresh', async ({ orkas, appPage }, testInfo) => {
-    await appPage.setViewportSize({ width: 1280, height: 720 });
-    // Refresh replaces the groups. Resolve and scroll the current target in one
-    // renderer task instead of holding a node through an actionability wait.
-    const scrollHome = (section: string, lastRow = false) => appPage.evaluate(({ section, lastRow }) => {
-      const group = document.querySelector(`.home-group[data-section="${section}"]`);
-      let target = group;
-      if (lastRow && group) {
-        const rows = group.querySelectorAll('.home-row');
-        target = rows.item(rows.length - 1);
-      }
-      if (!target) throw new Error('Home scroll target missing');
-      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }, { section, lastRow });
-    for (let i = 0; i < 11; i += 1) {
-      await orkas.invoke('projects.tasks.create', { content: `Follow-up ${i + 1}: ${'Review the customer feedback and confirm the next step. '.repeat(3)}` });
-    }
-    const records: Array<{ cid: string; entryPoint: string }> = [];
-    for (const [entryPoint, total] of [['automation', 46], ['chat_send', 4]] as const) {
-      for (let i = 0; i < total; i += 1) {
-        const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: `${entryPoint} result ${i + 1}` });
-        records.push({ cid: created.conversation.conversation_id, entryPoint });
-      }
-    }
-    await appPage.evaluate((rows) => {
-      for (const [i, row] of rows.entries()) (window as any)._markConversationUnread(row.cid, {
-        // Legacy unread records have no stored outcome or result body.
-        finishedAt: Date.now() - i * 1000, ...(i < 3 ? { status: 'completed' } : {}), entryPoint: row.entryPoint,
-      });
-    }, records);
-
-    for (const [section, total] of [['todos', 11], ['automations', 46], ['tasks', 4]] as const) {
-      const group = appPage.locator(`.home-group[data-section="${section}"]`);
-      await expect(group.locator('.home-group-count')).toHaveText(String(total));
-      await expect(group.locator('.home-row:visible')).toHaveCount(3);
-      const toggle = group.locator('[data-home-toggle]');
-      await expect(toggle).toHaveText(`Show ${total - 3} more`);
-      await toggle.focus();
-      await appPage.keyboard.press('Enter');
-      await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-      await expect(group.locator('.home-row:visible')).toHaveCount(total);
-      if (section !== 'todos') {
-        await expect(group.locator('.home-row-status.is-completed')).toHaveCount(total);
-        await expect(group.locator('.home-row-status.is-unknown')).toHaveCount(0);
-      }
-      await scrollHome(section, true);
-      await expect(group.locator('.home-row').last()).toBeInViewport();
-      if (section === 'automations') await appPage.screenshot({ path: testInfo.outputPath('home-legacy-results-completed-en.png') });
-      await toggle.click();
-      await expect(group.locator('.home-row:visible')).toHaveCount(3);
-      await expect(toggle).toHaveText(`Show ${total - 3} more`);
-    }
-
-    const todos = appPage.locator('.home-group[data-section="todos"]');
-    await todos.locator('[data-home-toggle]').click();
-    await orkas.invoke('projects.tasks.create', { content: 'A follow-up added while the list is expanded' });
-    await expect(todos.locator('.home-group-count')).toHaveText('12');
-    await expect(todos.locator('[data-home-toggle]')).toHaveAttribute('aria-expanded', 'true');
-    await expect(todos.locator('.home-row:visible')).toHaveCount(12);
-    await todos.locator('[data-home-toggle]').click();
-    await scrollHome('todos');
-    await appPage.screenshot({ path: testInfo.outputPath('home-folded-en-1280.png') });
-
-    await appPage.evaluate(async () => (window as any).setLang('zh'));
-    await appPage.setViewportSize({ width: 960, height: 640 });
-    await expect(todos.locator('[data-home-toggle]')).toHaveText('展开其余 9 条');
-    await todos.locator('[data-home-toggle]').click();
-    await scrollHome('todos');
-    await appPage.screenshot({ path: testInfo.outputPath('home-expanded-zh-960.png') });
-    await scrollHome('todos', true);
-    await expect(todos.locator('.home-row').last()).toBeInViewport();
-    await appPage.screenshot({ path: testInfo.outputPath('home-expanded-zh-footer.png') });
-    await todos.locator('[data-home-toggle]').click();
-    await expect(todos.locator('.home-row:visible')).toHaveCount(3);
-  });
-
-  test('lists open work below a composer that keeps its place, and drops a run once it is opened', async ({ orkas, appPage }) => {
+  test('clears an opened result and shows the next run of the same task, with the composer in place', async ({ orkas, appPage }, testInfo) => {
     await appPage.setViewportSize({ width: 1280, height: 720 });
     const panel = appPage.locator('#panel-new-chat');
     await expect(panel).toHaveAttribute('data-home-state', 'empty');
-    await expect(appPage.locator('.home-paths')).toBeVisible();
-    await expect(appPage.locator('#home-work')).toBeHidden();
-    // Layout position, so the composer's focus lift transition does not count.
-    const composerTop = () => panel.locator('.new-chat-input-area').evaluate((element) => (element as HTMLElement).offsetTop);
-    const emptyComposerTop = await composerTop();
-
-    const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+    await expect(panel.locator('.home-paths')).toBeVisible();
+    await expect(panel.locator('#home-work')).toBeHidden();
+    await expect(panel.locator('#home-groups').locator('.home-row')).toHaveCount(0);
+    const composerTop = () => panel.locator('.new-chat-input-area').evaluate((element: HTMLElement) => element.offsetTop);
+    const initialTop = await composerTop();
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
       title: 'Weekly competitor brief',
     });
-    const cid = created.conversation.conversation_id;
-    await orkas.invoke('projects.tasks.create', { content: 'Confirm the pricing table\nDetails in the brief' });
-    // What the sidebar records when a run finishes while the user is elsewhere.
-    await appPage.evaluate((id) => (window as any)._markConversationUnread(id, {
-      finishedAt: Date.now(), status: 'failed', entryPoint: 'chat_send',
-    }), cid);
-
-    await expect(panel).toHaveAttribute('data-home-state', 'populated');
-    const todos = appPage.locator('.home-group[data-section="todos"]');
-    const tasks = appPage.locator('.home-group[data-section="tasks"]');
-    await expect(todos.locator('.home-row-title')).toHaveText(['Confirm the pricing table']);
-    await expect(tasks.locator('.home-row-title')).toHaveText(['Weekly competitor brief']);
-    await expect(tasks.locator('.home-row-action')).toHaveText('See why');
-    await expect(appPage.locator('.home-group[data-section="automations"]')).toHaveCount(0);
-    await expect(appPage.locator('#new-chat-scenarios')).toBeHidden();
-    await expect(appPage.locator('.home-paths')).toBeHidden();
-
-    const layout = await appPage.evaluate(() => {
-      const landing = document.querySelector('#panel-new-chat .new-chat-center')!.getBoundingClientRect();
-      const greeting = document.querySelector('#panel-new-chat .new-chat-header')!.getBoundingClientRect();
-      const composer = document.querySelector('#panel-new-chat .new-chat-input-area')!.getBoundingClientRect();
-      const send = document.getElementById('new-chat-send-btn')!.getBoundingClientRect();
-      const work = document.getElementById('home-work')!.getBoundingClientRect();
-      return {
-        greetingOnScreen: greeting.height > 0 && greeting.top >= landing.top,
-        composerOnScreen: composer.top >= landing.top && composer.bottom <= landing.bottom,
-        sendOnScreen: send.bottom <= landing.bottom,
-        workBelowComposer: work.top >= composer.bottom,
-      };
+    const recordTerminal = (runId: string, cid = conversation.conversation_id, status: 'completed' | 'failed' = 'completed') =>
+      orkas.electronApp!.evaluate(async (_electron, { root, cid, runId, status }) => {
+        const load = (process as any).mainModule.require.bind((process as any).mainModule);
+        const path = load('node:path');
+        const uid = load(path.join(root, 'features/users.ts')).getActiveUserId();
+        const updates = load(path.join(root, 'features/project_updates.ts'));
+        const at = Date.now();
+        await updates.recordUpdateTerminal({ user_id: uid, conversation_id: cid, entry_point: 'chat_send',
+          status, started_at_ms: at - 3000, finished_at_ms: at, run_id: runId });
+        return at;
+      }, { root: path.resolve(__dirname, '../../src/main'), cid, runId, status });
+    const markLocalUnread = (at: number) => appPage.evaluate(({ cid, at }) => {
+      (window as any)._handleTaskTerminalUnread({ type: 'terminal', conversation_id: cid,
+        status: 'completed', entry_point: 'chat_send', finished_at_ms: at });
+    }, { cid: conversation.conversation_id, at });
+    const { conversation: noDot } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+      title: 'Completion without a local unread indicator',
     });
-    expect(layout).toEqual({ greetingOnScreen: true, composerOnScreen: true, sendOnScreen: true, workBelowComposer: true });
-    // The state change did not move the composer.
-    expect(await composerTop()).toBe(emptyComposerTop);
-
-    await tasks.locator('.home-row').click();
-    await expect(appPage.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
-    await appPage.locator('#new-chat-btn').click();
-    await expect(panel).toHaveClass(/\bactive\b/);
-    // Opened means read: it is gone from the home, the to-do stays.
-    await expect(appPage.locator('.home-group[data-section="tasks"]')).toHaveCount(0);
-    await expect(todos.locator('.home-row')).toHaveCount(1);
+    await recordTerminal('no-dot', noDot.conversation_id);
+    const { conversation: failed } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+      title: 'Monthly inventory export',
+    });
+    await recordTerminal('failed-run', failed.conversation_id, 'failed');
+    await markLocalUnread(await recordTerminal('first-run'));
+    await orkas.invoke('projects.tasks.create', { content: 'Confirm the pricing table', status: 'review' });
+    await orkas.invoke('projects.tasks.create', { content: 'Ordinary unfinished work' });
     await expect(panel).toHaveAttribute('data-home-state', 'populated');
+    const work = panel.locator('#home-work');
+    const activityTab = panel.getByRole('tab', { name: 'Activity' });
+    await activityTab.click();
+    await expect(activityTab).toHaveAttribute('aria-selected', 'true');
+    await expect(work.locator('.home-group-title')).toHaveText(['Needs your attention', 'Recent progress']);
+    const task = work.getByRole('button', { name: /Weekly competitor brief/ });
+    await expect(task).toBeVisible();
+    await expect(task.locator('.task-unread-dot')).toBeVisible();
+    await expect(task.locator('.updates-row-kind')).toHaveText('Task');
+    await expect(task.locator('.updates-row-kind-icon.is-message-square')).toHaveCSS('color', 'rgb(91, 87, 214)');
+    await expect(task.locator('.updates-row-status-icon.is-check-circle')).toHaveCSS('color', 'rgb(21, 128, 61)');
+    await expect(work.getByRole('button', { name: /Monthly inventory export/ })
+      .locator('.updates-row-status-icon.is-x-circle')).toHaveCSS('color', 'rgb(220, 38, 38)');
+    await expect(work.getByRole('button', { name: /Confirm the pricing table/ }).locator('.updates-row-kind')).toHaveText('To-do');
+    await expect(work).not.toContainText('Completion without a local unread indicator');
+    await expect(work.getByRole('button', { name: /Ordinary unfinished work/ })
+      .locator('.updates-row-status-label')).toHaveText('Pending');
+    await expect(panel.locator('.home-paths')).toBeHidden();
+    expect(await composerTop()).toBe(initialTop);
+    await work.screenshot({ path: testInfo.outputPath('home-updates-en.png') });
+    await panel.getByRole('tab', { name: 'Home', exact: true }).click();
+    await orkas.invoke('projects.tasks.create', { content: 'Check the comparison', status: 'review' });
+    await expect(work).toContainText('Check the comparison');
+    await expect(panel.locator('.home-paths')).toBeVisible();
+    await expect(task).toBeHidden();
+    await activityTab.click();
+    await expect(work.getByRole('button', { name: /Check the comparison/ })).toBeVisible();
 
-    await todos.locator('.home-row').click();
-    await expect(appPage.locator('#panel-todos')).toHaveClass(/\bactive\b/);
-    await expect(appPage.locator('#todos-content .project-todo-item.is-highlighted')).toHaveCount(1);
+    await task.click();
+    await expect(appPage.locator('#chat-header-title')).toHaveText('Weekly competitor brief');
+    await appPage.locator('#new-chat-btn').click();
+    await expect(task).toHaveCount(0);
+    await markLocalUnread(await recordTerminal('second-run'));
+    await orkas.invoke('projects.tasks.create', { content: 'Check the source data', status: 'review' });
+    await expect(task).toBeVisible();
+    await work.getByRole('button', { name: /Confirm the pricing table/ }).click();
+    await expect(appPage.locator('#todos-content .project-todo-item.is-highlighted')).toContainText('Confirm the pricing table');
+  });
+
+  test('expands and collapses groups independently, keeping the choice when updates arrive', async ({ orkas, appPage }, testInfo) => {
+    await appPage.evaluate(async () => (window as any).setLang('zh'));
+    await appPage.setViewportSize({ width: 960, height: 640 });
+    for (let i = 0; i < 6; i += 1) {
+      await orkas.invoke('projects.tasks.create', { content: `正在核对的报价 ${i + 1}`, status: 'progress' });
+      await orkas.invoke('projects.tasks.create', { content: `完成的报价 ${i + 1}`, status: 'done' });
+    }
+    await appPage.getByRole('tab', { name: '动态', exact: true }).click();
+    const work = appPage.locator('#home-work');
+    const attention = work.locator('.home-group').filter({ hasText: '需我关注' });
+    const recent = work.locator('.home-group').filter({ hasText: '近期进展' });
+    await expect(attention.locator('.home-row')).toHaveCount(5);
+    await expect(attention.locator('.updates-row-status-label')).toHaveText(Array(5).fill('处理中'));
+    await expect(recent.locator('.home-row')).toHaveCount(5);
+    await attention.getByRole('button', { name: '展开其余 1 条' }).press('Enter');
+    await expect(attention.locator('.home-row')).toHaveCount(6);
+    await expect(recent.locator('.home-row')).toHaveCount(5);
+    await recent.getByRole('button', { name: '展开其余 1 条' }).press('Enter');
+    await expect(recent.locator('.home-row')).toHaveCount(6);
+    const collapse = attention.getByRole('button', { name: '收起', exact: true });
+    await collapse.press('Enter');
+    await expect(attention.locator('.home-row')).toHaveCount(5);
+    await expect(attention.getByRole('button', { name: '展开其余 1 条' })).toBeFocused();
+    await orkas.invoke('projects.tasks.create', { content: '刷新后新增的报价', status: 'review' });
+    await orkas.invoke('projects.tasks.create', { content: '刷新后完成的报价', status: 'done' });
+    await expect(attention).toContainText('刷新后新增的报价');
+    await expect(attention.locator('.home-row-title').first()).toHaveText('刷新后新增的报价');
+    await expect(recent).toContainText('刷新后完成的报价');
+    await expect(attention.getByRole('button', { name: '展开其余 2 条' })).toBeVisible();
+    await expect(attention.locator('.home-row')).toHaveCount(5);
+    await expect(recent.locator('.home-row')).toHaveCount(7);
+    await work.screenshot({ path: testInfo.outputPath('home-updates-expanded-zh.png') });
   });
 
   for (const language of ['en', 'zh']) {
@@ -152,16 +120,20 @@ test.describe('Commander home continuation', () => {
       const page = orkas.page!;
       await page.evaluate(lang => (window as any).setLang(lang), language);
       await page.setViewportSize({ width: language === 'en' ? 1440 : 1024, height: language === 'en' ? 900 : 720 });
-      const { project } = await orkas.invoke<any>('projects.create', { name: language === 'en' ? 'Release checks' : '发布核对' });
-      const linked: Array<{ pid: string; tid: string; cid: string; title: string }> = [];
+      const projectName = language === 'en' ? 'Release Operations and Quality' : '华东地区发布与运营协作项目';
+      const note = language === 'en'
+        ? 'Verified the release checklist and reconciled the source data. '.repeat(4).trim()
+        : '已核对发布清单并复核材料，请确认本轮发布范围和版本记录。'.repeat(6);
+      const { project } = await orkas.invoke<any>('projects.create', { name: projectName });
+      const linked: Array<{ pid: string; tid: string; cid: string; title: string; content: string }> = [];
       for (const pid of ['', project.project_id]) {
         const title = pid ? 'Project execution history' : 'Global execution history';
+        const content = language === 'en'
+          ? (pid ? 'Project release checklist' : 'Personal release checklist')
+          : (pid ? '项目发布检查清单' : '个人发布检查清单');
         const { conversation } = await orkas.invoke<any>('conversations.create', { title, projectId: pid });
-        const { task } = await orkas.invoke<any>('projects.tasks.create', { projectId: pid, status: 'progress',
-          content: language === 'en'
-            ? 'Review installation and cross-device synchronization before completing the release checklist'
-            : '核对安装流程与多设备同步状态，确认发布检查清单中的问题已处理完成' });
-        linked.push({ pid, tid: task.id, cid: conversation.conversation_id, title });
+        const { task } = await orkas.invoke<any>('projects.tasks.create', { projectId: pid, status: 'review', content });
+        linked.push({ pid, tid: task.id, cid: conversation.conversation_id, title, content });
       }
       // Represent prior successful executions without running an agent. The
       // actual task module saves these facts in the isolated installation.
@@ -171,19 +143,28 @@ test.describe('Commander home continuation', () => {
         const uid = load(path.join(input.sourceRoot, 'features/users.ts')).getActiveUserId();
         const { updateTask } = load(path.join(input.sourceRoot, 'features/project_tasks.ts'));
         for (const row of input.linked) {
-          const result = await updateTask(uid, row.pid, row.tid, { origin_cid: row.cid });
+          const result = await updateTask(uid, row.pid, row.tid, {
+            origin_cid: row.cid,
+            ...(row.pid ? { note: input.note } : {}),
+          });
           if (!result.ok) throw new Error('Could not seed the prior execution link');
         }
-      }, { sourceRoot: path.resolve(__dirname, '../../src/main'), linked });
+      }, { sourceRoot: path.resolve(__dirname, '../../src/main'), linked, note });
 
       for (const row of linked) {
         await page.locator('#new-chat-btn').click();
-        // The page focuses its composer shortly after entry. Start keyboard
-        // navigation after that transition rather than racing its focus.
+        // Finish the entry focus transition before moving focus to Activity.
         await expect(page.locator('#new-chat-input')).toBeFocused();
-        const shortcut = page.locator(`[data-home-todo="${row.tid}"]`);
+        await page.locator('#home-tab-activity').click();
+        const shortcut = page.locator('#home-work .home-row').filter({ hasText: row.content });
         await expect(shortcut).toBeVisible();
-        if (row.pid) await page.screenshot({ path: testInfo.outputPath(`home-linked-todos-${language}.png`) });
+        if (row.pid) {
+          const source = shortcut.locator('.home-row-source');
+          await expect(source).toHaveText('· ' + projectName);
+          await expect(shortcut.locator('.updates-row-note')).toContainText(note.slice(0, 28));
+          expect(await source.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+          await page.screenshot({ path: testInfo.outputPath(`home-linked-todos-${language}.png`) });
+        }
         await shortcut.press('Enter');
         await expect(page.locator('#panel-todos')).toHaveClass(/\bactive\b/);
         const card = page.locator(`#todos-content .project-todo-item[data-tid="${row.tid}"]`);
@@ -192,7 +173,7 @@ test.describe('Commander home continuation', () => {
         if (row.pid) await page.screenshot({ path: testInfo.outputPath(`home-todo-card-${language}.png`) });
 
         // A collapsed column must still reveal the target after a repeat visit.
-        await page.locator('#todos-content .todo-column.is-progress .todo-collapse').click();
+        await page.locator('#todos-content .todo-column.is-review .todo-collapse').click();
         await expect(card).toBeHidden();
         await page.locator('#new-chat-btn').click();
         await shortcut.click();

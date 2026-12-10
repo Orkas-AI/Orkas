@@ -6,6 +6,7 @@ import type { WebContents } from 'electron';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ipcMain } from 'electron';
 import { attachWebAssistViewport, configureWebAssistViewport, setWebAssistViewport } from '../../../src/main/features/web_assist_viewport';
+import { MAX_PAGE_ZOOM } from '../../../src/main/features/web_assist_page_size';
 
 vi.mock('electron', async () => ({ ipcMain: new (await import('node:events')).EventEmitter() }));
 
@@ -166,10 +167,26 @@ describe('task browser temporary viewport zoom', () => {
     });
     expect(setZoomFactor).toHaveBeenCalledWith(0.5);
     expect(send).toHaveBeenCalledWith('web-assist:viewport-ready');
-    for (const value of [0, -1, 2, Infinity, '0.5']) listeners.get('web-assist:viewport')!({}, 1, value);
+    for (const value of [0, -1, 2.01, Infinity, '0.5']) listeners.get('web-assist:viewport')!({}, 1, value);
     expect(setZoomFactor).toHaveBeenCalledTimes(1);
     listeners.get('web-assist:viewport')!({}, 2, 0.6);
     expect(setZoomFactor).toHaveBeenLastCalledWith(0.6);
     expect(send).toHaveBeenLastCalledWith('web-assist:viewport-applied', 2);
+    // A phone width filling a wider panel zooms in, up to the shared bound of 2.
+    listeners.get('web-assist:viewport')!({}, 3, 1.5);
+    listeners.get('web-assist:viewport')!({}, 4, 2);
+    expect(setZoomFactor.mock.calls.slice(-2)).toEqual([[1.5], [2]]);
+    expect(send).toHaveBeenLastCalledWith('web-assist:viewport-applied', 4);
+  });
+
+  it('accepts host zoom up to the page size bound and rejects anything larger', async () => {
+    const p = page();
+    p.ready();
+    const pending = p.set(MAX_PAGE_ZOOM);
+    expect(p.contents.send).toHaveBeenLastCalledWith('web-assist:viewport', 1, MAX_PAGE_ZOOM);
+    p.ack(1);
+    await expect(pending).resolves.toBeUndefined();
+    await expect(p.set(MAX_PAGE_ZOOM + 0.01)).rejects.toThrow('browser_viewport_unavailable');
+    expect(p.contents.send).toHaveBeenCalledTimes(1);
   });
 });

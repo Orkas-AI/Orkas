@@ -230,6 +230,9 @@ describe('saved app recovery and privacy', () => {
     expect(canceled.loadSavedApps).not.toHaveBeenCalled(); expect(canceled._notifyFail).not.toHaveBeenCalled();
     const rejected = await run(async () => ({ ok: false, code: 'app_type_mismatch', error: 'Private message' }));
     expect(rejected.loadSavedApps).not.toHaveBeenCalled(); expect(rejected._notifyFail).toHaveBeenCalledOnce();
+    const invalidManifest = await run(async () => ({ ok: false, code: 'app_invalid_manifest' }));
+    expect(invalidManifest._notifyFail).toHaveBeenCalledOnce();
+    expect(invalidManifest.loadSavedApps).not.toHaveBeenCalled();
   });
 
   it('keeps artifact save success when toast presentation fails', async () => {
@@ -317,8 +320,10 @@ describe('saved app recovery and privacy', () => {
       _viewerCurrentCid: 'private-cid',
       _viewerCurrentProjectId: null,
       _viewerLibraryProjectScoped: false,
+      _viewerEditController: null,
       _viewerAddLibraryBtn: button,
       _viewerCanAddToLibrary: () => true,
+      _viewerEditController: null,
       _kindOf: () => 'markdown',
       _viewerLogFailure: (name: string, payload: any) => warnings.push({ name, payload }),
       _viewerShowAlert: vi.fn(),
@@ -331,7 +336,7 @@ describe('saved app recovery and privacy', () => {
     };
     vm.createContext(context);
     vm.runInContext(recoverySource, context);
-  vm.runInContext(composerAccessorSource, context);
+    vm.runInContext(composerAccessorSource, context);
     vm.runInContext([
       extractFunction(fileViewerSource, '_viewerStableFailure'),
       extractFunction(fileViewerSource, '_viewerDurationSince'),

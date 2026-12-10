@@ -1,5 +1,5 @@
 import { defaultNumericRange } from '../../../../bin/tool-input-compat.cjs';
-import { parameterErrorContent } from '../../../../bin/tool-parameter-errors.cjs';
+import { parameterError, parameterErrorContent } from '../../../../bin/tool-parameter-errors.cjs';
 /**
  * Local-machine tool wrappers injected into every AgentRunner built by
  * this app.
@@ -52,7 +52,7 @@ import { isUtf8 } from 'node:buffer';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { outputPublicationReceipt } from '../../util/output-publication';
+import { outputPublicationReceipt, type OutputPublicationCallback } from '../../util/output-publication';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 // Electron boots main/ through tsx/cjs. Keep #core-agent type-only here:
@@ -71,9 +71,11 @@ import {
 } from '../../../core-agent/src/tools/apply-patch';
 import { managedCommandsEnabled } from '../../../core-agent/src/tools/command-sessions';
 import { parsePowerShellChain } from '../../../core-agent/src/sandbox/powershell-chain';
+import { stageCommands, type CommandWord } from '../../../core-agent/src/sandbox/shell-words';
 import { scanPowerShell } from '../../../core-agent/src/sandbox/powershell-lexical';
 import { getProcessSessionTools } from '../../../core-agent/src/tools/process-session';
 import type { FileChangeObservation } from '../../../core-agent/src/tools/base';
+import { observeFileBefore, observeCommittedFile, withCommittedFile } from './committed-file-observation';
 import {
   BASH_PROGRESS_INTERVAL_MS,
   bashTool as coreBashTool,
@@ -98,11 +100,13 @@ import {
   getLocalExecMode,
   localAccessAllowsOutsideWorkspace,
   localAccessRequiresSensitiveApproval,
+  type LocalExecMode,
 } from '../../features/permissions';
 import { classifyConfiguredBashCommand, localAccessHasCustomPathPatterns, locationOnlyRead, sensitivePathReasons, type LocalAccessRiskCategory } from '../../features/local_access_policy';
-import { classifyBashCommand, hasDestructiveBashRedirection } from './bash-risk';
-import { ordinaryBashReasons } from './ordinary-shell-operations';
+import { classifyBashCommand, hasDestructiveBashRedirection, type BashRiskEvidence, type IrreversibleAction } from './bash-risk';
+import { literalPermissionExpansionTarget, literalRecursiveRemovalTarget, ordinaryBashReasons } from './ordinary-shell-operations';
 import { producedFileVersion, readProducedFileVersion, TaskFileOwnership } from './task-file-ownership';
+import { canRecommendGenericFileRead } from './file-tools';
 import {
   classifyExternalMutationScript,
   referencedExecutableScripts,
@@ -114,7 +118,7 @@ import { markdownToPdf, htmlToPdf } from '../../util/md-to-pdf';
 import { uniquifyPathForWrite, renderRenameSignal } from '../../util/uniquify-path';
 import { isPathAllowed, resolveSandboxEntry, resolveSandboxRoot, type PathAllowedOptions } from '../../util/path-sandbox';
 import { kindOf } from '../../features/file_indexer';
-import { getWorkspacePath } from '../../features/user_workspace';
+import { getWorkspacePath, workspaceAccessError } from '../../features/user_workspace';
 import * as projectFiles from '../../features/project_files';
 import {
   agentPrivateSkillsDir,
@@ -125,6 +129,7 @@ import {
   userMarketplaceSkillsDir,
   userSystemSkillsDir,
   userSkillsDir,
+  WS_ROOT,
 } from '../../paths';
 import { enabledPackageSkillRoots } from '../../features/packages';
 import { getGlobalSkillRootsEnabledForUser } from '../../features/config';
@@ -138,6 +143,8 @@ import {
   renderResponsiveHtmlPreview,
   type HtmlPreviewViewport,
 } from '../../features/html_preview';
+import { HTML_PREVIEW_STEP_ATTRIBUTES, HTML_PREVIEW_STEP_LIMIT, HTML_PREVIEW_STEP_SELECTOR_LIMIT, HTML_PREVIEW_STEP_VALUE_LIMIT, parseHtmlPreviewSteps } from '../../features/html_preview_steps';
+import { HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, parseHtmlPreviewDownloadCheck } from '../../features/html_preview_download_check';
 import { prepareLosslessModelImage } from '../../features/image_assets';
 import {
   isLayeredFileVersion, layeredFileIdentity, LAYERED_CANDIDATE_KIND, type LayeredFileVersion,
@@ -167,11 +174,13 @@ import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
 import { t } from '../../i18n';
 import {
   closeInteractiveCliSession,
+  interactiveCliStartConflict,
+  readInteractiveCliPanelState,
   readInteractiveCliSession,
   sendInteractiveCliInput,
   startInteractiveCliSession,
 } from './interactive-cli-sessions';
-import type { InteractiveCliSessionView } from './interactive-cli-sessions';
+import type { InteractiveCliPanelState, InteractiveCliSessionView } from './interactive-cli-sessions';
 import type { SkillRuntimeBinding } from './skill-registry';
 import {
   DEEP_RESEARCH_EVIDENCE_ENV,
@@ -247,6 +256,9 @@ export interface LocalToolsOpts {
   /** Mutable deny-only roots admitted after runner construction. File tools
    * may read them; local write/delete/bash paths must never mutate them. */
   runtimeReadOnlyRoots?: readonly string[];
+  /** Session-scoped persisted result store, also supplied to file tools.
+   * Generic read_files is not valid here; do not recommend it in shell feedback. */
+  toolResultsRoot?: string;
   /** Host-created, session-scoped working copies of persisted results. Bash
    * may read files under these roots even in workspace-only mode; writes stay
    * confined to the ordinary workspace and file tools gain no access. */
@@ -266,7 +278,7 @@ export interface LocalToolsOpts {
   onShellFileObserved?: (absPath: string, version: string) => void | Promise<void>;
   /** Filters and records the complete list declared through
    * `publish_outputs`; returns only paths eligible for resource display. */
-  onOutputsPublished?: (absPaths: string[]) => string[] | Promise<string[]>;
+  onOutputsPublished?: OutputPublicationCallback;
   imageStudioNativePngDelivery?: import('../../features/image_studio_delivery').ImageStudioNativePngDelivery;
   /** Fires after a successful `create_artifact` call. The caller (group_chat
    *  bus) collects these per turn and attaches `message.artifacts` to the
@@ -348,6 +360,8 @@ function translateFixedBashError(result: ToolResult): ToolResult {
 }
 
 const BASH_PRODUCED_SCAN_LIMIT = 5000;
+const BASH_MISSING_FILE_CHECK_LIMIT = 32;
+const BASH_MISSING_FILE_CHECK_CONCURRENCY = 4;
 const BASH_PRODUCED_SKIP_DIRS = new Set([
   '.cache',
   '.git',
@@ -385,9 +399,12 @@ type BashFileSnapshotEntry = {
   content?: string;
   binary: boolean;
 };
-type BashFileSnapshot = Map<string, BashFileSnapshotEntry>;
+type BashFileSnapshot = {
+  files: Map<string, BashFileSnapshotEntry>;
+  complete: boolean;
+  scannedDirectories: Set<string>;
+};
 const taskFileOwnership = new WeakMap<LocalToolsOpts, TaskFileOwnership>();
-const shellPreviewCandidates = new WeakMap<LocalToolsOpts, Map<string, string>>();
 
 function shouldSkipBashProducedDir(name: string): boolean {
   return BASH_PRODUCED_SKIP_DIRS.has(name);
@@ -398,26 +415,28 @@ function shouldSkipBashProducedFile(name: string): boolean {
 }
 
 function collectBashFileSnapshot(root: string): BashFileSnapshot {
-  const out: BashFileSnapshot = new Map();
+  const snapshot: BashFileSnapshot = { files: new Map(), complete: true, scannedDirectories: new Set() };
+  const { files, scannedDirectories } = snapshot;
   const absRoot = path.resolve(root);
   let captureBytesRemaining = BASH_SNAPSHOT_TOTAL_MAX_BYTES;
-  const visit = (dir: string) => {
-    if (out.size >= BASH_PRODUCED_SCAN_LIMIT) return;
+  const visit = (dir: string): void => {
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
-    catch { return; }
+    catch { snapshot.complete = false; return; }
+    let directoryComplete = true;
     for (const ent of entries) {
-      if (out.size >= BASH_PRODUCED_SCAN_LIMIT) return;
       const name = ent.name;
-      if (ent.isDirectory()) {
-        if (!shouldSkipBashProducedDir(name)) visit(path.join(dir, name));
+      const directory = ent.isDirectory();
+      if (directory ? shouldSkipBashProducedDir(name) : !ent.isFile() || shouldSkipBashProducedFile(name)) continue;
+      if (files.size >= BASH_PRODUCED_SCAN_LIMIT) { snapshot.complete = false; return; }
+      const abs = path.join(dir, name);
+      if (directory) {
+        visit(abs);
         continue;
       }
-      if (!ent.isFile() || shouldSkipBashProducedFile(name)) continue;
-      const abs = path.join(dir, name);
       let st: fs.Stats;
       try { st = fs.lstatSync(abs); }
-      catch { continue; }
+      catch { snapshot.complete = false; directoryComplete = false; continue; }
       if (!st.isFile()) continue;
       let hash: string | undefined;
       let content: string | undefined;
@@ -434,7 +453,7 @@ function collectBashFileSnapshot(root: string): BashFileSnapshot {
           if (!binary) content = body.toString('utf8');
         } catch { /* keep bounded metadata-only snapshot */ }
       }
-      out.set(path.resolve(abs), {
+      files.set(abs, {
         mtimeMs: st.mtimeMs,
         size: st.size,
         version: producedFileVersion(st),
@@ -443,9 +462,26 @@ function collectBashFileSnapshot(root: string): BashFileSnapshot {
         binary,
       });
     }
+    if (directoryComplete && scannedDirectories.size < BASH_PRODUCED_SCAN_LIMIT) scannedDirectories.add(dir);
   };
   visit(absRoot);
-  return out;
+  return snapshot;
+}
+
+function snapshotCoversFile(snapshot: BashFileSnapshot, abs: string): boolean {
+  // A complete directory still proves absence of its immediate regular files
+  // even if another directory exhausted the workspace-wide scan budget.
+  return snapshot.complete || snapshot.scannedDirectories.has(path.dirname(abs));
+}
+
+async function verifyBashFileAbsent(abs: string, roots: readonly string[]): Promise<boolean> {
+  if (!isPathAllowed(path.dirname(abs), roots, { rootsResolved: true })) return false;
+  try { await fs.promises.lstat(abs); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+  return false;
 }
 
 function _bashShellWords(command: string): string[] {
@@ -633,6 +669,22 @@ function protectedRootMentionedByCommand(opts: LocalToolsOpts, command: string):
   return null;
 }
 
+/** The failed constraint behind a bash rejection that only names a protected
+ *  root. Most such rejections were reads (2026-12-01), and the write wording
+ *  alone left the model guessing why a listing failed. */
+const PROTECTED_ROOT_SHELL_CONSTRAINT =
+  'A shell command that names this root runs only when it is provably read-only: every step is a plain read command, with no assignment, loop, cd, code block or subexpression.';
+/** Requester decision 2026-12-01: this one refusal names the read tools,
+ *  narrowing the 2026-09-28 rule that feedback prescribes no next action.
+ *  Named only when those tools can open the root, so a workspace-only mode is
+ *  not pointed at a second refusal. */
+const PROTECTED_ROOT_READ_TOOLS = 'To read files in this root, use read_files; to list a directory, use list_files.';
+
+function protectedRootShellRefusal(opts: LocalToolsOpts, root: string): string {
+  const readable = !!opts.userId && canRecommendGenericFileRead({ ...opts, userId: opts.userId }, root);
+  return `${protectedWriteError(root, root)} ${PROTECTED_ROOT_SHELL_CONSTRAINT}${readable ? ` ${PROTECTED_ROOT_READ_TOOLS}` : ''}`;
+}
+
 function protectedWriteError(abs: string, root: string): string {
   return errText(
     'E_PROTECTED_PATH_READ_ONLY',
@@ -722,8 +774,9 @@ async function emitBashProducedFiles(
   const after = collectBashFileSnapshot(root);
   const isExternalDownload = _buildExternalDownloadSkipper(command, root);
   const discovered = new Set<string>(manifestedPaths);
-  for (const [abs, next] of after) {
-    const prev = before.get(abs);
+  for (const [abs, next] of after.files) {
+    const prev = before.files.get(abs);
+    if (!prev && !snapshotCoversFile(before, abs)) continue;
     const capturedChanged = !!prev?.hash && !!next.hash && prev.hash !== next.hash;
     if (
       prev
@@ -735,20 +788,18 @@ async function emitBashProducedFiles(
     if (isExternalDownload(abs)) continue;
     discovered.add(abs);
   }
-  const previews = shellPreviewCandidates.get(opts);
   for (const abs of discovered) {
-    const entry = after.get(abs);
+    const entry = after.files.get(abs);
     const version = entry ? entry.version : readProducedFileVersion(abs);
     if (version === undefined) continue;
-    if (previews && (previews.has(abs) || previews.size < BASH_PRODUCED_SCAN_LIMIT)) previews.set(abs, version);
     try { await opts.onShellFileObserved?.(abs, version); }
     catch (err) { log.warn('shell file observation callback failed', { error: logErrorRef(err) }); }
   }
   const changes: FileChangeObservation[] = [];
   for (const abs of discovered) {
-    const prev = before.get(abs);
-    const next = after.get(abs);
-    if (!next || isExternalDownload(abs)) continue;
+    const prev = before.files.get(abs);
+    const next = after.files.get(abs);
+    if (!next || isExternalDownload(abs) || (!prev && !snapshotCoversFile(before, abs))) continue;
     changes.push({
       operation: prev ? 'update' : 'create',
       sourcePath: abs,
@@ -764,21 +815,35 @@ async function emitBashProducedFiles(
       coverage: (!prev || !!prev.hash) && !!next.hash ? 'exact' : 'partial',
     });
   }
-  for (const [abs, prev] of before) {
-    if (after.has(abs) || isExternalDownload(abs)) continue;
-    previews?.delete(abs);
-    changes.push({
-      operation: 'delete',
-      sourcePath: abs,
-      beforeExists: true,
-      afterExists: false,
-      beforeBytes: prev.size,
-      ...(prev.hash ? { beforeHash: prev.hash } : {}),
-      ...(prev.content !== undefined ? { beforeContent: prev.content } : {}),
-      binary: prev.binary,
-      coverage: prev.hash ? 'exact' : 'partial',
-    });
+  const deletions: Array<[string, BashFileSnapshotEntry]> = [];
+  const unchecked: Array<[string, BashFileSnapshotEntry]> = [];
+  for (const entry of before.files) {
+    const [abs] = entry;
+    if (after.files.has(abs) || isExternalDownload(abs)) continue;
+    if (snapshotCoversFile(after, abs)) deletions.push(entry);
+    else if (unchecked.length < BASH_MISSING_FILE_CHECK_LIMIT) unchecked.push(entry);
   }
+  if (unchecked.length) {
+    const roots = [resolveSandboxRoot(root)];
+    for (let i = 0; i < unchecked.length; i += BASH_MISSING_FILE_CHECK_CONCURRENCY) {
+      const batch = unchecked.slice(i, i + BASH_MISSING_FILE_CHECK_CONCURRENCY);
+      const absent = await Promise.all(batch.map(([abs]) => verifyBashFileAbsent(abs, roots)));
+      for (const [index, entry] of batch.entries()) {
+        if (absent[index]) deletions.push(entry);
+      }
+    }
+  }
+  for (const [abs, prev] of deletions) changes.push({
+    operation: 'delete',
+    sourcePath: abs,
+    beforeExists: true,
+    afterExists: false,
+    beforeBytes: prev.size,
+    ...(prev.hash ? { beforeHash: prev.hash } : {}),
+    ...(prev.content !== undefined ? { beforeContent: prev.content } : {}),
+    binary: prev.binary,
+    coverage: prev.hash ? 'exact' : 'partial',
+  });
   return changes;
 }
 
@@ -958,8 +1023,19 @@ function shellWords(input: string, powerShell: boolean): string[] | null {
   return words;
 }
 
+/** Marks a path-resolution environment for a POSIX shell, whose names are
+ * case-sensitive and which has no PowerShell `$env:NAME` or cmd `%NAME%`
+ * expansion (2026-11-30: `$out` is not `OUT`). Enumerable so object spreads
+ * keep it; string-keyed iteration ignores it. Windows shells ignore case. */
+const POSIX_SHELL_ENV = Symbol('posixShellEnv');
+
+function isPosixShellEnv(env: Record<string, string>): boolean {
+  return (env as Record<PropertyKey, unknown>)[POSIX_SHELL_ENV] === true;
+}
+
 function shellEnvValue(env: Record<string, string>, name: string): string | undefined {
   if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  if (isPosixShellEnv(env)) return undefined;
   const key = Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
   return key === undefined ? undefined : env[key];
 }
@@ -975,6 +1051,13 @@ function replaceKnownShellEnvTokens(
     onUnknown?.(token);
     return token;
   };
+  // A POSIX shell expands neither `$env:NAME` (that is `$env` + text) nor
+  // `%NAME%` (literal text): leave both to the unknown-path decision.
+  if (isPosixShellEnv(env)) {
+    return raw
+      .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (token, name) => replace(token, name))
+      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (token, name) => replace(token, name));
+  }
   return raw
     // PowerShell environment-variable forms must run before the generic
     // `$NAME` replacement, otherwise `$env:NAME` is misread as an unknown
@@ -1160,6 +1243,7 @@ async function executeDirectOrkasCli(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let totalBytes = 0;
+    let stdinFailed = false;
     let timedOut = false;
     let aborted = false;
     let outputLimitExceeded = false;
@@ -1249,7 +1333,7 @@ async function executeDirectOrkasCli(
           ? 'aborted' as const
           : outputLimitExceeded
             ? 'output_limit' as const
-            : code === 0
+            : code === 0 && !stdinFailed
               ? 'succeeded' as const
               : 'failed' as const;
       const metadata = {
@@ -1298,7 +1382,7 @@ async function executeDirectOrkasCli(
         }, metadata));
         return;
       }
-      if (code !== 0) {
+      if (code !== 0 || stdinFailed) {
         const useStderr = (capturedStderr?.bytes ?? Buffer.byteLength(stderr)) > 0;
         const selected = useStderr ? capturedStderr : capturedStdout;
         discardStreamedToolOutput(useStderr
@@ -1417,7 +1501,14 @@ async function executeDirectOrkasCli(
       finishFromChunks(code);
     });
 
-    child.stdin.end(invocation.stdin ?? '');
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      // Short-lived commands can finish without consuming all of stdin.
+      // Their exit status and diagnostics still belong to the caller.
+      if (error.code === 'EPIPE') return;
+      stdinFailed = true;
+      append('stderr', Buffer.from('Could not deliver command input.'));
+    });
+    child.stdin.end(invocation.stdin);
   });
 }
 
@@ -1453,6 +1544,8 @@ async function executeCoreBashWithOutputTracking(
   ctx: ToolContext,
   workingDir: string,
 ): Promise<ToolResult> {
+  const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, workingDir);
+  if (workspaceError) return { content: workspaceError, isError: true };
   // Per-call state is captured before yield; later calls cannot replace a
   // running command's environment, manifest or terminal observer.
   const managed = managedCommandsEnabled(ctx) && input.run_in_background !== true;
@@ -1555,6 +1648,8 @@ function allowedRootsFor(opts: LocalToolsOpts): string[] {
 function guardEditPath(opts: LocalToolsOpts, abs: string): string | null {
   const protectedRoot = protectedRootForPath(opts, abs);
   if (protectedRoot) return protectedWriteError(abs, protectedRoot);
+  const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, abs);
+  if (workspaceError) return workspaceError;
   const roots = allowedRootsFor(opts);
   if (!roots.length && !localAccessAllowsOutsideWorkspace()) {
     return errText('E_NO_SCOPE', 'no visible roots for this conversation');
@@ -1600,6 +1695,7 @@ async function gateSensitiveLocalPathDetailed(
     command: '',
     operation,
     subject: abs,
+    taskTarget: JSON.stringify([access, resolveSandboxRoot(abs)]),
     reasons,
     ...(folderRead ? { folderRead } : {}),
     onWaiting: permissionWaitProgress(ctx, operation),
@@ -1625,6 +1721,8 @@ async function gateEditPath(opts: LocalToolsOpts, abs: string, ctx?: ToolContext
 function guardDeletePath(opts: LocalToolsOpts, abs: string): string | null {
   const protectedRoot = protectedRootForPath(opts, abs);
   if (protectedRoot) return protectedWriteError(abs, protectedRoot);
+  const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, abs);
+  if (workspaceError) return workspaceError;
   const roots = allowedRootsFor(opts);
   if (!roots.length && !localAccessAllowsOutsideWorkspace()) {
     return errText('E_NO_SCOPE', 'no visible roots for this conversation');
@@ -1703,6 +1801,17 @@ const BASH_PROTECTED_READ_ONLY_CMDS = new Set([
   'echo', 'printf', 'pwd', 'dirname', 'basename', 'true', 'false', 'test', '[',
   'get-content', 'get-childitem', 'get-item', 'test-path', 'resolve-path', 'write-output',
 ]);
+/** Display-only PowerShell cmdlets admitted after a protected-root mention,
+ *  on a PowerShell host only. The protected-root grammar applies the same
+ *  code-execution checks to these cmdlets and the shared read set. Kept apart
+ *  from `BASH_PROTECTED_READ_ONLY_CMDS` so concurrent bash
+ *  admission is unchanged. Aliases (`select`, `sort`, `ft`) are not admitted:
+ *  `sort` and `select` mean other things in POSIX shells. */
+const POWERSHELL_PROTECTED_READ_ONLY_DISPLAY_CMDS: ReadonlySet<string> = new Set([
+  ...BASH_PROTECTED_READ_ONLY_CMDS,
+  'select-object', 'format-table', 'format-list', 'sort-object', 'measure-object',
+  'out-string', 'convertfrom-json', 'select-string', 'write-host', 'join-path', 'split-path',
+]);
 /** Concurrency admission only (2026-09-18): the protected-root set plus
  *  commands that take no filesystem operand at all. Built from the audited
  *  set so widening here can never flow back into the sensitive-path gate,
@@ -1759,7 +1868,7 @@ const POSIX_RM_SAFE_SWITCHES = new Set([
   '--preserve-root', '--no-preserve-root',
 ]);
 
-type BashHeredocSpec = { delimiter: string; stripTabs: boolean; shellPayload: boolean; expand: boolean; language?: 'python'; fileTarget?: string };
+type BashHeredocSpec = { delimiter: string; stripTabs: boolean; shellPayload: boolean; expand: boolean; receiver?: string; language?: 'python'; fileTarget?: string };
 
 /** Recognize a literal file consumer on this command line, independently of
  * other heredocs/commands in the enclosing command list. Ambiguous receivers,
@@ -1935,6 +2044,7 @@ function bashHeredocSpecs(line: string): BashHeredocSpec[] {
         delimiter,
         stripTabs,
         expand: !quotedDelimiter,
+        receiver,
         language: quotedDelimiter && receiver && /^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(receiver) ? 'python' : undefined,
         fileTarget: quotedDelimiter ? bashHeredocFileTarget(line, i) : undefined,
         shellPayload: (!!receiver && BASH_POSIX_SHELL_CMDS.has(receiver))
@@ -1946,7 +2056,13 @@ function bashHeredocSpecs(line: string): BashHeredocSpec[] {
   return specs;
 }
 
-type BashHeredocAnalysis = { shellSurface: string; nonShellPayloads: Array<{ source: string; language?: 'python'; fileTarget?: string }>; unquotedPayloads: string[] };
+type BashHeredocAnalysis = {
+  shellSurface: string;
+  nonShellPayloads: Array<{ source: string; language?: 'python'; fileTarget?: string }>;
+  unquotedPayloads: string[];
+  /** Every opened heredoc in command order, including shell receivers. */
+  receivers: Array<{ receiver?: string; fileTarget?: string; shellPayload: boolean }>;
+};
 
 /** Preserve shell command lines/newlines while blanking non-shell heredoc
  * payloads and terminator lines. Python/Node/etc. payloads are source code,
@@ -1958,6 +2074,7 @@ function analyzeBashHeredocs(command: string): BashHeredocAnalysis {
   const pending: Array<BashHeredocSpec & { bodyLines: string[] }> = [];
   const nonShellPayloads: BashHeredocAnalysis['nonShellPayloads'] = [];
   const unquotedPayloads: string[] = [];
+  const receivers: BashHeredocAnalysis['receivers'] = [];
   const retainPayload = (current: BashHeredocSpec & { bodyLines: string[] }) => {
     if (!current.bodyLines.length) return;
     const source = current.bodyLines.join('\n');
@@ -1993,12 +2110,14 @@ function analyzeBashHeredocs(command: string): BashHeredocAnalysis {
       }
     } else {
       out += line + newline;
-      pending.push(...bashHeredocSpecs(line).map((spec) => ({ ...spec, bodyLines: [] })));
+      const specs = bashHeredocSpecs(line);
+      for (const spec of specs) receivers.push({ receiver: spec.receiver, fileTarget: spec.fileTarget, shellPayload: spec.shellPayload });
+      pending.push(...specs.map((spec) => ({ ...spec, bodyLines: [] })));
     }
     offset = end;
   }
   for (const current of pending) retainPayload(current);
-  return { shellSurface: out, nonShellPayloads, unquotedPayloads };
+  return { shellSurface: out, nonShellPayloads, unquotedPayloads, receivers };
 }
 
 function maskBashHeredocBodies(command: string): string {
@@ -2171,7 +2290,14 @@ function bashLiteralAssignmentValue(value: string): string | null {
 
 const POSIX_PATH_VALUE_LIMIT = 4096;
 const POSIX_PATH_FRAGMENT = /^[\p{L}\p{N} ._/-]+$/u;
-const POSIX_PATH_VARIABLE = /\$\{([a-z][A-Za-z0-9_]*)\}|\$([a-z][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g;
+const POSIX_PATH_VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g;
+// Builtins that can bind, unset or evaluate variables in the current shell.
+const POSIX_VARIABLE_CHANGING_COMMANDS = new Set(['read', 'export', 'declare', 'typeset', 'local', 'readonly',
+  'unset', 'eval', 'source', '.', 'set', 'mapfile', 'readarray', 'getopts', 'let', 'shift', 'alias', 'unalias',
+  'trap', 'builtin', 'command', 'exec', 'enable', 'hash', 'select', 'coproc']);
+// Names the shell itself sets or reads with special meaning; never a binding.
+const POSIX_SHELL_MANAGED_NAMES = new Set(['PWD', 'OLDPWD', 'IFS', 'CDPATH', 'RANDOM', 'SRANDOM', 'SECONDS',
+  'LINENO', 'BASHPID', 'EPOCHSECONDS', 'EPOCHREALTIME', 'REPLY', 'OPTARG', 'OPTIND', 'ENV', 'BASH_ENV']);
 const POSIX_COMPOUND_COMMAND_STARTS = new Set(['if', 'for', 'while', 'until', 'case', 'select', 'function', 'time', 'coproc', 'repeat']);
 
 function resolvePosixPathWord(raw: string, values: ReadonlyMap<string, string>): string | null {
@@ -2194,42 +2320,205 @@ function resolvePosixPathWord(raw: string, values: ReadonlyMap<string, string>):
 /** Recognize a straight-line prefix of simple path assignments in a fresh
  * POSIX shell. Keep these values out of the legacy environment expansion:
  * a single-quoted or escaped dollar, a different case, and a split word do
- * not refer to the same path. Stop at the first command that can change state. */
-function resolvePosixComposedOperands(segments: BashPathSegment[]): void {
-  const values = new Map<string, string>();
+ * not refer to the same path. Stop at the first command that can change state.
+ * `known` holds child-shell environment values the Host sets (2026-11-30). */
+function resolvePosixComposedOperands(segments: BashPathSegment[], known: ReadonlyMap<string, string> = new Map()): void {
+  const values = new Map<string, string>(known);
   const composed = new Map<string, string>();
+  let previousAssignment = false;
   for (let index = 0; index < segments.length && index < 64; index++) {
     const segment = segments[index];
+    const before = index === 0 ? undefined : segments[index - 1].separatorAfter;
     const assignment = segment.rawWords.length === 1 && !segment.hasRedirection
       && BASH_LITERAL_ASSIGNMENT_PERSIST_SEPARATORS.has(segment.separatorAfter ?? '')
-      && /^([a-z][A-Za-z0-9_]*)=(.+)$/s.exec(segment.rawWords[0]);
+      && /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/s.exec(segment.rawWords[0]);
     if (assignment) {
+      // A binding after `&&`, `||` or a pipe may not run in this shell
+      // (2026-11-30); a chain of plain assignments always succeeds.
+      if (before !== undefined && before !== ';' && !(before === '&&' && previousAssignment)) break;
       const [, name, expression] = assignment;
+      if (POSIX_SHELL_MANAGED_NAMES.has(name)) break;
       const value = resolvePosixPathWord(expression, values);
       if (value === null) break;
       values.set(name, value);
       if (expression.includes('$')) composed.set(name, value);
       else composed.delete(name);
+      previousAssignment = true;
       continue;
     }
-    const head = segment.rawWords[0];
-    if (!composed.size || segment.hasExpandingHereInput
-      || (head && (!/^[A-Za-z0-9_./-]+$/.test(head) || POSIX_COMPOUND_COMMAND_STARTS.has(head)))) break;
+    previousAssignment = false;
+    const [head, ...args] = segment.rawWords;
+    // Shell options only: no variable or location changes.
+    if (head === 'set' && args.length && !segment.hasRedirection
+      && args.every(word => /^[-+][euxo]+$/.test(word) || /^(?:pipefail|errexit|nounset|xtrace)$/.test(word))) continue;
+    if (segment.hasExpandingHereInput
+      || (head && (!/^[A-Za-z0-9_./-]+$/.test(head) || POSIX_COMPOUND_COMMAND_STARTS.has(head)
+        || POSIX_VARIABLE_CHANGING_COMMANDS.has(head) || (head === 'printf' && args.includes('-v'))))) break;
     const operands = [...segment.rawWords, ...segment.rawRedirectTargets, ...segment.rawInputTargets];
-    if (operands.some(raw => /\$\(|`|\$\{/.test(raw.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, '')))) break;
-    const expand = (word: string, raw: string) => {
-      if (!raw.startsWith('"') || !raw.includes('$')) return word;
-      const value = resolvePosixPathWord(raw, composed);
-      return value && !value.startsWith('-') ? value : word;
-    };
-    segments[index] = {
-      ...segment,
-      words: segment.words.map((word, i) => i === 0 ? word : expand(word, segment.rawWords[i])),
-      redirectTargets: segment.redirectTargets.map((word, i) => expand(word, segment.rawRedirectTargets[i])),
-      inputTargets: segment.inputTargets.map((word, i) => expand(word, segment.rawInputTargets[i])),
-    };
-    break;
+    if (operands.some(raw => /\$\(|`|\$\{|\$\[|[<>]\(/.test(raw.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, '')))) break;
+    if (composed.size) {
+      const expand = (word: string, raw: string) => {
+        if (!raw.startsWith('"') || !raw.includes('$')) return word;
+        const value = resolvePosixPathWord(raw, composed);
+        return value && !value.startsWith('-') ? value : word;
+      };
+      segments[index] = {
+        ...segment,
+        words: segment.words.map((word, i) => i === 0 ? word : expand(word, segment.rawWords[i])),
+        redirectTargets: segment.redirectTargets.map((word, i) => expand(word, segment.rawRedirectTargets[i])),
+        inputTargets: segment.inputTargets.map((word, i) => expand(word, segment.rawInputTargets[i])),
+      };
+    }
+    // An ordinary command cannot rebind this shell's variables: keep going
+    // (2026-11-30; previously only the first command was resolved).
   }
+}
+
+/**
+ * Requester-confirmed 2026-11-30 ("只放行变量拼路径"): a path built from literal
+ * text and variables of known value resolves like a literal, so it goes
+ * through the ordinary scope and sensitive-path checks instead of the
+ * unresolved-path approval. Known values are the ones the child shell really
+ * receives from `buildSandboxEnv` (Orkas `ORKAS_*` values except the per-call
+ * manifest, `HOME`, and on Windows the listed profile/temp folders) and the
+ * variables this command assigned earlier.
+ * - POSIX: the bounded prefix of `resolvePosixComposedOperands` also reads
+ *   these environment values and accepts upper-case names; its other bounds
+ *   (leading plain assignments, quoted operands of the first simple command,
+ *   exact case) are unchanged.
+ * - PowerShell: `$t = Join-Path $env:TEMP "x"`, `$o = "$root\out"`. `$env:NAME`
+ *   and `$name` stay separate. Only unconditional statement assignments
+ *   compose, and only in a command without blocks, subexpressions, assignments
+ *   inside expressions, or cmdlets/parameters that set variables. `$PWD`,
+ *   automatic variables, substitutions, escapes and globs stay unresolved.
+ */
+type PowershellAssignmentScope = {
+  /** Lower-case child environment names with values known in advance. */
+  childEnv: Map<string, string>;
+  /** Lower-case `$name` / `$env:NAME` assigned earlier; null = unknown. */
+  shellVars: Map<string, string | null>;
+  envVars: Map<string, string | null>;
+  composable: boolean;
+  /** The current statement is not behind `&&`, `||`, a pipe or `&`. */
+  unconditional: boolean;
+};
+
+const CHILD_ENV_WINDOWS = new Set(['HOME', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']);
+
+/** Child-shell environment values the Host knows before a command runs
+ * (exact-case names on POSIX, lower-case on Windows). */
+function knownChildShellEnv(baseEnv: Record<string, string>, hostPlatform: NodeJS.Platform): Map<string, string> {
+  const windows = hostPlatform === 'win32';
+  const out = new Map<string, string>();
+  for (const [name, value] of Object.entries(baseEnv)) {
+    if (typeof value !== 'string' || !value) continue;
+    const upper = name.toUpperCase();
+    const injected = upper.startsWith('ORKAS_') && upper !== 'ORKAS_OUTPUT_MANIFEST';
+    if (windows ? !(injected || CHILD_ENV_WINDOWS.has(upper)) : name !== upper || !(injected || name === 'HOME')) continue;
+    out.set(windows ? name.toLowerCase() : name, value);
+  }
+  return out;
+}
+
+// Constructs that can change a variable out of this statement walk's sight.
+// Blocks (`{}`) cover loops, conditionals, script blocks and functions.
+const POWERSHELL_COMPOSITION_BLOCKERS = /\$\(|(?:^|[;|]\s*)(?:set-variable|sv|new-variable|nv|remove-variable|rv|clear-variable|clv|invoke-expression|iex|invoke-command|icm|\.)(?=\s|$)|(?:set-item|si|new-item|ni|set-content|sc|add-content|ac|remove-item|ri)\s+(?:-(?:literal)?path\s+)?['"]?env:|setenvironmentvariable|\s-(?:outvariable|ov|pipelinevariable|pv|errorvariable|ev|warningvariable|wv|informationvariable|iv)\b|\[ref\]|\$(?:global|script|local|private|using):/i;
+
+const POWERSHELL_ASSIGNMENT = /\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*\s*(?:[+*/%-]|\?\?)?=(?!=)/gi;
+
+function powershellAssignmentScope(command: string, baseEnv: Record<string, string>): PowershellAssignmentScope {
+  // Every assignment must start a top-level statement that this walk sees,
+  // and no block may bind a variable (a conditional or loop body, or a
+  // `foreach (...)` loop variable); output-only blocks such as
+  // `ForEach-Object { $_.Name }` change nothing.
+  const unbraced = command.replace(/\$\{[^}]*\}/g, '');
+  const open = unbraced.indexOf('{');
+  const block = open < 0 ? '' : unbraced.slice(open, unbraced.lastIndexOf('}') + 1);
+  const statementAssignments = [...command.matchAll(POWERSHELL_ASSIGNMENT)]
+    .every((match) => /(?:^|[;\n])\s*$/.test(command.slice(0, match.index)));
+  return {
+    childEnv: knownChildShellEnv(baseEnv, 'win32'),
+    shellVars: new Map(),
+    envVars: new Map(),
+    composable: statementAssignments && !new RegExp(POWERSHELL_ASSIGNMENT.source, 'i').test(block)
+      && !/\b(?:foreach|for)\s*\(/i.test(unbraced) && !POWERSHELL_COMPOSITION_BLOCKERS.test(command),
+    unconditional: true,
+  };
+}
+
+/** One PowerShell reference: `$env:NAME`, `${env:NAME}`, `$name`, `${name}`. */
+function powershellKnownReference(token: string, scope: PowershellAssignmentScope): string | null {
+  const env = /^\$(?:\{env:([A-Za-z_][A-Za-z0-9_]*)\}|env:([A-Za-z_][A-Za-z0-9_]*))$/i.exec(token);
+  if (env) {
+    const name = (env[1] ?? env[2]).toLowerCase();
+    const known = scope.envVars.has(name) ? scope.envVars.get(name) : scope.childEnv.get(name);
+    return typeof known === 'string' ? known : null;
+  }
+  const variable = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(token);
+  if (!variable) return null;
+  const known = scope.shellVars.get((variable[1] ?? variable[2]).toLowerCase());
+  return typeof known === 'string' ? known : null;
+}
+
+const POWERSHELL_REFERENCE = /\$\{env:[A-Za-z_][A-Za-z0-9_]*\}|\$env:[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/gi;
+
+/** Split `a + 'b' + "c"` at top-level `+`; null for any other syntax. */
+function powershellConcatenationParts(raw: string): string[] | null {
+  const parts: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  for (const char of raw) {
+    if (quote) {
+      current += char;
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+    } else if (char === '+') {
+      parts.push(current.trim());
+      current = '';
+    } else if (/[()\[\]{},;|]/.test(char)) {
+      return null;
+    } else {
+      current += char;
+    }
+  }
+  if (quote) return null;
+  parts.push(current.trim());
+  return parts.length > 1 && parts.every(Boolean) ? parts : null;
+}
+
+/** A double-quoted PowerShell string, a single reference, or a `+`
+ * concatenation of those and single-quoted literals, with known parts. */
+function composedPowershellValue(raw: string, scope: PowershellAssignmentScope): string | null {
+  if (!scope.composable || !scope.unconditional || !raw.includes('$') || raw.length > POSIX_PATH_VALUE_LIMIT) return null;
+  const parts = powershellConcatenationParts(raw);
+  if (parts) {
+    let joined = '';
+    for (const part of parts) {
+      const value = /^'(?:[^']|'')*'$/.test(part) ? part.slice(1, -1).replace(/''/g, "'")
+        : /^"[^"$`]*"$/.test(part) ? part.slice(1, -1)
+        : composedPowershellValue(part, scope);
+      if (value === null) return null;
+      joined += value;
+    }
+    return joined.length > POSIX_PATH_VALUE_LIMIT ? null : bashLiteralAssignmentValue(joined);
+  }
+  const quoted = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"');
+  if (!quoted && !/^\$(?:\{[^}]*\}|(?:env:)?[A-Za-z_][A-Za-z0-9_]*)$/i.test(raw)) return null;
+  const body = quoted ? raw.slice(1, -1) : raw;
+  if (/["`]/.test(body)) return null;
+  let complete = true;
+  const value = body.replace(POWERSHELL_REFERENCE, (token, offset: number) => {
+    // `$name:x` is a scope- or drive-qualified variable, not `$name` + text.
+    const next = body[offset + token.length] ?? '';
+    const known = !/^\$env:/i.test(token) && !token.startsWith('${') && next === ':' ? null
+      : powershellKnownReference(token, scope);
+    if (known === null) complete = false;
+    return known ?? '';
+  });
+  if (!complete || value.includes('$') || value.length > POSIX_PATH_VALUE_LIMIT) return null;
+  return bashLiteralAssignmentValue(value);
 }
 
 /** Resolve only assignments whose value is already a literal in a completed
@@ -2241,24 +2530,28 @@ function bashPersistentLiteralAssignments(
   segment: BashPathSegment,
   hostPlatform: NodeJS.Platform,
   env: Record<string, string>,
+  scope?: PowershellAssignmentScope,
 ): Record<string, string | null> | null {
   if (hostPlatform === 'win32') {
     // Parse the original spelling: whitespace around '=' is optional, while a
     // quoted "$name" is data rather than an assignment target. Cooked shell
     // words lose both distinctions and PowerShell's literal backslashes.
-    const assignment = /^\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\s*(\?\?=|[+*/%-]?=|\+\+|--)([\s\S]*)$/i.exec(segment.rawWords.join(' '));
+    const assignment = /^\$(env:)?([A-Za-z_][A-Za-z0-9_]*)\s*(\?\?=|[+*/%-]?=|\+\+|--)([\s\S]*)$/i.exec(segment.rawWords.join(' '));
     if (assignment) {
-      const raw = assignment[3].trim();
+      const raw = assignment[4].trim();
       let literal: string | null = null;
-      if (assignment[2] === '=' && segment.separatorAfter
+      if (assignment[3] === '=' && segment.separatorAfter
         && BASH_LITERAL_ASSIGNMENT_PERSIST_SEPARATORS.has(segment.separatorAfter)) {
         if (/^'(?:[^']|'')*'$/.test(raw)) literal = raw.slice(1, -1).replace(/''/g, "'");
         else if (/^"(?:[^"$`]|"")*"$/.test(raw)) literal = raw.slice(1, -1).replace(/""/g, '"');
-        else literal = powershellLiteralJoinPath(raw, env);
+        else literal = powershellLiteralJoinPath(raw, env, scope) ?? (scope ? composedPowershellValue(raw, scope) : null);
       }
       // Computed, compound, or pipeline assignments invalidate an earlier
       // literal. Never verify a later operation against the variable's old path.
-      return { [assignment[1]]: literal === null ? null : bashLiteralAssignmentValue(literal) };
+      const value = literal === null ? null : bashLiteralAssignmentValue(literal);
+      // A conditional statement may not run: never compose from it later.
+      (assignment[1] ? scope?.envVars : scope?.shellVars)?.set(assignment[2].toLowerCase(), scope?.unconditional ? value : null);
+      return { [assignment[2]]: value };
     }
   }
   if (!segment.separatorAfter || !BASH_LITERAL_ASSIGNMENT_PERSIST_SEPARATORS.has(segment.separatorAfter)) return null;
@@ -2306,7 +2599,7 @@ function bashPersistentLiteralAssignments(
 /** Evaluate only the path-composition grammar, never a PowerShell command.
  * No providers, substitutions, -Resolve, wildcards or unknown arguments are
  * executed to discover a path. Preserve '..' for the existing symlink check. */
-function powershellLiteralJoinPath(raw: string, env: Record<string, string>): string | null {
+function powershellLiteralJoinPath(raw: string, env: Record<string, string>, scope?: PowershellAssignmentScope): string | null {
   const tokens = tokenizeBashPathGuard(raw);
   if (tokens.length > 5 || tokens.some((token) => token.type !== 'word')
     || tokens[0]?.value.toLowerCase() !== 'join-path') return null;
@@ -2318,6 +2611,8 @@ function powershellLiteralJoinPath(raw: string, env: Record<string, string>): st
     else {
       const variable = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(source);
       if (variable) value = Object.entries(env).find(([name]) => name.toLowerCase() === variable[1].toLowerCase())?.[1];
+      // `$env:TEMP`, `"$root\\sub"`: composed from known parts (2026-11-30).
+      else if (scope) value = composedPowershellValue(source, scope) ?? undefined;
     }
     return value === undefined ? null : bashLiteralAssignmentValue(value);
   };
@@ -2344,9 +2639,10 @@ function powershellLiteralJoinPath(raw: string, env: Record<string, string>): st
 }
 
 function updateBashPathEnv(env: Record<string, string>, assignments: Record<string, string | null>): void {
+  const exactCase = isPosixShellEnv(env);
   for (const [name, value] of Object.entries(assignments)) {
     for (const existing of Object.keys(env)) {
-      if (existing.toLowerCase() === name.toLowerCase()) delete env[existing];
+      if (exactCase ? existing === name : existing.toLowerCase() === name.toLowerCase()) delete env[existing];
     }
     if (value !== null) env[name] = value;
   }
@@ -2376,19 +2672,31 @@ function bashPathSegmentsWithEnv(
   baseEnv: Record<string, string>,
   hostPlatform: NodeJS.Platform = process.platform,
   resolveComposedOperands = false,
+  scope?: PowershellAssignmentScope,
+  initialFile?: BashInitialFile,
 ): Array<{ segment: BashPathSegment; env: Record<string, string> }> {
   const env = { ...baseEnv };
   const expressions: Record<string, string> = {};
   const out: Array<{ segment: BashPathSegment; env: Record<string, string> }> = [];
   const segments = bashPathSegments(command);
-  if (resolveComposedOperands && hostPlatform !== 'win32' && command.includes('$') && !/\\\r?\n/.test(command)) {
-    resolvePosixComposedOperands(segments);
+  if (resolveComposedOperands && hostPlatform !== 'win32' && command.includes('$') && !/\\\r?\n/.test(command)
+    && !hasPosixShellStartupOverride(baseEnv)) {
+    resolvePosixComposedOperands(segments, knownChildShellEnv(baseEnv, hostPlatform));
   }
-  for (const segment of segments) {
+  if (initialFile) applyBashInitialFile(segments, initialFile, hostPlatform);
+  for (const [index, segment] of segments.entries()) {
     segment.pathExpressions = { ...expressions };
     out.push({ segment, env: { ...env } });
-    const assignments = bashPersistentLiteralAssignments(segment, hostPlatform, env);
+    if (scope) scope.unconditional = index === 0 || segments[index - 1].separatorAfter === ';';
+    const assignments = bashPersistentLiteralAssignments(segment, hostPlatform, env, scope);
     if (assignments) {
+      if (scope && hostPlatform === 'win32' && !segment.rawWords.join(' ').trimStart().startsWith('$')) {
+        // Remove-Variable and the like: the old value is gone in both scopes.
+        for (const name of Object.keys(assignments)) {
+          scope.shellVars.set(name.toLowerCase(), null);
+          scope.envVars.set(name.toLowerCase(), null);
+        }
+      }
       updateBashPathEnv(env, assignments);
       for (const name of Object.keys(assignments)) {
         const key = name.toLowerCase();
@@ -2400,6 +2708,73 @@ function bashPathSegmentsWithEnv(
     }
   }
   return out;
+}
+
+type BashInitialFile = { variable: string; target: string };
+
+// PowerShell's automatic variables and preferences may reject a path value
+// or be assigned by the engine itself. A failed assignment must not certify
+// the path used by the following command.
+const POWERSHELL_LOCATION_BINDING_RESERVED = /^(?:_|ps.*|iswindows|islinux|ismacos|iscoreclr|home|host|pid|profile|shellid|executioncontext|null|true|false|error|args|input|myinvocation|nestedpromptlevel|lastexitcode|ofs|outputencoding|stacktrace|maximumhistorycount|formatenumerationlimit|log.*event|logpipelineexecutiondetails|.*preference)$/i;
+
+function hasOrdinaryInitialShell(workingDir: string, env: Record<string, string>, hostPlatform: NodeJS.Platform): boolean {
+  if (hostPlatform === 'win32') {
+    // The stock engine starts without a profile. A custom executable or
+    // module path cannot establish the identity of the location cmdlets.
+    return defaultShellForPlatform(hostPlatform) === 'powershell.exe'
+      && !Object.keys(env).some(name => /^(?:psmodulepath|systemroot|windir)$/i.test(name))
+      && !/^[/\\]{2}/.test(workingDir);
+  }
+  return !hasPosixShellStartupOverride(env) && env.PWD === undefined
+    && !Object.keys(env).some(name => /^(?:DYLD_|LD_)/.test(name));
+}
+
+/** A fresh shell's first statement may bind a single literal filename under
+ * the directory supplied to spawn. Recognize only the exact location query,
+ * without running it or changing the command executed by the shell. */
+function bashInitialFile(command: string, workingDir: string, env: Record<string, string>, hostPlatform: NodeJS.Platform): BashInitialFile | undefined {
+  const windows = hostPlatform === 'win32';
+  const assignment = windows
+    ? /^[ \t]*\$(?<variable>[a-z_][a-z_0-9]*)[ \t]*=[ \t]*Join-Path[ \t]+\(Get-Location\)[ \t]+(['"])(?<filename>[\p{L}\p{N}_. -]{1,255})\2[ \t]*[;\r\n]/iu
+    : /^[ \t]*(?<variable>[a-zA-Z_][a-zA-Z_0-9]*)="\$\(pwd\)\/(?<filename>[\p{L}\p{N}_. -]{1,255})"[ \t]*[;\n]/u;
+  const binding = assignment.exec(command)?.groups;
+  if (!binding || /[. ]$/.test(binding.filename) || binding.filename.startsWith(' ')) return undefined;
+  if (!hasOrdinaryInitialShell(workingDir, env, hostPlatform)) return undefined;
+  if (windows ? POWERSHELL_LOCATION_BINDING_RESERVED.test(binding.variable)
+    : POSIX_SHELL_MANAGED_NAMES.has(binding.variable) || /^(?:PATH|BASHOPTS|SHELLOPTS)$/.test(binding.variable)) return undefined;
+  const target = path.join(workingDir, binding.filename);
+  if (!/^[\p{L}\p{N} ._:/\\()-]+$/u.test(target)) return undefined;
+  return { variable: binding.variable, target };
+}
+
+/** Substitute the bound file in analysis operands of one simple following
+ * statement. Complex expressions, reassignments or alternate control flow
+ * may change the value or its meaning and keep the ordinary unknown-path gate. */
+function applyBashInitialFile(segments: BashPathSegment[], file: BashInitialFile, hostPlatform: NodeJS.Platform): void {
+  if (segments.length !== 2 || segments[0].separatorAfter !== ';' || segments[0].hasRedirection) return;
+  const [, consumer] = segments;
+  const [command, ...args] = consumer.rawWords;
+  const windows = hostPlatform === 'win32';
+  const ordinaryFileCommand = windows
+    ? /^(?:get-content|set-content|add-content|out-file)$/i.test(command ?? '')
+    : /^(?:cat|head|tail|wc|stat|printf|echo|touch)$/.test(command ?? '');
+  if (!ordinaryFileCommand || consumer.hasExpandingHereInput || args.includes('--%')
+    || (consumer.separatorAfter && consumer.separatorAfter !== ';')) return;
+  const variable = windows ? file.variable.toLowerCase() : file.variable;
+  const reference = (raw: string) => {
+    const token = windows ? raw.toLowerCase() : raw;
+    const value = token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1) : windows ? token : '';
+    return value === `$${variable}` || value === '${' + variable + '}';
+  };
+  const literal = windows ? (raw: string) => /^(?:'[^'\r\n]*'|"[^"$`\r\n]*"|[a-zA-Z0-9_.:/\\%-]+)$/.test(raw) : isLiteralPosixShellWord;
+  if ([...args, ...consumer.rawRedirectTargets, ...consumer.rawInputTargets].some(raw => !reference(raw) && !literal(raw))) return;
+  const expand = (word: string, raw: string) => reference(raw) ? file.target : word;
+  segments[1] = {
+    ...consumer,
+    words: consumer.words.map((word, index) => index === 0 ? word : expand(word, consumer.rawWords[index])),
+    redirectTargets: consumer.redirectTargets.map((word, index) => expand(word, consumer.rawRedirectTargets[index])),
+    inputTargets: consumer.inputTargets.map((word, index) => expand(word, consumer.rawInputTargets[index])),
+  };
 }
 
 type BashGuardCommandVariant = { command: string; env: Record<string, string> };
@@ -2447,6 +2822,52 @@ function bashGuardCommandVariants(
     }
   }
   return [{ command, env: baseEnv }];
+}
+
+/** A whole-command read loop can name every input even when the general
+ * path walk cannot bind its iterator. Only admit an explicit file list and
+ * a single literal-path reader. Leave the command and risk analysis intact. */
+function workspaceBatchReadCandidates(
+  command: string,
+  opts: LocalToolsOpts,
+  ctx: ToolContext,
+  workingDir: string,
+  hostPlatform: NodeJS.Platform,
+): BashPathCandidate[] | undefined {
+  if (!ctx.workingDir || command.length > POSIX_PATH_VALUE_LIMIT) return undefined;
+  const windows = hostPlatform === 'win32';
+  const loop = windows
+    ? /^[ \t]*foreach[ \t]*\([ \t]*\$([a-z_][a-z_0-9]*)[ \t]+in[ \t]+@\(([^()\r\n]+)\)[ \t]*\)[ \t\r\n]*\{([^{}]*)\}[ \t;\r\n]*$/i.exec(command)
+    : /^[ \t]*for[ \t]+([a-zA-Z_][a-zA-Z_0-9]*)[ \t]+in[ \t]+([^;\r\n]+)[;\n][ \t\n]*do[ \t\n]+([^;\r\n]+)[;\n][ \t\n]*done[ \t;\n]*$/.exec(command);
+  if (!loop) return undefined;
+  const [, variable, sources, body] = loop;
+  const reader = windows
+    ? /^Get-Content[ \t]+-LiteralPath[ \t]+(\$[a-z_][a-z_0-9]*|"\$[a-z_][a-z_0-9]*")[ \t]*;?$/i.exec(body.trim())
+    : /^cat[ \t]+(?:--[ \t]+)?("\$[a-zA-Z_][a-zA-Z_0-9]*")$/.exec(body.trim());
+  if (!reader || !hasOrdinaryInitialShell(workingDir, (ctx.state.sandboxEnv ?? {}) as Record<string, string>, hostPlatform)) return undefined;
+  const reference = reader[1].replace(/^"|"$/g, '');
+  if (windows ? reference.toLowerCase() !== `$${variable.toLowerCase()}` || POWERSHELL_LOCATION_BINDING_RESERVED.test(variable)
+    : reference !== `$${variable}` || POSIX_SHELL_MANAGED_NAMES.has(variable) || /^(?:PATH|BASHOPTS|SHELLOPTS)$/.test(variable)) return undefined;
+
+  const words = windows ? sources.split(',').map(source => source.trim())
+    : tokenizeBashPathGuard(sources).map(token => token.type === 'word' ? token.raw ?? token.value : '');
+  if (!words.length || words.length > BASH_PATH_LOOP_EXPANSION_MAX) return undefined;
+  const roots = allowedRootsFor(opts).map(resolveSandboxRoot);
+  if (!isPathAllowed(workingDir, roots, { rootsResolved: true })) return undefined;
+
+  const candidates: BashPathCandidate[] = [];
+  for (const raw of words) {
+    const quoted = /^(['"])(.+)\1$/u.exec(raw);
+    if (windows ? !quoted : !quoted && /\s/u.test(raw)) return undefined;
+    const literal = quoted ? quoted[2] : raw;
+    const relative = !windows && quoted?.[1] === '"' && literal.startsWith('$(pwd)/') ? literal.slice(7) : literal;
+    const parts = relative.replace(/^\.\//, '').split(windows ? /[/\\]/ : '/');
+    if (parts[0].startsWith('-') || parts.some(part => !/^[\p{L}\p{N}_. -]+$/u.test(part) || /^ |[. ]$/.test(part))) return undefined;
+    const abs = path.join(workingDir, ...parts);
+    if (!isPathAllowed(abs, roots, { rootsResolved: true })) return undefined;
+    candidates.push({ abs, raw, reason: windows ? 'get-content' : 'cat' });
+  }
+  return candidates;
 }
 
 const POSIX_DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'popd']);
@@ -2542,10 +2963,13 @@ function bashGuardPathSegments(
   hostPlatform: NodeJS.Platform,
   initialDirectory: string,
   resolveComposedOperands = false,
+  initialFile?: BashInitialFile,
 ): Array<{ segment: BashPathSegment; env: Record<string, string>; workingDir: string | null }> {
   return bashGuardCommandVariants(command, baseEnv, hostPlatform).flatMap((variant) => {
     const out: Array<{ segment: BashPathSegment; env: Record<string, string>; workingDir: string | null }> = [];
-    const segments = bashPathSegmentsWithEnv(variant.command, variant.env, hostPlatform, resolveComposedOperands);
+    const scope = hostPlatform === 'win32' ? powershellAssignmentScope(command, baseEnv) : undefined;
+    const segments = bashPathSegmentsWithEnv(variant.command, variant.env, hostPlatform, resolveComposedOperands, scope,
+      variant.command === command ? initialFile : undefined);
     const conditionalFlow = segments.some(({ segment }) => ['||', '|', '|&', '&'].includes(segment.separatorAfter ?? ''));
     const directoryChangeRedefined = (hostPlatform === 'win32'
       ? POWERSHELL_DIRECTORY_CHANGE_REDEFINITION
@@ -2659,14 +3083,50 @@ function bashEffectiveCommand(words: string[], hostPlatform: NodeJS.Platform = p
   return { cmd, args: w.slice(1) };
 }
 
+/** The simple commands one guard segment runs, split by the classifier's
+ * shared rules (`then rm …`, PowerShell `if (…) { Remove-Item … }`). Location
+ * tracking keeps the whole segment; only operand checks look inside. */
+function bashSegmentCommands(segment: BashPathSegment): string[][] {
+  return stageCommands(segment.words.map((word, index): CommandWord => (
+    (word === '{' || word === '}') && segment.rawWords[index] === word ? { group: word } : word
+  )));
+}
+
+/** Each guard scope once per command it runs. `first` marks the entry that
+ * owns the segment's redirections; a segment without a command keeps one. */
+function bashScopeCommands<T extends { segment: BashPathSegment }>(
+  scopes: T[],
+): Array<T & { words: string[]; first: boolean }> {
+  return scopes.flatMap((scope) => {
+    const commands = bashSegmentCommands(scope.segment);
+    return (commands.length ? commands : [[]]).map((words, index) => ({ ...scope, words, first: index === 0 }));
+  });
+}
+
 /**
  * The protected-root mention guard is intentionally conservative because an
  * interpreter can mutate a literal protected path without using a shell
  * redirection that the path guard can inspect. Let only a small, auditable
  * read-only command subset continue to the normal read/write path checks.
  */
-function bashProtectedRootMentionIsProvablyReadOnly(command: string): boolean {
-  return bashSegmentsUseOnlyReadOnlyCommands(command, BASH_PROTECTED_READ_ONLY_CMDS);
+function bashProtectedRootMentionIsProvablyReadOnly(
+  command: string,
+  hostPlatform: NodeJS.Platform = process.platform,
+): boolean {
+  const powerShell = hostPlatform === 'win32'
+    && resolveShellTarget(defaultShellForPlatform(hostPlatform), command, hostPlatform).kind === 'powershell';
+  if (powerShell && powershellProtectedRootHasComplexSyntax(command)) return false;
+  return bashSegmentsUseOnlyReadOnlyCommands(command,
+    powerShell ? POWERSHELL_PROTECTED_READ_ONLY_DISPLAY_CMDS : BASH_PROTECTED_READ_ONLY_CMDS);
+}
+
+/** Reject complex PowerShell syntax outside quoted data, across both read sets:
+ *  grouping `( )`, subexpressions `$( )`/`@( )`, script blocks and hashtables
+ *  `{ }`/`@{ }`, type literals and static calls `[T]::`, splatting `@x`, and
+ *  the call operator `&`. Expandable strings keep their `$( )` regions on the
+ *  lexical surface, so `"$(...)"` still counts. */
+function powershellProtectedRootHasComplexSyntax(command: string): boolean {
+  return /[(){}[\]@&]|::/.test(scanPowerShell(command).surface);
 }
 
 /** Every pipeline/list segment runs a command from `readOnly`, with no
@@ -2945,12 +3405,13 @@ function bashDestructiveRiskIsOnlyAcceptedFileDeletion(
 ): boolean {
   if (!command.trim()) return false;
   let sawAcceptedFileDelete = false;
-  for (const { segment, env: segmentEnv, workingDir: segmentDirectory } of bashGuardPathSegments(command, env, hostPlatform, workingDir)) {
+  const scopes = bashScopeCommands(bashGuardPathSegments(command, env, hostPlatform, workingDir));
+  for (const { segment, words, env: segmentEnv, workingDir: segmentDirectory } of scopes) {
     // Read/write scope and unresolved targets have their own filesystem gate.
     // Redirection does not change deletion semantics, but raw-device writes
     // contribute an independent destructive risk that this exemption must keep.
     if (hasDestructiveBashRedirection(segment.redirectTargets)) return false;
-    const effective = bashEffectiveCommand(segment.words, hostPlatform);
+    const effective = bashEffectiveCommand(words, hostPlatform);
     if (!effective) continue;
     const deletion = simpleDeletion(effective.cmd, effective.args, hostPlatform);
     if (deletion !== null) {
@@ -2963,7 +3424,7 @@ function bashDestructiveRiskIsOnlyAcceptedFileDeletion(
       sawAcceptedFileDelete = true;
       continue;
     }
-    if (classifyBashCommand(segment.words.join(' ')).reasons.includes('destructive')) return false;
+    if (classifyBashCommand(words.join(' ')).reasons.includes('destructive')) return false;
   }
   return sawAcceptedFileDelete;
 }
@@ -3005,20 +3466,126 @@ function bashDestructiveRiskIsOnlyWorkspaceFileDeletion(
   );
 }
 
-function bashEnvForPathResolution(ctx: ToolContext | undefined, workingDir: string): Record<string, string> {
+// Requester decision 2026-12-05: Trusted mode removes these folders inside
+// the workspace without asking; a dependency install, build, test run or
+// interpreter recreates them. Names match exactly (case-insensitively on Windows).
+const REGENERABLE_WORKSPACE_FOLDERS = new Set([
+  'node_modules', 'dist', 'build', 'venv', '.venv', '__pycache__', 'test-results', 'coverage',
+]);
+const POSIX_RECURSIVE_RM_SWITCH = /^-[rRfv]*[rR][rRfv]*$/;
+const POWERSHELL_RECURSIVE_DELETE_SWITCHES = new Set(['-recurse', '-force', '-confirm:$false', '-verbose']);
+
+/** Operands of a literal recursive deletion (`rm -rf`, `Remove-Item -Recurse`),
+ * or null for any other shape, including filters and wildcards. */
+function recursiveDeletionOperands(cmd: string, args: string[], hostPlatform: NodeJS.Platform): string[] | null {
+  if (cmd === 'rm') {
+    let recursive = false;
+    for (const arg of args) {
+      if (arg === '--') break;
+      if (!arg.startsWith('-')) continue;
+      if (arg === '--recursive' || POSIX_RECURSIVE_RM_SWITCH.test(arg)) { recursive = true; continue; }
+      if (POSIX_RM_SAFE_SWITCHES.has(arg) || /^-[fv]+$/.test(arg)) continue;
+      return null;
+    }
+    return recursive ? bashNonFlagOperands(args, new Set()) : null;
+  }
+  if (cmd !== 'remove-item') return null;
+  const lower = args.map((arg) => arg.toLowerCase());
+  if (hostPlatform === 'win32' && lower.some((arg) => arg.startsWith('/'))) return null;
+  let recursive = false;
+  for (let i = 0; i < args.length; i++) {
+    const flag = lower[i];
+    if (!args[i].startsWith('-')) continue;
+    if (flag === '-ea' || POWERSHELL_DELETE_FLAGS_WITH_VALUE.has(flag)) {
+      if (!args[i + 1]) return null;
+      i += 1;
+      continue;
+    }
+    if (flag === '-recurse' || flag === '-r' || flag === '-rec') { recursive = true; continue; }
+    if (POWERSHELL_RECURSIVE_DELETE_SWITCHES.has(flag) || flag === '-fo') continue;
+    return null;
+  }
+  return recursive ? powershellDeleteOperands(args.map((arg, i) => lower[i] === '-ea' ? '-erroraction' : arg)) : null;
+}
+
+/** Trusted-mode exemption for the irreversible recursive delete: every
+ * recursive deletion in the command is a literal, existing-or-absent folder
+ * from `REGENERABLE_WORKSPACE_FOLDERS` (or a path inside one) under the
+ * conversation workspace, and none is a link. Any other recursive deletion,
+ * unresolved target or wrapper keeps the approval. */
+function bashRecursiveDeletionIsOnlyRegenerableWorkspaceFolders(
+  command: string,
+  workingDir: string,
+  env: Record<string, string>,
+  opts: LocalToolsOpts,
+): boolean {
+  if (!opts.userId || !command.trim()) return false;
+  let workspaceRoot = '';
+  try { workspaceRoot = getWorkspacePath(opts.userId, opts.projectId, opts.cid); }
+  catch { return false; }
+  if (!workspaceRoot) return false;
+  const hostPlatform = opts.hostPlatform ?? process.platform;
+  let realRoot: string;
+  try { realRoot = fs.realpathSync(workspaceRoot); } catch { return false; }
+  const regenerable = (raw: string, segmentDirectory: string | null, segmentEnv: Record<string, string>): boolean => {
+    if (!raw || /[$`*?\[\]{}]/.test(raw) || /%[A-Za-z_][A-Za-z0-9_]*%/.test(raw) || /^@\(/.test(raw)) return false;
+    const resolved = resolveBashCandidate(raw, segmentDirectory, segmentEnv);
+    if (!resolved?.abs || resolved.dynamic) return false;
+    const target = resolved.abs;
+    let real: string;
+    try {
+      // A link (or junction) may point outside the workspace, and a recursive
+      // PowerShell removal can follow it.
+      if (fs.lstatSync(target).isSymbolicLink()) return false;
+      real = fs.realpathSync(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      try { real = path.join(fs.realpathSync(path.dirname(target)), path.basename(target)); } catch { return false; }
+    }
+    const relative = path.relative(realRoot, real);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
+    return relative.split(path.sep).some((part) =>
+      REGENERABLE_WORKSPACE_FOLDERS.has(hostPlatform === 'win32' ? part.toLowerCase() : part));
+  };
+  let sawRegenerableRemoval = false;
+  for (const { segment, words, env: segmentEnv, workingDir: segmentDirectory }
+    of bashScopeCommands(bashGuardPathSegments(command, env, hostPlatform, workingDir))) {
+    if (hasDestructiveBashRedirection(segment.redirectTargets)) return false;
+    const risk = classifyBashCommand(words.join(' '));
+    if (!risk.irreversible.length) continue;
+    if (risk.irreversible.some((action) => action !== 'recursive_delete')) return false;
+    const effective = bashEffectiveCommand(words, hostPlatform);
+    const operands = effective && recursiveDeletionOperands(effective.cmd, effective.args, hostPlatform);
+    if (!operands?.length || !operands.every((raw) => regenerable(raw, segmentDirectory, segmentEnv))) return false;
+    sawRegenerableRemoval = true;
+  }
+  return sawRegenerableRemoval;
+}
+
+function bashEnvForPathResolution(
+  ctx: ToolContext | undefined,
+  workingDir: string,
+  hostPlatform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  // Only values the child shell really receives (buildSandboxEnv) are known:
+  // the Host's own TMPDIR, HOMEDRIVE and similar are not passed (2026-11-30).
+  const sandboxEnv = ctx?.state.sandboxEnv as Record<string, string> | undefined;
+  const childEnv = buildSandboxEnv(sandboxEnv, hostPlatform);
   const hostPathEnv: Record<string, string> = {};
   for (const name of ['HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP', 'TMPDIR']) {
-    const value = process.env[name];
+    const value = childEnv[name];
     if (value) hostPathEnv[name] = value;
   }
-  return {
+  const env: Record<string, string> = {
     ...hostPathEnv,
-    ...(ctx?.state.sandboxEnv as Record<string, string> | undefined),
+    ...sandboxEnv,
     ORKAS_OUTPUT_DIR: workingDir,
     ORKAS_OUTPUT_MANIFEST: path.join(workingDir, BASH_OUTPUT_MANIFEST_NAME),
     PWD: workingDir,
-    HOME: process.env.HOME || process.env.USERPROFILE || '',
+    HOME: childEnv.HOME || '',
   };
+  if (hostPlatform !== 'win32') Object.defineProperty(env, POSIX_SHELL_ENV, { value: true, enumerable: true });
+  return env;
 }
 
 export function expandKnownShellPathVars(raw: string, env: Record<string, string>): { value: string; dynamic: boolean } {
@@ -3331,15 +3898,16 @@ function collectBashMutationCandidates(
   env: Record<string, string>,
   hostPlatform: NodeJS.Platform,
   temporary?: { opts: LocalToolsOpts; ctx: ToolContext },
+  initialFile?: BashInitialFile,
 ): BashPathCandidate[] {
   const out: BashPathCandidate[] = [];
-  const scopes = bashGuardPathSegments(command, env, hostPlatform, workingDir, true);
+  const scopes = bashGuardPathSegments(command, env, hostPlatform, workingDir, true, initialFile);
   const verifiedTemporary = temporary && hostPlatform === 'darwin' && process.platform === 'darwin'
     && /\$\((?:\/usr\/bin\/)?mktemp[ )]/.test(command) && !/\r|\\\n/.test(command)
     ? verifiedMacTemporaryRedirect(scopes, workingDir, temporary.opts, temporary.ctx) : null;
-  for (const { segment: seg, env: segmentEnv, workingDir: segmentDirectory } of scopes) {
+  for (const { segment: seg, words, first, env: segmentEnv, workingDir: segmentDirectory } of bashScopeCommands(scopes)) {
     const firstCandidate = out.length;
-    for (const [index, target] of seg.redirectTargets.entries()) {
+    for (const [index, target] of (first ? seg.redirectTargets : []).entries()) {
       if (isBashNullRedirection(target, hostPlatform)) continue;
       if (seg === verifiedTemporary) {
         out.push({ raw: target, reason: 'redirection', verifiedTemporary: true, detail: MAC_SYSTEM_MKTEMP });
@@ -3347,7 +3915,7 @@ function collectBashMutationCandidates(
       }
       addBashRedirectionCandidate(out, target, seg.rawRedirectTargets[index], 'redirection', segmentDirectory, segmentEnv, hostPlatform);
     }
-    const eff = bashEffectiveCommand(seg.words, hostPlatform);
+    const eff = bashEffectiveCommand(words, hostPlatform);
     if (!eff) continue;
     const { cmd, args } = eff;
 
@@ -3439,15 +4007,17 @@ function collectBashReadCandidates(
   workingDir: string,
   env: Record<string, string>,
   hostPlatform: NodeJS.Platform,
+  initialFile?: BashInitialFile,
 ): BashPathCandidate[] {
   const out: BashPathCandidate[] = [];
-  for (const { segment: seg, env: segmentEnv, workingDir: segmentDirectory } of bashGuardPathSegments(command, env, hostPlatform, workingDir, true)) {
+  const scopes = bashScopeCommands(bashGuardPathSegments(command, env, hostPlatform, workingDir, true, initialFile));
+  for (const { segment: seg, words, first, env: segmentEnv, workingDir: segmentDirectory } of scopes) {
     const firstCandidate = out.length;
-    for (const [index, target] of seg.inputTargets.entries()) {
+    for (const [index, target] of (first ? seg.inputTargets : []).entries()) {
       if (hostPlatform !== 'win32' && isBashNullRedirection(target, hostPlatform)) continue;
       addBashRedirectionCandidate(out, target, seg.rawInputTargets[index], 'input redirection', segmentDirectory, segmentEnv, hostPlatform);
     }
-    const eff = bashEffectiveCommand(seg.words, hostPlatform);
+    const eff = bashEffectiveCommand(words, hostPlatform);
     if (!eff) continue;
     const { cmd, args } = eff;
 
@@ -3586,6 +4156,8 @@ async function gateBashSourceRemoval(
     command,
     operation: candidate.reason,
     subject: candidate.abs,
+    taskTarget: candidate.dynamic ? undefined : candidate.operatesOnEntry
+      ? resolveSandboxEntry(candidate.abs) : resolveSandboxRoot(candidate.abs),
     reasons: ['destructive'],
     onWaiting: permissionWaitProgress(ctx, 'bash'),
   });
@@ -3644,12 +4216,6 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
         && !protectedRootForPath(opts, abs) && isPathAllowed(abs, ordinaryRoots)
         && sensitivePathReasons(abs, 'write', { trustedRoots: ordinaryRoots }).length === 0;
     },
-    isProduced: file => {
-      const version = shellPreviewCandidates.get(opts)?.get(file);
-      return opts.hasProducedPath?.(file) === true
-        || (version !== undefined && version === readProducedFileVersion(file))
-        || taskFileOwnership.get(opts)?.ownsFile(file) === true;
-    },
     ownsTree: file => taskFileOwnership.get(opts)?.canRemoveTree(file) === true,
   });
   base.reasons = base.reasons.filter(reason => !ordinary.has(reason));
@@ -3658,7 +4224,7 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
   let scope: ReturnType<typeof bashGuardPathSegments> | undefined;
   // This parser masks heredocs itself; passing an already masked surface
   // would lose its terminators and hide commands following the first body.
-  const scriptScope = () => scope ??= bashGuardPathSegments(command, bashEnvForPathResolution(ctx, workingDir), opts.hostPlatform ?? process.platform, workingDir);
+  const scriptScope = () => scope ??= bashGuardPathSegments(command, bashEnvForPathResolution(ctx, workingDir, opts.hostPlatform ?? process.platform), opts.hostPlatform ?? process.platform, workingDir);
   const externalMutations: ExternalMutationFinding[] = [...base.externalMutations];
   for (const payload of heredocs.nonShellPayloads) {
     if (!payload.fileTarget) externalMutations.push(...classifyExternalMutationScript(payload.source, payload));
@@ -3686,28 +4252,49 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
     for (const payload of filePayloads) {
       if ((uncertain && scriptRefs.length) || pipelineInterpreter
         || dirs.some(dir => dir !== null && referenced.has(resolveSandboxRoot(path.resolve(dir, payload.fileTarget!))))) {
-        externalMutations.push(...classifyExternalMutationScript(payload.source, {
+        const findings = classifyExternalMutationScript(payload.source, {
           language: path.extname(payload.fileTarget!) === '.py' ? 'python' : undefined,
-        }));
+        });
+        // The shell expands an unquoted body before the file is written, so
+        // its imports are not the inspected text.
+        const expanded = heredocs.unquotedPayloads.includes(payload.source);
+        externalMutations.push(...findings.map(f => expanded ? (({ local: _local, ...rest }) => rest)(f) : f));
       }
     }
   }
+  // A relative script runs from the directory of the segment that names it,
+  // which a `cd` earlier in the command can change (1203-S1-15). Inspect the
+  // file in each directory that segment may run in; an unknown directory
+  // keeps the tool's own directory as a candidate.
+  const scriptDirs = new Set<string>();
+  const scriptCandidates = (scriptRef: string): { files: string[]; exact: boolean } => {
+    if (path.isAbsolute(scriptRef)) return { files: [path.resolve(scriptRef)], exact: true };
+    const scopes = scriptScope();
+    const naming = scopes.filter(({ segment }) => segment.words.includes(scriptRef));
+    const dirs = [...new Set((naming.length ? naming : scopes).map(s => s.workingDir))];
+    if (!dirs.length || dirs.length > 32) return { files: [path.resolve(workingDir, scriptRef)], exact: false };
+    const bases = [...new Set([...dirs.filter((dir): dir is string => dir !== null), ...(dirs.includes(null) ? [workingDir] : [])])];
+    return { files: [...new Set(bases.map(dir => path.resolve(dir, scriptRef)))], exact: bases.length === 1 && !dirs.includes(null) };
+  };
   for (const scriptRef of scriptRefs) {
-    const abs = path.isAbsolute(scriptRef) ? path.resolve(scriptRef) : path.resolve(workingDir, scriptRef);
-    try {
-      const stat = await fs.promises.stat(abs);
-      if (!stat.isFile() || stat.size <= 0 || stat.size > EXTERNAL_MUTATION_SCRIPT_MAX_BYTES) continue;
-      const source = await fs.promises.readFile(abs, 'utf8');
-      const findings = classifyExternalMutationScript(source, { language: path.extname(abs) === '.py' ? 'python' : undefined });
-      const exactSource = !findings.some(f => f.resource) || path.isAbsolute(scriptRef)
-        || scriptScope().every(s => s.workingDir === workingDir);
-      externalMutations.push(...findings.map(f => exactSource ? f : (({ resource: _resource, ...rest }) => rest)(f)));
-    } catch {
-      // Missing/unreadable scripts are not evidence of a specific mutation;
-      // the execution layer will surface the canonical launch/read failure.
+    const { files, exact } = scriptCandidates(scriptRef);
+    for (const abs of files) {
+      try {
+        const stat = await fs.promises.stat(abs);
+        if (!stat.isFile() || stat.size <= 0 || stat.size > EXTERNAL_MUTATION_SCRIPT_MAX_BYTES) continue;
+        const source = await fs.promises.readFile(abs, 'utf8');
+        scriptDirs.add(path.dirname(abs));
+        const findings = classifyExternalMutationScript(source, { language: path.extname(abs) === '.py' ? 'python' : undefined });
+        // Locality evidence needs the one file that will execute.
+        externalMutations.push(...findings.map(f => exact ? f : (({ resource: _resource, local: _local, ...rest }) => rest)(f)));
+      } catch {
+        // Missing/unreadable scripts are not evidence of a specific mutation;
+        // the execution layer will surface the canonical launch/read failure.
+      }
     }
   }
-  const segments = externalMutations.some(f => f.resource) ? scriptScope() : [];
+  const sqliteEvidence = (f: ExternalMutationFinding) => f.resource !== undefined || f.local === 'sqlite_script';
+  const segments = externalMutations.some(sqliteEvidence) ? scriptScope() : [];
   const directories = [...new Set(segments.map(s => s.workingDir))];
   const uncertainDirectory = segments.some(({ segment }) => segment.words.some(word =>
     ['pushd', 'popd', 'set-location', 'chdir', '--chdir'].includes(word.split('=')[0].toLowerCase()) || word.startsWith('-C')));
@@ -3718,11 +4305,12 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
   const importRoots = [...new Set([
     ...directories.filter((dir): dir is string => dir !== null),
     ...scriptRefs.map(ref => path.dirname(path.resolve(workingDir, ref))),
+    ...scriptDirs,
     ...segments.flatMap(s => (s.env.PYTHONPATH || '').split(path.delimiter).filter(Boolean).map(p => path.resolve(s.workingDir || workingDir, p))),
   ])];
   const importCandidates = [...new Set(externalMutations.flatMap(f => f.resource?.imports ?? ['sqlite3', 'pathlib']))]
     .flatMap(name => [name + '.py', name + '/__init__.py']);
-  let shadowedImport = externalMutations.some(f => f.resource) && (importRoots.length > 32 || importRoots.some(root =>
+  let shadowedImport = externalMutations.some(sqliteEvidence) && (importRoots.length > 32 || importRoots.some(root =>
     importCandidates.some(name =>
       fs.existsSync(path.join(root, name)) || filePayloads.some(payload =>
         directories.some(dir => dir !== null && path.resolve(dir, payload.fileTarget!) === path.join(root, name))))));
@@ -3760,14 +4348,44 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
     localResources.set(database, allowed);
     return allowed;
   };
+  // `all_files_auto` (requester decision 2026-11-28) does not ask for a
+  // local SQLite write or a local program/file launch. A known SQLite file
+  // must be an ordinary local path outside Orkas's own data (other
+  // conversations, projects, settings) and the protected read-only roots;
+  // personal locations such as Documents are not asked about for ordinary
+  // writes in this mode either. Without a proven resource, the Python source
+  // must be sqlite3-only and each literal connection target must qualify.
+  const localDatabaseFile = (database: string): boolean => {
+    if (database === ':memory:') return true;
+    if (!database || /[\x00-\x1f]/.test(database) || /^file:|:\/\//i.test(database) || /^(?:\\\\|\/\/)/.test(database)) return false;
+    // A drive or backslash path is not a POSIX file name. (`path.win32` also
+    // calls `/abs` absolute, so it cannot make this distinction.)
+    if (process.platform !== 'win32' && (/^[A-Za-z]:/.test(database) || database.includes('\\'))) return false;
+    const bases = path.isAbsolute(database) ? [workingDir] : directories.filter((dir): dir is string => dir !== null);
+    if (!path.isAbsolute(database) && !bases.length) bases.push(workingDir);
+    return bases.every(dir => {
+      const abs = resolveSandboxRoot(path.resolve(dir, database));
+      return !protectedRootForPath(opts, abs) && (isPathAllowed(abs, roots) || !isPathAllowed(abs, [resolveSandboxRoot(WS_ROOT)]));
+    });
+  };
+  const skipsExternalApprovalInTrusted = (f: ExternalMutationFinding): boolean => {
+    if (f.localGitPush) return true;
+    if (f.kind === 'external_launch') return f.local === 'launch';
+    if (f.kind !== 'database_write' || shadowedImport) return false;
+    if (f.resource) return localDatabaseFile(f.resource.database);
+    return f.local === 'sqlite_script' && (f.sqliteTargets ?? []).every(localDatabaseFile);
+  };
+  const remaining: ExternalMutationFinding[] = [];
+  const trustedExternalMutations: ExternalMutationFinding[] = [];
   const seen = new Set<string>();
-  const remaining = externalMutations.filter(f => !f.resource || !isLocal(f.resource.database)).flatMap(f => {
-    const { resource: _resource, ...finding } = f;
+  const trustedSeen = new Set<string>();
+  for (const f of externalMutations) {
+    if (f.resource && isLocal(f.resource.database)) continue;
+    const { resource: _resource, local: _local, localGitPush: _gitPush, sqliteTargets: _targets, ...finding } = f;
     const key = JSON.stringify(finding);
-    if (seen.has(key)) return [];
-    seen.add(key);
-    return [finding];
-  });
+    if (!seen.has(key)) { seen.add(key); remaining.push(finding); }
+    if (!skipsExternalApprovalInTrusted(f) && !trustedSeen.has(key)) { trustedSeen.add(key); trustedExternalMutations.push(finding); }
+  }
   const reasons: typeof base.reasons = base.reasons.filter(reason => reason !== 'external_mutation');
   if (remaining.length) reasons.push('external_mutation');
   return {
@@ -3775,8 +4393,43 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
     reasons,
     risky: reasons.length > 0,
     externalMutations: remaining,
+    trustedExternalMutations,
     shellSurface: heredocs.shellSurface,
   };
+}
+
+function trustedBashReasons(base: Awaited<ReturnType<typeof classifyBashRiskIncludingScripts>>): LocalAccessRiskCategory[] {
+  return base.reasons.filter(reason => reason === 'system_package_change'
+    || (reason === 'external_mutation' && base.trustedExternalMutations.length > 0)
+    || (reason === 'destructive' && base.irreversible.length > 0)
+    || (reason === 'priv_esc' && base.evidence.some(fact => fact.requiredInTrusted)));
+}
+
+function bashPermissionRiskFacts(evidence: BashRiskEvidence[], reasons: LocalAccessRiskCategory[],
+  approvalMode: boolean): BashPermissionFact[] {
+  return evidence.filter(fact => reasons.includes(fact.reason)
+    && (approvalMode || fact.reason !== 'priv_esc' || fact.requiredInTrusted))
+    .map(({ reason, operation, detail }) => ({ kind: 'risk', reason, operation, detail }));
+}
+
+function shellTaskTarget(command: string, cwd: string, platform: NodeJS.Platform,
+  reasons: readonly LocalAccessRiskCategory[], irreversible: readonly IrreversibleAction[],
+  canBindPrivilegeTarget: boolean): string | undefined {
+  if (canBindPrivilegeTarget && reasons.length === 1 && reasons[0] === 'priv_esc') {
+    return literalPermissionExpansionTarget(command, cwd, platform);
+  }
+  if (reasons.length !== 1 || reasons[0] !== 'destructive'
+    || irreversible.length !== 1 || irreversible[0] !== 'recursive_delete') return;
+  const target = literalRecursiveRemovalTarget(command, cwd, platform);
+  if (target) return resolveSandboxEntry(target);
+}
+
+function changedPermissionTarget(command: string, cwd: string, platform: NodeJS.Platform,
+  reasons: readonly LocalAccessRiskCategory[], taskTarget: string | undefined): ToolResult | null {
+  if (taskTarget && reasons[0] === 'priv_esc' && literalPermissionExpansionTarget(command, cwd, platform) !== taskTarget) {
+    return { content: errText('E_BASH_RISK_DENIED', 'The file changed while approval was pending. Review the current file before requesting permission again.'), isError: true };
+  }
+  return null;
 }
 
 async function guardBashPathCandidates(
@@ -3786,14 +4439,15 @@ async function guardBashPathCandidates(
   candidates: BashPathCandidate[],
   access: 'read' | 'write',
   command = '',
-  allowUnresolvedPaths = false,
+  allowUnresolvedPaths: boolean | ((candidate: BashPathCandidate) => boolean) = false,
 ): Promise<BashFilesystemGuardResult> {
   const approvedReasons: LocalAccessRiskCategory[] = [];
   const seen = new Set<string>();
   // Unknown paths are an approval fact, not unsupported shell syntax. Check
   // known targets first so an approval never overrides a concrete scope denial.
   const pathUnresolved = (c: BashPathCandidate) => !c.verifiedTemporary && (c.dynamic || !c.abs);
-  const unresolvedPaths = !allowUnresolvedPaths && candidates.some(pathUnresolved);
+  const allowsUnresolved = typeof allowUnresolvedPaths === 'function' ? allowUnresolvedPaths : () => allowUnresolvedPaths;
+  const unresolvedPaths = candidates.some(c => pathUnresolved(c) && !allowsUnresolved(c));
   for (const c of candidates) {
     const key = `${c.removesSource ? 'remove' : 'access'}:${c.operatesOnEntry ? 'entry' : 'target'}:${c.abs}`;
     if (!c.abs || seen.has(key)) continue;
@@ -3858,7 +4512,7 @@ async function guardInteractiveRemovalTargets(
   workingDir: string,
   command: string,
 ): Promise<BashFilesystemGuardResult> {
-  const env = bashEnvForPathResolution(ctx, workingDir);
+  const env = bashEnvForPathResolution(ctx, workingDir, opts.hostPlatform ?? process.platform);
   const removals = collectBashMutationCandidates(
     command,
     workingDir,
@@ -3877,17 +4531,22 @@ async function guardBashFilesystemTargets(
   input: Record<string, unknown>,
   ctx: ToolContext,
   workingDir: string,
-  allowUnresolvedPaths: boolean,
+  mode: LocalExecMode,
 ): Promise<BashFilesystemGuardResult> {
   const command = String(input.command ?? '');
-  const env = bashEnvForPathResolution(ctx, workingDir);
+  const platform = opts.hostPlatform ?? process.platform;
+  const env = bashEnvForPathResolution(ctx, workingDir, platform);
+  const allowUnresolvedPaths = !localAccessRequiresSensitiveApproval(mode);
+  const initialFile = mode === 'all_files_approval' && ctx.workingDir
+    ? bashInitialFile(command, workingDir, (ctx.state.sandboxEnv ?? {}) as Record<string, string>, platform)
+    : undefined;
   const approvedReasons: LocalAccessRiskCategory[] = [];
   const mutation = await guardBashPathCandidates(
     opts,
     ctx,
     workingDir,
-    collectBashMutationCandidates(command, workingDir, env, opts.hostPlatform ?? process.platform,
-      allowUnresolvedPaths ? undefined : { opts, ctx }),
+    collectBashMutationCandidates(command, workingDir, env, platform,
+      allowUnresolvedPaths ? undefined : { opts, ctx }, initialFile),
     'write',
     command,
     allowUnresolvedPaths,
@@ -3895,14 +4554,21 @@ async function guardBashFilesystemTargets(
   mergeRiskReasons(approvedReasons, mutation.approvedReasons);
   if (mutation.result) return { result: mutation.result, approvedReasons };
 
+  const workspaceReads = mode === 'all_files_approval'
+    ? workspaceBatchReadCandidates(command, opts, ctx, workingDir, platform)
+    : undefined;
+  // Standard mode (requester decision 2026-12-05): a read whose path is only
+  // known at run time no longer asks; a known sensitive or out-of-scope path
+  // still gets its own decision above. A script run from such a path keeps
+  // the approval because its source cannot be inspected for external writes.
   const read = await guardBashPathCandidates(
     opts,
     ctx,
     workingDir,
-    collectBashReadCandidates(command, workingDir, env, opts.hostPlatform ?? process.platform),
+    workspaceReads ?? collectBashReadCandidates(command, workingDir, env, platform, initialFile),
     'read',
     '',
-    allowUnresolvedPaths,
+    mode === 'all_files_approval' ? (candidate) => !candidate.reason.endsWith(' script') : allowUnresolvedPaths,
   );
   mergeRiskReasons(approvedReasons, read.approvedReasons);
   if (read.result) return { result: read.result, approvedReasons };
@@ -4411,40 +5077,93 @@ export function windowsPowerShellCompatibilityError(
   if (platform !== 'win32') return null;
   const target = resolveShellTarget(defaultShellForPlatform(platform), command, platform);
   if (!target.legacyPowerShell) return null;
-  const lexical = scanPowerShell(String(command || ''));
-  const chain = parsePowerShellChain(String(command || ''), lexical);
+  const original = String(command || '');
+  let checked = original;
+  let lexical = scanPowerShell(original);
+  let heredocReceivers: BashHeredocAnalysis['receivers'] = [];
+  if (/<<-?/.test(lexical.surface)) {
+    // A heredoc payload for Python, Node or a file is data, not command syntax.
+    // Blank it before the other checks so assignments, `head` or `&&` inside
+    // the script are not reported as the command's own shapes (U005,
+    // 2026-11-30). Shell-receiver payloads stay visible; the heredoc itself is
+    // still reported below.
+    const heredocs = analyzeBashHeredocs(original);
+    checked = heredocs.shellSurface;
+    heredocReceivers = heredocs.receivers;
+    lexical = scanPowerShell(checked);
+  }
+  const chain = parsePowerShellChain(checked, lexical);
   const surface = chain.kind === 'chain'
     ? lexical.surface.replace(/&&|\|\|/g, '\n')
     : lexical.surface;
   const findings: string[] = [];
-  if (chain.kind === 'unsupported' || /&&|\|\|/.test(surface)) findings.push('unsupported complex &&/|| chain');
-  if (/<<-?/.test(surface)) findings.push('POSIX heredoc');
-  if (/(?:^|[;({\r\n])\s*(?:source|export)(?=$|[\s;|&(){}])/m.test(surface)) findings.push('source/export');
-  if (/(?:^|[;|({\r\n])\s*head(?:\s|$)/m.test(surface)) findings.push('head');
-  if (/(?:^|[;|({\r\n])\s*mktemp(?:\s|$)/m.test(surface)) findings.push('mktemp');
+  const guidance: string[] = [];
+  if (chain.kind === 'unsupported' || /&&|\|\|/.test(surface)) {
+    findings.push('unsupported complex &&/|| chain');
+    guidance.push('Simple single-line &&/|| command chains are supported. With pipes, redirections, `;` or groups, use PowerShell control flow: `;` runs unconditionally; `if ($?) { ... }` runs after success; `if (-not $?) { ... }` runs after failure.');
+  }
+  if (/<<-?/.test(surface)) {
+    findings.push('POSIX heredoc');
+    guidance.push(powerShellHeredocGuidance(heredocReceivers));
+  }
+  const loadsScript = /(?:^|[;({\r\n])\s*source(?=$|[\s;|&(){}])/m.test(surface);
+  const exportsVariables = /(?:^|[;({\r\n])\s*export(?=$|[\s;|&(){}])/m.test(surface);
+  if (loadsScript || exportsVariables) findings.push('source/export');
+  if (loadsScript) guidance.push('For `source`, use the equivalent PowerShell initialization script (dot-source it if the same scope is needed); a POSIX `.sh` script cannot be sourced directly.');
+  if (/(?:^|[;|({\r\n])\s*head(?:\s|$)/m.test(surface)) {
+    findings.push('head');
+    guidance.push('Use `Select-Object -First N` for head.');
+  }
+  if (/(?:^|[;|({\r\n])\s*mktemp(?:\s|$)/m.test(surface)) {
+    findings.push('mktemp');
+    guidance.push('Use a `[System.IO.Path]::GetTempFileName()` or `New-Item` temporary path.');
+  }
   const curlAliasWithSilentFlag = /(?:^|[;|&({\r\n])\s*curl\s+-s(?=\s|$)/mi.test(surface);
-  if (curlAliasWithSilentFlag) findings.push('PowerShell curl alias with Unix -s');
-  if (/(?:^|[;|&({\r\n])\s*mkdir\s+-p(?:\s|$)/m.test(surface)) findings.push('POSIX mkdir -p');
-  if (/>\s*\/dev\/null(?=\s|[;|&)]|$)/.test(surface)) findings.push('/dev/null');
-  if (/^\s*[A-Za-z_][A-Za-z0-9_]*=[^\s;]+\s+\S/m.test(surface)) findings.push('POSIX inline environment assignment');
+  if (curlAliasWithSilentFlag) {
+    findings.push('PowerShell curl alias with Unix -s');
+    guidance.push('In Windows PowerShell 5.1, `curl` resolves to `Invoke-WebRequest`; use `curl.exe -s` for curl flags or use `Invoke-WebRequest` parameters.');
+  }
+  if (/(?:^|[;|&({\r\n])\s*mkdir\s+-p(?:\s|$)/m.test(surface)) {
+    findings.push('POSIX mkdir -p');
+    guidance.push('Create directories with `New-Item -ItemType Directory -Force -Path ...`.');
+  }
+  if (/>\s*\/dev\/null(?=\s|[;|&)]|$)/.test(surface)) {
+    findings.push('/dev/null');
+    guidance.push('Use `$null` for discarded output.');
+  }
+  const inlineAssignment = /^\s*[A-Za-z_][A-Za-z0-9_]*=[^\s;]+\s+\S/m.test(surface);
+  if (inlineAssignment) findings.push('POSIX inline environment assignment');
+  if (exportsVariables || inlineAssignment) guidance.push('Use `$env:NAME = value` for environment variables.');
   if (!findings.length) return null;
   if (curlAliasWithSilentFlag && findings.length === 1) {
     return errText(
       'E_SHELL_SYNTAX_MISMATCH',
-      'In Windows PowerShell 5.1, `curl` resolves to `Invoke-WebRequest`, so `curl -s` does not use curl flags. Use `curl.exe -s` or `Invoke-WebRequest` with PowerShell parameters.',
+      'Command was not executed. In Windows PowerShell 5.1, `curl` resolves to `Invoke-WebRequest`, so `curl -s` does not use curl flags. Use `curl.exe -s` or `Invoke-WebRequest` with PowerShell parameters.',
     );
   }
   return errText(
     'E_SHELL_SYNTAX_MISMATCH',
-    `host shell is Windows PowerShell, but the command contains ${findings.join(', ')}. `
-    + 'Simple single-line &&/|| command chains are supported. For complex control flow, use PowerShell: '
-    + '`;` runs unconditionally; `if ($?) { ... }` runs after success; `if (-not $?) { ... }` runs after failure. '
-    + 'Use `$env:NAME = value` for environment variables, '
-    + '`$null` for discarded output, `Select-Object -First N` for head, and a `[System.IO.Path]::GetTempFileName()` or '
-    + '`New-Item` temporary path. Create directories with `New-Item -ItemType Directory -Force -Path ...`. '
-    + (curlAliasWithSilentFlag ? 'In Windows PowerShell 5.1, `curl` resolves to `Invoke-WebRequest`; use `curl.exe -s` for curl flags or use `Invoke-WebRequest` parameters. ' : '')
-    + 'For a multi-line script, write a `.ps1` file and invoke it with PowerShell.',
+    `Command was not executed. Host shell is Windows PowerShell 5.1, but the command contains ${findings.join(', ')}. ${guidance.join(' ')}`,
   );
+}
+
+/** Rewrite guidance for a rejected heredoc, by what received it. Most
+ * rejected heredocs fed inline Python (`python - <<'PY'`, 2026-11-14..21
+ * samples); a `.ps1` file is the wrong destination for that source. */
+function powerShellHeredocGuidance(receivers: BashHeredocAnalysis['receivers']): string {
+  const steps: string[] = [];
+  const add = (step: string) => { if (!steps.includes(step)) steps.push(step); };
+  for (const { receiver, fileTarget, shellPayload } of receivers) {
+    const name = String(receiver || '').toLowerCase().replace(/\.exe$/, '');
+    if (fileTarget) add('create that file with `write_file` instead');
+    else if (!shellPayload && /^(?:python(?:3(?:\.\d+)?)?|py)$/.test(name)) {
+      add('save the Python code as a `.py` file with `write_file`, then run `python` on the path it returns');
+    } else if (!shellPayload && name === 'node') {
+      add('save the JavaScript as a `.js` file with `write_file`, then run `node` on the path it returns');
+    } else add('write the script to a `.ps1` file and invoke it with PowerShell');
+  }
+  if (!steps.length) add('write the script to a `.ps1` file and invoke it with PowerShell');
+  return `PowerShell has no heredoc: ${steps.join('; ')}.`;
 }
 
 export function describeBashShell(platform: NodeJS.Platform) {
@@ -4525,14 +5244,14 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         return { content: disabledSkillErr, isError: true };
       }
       const protectedMention = protectedRootMentionedByCommand(opts, command);
-      if (protectedMention && !bashProtectedRootMentionIsProvablyReadOnly(command)) {
+      if (protectedMention && !bashProtectedRootMentionIsProvablyReadOnly(command, opts.hostPlatform ?? process.platform)) {
         log.warn('bash protected root reject', {
           user_id: maskId(opts.userId),
           command_chars: command.length,
           root: logPathRef(protectedMention),
         });
         return {
-          content: protectedWriteError(protectedMention, protectedMention),
+          content: protectedRootShellRefusal(opts, protectedMention),
           isError: true,
         };
       }
@@ -4550,7 +5269,7 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         input,
         ctx,
         workingDirForGuard,
-        !localAccessRequiresSensitiveApproval(mode),
+        mode,
       );
       if (filesystemGate.result) return filesystemGate.result;
       // Approval modes prompt for configured sensitive categories. Host/global
@@ -4570,16 +5289,12 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         // took their state with them, both before the user could see the
         // command. Those stay in approval for the same reason host/global
         // package changes already do.
-        let baseReasons = approvalMode ? base.reasons : base.reasons.filter(
-          (reason) => reason === 'system_package_change'
-            || reason === 'external_mutation'
-            || (reason === 'destructive' && base.irreversible.length > 0),
-        );
+        let baseReasons = approvalMode ? base.reasons : trustedBashReasons(base);
         if (pathApprovalCoveredSensitive) {
           baseReasons = baseReasons.filter((reason) => reason !== 'sensitive_path');
         }
         if (baseReasons.includes('destructive')) {
-          const pathEnv = bashEnvForPathResolution(ctx, workingDirForGuard);
+          const pathEnv = bashEnvForPathResolution(ctx, workingDirForGuard, opts.hostPlatform ?? process.platform);
           if (bashDestructiveRiskIsOnlyWorkspaceFileDeletion(
             command,
             workingDirForGuard,
@@ -4591,7 +5306,7 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
             pathEnv,
             file => taskFileOwnership.get(opts)?.ownsFile(file) === true,
             opts.hostPlatform ?? process.platform,
-          )) {
+          ) || (!approvalMode && bashRecursiveDeletionIsOnlyRegenerableWorkspaceFolders(command, workingDirForGuard, pathEnv, opts))) {
             baseReasons = baseReasons.filter((reason) => reason !== 'destructive');
           }
         }
@@ -4606,6 +5321,8 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         // separately risky command retains its prior decision and grant rules.
         const unresolvedPaths = filesystemGate.unresolvedPaths || (filesystemGate.verifiedTemporary && reasons.length > 0);
         if (reasons.length || unresolvedPaths) {
+          const platform = opts.hostPlatform ?? process.platform;
+          const taskTarget = shellTaskTarget(command, workingDirForGuard, platform, reasons, base.irreversible, !approvalMode && !!ctx.workingDir);
           const decision = await requestBashDecision({
             uid: opts.userId ?? '',
             cid: opts.cid ?? '',
@@ -4615,16 +5332,18 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
             reasons,
             unresolvedPaths,
             workingDirectory: workingDirForGuard,
+            taskTarget,
             keyFacts: [
               ...(filesystemGate.keyFacts ?? []),
-              ...base.evidence.filter((fact) => reasons.includes(fact.reason)).map((fact) => ({ kind: 'risk' as const, ...fact })),
+              ...bashPermissionRiskFacts(base.evidence, reasons, approvalMode),
             ],
             // Only meaningful while `destructive` survived the filter above;
             // the dialog uses it to say why a non-prompting mode is asking.
             ...(reasons.includes('destructive') && base.irreversible.length
               ? { irreversible: base.irreversible }
               : {}),
-            externalMutations: base.externalMutations,
+            // Show only the findings that require approval in the current mode.
+            externalMutations: approvalMode ? base.externalMutations : base.trustedExternalMutations,
             onWaiting: permissionWaitProgress(ctx, 'bash'),
           });
           if (decision === 'deny') {
@@ -4645,6 +5364,8 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
               isError: true,
             };
           }
+          const changed = changedPermissionTarget(command, workingDirForGuard, platform, reasons, taskTarget);
+          if (changed) return changed;
         }
       }
       // Materialize lazy workspaces only when a command needs one. Cleanup is
@@ -4732,14 +5453,10 @@ async function gateInteractiveCliStart(
     const base = await classifyBashRiskIncludingScripts(command, path.resolve(settings?.workingDir ?? '.'), opts, ctx);
     const approvalMode = localAccessRequiresSensitiveApproval(mode);
     const approvedReasons = settings?.approvedReasons ?? [];
-    let baseReasons = (approvalMode ? base.reasons : base.reasons.filter(
-      (reason) => reason === 'system_package_change'
-        || reason === 'external_mutation'
-        || (reason === 'destructive' && base.irreversible.length > 0),
-    )).filter((reason) => !approvedReasons.includes(reason));
+    let baseReasons = (approvalMode ? base.reasons : trustedBashReasons(base)).filter((reason) => !approvedReasons.includes(reason));
     const workingDir = path.resolve(settings?.workingDir ?? '.');
     if (baseReasons.includes('destructive')) {
-      const pathEnv = bashEnvForPathResolution(ctx, workingDir);
+      const pathEnv = bashEnvForPathResolution(ctx, workingDir, opts.hostPlatform ?? process.platform);
       if (bashDestructiveRiskIsOnlyWorkspaceFileDeletion(command, workingDir, pathEnv, opts)
         || bashDestructiveRiskIsOnlyProducedFileDeletion(
           command,
@@ -4747,7 +5464,8 @@ async function gateInteractiveCliStart(
           pathEnv,
           file => taskFileOwnership.get(opts)?.ownsFile(file) === true,
           opts.hostPlatform ?? process.platform,
-        )) {
+        )
+        || (!approvalMode && bashRecursiveDeletionIsOnlyRegenerableWorkspaceFolders(command, workingDir, pathEnv, opts))) {
         baseReasons = baseReasons.filter((reason) => reason !== 'destructive');
       }
     }
@@ -4759,6 +5477,8 @@ async function gateInteractiveCliStart(
       : baseReasons
     ).filter((reason) => !approvedReasons.includes(reason));
     if (reasons.length || (approvalMode && settings?.unresolvedPaths)) {
+      const platform = opts.hostPlatform ?? process.platform;
+      const taskTarget = shellTaskTarget(command, workingDir, platform, reasons, base.irreversible, !approvalMode);
       const decision = await requestBashDecision({
         uid: opts.userId ?? '',
         cid: opts.cid ?? '',
@@ -4768,14 +5488,15 @@ async function gateInteractiveCliStart(
         reasons,
         unresolvedPaths: settings?.unresolvedPaths,
         workingDirectory: workingDir,
+        taskTarget,
         keyFacts: [
           ...(settings?.keyFacts ?? []),
-          ...base.evidence.filter((fact) => reasons.includes(fact.reason)).map((fact) => ({ kind: 'risk' as const, ...fact })),
+          ...bashPermissionRiskFacts(base.evidence, reasons, approvalMode),
         ],
         ...(reasons.includes('destructive') && base.irreversible.length
           ? { irreversible: base.irreversible }
           : {}),
-        externalMutations: base.externalMutations,
+        externalMutations: approvalMode ? base.externalMutations : base.trustedExternalMutations,
         onWaiting: permissionWaitProgress(ctx, 'interactive_cli_start'),
       });
       if (decision === 'deny') {
@@ -4796,6 +5517,8 @@ async function gateInteractiveCliStart(
           isError: true,
         };
       }
+      const changed = changedPermissionTarget(command, workingDir, platform, reasons, taskTarget);
+      if (changed) return changed;
     }
   }
   return null;
@@ -4815,7 +5538,7 @@ function interactiveCliUserActionState(view: InteractiveCliSessionView): {
       userActionRequired: false,
       nextStep:
         view.status === 'error'
-          ? 'The interactive command ended with an error before user input was needed. Explain the problem and next step to the user in prose; do not wait for input in the panel.'
+          ? 'The interactive command failed. Review its output and exit status; the session no longer accepts input.'
           : 'The interactive command already finished. Continue the task or summarize the result to the user.',
     };
   }
@@ -4848,8 +5571,16 @@ function interactiveCliUserActionState(view: InteractiveCliSessionView): {
   };
 }
 
-function interactiveCliToolPayload(view: InteractiveCliSessionView): Record<string, unknown> {
+function interactiveCliToolPayload(
+  view: InteractiveCliSessionView, panelState?: InteractiveCliPanelState,
+): Record<string, unknown> {
   const state = interactiveCliUserActionState(view);
+  const agentShouldStop = state.userActionRequired && (state.reason === 'browser_auth' || panelState === 'available');
+  const panelDetail = panelState === 'not_displayed'
+    ? 'The desktop input panel is not displayed.'
+    : panelState === 'input_unavailable'
+      ? 'The desktop panel is displayed, but its input is unavailable.'
+      : 'The desktop input panel state could not be confirmed.';
   return {
     session_id: view.session_id,
     ...(view.purpose ? { purpose: view.purpose } : {}),
@@ -4859,11 +5590,29 @@ function interactiveCliToolPayload(view: InteractiveCliSessionView): Record<stri
     urls: view.urls,
     ...(view.prompt_kind ? { prompt_kind: view.prompt_kind } : {}),
     ...(typeof view.sensitive_hint === 'boolean' ? { sensitive_hint: view.sensitive_hint } : {}),
+    ...(panelState !== undefined ? { panel_state: panelState } : {}),
     user_action_required: state.userActionRequired,
-    agent_should_stop: state.userActionRequired,
+    agent_should_stop: agentShouldStop,
     ...(state.reason ? { user_action_reason: state.reason } : {}),
-    next_step: state.nextStep,
+    next_step: state.userActionRequired && !agentShouldStop
+      ? `The CLI is waiting for input. ${panelDetail} Keep secrets out of chat.`
+      : state.nextStep,
   };
+}
+
+async function interactiveCliObservedPayload(
+  opts: LocalToolsOpts, view: InteractiveCliSessionView,
+): Promise<Record<string, unknown>> {
+  if (view.status !== 'running' || interactiveCliUserActionState(view).reason === 'browser_auth') {
+    return interactiveCliToolPayload(view);
+  }
+  const uid = opts.userId ?? '';
+  const panelState = await readInteractiveCliPanelState(uid, opts.cid, view.session_id);
+  const latest = readInteractiveCliSession(uid, view.session_id);
+  return interactiveCliToolPayload(
+    latest,
+    latest.status === 'running' && interactiveCliUserActionState(latest).reason !== 'browser_auth' ? panelState : undefined,
+  );
 }
 
 function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
@@ -4909,6 +5658,8 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
         keyFacts: removalGate.keyFacts,
       }, ctx);
       if (gate) return gate;
+      const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, workingDir);
+      if (workspaceError) return { content: workspaceError, isError: true };
       try { fs.mkdirSync(workingDir, { recursive: true }); }
       catch { /* spawn will report the canonical error */ }
       const view = startInteractiveCliSession({
@@ -4923,24 +5674,24 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
         sandboxEnv: (ctx.state.sandboxEnv ?? {}) as Record<string, string>,
         maxLifetimeMs: Number(input.max_lifetime_ms),
       });
-      const observeDeadline = Date.now() + (process.platform === 'win32' ? 5_000 : 1_000);
+      const observeDeadline = performance.now() + (process.platform === 'win32' ? 5_000 : 1_000);
       let latest = view;
       do {
         await new Promise((resolve) => setTimeout(resolve, 50));
         latest = readInteractiveCliSession(opts.userId ?? '', view.session_id);
       } while (
         latest.status === 'running'
-        && !latest.output
-        && Date.now() < observeDeadline
+        && performance.now() < observeDeadline
+        // A startup banner does not tell us whether the CLI needs input.
+        && !interactiveCliUserActionState(latest).userActionRequired
       );
-      if (latest.status !== 'running') {
-        const result = interactiveCliToolPayload(latest);
+      const result = await interactiveCliObservedPayload(opts, latest);
+      if (result.status !== 'running') {
         return {
           content: JSON.stringify(result, null, 2),
-          isError: latest.status === 'error',
+          isError: result.status === 'error',
         };
       }
-      const result = interactiveCliToolPayload(latest);
       return {
         content: JSON.stringify(result, null, 2),
         ...(result.agent_should_stop === true ? { endTurn: true, endTurnReason: 'waiting_input' as const } : {}),
@@ -4966,11 +5717,13 @@ function createInteractiveCliReadTool(opts: LocalToolsOpts): AgentTool {
       const sessionId = String(input.session_id ?? '').trim();
       if (!sessionId) return { content: errText('E_BAD_INPUT', '`session_id` is required'), isError: true };
       try {
-        const result = interactiveCliToolPayload(
+        const result = await interactiveCliObservedPayload(
+          opts,
           readInteractiveCliSession(opts.userId ?? '', sessionId),
         );
         return {
           content: JSON.stringify(result, null, 2),
+          ...(result.status === 'error' ? { isError: true } : {}),
           ...(result.agent_should_stop === true ? { endTurn: true, endTurnReason: 'waiting_input' as const } : {}),
         };
       } catch (err) {
@@ -5080,7 +5833,7 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
   return {
     name: 'interactive_cli',
     description:
-      'Manage a local CLI session that needs live user input such as OAuth, passwords, confirmations, or setup. Send only agent-known non-secret input; users enter secrets in the interactive panel. Never close a waiting session unless the user cancelled and force=true.',
+      'Manage a local CLI session that needs live user input. Desktop start/read can report panel_state: available, input_unavailable (visible but unusable), not_displayed, or unknown. Send only agent-known non-secret input; users enter secrets in the interactive panel. Never close a waiting session unless the user cancelled and force=true.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -5088,7 +5841,7 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
         action: {
           type: 'string',
           enum: ['start', 'read', 'send', 'close'],
-          description: 'start: launch with command. read: session_id. send: session_id/input. close: session_id/force/reason. Harmless unused fields are listed in ignored_fields.',
+          description: 'start: launch a new session with command. read: check session status and output. send: write to session stdin. close: end the session.',
         },
         command: { type: 'string', description: 'Start only. Shell command to launch.' },
         max_lifetime_ms: {
@@ -5100,7 +5853,7 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
           type: 'boolean',
           description: 'Start only. True only when the user explicitly says browser OAuth cannot be used.',
         },
-        session_id: { type: 'string', description: 'Existing session ID, required for read, send, and close. Omit for start.' },
+        session_id: { type: 'string', description: 'Omit for start. For read, send, and close, use the ID returned by start.' },
         input: { type: 'string', description: 'Send only. Agent-known non-secret stdin.' },
         add_newline: { type: 'boolean', description: 'Send only. Append a newline; default true.' },
         force: {
@@ -5121,22 +5874,29 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
       }
       const sessionId = input.session_id;
       const startSessionConflict = action === 'start' && sessionId != null
-        && !(typeof sessionId === 'string' && sessionId.trim() === '');
+        ? typeof sessionId === 'string' ? interactiveCliStartConflict(opts.userId ?? '', sessionId) : 'invalid_type'
+        : undefined;
       const unexpected = Object.keys(input)
         .filter((key) => !Object.values(actionFields).some((fields) => fields.has(key))
           || (startSessionConflict && key === 'session_id'))
         .sort();
       if (unexpected.length) {
-        const guidance = unexpected.includes('session_id')
-          ? '. Omit session_id to start a new session. Use read or send to continue an existing session.'
-          : '';
-        return {
-          content: errText(
-            'E_BAD_INPUT',
-            `interactive_cli(${action}) does not accept: ${unexpected.join(', ')}${guidance}`,
-          ),
-          isError: true,
-        };
+        let message = `interactive_cli(${action}) does not accept: ${unexpected.join(', ')}`;
+        if (startSessionConflict === 'invalid_type' && unexpected.length === 1 && unexpected[0] === 'session_id') {
+          const recovery = 'session_id is invalid for starting a fresh interactive CLI. The command did not run and no session was created. '
+            + 'To recover, keep the same command and call interactive_cli(start) once with session_id omitted.';
+          return {
+            content: parameterErrorContent(recovery, [
+              { field: 'session_id', reason: 'invalid_type', expected: 'Omit session_id for start.' },
+            ], 'E_BAD_INPUT', { command_started: false, session_created: false }),
+            isError: true,
+          };
+        } else if (startSessionConflict === 'running') {
+          message += '. Use read or send to continue an existing session.';
+        } else if (startSessionConflict === 'closing') {
+          message += '. The existing session is still shutting down. Wait for the process to exit before restarting.';
+        }
+        return { content: errText('E_BAD_INPUT', message), isError: true };
       }
       const ignoredFields = Object.keys(input).filter((key) => !actionFields[action].has(key)).sort();
       const notice = ignoredFields.length ? `ignored_fields: ${JSON.stringify(ignoredFields)}\n` : '';
@@ -5686,8 +6446,16 @@ function createEditFileTool(opts: LocalToolsOpts): AgentTool {
         }
 
         let body: string;
-        try { body = fs.readFileSync(abs, 'utf8'); }
-        catch (err) {
+        try {
+          const bytes = fs.readFileSync(abs);
+          if (!isUtf8(bytes)) {
+            return {
+              content: errText('E_NOT_EDITABLE', `${abs}: editing requires valid UTF-8. Use an encoding-aware editor to preserve the original bytes.`),
+              isError: true,
+            };
+          }
+          body = bytes.toString('utf8');
+        } catch (err) {
           const msg = (err as Error).message;
           log.warn('edit_file read failed', { user_id: maskId(opts.userId), path: logPathRef(abs), error: logErrorRef(err) });
           return { content: errText('E_EDIT_FAILED', `${abs}: read failed: ${msg}`), isError: true };
@@ -5819,18 +6587,19 @@ function createEditFileTool(opts: LocalToolsOpts): AgentTool {
  * This tool does not read or write files. The group-chat owner filters each
  * normalized path to files eligible for user-facing resource display. */
 function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
+  const maxPaths = 50;
   return {
     name: 'publish_outputs',
     description:
-      'Declare the complete user-facing file deliverables created by this actor in the current turn.',
+      'Declare only final deliverable files created by this actor in the current turn and ready to hand to the user.',
     inputSchema: {
       type: 'object',
       properties: {
         paths: {
           type: 'array',
           items: { type: 'string' },
-          maxItems: 50,
-          description: 'Complete final file paths, absolute or relative to $working_dir. Exclude previews, caches, logs, and working files; empty means none, and each call replaces the prior declaration.',
+          maxItems: maxPaths,
+          description: 'Complete set of absolute paths or paths relative to $working_dir. Exclude previews, drafts, and other files used only during production, as well as caches and logs. Pass [] for no files. An accepted call replaces the prior declaration.',
         },
       },
       required: ['paths'],
@@ -5840,17 +6609,21 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
         return { content: errText('E_BAD_INPUT', '`paths` must be an array'), isError: true };
       }
       const rawPaths = input.paths;
+      if (rawPaths.length > maxPaths) {
+        return { content: errText('E_BAD_INPUT', `Select at most ${maxPaths} final paths in one call.`), isError: true };
+      }
+      const invalidIndex = rawPaths.findIndex(raw => typeof raw !== 'string' || !raw.trim());
+      if (invalidIndex !== -1) {
+        return parameterError('Each entry in paths must be a non-empty file path string.', [`paths[${invalidIndex}]`],
+          typeof rawPaths[invalidIndex] === 'string' ? 'invalid_value' : 'invalid_type');
+      }
       const normalized: string[] = [];
       const seen = new Set<string>();
-      for (const raw of rawPaths.slice(0, 50)) {
-        if (typeof raw !== 'string' || !raw.trim()) continue;
+      for (const raw of rawPaths) {
         const abs = resolveAbs(ctx, raw.trim());
         if (seen.has(abs)) continue;
         seen.add(abs);
         normalized.push(abs);
-      }
-      if (rawPaths.length > 0 && normalized.length === 0) {
-        return { content: errText('E_BAD_INPUT', '`paths` must be empty or contain valid file paths'), isError: true };
       }
       if (!opts.onOutputsPublished) {
         return { content: errText('E_OUTPUT_PUBLICATION_UNAVAILABLE', 'this conversation cannot publish file outputs'), isError: true };
@@ -5861,8 +6634,10 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
           : { eligible: normalized, candidates: [] };
         const nativePngDelivery = opts.imageStudioNativePngDelivery;
         const unpublishedPngs = nativePngDelivery ? normalized.filter(file => !nativePngDelivery.permits(file)) : [];
-        const accepted = await opts.onOutputsPublished(nativePngDelivery
-          ? eligible.filter(file => nativePngDelivery.permits(file)) : eligible);
+        const paths = nativePngDelivery ? eligible.filter(file => nativePngDelivery.permits(file)) : eligible;
+        const accepted = await (paths.length === 0 && normalized.length > 0
+          ? opts.onOutputsPublished(paths, { hadRequestedPaths: true })
+          : opts.onOutputsPublished(paths));
         const receipt = outputPublicationReceipt(normalized, Array.isArray(accepted) ? accepted : []);
         if (unpublishedPngs.length) {
           return { content: JSON.stringify({
@@ -5891,9 +6666,9 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
 }
 
 /** `library_save` — copy a file the agent produced this turn into the project
- *  资料库 (`contexts/`), where it becomes a durable, cloud-synced, KB-indexed
+ *  资料库 (`contexts/`), where it becomes a durable, KB-indexed
  *  deliverable the user can open and review. Only offered in project
- *  conversations (`opts.projectId` set). Delegates the copy + indexing + sync to
+ *  conversations (`opts.projectId` set). Delegates the copy and indexing to
  *  the `project_files` feature so the owning module keeps its invariants. */
 function createLibrarySaveTool(opts: LocalToolsOpts): AgentTool {
   return {
@@ -5907,12 +6682,13 @@ function createLibrarySaveTool(opts: LocalToolsOpts): AgentTool {
       properties: {
         source_path: { type: 'string', description: 'Workspace file, absolute or relative to $working_dir. Save reads it; checkout creates it without overwriting.' },
         name: { type: 'string', description: 'Optional library filename (defaults to the source filename).' },
-        action: { type: 'string', enum: ['save', 'checkout'], description: 'Default save creates a new Library file. Checkout requires name and copies an existing file to source_path.' },
-        expected_revision: { type: 'string', description: 'Save only: revision from checkout to replace that unchanged Library file. Omit to keep create-only behavior.' },
+        action: { type: 'string', enum: ['save', 'checkout'], description: 'Default save creates a new file, numbering same-name copies (-2, -3, …), and returns its path. Checkout requires name and copies a file to source_path.' },
+        expected_revision: { type: 'string', description: 'Save only: supply the revision from checkout to replace that unchanged Library file.' },
       },
       required: ['source_path'],
     },
     async execute(input, ctx): Promise<ToolResult> {
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
       const fieldError = librarySaveFieldError(input);
       if (fieldError) return { content: errText('E_BAD_INPUT', fieldError), isError: true };
       if (!opts.userId || !opts.projectId) {
@@ -5922,26 +6698,30 @@ function createLibrarySaveTool(opts: LocalToolsOpts): AgentTool {
       if (!rawSource) return { content: errText('E_BAD_INPUT', 'source_path must be a non-empty string'), isError: true };
       const sourceAbs = resolveAbs(ctx, rawSource);
       // Path sandbox at entry: only a file the agent produced inside its own
-      // workspace may be copied into the shared, synced project library.
+      // workspace may be copied into the local project Library.
       if (!isInWritableWorkspaceScope(opts, sourceAbs)) {
         return { content: errText('E_PATH_OUT_OF_SCOPE', `source_path must be a file inside your workspace: ${sourceAbs}`), isError: true };
       }
-      const name = typeof input.name === 'string' ? input.name.trim() : '';
       const targetName = name || path.basename(sourceAbs);
       if (input.action === 'checkout' && (!name || input.expected_revision !== undefined)) {
         return { content: errText('E_BAD_INPUT', !name ? 'name must be a non-empty string for checkout' : 'expected_revision is not accepted for checkout'), isError: true };
       }
       const encodingMessage = 'Save the source text file as UTF-8, then retry.';
       if (input.action === 'checkout' || input.expected_revision !== undefined) {
+        let committedChange: FileChangeObservation | undefined;
         const result = input.action === 'checkout'
-          ? await projectFiles.checkoutProjectFile(opts.userId, opts.projectId, name, sourceAbs)
+          ? await projectFiles.checkoutProjectFile(opts.userId, opts.projectId, name, sourceAbs, () => {
+            // COPYFILE_EXCL proves this is a new workspace file. The Library
+            // revision is scoped to the resource, not a plain content hash.
+            committedChange = observeCommittedFile(sourceAbs, { exists: false });
+          })
           : await projectFiles.replaceProjectFileFromPath(opts.userId, opts.projectId, sourceAbs, targetName, input.expected_revision as string);
         if (result.ok === false && result.error === 'invalid_source_encoding') {
           return { content: JSON.stringify({ ...result, message: encodingMessage }), isError: true };
         }
-        return { content: JSON.stringify(result.ok ? { ...result, path: result.name } : result), isError: !result.ok };
+        return withCommittedFile({ content: JSON.stringify(result.ok ? { ...result, path: result.name } : result), isError: !result.ok }, committedChange);
       }
-      const r = await projectFiles.copyProjectEntryFromPath(opts.userId, opts.projectId, sourceAbs, targetName);
+      const r = await projectFiles.saveProjectEntryFromPath(opts.userId, opts.projectId, sourceAbs, targetName);
       if (r.ok === false) {
         const content = r.error === 'invalid_source_encoding'
           ? errText('E_LIBRARY_SOURCE_ENCODING', encodingMessage)
@@ -5987,12 +6767,10 @@ function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
         return { content: scopeErr, isError: true };
       }
       const markdown = String(input.markdown ?? '');
-      const footerText = producedDocumentFooterText({ userId: opts.userId, cid: opts.cid, source: 'markdown_to_pdf' });
       const renderOptions = {
         ...(typeof input.title === 'string' ? { title: input.title } : {}),
         ...(typeof input.pageSize === 'string' ? { pageSize: input.pageSize as any } : {}),
         ...(typeof input.landscape === 'boolean' ? { landscape: input.landscape } : {}),
-        ...(footerText ? { footerText } : {}),
       };
       const outcome = await uniquifyPathForWrite(
         inputAbs,
@@ -6000,18 +6778,19 @@ function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
         async (decision): Promise<
           { kind: 'scope'; err: string }
           | { kind: 'render'; err: string }
-          | ({ kind: 'ok' } & typeof decision)
+          | ({ kind: 'ok'; change?: FileChangeObservation } & typeof decision)
         > => {
           if (decision.finalPath !== inputAbs) {
             const finalScopeErr = await gateEditPath(opts, decision.finalPath, ctx);
             if (finalScopeErr) return { kind: 'scope', err: finalScopeErr };
           }
+          const before = observeFileBefore(decision.finalPath);
           try {
             await markdownToPdf(markdown, decision.finalPath, renderOptions);
           } catch (err) {
             return { kind: 'render', err: `Error generating PDF: ${(err as Error).message}` };
           }
-          return { kind: 'ok', ...decision };
+          return { kind: 'ok', ...decision, change: observeCommittedFile(decision.finalPath, before, { binary: true }) };
         },
       );
       if (outcome.kind === 'scope') {
@@ -6023,7 +6802,7 @@ function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
       try { await opts.onFileWritten?.(finalPath); }
       catch (err) { log.warn('PDF publication callback failed', { error: logErrorRef(err) }); }
       const base = `PDF written: ${finalPath}`;
-      return { content: renamed ? `${base}${renderRenameSignal(inputAbs, finalPath)}` : base };
+      return withCommittedFile({ content: renamed ? `${base}${renderRenameSignal(inputAbs, finalPath)}` : base }, outcome.change);
     },
   };
 }
@@ -6059,11 +6838,9 @@ function createHtmlToPdfTool(opts: LocalToolsOpts): AgentTool {
         return { content: scopeErr, isError: true };
       }
       const html = String(input.html ?? '');
-      const footerText = producedDocumentFooterText({ userId: opts.userId, cid: opts.cid, source: 'html_to_pdf' });
       const renderOptions = {
         ...(typeof input.pageSize === 'string' ? { pageSize: input.pageSize as any } : {}),
         ...(typeof input.landscape === 'boolean' ? { landscape: input.landscape } : {}),
-        ...(footerText ? { footerText } : {}),
       };
       const outcome = await uniquifyPathForWrite(
         inputAbs,
@@ -6071,18 +6848,19 @@ function createHtmlToPdfTool(opts: LocalToolsOpts): AgentTool {
         async (decision): Promise<
           { kind: 'scope'; err: string }
           | { kind: 'render'; err: string }
-          | ({ kind: 'ok' } & typeof decision)
+          | ({ kind: 'ok'; change?: FileChangeObservation } & typeof decision)
         > => {
           if (decision.finalPath !== inputAbs) {
             const finalScopeErr = await gateEditPath(opts, decision.finalPath, ctx);
             if (finalScopeErr) return { kind: 'scope', err: finalScopeErr };
           }
+          const before = observeFileBefore(decision.finalPath);
           try {
             await htmlToPdf(html, decision.finalPath, renderOptions);
           } catch (err) {
             return { kind: 'render', err: `Error generating PDF: ${(err as Error).message}` };
           }
-          return { kind: 'ok', ...decision };
+          return { kind: 'ok', ...decision, change: observeCommittedFile(decision.finalPath, before, { binary: true }) };
         },
       );
       if (outcome.kind === 'scope') {
@@ -6094,7 +6872,7 @@ function createHtmlToPdfTool(opts: LocalToolsOpts): AgentTool {
       try { await opts.onFileWritten?.(finalPath); }
       catch (err) { log.warn('PDF publication callback failed', { error: logErrorRef(err) }); }
       const base = `PDF written: ${finalPath}`;
-      return { content: renamed ? `${base}${renderRenameSignal(inputAbs, finalPath)}` : base };
+      return withCommittedFile({ content: renamed ? `${base}${renderRenameSignal(inputAbs, finalPath)}` : base }, outcome.change);
     },
   };
 }
@@ -6184,56 +6962,102 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
   return {
     name: 'html_preview',
     description:
-      'Preview local HTML or an app in the current conversation in an isolated browser. Use exactly one source. Reports layout, overflow, runtime, and interaction observations for review.',
+      'Preview local HTML or a current conversation app in an isolated browser. Use exactly one source; null/blank are omitted. Reports overflow, layout, runtime and interactions.',
     inputSchema: {
       type: 'object',
       properties: {
         path: {
-          type: 'string',
-          description: 'For a local file, pass its existing .html/.htm entry path, absolute or relative to $working_dir, and omit artifact_id.',
+          type: ['string', 'null'],
+          description: 'Existing .html/.htm entry, absolute or relative to $working_dir.',
         },
         artifact_id: {
-          type: 'string',
-          description: 'For an app in the current conversation, pass the ID returned by create_artifact and omit path. Previews its index.html.',
+          type: ['string', 'null'],
+          description: 'App ID from create_artifact in the current conversation. Previews index.html.',
         },
         target: {
           type: 'string',
           enum: ['responsive', 'desktop', 'mobile'],
           default: 'desktop',
-          description: 'Optional deliverable target. Defaults to desktop. Use responsive only when viewport-dependent reflow is explicitly requested.',
+          description: 'Defaults to desktop. Use responsive only when viewport-dependent reflow is explicitly requested.',
         },
         screenshots: {
           type: 'boolean',
           default: false,
-          description: 'Include captured viewport screenshots as lossless model-visible images alongside any findings. Defaults to false and never invokes a separate vision API.',
+          description: 'Lossless model-visible screenshots with findings. Defaults to false and never invokes a separate vision API.',
         },
         interactions: {
           type: 'boolean',
           default: true,
-          description: 'Exercise a bounded sample of controls, forms, links, and explicit download links. Defaults to true. Set false for visual-only UI review; layout, runtime, resource, and focus observations remain.',
+          description: 'Samples controls, forms, links and explicit downloads. Defaults to true. Set false for visual-only UI review; keeps layout, runtime, resource and focus evidence.',
+        },
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: HTML_PREVIEW_STEP_LIMIT,
+          description: 'Offline HTML checks, first viewport only. Replaces sampling; stops on failure/incomplete. No navigation, SDK, network, downloads or interactions:false.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              action: { type: 'string', enum: ['fill', 'select', 'click', 'read_text', 'read_value', 'read_attribute', 'read_inline_download'], description: 'read_inline_download: visible UTF-8 data: text (16 KiB), no click. Other payloads unverified.' },
+              selector: { type: 'string', maxLength: HTML_PREVIEW_STEP_SELECTOR_LIMIT, description: 'CSS selector matching exactly one visible element.' },
+              value: { type: 'string', maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Required for fill (plain text, contenteditable commits on blur) or select (exact option value).' },
+              attribute: { type: 'string', enum: [...HTML_PREVIEW_STEP_ATTRIBUTES], description: 'read_attribute only: raw href or allowed ARIA state; no navigation.' },
+              expected: { type: 'string', maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Exact read assertion: trimmed visible text, raw value/attribute, or decoded download text.' },
+              contains: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'read_inline_download only. Complete decoded text substring. Excludes expected.' },
+            },
+            required: ['action', 'selector'],
+          },
+        },
+        capture_after_steps: {
+          type: 'boolean',
+          description: 'Measure layout once after steps pass. screenshots adds its image.',
+        },
+        download_check: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'One actual local HTML browser download, canceled without saving. Requires interactions; excludes steps.',
+          properties: {
+            filename: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, description: 'Exact browser filename. Duplicate matches are incomplete.' },
+            mime_type: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, description: 'Exact browser MIME type.' },
+            text_contains: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, description: 'Substring of observed UTF-8 data: text (16 KiB). Blob, file and remote contents remain incomplete.' },
+          },
+          required: ['filename'],
         },
         desktop: {
           type: 'object',
-          description: 'Optional desktop viewport; defaults to 1440x900.',
+          description: 'Default viewport 1440x900.',
           properties: {
-            width: { type: 'number', description: 'Desktop width from 768 to 1920.' },
-            height: { type: 'number', description: 'Desktop height from 480 to 1400.' },
+            width: { type: 'number', description: 'Pixels.' },
+            height: { type: 'number', description: 'Pixels.' },
           },
         },
         mobile: {
           type: 'object',
-          description: 'Optional mobile viewport; defaults to 390x844.',
+          description: 'Default viewport 390x844.',
           properties: {
-            width: { type: 'number', description: 'Mobile width from 320 to 480.' },
-            height: { type: 'number', description: 'Mobile height from 480 to 1400.' },
+            width: { type: 'number', description: 'Pixels.' },
+            height: { type: 'number', description: 'Pixels.' },
           },
         },
       },
       required: [],
     },
     async execute(input, ctx) {
-      const artifactMode = input.artifact_id !== undefined;
-      if (artifactMode === (input.path !== undefined)) {
+      let rawPath = '';
+      if (typeof input.path === 'string') {
+        rawPath = input.path.trim();
+      } else if (input.path != null) {
+        return parameterError('`path` must be a string or null when provided.', ['path'], 'invalid_type');
+      }
+      let artifactId = '';
+      if (typeof input.artifact_id === 'string') {
+        artifactId = input.artifact_id.trim();
+      } else if (input.artifact_id != null) {
+        return parameterError('`artifact_id` must be a string or null when provided.', ['artifact_id'], 'invalid_type');
+      }
+      const artifactMode = artifactId !== '';
+      if (artifactMode === (rawPath !== '')) {
         const reason = artifactMode ? 'conflicting_sources' : 'missing_source';
         return {
           content: parameterErrorContent('Supply exactly one preview source.', [
@@ -6244,12 +7068,7 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         };
       }
       let abs: string;
-      let artifactId: string | undefined;
       if (artifactMode) {
-        if (typeof input.artifact_id !== 'string' || !input.artifact_id.trim()) {
-          return { content: errText('E_BAD_INPUT', '`artifact_id` must be a non-empty app ID'), isError: true };
-        }
-        artifactId = input.artifact_id.trim();
         if (!opts.userId || !opts.cid || getActiveUserId() !== opts.userId) {
           return { content: errText('E_NO_CONVERSATION', 'artifact preview requires the current account and conversation'), isError: true };
         }
@@ -6259,8 +7078,6 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         }
         abs = resolved.absPath;
       } else {
-        const rawPath = String(input.path ?? '').trim();
-        if (!rawPath) return { content: errText('E_BAD_INPUT', '`path` is required'), isError: true };
         abs = resolveAbs(ctx, rawPath);
       }
       if (!/\.html?$/i.test(abs)) {
@@ -6330,6 +7147,22 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
           isError: true,
         };
       }
+      const steps = input.steps === undefined ? undefined : parseHtmlPreviewSteps(input.steps);
+      if (typeof steps === 'string') return { content: errText('E_BAD_INPUT', steps), isError: true };
+      if (steps && (artifactMode || input.interactions === false)) {
+        return { content: errText('E_BAD_INPUT', 'steps require a local HTML path and cannot be combined with interactions:false'), isError: true };
+      }
+      if (input.capture_after_steps !== undefined && typeof input.capture_after_steps !== 'boolean') {
+        return { content: errText('E_BAD_INPUT', '`capture_after_steps` must be a boolean when provided'), isError: true };
+      }
+      if (input.capture_after_steps && !steps) {
+        return { content: errText('E_BAD_INPUT', '`capture_after_steps` requires explicit steps'), isError: true };
+      }
+      const downloadCheck = input.download_check === undefined ? undefined : parseHtmlPreviewDownloadCheck(input.download_check);
+      if (typeof downloadCheck === 'string') return { content: errText('E_BAD_INPUT', downloadCheck), isError: true };
+      if (downloadCheck && (steps || artifactMode || input.interactions === false)) {
+        return { content: errText('E_BAD_INPUT', 'download_check requires ordinary local HTML preview with interactions enabled and no steps'), isError: true };
+      }
       const viewports: HtmlPreviewViewport[] = [];
       if (target === 'responsive' || target === 'desktop') {
         const desktop = htmlPreviewViewport('desktop', input.desktop, { width: 1440, height: 900 });
@@ -6347,6 +7180,9 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         const rendered = await renderResponsiveHtmlPreview(abs, viewports, {}, {
           ...options,
           ...(input.interactions === false ? { interactions: false } : {}),
+          ...(steps ? { steps } : {}),
+          ...(input.capture_after_steps ? { captureAfterSteps: true } : {}),
+          ...(downloadCheck ? { downloadCheck } : {}),
         });
         const { entryPath: _entryPath, ...artifactEvidence } = rendered.evidence;
         const evidence = artifactMode ? { ...artifactEvidence, artifact_id: artifactId } : rendered.evidence;
@@ -6361,15 +7197,19 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
             }),
           };
         }
-        const modelScreenshots = await Promise.all(
-          rendered.screenshots.map((data) => prepareLosslessModelImage(data)),
-        );
+        const afterSteps = rendered.evidence.afterSteps;
+        const extraImage = afterSteps?.status === 'captured' ? rendered.afterStepsScreenshot : undefined;
+        const screenshots = extraImage ? [...rendered.screenshots, extraImage] : rendered.screenshots;
+        const modelScreenshots = await Promise.all(screenshots.map(data => prepareLosslessModelImage(data)));
         return {
           content: JSON.stringify({
             ...evidence,
             visual_evidence: {
               attached: true,
               viewports: rendered.evidence.viewports.map((viewport) => viewport.name),
+              ...(extraImage && afterSteps?.status === 'captured' ? {
+                after_steps: { image_number: modelScreenshots.length, viewport: afterSteps.viewport.name },
+              } : {}),
             },
           }),
           images: modelScreenshots.map((image) => ({
@@ -6381,7 +7221,7 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         const detail = (error as Error).message || String(error);
         const code = /^E_HTML_PREVIEW_BROWSER_UNAVAILABLE\b/.test(detail)
           ? 'E_HTML_PREVIEW_BROWSER_UNAVAILABLE'
-          : 'E_HTML_PREVIEW_FAILED';
+          : (steps || downloadCheck) && /^E_BAD_INPUT\b/.test(detail) ? 'E_BAD_INPUT' : 'E_HTML_PREVIEW_FAILED';
         return {
           content: errText(
             code,
@@ -6738,7 +7578,6 @@ export function createLocalTools(opts: LocalToolsOpts = {}): AgentTool[] {
   // A fresh tools instance owns fresh evidence, even if a caller reuses opts.
   opts = { ...opts };
   taskFileOwnership.set(opts, new TaskFileOwnership());
-  shellPreviewCandidates.set(opts, new Map());
   const tools: AgentTool[] = [
     createBashTool(opts),
     ...createHostProcessTools(opts),

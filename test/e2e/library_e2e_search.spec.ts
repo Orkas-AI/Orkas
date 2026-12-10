@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { openSidebarEntry, expect, test } from './fixtures/orkas';
+import { installNonModelLibraryEmbedding, installProjectLibraryEmbeddingFixture } from './fixtures/project-library-embedding';
 import { installEmptyLibrarySearch } from './fixtures/empty-library-search';
 
 test.describe('library and global search', () => {
@@ -9,6 +10,7 @@ test.describe('library and global search', () => {
     test.setTimeout(90_000);
     if (!modelOrkas.page) throw new Error('Orkas renderer is unavailable');
     const page = modelOrkas.page;
+    await installNonModelLibraryEmbedding(modelOrkas, ['polaris']);
     const filePath = 'polaris-recovery-e2e.md';
     const expectedFact = 'Polaris recovery code is cobalt-741';
     await modelOrkas.invoke('contexts.write', {
@@ -55,6 +57,7 @@ test.describe('library and global search', () => {
     test.setTimeout(90_000);
     if (!modelOrkas.page) throw new Error('Orkas renderer is unavailable');
     const page = modelOrkas.page;
+    await installNonModelLibraryEmbedding(modelOrkas, ['orca', 'animal', 'colors']);
     const fileName = 'library-vision-e2e.png';
     const expectedFact = 'The indexed image contains an orca with navy, white, and blue markings.';
     modelOrkas.setLibraryImageDescriptionReplies([expectedFact]);
@@ -127,6 +130,7 @@ test.describe('library and global search', () => {
   test('finds chats, agents, skills, and Library content with filters and keyboard navigation', async ({ modelOrkas }) => {
     if (!modelOrkas.page) throw new Error('Orkas renderer is unavailable');
     const page = modelOrkas.page;
+    await installNonModelLibraryEmbedding(modelOrkas, ['omniflow']);
     const query = 'omniflow-e2e';
     const searchShortcut = process.platform === 'darwin' ? 'Meta+K' : 'Control+K';
     const openSearch = async () => {
@@ -231,6 +235,7 @@ test.describe('library and global search', () => {
     test.setTimeout(90_000);
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
+    await installNonModelLibraryEmbedding(orkas, ['orbit']);
     const projectName = 'E2E Searchable Project';
     const otherProjectName = 'E2E Other Searchable Project';
     const fileName = 'opaque-project-source.md';
@@ -252,9 +257,11 @@ test.describe('library and global search', () => {
       [other.project.project_id, otherFileName, 'Other project evidence'],
     ]) {
       await orkas.invoke('projects.files.createText', { projectId, name });
+      const { editRevision } = await orkas.invoke<{ editRevision: string }>('projects.files.readText', { projectId, name });
       await orkas.invoke('projects.files.updateText', {
         projectId,
         name,
+        editRevision,
         content: `# ${heading}\n\nThe shared body-only marker is ${marker}.`,
       });
     }
@@ -334,6 +341,7 @@ test.describe('library and global search', () => {
   test('edits only the requested Library file after a failed read and successful retry', async ({ orkas }, testInfo) => {
     const page = orkas.page!;
     await page.evaluate(() => (window as any).setLang('en'));
+    await installNonModelLibraryEmbedding(orkas);
     await orkas.invoke('contexts.write', { path: 'first.md', content: 'Original first file' });
     await orkas.invoke('contexts.write', { path: 'second.md', content: 'Original second file' });
     await openSidebarEntry(page, '#contexts-btn');
@@ -395,6 +403,7 @@ test.describe('library and global search', () => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
     await page.evaluate(async () => { await (window as any).setLang('zh'); });
+    await installNonModelLibraryEmbedding(orkas);
     await orkas.invoke('projects.create', { name: 'Review Project' });
     for (const name of ['first.md', 'second.md']) {
       await orkas.invoke('contexts.write', { path: name, content: `Original ${name}` });
@@ -439,6 +448,7 @@ test.describe('library and global search', () => {
   test('switches between Global and every project without mixing same-named files', async ({ orkas }, testInfo) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
+    await installNonModelLibraryEmbedding(orkas);
     const fileName = 'same.md';
     const alpha = await orkas.invoke<any>('projects.create', { name: 'Alpha Library' });
     const beta = await orkas.invoke<any>('projects.create', { name: 'Beta Library' });
@@ -500,6 +510,7 @@ test.describe('library and global search', () => {
   test('uploads, previews, changes filename capitalization, persists, and deletes a Library file', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
+    await installNonModelLibraryEmbedding(orkas);
     const originalName = 'E2E Library 中文.md';
     const renamedName = 'e2e library 中文.md';
     const source = orkas.createFixtureFile(originalName, '# Library E2E\n\nUnique library preview body.\n');
@@ -534,6 +545,7 @@ test.describe('library and global search', () => {
     await expect(page.locator(`.ctx-tree-wrap[data-path="${originalName}"]`)).toHaveCount(0);
 
     const relaunchedPage = await orkas.relaunch();
+    await installNonModelLibraryEmbedding(orkas);
     await openSidebarEntry(relaunchedPage, '#contexts-btn');
     row = relaunchedPage.locator(`.ctx-tree-wrap[data-path="${renamedName}"]`);
     await expect(row).toBeVisible();
@@ -549,18 +561,27 @@ test.describe('library and global search', () => {
   });
 
   for (const mode of ['move', 'copy'] as const) for (const save of [true, false]) {
-  test(`${mode} a Library file after save=${save} and preserves the chosen bytes`, async ({ orkas }) => {
+  test(`${mode} a Library file after save=${save} and preserves the chosen bytes`, async ({ orkas }, info) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     let page = orkas.page;
+    await installProjectLibraryEmbeddingFixture(orkas);
     await page.evaluate(async () => { await (window as any).setLang('zh'); });
     const edited = 'Unsaved transfer edits';
     const fileName = 'E2E transfer source.md';
+    const hasCollision = mode === 'move' && save;
+    const destinationName = hasCollision ? 'E2E transfer source-2.md' : fileName;
+    const existingContent = 'Existing destination contents';
     const projectName = 'E2E Transfer Destination';
     const created = await orkas.invoke<{
       ok: boolean;
       project: { project_id: string };
     }>('projects.create', { name: projectName });
     expect(created.ok).toBe(true);
+    if (hasCollision) {
+      expect(await orkas.invoke('projects.files.upload', {
+        projectId: created.project.project_id, name: fileName, data: Buffer.from(existingContent).toString('base64'),
+      })).toMatchObject({ ok: true });
+    }
     await orkas.invoke('contexts.write', {
       path: fileName,
       content: '# Transfer proof\n\nThis file must have one durable owner.',
@@ -592,9 +613,17 @@ test.describe('library and global search', () => {
     await confirm.click();
 
     await expect(dialog).toHaveCount(0);
+    if (hasCollision) {
+      const toast = page.getByRole('status').filter({ hasText: destinationName });
+      await expect(toast).toBeVisible();
+      await toast.screenshot({ path: info.outputPath('numbered-move-toast.png') });
+      expect((await orkas.invoke<any>('projects.files.readText', {
+        projectId: created.project.project_id, name: fileName,
+      })).content).toBe(existingContent);
+    }
     sourceRow = page.locator(`.ctx-tree-wrap[data-path="${fileName}"]`);
     await expect(sourceRow).toHaveCount(mode === 'move' ? 0 : 1);
-    const transferred = await orkas.invoke<any>('projects.files.readText', { projectId: created.project.project_id, name: fileName });
+    const transferred = await orkas.invoke<any>('projects.files.readText', { projectId: created.project.project_id, name: destinationName });
     expect(transferred.content).toBe(save ? edited : '# Transfer proof\n\nThis file must have one durable owner.');
     if (mode === 'copy') {
       expect((await orkas.invoke<any>('contexts.read', { path: fileName })).content).toBe(transferred.content);
@@ -603,15 +632,16 @@ test.describe('library and global search', () => {
     let destination = await orkas.invoke<{
       tree: Array<{ name: string }>;
     }>('projects.files.tree', { projectId: created.project.project_id });
-    expect(destination.tree.filter((entry) => entry.name === fileName)).toHaveLength(1);
+    expect(destination.tree.map((entry) => entry.name).sort()).toEqual(hasCollision ? [destinationName, fileName].sort() : [fileName]);
 
     page = await orkas.relaunch();
+    await installProjectLibraryEmbeddingFixture(orkas);
     await openSidebarEntry(page, '#contexts-btn');
     await expect(page.locator(`.ctx-tree-wrap[data-path="${fileName}"]`)).toHaveCount(mode === 'move' ? 0 : 1);
     destination = await orkas.invoke<{
       tree: Array<{ name: string }>;
     }>('projects.files.tree', { projectId: created.project.project_id });
-    expect(destination.tree.filter((entry) => entry.name === fileName)).toHaveLength(1);
+    expect(destination.tree.map((entry) => entry.name).sort()).toEqual(hasCollision ? [destinationName, fileName].sort() : [fileName]);
   });
   }
 

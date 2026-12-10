@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { expect, OrkasTestApp, test, writeNodeExecutable } from './fixtures/orkas';
 
@@ -6,26 +6,47 @@ test('chooses Hermes profiles in details, then recovers if the selected profile 
   test.setTimeout(120_000);
   const app = new OrkasTestApp(testInfo, { marketplaceStub: true, cliStub: true, seedLanguage: 'zh' });
   const inventory = path.join(app.root, 'hermes-profiles.json');
-  const setProfiles = (names: string[] | null) => writeFileSync(inventory, JSON.stringify(names));
+  const setProfiles = (names: string[] | null | 'await-retry') => {
+    writeFileSync(inventory + '.next', JSON.stringify(names));
+    renameSync(inventory + '.next', inventory);
+  };
   setProfiles(['default', 'design']);
   writeNodeExecutable(path.dirname(app.fakeHermesPath!), 'hermes-e2e', `
-const names = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(inventory)}, 'utf8'));
+const fs = require('node:fs');
+const path = require('node:path');
+const inventory = ${JSON.stringify(inventory)};
+const readProfiles = () => JSON.parse(fs.readFileSync(inventory, 'utf8'));
 const args = process.argv.slice(2);
 if (args[0] === '--version' || args[0] === 'version') {
   console.log('Hermes Agent 99.0.0');
 } else if (args.join(' ') === 'profile list') {
-  if (names === null) process.exit(2);
-  console.log(' Profile          Model                        Gateway      Alias');
-  console.log(' ───────────────    ───────────────────────────    ───────────    ────────────');
-  for (const name of names) {
-    const marker = name === 'default' ? ' ◆' : '  ';
-    const model = name === 'default' ? 'default-model' : 'profile-model';
-    console.log(marker + name.padEnd(15) + ' ' + model.padEnd(28) + ' ' + 'stopped'.padEnd(12) + ' —');
-  }
+  // Hold an in-flight list response until the test releases recovery after the click.
+  let sent = false;
+  const respond = () => {
+    if (sent) return;
+    const names = readProfiles();
+    if (names === 'await-retry') return;
+    sent = true;
+    watcher.close();
+    if (names === null) { process.exitCode = 2; return; }
+    console.log(' Profile          Model                        Gateway      Alias');
+    console.log(' ───────────────    ───────────────────────────    ───────────    ────────────');
+    for (const name of names) {
+      const marker = name === 'default' ? ' ◆' : '  ';
+      const model = name === 'default' ? 'default-model' : 'profile-model';
+      console.log(marker + name.padEnd(15) + ' ' + model.padEnd(28) + ' ' + 'stopped'.padEnd(12) + ' —');
+    }
+  };
+  const watcher = fs.watch(path.dirname(inventory), (_event, name) => {
+    if (!name || name === path.basename(inventory)) respond();
+  });
+  respond();
 } else if (args.join(' ') === 'status') {
   console.log('Model: default-model');
-} else if (args.join(' ') === '--profile design status' && (names === null || names.includes('design'))) {
-  console.log('Model: profile-model');
+} else if (args.join(' ') === '--profile design status') {
+  const names = readProfiles();
+  if (!Array.isArray(names) || names.includes('design')) console.log('Model: profile-model');
+  else process.exitCode = 1;
 } else {
   process.exitCode = 1;
 }
@@ -68,8 +89,12 @@ if (args[0] === '--version' || args[0] === 'version') {
     await reopen();
     await expect(profile).toHaveCount(0);
     await expect(settings.getByRole('status')).toContainText('当前选择为「design」');
-    setProfiles(['default', 'design']);
-    await settings.getByRole('button', { name: '重试', exact: true }).click();
+    setProfiles('await-retry');
+    try {
+      await settings.getByRole('button', { name: '重试', exact: true }).click();
+    } finally {
+      setProfiles(['default', 'design']);
+    }
     await expect(profile).toHaveText('design');
     await expect(model).toHaveText('profile-model');
 

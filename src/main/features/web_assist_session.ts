@@ -15,6 +15,7 @@ import { createLogger } from '../logger';
 const log = createLogger('web-assist-session');
 const sessions = new WeakMap<Session, Promise<void>>();
 const flushers = new Set<() => Promise<void>>();
+const forgetters = new WeakMap<Session, () => Promise<void>>();
 
 function cookieKey(cookie: Cookie): string {
   return JSON.stringify([cookie.domain, cookie.path, cookie.name]);
@@ -58,10 +59,12 @@ export function prepareWebAssistSession(userId: string, ses: Session): Promise<v
       writeTextAtomicSync(file, encryptLocalSecret(context, JSON.stringify({
         version: 1, cookies: [...cookies.values()],
       })), 'utf8', { mode: 0o600 });
+      return true;
     } catch {
       // Never leave an older login checkpoint available after a failed logout write.
-      try { fs.rmSync(file, { force: true }); } catch { /* report the persistence failure below */ }
       log.warn('session cookie checkpoint failed');
+      try { fs.rmSync(file, { force: true }); return true; }
+      catch { return false; }
     }
   };
   const ready = (async () => {
@@ -118,6 +121,14 @@ export function prepareWebAssistSession(userId: string, ses: Session): Promise<v
     throw new Error('Browser session initialization failed');
   });
   sessions.set(ses, ready);
+  forgetters.set(ses, async () => {
+    await ready.catch(() => undefined);
+    let drained: Promise<void>;
+    do { drained = pending; await drained; } while (pending !== drained);
+    cookies.clear();
+    revisions.clear();
+    if (!save()) throw new Error('Browser session cookie removal failed');
+  });
   flushers.add(async () => {
     await ready;
     // Cookie notifications can enqueue more work while a query is in flight.
@@ -127,6 +138,15 @@ export function prepareWebAssistSession(userId: string, ses: Session): Promise<v
     await ses.cookies.flushStore();
   });
   return ready;
+}
+
+/** After the user clears cookies: drop the session-cookie login checkpoint so
+ * a restart cannot restore what was just signed out. */
+export async function forgetWebAssistSessionCookies(userId: string, ses: Session): Promise<void> {
+  const forget = forgetters.get(ses);
+  if (forget) { await forget(); return; }
+  try { fs.rmSync(userWebAssistSessionCookiesFile(userId), { force: true }); }
+  catch { throw new Error('Browser session cookie removal failed'); }
 }
 
 /** Used by both ordinary quit and update/relaunch through the shutdown coordinator. */

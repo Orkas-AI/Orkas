@@ -121,7 +121,7 @@ test('large activity stays fully readable and actionable while offscreen work is
   await page.locator('.web-assist-trail-row').nth(1).locator('[data-download-action="reveal"]').focus();
   await expect(page.locator('.web-assist-trail-row').nth(1).locator('[data-download-action="reveal"]')).toBeFocused();
   await expect(page.locator('.web-assist-trail-row').nth(1)).toBeInViewport();
-  await expect(page.locator('.web-assist-trail-url').nth(398)).toHaveText('https://example.com/0?query=' + 'abcdefgh'.repeat(500));
+  await expect(page.locator('.web-assist-trail-url').nth(398)).toHaveText('example.com/0?query=' + 'abcdefgh'.repeat(500));
   const budgetPath = info.outputPath('render-budget.json');
   fs.writeFileSync(budgetPath, JSON.stringify({ first, control, narrow }));
   await info.attach('render-budget.json', { path: budgetPath, contentType: 'application/json' });
@@ -139,7 +139,7 @@ test('large activity refresh retains scrolling and task switches invalidate its 
   });
   await settle(page);
   await expect(page.locator('.web-assist-trail-row')).toHaveCount(401);
-  await expect(page.locator('.web-assist-trail-url').first()).toHaveText('https://example.com/latest');
+  await expect(page.locator('.web-assist-trail-url').first()).toHaveText('example.com/latest');
   expect((await geometry(page)).top).toBe(5000);
   const stale = await page.locator('[data-download-action="view"]').last().elementHandle();
   await page.evaluate(() => (window as any).WebAssist.setContext('conversation', 'task-b'));

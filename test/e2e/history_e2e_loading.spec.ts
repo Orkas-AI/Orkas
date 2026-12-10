@@ -428,6 +428,82 @@ test('pages a long transcript without unloading bodies or replacing formulas and
   } finally { await app.dispose(); }
 });
 
+test('locates an old search hit while the same task keeps streaming', async ({}, info) => {
+  test.setTimeout(60_000);
+  const app = new OrkasTestApp(info, { modelStub: true, seedLanguage: 'en' });
+  try {
+    await app.launch();
+    await installEmptyLibrarySearch(app, pcRoot);
+    const cid = (await app.invoke<any>('conversations.create', {
+      title: 'Working task with older decisions',
+    })).conversation.conversation_id;
+    const term = 'birch-approval-brief';
+    await app.electronApp!.evaluate(async (_electron, input) => {
+      const req = (process as any).mainModule.require.bind((process as any).mainModule);
+      const uid = req(`${input.root}/src/main/features/users.ts`).getActiveUserId();
+      const file = req(`${input.root}/src/main/util/project-layout.ts`).conversationMessageReadFile(uid, input.cid);
+      const rows = Array.from({ length: 40 }, (_, index) => ({
+        id: `active-search-row-${index}`, from: 'user', to: ['commander'],
+        ts: new Date(1_700_000_000_000 + index * 1000).toISOString(),
+        text: index === 4 ? `Keep the original approval decision in the ${input.term}.` : `Later update ${index}.`,
+      }));
+      req('node:fs').writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      await req(`${input.root}/src/main/features/search/indexer.ts`).reconcileChatsIndex(uid);
+    }, { root: pcRoot, cid, term });
+    const page = app.page!;
+    await page.evaluate(() => (window as any).loadConversations());
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const history = page.locator('#chat-history');
+    const target = history.locator('[data-msg-id="active-search-row-4"]');
+    const reply = history.locator('.chat-message.assistant [data-role="final"]');
+    await expect(history).toContainText('Later update 39.');
+    await expect(target).toHaveCount(0);
+    app.setModelMode('controlled-slow');
+    await page.locator('#chat-input').fill('Continue working while I find our earlier decision.');
+    await page.locator('#chat-input').press('Enter');
+    await expect(reply).toHaveText(/^Hello from\s*$/);
+    const streamingBody = await reply.elementHandle();
+    const historyGate = await page.evaluateHandle(() => {
+      const w = window as any;
+      const fetch = w.apiFetch;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const state = { reads: 0, release };
+      w.apiFetch = async (url: string, options: unknown) => {
+        if (url.includes('around_message_id=active-search-row-4')) {
+          state.reads++;
+          await gate;
+        }
+        return fetch(url, options);
+      };
+      return state;
+    });
+
+    await page.locator('#sidebar-search-btn').click();
+    await page.locator('#search-input').fill(term);
+    await page.locator('#search-input').press('Enter');
+    const hit = page.locator('#search-body .search-result').filter({ hasText: term });
+    await expect(hit).toHaveCount(1);
+    await hit.click();
+    await expect.poll(() => historyGate.evaluate(state => state.reads)).toBe(1);
+    await expect(history).toContainText('Later update 39.');
+    app.releaseControlledModelChunk();
+    await expect(reply).toHaveText('Hello from the local E2E model.');
+    await historyGate.evaluate(state => state.release());
+
+    await expect(target).toHaveClass(/search-flash/);
+    await expect(target).toBeInViewport();
+    await expect(reply).toHaveText('Hello from the local E2E model.');
+    expect(await reply.evaluate((element, original) => element === original, streamingBody)).toBe(true);
+    await expect(page.locator('#chat-send-btn')).toHaveClass(/\bstreaming\b/);
+    app.finishControlledModelStream();
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    await expect(reply).toHaveText('Hello from the local E2E model.');
+    await expect(target).toBeInViewport();
+    expect(app.modelRequests).toHaveLength(1);
+  } finally { await app.dispose(); }
+});
+
 // A real search, wheel and composer journey. Only the model endpoint and the
 // delivery timing of a real history request are controlled; IPC, persistence,
 // live events and rendering use the production paths in an isolated workspace.

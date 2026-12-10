@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import type { Cookie, Session } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
-import { prepareWebAssistSession, flushWebAssistSessions } from '../../../src/main/features/web_assist_session';
+import { prepareWebAssistSession, flushWebAssistSessions, forgetWebAssistSessionCookies } from '../../../src/main/features/web_assist_session';
 import { userWebAssistSessionCookiesFile } from '../../../src/main/paths';
 import { encryptLocalSecret, decryptLocalSecret } from '../../../src/main/util/local-secret-store';
 import { writeTextAtomicSync } from '../../../src/main/storage';
@@ -58,6 +58,26 @@ describe('browser login continuity', () => {
     expect(restarted.cookies.flushStore).toHaveBeenCalled();
   });
 
+  it.each([true, false])('reports a failed checkpoint removal and permits retry (prepared %s)', async prepared => {
+    const uid = 'retry-cookie-removal-' + prepared;
+    const ses = fakeSession();
+    const file = userWebAssistSessionCookiesFile(uid);
+    writeTextAtomicSync(file, encryptLocalSecret(context(uid), JSON.stringify({ version: 1, cookies: [login] })));
+    if (prepared) await prepareWebAssistSession(uid, ses.native);
+    fs.renameSync(file, file + '.backup');
+    fs.mkdirSync(file);
+    try {
+      await expect(forgetWebAssistSessionCookies(uid, ses.native)).rejects.toThrow('Browser session cookie removal failed');
+    } finally {
+      fs.rmdirSync(file);
+      fs.renameSync(file + '.backup', file);
+    }
+    await forgetWebAssistSessionCookies(uid, ses.native);
+    const restarted = fakeSession();
+    await prepareWebAssistSession(uid, restarted.native);
+    expect(restarted.cookies.set).not.toHaveBeenCalled();
+  });
+
   it('records cookie rotation and logout so neither an old login nor a removed login returns', async () => {
     const first = fakeSession();
     await prepareWebAssistSession('logout', first.native);
@@ -72,6 +92,28 @@ describe('browser login continuity', () => {
     await prepareWebAssistSession('logout', restarted.native);
     expect(restarted.cookies.set).not.toHaveBeenCalled();
     expect(checkpoint('logout')).toEqual([]);
+  });
+
+  // 2026-11-28 (browser review item 12): Clear browsing data signs the user
+  // out; a restart must not restore the session login it just removed, even
+  // before the store's own removal events arrive.
+  it('forgets the login checkpoint when the user clears cookies, with or without a running session', async () => {
+    const running = fakeSession();
+    await prepareWebAssistSession('clear-running', running.native);
+    running.cookies.emit('changed', {}, login, 'explicit', false);
+    await flushWebAssistSessions();
+    expect(checkpoint('clear-running')).toEqual([login]);
+    await forgetWebAssistSessionCookies('clear-running', running.native);
+    expect(checkpoint('clear-running')).toEqual([]);
+    const restarted = fakeSession();
+    await prepareWebAssistSession('clear-running', restarted.native);
+    expect(restarted.cookies.set).not.toHaveBeenCalled();
+
+    // Never opened this run: the saved checkpoint file itself goes.
+    writeTextAtomicSync(userWebAssistSessionCookiesFile('clear-idle'),
+      encryptLocalSecret(context('clear-idle'), JSON.stringify({ version: 1, cookies: [login] })), 'utf8');
+    await forgetWebAssistSessionCookies('clear-idle', fakeSession().native);
+    expect(fs.existsSync(userWebAssistSessionCookiesFile('clear-idle'))).toBe(false);
   });
 
   it('does not replace newer native credentials with a stale checkpoint and saves the current login', async () => {

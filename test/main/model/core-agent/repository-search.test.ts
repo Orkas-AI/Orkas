@@ -11,10 +11,12 @@ import {
   grepRepository,
   isIgnoredByScopes as isIgnoredByAbsolutePath,
   createDirectoryIgnoreMatcher,
+  readIgnoreScope,
   listRepositoryFiles,
   parseIgnoreRules,
   visitRepositoryFiles,
   createRepositorySearchBudget,
+  createRepositoryRegexMatcher,
 } from '../../../../src/main/model/core-agent/repository-search';
 
 const RG_AVAILABLE = spawnSync('rg', ['--version'], {
@@ -92,6 +94,8 @@ describe.runIf(RG_AVAILABLE)('repository search streaming bounds', () => {
       'utf8.txt': utf8.indexOf('needle') + 1,
       'raw-bytes.txt': rawBytes.toString('utf8').indexOf('needle') + 1,
     });
+    expect(result.hits.find(hit => path.basename(hit.path) === 'utf8.txt')?.snippet).toContain('needle');
+    expect(result.hits.find(hit => path.basename(hit.path) === 'raw-bytes.txt')?.snippet).toBe('\uFFFDneedle');
   });
 
   it('stops repository file listing after one bounded overflow record', async () => {
@@ -109,6 +113,19 @@ describe.runIf(RG_AVAILABLE)('repository search streaming bounds', () => {
 });
 
 describe('repository search interruption', () => {
+  it('terminates the JavaScript matcher with the shared deadline', async () => {
+    const budget = createRepositorySearchBudget(undefined, 50);
+    const matcher = createRepositoryRegexMatcher(/^(a+)+$/, budget.signal);
+    try {
+      await expect(matcher.scan('a'.repeat(32) + '!', 1)).rejects.toThrow('matcher is unavailable');
+      expect(budget.reason()).toBe('time_budget');
+      await expect(matcher.scan('aaa', 1)).rejects.toThrow('matcher is unavailable');
+    } finally {
+      budget.dispose();
+      await matcher.dispose();
+    }
+  });
+
   it.each([
     ['deadline', 'list'], ['cancel', 'list'], ['deadline', 'grep'], ['cancel', 'grep'],
   ])('keeps partial results and terminates the child on %s (%s)', async (mode, operation) => {
@@ -142,7 +159,7 @@ describe('repository search interruption', () => {
       expect(files.map(file => path.basename(file))).toEqual(['kept.txt']);
       if ('hits' in value) {
         expect(value.error).toBeUndefined();
-        expect(value.hits[0]).toMatchObject({ line: 1, column: 1, text: 'needle' });
+        expect(value.hits[0]).toMatchObject({ line: 1, column: 1, snippet: 'needle' });
       }
       expect(value.interrupted).toBe(true);
       expect(child.kill).toHaveBeenCalled();
@@ -286,7 +303,28 @@ describe.runIf(RG_AVAILABLE)('project ignore parity', () => {
         contextLines: 0, maxResults: 200, includeGlobs: [], excludeGlobs: [], includeIgnored });
       expect(content.error).toBeUndefined(); expect(content.capped).toBe(false);
       expect(content.hits.map(hit => path.relative(root, hit.path)).sort()).toEqual(expected);
-      expect(content.hits.every(hit => hit.line === 1 && hit.text === 'needle')).toBe(true);
+      expect(content.hits.every(hit => hit.line === 1 && hit.snippet === 'needle')).toBe(true);
     }
+  });
+});
+
+describe('repository-search › walk ignore files', () => {
+  it('reads .gitignore, .ignore and .rgignore in ripgrep precedence order', () => {
+    // Without ripgrep the walk must hide what rg would hide (2026-12-07).
+    const root = tempRepository();
+    fs.writeFileSync(path.join(root, '.gitignore'), 'git.txt\nre-included.txt\n');
+    fs.writeFileSync(path.join(root, '.ignore'), 'dot.txt\n');
+    fs.writeFileSync(path.join(root, '.rgignore'), 'rg.txt\n!re-included.txt\n');
+    const scope = readIgnoreScope(root);
+    expect(scope).not.toBeNull();
+    const ignored = (name: string) => isIgnoredByAbsolutePath(path.join(root, name), false, [scope!]);
+    expect(['git.txt', 'dot.txt', 'rg.txt'].map(ignored)).toEqual([true, true, true]);
+    // A later file's negation wins, as in ripgrep.
+    expect(ignored('re-included.txt')).toBe(false);
+    expect(ignored('kept.txt')).toBe(false);
+  });
+
+  it('has no scope when a directory has no ignore rules', () => {
+    expect(readIgnoreScope(tempRepository())).toBeNull();
   });
 });

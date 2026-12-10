@@ -131,7 +131,7 @@ function _uiKeepDialogFocus(overlay, preferredFocus) {
   return () => document.removeEventListener('focusin', onFocusIn, true);
 }
 
-function _uiShowDialog({ message, context, showCancel, okLabel, cancelLabel, signal, onConfirm }) {
+function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, cancelLabel, signal, onConfirm }) {
   return new Promise((resolve) => {
     if (signal && signal.aborted) {
       resolve(false);
@@ -139,18 +139,28 @@ function _uiShowDialog({ message, context, showCancel, okLabel, cancelLabel, sig
     }
     const previousFocus = document.activeElement;
     const dialogId = _uiNextDialogId();
+    const titleId = `${dialogId}-title`;
     const messageId = `${dialogId}-message`;
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay ui-dialog-overlay open';
     const msgHtml = escapeHtml(String(message || '')).replace(/\n/g, '<br />');
     const cancelText = escapeHtml(cancelLabel || _dialogLabel('common.cancel', 'Cancel'));
     const okText = escapeHtml(okLabel || _dialogLabel('common.confirm', 'Confirm'));
+    const header = headerTitle ? `
+      <div class="modal-header">
+        <div class="modal-title ui-dialog-title" id="${titleId}">${escapeHtml(headerTitle)}</div>
+        <button class="modal-close-btn" data-act="cancel" type="button" data-action-tooltip
+          aria-label="${escapeHtml(_dialogLabel('common.close', 'Close'))}">${uiIconHtml('x', 'modal-close-icon')}</button>
+      </div>
+    ` : '';
     overlay.innerHTML = `
-      <div class="modal ui-dialog modal-standard" role="${showCancel ? 'dialog' : 'alertdialog'}" aria-modal="true" aria-labelledby="${messageId}">
+      <div class="modal ui-dialog modal-standard" role="${showCancel ? 'dialog' : 'alertdialog'}" aria-modal="true"
+        aria-labelledby="${header ? titleId : messageId}"${header ? ` aria-describedby="${messageId}"` : ''}>
+        ${header}
         ${_uiDialogContextHtml(context)}
         <div class="modal-body ui-dialog-message" id="${messageId}">${msgHtml}</div>
         <div class="modal-actions">
-          ${showCancel ? `<button class="btn" data-act="cancel">${cancelText}</button>` : ''}
+          ${showCancel && !header ? `<button class="btn" data-act="cancel">${cancelText}</button>` : ''}
           <button class="btn btn-primary" data-act="ok">${okText}</button>
         </div>
       </div>
@@ -160,7 +170,8 @@ function _uiShowDialog({ message, context, showCancel, okLabel, cancelLabel, sig
 
     const okBtn = overlay.querySelector('[data-act="ok"]');
     const cancelBtn = overlay.querySelector('[data-act="cancel"]');
-    const releaseFocusGuard = _uiKeepDialogFocus(overlay, okBtn);
+    const initialFocus = header ? cancelBtn : okBtn;
+    const releaseFocusGuard = _uiKeepDialogFocus(overlay, initialFocus);
     let finished = false;
     let busy = false;
     const onKey = (e) => {
@@ -223,7 +234,7 @@ function _uiShowDialog({ message, context, showCancel, okLabel, cancelLabel, sig
     if (cancelBtn) cancelBtn.addEventListener('click', () => { if (!busy) finish(false); });
     document.addEventListener('keydown', onKey, true);
     setTimeout(() => {
-      if (_uiIsTopDialogOverlay(overlay) && document.body.contains(overlay)) okBtn.focus();
+      if (_uiIsTopDialogOverlay(overlay) && document.body.contains(overlay)) initialFocus.focus();
     }, 0);
   });
 }
@@ -233,6 +244,7 @@ function _uiShowDialog({ message, context, showCancel, okLabel, cancelLabel, sig
 // the action wants a more specific verb (e.g. "Open Folder" for the
 // preview-fallback dialog) — avoids forking a near-duplicate confirm
 // helper per CLAUDE.md §"Reuse UI components".
+// A headerTitle is for information dialogs with a header Close action.
 // Optional onConfirm keeps the action loading until it resolves; return false
 // after showing failure feedback to leave the dialog available for retry.
 function uiConfirm(arg) {
@@ -240,6 +252,7 @@ function uiConfirm(arg) {
     return _uiShowDialog({
       message: arg.message,
       context: arg.context,
+      headerTitle: arg.headerTitle,
       showCancel: true,
       okLabel: arg.okLabel,
       cancelLabel: arg.cancelLabel,
@@ -311,26 +324,35 @@ function uiToast(message, opts) {
 // With onConfirm, keep the dialog busy until the action resolves; rejection
 // displays the caller's localized errorMessage and permits an explicit retry.
 // Returns true after confirmation/action success, false on cancel / Esc.
-function uiConfirmDanger({ title, message, dangerLabel, cancelLabel, onConfirm, errorMessage } = {}) {
+function uiConfirmDanger({ title, message, actionKey, messageKey, details = [], dangerLabel, cancelLabel, onConfirm, errorMessage } = {}) {
   return new Promise((resolve) => {
     const previousFocus = document.activeElement;
     const dialogId = _uiNextDialogId();
     const titleId = `${dialogId}-title`;
     const messageId = `${dialogId}-message`;
+    const detailsId = `${dialogId}-details`;
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay ui-dialog-overlay open';
-    const titleHtml = title ? `<div class="modal-title ui-dialog-title" id="${titleId}">${escapeHtml(String(title))}</div>` : '';
-    const msgHtml = escapeHtml(String(message || '')).replace(/\n/g, '<br />');
+    const i18nAttr = key => key ? ` data-i18n="${escapeHtml(key)}"` : '';
+    const heading = actionKey ? t(actionKey) : title;
+    const titleHtml = heading ? `<div class="modal-title ui-dialog-title" id="${titleId}"${i18nAttr(actionKey)}>${escapeHtml(String(heading))}</div>` : '';
+    const detailsHtml = details.map(({ labelKey, value }) => {
+      const name = escapeHtml(value);
+      return `<dt data-i18n="${escapeHtml(labelKey)}">${escapeHtml(t(labelKey))}</dt>
+        <dd class="ui-dialog-target-name" dir="auto" title="${name}">${name}</dd>`;
+    }).join('');
+    const msgHtml = escapeHtml(messageKey ? t(messageKey) : String(message || '')).replace(/\n/g, '<br />');
     const cancelText = escapeHtml(cancelLabel || _dialogLabel('common.cancel', 'Cancel'));
-    const dangerText = escapeHtml(dangerLabel || _dialogLabel('common.confirm', 'Confirm'));
+    const confirmText = () => actionKey ? t(actionKey) : dangerLabel || _dialogLabel('common.confirm', 'Confirm');
     overlay.innerHTML = `
-      <div class="modal ui-dialog ui-dialog-danger modal-standard" role="alertdialog" aria-modal="true" aria-labelledby="${title ? titleId : messageId}"${title ? ` aria-describedby="${messageId}"` : ''}>
+      <div class="modal ui-dialog ui-dialog-danger modal-standard${detailsHtml ? ' ui-dialog-with-target' : ''}" role="alertdialog" aria-modal="true" aria-labelledby="${heading ? titleId : messageId}"${heading ? ` aria-describedby="${detailsHtml ? detailsId + ' ' : ''}${messageId}"` : ''}>
         ${titleHtml}
-        <div class="modal-body ui-dialog-message" id="${messageId}">${msgHtml}</div>
+        ${detailsHtml ? `<dl class="ui-dialog-target" id="${detailsId}">${detailsHtml}</dl>` : ''}
+        <div class="modal-body ui-dialog-message" id="${messageId}"${i18nAttr(messageKey)}>${msgHtml}</div>
         <div class="ui-dialog-error" role="alert" hidden></div>
         <div class="modal-actions">
-          <button class="btn" data-act="cancel">${cancelText}</button>
-          <button class="btn btn-danger" data-act="ok">${dangerText}</button>
+          <button class="btn" data-act="cancel"${i18nAttr(actionKey && !cancelLabel ? 'common.cancel' : '')}>${cancelText}</button>
+          <button class="btn btn-danger" data-act="ok"${i18nAttr(actionKey)}>${escapeHtml(confirmText())}</button>
         </div>
       </div>
     `;
@@ -372,8 +394,8 @@ function uiConfirmDanger({ title, message, dangerLabel, cancelLabel, onConfirm, 
       cancelBtn.disabled = value;
       okBtn.classList.toggle('is-loading', value);
       okBtn.setAttribute('aria-busy', String(value));
-      okBtn.textContent = value ? _dialogLabel('common.processing', 'Processing…')
-        : dangerLabel || _dialogLabel('common.confirm', 'Confirm');
+      if (actionKey) okBtn.dataset.i18n = value ? 'common.processing' : actionKey;
+      okBtn.textContent = value ? _dialogLabel('common.processing', 'Processing…') : confirmText();
       if (value) overlay.focus();
     };
     okBtn.addEventListener('click', async () => {

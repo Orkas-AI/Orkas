@@ -26,6 +26,7 @@ const ConversationInfo = (() => {
   let _attachmentSeq = 0;
   let _appliedAttachmentSeq = 0;
   let _attachmentInventoryConfirmed = false;
+  let _attachmentInventoryIncomplete = false;
   const _locallyDeletedPaths = new Set();
   const _expandedDirectoryPaths = new Set();
   let _loading = false;
@@ -34,15 +35,17 @@ const ConversationInfo = (() => {
   let _error = '';
   let _fileMenuScrollHost = null;
   let _fileMenuAnchor = null;
+  let _attachmentMenuAnchor = null;
+  // The task and tab an open attachment menu belongs to, and whether a repaint
+  // waited for it to close.
+  let _attachmentMenuScope = null;
+  let _renderAfterAttachmentMenu = false;
+  const _emptyFileSnapshot = { root: '', items: [], truncated: false, count: 0, scanSkipped: false, readIncomplete: false };
+  let _confirmedFileSnapshot = null;
   let _snapshot = {
     conversation: null,
     history: [],
-    files: [],
-    filesTruncated: false,
-    filesCount: 0,
-    filesScanSkipped: false,
-    filesConfirmed: false,
-    historyError: '',
+    fileSnapshot: _emptyFileSnapshot,
     attachments: [],
   };
   const _CI_TEXT_EXTS = new Set([
@@ -144,14 +147,6 @@ const ConversationInfo = (() => {
     const p = _normalizePath(parent).replace(/\/+$/, '');
     const t = _normalizePath(target);
     return !!p && (t === p || t.startsWith(p + '/'));
-  }
-
-  function _isLocallyDeletedPath(p) {
-    const target = _normalizePath(p);
-    for (const deleted of _locallyDeletedPaths) {
-      if (_pathIsSameOrInside(deleted, target)) return true;
-    }
-    return false;
   }
 
   function _samePrefix(a, b) {
@@ -301,21 +296,38 @@ const ConversationInfo = (() => {
 
   async function _fetchFileSnapshot(cid) {
     const enc = encodeURIComponent(cid);
-    const filesData = await _fetchJson(`/api/conversations/${enc}/files`).catch((err) => {
-      _infoLog.warn('file list load failed', { cid, error: err && err.message });
-      return null;
-    });
-    // A file-only refresh used to fetch the complete history again just to
-    // preserve the existing snapshot. The original panel load already owns
-    // that history; generated files are authoritative in the workspace scan.
-    // Leave history/conversation untouched in the caller's merge.
-    return {
-      files: Array.isArray(filesData?.items) ? filesData.items : [],
-      filesTruncated: filesData?.truncated === true,
-      filesCount: Number(filesData?.count) || 0,
-      filesScanSkipped: filesData?.scanSkipped === true,
-      filesConfirmed: Array.isArray(filesData?.items),
-    };
+    try {
+      const data = await _fetchJson(`/api/conversations/${enc}/files`);
+      if (!Array.isArray(data.items)) throw new Error('Invalid file list');
+      return {
+        root: typeof data.root === 'string' ? data.root : '',
+        items: data.items,
+        truncated: data.truncated === true,
+        count: Number(data.count) || 0,
+        scanSkipped: data.scanSkipped === true,
+        readIncomplete: data.readIncomplete === true,
+      };
+    } catch (err) {
+      _infoLog.warn('file list load failed', { error: err && err.message });
+      return { ..._emptyFileSnapshot, readIncomplete: true };
+    }
+  }
+
+  function _applyFileSnapshot(next) {
+    if (!next.readIncomplete) {
+      _confirmedFileSnapshot = next;
+      return next;
+    }
+    if (next.root && _confirmedFileSnapshot?.root !== next.root) _confirmedFileSnapshot = null;
+    if (!_confirmedFileSnapshot) return next;
+    // Retain the last complete list for this task and workspace. Merge the
+    // observed rows without accumulating results from successive partial reads.
+    const items = new Map();
+    for (const entry of [..._confirmedFileSnapshot.items, ...next.items]) {
+      if (entry?.artifactId) items.set(`artifact:${entry.artifactId}`, entry);
+      else if (entry?.path) items.set(_normalizePath(entry.path), entry);
+    }
+    return { ...next, items: Array.from(items.values()) };
   }
 
   function _currentConversationTitle() {
@@ -331,7 +343,7 @@ const ConversationInfo = (() => {
   // why an out-of-workspace file arrived with no relative path and got hung off
   // the tree root as a bare basename.
   function _outputEntries() {
-    return Array.isArray(_snapshot.files) ? _snapshot.files : [];
+    return _snapshot.fileSnapshot.items;
   }
 
   /** Ordinary files — the workspace tree plus anything written outside it. */
@@ -340,7 +352,7 @@ const ConversationInfo = (() => {
     for (const item of _outputEntries()) {
       if (!item || item.origin === 'artifact') continue;
       const p = item.path ? String(item.path) : '';
-      if (!p || _isLocallyDeletedPath(p)) continue;
+      if (!p) continue;
       const key = _normalizePath(p);
       if (byPath.has(key)) continue;
       byPath.set(key, {
@@ -437,9 +449,9 @@ const ConversationInfo = (() => {
           <span class="conversation-info-dir-folder-icon conversation-info-dir-folder-closed">${_uiIcon('folder', 'ui-icon conversation-info-dir-svg-icon')}</span>
           <span class="conversation-info-dir-folder-icon conversation-info-dir-folder-open">${_uiIcon('folder-open', 'ui-icon conversation-info-dir-svg-icon')}</span>
           <span class="conversation-info-dir-name">${escapeHtml(name)}</span>
-          ${dirPath ? `<button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
+          ${dirPath ? `<button data-action-tooltip type="button" title="" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
                   data-entry-kind="dir" data-entry-path="${escapeHtml(dirPath)}" data-entry-name="${escapeHtml(name)}"
-                  title="${escapeHtml(moreTitle)}" aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>` : ''}
+                  aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>` : ''}
         </summary>
         ${_renderTreeNode(child, depth + 1)}
       </details>
@@ -452,9 +464,9 @@ const ConversationInfo = (() => {
               data-file-path="${escapeHtml(file.path)}" draggable="true" title="${escapeHtml(file.path)}">
         <span class="conversation-info-file-icon">${_iconForName(file.name)}</span>
         <span class="conversation-info-file-name">${escapeHtml(file.name)}</span>
-        <button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
+        <button data-action-tooltip type="button" title="" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
                 data-entry-kind="${escapeHtml(kind)}" data-entry-path="${escapeHtml(file.path)}" data-entry-name="${escapeHtml(file.name)}"
-                title="${escapeHtml(moreTitle)}" aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>
+                aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>
       </div>
     `;
     }).join('');
@@ -483,9 +495,9 @@ const ConversationInfo = (() => {
               data-file-path="${escapeHtml(file.path)}" draggable="true" title="${escapeHtml(file.path)}">
         <span class="conversation-info-file-icon">${_iconForName(file.name)}</span>
         <span class="conversation-info-file-name">${escapeHtml(file.name)}</span>
-        <button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
+        <button data-action-tooltip type="button" title="" class="ctx-row-menu-btn conversation-info-file-menu-btn" data-file-menu
                 data-entry-kind="${escapeHtml(kind)}" data-entry-path="${escapeHtml(file.path)}" data-entry-name="${escapeHtml(file.name)}"
-                title="${escapeHtml(moreTitle)}" aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>
+                aria-label="${escapeHtml(moreTitle)}" aria-haspopup="menu" aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>
       </div>
     `;
     }).join('');
@@ -505,12 +517,15 @@ const ConversationInfo = (() => {
   }
 
   function _renderFiles() {
+    const snapshot = _snapshot.fileSnapshot;
     const allFiles = _collectVisibleFiles();
     const artifacts = _collectVisibleArtifacts();
     const files = allFiles.filter((file) => file.origin !== 'outside');
     const outside = allFiles.filter((file) => file.origin === 'outside');
+    const notice = snapshot.readIncomplete ? _renderIncompleteInventory('files') : '';
     if (!allFiles.length && !artifacts.length) {
-      if (_snapshot.filesScanSkipped) {
+      if (notice) return notice;
+      if (snapshot.scanSkipped) {
         return `<div class="conversation-info-empty">${escapeHtml(_label(
           'conversation_info.files_scan_skipped',
           'File listing is paused for this privacy-protected workspace. Files created or attached in chat still appear.'
@@ -519,8 +534,8 @@ const ConversationInfo = (() => {
       return `<div class="conversation-info-empty">${escapeHtml(_label('conversation_info.empty_files', 'No files yet'))}</div>`;
     }
     const tree = _buildFileTree(files);
-    const trunc = _snapshot.filesTruncated
-      ? `<div class="conversation-info-empty is-small">${escapeHtml(_label('conversation_info.files_truncated', 'Showing first {count} files', { count: _snapshot.filesCount || allFiles.length }))}</div>`
+    const trunc = snapshot.truncated && !snapshot.readIncomplete
+      ? `<div class="conversation-info-empty is-small">${escapeHtml(_label('conversation_info.files_truncated', 'Showing first {count} files', { count: snapshot.count || allFiles.length }))}</div>`
       : '';
     const treeHtml = files.length
       ? `<div class="conversation-info-tree">${_renderTreeNode(tree, 0)}</div>`
@@ -535,7 +550,7 @@ const ConversationInfo = (() => {
       'Interactive apps',
       artifacts.length ? `<div class="conversation-info-tree">${_renderArtifactRows(artifacts)}</div>` : '',
     );
-    return `<div class="ci-files">${trunc}${treeHtml}${outsideHtml}${artifactHtml}</div>`;
+    return `<div class="ci-files">${notice}${trunc}${treeHtml}${outsideHtml}${artifactHtml}</div>`;
   }
 
   function _collectConversationAttachments() {
@@ -581,9 +596,18 @@ const ConversationInfo = (() => {
     return { cls: 'is-doc', label: 'FILE' };
   }
 
+  function _attachmentMenuButton() {
+    const label = _label('common.more', 'More');
+    return `<button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn ci-attachment-menu-btn"
+      data-action-tooltip data-ci-attachment-menu aria-label="${escapeHtml(label)}" aria-haspopup="menu"
+      aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>`;
+  }
+
   function _renderAttachments() {
     const items = _collectConversationAttachments();
+    const notice = _attachmentInventoryIncomplete ? _renderIncompleteInventory('attachments') : '';
     if (!items.length) {
+      if (notice) return notice;
       return `<div class="conversation-info-empty">${escapeHtml(_label('conversation_info.empty_attachments', 'No attachments'))}</div>`;
     }
     const rows = items.map((item) => {
@@ -594,16 +618,26 @@ const ConversationInfo = (() => {
       const meta = [size, time].filter(Boolean).join(' · ');
       const thumb = _ciThumbForKind(item.kind, label);
       return `
-        <button type="button" class="ci-attach-row" data-attachment-name="${escapeHtml(name)}" title="${escapeHtml(label)}">
-          <span class="ci-attach-row-thumb ${thumb.cls}">${escapeHtml(thumb.label)}</span>
-          <div class="ci-attach-row-main">
-            <span class="ci-attach-row-name">${escapeHtml(label)}</span>
-            ${meta ? `<span class="ci-attach-row-meta">${escapeHtml(meta)}</span>` : ''}
-          </div>
-        </button>
+        <div class="ci-attach-row">
+          <button type="button" class="ci-attach-row-open" data-attachment-name="${escapeHtml(name)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">
+            <span class="ci-attach-row-thumb ${thumb.cls}">${escapeHtml(thumb.label)}</span>
+            <span class="ci-attach-row-main">
+              <span class="ci-attach-row-name">${escapeHtml(label)}</span>
+              ${meta ? `<span class="ci-attach-row-meta">${escapeHtml(meta)}</span>` : ''}
+            </span>
+          </button>
+          ${_attachmentMenuButton()}
+        </div>
       `;
     }).join('');
-    return `<div class="ci-attach"><div class="ci-attach-list">${rows}</div></div>`;
+    return `<div class="ci-attach">${notice}<div class="ci-attach-list">${rows}</div></div>`;
+  }
+
+  function _renderIncompleteInventory(tab) {
+    return `<div class="conversation-info-empty is-small is-error ci-file-load-status">
+      <span role="status">${escapeHtml(_label('conversation_info.files_load_incomplete', 'Could not load the full file list.'))}</span>
+      <button class="btn btn-sm" type="button" data-ci-retry-${tab}${_loading ? ' disabled' : ''}>${escapeHtml(_label('common.refresh', 'Refresh'))}</button>
+    </div>`;
   }
 
   // Tab count chips — filled from the same _snapshot as the body renderers.
@@ -623,6 +657,16 @@ const ConversationInfo = (() => {
 
   function _renderBody() {
     _closeFileMenu();
+    if (_attachmentMenuAnchor) {
+      // A background refresh would replace the anchor and close the menu in the
+      // user's hand. Repaint the same task and tab once the menu closes instead.
+      if (_attachmentMenuAnchor.isConnected && _attachmentMenuScope
+          && _attachmentMenuScope.cid === _cid && _attachmentMenuScope.tab === _activeTab) {
+        _renderAfterAttachmentMenu = true;
+        return;
+      }
+      closeContextMenu();
+    }
     const body = document.getElementById('conversation-info-body');
     if (!body) return;
     body.hidden = _activeTab === 'browser';
@@ -639,16 +683,15 @@ const ConversationInfo = (() => {
       _refreshTabCounts();
       return;
     }
-    const showConfirmedAttachments = _activeTab === 'attachments' && _attachmentInventoryConfirmed;
-    if (_loading && !showConfirmedAttachments) {
+    const showAttachmentInventory = _activeTab === 'attachments' && (_attachmentInventoryConfirmed || _attachmentInventoryIncomplete);
+    const showFileSnapshot = _activeTab === 'files' && _snapshot.fileSnapshot !== _emptyFileSnapshot;
+    if (_loading && !showAttachmentInventory && !showFileSnapshot) {
       body.innerHTML = `<div class="conversation-info-empty">${escapeHtml(_label('common.loading', 'Loading…'))}</div>`;
       _refreshTabCounts();
       return;
     }
-    const showConfirmedFiles = _activeTab === 'files' && _snapshot.filesConfirmed;
-    const error = _error || (showConfirmedFiles ? '' : _snapshot.historyError);
-    if (error && !showConfirmedAttachments) {
-      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(_label('conversation_info.load_failed', 'Could not load conversation info', { reason: error }))}</div>`;
+    if (_error && !showAttachmentInventory && !showFileSnapshot) {
+      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(_label('conversation_info.load_failed', 'Could not load conversation info', { reason: _error }))}</div>`;
       _refreshTabCounts();
       return;
     }
@@ -661,7 +704,9 @@ const ConversationInfo = (() => {
     _refreshTabCounts();
   }
 
-  function _syncChrome() {
+  // `reason` tells the browser module why its panel may appear: a user action
+  // or restoring a task's saved panel. Other refreshes do not change it.
+  function _syncChrome(reason) {
     const panel = document.getElementById('conversation-info-panel');
     const toggle = document.getElementById('conversation-info-toggle');
     if (panel) panel.hidden = !_open;
@@ -675,7 +720,7 @@ const ConversationInfo = (() => {
     });
     const body = document.getElementById('conversation-info-body');
     if (body) body.hidden = _activeTab === 'browser';
-    window.WebAssist?.setPanelState(_open, _activeTab, _cid || '');
+    window.WebAssist?.setPanelState(_open, _activeTab, _cid || '', reason);
   }
 
   function _beginLoading(source, seq) {
@@ -706,7 +751,7 @@ const ConversationInfo = (() => {
     if (next) window.VideoCanvas?.close();
     else _panelResize?.finish();
     _open = !!next;
-    _syncChrome();
+    _syncChrome('user');
     if (_open && _activeTab !== 'browser') refresh(_cid);
   }
 
@@ -731,10 +776,9 @@ const ConversationInfo = (() => {
       _snapshot = {
         ..._snapshot,
         ...context,
-        ...(fileSeq === _fileSeq ? fileSnapshot : {}),
-        historyError,
+        fileSnapshot: fileSeq === _fileSeq ? _applyFileSnapshot(fileSnapshot) : _snapshot.fileSnapshot,
       };
-      if (fileSeq === _fileSeq) _error = '';
+      _error = historyError;
     } catch (err) {
       if (seq !== _seq || target !== _cid) return;
       _error = (err && err.message) || String(err);
@@ -758,16 +802,23 @@ const ConversationInfo = (() => {
     const seq = ++_attachmentSeq;
     try {
       const data = await _fetchJson(`/api/conversations/${encodeURIComponent(target)}/attachments?scope=all`);
-      if (!Array.isArray(data.items)) throw new Error('Invalid attachment inventory');
-      // Only a successful read supersedes confirmed inventory in this task.
+      if (data.readIncomplete || !Array.isArray(data.items)) throw new Error('Attachment list is incomplete');
+      // Either entry may supply inventory. Only a successful read supersedes it.
       if (seq <= _appliedAttachmentSeq || target !== _cid) return;
       _appliedAttachmentSeq = seq;
       _attachmentInventoryConfirmed = true;
-      _snapshot = { ..._snapshot, attachments: data.items };
+      if (seq === _attachmentSeq) _attachmentInventoryIncomplete = false;
+      _snapshot = {
+        ..._snapshot,
+        attachments: data.items,
+      };
       if (_activeTab === 'attachments') _renderBody();
       else _refreshTabCounts();
     } catch (err) {
       _infoLog.warn('attachment refresh failed', { cid: target, error: err && err.message });
+      if (seq !== _attachmentSeq || target !== _cid) return;
+      _attachmentInventoryIncomplete = true;
+      if (_activeTab === 'attachments') _renderBody();
     }
   }
 
@@ -787,16 +838,7 @@ const ConversationInfo = (() => {
     try {
       const partial = await _loadFileSnapshot(target);
       if (!partial || seq !== _fileSeq || target !== _cid) return;
-      _snapshot = { ..._snapshot, ...partial };
-      _error = '';
-      if (_activeTab === 'files') _renderBody();
-    } catch (err) {
-      if (seq !== _fileSeq || target !== _cid) return;
-      _infoLog.warn('file refresh failed', { cid: target, error: err && err.message });
-      if (!silent) {
-        _error = (err && err.message) || String(err);
-        if (_activeTab === 'files') _renderBody();
-      }
+      _snapshot = { ..._snapshot, fileSnapshot: _applyFileSnapshot(partial) };
     } finally {
       if (seq === _fileSeq && target === _cid) {
         _clearLoading('files', seq, { clearAnyForSource: silent });
@@ -814,17 +856,16 @@ const ConversationInfo = (() => {
     _activeTab = saved?.tab || 'files';
     if (_open) window.VideoCanvas?.close();
     _expandedDirectoryPaths.clear();
-    _snapshot = {
-      conversation: null, history: [], files: [], filesTruncated: false, filesCount: 0,
-      filesScanSkipped: false, filesConfirmed: false, historyError: '', attachments: [],
-    };
+    _snapshot = { conversation: null, history: [], fileSnapshot: _emptyFileSnapshot, attachments: [] };
+    _confirmedFileSnapshot = null;
     _error = '';
     _resetLoading();
     _seq++;
     _fileSeq++;
     _appliedAttachmentSeq = ++_attachmentSeq;
     _attachmentInventoryConfirmed = false;
-    _syncChrome();
+    _attachmentInventoryIncomplete = false;
+    _syncChrome('resume');
     _renderBody();
     if (_open && _cid) refresh(_cid);
   }
@@ -1172,32 +1213,48 @@ const ConversationInfo = (() => {
       ? _label('conversation_info.dir_delete_confirm_msg', 'Delete folder "{name}" and everything inside it?', { name })
       : _label('conversation_info.file_delete_confirm_msg', 'Delete "{name}"?', { name });
     const dangerLabel = _label('common.delete', 'Delete');
-    const ok = typeof uiConfirmDanger === 'function'
-      ? await uiConfirmDanger({ title: confirmTitle, message: confirmMessage, dangerLabel })
-      : await uiConfirm(confirmMessage);
-    if (!ok) return;
-
+    const payload = _fileActionPayload(absPath, options.cid);
+    const showConflict = () => uiAlert(_label('conversation_info.delete_conflict', 'The file or folder changed or is no longer available. Check it before trying to delete it again.'));
+    const showFailure = () => uiAlert(_label('contexts.delete_failed', 'Could not delete. Try again.'));
     try {
-      const res = await window.orkas.invoke('workspace.deletePath', _fileActionPayload(absPath, options.cid));
+      const prepared = await window.orkas.invoke('workspace.prepareDeletePath', payload);
+      if (!prepared?.ok) {
+        if (prepared?.error === 'not_found') await showConflict();
+        else await showFailure();
+        return;
+      }
+      if (prepared.kind !== (isDir ? 'dir' : 'file')) {
+        await showConflict();
+        return;
+      }
+      const ok = typeof uiConfirmDanger === 'function'
+        ? await uiConfirmDanger({ title: confirmTitle, message: confirmMessage, dangerLabel })
+        : await uiConfirm(confirmMessage);
+      if (!ok) return;
+
+      const res = await window.orkas.invoke('workspace.deletePath', { ...payload, deleteRevision: prepared.deleteRevision });
       if (!res || !res.ok) {
-        await uiAlert(_label(isDir ? 'conversation_info.dir_delete_failed' : 'conversation_info.file_delete_failed', 'Could not delete: {reason}', {
-          reason: (res && res.error) || 'failed',
-        }));
+        if (res?.error === 'file_delete_conflict') await showConflict();
+        else await showFailure();
         return;
       }
       const deletedPath = _normalizePath(res.path || absPath);
-      _locallyDeletedPaths.add(deletedPath);
+      // Discard scans started before deletion and remove the old entry from
+      // the confirmed fallback. A later scan can then see a recreated file.
+      ++_fileSeq;
+      const withoutDeleted = snapshot => ({
+        ...snapshot, items: snapshot.items.filter(item => !_pathIsSameOrInside(deletedPath, item?.path)),
+      });
+      if (_confirmedFileSnapshot) _confirmedFileSnapshot = withoutDeleted(_confirmedFileSnapshot);
       _snapshot = {
         ..._snapshot,
-        files: (_snapshot.files || []).filter((item) => !_pathIsSameOrInside(deletedPath, item && item.path)),
+        fileSnapshot: withoutDeleted(_snapshot.fileSnapshot),
       };
       _renderBody();
       if (_cid) refresh(_cid, { silent: true });
       if (typeof options.onDeleted === 'function') options.onDeleted(deletedPath);
-    } catch (err) {
-      await uiAlert(_label(isDir ? 'conversation_info.dir_delete_failed' : 'conversation_info.file_delete_failed', 'Could not delete: {reason}', {
-        reason: String(err && err.message || err),
-      }));
+    } catch {
+      await showFailure();
     }
   }
 
@@ -1210,29 +1267,61 @@ const ConversationInfo = (() => {
     if (action === 'delete') return _deleteEntry(absPath, displayName, kind, options);
   }
 
-  async function _openAttachment(name) {
-    if (!_cid || !name || typeof openChatFileViewer !== 'function') return;
+  async function _openAttachment(name, cid = _cid, reveal = false) {
+    if (!cid || !name || (!reveal && typeof openChatFileViewer !== 'function')) return;
     try {
-      const res = await window.orkas.invoke('attachments.absPath', { cid: _cid, name });
+      const res = await window.orkas.invoke('attachments.absPath', { cid, name });
       if (!res || !res.ok || !res.path) {
-        _infoLog.warn('attachment preview resolve failed', { cid: _cid, name, error: res && res.error });
+        _infoLog.warn('attachment preview resolve failed');
         const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
         if (typeof uiToast === 'function') uiToast(message, { variant: 'warning' });
         else if (typeof uiAlert === 'function') await uiAlert(message);
         return;
       }
-      openChatFileViewer(res.path, name, { cid: _cid });
-    } catch (err) {
-      _infoLog.warn('attachment preview threw', { cid: _cid, name, error: String(err && err.message || err) });
+      if (reveal) return _revealEntry(res.path, cid);
+      openChatFileViewer(res.path, name, { cid });
+    } catch (_) {
+      _infoLog.warn('attachment preview threw');
       const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
       if (typeof uiToast === 'function') uiToast(message, { variant: 'warning' });
       else if (typeof uiAlert === 'function') await uiAlert(message);
     }
   }
 
+  function _openAttachmentMenu(anchor, cid) {
+    const row = anchor.parentElement;
+    const file = row.querySelector('[data-attachment-name]');
+    if (!file || file.disabled) return;
+    const open = reveal => _openAttachment(file.dataset.attachmentName, cid, reveal);
+    const rect = anchor.getBoundingClientRect();
+    anchor.focus();
+    showContextMenu({ clientX: rect.right, clientY: rect.bottom + 4 }, [
+      { label: _label('project.files.open', 'Open'), onClick: () => open(false) },
+      { label: _label('conversation_info.file_reveal_action', 'Open folder'), onClick: () => open(true) },
+    ], { scrollAnchor: anchor, onClose: () => {
+      anchor.setAttribute('aria-expanded', 'false');
+      _attachmentMenuAnchor = null;
+      _attachmentMenuScope = null;
+      if (_renderAfterAttachmentMenu) {
+        _renderAfterAttachmentMenu = false;
+        // After a chosen action has read its row, not before.
+        queueMicrotask(() => _renderBody());
+      }
+    } });
+    _attachmentMenuAnchor = anchor;
+    _attachmentMenuScope = { cid, tab: _activeTab };
+    anchor.setAttribute('aria-expanded', 'true');
+  }
+
+  // The Browser tab keeps its own, wider width: a page laid out for a desktop
+  // is unreadable at the shared 30% default. Other tabs keep the shared width.
+  const _BROWSER_WIDTH_KEY = 'orkas.conversationInfo.browserWidth';
   function _bindPanelResize() {
     _panelResize = window.TaskSidePanel?.bind('conversation-info-panel', 'conversation-info-resize',
-      (resizing) => window.WebAssist?.setResizing(resizing));
+      (resizing) => window.WebAssist?.setResizing(resizing), {
+        storageKey: () => (_activeTab === 'browser' ? _BROWSER_WIDTH_KEY : ''),
+        defaultWidth: (available, key) => (key === _BROWSER_WIDTH_KEY ? available * 0.5 : window.innerWidth * 0.3),
+      });
   }
 
   function _bindDom() {
@@ -1254,14 +1343,33 @@ const ConversationInfo = (() => {
       tab.addEventListener('click', () => {
         const wasBrowser = _activeTab === 'browser';
         _activeTab = tab.dataset.infoTab || 'files';
-        _syncChrome();
+        _syncChrome('user');
         _renderBody();
-        if (wasBrowser && _activeTab === 'attachments') return refreshAttachments(_cid);
+        if (!wasBrowser || !_open || _activeTab === 'browser') return;
+        if (!_snapshot.conversation && !_loading) return refresh(_cid);
+        if (_activeTab === 'attachments') return refreshAttachments(_cid);
       });
     });
     if (body && body.dataset.bound !== '1') {
       body.dataset.bound = '1';
       body.addEventListener('click', (ev) => {
+        const attachmentMenu = ev.target.closest('[data-ci-attachment-menu]');
+        if (attachmentMenu && _cid) {
+          ev.stopPropagation();
+          _openAttachmentMenu(attachmentMenu, _cid);
+          return;
+        }
+        if (ev.target.closest('[data-ci-retry-files]')) {
+          void refreshFiles(_cid);
+          return;
+        }
+        const retryAttachments = ev.target.closest('[data-ci-retry-attachments]');
+        if (retryAttachments) {
+          if (retryAttachments.disabled) return;
+          retryAttachments.disabled = true;
+          void refreshAttachments(_cid).finally(() => { retryAttachments.disabled = false; });
+          return;
+        }
         const ciAttach = ev.target.closest('.ci-attach-row[data-attachment-name]');
         if (ciAttach) {
           ev.preventDefault();

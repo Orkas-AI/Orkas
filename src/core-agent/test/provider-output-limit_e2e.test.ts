@@ -8,10 +8,12 @@ import { createConfig } from '../src/config/loader.js';
 import { createPiProvider } from '../src/providers/pi-provider.js';
 import { ProviderRegistry } from '../src/providers/registry.js';
 import type { AgentRunEvent } from '../src/agent/types.js';
+import { expectTestLog } from '../../../test/helpers/test-log-analysis';
 
 type Api = 'openai-completions' | 'openai-responses';
 type Reply = {
   kind: 'bad' | 'unfinished' | 'tool' | 'text';
+  finishReason?: 'stop';
   length?: boolean;
   text?: string;
   file?: string;
@@ -44,7 +46,7 @@ function wireReply(api: Api, reply: Reply, round: number): Response {
     frames = [{ id: 'fixture', model: 'fixture', choices: [{ index: 0,
       delta: { role: 'assistant', content: text, ...(calls.length ? { tool_calls: calls.map((call, index) => ({
         index, id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments },
-      })) } : {}) }, finish_reason: truncated ? 'length' : calls.length ? 'tool_calls' : 'stop',
+      })) } : {}) }, finish_reason: reply.finishReason ?? (truncated ? 'length' : calls.length ? 'tool_calls' : 'stop'),
     }], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } }];
   } else {
     const message = { type: 'message', id: `msg_${round}`, role: 'assistant', status: 'completed',
@@ -71,7 +73,7 @@ function wireReply(api: Api, reply: Reply, round: number): Response {
   { headers: { 'content-type': 'text/event-stream' } });
 }
 
-function setup(api: Api, replies: Reply[]) {
+function setup(api: Api, replies: Reply[], maxRetries = 0) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-output-limit-'));
   roots.push(root);
   const bodies: any[] = [];
@@ -93,7 +95,7 @@ function setup(api: Api, replies: Reply[]) {
   const session = new PersistentSession({ sessionFile: file });
   const writes: unknown[] = [];
   const runner = new AgentRunner({ providers: registry, session,
-    config: createConfig({ agent: { defaultProvider: 'custom', defaultModel: 'fixture', maxRetries: 0 } }),
+    config: createConfig({ agent: { defaultProvider: 'custom', defaultModel: 'fixture', maxRetries } }),
     tools: [{ name: 'write_file', description: 'Write a report', inputSchema: {
       type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'],
     }, async execute(input) {
@@ -105,6 +107,48 @@ function setup(api: Api, replies: Reply[]) {
   });
   return { root, file, session, runner, provider, bodies, writes };
 }
+
+describe('real SDK response with a conflicting stop and tool call', () => {
+  it.each(['complete', 'stream'] as const)('rejects the conflicting response in %s', async method => {
+    const { provider, bodies } = setup('openai-completions', [{ kind: 'tool', finishReason: 'stop', text: 'Partial report.' }]);
+    const failures: unknown[] = [];
+    const params = { model: 'fixture', messages: [], onRequestFailure: (failure: unknown) => failures.push(failure) };
+    const streamedText: string[] = [];
+    const read = async () => {
+      if (method === 'complete') return provider.complete(params);
+      for await (const event of provider.stream(params)) {
+        if (event.type === 'text_delta') streamedText.push(event.text);
+        expect(event.type).not.toBe('message_end');
+      }
+    };
+    await expect(read()).rejects.toMatchObject({ code: 'PROVIDER_TOOL_STOP_CONFLICT' });
+    expect(failures).toMatchObject([{ phase: 'after_response', code: 'PROVIDER_TOOL_STOP_CONFLICT', httpStatus: 200 }]);
+    expect(bodies).toHaveLength(1);
+    if (method === 'stream') expect(streamedText.join('')).toBe('Partial report.');
+  });
+
+  it('retains earlier work and reports failure without replaying the conflicting round', async () => {
+    expectTestLog({ level: 'warn', source: 'console', message: /^\[pi-provider\] provider stream failed \{/ });
+    const { root, runner, session, bodies, writes } = setup('openai-completions', [
+      { kind: 'tool', file: 'first.txt', text: '' },
+      { kind: 'tool', finishReason: 'stop', text: 'The first report is ready.' },
+    ], 2);
+    const events: AgentRunEvent[] = [];
+    for await (const event of runner.runStream({ message: 'Save the first and second reports.' })) events.push(event);
+
+    expect(events.filter(event => event.type === 'done')).toMatchObject([
+      { result: { meta: { error: { kind: 'provider_error', code: 'PROVIDER_TOOL_STOP_CONFLICT' } } } },
+    ]);
+    expect(events.filter(event => event.type === 'text_delta').map(event => event.text).join(''))
+      .toContain('The first report is ready.');
+    expect(events.some(event => event.type === 'retry')).toBe(false);
+    expect(bodies).toHaveLength(2);
+    expect(writes).toEqual([{ path: 'first.txt', content: 'verified\n' }]);
+    expect(fs.readFileSync(path.join(root, 'first.txt'), 'utf8')).toBe('verified\n');
+    expect(fs.existsSync(path.join(root, 'report.txt'))).toBe(false);
+    expect(JSON.stringify(session.getMessages())).not.toContain('report.txt');
+  });
+});
 
 describe('real SDK output-limit recovery', () => {
   it.each(APIS.flatMap(api => (['complete', 'stream'] as const).map(method => [api, method] as const)))

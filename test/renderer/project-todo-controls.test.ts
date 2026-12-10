@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
 import ts from 'typescript';
+import { LOCALES } from '../../src/main/i18n';
 
 const rendererDir = path.join(__dirname, '../../src/renderer');
 const conversation = ts.createSourceFile('conversation.js', fs.readFileSync(path.join(rendererDir, 'modules/conversation.js'), 'utf8'),
@@ -53,6 +55,40 @@ function todoPickerHarness() {
     },
   };
 }
+
+describe('project to-do controls', () => {
+  it.each([
+    ['literal tags', 'Keep <v2> & <literal>', 'Keep &lt;v2> & &lt;literal>'],
+    ['literal dotted filenames', 'Keep <report.csv> and <release.v2.json> alongside [Report](<report.csv>)',
+      'Keep &lt;report.csv> and &lt;release.v2.json> alongside [Report](<report.csv>)'],
+    ['unsafe markup', '<script>run()</script><img onerror="run()">', '&lt;script>run()&lt;/script>&lt;img onerror="run()">'],
+    ['inline and fenced code', '`<literal>`\n```html\n<img>\n```', '`<literal>`\n```html\n<img>\n```'],
+    ['Markdown links and autolinks', '[Report](<report.md>) <https://example.com> <user@example.com>', '[Report](<report.md>) <https://example.com> <user@example.com>'],
+  ])('preserves %s at the safe to-do Markdown boundary', (_name, input, expected) => {
+    const context = vm.createContext({
+      createLogger: () => ({ warn() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {} }, renderMarkdown: (text: string) => text,
+    });
+    vm.runInContext(source, context);
+    expect(context._todoMarkdown(input)).toBe(expected);
+  });
+
+  it.each([
+    ['private', {}, {}, true],
+    ['completed', { status: 'done' }, {}, false],
+    ['pending deletion', { pending_delete: true }, {}, false],
+  ])('keeps direct processing and the overflow menu aligned for %s work', (_name, task, project, allowed) => {
+    const context = vm.createContext({
+      currentUserId: 'me', createLogger: () => ({ warn() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {} }, t: String,
+    });
+    vm.runInContext(source, context);
+    expect(context._todoCanRun({ id: 't_one', status: 'todo', ...task as object }, { project, agents: [] })).toBe(allowed);
+  });
+
+});
 
 describe('project to-do asynchronous ownership and recovery', () => {
   function harness(elements: Record<string, any> = {}, invoke = vi.fn(async () => ({ ok: true }))) {
@@ -154,7 +190,7 @@ describe('project to-do asynchronous ownership and recovery', () => {
 });
 
 describe('project to-do controls', () => {
-  it.each(['upcoming', 'overdue'])('shows a to-do\'s due day in the meta row and marks an %s one only while the task is open', (kind) => {
+  it.each(['upcoming', 'overdue'])('shows a to-do\'s due day above its content and marks an %s one only while the task is open', (kind) => {
     const element = (tag: string): any => {
       const node: any = { tag, children: [], dataset: {}, className: '', attributes: {},
         appendChild(child: any) { this.children.push(child); return child; },
@@ -183,9 +219,9 @@ describe('project to-do controls', () => {
     const now = new Date();
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (kind === 'overdue' ? -3 : 3));
     const due_at = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`;
-    const scope = { pid: 'p_one', global: false, tasks: [], project: {}, agents: [], members: [] };
-    const metaOf = (card: any) => card.children.find((child: any) => child.className === 'todo-card-meta')?.children || [];
-    const dueOf = (card: any) => metaOf(card).find((child: any) => String(child.className).startsWith('project-todo-due'));
+    const scope = { pid: 'p_one', global: false, tasks: [], project: {}, agents: [] };
+    const cardTop = (card: any) => card.children.find((child: any) => child.className === 'todo-card-top')?.children || [];
+    const dueOf = (card: any) => cardTop(card).find((child: any) => String(child.className).startsWith('project-todo-due'));
 
     const open = dueOf(context._renderTodoCard({ id: 't_1', content: 'Send it', status: 'todo', due_at }, scope));
     expect(open.textContent).toMatch(new RegExp(`^project\\.todo\\.${kind === 'overdue' ? 'due_overdue' : 'due_on'}:.+`));
@@ -195,6 +231,78 @@ describe('project to-do controls', () => {
     const done = dueOf(context._renderTodoCard({ id: 't_2', content: 'Done', status: 'done', due_at }, scope));
     expect(String(done.className).includes('is-overdue')).toBe(false);
     expect(dueOf(context._renderTodoCard({ id: 't_3', content: 'Plain', status: 'todo' }, scope))).toBeUndefined();
+  });
+
+  // Requester decision 2026-11-30: dependencies are set in conversation and
+  // shown on the card; Process now stays greyed out until they are done.
+  it('names the open to-dos a card waits for, and drops done, missing and finished cases', () => {
+    const element = (tag: string): any => {
+      const node: any = { tag, children: [], dataset: {}, className: '', attributes: {},
+        appendChild(child: any) { this.children.push(child); return child; },
+        setAttribute(key: string, value: string) { this.attributes[key] = value; },
+        querySelector() { return this.children.find((child: any) => child.className === 'project-todo-title'); },
+      };
+      node.classList = { add(value: string) { node.className += ` ${value}`; }, toggle() {} };
+      return node;
+    };
+    const context = vm.createContext({
+      currentUserId: 'me', createLogger: () => ({ warn() {} }),
+      document: { readyState: 'loading', addEventListener() {}, createElement: element },
+      window: { addEventListener() {}, orkas: { invoke: vi.fn() } },
+      t: (key: string, vars?: Record<string, unknown>) => `${key}${vars?.items !== undefined ? `:${vars.items}` : ''}`,
+      escapeHtml: (value: unknown) => String(value),
+    });
+    vm.runInContext(source, context);
+    const tasks = [
+      { id: 't_aaaaaaaaaaaa', content: 'Run the lighting-plan tests for every floor\nwith the new legend', status: 'progress' },
+      { id: 't_bbbbbbbbbbbb', content: 'Approve the stage', status: 'review' },
+      { id: 't_cccccccccccc', content: 'Fix the legend', status: 'todo' },
+      { id: 't_dddddddddddd', content: 'Collect drawings', status: 'done' },
+    ];
+    const scope = { pid: 'p_one', global: false, tasks, project: {}, agents: [] };
+    const waitOf = (card: any) => (card.children.find((child: any) => child.className === 'todo-card-meta')?.children || [])
+      .find((child: any) => child.className === 'project-todo-waiting');
+    const card = (depends_on: string[], status = 'todo') => context._renderTodoCard(
+      { id: 't_eeeeeeeeeeee', content: 'Start the next stage', status, depends_on }, scope);
+
+    const waiting = waitOf(card(['t_aaaaaaaaaaaa', 't_dddddddddddd', 't_000000000000']));
+    expect(waiting.textContent).toBe('project.todo.waiting_on:Run the lighting-plan te…');
+    const three = waitOf(card(['t_aaaaaaaaaaaa', 't_bbbbbbbbbbbb', 't_cccccccccccc']));
+    expect(three.textContent).toBe('project.todo.waiting_on:Run the lighting-plan te… · Approve the stage +1');
+    expect(three.title).toBe('project.todo.waiting_on:Run the lighting-plan te… · Approve the stage · Fix the legend');
+    expect(waitOf(card(['t_dddddddddddd', 't_000000000000']))).toBeUndefined();
+    expect(waitOf(card(['t_aaaaaaaaaaaa'], 'done'))).toBeUndefined();
+  });
+
+  it('greys out Process now while dependencies are open and reports a refusal from the main process', async () => {
+    const invoke = vi.fn(async () => ({ ok: false, error: 'dependencies_open' }));
+    const alerts: string[] = [];
+    let items: any[] = [];
+    const first = { id: 't_aaaaaaaaaaaa', content: 'Run the stage tests', status: 'progress' };
+    const next = { id: 't_bbbbbbbbbbbb', content: 'Approve the stage', status: 'todo', depends_on: [first.id] };
+    const scope = { pid: 'p_one', project: {}, tasks: [first, next], agents: [] };
+    const context = vm.createContext({ currentUserId: 'me',
+      createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {}, orkas: { invoke } },
+      showContextMenu(_event: any, nextItems: any[]) { items = nextItems; },
+      uiAlert: (message: string) => { alerts.push(message); },
+      t: (key: string) => key, setTimeout, clearTimeout,
+    });
+    vm.runInContext(composerAccessorSource, context); vm.runInContext(source, context);
+    context._openTodoRowMenu({}, next.id, scope);
+    expect(items.find(item => item.label === 'project.todo.run')?.disabled).toBe(true);
+    await context._runTodoTask(next.id, scope);
+    expect(invoke).not.toHaveBeenCalled();
+
+    // Another device finished the dependency locally but this list still shows it
+    // open, or the reverse: the main process refusal is explained, not a generic failure.
+    const finished = { ...scope, tasks: [{ ...first, status: 'done' }, next] };
+    context._openTodoRowMenu({}, next.id, finished);
+    expect(items.find(item => item.label === 'project.todo.run')?.disabled).toBe(false);
+    await context._runTodoTask(next.id, finished);
+    expect(invoke).toHaveBeenCalledWith('projects.tasks.run', { projectId: 'p_one', taskId: next.id });
+    expect(alerts).toEqual(['project.todo.run_waiting']);
   });
 
   it.each(['global', 'private'])('requires confirmation before deleting a %s to-do and preserves cancellation and account isolation', async (kind) => {
@@ -315,15 +423,18 @@ describe('project to-do controls', () => {
     });
     vm.runInContext(source, context);
     context._openProjectTodoEditor = editor;
+    const reading = vi.fn();
+    context._openTodoDetail = reading;
     const task = Object.freeze({ id: 'same_id', content: 'Title\n<literal> & Full content',
       status: 'todo', assignee_uid: 'other' });
     const scope = { pid: kind === 'global' ? '' : 'p_one', global: kind === 'global', tasks: [task],
-      project: {}, agents: [], members: [] };
+      project: {}, agents: [] };
     const row = context._renderTodoCard(task, scope);
     const title = row.querySelector('.project-todo-title');
-    expect(title.attributes['aria-expanded']).toBe('false');
-    expect(title.textContent).toBe(task.content);
-    context._bindTodoListActions({ dataset: {}, addEventListener(_type: string, handler: any) { click = handler; } }, () => scope);
+    expect(title.attributes['aria-haspopup']).toBe('dialog');
+    expect(title.textContent).toBe('Title');
+    const host = { dataset: {}, closest() { return null; }, addEventListener(_type: string, handler: any) { click = handler; } };
+    context._bindTodoListActions(host, () => scope);
     const target = (action?: string, control = false) => ({ closest(selector: string) {
       if (selector === '.project-todo-item') return row;
       if (action && selector === `[data-action="${action}"]`) return title;
@@ -331,24 +442,16 @@ describe('project to-do controls', () => {
       return null;
     } });
     click({ target: target(title.dataset.action, true) });
-    expect(title.attributes['aria-expanded']).toBe('true');
-    expect(row.className).toContain('is-expanded');
+    expect(reading).toHaveBeenCalledWith(task.id, scope, host, expect.any(Function));
+    expect(row.className).not.toContain('is-expanded');
     expect(editor).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();
-    expect(context._renderTodoCard(task, scope).querySelector().attributes['aria-expanded']).toBe('true');
-    expect(context._renderTodoCard(task, { ...scope, pid: 'p_other' }).querySelector().attributes['aria-expanded']).toBe('false');
-    expect(context._renderTodoCard(task, { ...scope, global: !scope.global }).querySelector().attributes['aria-expanded']).toBe('false');
-    context.currentUserId = 'another_account';
-    expect(context._renderTodoCard(task, scope).querySelector().attributes['aria-expanded']).toBe('false');
-    context.currentUserId = 'me';
-    // An interactive child outside disclosure must not toggle it.
+    // Existing interactive children do not open the reading overlay.
     click({ target: target(undefined, true) });
-    expect(title.attributes['aria-expanded']).toBe('true');
-    // The next click on plain card padding collapses it.
+    expect(reading).toHaveBeenCalledTimes(1);
+    // Card padding opens the same task without rewriting its saved Markdown.
     click({ target: target() });
-    expect(title.attributes['aria-expanded']).toBe('false');
-    expect(row.className).not.toContain('is-expanded');
-    expect(context._renderTodoCard(task, scope).querySelector().attributes['aria-expanded']).toBe('false');
+    expect(reading).toHaveBeenCalledTimes(2);
     expect(task).toEqual({ id: 'same_id', content: 'Title\n<literal> & Full content', status: 'todo', assignee_uid: 'other' });
     expect(editor).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();
@@ -416,18 +519,26 @@ describe('project to-do controls', () => {
     const status = (card: any) => cardNodes(card).find((child: any) => child.dataset.action === 'todo-status');
     const project = status(context._renderTodoCard(task, vm.runInContext('_projectTodoContext()', context)));
     expect(project.className).toBe('btn btn-sm project-todo-status-select is-' + stage);
-    expect(project.innerHTML).toBe('<span class="project-todo-status-dot"></span>'
-      + '<span class="project-todo-status-label">project.todo.status_' + stage + '</span>');
-    expect(project.title).toBe('project.todo.status_' + stage);
+    expect(project.innerHTML).toBe('<span class="project-todo-status-label">project.todo.move</span>');
+    expect(project.title).toBe('project.todo.move · project.todo.status_' + stage);
     expect(project.attributes['aria-haspopup']).toBe('menu');
     const account = status(context._renderTodoCard(task, { global: true, pid: '', tasks: [task], agents: [] }));
     expect(account.className).toBe(project.className);
     expect(account.innerHTML).toBe(project.innerHTML);
     for (const scope of [vm.runInContext('_projectTodoContext()', context), { global: true, tasks: [task], agents: [] }]) {
-      const footer = context._renderTodoCard(task, scope).children.find((child: any) => child.className === 'todo-card-meta');
+      const card = context._renderTodoCard(task, scope);
+      const footer = card.children.find((child: any) => child.className === 'todo-card-meta');
       expect(footer).toBeDefined();
       expect(cardNodes(footer).filter((child: any) => child.dataset.action).map((child: any) => child.dataset.action))
-        .toEqual(['todo-assign', 'todo-status']);
+        .toEqual(['todo-assign']);
+      const actions = card.children.find((child: any) => child.className === 'todo-card-actions');
+      expect(actions.children.map((child: any) => child.dataset.action))
+        .toEqual(stage === 'done' ? [] : ['todo-run']);
+      expect(cardNodes(card).filter((child: any) => child.dataset.action === 'todo-toggle-content'))
+        .toEqual([cardNodes(card).find((child: any) => child.className === 'project-todo-title')]);
+      const top = card.children.find((child: any) => child.className === 'todo-card-top');
+      expect(top.children.filter((child: any) => child.dataset.action).map((child: any) => child.dataset.action))
+        .toEqual(['todo-status', 'todo-menu']);
     }
   });
 
@@ -483,6 +594,7 @@ describe('project to-do controls', () => {
     const navigations: any[] = [];
     let items: any[] = [];
     const context = vm.createContext({
+      currentUserId: 'me',
       createLogger: () => ({ warn() {}, info() {}, error() {} }),
       document: { readyState: 'loading', addEventListener() {} },
       window: { addEventListener() {}, orkas: { async invoke(channel: string, payload: any) {
@@ -511,6 +623,66 @@ describe('project to-do controls', () => {
     await run.onClick();
     expect(calls).toEqual([{ channel: 'projects.tasks.run', payload: { projectId: 'p_test', taskId: 't_123456789abc' } }]);
     expect(navigations).toEqual([{ view: 'conversation', cid: 'c_run' }]);
+  });
+
+  it('has the original-conversation recovery message in every registered locale', () => {
+    const key = 'project.todo.run_origin_unavailable';
+    for (const { code } of LOCALES) {
+      const messages = JSON.parse(fs.readFileSync(path.join(rendererDir, 'locales', `${code}.json`), 'utf8'));
+      expect(typeof messages[key], code).toBe('string');
+      expect(messages[key].trim(), code).not.toBe('');
+    }
+  });
+
+  it('warns without blocking or navigating when the original conversation is temporarily unavailable', async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ ok: false, error: 'origin_unavailable' })
+      .mockResolvedValueOnce({ ok: true, cid: 'c_original', reused: true });
+    const setView = vi.fn(), uiAlert = vi.fn(), uiToast = vi.fn();
+    const context = vm.createContext({
+      currentUserId: 'me', createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {}, orkas: { invoke } },
+      setView, uiAlert, uiToast, t: (key: string) => key, setTimeout, clearTimeout,
+    });
+    vm.runInContext(composerAccessorSource, context);
+    vm.runInContext(source, context);
+    const scope = { pid: 'p_test', tasks: [{ id: 't_selected', status: 'todo' }] };
+    await context._runTodoTask('t_selected', scope);
+    expect(uiToast).toHaveBeenCalledExactlyOnceWith('project.todo.run_origin_unavailable', { variant: 'warning' });
+    expect(uiAlert).not.toHaveBeenCalled();
+    expect(setView).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await context._runTodoTask('t_selected', scope);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(setView).toHaveBeenCalledExactlyOnceWith('conversation', 'c_original');
+  });
+
+  it.each([
+    { reply: { ok: true, cid: 'c_todo', reused: true }, feedback: [] },
+    { reply: { ok: false, error: 'conversation_busy', cid: 'c_todo' }, feedback: ['project.todo.run_busy'] },
+  ])('keeps the task the user opened while a to-do receipt was pending', async ({ reply, feedback }) => {
+    let respond!: (value: unknown) => void;
+    const invoke = vi.fn(() => new Promise(resolve => { respond = resolve; }));
+    const setView = vi.fn();
+    const uiAlert = vi.fn();
+    const uiToast = vi.fn();
+    const context = vm.createContext({
+      currentUserId: 'me', createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {}, orkas: { invoke } },
+      setView, uiAlert, uiToast, t: (key: string) => key, setTimeout, clearTimeout,
+    });
+    vm.runInContext(composerAccessorSource, context);
+    vm.runInContext(source, context);
+    const action = context._runTodoTask('t_selected', { pid: '', tasks: [{ id: 't_selected', status: 'todo' }] });
+    expect(invoke).toHaveBeenCalledOnce();
+    context._composerNavigationEpoch++;
+    respond(reply);
+    await action;
+    expect(setView).not.toHaveBeenCalled();
+    expect(uiAlert).not.toHaveBeenCalled();
+    expect(uiToast.mock.calls.map(([message]) => message)).toEqual(feedback);
   });
 
   it.each([
@@ -864,6 +1036,7 @@ describe('project to-do controls', () => {
       'project-todo-add-btn': { dataset: {}, addEventListener() {} },
     };
     const context = vm.createContext({
+      crypto: webcrypto,
       currentUserId: 'me',
       console,
       createLogger: () => ({ warn() {}, info() {}, error() {} }),
@@ -957,6 +1130,7 @@ describe('project to-do controls', () => {
       'project-todo-counter': { textContent: '' },
     };
     const context = vm.createContext({
+      crypto: webcrypto,
       console,
       createLogger: () => ({ warn() {}, info() {}, error() {} }),
       document: { readyState: 'loading', addEventListener() {}, getElementById(id: string) { return elements[id] || null; } },
@@ -1039,6 +1213,7 @@ describe('project to-do controls', () => {
       'project-todo-list': { dataset: {}, innerHTML: '', style: {}, appendChild() {}, addEventListener() {} },
     };
     const context = vm.createContext({
+      crypto: webcrypto,
       console,
       createLogger: () => ({ warn() {}, info() {}, error() {} }),
       document: { readyState: 'loading', addEventListener() {}, getElementById(id: string) { return elements[id] || null; } },

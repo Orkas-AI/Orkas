@@ -155,6 +155,8 @@ test('shared style changes invalidate all affected pages and reject stale public
 });
 
 test('delivers eight pages including a photo and blank divider without rasterizing vector pages', async ({ sdkOrkas: orkas }) => {
+  // Review and export each render the full eight-page document in Electron.
+  test.setTimeout(120_000);
   const input = fixture(orkas, 'book-eight');
   const value: any = input.manifest; delete value.document.page_numbers;
   for (let index = 4; index <= 8; index++) {
@@ -170,7 +172,10 @@ test('delivers eight pages including a photo and blank divider without rasterizi
   const ids = value.document.pages.map((page: any) => page.id);
   await operate(orkas, input.root, 'approve', { ids });
   const started = performance.now();
-  const result = await operate(orkas, input.root, 'export'); expect(result.result.page_count).toBe(8); expect(result.windows).toBe(0);
+  const result = await operate(orkas, input.root, 'export');
+  expect(result.error).toBeUndefined();
+  expect(result.result.page_count).toBe(8);
+  expect(result.windows).toBe(0);
   const elapsedMs = performance.now() - started;
   await verifyPdf(path.join(input.root, 'book.pdf'), input.root, ids, ['春日产品', '', '', ...Array.from({ length: 5 }, (_, i) => `Collection ${i + 4}`)], false);
   const measurement = test.info().outputPath('eight-page-export-measurement.json');

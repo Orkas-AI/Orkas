@@ -242,6 +242,7 @@ describe('run_program Host policy', () => {
     for (const entry of TOOL_CATALOG) {
       expect(policy.isEligible(entry.name), entry.name)
         .toBe(expected.includes(entry.name as ProgrammaticToolName));
+      expect(policy.eligibilityMode?.(entry.name), entry.name).toBe(entry.programmatic?.mode);
     }
     connectorMocks.resolveVisibleConnectors.mockResolvedValue([
       visibleConnector({ annotations: { readOnlyHint: true, destructiveHint: false } }),
@@ -620,6 +621,24 @@ describe('run_program Host policy', () => {
     ]) {
       await expect(policy.authorize('web_fetch', { url }, context()), url)
         .resolves.toEqual({ allowed: true });
+    }
+  });
+
+  it('allows ordinary hostnames and rejects non-public IPv6 and mapped IPv4 destinations', async () => {
+    const policy = createProgrammaticToolPolicy({ userId: 'u1' });
+
+    for (const url of ['https://fc-example.test/', 'https://fd-example.test/', 'https://[2606:4700::1111]/']) {
+      await expect(policy.authorize('web_fetch', { url }, context()), url)
+        .resolves.toEqual({ allowed: true });
+    }
+    for (const url of [
+      'https://[fc00::1]/',
+      'https://[febf::1]/',
+      'https://[::ffff:7f00:1]/',
+      'https://[::ffff:6440:1]/',
+    ]) {
+      await expect(policy.authorize('web_fetch', { url }, context()), url)
+        .resolves.toMatchObject({ allowed: false, code: 'E_PROGRAM_NETWORK_SCOPE' });
     }
   });
 

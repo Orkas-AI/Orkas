@@ -25,6 +25,7 @@ class ObservedWindow extends BrowserWindow {
     this.webContents.on('console-message', details => security.logs.push({ level: details.level, message: details.message }));
     const capture = this.webContents.capturePage.bind(this.webContents);
     this.webContents.capturePage = async rect => {
+      if (process.argv[4] === 'regions') security.captures++;
       Object.assign(security, await this.webContents.executeJavaScript(`(async () => {
         if (window.securityProbe) return window.securityProbe.finished.then(() => window.securityProbe.facts);
         return {
@@ -40,7 +41,28 @@ class ObservedWindow extends BrowserWindow {
 app.whenReady().then(async () => {
   const rows = [];
   try {
-    if (process.argv[4] === 'worksheets') {
+    if (process.argv[4] === 'regions') {
+      const root = process.env.ORKAS_WORKSPACE_ROOT;
+      // Controlled native HTML, not a claim about a real complex workbook.
+      // A sibling chart can cover cells but must not disappear from evidence.
+      for (const overlay of [false, true]) {
+        security = { logs: [], captures: 0 };
+        html = `<!doctype html><style>body{margin:0}.sheet-content{display:flex}
+          .table-wrapper{position:relative;width:200px;height:200px}
+          table{width:200px;height:200px}.chart-container{position:absolute;left:0;top:0;width:100px;height:100px;background:red}</style>
+          <div class="sheet-content active" data-sheet="0"><div class="table-wrapper">
+          <table><tbody><tr><td>VISIBLE_CELL</td></tr></tbody></table>
+          ${overlay ? '<div class="chart-container">OVERLAY_FACT</div>' : ''}</div></div>`;
+        try {
+          const png = await renderOfficePageToPng(path.join(root, 'fixture.xlsx'), root, '1', undefined, {
+            loadElectron: async () => ({ BrowserWindow: ObservedWindow, session }),
+            regionLayout: { onLayout() {}, onText() {} },
+          });
+          rows.push({ overlay, rendered: png.length > 0, security });
+        } catch (error) { rows.push({ overlay, rendered: false, error: error.message, security }); }
+        if (BrowserWindow.getAllWindows().length !== 0) throw new Error('Preview window leaked');
+      }
+    } else if (process.argv[4] === 'worksheets') {
       // Positions 2 and 4 deliberately have identical content. Identity, not
       // differing image hashes, determines whether the requested sheet exists.
       for (const page of ['1', '3', '4', '2', '5', '1']) {

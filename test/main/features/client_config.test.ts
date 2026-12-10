@@ -50,6 +50,11 @@ async function waitForCondition(predicate: () => boolean, attempts = 20): Promis
   }
 }
 
+// The ordinary-cache cases write the regular profile explicitly. The Cloud Dev
+// boundary case switches profiles within the test and reads both caches.
+beforeEach(() => vi.stubEnv('ORKAS_ENV', 'dev'));
+afterEach(() => vi.unstubAllEnvs());
+
 describe('client_config', () => {
   beforeEach(() => {
     diagnosticLog.warn.mockClear();

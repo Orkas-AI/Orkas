@@ -206,16 +206,11 @@ function pruneTokenizersPackages(nodeModules, targetPlatform, targetArch) {
 }
 
 function pruneBetterSqlite3BuildArtifacts(nodeModules) {
-  // @electron/rebuild compiles better-sqlite3's optional test extension next
-  // to the production binding. It is not loaded by Orkas and must not become
-  // an undeclared native payload merely because npmRebuild ran during pack.
-  removeIfExists(path.join(
-    nodeModules,
-    'better-sqlite3',
-    'build',
-    'Release',
-    'test_extension.node',
-  ));
+  const sqliteDir = path.join(nodeModules, 'better-sqlite3');
+  // The runtime loads build/Release/better_sqlite3.node. Electron Rebuild's
+  // bin/<platform>-<arch>-<abi> copies and optional test extension are unused.
+  removeIfExists(path.join(sqliteDir, 'bin'));
+  removeIfExists(path.join(sqliteDir, 'build', 'Release', 'test_extension.node'));
 }
 
 function packageDir(nodeModules, packageName) {

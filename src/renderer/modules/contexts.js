@@ -527,7 +527,7 @@ function renderCtxTree() {
 
 function _renderCtxNodes(nodes, depth = 0) {
   const indent = 10 + depth * 14;
-  const moreTitle = escapeHtml(t('contexts.menu.more_actions'));
+  const moreTitle = escapeHtml(t('common.more'));
   return _sortCtxNodes(nodes).map(n => {
     const isPendingRename = _ctxPendingRename && _ctxPendingRename.path === n.path;
     if (n.type === 'dir') {
@@ -549,7 +549,7 @@ function _renderCtxNodes(nodes, depth = 0) {
             <span class="${caretCls}"></span>
             <span class="skill-tree-icon icon-folder">${icon}</span>
             ${labelHtml}
-            <button type="button" class="ctx-row-menu-btn" data-menu title="${moreTitle}" aria-label="${moreTitle}">${_ctxUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
+            <button data-action-tooltip type="button" class="ctx-row-menu-btn" data-menu aria-label="${moreTitle}">${_ctxUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
           </div>
           ${childrenHtml}
         </div>
@@ -574,7 +574,7 @@ function _renderCtxNodes(nodes, depth = 0) {
           <span class="skill-tree-icon icon-file" data-ext="${escapeHtml(ext)}">${_ctxFileIconHtml(n.name)}</span>
           ${labelHtml}
           ${chip}
-          <button type="button" class="ctx-row-menu-btn" data-menu title="${moreTitle}" aria-label="${moreTitle}">${_ctxUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
+          <button data-action-tooltip type="button" class="ctx-row-menu-btn" data-menu aria-label="${moreTitle}">${_ctxUiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
         </div>
       </div>
     `;
@@ -641,7 +641,7 @@ function _renderCtxBatchBar() {
   bar.innerHTML = `
     <span class="library-batch-count">${escapeHtml(t('contexts.transfer.selected_count', { count: _ctxSelected.size }))}</span>
     <button type="button" class="btn btn-sm btn-primary" data-library-batch-organize>${escapeHtml(t('contexts.transfer.title'))}</button>
-    <button type="button" class="library-batch-clear" data-library-batch-clear title="${escapeHtml(t('contexts.transfer.clear_selection'))}" aria-label="${escapeHtml(t('contexts.transfer.clear_selection'))}">${_ctxUiIconHtml('x', 'library-batch-clear-icon')}</button>
+    <button data-action-tooltip type="button" class="library-batch-clear" data-library-batch-clear aria-label="${escapeHtml(t('contexts.transfer.clear_selection'))}">${_ctxUiIconHtml('x', 'library-batch-clear-icon')}</button>
   `;
   bar.querySelector('[data-library-batch-organize]')?.addEventListener('click', () => _openCtxTransfer(Array.from(_ctxSelected), 'batch'));
   bar.querySelector('[data-library-batch-clear]')?.addEventListener('click', () => {
@@ -1943,8 +1943,9 @@ async function openCtxFile(rel, { edit = false } = {}) {
       const data = await res.json();
       if (seq !== _ctxOpenSeq) return;
       if (!data.ok) { await uiAlert(t('contexts.read_failed')); return; }
-      _showCtxTextViewer(rel, data.content || '', data.truncated === true);
-      // Enter edit mode only after this request successfully mounts its file.
+      _showCtxTextViewer(rel, data.content || '', data.truncated === true, data.editRevision);
+      // Editing belongs to this successful open, not whichever file is active
+      // after a failed or superseded read. The existing editor owns its capabilities.
       if (edit) _enterCtxEdit();
     } else if (kind === 'image') {
       const res = await _ctxFetch(`/api/contexts/image?path=${encodeURIComponent(rel)}`);
@@ -2113,7 +2114,7 @@ function _ctxClearDraft(path) {
   if (key) _ctxDrafts.delete(key);
 }
 
-function _showCtxTextViewer(rel, content, partial = false) {
+function _showCtxTextViewer(rel, content, partial = false, editRevision) {
   const els = _prepCtxViewerShell(rel);
   if (!els) return;
   const drafts = _ctxDrafts;
@@ -2134,6 +2135,7 @@ function _showCtxTextViewer(rel, content, partial = false) {
       : { kind: 'context', rel },
     // Skip the read round-trip — caller already has the bytes.
     initialContent: content,
+    initialEditRevision: editRevision,
     // Restore in-progress edits if the user was previously typing in this
     // file. mountMdViewEdit forces edit mode when `initialDraft` is present.
     initialDraft: partial ? null : drafts.get(rel) || null,

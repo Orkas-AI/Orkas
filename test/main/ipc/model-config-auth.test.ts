@@ -52,6 +52,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   process.env.ORKAS_WORKSPACE_ROOT = prevWs;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -89,6 +90,22 @@ function entryProviders(res: Record<string, unknown>): string[] {
 }
 
 describe('ipc › model config auth lists', () => {
+  it('returns a recoverable configuration error rather than a successful empty model inventory', async () => {
+    const paths = await import('../../../src/main/paths');
+    const i18n = await import('../../../src/main/i18n');
+    i18n.setCurrentLang('en');
+    const file = paths.userAuthProfilesFile(TEST_UID);
+    const corrupt = 'invalid-private-fixture';
+    fs.writeFileSync(file, corrupt, 'utf8');
+    for (const channel of ['auth.listComposerEntries', 'auth.listEntries', 'auth.listProviders']) {
+      const response = await call(channel);
+      expect(response).toMatchObject({ ok: false, code: 'MODEL_CONFIG_READ_FAILED',
+        error: 'Unable to read model configuration right now. Please try again.' });
+      expect(JSON.stringify(response)).not.toContain(corrupt);
+      expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
+    }
+  });
+
 it('pins new domestic credentials through protected IPC while preserving saved global credentials', async () => {
     const auth = await import('../../../src/main/features/auth');
     const retained = { id: 'global', provider: 'minimax', model: 'MiniMax-H3', apiKey: 'saved-global-key', label: 'old', createdAt: 1 };
@@ -130,15 +147,23 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
   });
 
   it('persists the selected Anthropic protocol and gateway prefix through settings IPC', async () => {
+    const fetchMetadata = vi.fn(async () => Response.json({ data: [{
+      id: 'claude-gateway-alias', max_input_tokens: 98_304, max_tokens: 8_192,
+    }] }));
+    vi.stubGlobal('fetch', fetchMetadata);
     const added = await call('auth.addCustomModelEntry', {
       protocol: 'anthropic', baseUrl: 'https://gateway.example.test/proxy/v1/messages',
-      model: 'claude-gateway-alias', apiKey: 'synthetic-ipc-protocol',
+      model: 'claude-gateway-alias', apiKey: 'synthetic-ipc-protocol', maxTokens: '24576',
+      contextWindow: '131072',
     });
     expect(added.ok).toBe(true);
     const auth = await import('../../../src/main/features/auth');
     expect((await auth.pickChatEntryGroup())[0]?.customConfig).toMatchObject({
       protocol: 'anthropic', baseUrl: 'https://gateway.example.test/proxy',
+      contextWindow: 131_072, contextWindowPinned: true, maxTokens: 24_576,
     });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(fetchMetadata).not.toHaveBeenCalled();
   });
 
   it('selects a custom entry and its catalog model version through one IPC call', async () => {
@@ -167,17 +192,16 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
     });
   });
 
-  it('keeps the renderer model guard closed without replacing an unreadable credential store', async () => {
+  it('reports an unreadable credential store as unknown rather than unconfigured, without replacing it', async () => {
     const paths = await import('../../../src/main/paths');
     const storePath = paths.userAuthProfilesFile(TEST_UID);
     const unreadable = 'credential-store-recovery-sentinel';
     fs.mkdirSync(path.dirname(storePath), { recursive: true });
     fs.writeFileSync(storePath, unreadable, 'utf8');
 
-    expect(await call('auth.hasConfiguredModel')).toMatchObject({
-      ok: true,
-      configured: false,
-    });
+    const result = await call('auth.hasConfiguredModel');
+    expect(result).toMatchObject({ ok: false, code: 'MODEL_CONFIG_READ_FAILED' });
+    expect(result).not.toHaveProperty('configured');
     expect(fs.readFileSync(storePath, 'utf8')).toBe(unreadable);
   });
 
@@ -207,6 +231,8 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
   });
 
   it('adds a custom OpenAI-compatible model through one atomic IPC command', async () => {
+    const fetchMetadata = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchMetadata);
     const added = await call('auth.addCustomModelEntry', {
       baseUrl: 'https://gateway.example.test/v1/chat/completions',
       model: 'acme/reasoner-v2',
@@ -226,6 +252,8 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
         }),
       ],
     });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(fetchMetadata).not.toHaveBeenCalled();
   });
 
   it('returns a stable error for an invalid custom API key without a partial save', async () => {
@@ -377,6 +405,8 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
   });
 
   it('persists Responses selection through protected settings IPC without a hosted model identity', async () => {
+    const fetchMetadata = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchMetadata);
     expect((await call('auth.addCustomModelEntry', {
       protocol: 'responses', baseUrl: 'https://gateway.example.test/proxy/v1/responses',
       model: 'public-responses-fixture', apiKey: 'synthetic-responses-ipc',
@@ -385,6 +415,8 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
     expect((await auth.pickChatEntryGroup())[0]?.customConfig).toMatchObject({
       protocol: 'responses', baseUrl: 'https://gateway.example.test/proxy/v1',
     });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(fetchMetadata).not.toHaveBeenCalled();
   });
 
   it('reopens and prioritizes configured DeepSeek search through protected IPC without exposing keys', async () => {

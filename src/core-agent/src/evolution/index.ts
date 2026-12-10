@@ -12,3 +12,4 @@ export {
   buildReviewPrompt,
   REFLECTION_SYSTEM_PROMPT,
 } from "./metacognition.js";
+export type { ReviewPromptInput, ReflectionMemoryEvidence } from "./metacognition.js";

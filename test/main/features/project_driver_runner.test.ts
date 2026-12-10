@@ -179,14 +179,32 @@ describe('project_driver_runner › advanceProjectIfDue', () => {
     expect(st.lease_task_id).toBe('t_next');
   });
 
-  it('a failed fire records the count but no lease (no hammering, no stale lease)', async () => {
+  it('skips failed fires without using the daily allowance, retaining the cooldown', async () => {
     const { runner, drv } = await load();
     await drv.writeConfig(UID, PID, { enabled: true });
     const advance = vi.fn(async () => ({ ok: false }));
-    expect(await runner.advanceProjectIfDue(UID, PID, deps({ advance }))).toBe('advanced');
+    expect(await runner.advanceProjectIfDue(UID, PID, deps({ advance }))).toBe('no_actionable_task');
     const state = await drv.readState(UID, PID);
     expect(state.lease_cid).toBeUndefined();
-    expect(state.advance_count).toBe(1);
+    expect(state.advance_count).toBe(0);
+    expect(await runner.advanceProjectIfDue(UID, PID, deps({ advance }))).toBe('cooldown');
+    expect(advance).toHaveBeenCalledTimes(1);
+  });
+
+  it('tries the next eligible task after a failed start, without advancing its dependents or spending an extra slot', async () => {
+    const { runner, drv } = await load();
+    await drv.writeConfig(UID, PID, { enabled: true, max_advances_per_day: 1 });
+    const first = { ...mkTask('first', 'todo'), due_at: '2026-07-20' };
+    const dependent = { ...mkTask('dependent', 'todo'), depends_on: [first.id] };
+    const ready = mkTask('ready', 'todo');
+    const advance = vi.fn(async (_uid: string, _pid: string, task: ProjectTask) =>
+      task.id === first.id ? { ok: false } : { ok: true, cid: 'c_ready' });
+    const d = deps({ advance, listTasks: async () => [first, dependent, ready] });
+    expect(await runner.advanceProjectIfDue(UID, PID, d)).toBe('advanced');
+    expect(advance.mock.calls.map(([, , task]) => task.id)).toEqual(['first', 'ready']);
+    expect(await drv.readState(UID, PID)).toMatchObject({ advance_count: 1, lease_task_id: 'ready' });
+    expect(await runner.advanceProjectIfDue(UID, PID, { ...d, now: () => NOW + drv.MIN_ADVANCE_INTERVAL_MS })).toBe('daily_cap');
+    expect(advance).toHaveBeenCalledTimes(2);
   });
 
   it('emits an advance event with the new conversation so the renderer can surface it', async () => {

@@ -34,11 +34,15 @@
  * UI names them apart ("Tasks" vs "Runs" / 「任务」 vs 「执行」).
  */
 
+import { appConversationOwner } from '../../paths';
+import { emitActivityNotification } from '../../util/activity-notification-events';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { createLogger } from '../../logger';
-import { genId12, nowIso, writeJson, writeJsonSync } from '../../storage';
+import { genId12, messageTimestamp, nowIso, safeId, writeJson, writeJsonSync } from '../../storage';
+import { isMessageTimeMs } from '../../util/message-time';
 import { conversationLayout } from '../../util/project-layout';
+import { mapFileSnapshots } from '../../util/file-snapshot';
 import { logErrorSummary, maskId } from '../../util/log-redact';
 import {
   bumpRecordSyncVersion,
@@ -46,7 +50,10 @@ import {
   recordSyncRev,
 } from '../../util/record_sync_fields';
 import { getDeviceId } from '../machine_device_id';
+import { readAutomaticTodoTarget, type AutomaticTodoTarget } from '../project_task_record';
 import { normalizeOrchestrationRequestHistory, type OrchestrationRequestEntry } from './state';
+import { forgetPlannedRecovery, plannedRecoveryRetentionIds } from './queued-message-recovery';
+import { MAX_PLANNED_TASKS } from './dispatch_planner';
 
 const log = createLogger('group_chat.task_board');
 
@@ -97,6 +104,53 @@ export interface TaskResume {
   handoff_message?: string;
 }
 
+/** The exact attempt and message handed to this execution. A null message
+ * records a historical edge whose delivery could not be established. */
+export interface TaskPredecessorResult {
+  task_id: string;
+  result_msg_id: string | null;
+}
+
+function normalizePredecessorResults(raw: unknown): TaskPredecessorResult[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const results: TaskPredecessorResult[] = [];
+  const used = new Set<string>();
+  for (const entry of raw.slice(0, MAX_PLANNED_TASKS)) {
+    if (!entry || typeof entry.task_id !== 'string' || !safeId(entry.task_id) || used.has(entry.task_id)
+      || (entry.result_msg_id !== null && !safeId(entry.result_msg_id))) continue;
+    used.add(entry.task_id);
+    results.push({ task_id: entry.task_id, result_msg_id: entry.result_msg_id });
+  }
+  return results;
+}
+
+/** Exact execution owning the outcome of a terminally transferred dependency.
+ * A resume token keeps the edge pending until the Commander continuation is admitted. */
+export interface DependencyCompletion {
+  task_id: string;
+  resume_id?: string;
+  resume_unavailable?: true;
+}
+
+export function resolveDependencyCompletion(id: string, lookup: (id: string) => {
+  status?: ConversationTaskStatus; dependency_completion?: DependencyCompletion;
+} | undefined): { taskId: string; status?: ConversationTaskStatus } {
+  const seen = new Set<string>();
+  let pendingResume = false;
+  while (!seen.has(id)) {
+    seen.add(id);
+    const row = lookup(id);
+    if (!row) return { taskId: id, status: 'failed' };
+    if (row.status !== 'done' || !row.dependency_completion) {
+      return { taskId: id, status: pendingResume && row.status === 'done' ? undefined : row.status };
+    }
+    if (row.dependency_completion.resume_unavailable) return { taskId: id, status: 'failed' };
+    pendingResume ||= !!row.dependency_completion.resume_id;
+    id = row.dependency_completion.task_id;
+  }
+  return { taskId: id, status: 'failed' };
+}
+
 export interface ConversationTask {
   task_id: string;
   cid: string;
@@ -119,11 +173,15 @@ export interface ConversationTask {
   retry_of_task_id?: string;
   /** Structured backlog associations, independent of business status. */
   backlog_tasks?: Array<{ project_id: string; task_id: string }>;
+  /** Preserves the execution restriction across replies to a waiting task. */
+  automatic_todo_target?: AutomaticTodoTarget;
   /** Dependencies (D29): start only after EVERY listed task reaches done;
    * their results are handed to this task. Pointers only reach tasks that
    * already existed when this one was created, so the graph stays acyclic.
    * Legacy snapshots stored a single string; the loader normalizes it. */
   after?: string[];
+  predecessor_results?: TaskPredecessorResult[];
+  dependency_completion?: DependencyCompletion;
   /** Split note of a planned task (D29), worded for its later turns. The
    * first turn's note is consume-time only and never enters the canonical
    * log, so a user reply that continues this row gets this copy instead. */
@@ -151,6 +209,7 @@ export interface ConversationTask {
   _sync_rev?: number;
   _sync_device_id?: string;
   started_at?: string;
+  started_at_ms?: number;
   ended_at?: string;
 }
 
@@ -173,6 +232,8 @@ interface BoardState {
   writing: boolean;
   /** Locally live rows survive a sync refresh; only a process restart cancels them. */
   liveTaskIds?: Set<string>;
+  /** First blocked task before a sync invalidates the in-memory board. */
+  blockedBeforeSync?: string;
 }
 
 // Dual-loader convention (see bus.ts `_cids`): the board map must be shared
@@ -184,6 +245,25 @@ const _boards: Map<string, BoardState> =
 const _BACKLOG_LISTENERS_KEY = Symbol.for('orkas.group_chat.task_board.backlogListeners');
 const _backlogListeners: Set<(event: { uid: string; pid: string }) => void> =
   ((globalThis as any)[_BACKLOG_LISTENERS_KEY] ??= new Set());
+const blockedListeners: Set<(uid: string) => void> =
+  ((globalThis as any)[Symbol.for('orkas.group_chat.task_board.blockedListeners')] ??= new Set());
+
+export function onBlockedConversationChanged(listener: (uid: string) => void): void {
+  blockedListeners.add(listener);
+}
+
+function notifyBlockedConversationChanged(uid: string): void {
+  for (const listener of blockedListeners) {
+    try { listener(uid); }
+    catch (error) {
+      log.warn('blocked conversation listener failed', { user_id: maskId(uid), error: logErrorSummary(error) });
+    }
+  }
+}
+
+function firstBlocked(b: BoardState): ConversationTask | undefined {
+  return b.tasks.find(task => task.status === 'blocked');
+}
 
 export function onBacklogExecutionChanged(listener: (event: { uid: string; pid: string }) => void): () => void {
   _backlogListeners.add(listener);
@@ -274,7 +354,17 @@ function normalizeTask(raw: any, cid: string): ConversationTask | null {
     t.backlog_tasks = links.map((link: any) => ({ project_id: link.project_id, task_id: link.task_id }));
   }
   const after = normalizeTaskAfter(raw.after);
+  const automaticTodoTarget = readAutomaticTodoTarget(raw.automatic_todo_target);
+  if (automaticTodoTarget) t.automatic_todo_target = automaticTodoTarget;
   if (after.length) t.after = after;
+  const completion = raw.dependency_completion;
+  if (completion && safeId(completion.task_id) && completion.task_id !== taskId) {
+    t.dependency_completion = { task_id: completion.task_id,
+      ...(safeId(completion.resume_id) ? { resume_id: completion.resume_id } : {}),
+      ...(completion.resume_unavailable === true ? { resume_unavailable: true } : {}) };
+  }
+  const predecessorResults = normalizePredecessorResults(raw.predecessor_results);
+  if (predecessorResults) t.predecessor_results = predecessorResults;
   if (typeof raw.assignment_context === 'string' && raw.assignment_context) {
     t.assignment_context = raw.assignment_context;
   }
@@ -289,6 +379,7 @@ function normalizeTask(raw: any, cid: string): ConversationTask | null {
     t.absorbed_into_task_id = raw.absorbed_into_task_id;
   }
   if (typeof raw.started_at === 'string' && raw.started_at) t.started_at = raw.started_at;
+  if (isMessageTimeMs(raw.started_at_ms)) t.started_at_ms = raw.started_at_ms;
   if (typeof raw.ended_at === 'string' && raw.ended_at) t.ended_at = raw.ended_at;
   if (typeof raw.order === 'number' && Number.isFinite(raw.order)) t.order = raw.order;
   if (typeof raw.updated_at === 'string' && raw.updated_at) t.updated_at = raw.updated_at;
@@ -357,15 +448,41 @@ function loadBoardSync(b: BoardState): void {
   }
 }
 
-/** Prune oldest terminal rows over the cap. Never prunes a non-terminal row,
- * and never prunes a row still referenced by a live task's `after` pointer
- * (the dependency gate needs the predecessor's record to evaluate). */
+/** Prune oldest terminal rows over the cap. Keep dependencies of live tasks
+ * and retained unstarted plan rows for admission after a relaunch. */
 function pruneLocked(b: BoardState): void {
   if (b.tasks.length <= MAX_TASKS) return;
   const referenced = new Set<string>();
+  const candidates = b.tasks.filter(canRestorePlannedTask);
+  let recoveryIds = new Set<string>();
+  if (candidates.length) {
+    try { recoveryIds = plannedRecoveryRetentionIds(b.uid, b.cid); }
+    catch (error) {
+      // An unreadable recovery directory is not evidence that a plan was
+      // discarded. Keep possible recoveries until a later successful read.
+      recoveryIds = new Set(candidates.map(task => task.task_id));
+      log.warn('planned recovery retention lookup failed', { cid: maskId(b.cid), error: logErrorSummary(error) });
+    }
+  }
+  const dependencies = new Set<string>();
   for (const t of b.tasks) {
-    if (TERMINAL_STATUSES.has(t.status)) continue;
-    for (const id of t.after || []) referenced.add(id);
+    if (TERMINAL_STATUSES.has(t.status)) {
+      if (!canRestorePlannedTask(t) || !recoveryIds.has(t.task_id)) continue;
+      referenced.add(t.task_id);
+    }
+    for (const id of t.after || []) dependencies.add(id);
+  }
+  const resolver = createCompletedDependencyResolver(b.tasks);
+  for (const id of dependencies) {
+    referenced.add(id);
+    // Resolve each edge independently: one unfinished input must not discard
+    // another's successful retry or a newer in-flight delivery attempt.
+    resolver.completed(id, referenced);
+  }
+  // Keep intermediate transfer receipts as well as the actual delivery.
+  for (const id of referenced) {
+    const target = resolver.byId.get(id)?.dependency_completion?.task_id;
+    if (target) referenced.add(target);
   }
   const excess = b.tasks.length - MAX_TASKS;
   let removed = 0;
@@ -374,6 +491,10 @@ function pruneLocked(b: BoardState): void {
     if (!TERMINAL_STATUSES.has(t.status)) return true;
     if (referenced.has(t.task_id)) return true;
     removed += 1;
+    if (t.created_by === 'user' && t.assignment_context && !t.started_at) {
+      void forgetPlannedRecovery(b.uid, b.cid, t.task_id).catch(error =>
+        log.warn('pruned planned task recovery cleanup failed', { cid: maskId(b.cid), error: logErrorSummary(error) }));
+    }
     return false;
   });
 }
@@ -461,7 +582,9 @@ function withBoard<T>(
 ): Promise<T> {
   const b = getBoard(uid, cid);
   const run = b.chain.then(async () => {
+    const blockedBefore = b.blockedBeforeSync ?? firstBlocked(b)?.task_id;
     loadBoardSync(b);
+    b.blockedBeforeSync = undefined;
     const before = opts?.readonly
       ? null
       : new Map(b.tasks.map((t) => [t.task_id, taskComparableJson(t)]));
@@ -496,6 +619,7 @@ function withBoard<T>(
         notifyBacklogChanges(uid, backlogProjects);
       }
     }
+    if (blockedBefore !== firstBlocked(b)?.task_id) notifyBlockedConversationChanged(uid);
     return out;
   });
   // Keep the chain alive on failure so a single bad write can't wedge the board.
@@ -514,6 +638,7 @@ export interface CreateTaskInput {
   parentTaskId?: string;
   retryOfTaskId?: string;
   backlogTask?: { project_id: string; task_id: string };
+  automaticTodoTarget?: AutomaticTodoTarget;
   /** Dependencies set at creation time (D29): "start after every listed task
    * reaches done". Pointers are built strictly over tasks created earlier in
    * the same send, so the graph stays acyclic by construction. */
@@ -547,6 +672,7 @@ function newTask(cid: string, input: CreateTaskInput): ConversationTask {
     ...(input.parentTaskId ? { parent_task_id: input.parentTaskId } : {}),
     ...(input.retryOfTaskId ? { retry_of_task_id: input.retryOfTaskId } : {}),
     ...(input.backlogTask ? { backlog_tasks: [{ ...input.backlogTask }] } : {}),
+    ...(input.automaticTodoTarget ? { automatic_todo_target: input.automaticTodoTarget } : {}),
     ...(normalizeTaskAfter(input.after).length ? { after: normalizeTaskAfter(input.after) } : {}),
     ...(input.assignmentContext ? { assignment_context: input.assignmentContext } : {}),
     ...(input.running ? { started_at: now } : {}),
@@ -638,7 +764,8 @@ export function claimTask(
   uid: string,
   cid: string,
   taskId: string,
-  opts?: { absorbedIntoTurnId?: string; absorbedIntoTaskId?: string },
+  opts?: { absorbedIntoTurnId?: string; absorbedIntoTaskId?: string; preserveWaitingInput?: boolean;
+    predecessorResults?: TaskPredecessorResult[] },
 ): Promise<ClaimResult> {
   return withBoard(uid, cid, (b) => {
     const t = b.tasks.find((x) => x.task_id === taskId);
@@ -647,11 +774,15 @@ export function claimTask(
     }
     t.status = 'running';
     delete t.admission_pending;
-    t.started_at = nowIso();
+    const started = messageTimestamp();
+    t.started_at = started.ts;
+    t.started_at_ms = started.ts_ms;
+    const results = normalizePredecessorResults(opts?.predecessorResults);
+    if (results && !t.predecessor_results) t.predecessor_results = results;
     if (opts?.absorbedIntoTurnId) t.absorbed_into_turn_id = opts.absorbedIntoTurnId;
     if (opts?.absorbedIntoTaskId) t.absorbed_into_task_id = opts.absorbedIntoTaskId;
     const superseded: ConversationTask[] = [];
-    for (const other of b.tasks) {
+    for (const other of opts?.preserveWaitingInput ? [] : b.tasks) {
       if (other.task_id === t.task_id) continue;
       if (other.assignee !== t.assignee) continue;
       if (other.status !== 'waiting_input') continue;
@@ -777,6 +908,9 @@ export function markBlocked(
     t.status = 'blocked';
     delete t.admission_pending;
     return { ...t };
+  }).then(task => {
+    if (task && !appConversationOwner(cid)) emitActivityNotification({ user_id: uid, status: 'task_blocked' });
+    return task;
   });
 }
 
@@ -794,7 +928,9 @@ export function requeueBlocked(
     t.status = 'queued';
     const keep = (t.after || []).filter((id) => {
       const dep = b.tasks.find((x) => x.task_id === id);
-      return !!dep && (dep.status === 'done' || !TERMINAL_STATUSES.has(dep.status));
+      if (!dep) return false;
+      const result = resolveDependencyCompletion(id, key => b.tasks.find(row => row.task_id === key));
+      return result.status === undefined || result.status === 'done' || !TERMINAL_STATUSES.has(result.status);
     });
     if (keep.length) t.after = keep;
     else delete t.after;
@@ -851,6 +987,7 @@ export function reassignQueued(
   cid: string,
   taskId: string,
   assignee: string,
+  applyRuntime?: () => string | undefined,
 ): Promise<{ task: ConversationTask | null; error?: string }> {
   return withBoard(uid, cid, (b) => {
     const t = b.tasks.find((x) => x.task_id === taskId);
@@ -858,6 +995,8 @@ export function reassignQueued(
     if (t.status !== 'queued') return { task: null, error: 'not_queued' };
     if (!assignee || typeof assignee !== 'string') return { task: null, error: 'invalid_assignee' };
     if (t.assignee === assignee) return { task: { ...t } };
+    const error = applyRuntime?.();
+    if (error) return { task: null, error };
     t.assignee = assignee;
     delete t.retry_of_task_id;
     return { task: { ...t } };
@@ -873,7 +1012,7 @@ export function editQueued(
   taskId: string,
   instruction: string,
   expectedInstruction: string,
-  applyRuntime: () => { sourceMsgId?: string; attachments?: string[]; error?: string },
+  applyRuntime: () => { sourceMsgId?: string; attachments?: string[]; clearPredecessors?: boolean; error?: string },
 ): Promise<{ task: ConversationTask | null; error?: string }> {
   return withBoard(uid, cid, (b) => {
     const task = b.tasks.find((row) => row.task_id === taskId);
@@ -885,6 +1024,10 @@ export function editQueued(
     if (result.error) return { task: null, error: result.error };
     task.instruction = instruction;
     delete task.retry_of_task_id;
+    if (result.clearPredecessors) {
+      delete task.after;
+      delete task.predecessor_results;
+    }
     task.instruction_revision = (task.instruction_revision || 0) + 1;
     if (result.sourceMsgId) task.source_msg_id = result.sourceMsgId;
     if (result.attachments) task.attachments = result.attachments.slice();
@@ -892,8 +1035,159 @@ export function editQueued(
   });
 }
 
+/** Record a Commander change on its own queued or running `dispatch_to` task
+ * (manage_dispatched_task). The bus owns delivery to the Agent; the board
+ * keeps the visible instruction current. User-created rows are never touched. */
+export function amendCommanderTask(
+  uid: string,
+  cid: string,
+  taskId: string,
+  applyChange: (currentInstruction: string) => string | null,
+): Promise<ConversationTask | null> {
+  return withBoard(uid, cid, (b) => {
+    const task = b.tasks.find((row) => row.task_id === taskId);
+    if (!task || task.created_by !== 'commander') return null;
+    if (task.status !== 'queued' && task.status !== 'running') return null;
+    const instruction = applyChange(task.instruction);
+    if (instruction === null) return null;
+    task.instruction = instruction;
+    task.instruction_revision = (task.instruction_revision || 0) + 1;
+    return { ...task };
+  });
+}
+
 export function listTasks(uid: string, cid: string): Promise<ConversationTask[]> {
   return withBoard(uid, cid, (b) => b.tasks.map((t) => ({ ...t })), { readonly: true });
+}
+
+export function canRestorePlannedTask(task: ConversationTask): boolean {
+  return task.status === 'cancelled' && task.created_by === 'user' && !!task.assignment_context
+    && !!task.source_msg_id && !!task.turn_id && !task.started_at && !task.message_sent_at;
+}
+
+/** Only dependency-bearing work needs a completion transfer. The original
+ * plan edges remain stable across retry, restore and user edits. */
+export function hasDependencyConsumer(taskId: string, rows: readonly ConversationTask[]): boolean {
+  const byId = new Map(rows.map(row => [row.task_id, row]));
+  const retry = byId.get(taskId);
+  return rows.some(row => (!TERMINAL_STATUSES.has(row.status) || canRestorePlannedTask(row))
+    && (row.after || []).some(edge => {
+      let id = edge;
+      const seen = new Set<string>();
+      while (id && !seen.has(id)) {
+        if (id === taskId) return true;
+        seen.add(id);
+        id = byId.get(id)?.dependency_completion?.task_id || '';
+      }
+      // The original edge is unchanged when the user retries. Track a transfer
+      // on the exact retry that could satisfy that edge, using the same
+      // effective failed attempt and assignee as completedDependencyIds.
+      if (!retry?.retry_of_task_id) return false;
+      const result = resolveDependencyCompletion(edge, key => byId.get(key));
+      return !!result.status && result.status !== 'done' && TERMINAL_STATUSES.has(result.status)
+        && retry.retry_of_task_id === result.taskId && retry.assignee === byId.get(result.taskId)?.assignee;
+    }));
+}
+
+export function bindDependencyCompletion(uid: string, cid: string, sourceId: string, targetId: string,
+  resumeId?: string, expectedResumeId?: string): Promise<ConversationTask | null> {
+  return withBoard(uid, cid, b => {
+    const source = b.tasks.find(row => row.task_id === sourceId);
+    const target = b.tasks.find(row => row.task_id === targetId);
+    if (!source || !target || sourceId === targetId || target.status !== 'queued') return null;
+    // The target must be a later host-created execution. Never bind an
+    // arbitrary older task or allow a cycle via an existing target chain.
+    if (b.tasks.indexOf(target) <= b.tasks.indexOf(source) || target.dependency_completion) return null;
+    if (expectedResumeId) {
+      if (source.dependency_completion?.resume_id !== expectedResumeId || source.dependency_completion.resume_unavailable
+        || source.status !== 'done' || source.assignee !== target.assignee || target.created_by !== 'system') return null;
+    } else if (source.status !== 'running' || source.dependency_completion || target.parent_task_id !== sourceId) return null;
+    source.dependency_completion = { task_id: targetId, ...(resumeId ? { resume_id: resumeId } : {}) };
+    return source;
+  }).then(row => row && { ...row });
+}
+
+/** A lost continuation is not a successful delivery. Preserve the original
+ * transfer receipt and let the existing blocked-task recovery own the choice. */
+export function markDependencyResumeUnavailable(uid: string, cid: string, sourceId: string,
+  resumeId: string): Promise<ConversationTask | null> {
+  return withBoard(uid, cid, b => {
+    const source = b.tasks.find(row => row.task_id === sourceId);
+    const completion = source?.dependency_completion;
+    if (!source || completion?.resume_id !== resumeId || completion.resume_unavailable) return null;
+    source.dependency_completion = { ...completion, resume_unavailable: true };
+    return source;
+  }).then(row => row && { ...row });
+}
+
+/** Recovery and retention select the same latest valid explicit retry. */
+function createCompletedDependencyResolver(rows: readonly ConversationTask[]) {
+  const byId = new Map(rows.map(row => [row.task_id, row]));
+  const lookup = (id: string) => byId.get(id);
+  const retries = new Map<string, ConversationTask[]>();
+  for (const row of rows) {
+    if (row.status !== 'done' || !row.retry_of_task_id) continue;
+    let attempts = retries.get(row.retry_of_task_id);
+    if (!attempts) retries.set(row.retry_of_task_id, attempts = []);
+    attempts.push(row);
+  }
+  const completed = (id: string, retain?: Set<string>): string | undefined => {
+    const result = resolveDependencyCompletion(id, lookup);
+    if (result.status === 'done') return result.taskId;
+    // A pending continuation is not an interrupted result that can be
+    // replaced by an earlier successful attempt.
+    if (!result.status || !TERMINAL_STATUSES.has(result.status)) return undefined;
+    const attempt = lookup(result.taskId);
+    if (!attempt) return undefined;
+    const candidates = retries.get(attempt.task_id) || [];
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const row = candidates[i];
+      if (row.assignee !== attempt.assignee) continue;
+      const delivery = resolveDependencyCompletion(row.task_id, lookup);
+      if (delivery.status === 'done') {
+        retain?.add(row.task_id);
+        return delivery.taskId;
+      }
+      // A newer transferred attempt may yet replace the current success.
+      // Keep its receipt chain until it resolves, even if the initiating
+      // retry turn has already ended.
+      if (!delivery.status || !TERMINAL_STATUSES.has(delivery.status)) retain?.add(row.task_id);
+    }
+    return undefined;
+  };
+  return { byId, completed };
+}
+
+/** A successful explicit retry supplies the result for the original edge. */
+export function completedDependencyIds(task: ConversationTask, rows: readonly ConversationTask[]): string[] | null {
+  const resolver = createCompletedDependencyResolver(rows);
+  const completed = (task.after || []).map(id => resolver.completed(id));
+  return completed.every((id): id is string => !!id) ? completed : null;
+}
+
+export function requeuePlannedTask(uid: string, cid: string, expected: ConversationTask):
+  Promise<{ task: ConversationTask; predecessors: string[] } | null> {
+  return withBoard(uid, cid, (b) => {
+    const task = b.tasks.find(row => row.task_id === expected.task_id);
+    if (!task || !canRestorePlannedTask(task) || task._sync_rev !== expected._sync_rev
+      || task.assignee !== expected.assignee || task.source_msg_id !== expected.source_msg_id) return null;
+    const predecessors = completedDependencyIds(task, b.tasks);
+    if (!predecessors) return null;
+    task.status = 'queued';
+    task.admission_pending = true;
+    delete task.ended_at;
+    return { task, predecessors };
+  }).then(restored => restored && { task: { ...restored.task }, predecessors: restored.predecessors });
+}
+
+/** Only boards backed by this process can have a runnable blocked queue. */
+export async function listBlockedTasksForUpdates(uid: string): Promise<ConversationTask[]> {
+  const boards = [..._boards.values()].filter(b => b.uid === uid && (b.blockedBeforeSync || firstBlocked(b)));
+  const blocked = await mapFileSnapshots(boards, b => withBoard(uid, b.cid, current => {
+    const task = firstBlocked(current);
+    return task ? { ...task } : undefined;
+  }, { readonly: true }));
+  return blocked.filter((task): task is ConversationTask => task !== undefined);
 }
 
 /** Live user tasks own their attachments before the deferred message reaches
@@ -916,6 +1210,7 @@ export interface BacklogRunIdentity {
   turnId?: string;
   sourceMessageId?: string;
   actorId?: string;
+  automaticTodoTarget?: AutomaticTodoTarget;
 }
 
 /** Associate an exact host-owned execution, never the conversation as a whole.
@@ -1032,6 +1327,7 @@ export function dropBoard(uid: string, cid: string, opts?: { persistPending?: bo
   const k = boardKey(uid, cid);
   const b = _boards.get(k);
   if (b && opts?.persistPending === false) {
+    b.blockedBeforeSync ??= firstBlocked(b)?.task_id;
     b.liveTaskIds = new Set([
       ...(b.liveTaskIds || []),
       ...b.tasks.filter((t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked')
@@ -1044,6 +1340,7 @@ export function dropBoard(uid: string, cid: string, opts?: { persistPending?: bo
     return;
   }
   _boards.delete(k);
+  if (b && (b.blockedBeforeSync || firstBlocked(b))) notifyBlockedConversationChanged(uid);
   if (b) notifyBacklogChanges(uid, new Set(b.tasks.flatMap((t) => (t.backlog_tasks || []).map((link) => link.project_id))));
   if (!b || (!b.dirty && !b.writing)) return;
   // The runtime is going away (teardown, account switch); do not leave the
@@ -1064,4 +1361,5 @@ export function _resetForTest(): void {
   for (const b of _boards.values()) b.dirty = false;
   _boards.clear();
   _backlogListeners.clear();
+  blockedListeners.clear();
 }

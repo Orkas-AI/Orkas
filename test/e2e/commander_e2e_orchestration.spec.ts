@@ -360,6 +360,89 @@ test.describe('Commander orchestration', () => {
     expect(modelOrkas.modelRequests).toHaveLength(requestsBeforeRelaunch);
   });
 
+  test('resends the saved form answer after reopening and admits it only once', async ({ modelOrkas }) => {
+    const page = modelOrkas.page!;
+    const answer = 'Use first-quarter export data only.';
+    const researcherReply = 'Received the saved research scope.';
+    modelOrkas.setInteractiveAgentResumeScenario({
+      agentId: DEEP_RESEARCHER_ID,
+      task: 'Collect the research scope.',
+      resume: 'Summarize the confirmed research scope.',
+      formText: [
+        'Confirm the scope before beginning.',
+        '<agent-input-form>',
+        JSON.stringify({ fields: [{ id: 'scope', label: 'Scope', type: 'textarea', required: true }] }),
+        '</agent-input-form>',
+        '<plan-interaction status="open" />',
+      ].join('\n'),
+      handbackText: `${researcherReply}\n<handback reason="completed_handoff" />`,
+      commanderFinalText: 'The research scope is confirmed.',
+    });
+    await page.locator('#new-chat-btn').click();
+    await page.locator('#new-chat-input').fill('Have DeepResearcher confirm the scope before proceeding.');
+    await page.locator('#new-chat-send-btn').click();
+    const form = page.locator('#chat-history .chat-input-form');
+    const submit = form.locator('.form-actions .btn-primary');
+    await expect(form).toBeVisible();
+    const cid = (await page.locator('#conversation-list .conv-item').first().getAttribute('data-cid'))!;
+    const task = async () => (await modelOrkas.invoke<{ tasks: Array<{ task_id: string; assignee: string; status: string }> }>('groupChat.tasks.list', { cid })).tasks
+      .find(row => row.assignee === DEEP_RESEARCHER_ID);
+    await expect.poll(async () => (await task())?.status).toBe('waiting_input');
+    const taskId = (await task())!.task_id;
+    const callsBeforeAnswer = modelOrkas.modelRequests.length;
+    const savedQuestion = async () => (await modelOrkas.invoke<{ history: Array<{ form?: { submitted: boolean } }> }>('conversations.history', { cid })).history
+      .find(row => row.form);
+    await page.evaluate((id) => {
+      const runtime = window as any;
+      const request = runtime.apiFetch;
+      const endpoint = `/api/conversations/${id}/send`;
+      runtime.apiFetch = (url: string, options: unknown) => {
+        if (url !== endpoint && url !== endpoint + '/stream') return request(url, options);
+        runtime.apiFetch = request;
+        return Promise.reject(new Error('Test form answer transport interrupted before delivery'));
+      };
+    }, cid);
+    await form.locator('textarea').fill(answer);
+    await submit.click();
+    await expect(form.locator('.form-error')).toBeVisible();
+    expect(await task()).toMatchObject({ task_id: taskId, status: 'waiting_input' });
+    expect(modelOrkas.modelRequests).toHaveLength(callsBeforeAnswer);
+
+    await page.reload();
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    await expect(form.locator('textarea')).toHaveValue(answer);
+    await expect(submit).toBeEnabled();
+    expect((await savedQuestion())?.form?.submitted).toBe(false);
+    await page.evaluate((id) => {
+      const runtime = window as any;
+      const request = runtime.apiFetch;
+      const endpoint = `/api/conversations/${id}/send`;
+      runtime.apiFetch = (url: string, options: { body?: string }) => {
+        if (url === endpoint || url === endpoint + '/stream') {
+          runtime.formAnswerForRetry = JSON.parse(options.body || '{}');
+        }
+        return request(url, options);
+      };
+    }, cid);
+    await submit.click();
+    await expect(form).toHaveClass(/\bis-submitted\b/);
+    await expect(page.locator('#chat-history').getByText(researcherReply, { exact: false })).toBeVisible();
+    await expect.poll(async () => (await task())?.status).toBe('done');
+    expect((await task())?.task_id).toBe(taskId);
+    await expect.poll(() => modelOrkas.modelRequests.length).toBe(callsBeforeAnswer + 2);
+    const replay = await page.evaluate(() => (window as any).formAnswerForRetry);
+    expect(replay?.content).toContain(answer);
+    expect(await modelOrkas.invoke('groupChat.send', { ...replay, cid, client_msg_id: 'duplicate-form-answer' }))
+      .toMatchObject({ ok: true });
+    await page.reload();
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    await expect(form).toHaveClass(/\bis-submitted\b/);
+    await expect(submit).toHaveCount(0);
+    const history = (await modelOrkas.invoke<{ history: Array<{ from: string; text: string }> }>('conversations.history', { cid })).history;
+    expect(history.filter((row: { from: string; text: string }) => row.from === 'user' && row.text.includes(answer))).toHaveLength(1);
+    expect(modelOrkas.modelRequests).toHaveLength(callsBeforeAnswer + 2);
+  });
+
   test('recovers a failed delegated agent from the visible retry action', async ({
     modelOrkas,
   }) => {

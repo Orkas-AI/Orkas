@@ -91,7 +91,7 @@
     "typebox": "1.4.3"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-ai": "^1.8.0",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@modelcontextprotocol/server": "2.3.1",
     "adm-zip": "^0.6.1",
@@ -103,6 +103,7 @@
     "mammoth": "^1.12.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.2.108",
+    "psl": "1.15.0",
     "quickjs-emscripten": "0.32.0",
     "sharp": "^0.35.5",
     "socks-proxy-agent": "^8.0.5",
@@ -119,9 +120,16 @@
     "@hono/node-server": "2.1.6",
     "esbuild": "0.28.1",
     "tar": "$tar",
-    "node-gyp": { "tar": "file:scripts/node-gyp-tar-compat" },
-    "fastembed": { "onnxruntime-node": { ".": "1.22.0", "adm-zip": "$adm-zip" } },
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "node-gyp": {
+      "tar": "file:scripts/node-gyp-tar-compat"
+    },
+    "fastembed": {
+      "onnxruntime-node": {
+        ".": "1.22.0",
+        "adm-zip": "$adm-zip"
+      }
+    }
   },
   "build": {
     "appId": "com.orkas.desktop",

@@ -121,7 +121,7 @@ describe('parseEbur128Summary', () => {
 // one loudnorm pass left it at -16.6, still outside the delivery's 2 LU, so the advice could not
 // be followed to the end. normalize_loudness now measures first and applies that measurement.
 describe('normalize_loudness reaches the delivery loudness', () => {
-  const { ffmpeg } = bundledFfmpegPaths();
+  const { ffmpeg, ffprobe } = bundledFfmpegPaths();
 
   it('turns a loudnorm measurement into second-pass options, and refuses an incomplete one', () => {
     const measured = '{"input_i":"-28.25","input_tp":"-6.16","input_lra":"11.00","input_thresh":"-38.57","target_offset":"4.43"}';
@@ -130,6 +130,41 @@ describe('normalize_loudness reaches the delivery loudness', () => {
     expect(loudnormMeasuredOptions('no json here')).toBeNull();
     expect(normalizeLoudnessAudioFilter('measured_I=-28.25:linear=true')).toMatch(/^loudnorm=I=-14:TP=-1:LRA=11:measured_I=-28\.25:linear=true,aresample=/);
     expect(normalizeLoudnessAudioFilter()).toMatch(/^loudnorm=I=-14:TP=-1:LRA=11,aresample=/);
+  });
+
+  it.skipIf(!ffmpeg || !ffprobe).each([6, 6.4])('preserves a %s-second audio track when normalizing a six-second picture', async (audioSeconds) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-normalize-duration-'));
+    try {
+      const input = path.join(dir, 'input.mp4');
+      const output = path.join(dir, 'normalized.mp4');
+      const made = spawnSync(ffmpeg!, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=25:d=6',
+        '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=48000:duration=${audioSeconds},volume=4,aformat=channel_layouts=stereo`,
+        '-c:v', 'libx264', '-c:a', 'aac', input], { encoding: 'utf8', timeout: 15_000 });
+      expect(made.status, made.stderr).toBe(0);
+      const durations = (file: string) => {
+        const probed = spawnSync(ffprobe!, ['-v', 'error', '-show_entries', 'stream=codec_type,duration',
+          '-of', 'json', file], { encoding: 'utf8', timeout: 15_000 });
+        expect(probed.status, probed.stderr).toBe(0);
+        return JSON.parse(probed.stdout).streams.map((stream: { codec_type: string; duration: string }) =>
+          [stream.codec_type, Number(stream.duration)]);
+      };
+      expect(durations(input)).toEqual([['video', 6], ['audio', audioSeconds]]);
+      const result = await editVideo({ op: 'normalize_loudness', inputAbsPath: input, outputAbsPath: output });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(durations(output)).toEqual([['video', 6], ['audio', audioSeconds]]);
+      const decoded = spawnSync(ffmpeg!, ['-v', 'error', '-i', output, '-map', '0:a:0',
+        '-ac', '1', '-ar', '8000', '-f', 'f32le', 'pipe:1'], { timeout: 15_000 });
+      expect(decoded.status, decoded.stderr.toString()).toBe(0);
+      // A container can report the right end time even if normalizing dropped audible samples.
+      // Allow a single AAC frame of rounding at the end of the track.
+      expect(decoded.stdout.length / 4 / 8000).toBeGreaterThanOrEqual(audioSeconds - 1024 / 48000);
+      const tail = decoded.stdout.subarray((Math.round(audioSeconds * 8000) - 800) * 4);
+      let energy = 0;
+      for (let offset = 0; offset < tail.length; offset += 4) energy += tail.readFloatLE(offset) ** 2;
+      expect(energy / (tail.length / 4)).toBeGreaterThan(0.0001);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(!ffmpeg)('brings a quiet music bed under a short voice within 2 LU of -14 LUFS', async () => {

@@ -2,13 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { t } from '../../../i18n.js';
 import { createPendingCliText } from '../text-phase.js';
 import {
-  armKillWatchdog, LineSplitter, reapCliAfterProtocolTerminal, rpcErrorMessage, spawnCli, type LocalBackend,
+  armKillWatchdog, LineSplitter, StderrTail, reapCliAfterProtocolTerminal, rpcErrorMessage, spawnCli, type LocalBackend,
 } from './base.js';
 
 const CLI_NAME = 'ZCode';
 const ARGV = ['app-server', '--stdio'];
 
-type Terminal = { status: 'completed' | 'failed' | 'cancelled' | 'timeout'; error?: string; nativeError?: string };
+type Terminal = { status: 'completed' | 'failed' | 'cancelled' | 'timeout'; error?: string; nativeError?: string; exitCode?: number };
 
 /** The ZCode legacy stdio protocol settles on a session event, independently
  * of the request that accepted the prompt and of the app-server lifetime. */
@@ -19,6 +19,7 @@ export const zcodeBackend: LocalBackend = {
       return;
     }
     const child = spawnCli(opts.binPath, ARGV, opts.cwd);
+    const tail = new StderrTail();
     const started = Date.now();
     const inputId = randomUUID();
     opts.onEvent({ type: 'process-info', pid: child.pid ?? -1, cmd: opts.binPath, args: ARGV, cwd: opts.cwd });
@@ -64,9 +65,11 @@ export const zcodeBackend: LocalBackend = {
         if (stopping) clearTimeout(stopping);
         opts.signal.removeEventListener('abort', stop);
         if (result.status !== 'completed' || terminalText === '') pendingText.finalizeCommentary();
+        const stderrTail = result.status === 'failed' || result.status === 'timeout' ? tail.toString() : '';
         opts.onEvent({
           type: 'done', ...result, output: result.status === 'completed' ? (terminalText ?? pendingText.output()) : '',
           sessionId, durationMs: Date.now() - started,
+          ...(stderrTail ? { stderrTail } : {}),
           ...(watchdog.fired() && !opts.signal.aborted ? { timeoutKind: watchdog.fired() } : {}),
         });
         reapCliAfterProtocolTerminal(child);
@@ -195,10 +198,13 @@ export const zcodeBackend: LocalBackend = {
       const lines = new LineSplitter();
       child.stdout.setEncoding('utf8').on('data', chunk => lines.push(chunk, readLine));
       child.stdout.on('end', () => lines.flush(readLine));
-      child.stderr.resume();
+      child.stderr.setEncoding('utf8').on('data', chunk => { if (!settled) tail.push(chunk); });
       child.once('error', error => finish(failed('cli_agent.session_start_failed', error.message)));
-      child.once('close', () => finish(opts.signal.aborted ? { status: 'cancelled' }
-        : watchdog.fired() ? { status: 'timeout' } : failed()));
+      child.once('close', code => finish(opts.signal.aborted ? { status: 'cancelled' }
+        : watchdog.fired() ? { status: 'timeout' }
+        : typeof code === 'number' && code !== 0
+          ? { status: 'failed', error: `cli exited with code ${code}`, exitCode: code }
+          : failed()));
       if (opts.signal.aborted) stop();
       else send({ id: 1, method: requestedSession ? 'session/resume' : 'session/create', params: startParams });
     });

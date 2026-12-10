@@ -80,6 +80,44 @@ afterEach(async () => {
 });
 
 describe('global recycle bin', () => {
+  it('preserves a global conversation when a mixed sync batch is restored twice', async () => {
+    const paths = await import('../../../src/main/paths');
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const recycle = await import('../../../src/main/features/recycle_bin');
+    const project = await projects.createProject(UID, 'Separate Project');
+    if (!project.ok) throw new Error('project fixture failed');
+    const pid = project.project.project_id;
+    const { conversation_id: cid } = await chats.createConversation(UID, { title: 'Global conversation' });
+    const transcriptRel = `cloud/chats/${cid}.jsonl`;
+    const index = path.join(paths.userChatsDir(UID), '_index.json');
+    const noteRel = `cloud/projects/${pid}/contexts/note.md`;
+    const note = path.join(paths.projectFilesDir(UID, pid), 'note.md');
+    await fsp.mkdir(path.dirname(note), { recursive: true });
+    await fsp.writeFile(note, 'Separate project note');
+    const batch = await recycle.createRecycleBatch(UID, [transcriptRel, noteRel]);
+    if (!batch) throw new Error('archive fixture failed');
+    const archived = batch.metadata?.chat_index_rows?.find(row => row.conversation_id === cid);
+    expect(archived).toMatchObject({ conversation_id: cid });
+    expect(archived?.project_id).toBeUndefined();
+
+    expect(await chats.deleteConversation(UID, cid, null)).toBe(true);
+    await fsp.rm(note);
+    const restored = await recycle.restoreRecycleBatch(UID, batch.id);
+    expect(restored.restored_paths).toEqual(expect.arrayContaining([transcriptRel, noteRel]));
+    expect(restored.failed_paths).toEqual([]);
+    expect(restored.reactivated_paths).toContain(transcriptRel);
+    expect(await fsp.readFile(note, 'utf8')).toBe('Separate project note');
+    expect(await chats.getConversation(UID, cid, null)).toMatchObject({ conversation_id: cid, title: 'Global conversation' });
+    const firstIndex = await fsp.readFile(index, 'utf8');
+
+    const repeated = await recycle.restoreRecycleBatch(UID, batch.id);
+    expect(repeated.skipped_paths).toEqual(expect.arrayContaining([transcriptRel, noteRel]));
+    expect(repeated.reactivated_paths).toEqual([]);
+    expect(await fsp.readFile(index, 'utf8')).toBe(firstIndex);
+    expect(await chats.getConversation(UID, cid, null)).toMatchObject({ conversation_id: cid, title: 'Global conversation' });
+  });
+
   it.each([false, true])('archives and restores metadata and drafts without a transcript (project=%s)', async project => {
     const paths = await import('../../../src/main/paths');
     const recycle = await import('../../../src/main/features/recycle_bin');
@@ -249,12 +287,13 @@ describe('global recycle bin', () => {
   it('does not restore relationship metadata through an ancestor symlink', async () => {
     const paths = await import('../../../src/main/paths');
     const recycle = await import('../../../src/main/features/recycle_bin');
-    const relPath = 'cloud/contexts/note.txt';
-    const source = path.join(paths.userCloudRoot(UID), 'contexts', 'note.txt');
+    const relPath = 'cloud/auto_tasks/at_1234abcd/config.json';
+    const source = path.join(paths.userCloudRoot(UID), 'auto_tasks', 'at_1234abcd', 'config.json');
     const pid = 'p_recovery';
     const projectFile = paths.projectMetaFile(UID, pid);
+    const config = JSON.stringify({ id: 'at_1234abcd', project_id: pid, content: 'Recoverable automation' });
     await fsp.mkdir(path.dirname(source), { recursive: true });
-    await fsp.writeFile(source, 'recoverable original');
+    await fsp.writeFile(source, config);
     const batch = await recycle.createRecycleBatch(UID, [relPath], Date.now(), {
       project_rows: [{ project_id: pid, name: 'Recovered Project' }],
     });
@@ -268,7 +307,7 @@ describe('global recycle bin', () => {
     expect(restored.restored_paths).toEqual([relPath]);
     expect(restored.reactivated_paths).toEqual([]);
     expect(await fsp.readdir(outside)).toEqual([]);
-    expect(await fsp.readFile(source, 'utf8')).toBe('recoverable original');
+    expect(await fsp.readFile(source, 'utf8')).toBe(config);
 
     await fsp.unlink(path.dirname(projectFile));
     const retried = await recycle.restoreRecycleBatch(UID, batch!.id);
@@ -971,6 +1010,57 @@ describe('global recycle bin', () => {
     expect(restored.failed_paths.sort()).toEqual(batch.items.map((item) => item.path).sort());
     expect(restored.reactivated_paths).toEqual([]);
     expect(await projects.listProjects(UID)).toEqual([]);
+  });
+
+  it.each([false, true])('only recreates projects supported by a mixed archive (existing file=%s)', async existingFile => {
+    const paths = await import('../../../src/main/paths');
+    const projects = await import('../../../src/main/features/projects');
+    const recycle = await import('../../../src/main/features/recycle_bin');
+    const fixtures = [];
+    for (const name of ['Recoverable Project', 'Missing Archive Project']) {
+      const created = await projects.createProject(UID, name);
+      if (!created.ok) throw new Error('project fixture failed');
+      const pid = created.project.project_id;
+      const file = path.join(paths.projectFilesDir(UID, pid), 'note.md');
+      const rel = `cloud/projects/${pid}/contexts/note.md`;
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, name);
+      fixtures.push({ pid, file, rel, name });
+    }
+    const [recoverable, missing] = fixtures;
+    const batch = await recycle.createRecycleBatch(UID, fixtures.map(project => project.rel));
+    if (!batch) throw new Error('archive fixture failed');
+    expect(batch.metadata?.project_rows?.map(row => row.project_id).sort()).toEqual(
+      fixtures.map(project => project.pid).sort(),
+    );
+    for (const { pid } of fixtures) expect(await projects.deleteProject(UID, pid)).toMatchObject({ ok: true });
+    expect(await projects.listProjects(UID)).toEqual([]);
+    const missingArchive = path.join(paths.userRecycleDir(UID), batch.id, 'files', missing.rel.slice('cloud/'.length));
+    const missingBytes = await fsp.readFile(missingArchive);
+    await fsp.unlink(missingArchive);
+    if (existingFile) {
+      await fsp.mkdir(path.dirname(recoverable.file), { recursive: true });
+      await fsp.writeFile(recoverable.file, 'Newer local note');
+    }
+
+    const result = await recycle.restoreRecycleBatch(UID, batch.id);
+    expect(result.restored_paths).toEqual(existingFile ? [] : [recoverable.rel]);
+    expect(result.skipped_paths).toEqual(existingFile ? [recoverable.rel] : []);
+    expect(result.failed_paths).toEqual([missing.rel]);
+    expect(result.reactivated_paths).toEqual([`cloud/projects/${recoverable.pid}/project.json`]);
+    expect((await projects.listProjects(UID)).map(project => project.project_id)).toEqual([recoverable.pid]);
+    expect(await fsp.readFile(recoverable.file, 'utf8')).toBe(existingFile ? 'Newer local note' : recoverable.name);
+    expect(fs.existsSync(missing.file)).toBe(false);
+
+    await fsp.writeFile(missingArchive, missingBytes);
+    const retried = await recycle.restoreRecycleBatch(UID, batch.id);
+    expect(retried.restored_paths).toEqual([missing.rel]);
+    expect(retried.failed_paths).toEqual([]);
+    expect(retried.reactivated_paths).toEqual([`cloud/projects/${missing.pid}/project.json`]);
+    expect((await projects.listProjects(UID)).map(project => project.project_id).sort()).toEqual(
+      fixtures.map(project => project.pid).sort(),
+    );
+    expect(await fsp.readFile(missing.file, 'utf8')).toBe(missing.name);
   });
 
   it('restores a project delete cascade while showing only the project in the recycle bin', async () => {

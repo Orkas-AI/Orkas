@@ -68,6 +68,23 @@ describe('connector catalog', () => {
     }
   });
 
+  it('describes paused ad drafts and reviewed edits for both ad connectors in every desktop locale', async () => {
+    const { CONNECTOR_CATALOG } = await import('../../../../src/main/features/connectors/catalog');
+    const { SUPPORTED_LANGS } = await import('../../../../src/main/i18n');
+    const tiktok = CONNECTOR_CATALOG.find(row => row.id === 'tiktok-ads')!;
+    for (const language of SUPPORTED_LANGS) {
+      const table = JSON.parse(readFileSync(new URL(`../../../../src/renderer/locales/${language}.json`, import.meta.url), 'utf8'));
+      const tiktokCopy = table['connectors.catalog.tiktok-ads.description'];
+      const metaCopy = table['connectors.catalog.meta-ads.description'];
+      expect(tiktokCopy, language).toBeTruthy();
+      expect(metaCopy, language).toEqual(tiktokCopy);
+      if (language === 'en') expect(tiktokCopy).toMatch(/paused drafts.*edit targeting and creatives/);
+      if (language === 'zh') expect(tiktokCopy).toMatch(/暂停的广告草稿.*编辑定向和素材/);
+      const catalogCopy = tiktok[`description_${language}` as keyof typeof tiktok];
+      if (catalogCopy) expect(tiktokCopy).toEqual(catalogCopy);
+    }
+  });
+
   it('provides a localized HTTPS guide for every built-in connector that requires setup fields', async () => {
     const { CONNECTOR_CATALOG } = await import('../../../../src/main/features/connectors/catalog');
     const setupEntries = CONNECTOR_CATALOG.filter((entry) => entry.connection_setup?.fields?.length);
@@ -225,7 +242,7 @@ describe('connector catalog', () => {
       local_cli: {
         provider: 'xero',
         package_name: '@xeroapi/xero-command-line',
-        package_version: '0.0.7',
+        package_version: '0.0.8',
         executable: 'xero',
       },
       transport_template: {
@@ -261,7 +278,7 @@ describe('connector catalog', () => {
       ...japan.JAPAN_COMMERCE_ENTRIES,
     ];
 
-    expect(auditedEntries).toHaveLength(102);
+    expect(auditedEntries).toHaveLength(103);
     expect(auditedEntries.map((entry) => entry.id)).toEqual(expect.arrayContaining(['shopee', 'tiktok-shop']));
     const idsByIconHash = new Map<string, string[]>();
     for (const entry of auditedEntries) {
@@ -282,6 +299,7 @@ describe('connector catalog', () => {
     expect(duplicateBrandGroups).toEqual([
       ['feishu', 'lark'],
       ['paypal', 'paypal-sandbox'],
+      ['square', 'square-oauth'],
     ]);
   });
 
@@ -562,16 +580,23 @@ describe('connector catalog', () => {
     expect(klaviyoUrl.searchParams.get('beta')).toBe('false');
     expect(klaviyoUrl.searchParams.get('toolsets')).toContain('campaigns:write');
     expect(klaviyoUrl.searchParams.get('toolsets')).toContain('profiles:write');
-    expect(klaviyo?.allowed_tools).toHaveLength(178);
+    const klaviyoScopes = new Set(klaviyoUrl.searchParams.get('toolsets')?.split(','));
+    expect(klaviyoScopes).toContain('reviews:read');
+    expect(klaviyoScopes).toContain('reviews:write');
+    expect(klaviyoScopes).not.toContain('data-privacy:write');
+    expect(klaviyo?.required_oauth_scopes || []).not.toContain('reviews:read');
+    expect(klaviyo?.required_oauth_scopes || []).not.toContain('reviews:write');
+    expect(klaviyo?.allowed_tools).toHaveLength(181);
     expect(klaviyo?.allowed_tools).toEqual(expect.arrayContaining([
       'get_account_details',
       'create_campaign',
       'send_campaign',
       'create_catalog_item',
       'subscribe_profile_to_marketing',
+      'get_reviews', 'get_review', 'update_review',
     ]));
     expect(klaviyo?.allowed_tools).not.toContain('request_profile_deletion');
-    expect(klaviyo?.allowed_tools).not.toContain('update_review');
+    expect(klaviyo?.allowed_tools).not.toContain('create_webhook');
     expect(Object.keys(klaviyo?.tool_policies || {}).sort()).toEqual(
       [...(klaviyo?.allowed_tools || [])].sort(),
     );
@@ -585,6 +610,9 @@ describe('connector catalog', () => {
         risk: 'H', confirmation: 'fresh', sensitive_operation: 'bulk_or_automation',
       },
       delete_campaign: { risk: 'D', confirmation: 'destructive' },
+      get_reviews: { risk: 'R', confirmation: 'none' },
+      get_review: { risk: 'R', confirmation: 'none' },
+      update_review: { risk: 'H', confirmation: 'fresh', sensitive_operation: 'business_record' },
     });
 
     const paypal = catalog.findCatalogEntry('paypal');
@@ -699,7 +727,11 @@ describe('connector catalog', () => {
       );
       return createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
     };
-    expect(policyHash(klaviyo)).toBe('594e57c7b0db79d1b027bd44dfa79bdbff7c8ac37a780cb11da9792c4f67a01b');
+    const reviewActions = new Set(['get_reviews', 'get_review', 'update_review']);
+    const existingKlaviyoPolicies = Object.fromEntries(Object.entries(klaviyo?.tool_policies || {})
+      .filter(([name]) => !reviewActions.has(name)));
+    expect(policyHash(klaviyo ? { ...klaviyo, tool_policies: existingKlaviyoPolicies } : null))
+      .toBe('594e57c7b0db79d1b027bd44dfa79bdbff7c8ac37a780cb11da9792c4f67a01b');
 
     for (const [entry, hash] of [
       [klaviyo, '482faf16fa2b3b994b189126789c060c271491df4b1f473ff85917fa092ccc92'],

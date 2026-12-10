@@ -56,10 +56,11 @@
 
 import { createHash } from 'node:crypto';
 import type { CustomModelImageSupport } from './custom-model-image-support';
-import type { LLMProvider, ProviderContextBudget, CompletionParams, CompletionResult, Message } from '#core-agent';
+import type { LLMProvider, ProviderContextBudget, ProviderContextImageProjection, CompletionParams, CompletionResult, ImageInputPolicy, Message } from '#core-agent';
 import type { ProviderEmptyKind, ProviderTerminationCategory, StreamEvent, Usage } from '#core-agent';
 import { classifyKeyFailure, formatKeyFailure, type KeyFailureKind } from './auth-error';
-import { markCooldown } from './profile-cooldown';
+import { getCooldown, markCooldown } from './profile-cooldown';
+import { providerModelLabel } from './user-visible-errors';
 import { createLogger } from '../../logger';
 import { getRetryErrorPolicyConfig } from '../../features/client_config';
 import { COMMITTED_STREAM_RATE_LIMIT_CODE, isProviderRateLimitError, isTerminalRecoveryError, classifyTransientNetworkError, classifyRetryableErrorWithPolicy, type RetryableErrorKind } from '../../../core-agent/src/shared/errors';
@@ -154,6 +155,7 @@ export interface RotatingCandidate {
    * managed models set this per model because one profile fronts multiple
    * independent upstreams. */
   cooldownId?: string;
+  cooldownProbe?: true;
   /** The (provider, model) this candidate binds to. Required because
    *  rotation may cross provider boundaries (e.g. primary openai/gpt-5.4
    *  → fallback anthropic/claude-opus-4.7). We override `params.model`
@@ -161,7 +163,13 @@ export interface RotatingCandidate {
    *  (AgentRunner) doesn't need to know which candidate is active. */
   providerId: string;
   modelId: string;
+  /** User preference bound to this exact candidate. Explicit caller controls win. */
+  thinkingLevel?: CompletionParams['reasoning'];
+  /** Capacity of this exact candidate, resolved with its output allowance.
+   * Omitted only by legacy standalone providers without model metadata. */
   contextWindow?: number;
+  /** Reflect endpoint-confirmed overflow in this custom configuration's budget. */
+  onContextOverflow?: () => void;
   /** Model-default output cap for this exact candidate. AgentRunner enters
    *  the wrapper with the primary model's generated default in params; when
    *  rotation crosses models/providers, replace that generated value with
@@ -171,6 +179,7 @@ export interface RotatingCandidate {
    * Zero means text-only. Undefined preserves caller input for backwards
    * compatibility with non-chat/internal test candidates. */
   maxInputImages?: number;
+  imageInputPolicy?: ImageInputPolicy;
   /** Only custom models carry an explicit API capability observation. */
   imageSupport?: CustomModelImageSupport;
   /** Factory is deferred-async because external providers need core-agent
@@ -181,6 +190,13 @@ export interface RotatingCandidate {
    * visible content, refresh the credential and make the next build use it.
    * Returns false when refresh is unavailable or failed. */
   refreshCredential?: () => Promise<boolean>;
+}
+
+function candidateImageProjection(candidate?: RotatingCandidate): ProviderContextImageProjection | undefined {
+  const configuredLimit = candidate?.imageSupport?.unsupported ? 0 : candidate?.maxInputImages;
+  if (configuredLimit === undefined || !Number.isFinite(configuredLimit)) return undefined;
+  const limit = Math.max(0, Math.trunc(configuredLimit));
+  return { limit, project: messages => boundMessagesForImageLimit(messages, limit) };
 }
 
 /**
@@ -292,9 +308,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
 
   const providerId = config.providerId;
   const networkRetryAttempts = Math.max(0, config.networkRetryAttempts ?? NETWORK_RETRY_ATTEMPTS);
-  const networkRetryDelayMs = config.networkRetryDelayMs ?? ((attempt: number) => {
-    return Math.min(NETWORK_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1), NETWORK_RETRY_MAX_DELAY_MS);
-  });
+  const retryDelayOverride = config.networkRetryDelayMs;
   const firstEventTimeoutMs = Math.max(1, config.firstEventTimeoutMs ?? PROVIDER_FIRST_EVENT_TIMEOUT_MS);
   const normalEmptyRetryAttempts = Math.max(
     0,
@@ -306,9 +320,13 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
   // later model rounds in this agent run. This is run-local only; only
   // credential failures enter the persisted cooldown.
   const unavailableProfiles = new Set<string>();
+  const passedCooldownProbes = new Set<string>();
   // Throttling can be model-specific even when models share one credential.
   // Skip only that candidate for this task; a new user request starts fresh.
   const rateLimitedCandidates = new Set<string>();
+  // The provider does not have this model. Its credential may still serve
+  // another configured model, so only this candidate is skipped for the run.
+  const missingModelCandidates = new Set<string>();
   // A candidate whose temporary failure (5xx, timeout, dropped connection) a
   // later candidate outlived in the same call: proof the failure was its own.
   // It stays eligible, but each later call tries it once without retrying in
@@ -324,6 +342,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
   const cooldownIdFor = (candidate: RotatingCandidate): string => (
     candidate.cooldownId || candidate.profileId
   );
+  const isCooldownProbe = (candidate: RotatingCandidate): boolean => (
+    candidate.cooldownProbe === true && !passedCooldownProbes.has(cooldownIdFor(candidate))
+  );
 
   /** One configured model of one credential: throttling and service failures can be model-specific. */
   const modelKeyFor = (candidate: RotatingCandidate): string => (
@@ -337,16 +358,21 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     lacksRequiredImages(candidate)
     || unavailableProfiles.has(cooldownIdFor(candidate))
     || rateLimitedCandidates.has(modelKeyFor(candidate))
+    || missingModelCandidates.has(modelKeyFor(candidate))
+    || getCooldown(cooldownIdFor(candidate))?.providerWait === true
   );
   // Pin a committed model through its bounded recovery.
   // Prefer a currently serving candidate when pricing the next request.
   let recoveryCandidate: RotatingCandidate | undefined;
-  const budgetCandidate = (): RotatingCandidate | undefined => {
+  const nextCandidate = (): RotatingCandidate | undefined => {
     const canPrepare = (candidate: RotatingCandidate) => !isUnavailable(candidate)
       && !modelContextWindowBelowMinimum(candidate.contextWindow);
-    const first = recoveryCandidate
+    return recoveryCandidate
       ?? candidates.find(candidate => canPrepare(candidate) && !outlivedCandidates.has(modelKeyFor(candidate)))
       ?? candidates.find(canPrepare);
+  };
+  const budgetCandidate = (): RotatingCandidate | undefined => {
+    const first = nextCandidate();
     return typeof first?.contextWindow === 'number' ? first : undefined;
   };
   /** `served` served a call in which the `failed` candidates had a temporary failure. */
@@ -354,7 +380,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     for (const key of failed) outlivedCandidates.add(key);
     outlivedCandidates.delete(modelKeyFor(served));
   };
-  let servedCandidate: RotatingCandidate | undefined;
+  let servedBudget: ProviderContextBudget | undefined;
+  let servedImageProjection: ProviderContextImageProjection | undefined;
   const candidateBudgets = new WeakMap<RotatingCandidate, ProviderContextBudget>();
   const budgetFor = (candidate?: RotatingCandidate): ProviderContextBudget | undefined => {
     if (!candidate || typeof candidate.contextWindow !== 'number') return undefined;
@@ -370,6 +397,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         candidate.profileId, candidate.providerId, candidate.modelId, candidate.contextWindow, output,
       ])).digest('hex'),
       model: candidate.modelId, contextWindow: candidate.contextWindow, maxOutputTokens: output,
+      imagePolicy: candidate.imageInputPolicy,
     });
     candidateBudgets.set(candidate, budget);
     return budget;
@@ -384,6 +412,14 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       unavailableProfiles.add(cooldownIdFor(candidate));
     }
   };
+  function fallbackNotice(reason: Extract<StreamEvent, { type: 'provider_fallback' }>['reason'], cand: RotatingCandidate,
+    index: number, next: RotatingCandidate, status?: number): StreamEvent {
+    return {
+      type: 'provider_fallback', reason, providerId: cand.providerId, toProviderId: next.providerId,
+      candidateIndex: index + 1, candidateCount: candidates.length,
+      ...(status === undefined ? {} : { httpStatus: status, fromModel: providerModelLabel(cand.providerId, cand.modelId, cand.profileId) }),
+    };
+  }
 
   const reportCandidates = (): void => {
     config.onCandidatesObserved?.({
@@ -415,7 +451,19 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
   let terminalRateLimit: Error | undefined;
 
   function observeFailure(cand: RotatingCandidate, params: CompletionParams, error: unknown, committed = false): void {
+    if (isCooldownProbe(cand)) unavailableProfiles.add(cooldownIdFor(cand));
+    const { status } = providerErrorFacts(error, false);
+    const waitMs = status !== undefined ? providerRetryAfterMs(error) : undefined;
+    if (waitMs) {
+      markCooldown(cooldownIdFor(cand), 'rate_limit', `HTTP ${status}`, waitMs, true);
+    }
     if (terminalRateLimit) throw terminalRateLimit;
+    // The endpoint itself refused the request size (not host admission): a
+    // catalog-derived custom window was too large for this deployment.
+    if (cand.providerId === 'custom' && error instanceof Error && error.name === 'ContextOverflowError'
+      && (error as { admissionChecked?: boolean }).admissionChecked !== true) {
+      cand.onContextOverflow?.();
+    }
     if (cand.providerId === 'custom' && params.messages.some(message => messageImageCount(message) > 0)) {
       cand.imageSupport?.observeRejection(error);
     }
@@ -444,10 +492,15 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
    *  generated default follows the candidate. Auxiliary semantic calls mark
    *  `provider_default`, omit a call-specific cap, and keep that omission
    *  across fallback. */
-  function paramsFor(cand: RotatingCandidate, params: CompletionParams, observeImages = true): CompletionParams {
+  function paramsFor(cand: RotatingCandidate, params: CompletionParams, observeImages = true,
+    imageProjection = candidateImageProjection(cand)): CompletionParams {
     if (lacksRequiredImages(cand)) throw new ProviderCandidatesUnavailableError(config.requireImageInput);
     const { recoverCandidateContext: _recover, ...outbound } = params;
+    const preference = params.reasoning === undefined ? cand.thinkingLevel : undefined;
     const next = { ...outbound, model: cand.modelId,
+      ...(preference ? { reasoning: preference } : {}),
+      ...(preference && cand.providerId === 'custom'
+        ? { requestMetadata: { ...outbound.requestMetadata, modelThinkingPreference: true } } : {}),
       ...(config.onRequestFailure ? { onRequestFailure: config.onRequestFailure } : {}),
     };
     // On OpenAI Sol, short mode omits the redundant 30-minute TTL and keeps
@@ -456,15 +509,14 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       && next.cacheRetention === 'long') {
       next.cacheRetention = 'short';
     }
-    const imageLimit = cand.imageSupport?.unsupported ? 0 : cand.maxInputImages;
-    if (typeof imageLimit === 'number' && Number.isFinite(imageLimit)) {
-      next.messages = boundMessagesForImageLimit(params.messages, imageLimit);
+    if (imageProjection) {
+      next.messages = imageProjection.project(params.messages);
       // W4-2 evidence: a text-only model silently loses every attached image
       // here, and the visible symptom is the model "admitting" it cannot see
       // — sampled users debugged that as their own mistake. Log the drop so
       // diagnosis has a recorded fact; the user-facing notice needs the
       // provider_fallback-style event plumbing (recorded in the plan doc).
-      if (imageLimit === 0 && observeImages) {
+      if (imageProjection.limit === 0 && observeImages) {
         const dropped = params.messages.reduce(
           (sum, message) => sum + messageImageCount(message),
           0,
@@ -514,7 +566,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     const skipped = new Set<RotatingCandidate>();
     const recoverable = new Map<RotatingCandidate, { main: number; summary: number; diagnostics: Record<string, number | string> }>();
     let maxSummary = 0;
-    const inputEstimates = new Map<Message[], number>();
+    const inputEstimates = new Map<ImageInputPolicy | undefined, Map<Message[], number>>();
     let capacityError: Error | undefined;
     const oldBudget = params.requestMetadata?.contextBudgetDiagnostics as Record<string, unknown> | undefined;
     const mod = candidates.some(c => typeof c.contextWindow === 'number') ? await import('#core-agent') : undefined;
@@ -524,7 +576,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       const cand = candidates[index];
       if (lacksRequiredImages(cand)) { skipped.add(cand); continue; }
       if (isUnavailable(cand)) continue;
-      const next = paramsFor(cand, params, false);
+      const imageProjection = candidateImageProjection(cand);
+      const next = paramsFor(cand, params, false, imageProjection);
       const window = cand.contextWindow;
       if (!mod || window === undefined) {
         admitted.set(cand, next);
@@ -535,25 +588,34 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       const ceiling = Math.floor(usable * mod.CONTEXT_COMPACTION_TRIGGER_RATIO);
       // Core preparation owns the measured estimate for this exact request,
       // priced for the budget candidate. Diagnostics are not an authority for
-      // lowering admission. Other providers/models and projected inputs use
-      // the ordinary raw estimate.
+      // lowering admission. Reuse a projected measurement only for the same
+      // source messages and image limit.
       const measured = params.requestTokenEstimate;
+      const candidateBudget = budgetFor(cand);
+      const sameImageScope = measured?.imageLimit === undefined || measured.imageLimit === imageProjection?.limit;
       const validMeasurement = measured && (measured.budget
-        ? measured.budget.key === budgetFor(cand)?.key
+        ? measured.budget.key === candidateBudget?.key
         : cand.providerId === providerId || cand === priced)
-        && measured.model === next.model && measured.messages === next.messages
+        && measured.budget?.imagePolicy === cand.imageInputPolicy
+        && measured.model === next.model && sameImageScope
+        && (measured.imageLimit === undefined ? measured.messages === next.messages : measured.messages === params.messages)
         && measured.systemPrompt === next.systemPrompt && measured.tools === next.tools
         && Number.isSafeInteger(measured.tokens) && measured.tokens >= 0
         && (measured.source === 'anchored' || measured.source === 'estimated');
-      let input = validMeasurement ? measured.tokens : inputEstimates.get(next.messages);
+      const imagePolicy = cand.imageInputPolicy;
+      let estimates = inputEstimates.get(imagePolicy);
+      if (!estimates) inputEstimates.set(imagePolicy, estimates = new Map());
+      let input = validMeasurement ? measured.tokens : estimates.get(next.messages);
       if (input === undefined) {
-        input = mod.estimateCompletionRequestInputTokens(next);
-        inputEstimates.set(next.messages, input);
+        input = mod.estimateCompletionRequestInputTokens(next, imagePolicy);
+        estimates.set(next.messages, input);
       }
-      const anchored = !validMeasurement && next.messages === params.messages && oldBudget?.estimate_source === 'anchored'
+      const anchored = !validMeasurement && sameImageScope && next.messages === params.messages && oldBudget?.estimate_source === 'anchored'
+        && (measured?.budget ? measured.budget.key === candidateBudget?.key : !imagePolicy)
         && typeof oldBudget.estimated_input_tokens === 'number' && Number.isSafeInteger(oldBudget.estimated_input_tokens)
         && oldBudget.estimated_input_tokens > input;
       if (anchored) input = oldBudget!.estimated_input_tokens as number;
+      const imageRejected = imagePolicy && !Number.isFinite(mod.imageInputTokenAdjustment(next.messages, imagePolicy));
       const budget: Record<string, number | string> = {
         version: 1, candidate_index: index + 1, budget_context_window: window,
         output_reservation: output, usable_input_tokens: usable, input_ceiling_tokens: ceiling,
@@ -576,7 +638,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         budget.emergency_result = emergencyResult;
       }
       next.requestMetadata = { ...next.requestMetadata, contextBudgetDiagnostics: budget };
-      if (Number.isSafeInteger(window) && window >= MIN_NATIVE_MODEL_CONTEXT_WINDOW
+      if (!imageRejected && Number.isSafeInteger(window) && window >= MIN_NATIVE_MODEL_CONTEXT_WINDOW
         && Number.isSafeInteger(output) && output > 0 && output < window) {
         if (input <= ceiling) {
           admitted.set(cand, next);
@@ -707,9 +769,19 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     return null;
   }
 
-  function shouldRetryCurrentCandidate(failure: PreCommitFailure, attemptMs: number): boolean {
+  function shouldRetryCurrentCandidate(failure: PreCommitFailure, attemptMs: number, err: unknown): boolean {
     if (failure.retryCurrent === false || attemptMs >= SLOW_FAILURE_NO_RETRY_MS) return false;
+    if (providerErrorFacts(err, false).status !== undefined && (providerRetryAfterMs(err) ?? 0) > 0) return false;
     return failure.cooldownKind === null || failure.kind === 'network';
+  }
+
+  function networkRetryDelayMs(attempt: number, cand: RotatingCandidate, failure: PreCommitFailure, err: unknown): number {
+    if (retryDelayOverride) return retryDelayOverride(attempt);
+    const delayMs = Math.min(NETWORK_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1), NETWORK_RETRY_MAX_DELAY_MS);
+    if (cand.providerId !== 'custom' || !TEMPORARY_FAILURE_KINDS.has(failure.kind)) return delayMs;
+    // Give a transient 5xx from a custom upstream more time between the same bounded attempts.
+    const { status } = providerErrorFacts(err, false);
+    return status !== undefined && status >= 500 && status <= 599 ? delayMs * 2 : delayMs;
   }
 
   /** A temporary failure that another candidate outliving it makes this candidate's own
@@ -805,6 +877,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     buffered: StreamEvent[];
     cleanup: () => void;
     dispose: () => void;
+    imageProjection?: ProviderContextImageProjection;
+    contextBudget?: ProviderContextBudget;
   } | { rotatable: true; err: unknown; failure: PreCommitFailure; empty?: EmptyObservation }
     | { rotatable: false; err: unknown; empty?: EmptyObservation }> {
     const parentSignal = (params as { signal?: AbortSignal }).signal;
@@ -872,8 +946,10 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       } catch { /* best-effort disposal */ }
     };
 
+    const imageProjection = candidateImageProjection(cand);
+    const contextBudget = budgetFor(cand);
     try {
-      const iter = provider.stream(paramsFor(cand, { ...params, signal: providerController.signal }));
+      const iter = provider.stream(paramsFor(cand, { ...params, signal: providerController.signal }, true, imageProjection));
       iterator = (iter as AsyncIterable<StreamEvent>)[Symbol.asyncIterator]();
     } catch (err) {
       disposeStream();
@@ -989,7 +1065,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       // First real content event — commit.
       buffered.push(ev);
       clearFirstEventTimer();
-      return { iterator, buffered, cleanup, dispose: disposeStream };
+      return { iterator, buffered, cleanup, dispose: disposeStream, imageProjection, contextBudget };
     }
   }
 
@@ -1025,7 +1101,25 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     name: providerId.charAt(0).toUpperCase() + providerId.slice(1),
 
     contextBudgetModel: () => budgetCandidate()?.modelId,
-    contextBudget: (phase = 'next') => budgetFor(phase === 'served' ? servedCandidate : budgetCandidate()),
+    contextImageProjection: phase => phase === 'served' ? servedImageProjection : candidateImageProjection(nextCandidate()),
+    contextBudget: (phase = 'next') => {
+      if (phase !== 'image') return phase === 'served' ? servedBudget : budgetFor(budgetCandidate());
+      // Only defer an image when even the widest eligible image route cannot
+      // fit it. An unknown window is not evidence of insufficient capacity.
+      let widest: ProviderContextBudget | undefined;
+      const imageRoutes: ProviderContextBudget[] = [];
+      for (const candidate of recoveryCandidate ? [recoveryCandidate] : candidates) {
+        if (isUnavailable(candidate) || candidate.maxInputImages === 0
+          || candidate.imageSupport?.unsupported === true || modelContextWindowBelowMinimum(candidate.contextWindow)) continue;
+        const budget = budgetFor(candidate);
+        if (!budget) return undefined;
+        imageRoutes.push(budget);
+        if (!widest || budget.contextWindow - budget.maxOutputTokens > widest.contextWindow - widest.maxOutputTokens) {
+          widest = budget;
+        }
+      }
+      return widest && { ...widest, imageRoutes };
+    },
 
     async complete(params: CompletionParams): Promise<CompletionResult> {
       if (config.requireImageInput && !params.messages.some(message => messageImageCount(message) > 0)) {
@@ -1058,7 +1152,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         const cand = candidates[i];
         if ((recoveryCandidate && cand !== recoveryCandidate) || isUnavailable(cand) || !admitted.has(cand)) continue;
         lastCand = cand;
-        const candidateRetries = outlivedCandidates.has(modelKeyFor(cand)) ? 0 : retryAttempts;
+        const probe = isCooldownProbe(cand);
+        const candidateRetries = probe || outlivedCandidates.has(modelKeyFor(cand)) ? 0 : retryAttempts;
 
         let networkRetry = 0;
         while (true) {
@@ -1070,11 +1165,13 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             throwIfAborted((params as { signal?: AbortSignal }).signal);
             const provider = await cand.build(usageObserver(requestRound, i + 1, ++requestAttempt));
             throwIfAborted((params as { signal?: AbortSignal }).signal);
+            const imageProjection = candidateImageProjection(cand);
+            const contextBudget = budgetFor(cand);
             const result = await provider.complete(paramsFor(cand, { ...params,
-              requestMetadata: admitted.get(cand)!.requestMetadata }));
+              requestMetadata: admitted.get(cand)!.requestMetadata }, true, imageProjection));
             throwIfAborted((params as { signal?: AbortSignal }).signal);
             if (isNormalEmptyCompletion(result)) {
-              if (normalEmptyRetry < allowedNormalEmptyRetries) {
+              if (!probe && normalEmptyRetry < allowedNormalEmptyRetries) {
                 normalEmptyRetry += 1;
                 log.warn('complete retrying normal terminal empty response', {
                   profile_id: maskId(cand.profileId),
@@ -1086,7 +1183,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
               throw new ProviderEmptyResponseError(cand.providerId, 'normal_end_empty');
             }
             config.onCandidateChosen?.({ profileId: cand.profileId, providerId: cand.providerId, modelId: cand.modelId });
-            servedCandidate = cand;
+            servedBudget = contextBudget;
+            servedImageProjection = imageProjection;
+            if (probe) passedCooldownProbes.add(cooldownIdFor(cand));
             config.onSuccess?.(cand.profileId, cand);
             for (const id of networkFailedThisCall) unavailableProfiles.add(id);
             recordOutlived(failedThisCall, cand);
@@ -1109,12 +1208,12 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             }
             lastFailure = failure;
 
-            if (await tryRefreshAuthentication(cand, failure, authRefreshAttempted)) {
+            if (!probe && await tryRefreshAuthentication(cand, failure, authRefreshAttempted)) {
               continue;
             }
 
             const attemptMs = performance.now() - attemptStartedAt;
-            if (shouldRetryCurrentCandidate(failure, attemptMs) && networkRetry < candidateRetries) {
+            if (networkRetry < candidateRetries && shouldRetryCurrentCandidate(failure, attemptMs, err)) {
               networkRetry += 1;
               log.warn('complete retrying current candidate', {
                 profile_id: maskId(cand.profileId),
@@ -1122,7 +1221,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
                 attempt: networkRetry,
                 max_attempts: candidateRetries,
               });
-              await sleep(networkRetryDelayMs(networkRetry), (params as { signal?: AbortSignal }).signal);
+              await sleep(networkRetryDelayMs(networkRetry, cand, failure, err), (params as { signal?: AbortSignal }).signal);
               continue;
             }
 
@@ -1132,7 +1231,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             } else if (failure.kind === 'network') {
               networkFailedThisCall.add(cooldownIdFor(cand));
             } else if (candidateModelUnavailable(err, failure)) {
-              unavailableProfiles.add(cooldownIdFor(cand));
+              missingModelCandidates.add(modelKeyFor(cand));
             }
             if (temporaryCandidateFailure(err, failure)) failedThisCall.add(modelKeyFor(cand));
             exhaustedNetwork = !failure.cooldownKind || failure.kind === 'network';
@@ -1194,7 +1293,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         if ((recoveryCandidate && cand !== recoveryCandidate) || isUnavailable(cand)) continue;
         const capacity = recoverable.get(cand);
         const draft = capacity && !recoveryCandidate && params.recoverCandidateContext
-          ? yield* params.recoverCandidateContext({ main: capacity.main, summary: capacity.summary, maxSummary }, {
+          ? yield* params.recoverCandidateContext({ main: capacity.main, summary: capacity.summary, maxSummary,
+              imagePolicy: cand.imageInputPolicy, imageProjection: candidateImageProjection(cand),
+              estimatedInputTokens: Number(capacity.diagnostics.estimated_input_tokens) }, {
               stream: summaryParams => streamCandidateSummary(cand, i, summaryParams),
             }) : undefined;
         throwIfAborted(params.signal);
@@ -1204,7 +1305,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
           const reduced = { ...params, messages: draft.messages, requestTokenEstimate: undefined };
           const projected = paramsFor(cand, reduced, false);
           const input = projected.messages === reduced.messages ? draft.inputTokens
-            : (await import('#core-agent')).estimateCompletionRequestInputTokens(projected);
+            : (await import('#core-agent')).estimateCompletionRequestInputTokens(projected, cand.imageInputPolicy);
           if (input <= capacity.main) {
             selected = { ...reduced, requestMetadata: { ...params.requestMetadata,
               contextBudgetDiagnostics: { ...capacity.diagnostics, estimated_input_tokens: input, estimate_source: 'estimated' } } };
@@ -1212,7 +1313,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         }
         if (!selected || isUnavailable(cand)) continue;
         lastCand = cand;
-        const candidateRetries = outlivedCandidates.has(modelKeyFor(cand)) ? 0 : retryAttempts;
+        const probe = isCooldownProbe(cand);
+        const candidateRetries = probe || outlivedCandidates.has(modelKeyFor(cand)) ? 0 : retryAttempts;
         let attempt: Awaited<ReturnType<typeof streamOne>> | null = null;
         let networkRetry = 0;
         let normalEmptyRetry = 0;
@@ -1252,7 +1354,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
 
             if (attempt.empty.kind === 'normal_end_empty') {
               lastErr = attempt.err;
-              if (normalEmptyRetry < allowedNormalEmptyRetries) {
+              if (!probe && normalEmptyRetry < allowedNormalEmptyRetries) {
                 normalEmptyRetry += 1;
                 normalEmptyRecoveryActive = true;
                 log.warn('stream retrying normal terminal empty response', {
@@ -1289,10 +1391,10 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
 
           const failure = attempt.failure;
           lastFailure = failure;
-          if (await tryRefreshAuthentication(cand, failure, authRefreshAttempted)) {
+          if (!probe && await tryRefreshAuthentication(cand, failure, authRefreshAttempted)) {
             continue;
           }
-          if (shouldRetryCurrentCandidate(failure, attemptMs) && networkRetry < candidateRetries) {
+          if (networkRetry < candidateRetries && shouldRetryCurrentCandidate(failure, attemptMs, attempt.err)) {
             networkRetry += 1;
             const reason = formatKeyFailure(attempt.err);
             log.warn('stream retrying current candidate', {
@@ -1301,8 +1403,11 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
               attempt: networkRetry,
               max_attempts: candidateRetries,
             });
-            yield { type: 'retry', attempt: networkRetry, reason };
-            await sleep(networkRetryDelayMs(networkRetry), (params as { signal?: AbortSignal }).signal);
+            const { status } = providerErrorFacts(attempt.err, false);
+            yield { type: 'retry', attempt: networkRetry, reason,
+              ...(status !== undefined ? { httpStatus: status,
+                model: providerModelLabel(cand.providerId, cand.modelId, cand.profileId), providerId: cand.providerId } : {}) };
+            await sleep(networkRetryDelayMs(networkRetry, cand, failure, attempt.err), (params as { signal?: AbortSignal }).signal);
             continue;
           }
 
@@ -1323,20 +1428,17 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
           }
           const failure = attempt.failure;
           const reason = formatKeyFailure(attempt.err);
+          const { status: upstreamStatus } = providerErrorFacts(attempt.err, false);
           const fallbackCandidate = candidates
             .slice(i + 1)
             .find((candidate) => admitted.has(candidate) && !isUnavailable(candidate));
           const hasFallback = !!fallbackCandidate;
+          let announced = false;
           if (failure.cooldownKind && failure.cooldownKind !== 'network') {
             markUnavailable(cand, failure.cooldownKind, reason);
-            if ((failure.kind === 'auth' || failure.kind === 'balance') && hasFallback) {
-              yield {
-                type: 'provider_fallback',
-                reason: failure.kind,
-                providerId: cand.providerId,
-                candidateIndex: i + 1,
-                candidateCount: candidates.length,
-              };
+            if (fallbackCandidate && (failure.kind === 'auth' || failure.kind === 'balance')) {
+              yield fallbackNotice(failure.kind, cand, i, fallbackCandidate, upstreamStatus);
+              announced = true;
             }
           } else if (isProviderNoFirstEventTimeout(attempt.err) && hasFallback) {
             if (perCallFirstEventTimeoutMs(params) === undefined) unavailableProfiles.add(cooldownIdFor(cand));
@@ -1352,7 +1454,11 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
           } else if (failure.kind === 'network') {
             networkFailedThisCall.add(cooldownIdFor(cand));
           } else if (candidateModelUnavailable(attempt.err, failure)) {
-            unavailableProfiles.add(cooldownIdFor(cand));
+            missingModelCandidates.add(modelKeyFor(cand));
+          }
+          if (!announced && fallbackCandidate && probe && upstreamStatus !== undefined) {
+            yield fallbackNotice(failure.kind === 'permission' || failure.kind === 'rate_limit' ? failure.kind : 'unavailable',
+              cand, i, fallbackCandidate, upstreamStatus);
           }
           if (temporaryCandidateFailure(attempt.err, failure)) failedThisCall.add(modelKeyFor(cand));
           exhaustedNetwork = !failure.cooldownKind || failure.kind === 'network';
@@ -1375,7 +1481,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
         try {
           if (draft && selected.messages === draft.messages) yield await draft.commit();
           config.onCandidateChosen?.({ profileId: cand.profileId, providerId: cand.providerId, modelId: cand.modelId });
-          servedCandidate = cand;
+          servedBudget = attempt.contextBudget;
+          servedImageProjection = attempt.imageProjection;
+          if (probe) passedCooldownProbes.add(cooldownIdFor(cand));
           config.onSuccess?.(cand.profileId, cand);
           // This candidate works, so the network failures collected above were
           // candidate-specific: keep those candidates out of the remaining

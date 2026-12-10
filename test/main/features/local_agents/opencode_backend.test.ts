@@ -164,10 +164,12 @@ describe('OpenCode prompt pipe transport', () => {
       signal: new AbortController().signal, timeoutMs: 10_000,
       onEvent: event => events.push(event),
     });
-    expect(events.find(event => event.type === 'done')).toMatchObject({
+    const done = events.find(event => event.type === 'done');
+    expect(done).toMatchObject({
       status: 'failed', exitCode: 1, protocolRecordCount: 1,
       protocolErrorSeen: true, error: 'configured model unavailable',
     });
+    expect(done?.sessionId).toBeUndefined();
     expect(events.some(event => event.type === 'stderr-line')).toBe(false);
   });
 

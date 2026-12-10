@@ -46,11 +46,13 @@ function _normalizeChatUseSelection(value) {
   const source = kind === 'skill' && _CHAT_SKILL_SOURCES.has(value.source)
     ? value.source
     : '';
+  const packageName = source === 'external' && typeof value.package_name === 'string' ? value.package_name.trim() : '';
   return {
     kind,
     id: id || name,
     name: name || id,
     ...(source ? { source } : {}),
+    ...(packageName ? { package_name: packageName } : {}),
   };
 }
 
@@ -62,7 +64,7 @@ function _normalizeChatUseSelections(value) {
   raw.forEach((item) => {
     const sel = _normalizeChatUseSelection(item);
     if (!sel) return;
-    const key = `${sel.kind}:${sel.kind === 'skill' ? (sel.source || '') : ''}:${sel.id || sel.name}`;
+    const key = JSON.stringify([sel.kind, sel.source, sel.package_name, sel.id || sel.name]);
     if (seen.has(key)) return;
     seen.add(key);
     out.push(sel);
@@ -257,10 +259,7 @@ function chatUseMessagePartsFromText(text) {
     if (selection) {
       parts.push({
         type: 'use',
-        kind: selection.kind,
-        id: selection.id,
-        name: selection.name,
-        ...(selection.kind === 'skill' && selection.source ? { source: selection.source } : {}),
+        ...selection,
       });
     }
     last = token.end;
@@ -456,7 +455,7 @@ function setChatUseSelection(target, selection, opts = {}) {
   input?.focus();
 }
 
-function setChatSkill(target, idOrName, maybeName, maybeSource) {
+function setChatSkill(target, idOrName, maybeName, maybeSource, packageName) {
   const id = String(idOrName || maybeName || '').trim();
   const name = String(maybeName || idOrName || '').trim();
   setChatUseSelection(target, id || name ? {
@@ -464,6 +463,7 @@ function setChatSkill(target, idOrName, maybeName, maybeSource) {
     id: id || name,
     name: name || id,
     ...(_CHAT_SKILL_SOURCES.has(maybeSource) ? { source: maybeSource } : {}),
+    ...(maybeSource === 'external' && packageName ? { package_name: packageName } : {}),
   } : null);
 }
 

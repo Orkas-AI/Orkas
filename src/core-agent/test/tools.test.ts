@@ -1032,19 +1032,71 @@ describe("Tools", () => {
         }
       });
 
-      it("names the content length when an offset is past the end", async () => {
+      it("reports that no continuation is needed at the end of a fully returned page", async () => {
         const fetchMock = stubRelease();
         try {
           const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
           const ctx: ToolContext = { state: {} };
           const full = (await webFetch.execute({ url: "https://example.test/release" }, ctx)).content;
           const result = await webFetch.execute(
-            { url: "https://example.test/release", maxChars: 4_000, offset: full.length + 10 },
+            { url: "https://example.test/release", maxChars: 4_000, offset: full.length },
             ctx,
           );
           expect(result.isError).toBe(true);
           expect(result.content).toContain("E_WEB_FETCH_OFFSET_OUT_OF_RANGE");
           expect(result.content).toContain(`(${full.length} characters)`);
+          expect(result.content).toMatch(/no extracted content remains/i);
+          expect(result.content).not.toContain('"offset":');
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
+
+      it("recovers the first missing range after an offset passes the end of a cached page", async () => {
+        const fetchMock = stubRelease();
+        try {
+          const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
+          const url = "https://example.test/release";
+          const runScopedLedger = new Map<string, unknown>();
+          const before = { state: { runScopedLedger, toolResultReadLedger: { epoch: 0 } } };
+          const after = { state: { runScopedLedger, toolResultReadLedger: { epoch: 1 } } };
+          await webFetch.execute({ url, maxChars: 4_000 }, before);
+          const tail = await webFetch.execute({ url, offset: 12_000 }, before);
+          const { end, total } = windowBody(tail.content);
+          expect(end).toBe(total);
+          expect(tail.content).toContain("BENCHMARK_TABLE_ROW");
+
+          const result = await webFetch.execute({ url, offset: total + 10 }, after);
+          expect(result.isError).toBe(true);
+          expect(result.content).toContain("E_WEB_FETCH_OFFSET_OUT_OF_RANGE");
+          expect(result.content).toContain('"offset": 4000');
+          expect(result.content).toContain('"maxChars": 4000');
+
+          const recovered = await webFetch.execute({ url, offset: 4_000, maxChars: 4_000 }, after);
+          expect(recovered.isError).toBeUndefined();
+          expect(windowBody(recovered.content)).toMatchObject({ start: 4_000, end: 8_000, total });
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
+
+      it("recovers from offset zero if the first fetch requested a position past the end", async () => {
+        const fetchMock = stubRelease();
+        try {
+          const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
+          const url = "https://example.test/release";
+          const ctx: ToolContext = { state: {} };
+          const result = await webFetch.execute({ url, offset: 100_000 }, ctx);
+          expect(result.isError).toBe(true);
+          expect(result.content).toContain("E_WEB_FETCH_OFFSET_OUT_OF_RANGE");
+          expect(result.content).toContain('"offset": 0');
+
+          const recovered = await webFetch.execute({ url, offset: 0, maxChars: 4_000 }, ctx);
+          expect(recovered.isError).toBeUndefined();
+          expect(recovered.content).toContain("Paragraph 0:");
+          expect(recovered.content).toContain('"offset": 4000');
           expect(fetchMock).toHaveBeenCalledTimes(1);
         } finally {
           vi.unstubAllGlobals();
@@ -1057,6 +1109,85 @@ describe("Tools", () => {
         ...Buffer.from("%PDF-1.7\n%"), 0xe2, 0xe3, 0xcf, 0xd3,
         ...Buffer.from("\n5 0 obj\n<< /Filter /FlateDecode >>\nstream\n"), 0x78, 0x9c, 0x00, 0xff, 0x10,
       ]);
+
+      it.each([pdfBytes.byteLength, MAX_WEB_FETCH_RESPONSE_BYTES + 1])(
+        "cancels a declared PDF body of %i bytes and returns PDF recovery",
+        async (declaredBytes) => {
+          const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+            controller.enqueue(pdfBytes);
+            controller.close();
+          });
+          const cancel = vi.fn();
+          const fetchMock = vi.fn(async () => new Response(
+            new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
+            {
+              headers: {
+                "content-type": "Application/PDF; version=1.7",
+                "content-length": String(declaredBytes),
+              },
+            },
+          ));
+          vi.stubGlobal("fetch", fetchMock);
+          try {
+            const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
+            const input = { url: "https://example.test/document" };
+            const ctx: ToolContext = { state: {} };
+            const first = await webFetch.execute(input, ctx);
+            const repeated = await webFetch.execute(input, ctx);
+            expect(first).toMatchObject({ isError: true });
+            expect(first.content).toContain("E_WEB_FETCH_BINARY_CONTENT");
+            expect(first.content).toMatch(/bash is available and the download is authorized/i);
+            expect(first.content).toContain("read_files");
+            expect(first.content).toMatch(/upload the original PDF/i);
+            expect(repeated.content).toContain("E_WEB_FETCH_NONRETRYABLE_CACHE_HIT");
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            expect(pull).not.toHaveBeenCalled();
+            expect(cancel).toHaveBeenCalledTimes(1);
+          } finally {
+            vi.unstubAllGlobals();
+          }
+        },
+      );
+
+      it.each([401, 403])("asks for an uploaded original on PDF HTTP %i", async (status) => {
+        vi.stubGlobal("fetch", vi.fn(async () => new Response("Access denied", {
+          status,
+          headers: { "content-type": "application/pdf" },
+        })));
+        try {
+          const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
+          const result = await webFetch.execute({ url: "https://example.test/private.pdf" }, { state: {} });
+          expect(result.isError).toBe(true);
+          expect(result.content).toContain(`HTTP ${status}`);
+          expect(result.content).toMatch(/upload the original PDF/i);
+          expect(result.content).not.toContain("E_WEB_FETCH_BINARY_CONTENT");
+          expect(result.content).not.toContain("bash");
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
+
+      it("preserves an in-flight cancellation when a PDF response arrives", async () => {
+        const controller = new AbortController();
+        const cancel = vi.fn();
+        vi.stubGlobal("fetch", vi.fn(async () => {
+          controller.abort();
+          return new Response(new ReadableStream({ cancel }, { highWaterMark: 0 }), {
+            headers: { "content-type": "application/pdf" },
+          });
+        }));
+        try {
+          const webFetch = getBuiltinTools().find((tool) => tool.name === "web_fetch")!;
+          const result = await webFetch.execute({ url: "https://example.test/document" }, {
+            state: {}, signal: controller.signal,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.content).toContain("was cancelled");
+          expect(cancel).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
 
       it.each([
         ["application/pdf", "a PDF document"],
@@ -1075,6 +1206,7 @@ describe("Tools", () => {
           expect(first.isError).toBe(true);
           expect(first.content).toContain("E_WEB_FETCH_BINARY_CONTENT");
           expect(first.content).toContain(`returned ${kind}`);
+          expect(first.content).toContain("read_files");
           expect(first.content).not.toContain("FlateDecode");
           expect(repeated.content).toContain("E_WEB_FETCH_NONRETRYABLE_CACHE_HIT");
           expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -1261,6 +1393,7 @@ describe("Tools", () => {
       const ctx: ToolContext = { state: {} };
       const result = await bash.execute({ command: "echo hello" }, ctx);
       expect(result.content).toContain('<command-result status="succeeded" exit_code="0"');
+      expect(result.content).toContain('evidence_scope="command_execution"');
       expect(result.content).toContain("<stdout>\nhello");
       expect(result.observations?.execution).toMatchObject({
         status: "succeeded",

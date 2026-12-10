@@ -11,7 +11,7 @@ import { t } from '../../i18n';
 import * as artifacts from '../chat_artifacts';
 import * as saved from '../saved_apps';
 import { AppError, WebAppRuntime, type AppTool, type Bundle } from './runtime';
-import { MANIFEST_FILE } from './catalog';
+import { MANIFEST_FILE, MAX_MANIFEST_BYTES } from './catalog';
 import type { AgentTool } from '#core-agent';
 import { appResource as scopedAppResource } from './resources';
 import { cancelForApp, type AppUsageScope } from '../connectors/action_confirm';
@@ -129,7 +129,7 @@ export async function resolveBundle(uid: string, source: Source): Promise<{ bund
     return {url,entry,bundle:{kind:isSaved?'saved' as const:'artifact' as const,key,title:'Interactive app',entry,appType,manifest:{sdkVersion:1,capabilities:[]},resolve}};
   }
   const stat = fs.statSync(manifestFile.absPath);
-  if (stat.size > 64 * 1024) throw new AppError('E_MANIFEST');
+  if (stat.size > MAX_MANIFEST_BYTES) throw new AppError('E_MANIFEST');
   let manifest: unknown;
   let manifestBytes: Buffer;
   try { manifestBytes = fs.readFileSync(manifestFile.absPath); manifest = JSON.parse(manifestBytes.toString('utf8')); } catch { throw new AppError('E_MANIFEST'); }
@@ -151,6 +151,12 @@ export async function resolveBundle(uid: string, source: Source): Promise<{ bund
 export async function openApp(uid: string, owner: number, source: Source) {
   const release = 'appId' in source ? await acquireBuiltinApp(uid,source.appId) : () => {};
   try {
+    if (getActiveUserId() !== uid) throw new AppError('E_CLOSED');
+    if ('appId' in source) {
+      const ready = await saved.prepareSavedAppForOpen(uid, source.appId);
+      if (getActiveUserId() !== uid) throw new AppError('E_CLOSED');
+      if (!ready) throw new AppError('E_BUSY');
+    }
     const found = await resolveBundle(uid, source);
     if (getActiveUserId() !== uid) throw new AppError('E_CLOSED');
     return found.bundle ? runtime.open(uid, owner, found.bundle) : { url: found.url, entry: found.entry };

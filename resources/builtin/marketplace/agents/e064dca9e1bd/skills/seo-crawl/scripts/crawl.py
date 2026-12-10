@@ -28,7 +28,7 @@ import sys
 import time
 import zlib
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies
 
 from url_safety import (
@@ -40,6 +40,13 @@ DEFAULT_UA = "OrkasSEOBot/1.0 (+https://orkas.ai; SEO/GEO diagnostics)"
 DEFAULT_TIMEOUT = 20.0
 MAX_REDIRECTS = 5
 MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB cap; SEO pages are small, guard runaways.
+MAX_LINKS_PER_PAGE = 500
+MAX_LABELS_PER_LINK = 3
+MAX_LINK_LABEL_CHARS = 160
+MAX_SAVED_CRAWL_BYTES = 16 * 1024 * 1024
+MAX_LINK_MATCHES = 16
+MAX_LINK_MATCH_BYTES = 4096
+SAVED_ROOT_CRAWL = Path(".orkas-seo-audit/crawl.json")
 
 _WORD_RE = re.compile(r"\b[\w'-]+\b", re.UNICODE)
 # CJK scripts write words without spaces: kana U+3040-30FF, han ext-A
@@ -299,11 +306,21 @@ class _PageParser(HTMLParser):
         self.links: list[dict] = []
         self.headings: list[dict] = []   # {level, text}
         self.images: list[dict] = []      # {src, alt}
-        self.anchors: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self._anchor_href: str | None = None
+        self._anchor_text: list[str] = []
         self.jsonld_raw: list[str] = []
         self._text_parts: list[str] = []
         self._blocks: list[str] = []       # completed body-prose blocks, in order
         self._block_buf: list[str] = []     # text of the block currently open
+        # A bypass ("skip to content") link is the page's first focusable
+        # element, ahead of the masthead and headings. A block holding only an
+        # in-page anchor before any heading or page chrome is that link, not
+        # the page's opening prose; an in-page CTA after them still counts.
+        self._a_inpage: list[bool] = []     # open <a> elements: href is "#..."
+        self._block_has_prose = False
+        self._block_has_inpage = False
+        self._chrome_seen = False
         self._nonbody_depth = 0             # inside nav/header/footer/aside
         self._skip_depth = 0
         self._in_title = False
@@ -324,8 +341,10 @@ class _PageParser(HTMLParser):
             self.links.append(a)
         elif tag == "img":
             self.images.append({"src": a.get("src", ""), "alt": a.get("alt", None) if "alt" in a else None})
-        elif tag == "a" and "href" in a:
-            self.anchors.append(a["href"])
+        elif tag == "a":
+            # Starting a new anchor also closes an unclosed one.
+            self.finish_anchor()
+            self._anchor_href = a.get("href")
         elif tag in _HEADING_TAGS:
             self._heading_level = int(tag[1])
             self._heading_buf = []
@@ -342,6 +361,11 @@ class _PageParser(HTMLParser):
             self._flush_block()
         if tag in _NONBODY_TAGS:
             self._nonbody_depth += 1
+        if tag == "a":
+            self._a_inpage.append(a.get("href", "").strip().startswith("#"))
+        # After the flush above: text closed by this tag came before it.
+        if tag in _NONBODY_TAGS or tag in _HEADING_TAGS:
+            self._chrome_seen = True
 
     def handle_startendtag(self, tag, attrs):
         # void/self-closing forms (e.g. <meta .../>, <img .../>, <link .../>)
@@ -352,6 +376,10 @@ class _PageParser(HTMLParser):
             self._nonbody_depth -= 1
         if tag in _HEADING_TAGS:
             self._heading_level = 0
+        if tag == "a":
+            self.finish_anchor()
+            if self._a_inpage:
+                self._a_inpage.pop()
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -369,6 +397,10 @@ class _PageParser(HTMLParser):
             self._nonbody_depth -= 1
         if tag in _SKIP_TEXT_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
+        if tag == "a":
+            self.finish_anchor()
+            if self._a_inpage:
+                self._a_inpage.pop()
 
     def handle_data(self, data):
         if self._in_title:
@@ -379,20 +411,37 @@ class _PageParser(HTMLParser):
             self._heading_buf.append(data)
         if self._skip_depth == 0:
             self._text_parts.append(data)
+            if self._anchor_href:
+                self._anchor_text.append(data)
             # Body-prose block stream: exclude heading text (own field) and
             # page-chrome containers so first_content_block is the first real
             # paragraph. visible_text/text_sample/word_count are unaffected.
             if self._heading_level == 0 and self._nonbody_depth == 0:
                 self._block_buf.append(data)
+                if data.strip():
+                    if self._a_inpage and self._a_inpage[-1]:
+                        self._block_has_inpage = True
+                    else:
+                        self._block_has_prose = True
+
+    def finish_anchor(self) -> None:
+        if self._anchor_href is not None:
+            label = _norm("".join(self._anchor_text))[:MAX_LINK_LABEL_CHARS]
+            self.anchors.append((self._anchor_href, label))
+            self._anchor_href = None
+            self._anchor_text.clear()
 
     def visible_text(self) -> str:
         return " ".join("".join(self._text_parts).split())
 
     def _flush_block(self) -> None:
         block = " ".join("".join(self._block_buf).split())
-        if block:
+        bypass_link = self._block_has_inpage and not self._block_has_prose and not self._chrome_seen
+        if block and not bypass_link:
             self._blocks.append(block)
         self._block_buf = []
+        self._block_has_prose = False
+        self._block_has_inpage = False
 
     def first_content_block(self) -> str:
         """First paragraph-level block of body prose (headings and nav/header/
@@ -456,6 +505,7 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
         p.feed(html or "")
     except Exception:
         pass  # best-effort on malformed markup
+    p.finish_anchor()
 
     origin = "{0.scheme}://{0.netloc}".format(urlsplit(page_url))
 
@@ -472,8 +522,9 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
 
     # links split by origin
     internal, external = [], []
-    anchors = p.anchors or _raw_anchor_hrefs(html or "")
-    for href in anchors:
+    labels_by_url: dict[str, list[str]] = {}
+    anchors = p.anchors or [(href, "") for href in _raw_anchor_hrefs(html or "")]
+    for href, label in anchors:
         href = href.strip()
         if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
             continue
@@ -482,7 +533,15 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
         if sp.scheme not in ("http", "https"):
             continue
         target_origin = "{0.scheme}://{0.netloc}".format(sp)
-        (internal if target_origin == origin else external).append(absu)
+        if target_origin == origin:
+            internal.append(absu)
+            if label:
+                labels = labels_by_url.setdefault(absu, [])
+                if len(labels) < MAX_LABELS_PER_LINK and label not in labels:
+                    labels.append(label)
+        else:
+            external.append(absu)
+    internal_links = sorted(set(internal))[:MAX_LINKS_PER_PAGE]
 
     # images / alt coverage
     images = [{"src": urljoin(page_url, im["src"].strip()) if im["src"] else "", "alt": im["alt"]}
@@ -554,8 +613,9 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
         "images": images[:200],
         "internal_link_count": len(internal),
         "external_link_count": len(external),
-        "internal_links": sorted(set(internal))[:500],
-        "external_links": sorted(set(external))[:500],
+        "internal_links": internal_links,
+        "internal_link_labels": {url: labels_by_url[url] for url in internal_links if url in labels_by_url},
+        "external_links": sorted(set(external))[:MAX_LINKS_PER_PAGE],
         "has_structured_data": len(jsonld_objs) > 0,
         "structured_data_types": jsonld_types,
         "structured_data": jsonld_objs[:50],
@@ -620,6 +680,97 @@ def representative_internal_links(links: list[str], limit: int = 12) -> list[str
     return selected
 
 
+def additional_internal_links(links: list[str], representatives: list[str], page_url: str) -> tuple[list[str], int]:
+    """Bound the link inventory for strategy without changing audit sampling.
+
+    These are discovered URLs, not fetched or classified landing pages.
+    Fragment variants refer to the same page; queries retain their identity.
+    The omission count refers only to the already capped crawl inventory.
+    """
+    seen = {url.split("#", 1)[0] for url in [page_url, *representatives]}
+    selected = []
+    omitted = 0
+    encoded_bytes = 2  # JSON array brackets
+    for link in links:
+        url = link.split("#", 1)[0]
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        cost = len(json.dumps(url, ensure_ascii=False).encode("utf-8")) + (2 if selected else 0)
+        if len(selected) >= 64 or encoded_bytes + cost > 4096:
+            omitted += 1
+            continue
+        selected.append(url)
+        encoded_bytes += cost
+    return selected, omitted
+
+
+def _saved_root_page() -> dict:
+    workspace = Path.cwd().resolve()
+    try:
+        path = (workspace / SAVED_ROOT_CRAWL).resolve()
+        if not path.is_relative_to(workspace) or not path.is_file():
+            raise ValueError("provide a saved root crawl in the current workspace")
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_SAVED_CRAWL_BYTES + 1)
+    except (OSError, RuntimeError):
+        raise ValueError("could not read the saved root crawl in the current workspace") from None
+    if len(raw) > MAX_SAVED_CRAWL_BYTES:
+        raise ValueError("saved root crawl exceeds the lookup size limit")
+    try:
+        saved = json.loads(raw)
+        page, = saved["data"]["pages"]
+        origin = urlsplit(page["url"])
+        links = page["internal_links"]
+        if (saved["ok"] is not True or origin.scheme not in ("http", "https") or not origin.netloc
+                or not isinstance(links, list) or len(links) > MAX_LINKS_PER_PAGE
+                or not all(isinstance(link, str) for link in links)
+                or not isinstance(page.get("internal_link_labels", {}), dict)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        raise ValueError("invalid saved root crawl") from None
+    return page
+
+
+def find_saved_links(terms: list[str]) -> dict:
+    phrases = [_norm(term).casefold() for term in terms]
+    if not 1 <= len(phrases) <= 8 or any(not phrase or len(phrase) > 120 for phrase in phrases):
+        raise ValueError("provide 1 to 8 nonempty --term values of at most 120 characters")
+    page = _saved_root_page()
+    source = urlsplit(page["url"])
+    labels_by_url = page.get("internal_link_labels", {})
+    seen = {page["url"].split("#", 1)[0]}
+    matches = []
+    omitted = 0
+    encoded_bytes = 2  # JSON array brackets
+    for link in page["internal_links"]:
+        url = link.split("#", 1)[0]
+        if not url or url in seen:
+            continue
+        target = urlsplit(url)
+        if (target.scheme, target.netloc) != (source.scheme, source.netloc):
+            continue
+        labels = labels_by_url.get(link, [])
+        if not isinstance(labels, list):
+            labels = []
+        labels = [label[:MAX_LINK_LABEL_CHARS] for label in labels[:MAX_LABELS_PER_LINK] if isinstance(label, str)]
+        matched_label = next((label for label in labels if any(phrase in label.casefold() for phrase in phrases)), None)
+        path_and_query = urlunsplit(("", "", target.path, target.query, ""))
+        location = unquote(path_and_query).casefold()
+        if matched_label is None and not any(phrase in location for phrase in phrases):
+            continue
+        seen.add(url)
+        match = {"url": url, "anchor_text": matched_label or next(iter(labels), None)}
+        cost = len(json.dumps(match, ensure_ascii=False).encode("utf-8")) + (2 if matches else 0)
+        if len(matches) >= MAX_LINK_MATCHES or encoded_bytes + cost > MAX_LINK_MATCH_BYTES:
+            omitted += 1
+            continue
+        matches.append(match)
+        encoded_bytes += cost
+    return {"ok": True, "source_url": page["url"], "evidence": "discovered",
+            "matches": matches, "matches_omitted": omitted}
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Site-level context (robots.txt) + CLI entry
 # ─────────────────────────────────────────────────────────────────────────
@@ -677,14 +828,23 @@ def crawl_url(url: str, timeout: float, ua: str, with_robots: bool = True) -> di
 
 def main(argv):
     ap = argparse.ArgumentParser(prog="seo-crawl")
-    ap.add_argument("url", nargs="?", default=None, help="URL to fetch (omit when using --file)")
+    ap.add_argument("url", nargs="?", default=None, help="URL to fetch in live crawl mode")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     ap.add_argument("--user-agent", default=DEFAULT_UA)
     ap.add_argument("--no-robots", action="store_true")
-    ap.add_argument("--file", default=None, help="read HTML from a local file instead of fetching")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--file", default=None, help="read HTML from a local file instead of fetching")
+    modes.add_argument("--find-links", action="store_true", help="search discovered links in the saved root crawl")
+    ap.add_argument("--term", action="append", default=[], help="literal URL or anchor text to match with --find-links")
     ap.add_argument("--base-url", default=None, help="base URL for link resolution with --file")
     ap.add_argument("--out", default=None, help="write full JSON here; stdout then carries a compact summary")
     args = ap.parse_args(argv)
+    if args.find_links:
+        if args.url or args.out or args.base_url:
+            raise ValueError("--find-links reads only the saved root crawl and accepts no URL or output path")
+        return find_saved_links(args.term)
+    if args.term:
+        raise ValueError("--term requires --find-links")
     if args.file:
         data = crawl_file(args.file, args.base_url)
     else:
@@ -699,12 +859,16 @@ def main(argv):
         with out_path.open("w", encoding="utf-8") as fh:
             json.dump(result, fh, ensure_ascii=False)
         pg = data["pages"][0]
+        representatives = representative_internal_links(pg["internal_links"])
+        additional, omitted = additional_internal_links(pg["internal_links"], representatives, pg["url"])
         return {"ok": True, "out": args.out, "summary": {
             "url": pg["url"], "status_code": pg["status_code"], "title": pg["title"],
             "word_count": pg["word_count"], "is_indexable": pg["is_indexable"],
             "structured_data_types": pg["structured_data_types"],
             "internal_link_count": pg["internal_link_count"],
-            "representative_internal_links": representative_internal_links(pg["internal_links"])}}
+            "representative_internal_links": representatives,
+            "additional_internal_links": additional,
+            "additional_internal_links_omitted": omitted}}
     return result
 
 

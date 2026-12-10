@@ -17,6 +17,10 @@ export interface OfficeCreation {
   fingerprint: string;
   attempt: 1 | 2;
   status: Status;
+  /** Input refused before dispatch: recorded only to carry a receipt; spends no attempt. */
+  beforeDispatch?: true;
+  /** Host observed cancellation/timeout before promotion; unchanged input may be retried. */
+  interrupted?: true;
 }
 
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -66,7 +70,10 @@ export class OfficeCreationJournal {
       || typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.fingerprint)
       || ![1, 2].includes(value.attempt)
       || !['started', 'retryable', 'failed', 'published', 'unknown'].includes(value.status)
-      || (value.finalPath !== undefined && (typeof value.finalPath !== 'string' || !path.isAbsolute(value.finalPath)))) {
+      || (value.finalPath !== undefined && (typeof value.finalPath !== 'string' || !path.isAbsolute(value.finalPath)))
+      || (value.beforeDispatch !== undefined && (value.beforeDispatch !== true || value.status !== 'retryable' || value.attempt !== 1))
+      || (value.interrupted !== undefined && (value.interrupted !== true || value.status !== 'retryable'
+        || value.attempt !== 1 || value.beforeDispatch || value.finalPath !== undefined))) {
       throw new Error('Invalid creation record');
     }
     return value;
@@ -87,6 +94,9 @@ export class OfficeCreationJournal {
     target = pathIdentity(target);
     return fileEditLock(this.lockKey).runExclusive(() => {
       const prior = this.atPath(target);
+      // A later explicit create may recover a confirmed interruption even when
+      // the cancelled turn never delivered its receipt to the model.
+      if (retryOf === undefined && prior?.interrupted && prior.requestedPath === target) retryOf = prior.id;
       if (retryOf !== undefined) {
         if (typeof retryOf !== 'string' || !ID.test(retryOf)) {
           if (!prior) return { error: 'Omit retry_of for an initial creation.' };
@@ -101,15 +111,24 @@ export class OfficeCreationJournal {
         if (!prior || prior.id !== original.id || original.requestedPath !== target) {
           return { error: 'A correction must retain its original requested path.' };
         }
+        // Input refused before dispatch spent no attempt: this is the first dispatch.
+        if (original.beforeDispatch) {
+          const operation: OfficeCreation = { version: 1, id: original.id, requestedPath: original.requestedPath,
+            fingerprint, attempt: 1, status: 'started' };
+          this.write(`operation-${operation.id}`, operation);
+          return { operation };
+        }
         if (original.status !== 'retryable' || original.attempt !== 1) {
           return { operation: original, error: 'This creation has no correction attempt available.' };
         }
-        if (original.fingerprint === fingerprint) return { operation: original, error: 'Correct the rejected input before retrying.' };
-        const operation: OfficeCreation = { ...original, fingerprint, attempt: 2, status: 'started' };
+        if (!original.interrupted && original.fingerprint === fingerprint) return { operation: original, error: 'Correct the rejected input before retrying.' };
+        const operation: OfficeCreation = { version: 1, id: original.id, requestedPath: original.requestedPath,
+          fingerprint, attempt: 2, status: 'started' };
         this.write(`operation-${operation.id}`, operation);
         return { operation };
       }
-      if (prior && !(allowExistingWord && prior.status === 'published' && fs.existsSync(prior.finalPath || target))) {
+      if (prior && !prior.beforeDispatch
+        && !(allowExistingWord && prior.status === 'published' && fs.existsSync(prior.finalPath || target))) {
         return { operation: prior, error: prior.status === 'retryable'
           ? 'Use retry_of with this failed operation_id for its one corrected attempt.'
           : 'This creation cannot be repeated. Edit the existing artifact; a missing file does not authorize recreation.' };
@@ -120,6 +139,31 @@ export class OfficeCreationJournal {
       this.write(`path-${keyFor(target)}`, { id: operation.id });
       this.write(`operation-${operation.id}`, operation);
       return { operation };
+    });
+  }
+
+  /**
+   * Requester decision 2026-12-05: input refused before dispatch gets a receipt
+   * so the creation Skills may correct it, without spending an attempt (an
+   * input-only refusal leaves the initial creation available). An existing
+   * operation at the path is returned unchanged; otherwise a correctable record
+   * is reserved that the next initial or `retry_of` call replaces.
+   */
+  async refuse(target: string, fingerprint: string, retryOf: unknown, allowExistingWord: boolean): Promise<OfficeCreation | undefined> {
+    target = pathIdentity(target);
+    return fileEditLock(this.lockKey).runExclusive(() => {
+      const prior = this.atPath(target);
+      if (retryOf !== undefined) {
+        // A rejected correction may only repeat the receipt for its original request.
+        return prior?.id === retryOf && prior.requestedPath === target ? prior : undefined;
+      }
+      if (prior && (prior.beforeDispatch
+        || !(allowExistingWord && prior.status === 'published' && fs.existsSync(prior.finalPath || target)))) return prior;
+      const operation: OfficeCreation = { version: 1, id: randomUUID(), requestedPath: target, fingerprint,
+        attempt: 1, status: 'retryable', beforeDispatch: true };
+      this.write(`path-${keyFor(target)}`, { id: operation.id });
+      this.write(`operation-${operation.id}`, operation);
+      return operation;
     });
   }
 
@@ -153,13 +197,29 @@ export class OfficeCreationJournal {
     });
   }
 
-  async finish(operation: OfficeCreation, status: Status): Promise<void> {
+  async finish(operation: OfficeCreation, status: Status, interrupted = false): Promise<void> {
     await fileEditLock(this.lockKey).runExclusive(() => {
       const current = this.operation(operation.id);
       if (current.attempt !== operation.attempt || current.status !== 'started') throw new Error('Stale creation attempt');
       const next = { ...current, status };
+      if (interrupted && status === 'retryable' && current.attempt === 1) {
+        // No bytes were promoted. Release a previously bound collision-safe
+        // alias so recovery can reserve a different output without stale refs.
+        if (current.finalPath) {
+          const identity = pathIdentity(current.finalPath);
+          if (identity !== current.requestedPath) {
+            if (this.atPath(identity)?.id !== current.id) throw new OfficeCreationStateError();
+            const key = `path-${keyFor(identity)}`;
+            if (this.directory) fs.rmSync(path.join(this.directory, `${key}.json`));
+            else this.memory.delete(key);
+          }
+        }
+        delete next.finalPath;
+        next.interrupted = true;
+      }
       this.write(`operation-${current.id}`, next);
       Object.assign(operation, next);
+      if (!next.finalPath) delete operation.finalPath;
     });
   }
 }

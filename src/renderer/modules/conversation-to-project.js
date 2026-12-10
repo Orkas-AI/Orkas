@@ -103,6 +103,9 @@ async function _applyConversationMoved(cid, moved) {
   if (typeof _sortConversationCacheForSidebar === 'function') _sortConversationCacheForSidebar();
   if (typeof renderConversationList === 'function') renderConversationList();
   if (typeof _refreshChatHeader === 'function') _refreshChatHeader();
+  if (typeof refreshWorkspaceChip === 'function' && cid === currentCid && currentView === 'conversation') {
+    void refreshWorkspaceChip();
+  }
   if (typeof loadProjects === 'function') {
     try { await loadProjects(true); } catch (_) { /* sidebar counts refresh on the next load */ }
   }

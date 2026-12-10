@@ -13,6 +13,7 @@ import { bundledFfmpegPaths, bundledWhisperPaths } from '../util/bundled-runtime
 import { redactPaths } from '../util/redact';
 import { logErrorSummary } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
+import { sha256OfFileStream } from '../util/sha256';
 import { createLogger } from '../logger';
 import { getCurrentLang } from '../i18n';
 import { writeJson } from '../storage';
@@ -1535,10 +1536,14 @@ export async function videoStudioReferencedVisualAssetSignature(
     if (!abs || visited.has(abs) || SEGMENT_VISUAL_SIGNATURE_EXCLUDED_AUDIO_RE.test(abs)) continue;
     if (allowedRootsAbs && !isPathAllowed(abs, allowedRootsAbs)) throw new Error('Visual resource is outside the readable scope.');
     visited.add(abs);
-    const bytes = await fs.readFile(abs);
+    if (!(await fs.stat(abs)).isFile()) throw new Error('Visual resource must be a regular file.');
     const rel = path.relative(compositionDirAbs, abs).replace(/\\/g, '/');
+    if (path.extname(abs).toLowerCase() !== '.css') {
+      assets.push([rel, await sha256OfFileStream(abs)]);
+      continue;
+    }
+    const bytes = await fs.readFile(abs);
     assets.push([rel, crypto.createHash('sha256').update(bytes).digest('hex')]);
-    if (path.extname(abs).toLowerCase() !== '.css') continue;
     const css = bytes.toString('utf8');
     for (const ref of new Set([...extractCssImports(css), ...extractCssUrls(css)])) {
       queue.push({ ref, baseDirAbs: path.dirname(abs) });
@@ -2564,7 +2569,7 @@ export function chineseTranscriptPrompt(lang: string): string {
 }
 
 /** Match offline audio projects: the bundled Intel macOS Metal path can corrupt recognition. */
-const whisperDeviceArgs = (): string[] => (process.platform === 'darwin' && process.arch === 'x64' ? ['-ng'] : []);
+export const whisperDeviceArgs = (): string[] => (process.platform === 'darwin' && process.arch === 'x64' ? ['-ng'] : []);
 
 export function buildSpeechTranscribeArgs(
   modelPath: string,
@@ -2713,8 +2718,11 @@ export function endedWithRecording(parsed: unknown, endMs: number): unknown | nu
   return clampWhisperTimesToEnd(parsed, endMs);
 }
 
-/** A whisper result with every time past `endMs` ended there and every segment or word
- *  starting at or after it dropped; anything else is left for the usual checks. Pure. */
+/** A whisper result with every time past `endMs` ended there and every segment starting at or
+ *  after it dropped. Words a kept segment times from the end on were still said: the recognizer
+ *  had stretched that segment (2026-12-07: the last one of a 45.4 s cut ran to 54.1 s, its last
+ *  sentence from 46 s, and four talking-head runs lost it from their captions), so its times are
+ *  scaled from its start to end with the recording. Anything else is left for the usual checks. Pure. */
 export function clampWhisperTimesToEnd(parsed: unknown, endMs: number): unknown {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !(endMs > 0)) return parsed;
   const rows = (parsed as WhisperJsonObject).transcription;
@@ -2730,7 +2738,18 @@ export function clampWhisperTimesToEnd(parsed: unknown, endMs: number): unknown 
   const transcription = rows.filter((row) => !startsAfter(row)).map((row) => {
     const kept = ended(row);
     const tokens = kept && typeof kept === 'object' && !Array.isArray(kept) ? (kept as WhisperJsonObject).tokens : undefined;
-    return Array.isArray(tokens) ? { ...(kept as WhisperJsonObject), tokens: tokens.filter((token) => !startsAfter(token)).map(ended) } : kept;
+    if (!Array.isArray(tokens)) return kept;
+    const from = timing(row)?.from ?? 0;
+    const last = Math.max(-Infinity, ...tokens.filter(isTextToken).map((token) => timing(token)?.to ?? -Infinity));
+    if (!tokens.some((token) => isTextToken(token) && startsAfter(token)) || !(last > endMs) || !(endMs > from)) {
+      return { ...(kept as WhisperJsonObject), tokens: tokens.filter((token) => !startsAfter(token)).map(ended) };
+    }
+    const scale = (endMs - from) / (last - from);
+    const at = (ms: number) => Math.round(from + (ms - from) * scale);
+    return { ...(kept as WhisperJsonObject), tokens: tokens.map((token) => {
+      const time = timing(token);
+      return time ? ended({ ...(token as WhisperJsonObject), offsets: { ...((token as WhisperJsonObject).offsets as object), from: at(time.from), to: at(time.to) } }) : token;
+    }) };
   });
   return { ...(parsed as WhisperJsonObject), transcription };
 }

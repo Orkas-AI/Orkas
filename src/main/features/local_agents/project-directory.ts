@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { localCliDirectoryFile, localCliSessionsFile, userAgentRuntimeConfigFile } from '../../paths';
-import { writeTextAtomicSync } from '../../storage';
+import { safeId, writeTextAtomicSync } from '../../storage';
 import { t } from '../../i18n';
 
 interface DirectoryRecord {
@@ -14,12 +14,14 @@ interface DirectoryRecord {
   directory: string;
   explicit: boolean;
   needs_confirmation?: boolean;
+  inherited_from_agent?: string;
 }
 
 export interface CodingDirectoryState {
   coding_project_dir?: string;
   coding_project_dir_explicit?: boolean;
   coding_project_dir_pending?: string;
+  coding_project_dir_agent_id?: string;
 }
 
 function readObject(file: string): Record<string, any> | null {
@@ -72,6 +74,7 @@ export function readCodingDirectory(uid: string, cid: string, legacy?: CodingDir
   if (record.version !== 1 || typeof record.directory !== 'string'
     || typeof record.explicit !== 'boolean'
     || (record.needs_confirmation !== undefined && typeof record.needs_confirmation !== 'boolean')
+    || (record.inherited_from_agent !== undefined && !safeId(record.inherited_from_agent))
     || (record.directory && !record.needs_confirmation && !path.isAbsolute(record.directory))) {
     throw new Error(t('errors.cli_directory_storage'));
   }
@@ -80,6 +83,7 @@ export function readCodingDirectory(uid: string, cid: string, legacy?: CodingDir
   return {
     coding_project_dir: record.directory,
     ...(record.explicit ? { coding_project_dir_explicit: true } : {}),
+    ...(record.inherited_from_agent ? { coding_project_dir_agent_id: record.inherited_from_agent } : {}),
   };
 }
 
@@ -89,17 +93,20 @@ export function readCodingDirectoryFromStateFile(uid: string, cid: string, file:
   return readCodingDirectory(uid, cid, () => readObject(file) || {});
 }
 
-export function writeCodingDirectory(uid: string, cid: string, directory: string, explicit: boolean, needsConfirmation = false): void {
+export function writeCodingDirectory(
+  uid: string, cid: string, directory: string, explicit: boolean, needsConfirmation = false, agentId?: string,
+): void {
   if (directory && !needsConfirmation && !path.isAbsolute(directory)) throw new Error(t('errors.path_not_dir'));
   writeRecord(uid, cid, { version: 1, directory, explicit: !!directory && explicit,
     ...(directory && needsConfirmation ? { needs_confirmation: true } : {}),
+    ...(directory && !needsConfirmation && agentId ? { inherited_from_agent: agentId } : {}),
   });
 }
 
 /** Never serialize the effective local overlay into cloud state. */
 export function cloudConversationState<T extends Record<string, any>>(state: T): T {
   if (!state || typeof state !== 'object' || Array.isArray(state)) return state;
-  const keys = ['coding_project_dir', 'coding_project_dir_explicit', 'coding_project_dir_pending'];
+  const keys = ['coding_project_dir', 'coding_project_dir_explicit', 'coding_project_dir_pending', 'coding_project_dir_agent_id'];
   if (!keys.some((key) => Object.prototype.hasOwnProperty.call(state, key))) return state;
   const cloud = { ...state };
   for (const key of keys) delete cloud[key];

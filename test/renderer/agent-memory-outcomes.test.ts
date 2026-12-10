@@ -8,10 +8,10 @@ const source = readFileSync(path.join(renderer, 'modules/agents.js'), 'utf8');
 const locales = Object.fromEntries(['en', 'zh'].map(locale => [locale,
   JSON.parse(readFileSync(path.join(renderer, `locales/${locale}.json`), 'utf8'))]));
 
-function memoryAction(action: 'add' | 'edit' | 'remove', options: { locale?: 'en' | 'zh'; commander?: boolean } = {}) {
+function memoryAction(action: 'remove', options: { locale?: 'en' | 'zh'; commander?: boolean } = {}) {
   const locale = options.locale || 'en';
   let click: ((event: any) => Promise<void>) | undefined;
-  const alerts: string[] = [], warnings: any[] = [];
+  const alerts: string[] = [], warnings: any[] = [], events: any[] = [];
   const invoke = vi.fn<(channel: string, payload?: any) => Promise<any>>(async () => ({ ok: true }));
   const host = { querySelectorAll: (selector: string) => selector === `[data-agent-memory-${action}]` ? [{
     getAttribute: () => 'Synthetic saved fact',
@@ -21,7 +21,7 @@ function memoryAction(action: 'add' | 'edit' | 'remove', options: { locale?: 'en
     console, setTimeout, clearTimeout,
     createLogger: () => ({ warn: (...args: any[]) => warnings.push(args), info() {}, error() {} }),
     document: { readyState: 'loading', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null },
-    window: { addEventListener() {}, orkas: { invoke } },
+    window: { addEventListener() {}, orkas: { invoke }, Monitor: { event: (...args: any[]) => events.push(args) } },
     getLang: () => locale,
     t: (key: string) => locales[locale][key] || key,
     normalizeCatalogSource: (value: string) => value || '',
@@ -29,13 +29,14 @@ function memoryAction(action: 'add' | 'edit' | 'remove', options: { locale?: 'en
     uiConfirm: vi.fn(async () => true),
     uiAlert: (message: string) => { alerts.push(message); },
   };
+  context.Monitor = context.window.Monitor;
   vm.createContext(context); vm.runInContext(source, context, { filename: 'agents.js' });
   const refresh = vi.fn(async () => {});
   context.loadAgents = refresh; context._refreshAgentDetail = vi.fn(async () => {});
   context.host = host; context.agent = { agent_id: options.commander ? 'commander' : 'fixture-agent', source: 'custom' };
   vm.runInContext('_wireAgentMemoryControls(host, agent)', context);
   if (!click) throw new Error('Memory action was not wired');
-  return { context, invoke, alerts, warnings, refresh, run: () => click!({ preventDefault() {} }),
+  return { context, invoke, alerts, warnings, events, refresh, run: () => click!({ preventDefault() {} }),
     failureText: locales[locale]['memory.error_generic'], fullText: locales[locale]['memory.error_full'] };
 }
 
@@ -52,7 +53,9 @@ describe('Agent memory action outcomes', () => {
     }
   });
 
-  for (const action of ['add', 'edit', 'remove'] as const) {
+  // Since the 2026-11-26 memory redesign the per-Agent memory is read-only
+  // to the model; the page keeps only removal.
+  for (const action of ['remove'] as const) {
     it.each([
       { locale:'en' as const, thrown:false }, { locale:'zh' as const, thrown:false },
       { locale:'en' as const, thrown:true }, { locale:'zh' as const, thrown:true },
@@ -62,8 +65,8 @@ describe('Agent memory action outcomes', () => {
       h.invoke.mockImplementation(async () => { if (thrown) throw new Error(marker); return { ok: false, error: marker }; });
       await h.run();
       expect(h.alerts).toEqual([h.failureText]);
-      expect(JSON.stringify([h.alerts, h.warnings])).not.toContain(marker);
-
+      expect(JSON.stringify([h.alerts, h.events, h.warnings])).not.toContain(marker);
+      expect(h.events).toEqual([]);
     });
 
     it.each(['list', 'detail'])(`${action} preserves a successful write when %s refresh fails`, async phase => {
@@ -71,14 +74,14 @@ describe('Agent memory action outcomes', () => {
       (phase === 'list' ? h.refresh : h.context._refreshAgentDetail).mockRejectedValue(new Error('PRIVATE_REFRESH_DIAGNOSTIC'));
       await h.run();
       expect(h.alerts).toEqual([]);
-
+      expect(h.events).toEqual([]);
       expect(h.warnings).toEqual([['agent memory refresh failed', { error_code: 'refresh_failed' }]]);
     });
 
     it.each([null, undefined])(`${action} reports a missing IPC reply without refreshing (%s)`, async response => {
       const h = memoryAction(action); h.invoke.mockResolvedValue(response); await h.run();
       expect(h.alerts).toEqual([h.failureText]); expect(h.refresh).not.toHaveBeenCalled();
-
+      expect(h.events).toEqual([]);
     });
 
     it(`${action} preserves the full-store message`, async () => {
@@ -90,27 +93,33 @@ describe('Agent memory action outcomes', () => {
 
     it.each([false, true])(`${action} preserves the ordinary IPC route (commander=%s)`, async commander => {
       const h = memoryAction(action, { commander }); await h.run();
-      const operation = { add:'add', edit:'replace', remove:'remove' }[action];
-      const channel = commander ? `memory.${operation}` : `agents.memory.${action === 'edit' ? 'update' : action}`;
-      const content = action === 'remove' ? {} : { content:'Synthetic new fact' };
-      const selector = action === 'add' ? {} : commander
-        ? { oldText:'Synthetic saved fact' } : { old_text:'Synthetic saved fact' };
+      const channel = commander ? 'memory.remove' : 'agents.memory.remove';
+      const content = {};
+      const selector = commander ? { oldText:'Synthetic saved fact' } : { old_text:'Synthetic saved fact' };
       const identity = commander ? { target:'agent', agentId:'commander' } : { agent_id:'fixture-agent' };
       expect(h.invoke).toHaveBeenCalledExactlyOnceWith(channel, { ...identity, ...content, ...selector });
       expect(h.alerts).toEqual([]); expect(h.refresh).toHaveBeenCalledOnce();
-
+      expect(h.events).toEqual([]);
     });
   }
 
-  it.each(['', '   ', 'Synthetic saved fact'])('does not submit an empty or unchanged edit (%s)', async text => {
-    const h = memoryAction('edit'); h.context.uiPrompt.mockResolvedValue(text); await h.run();
-    expect(h.invoke).not.toHaveBeenCalled();
+  it('does not write when the deletion confirmation is cancelled', async () => {
+    const h = memoryAction('remove'); h.context.uiConfirm.mockResolvedValue(false);
+    await h.run(); expect(h.invoke).not.toHaveBeenCalled(); expect(h.events).toEqual([]);
   });
 
-  it('does not write when the prompt or deletion confirmation is cancelled', async () => {
-    for (const action of ['add', 'edit', 'remove'] as const) {
-      const h = memoryAction(action); h.context.uiPrompt.mockResolvedValue(null); h.context.uiConfirm.mockResolvedValue(false);
-      await h.run(); expect(h.invoke).not.toHaveBeenCalled();
-    }
+  it('offers no add or edit control for the per-Agent memory', () => {
+    const context: any = {
+      console, setTimeout, clearTimeout, createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null },
+      window: { addEventListener() {}, orkas: { invoke: vi.fn() } }, getLang: () => 'en',
+      t: (key: string) => locales.en[key] || key, normalizeCatalogSource: (value: string) => value || '',
+      escapeHtml: (value: string) => String(value),
+    };
+    vm.createContext(context); vm.runInContext(source, context, { filename: 'agents.js' });
+    const html = vm.runInContext("_agentMemoryListItemHtml('Synthetic saved fact', true)", context) as string;
+    expect(html).toContain('data-agent-memory-remove');
+    expect(html).not.toContain('data-agent-memory-edit');
+    expect(source).not.toContain('data-agent-memory-add');
   });
 });

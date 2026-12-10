@@ -27,6 +27,7 @@ import { createLogger } from '../logger';
 import { logErrorSummary } from './log-redact';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import { isRetriableHttpStatus, retryAsync } from './retry';
 
@@ -53,6 +54,7 @@ export interface BinaryFetchOptions {
   headers?: Record<string, string>;
   maxBytes?: number;
   redirect?: RequestRedirect;
+  credentials?: 'omit';
   /** Applied only to direct connections. Proxy routes deliberately leave
    * destination resolution to the configured proxy. */
   isAllowedDirectAddress?: (address: string) => boolean;
@@ -486,6 +488,7 @@ async function electronSystemBinaryFetch(
       method: 'GET',
       redirect: options.redirect || 'follow',
       session: session.defaultSession,
+      ...(options.credentials ? { credentials: options.credentials } : {}),
     });
     let settled = false;
     const finish = (err?: Error, result?: BinaryFetchResult) => {
@@ -583,6 +586,7 @@ function createFetchBinary(fetchImpl: FetchLike): BinaryFetchLike {
     }
     const response = await fetchImpl(url, {
       method: 'GET',
+      ...(options.credentials ? { credentials: options.credentials } : {}),
       ...(options.headers ? { headers: options.headers } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.redirect ? { redirect: options.redirect } : {}),
@@ -677,6 +681,7 @@ async function directBinaryFetchWithAddressPolicy(
   try {
     const response = await undiciFetch(url, {
       method: 'GET',
+      ...(options.credentials ? { credentials: options.credentials } : {}),
       ...(options.headers ? { headers: options.headers } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.redirect ? { redirect: options.redirect } : {}),
@@ -957,6 +962,51 @@ async function fetchCheckedBinaryRedirects(
       )));
     }
     target = next.href;
+  }
+}
+
+function isPublicRemoteIpv4(address: string): boolean {
+  const parts = address.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  const [a, b, c] = parts;
+  return !(
+    a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 192 && b === 0 && (c === 0 || c === 2))
+    || (a === 198 && (b === 18 || b === 19))
+    || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113)
+  );
+}
+
+export function isPublicRemoteIp(address: string): boolean {
+  const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%[^%]+$/, '');
+  if (isIP(normalized) === 4) return isPublicRemoteIpv4(normalized);
+  if (isIP(normalized) !== 6) return false;
+  return !(
+    normalized === '::' || normalized === '::1'
+    || normalized.startsWith('::ffff:')
+    || /^(?:fc|fd)/.test(normalized)
+    || /^fe[89ab]/.test(normalized)
+    || /^ff/.test(normalized)
+    || /^2001:db8(?:[:]|$)/.test(normalized)
+  );
+}
+
+/** Validate a public HTTPS URL before the transport checks the resolved address. */
+export function publicHttpsDownloadUrl(raw: string): URL | undefined {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.username || url.password) return;
+    const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) return;
+    if (isIP(hostname) && !isPublicRemoteIp(hostname)) return;
+    return url;
+  } catch {
+    return undefined;
   }
 }
 

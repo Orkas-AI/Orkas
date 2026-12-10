@@ -1427,7 +1427,7 @@ function _markdownVideoHtml(src, label, title) {
     : '';
   const openLabel = _markdownVideoOpenFloatingLabel();
   const openButton = localPath
-    ? `<button type="button" class="chat-md-video-float" data-chat-md-video-open="1" data-video-src="${escapeHtml(src)}" aria-label="${escapeHtml(openLabel)}" title="${escapeHtml(openLabel)}">${_markdownVideoOpenIconHtml()}</button>`
+    ? `<button data-action-tooltip type="button" class="chat-md-video-float" data-chat-md-video-open="1" data-video-src="${escapeHtml(src)}" aria-label="${escapeHtml(openLabel)}">${_markdownVideoOpenIconHtml()}</button>`
     : '';
   return `<span class="chat-md-video-shell" data-chat-video-playback-surface="markdown_bubble"><video class="chat-md-video" width="640" height="360" controls controlslist="nodownload nofullscreen noremoteplayback" disablepictureinpicture disableremoteplayback playsinline preload="metadata" src="${escapeHtml(renderedSrc)}"${t}${materializationAttrs} aria-label="${escapeHtml(label || 'video')}"></video>${openButton}</span>`;
 }
@@ -1457,14 +1457,14 @@ function _markdownAudioLocalPath(src) {
   } catch (_) { return ''; }
 }
 
-function _markdownAudioHtml(src, label, title) {
+function _markdownAudioHtml(src, label, title, readOnly = false) {
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
   const name = _markdownMediaLabel(src, label, 'audio');
-  const menuLabel = typeof t === 'function' ? t('contexts.menu.more_actions') : 'More actions';
+  const menuLabel = typeof t === 'function' ? t('common.more') : 'More';
   const menuIcon = typeof window !== 'undefined' && typeof window.uiIconHtml === 'function'
     ? window.uiIconHtml('more-horizontal') : '';
-  const menuButton = _markdownAudioLocalPath(src)
-    ? `<button type="button" class="chat-msg-produced-menu-btn" data-chat-md-audio-menu="1" data-audio-src="${escapeHtml(src)}" data-i18n-title="contexts.menu.more_actions" data-i18n-aria-label="contexts.menu.more_actions" title="${escapeHtml(menuLabel)}" aria-label="${escapeHtml(menuLabel)}" aria-haspopup="menu" aria-expanded="false">${menuIcon}</button>`
+  const menuButton = !readOnly && _markdownAudioLocalPath(src)
+    ? `<button data-action-tooltip type="button" class="chat-msg-produced-menu-btn" data-chat-md-audio-menu="1" data-audio-src="${escapeHtml(src)}" data-i18n-aria-label="common.more" aria-label="${escapeHtml(menuLabel)}" aria-haspopup="menu" aria-expanded="false">${menuIcon}</button>`
     : '';
   return `<span class="chat-md-audio-card"${titleAttr} role="group" aria-label="${escapeHtml(name)}">
     <span class="chat-md-audio-icon">${_markdownAudioIconHtml(name)}</span>
@@ -1524,9 +1524,13 @@ function _markdownFileLinkHtml(rawSrc, label, title) {
     if (url.username || url.password || url.port) return '';
   } catch (_) { return ''; }
   const name = absPath.split(/[\\/]/).pop() || absPath;
+  return _markdownFileReferenceHtml(name, label, title, `data-chat-md-file-open="1" data-file-src="${escapeHtml(src)}"`);
+}
+
+function _markdownFileReferenceHtml(name, label, title, attributes) {
   const icon = typeof window !== 'undefined' && typeof window.fileKindIconHtml === 'function'
     ? window.fileKindIconHtml(name) : '';
-  return `<button type="button" class="chat-attach-chip is-inline chat-attach-preview" data-chat-md-file-open="1" data-file-src="${escapeHtml(src)}" title="${escapeHtml(title || _markdownHtmlPreviewLabel())}"><span class="chat-attach-icon">${icon}</span><span class="chat-attach-label">${escapeHtml(label || name)}</span></button>`;
+  return `<button type="button" class="chat-attach-chip is-inline chat-attach-preview" ${attributes} title="${escapeHtml(title || _markdownHtmlPreviewLabel())}"><span class="chat-attach-icon">${icon}</span><span class="chat-attach-label">${escapeHtml(label || name)}</span></button>`;
 }
 
 function _markdownHtmlPreviewLabel() {
@@ -2341,11 +2345,21 @@ function inlineFormat(text) {
 // caring about the level of support.
 const renderMarkdown = renderMarkdownFull;
 
+/** A plain primary click on a web link in a message of the open task. Main
+ * decides from the user's setting whether it opens in the task browser;
+ * modifier clicks and every other surface keep the default browser. */
+function _opensInTaskBrowser(e, a, href) {
+  if (!/^https?:\/\//i.test(href)) return false;
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+  return !!(a.closest && a.closest('#chat-history .markdown-body'));
+}
+
 // Route supported external link clicks through main's strict validator +
-// shell.openExternal so they always land in the system handler regardless of
-// `target=` / Electron version /
-// rel=noopener quirks. Covers chat bubbles, KB viewer, skill detail, agent
-// workflow — anywhere renderMarkdown emits a supported external link. Main's
+// shell.openExternal so they never navigate the app window, regardless of
+// `target=` / Electron version / rel=noopener quirks. Covers chat bubbles, KB
+// viewer, skill detail, agent workflow — anywhere renderMarkdown emits a
+// supported external link. Plain clicks on web links in a task's messages may
+// open in the task browser instead (`_openUserLink`). Main's
 // setWindowOpenHandler / will-navigate (see main/index.ts) is the safety net
 // for HTTP(S) clicks that arrive before this script evaluates.
 // Guarded for Node test env where `document` is undefined; the click router
@@ -2371,8 +2385,20 @@ if (typeof document !== 'undefined') document.addEventListener('click', (e) => {
     return;
   }
   e.preventDefault();
-  window.orkas.invoke('auth.openExternal', { url: href }).catch(() => {});
+  _openUserLink(e, a, href);
 });
+
+/** Open a validated user-clicked link: a transcript link goes to the task
+ * browser when main accepts it; everything else, and any refusal or failure
+ * there, goes through main's validated default-browser route. */
+function _openUserLink(e, a, href) {
+  const openExternal = () => window.orkas.invoke('auth.openExternal', { url: href }).catch(() => {});
+  const web = window.WebAssist;
+  if (!_opensInTaskBrowser(e, a, href) || !web || typeof web.openChatLink !== 'function') return openExternal();
+  return Promise.resolve()
+    .then(() => web.openChatLink(href))
+    .then(opened => (opened ? undefined : openExternal()), openExternal);
+}
 
 /** Renderer-side mirror of `storage.ts::nowIso()` — local-time ISO8601
  *  truncated to seconds, no TZ suffix. Optimistic / placeholder timestamps
@@ -2544,6 +2570,8 @@ function _aiSelectMount(el, config) {
       </div>
       <div class="ai-select-results" id="${escapeHtml(listboxId)}" role="listbox"></div>
       <div class="ai-select-empty ai-select-no-match" role="status" hidden></div>
+    </div>` : state.popupHeader ? `<div class="ai-select-popover" hidden>
+      <div class="ai-select-results" id="${escapeHtml(listboxId)}" role="listbox" aria-labelledby="${escapeHtml(triggerId)}"></div>
     </div>` : `<div class="ai-select-popover" id="${escapeHtml(listboxId)}"
       role="listbox" aria-labelledby="${escapeHtml(triggerId)}" hidden></div>`;
   el.innerHTML = triggerHtml + popoverHtml;
@@ -2554,7 +2582,8 @@ function _aiSelectMount(el, config) {
   const input = searchConfig ? popover.querySelector('input') : null;
   const clearSearch = searchConfig ? popover.querySelector('.ai-select-search-clear') : null;
   const noMatch = searchConfig ? popover.querySelector('.ai-select-no-match') : null;
-  const listbox = searchConfig ? popover.querySelector('.ai-select-results') : popover;
+  const listbox = popover.querySelector('.ai-select-results') || popover;
+  if (state.popupHeader) popover.prepend(state.popupHeader);
   if (externalTrigger && !searchConfig) {
     listbox.removeAttribute('aria-labelledby');
     listbox.setAttribute('aria-label', accessibleName());
@@ -2599,7 +2628,7 @@ function _aiSelectMount(el, config) {
       ? (selected.length ? { label: selected.map(o => o.label).join(t('ai_select.separator')) } : null)
       : state.options.find(o => o.value === state.value);
     if (opt) {
-      renderOptionLabel(labelEl, opt);
+      renderOptionLabel(labelEl, state.formatTriggerLabel ? { ...opt, label: state.formatTriggerLabel(opt) } : opt);
       labelEl.classList.remove('placeholder');
     } else {
       renderOptionLabel(labelEl, null);
@@ -2774,6 +2803,7 @@ function _aiSelectMount(el, config) {
     popover.style.maxHeight = Math.min(260, placement.availableHeight) + 'px';
     popover.dataset.placement = placement.openAbove ? 'top' : 'bottom';
     popover.style.zIndex = String(_aiSelectPopoverZIndexFor(trigger));
+    state.onReposition?.();
   };
   const open = () => {
     if (state.open || trigger.disabled) return;
@@ -2804,6 +2834,7 @@ function _aiSelectMount(el, config) {
     window.addEventListener('scroll', reposition, true);
     window.addEventListener('resize', reposition, true);
     if (input || externalTrigger) focusOwner.focus({ preventScroll: true });
+    state.onOpen?.();
   };
 
   const close = (restoreFocus = false) => {
@@ -2860,8 +2891,18 @@ function _aiSelectMount(el, config) {
     if (e.isComposing || e.keyCode === 229) return;
     if (input && !popover.contains(e.target) && e.target !== trigger) return;
     if (externalTrigger && !input && e.target !== trigger) return;
+    const inHeader = state.popupHeader?.contains(e.target);
+    if (e.key === 'Tab' && e.target === trigger && !e.shiftKey && state.popupHeader) {
+      const button = state.popupHeader.hidden ? null : state.popupHeader.querySelector('[aria-pressed="true"]');
+      if (button) {
+        e.preventDefault();
+        button.focus();
+      }
+      return;
+    }
+    if (inHeader && e.key !== 'Escape') return;
     if (e.key === 'Escape') {
-      close(Boolean(input || state.allowMultiple));
+      close(Boolean(input || state.allowMultiple || inHeader));
       e.preventDefault();
       if (input) e.stopPropagation();
     }
@@ -2976,6 +3017,7 @@ function _aiSelectMount(el, config) {
     onChange(fn) { state.onChange = typeof fn === 'function' ? fn : () => {}; },
     open,
     close,
+    reposition,
   };
 
   renderTrigger();
@@ -3034,6 +3076,8 @@ if (typeof module !== 'undefined' && typeof module.exports === 'object') {
     _safeHref,
     _SAFE_URI_RE,
     _SAFE_EXTERNAL_LINK_RE,
+    _opensInTaskBrowser,
+    _openUserLink,
     renderMarkdown,
     renderDashboard,
     _parseDashboardSpec,

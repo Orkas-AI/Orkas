@@ -9,6 +9,8 @@ vi.mock('../../../../src/main/features/client_config', () => ({
   getGoogleConnectorsConfig: () => config.google,
   getServerConnectorCatalogConfig: () => config.catalog,
   getRemoteConfigRevision: () => config.revision,
+  isSharePointConnectorAvailable: () => false,
+  isZohoConnectorAvailable: () => false,
 }));
 import { connectorCatalog, findCatalogEntry } from '../../../../src/main/features/connectors/catalog';
 import { GOOGLE_ENTRIES } from '../../../../src/main/features/connectors/catalog-google';

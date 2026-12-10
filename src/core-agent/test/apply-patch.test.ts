@@ -1,9 +1,10 @@
 import fs from "node:fs/promises";
+import nativeFs from "node:fs";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fileFailureForLog } from "../src/tools/file-diagnostics.js";
 import { createApplyPatchTool } from "../src/tools/apply-patch.js";
@@ -68,6 +69,70 @@ describe("apply_patch", () => {
     ].join("\n") }, context(dir));
     expect(result.isError).toBeFalsy();
     expect(await fs.readFile(target)).toEqual(Buffer.from("first\r\nkey=new\nkeep\rnext=new\r\nlast"));
+  });
+
+  it("explains a rejected partial-line edit and accepts the complete-line correction without changing other bytes", async () => {
+    const dir = await tempDir();
+    const target = path.join(dir, "style.css");
+    const current = ".one{width:10px}.two{height:20px}";
+    const next = ".one{width:12px}.two{height:20px}";
+    await fs.writeFile(target, current + "\n");
+    const tool = createApplyPatchTool();
+    expect(tool.inputSchema.properties?.patch?.description).toMatch(/complete lines/i);
+    const patch = (old: string, updated: string) => [
+      "*** Begin Patch", "*** Update File: style.css", "@@", "-" + old, "+" + updated, "*** End Patch",
+    ].join("\n");
+    const failed = await tool.execute({ patch: patch("width:10px", "width:12px") }, context(dir));
+    expect(failed.isError).toBe(true);
+    expect(failed.content).toContain("E_PATCH_NO_MATCH");
+    expect(failed.content).toContain(current);
+    expect(failed.content).toMatch(/no files changed/i);
+    expect(failed.content).toMatch(/complete current lines/i);
+    expect(await fs.readFile(target, "utf8")).toBe(current + "\n");
+    const accepted = await tool.execute({ patch: patch(current, next) }, context(dir));
+    expect(accepted.isError).toBeFalsy();
+    expect(await fs.readFile(target, "utf8")).toBe(next + "\n");
+  });
+
+  it.each([
+    ["delete", ["*** Delete File: source.txt"]],
+    ["move", ["*** Update File: source.txt", "*** Move to: moved.txt", "@@", "-first", "+revised"]],
+  ] as const)("preserves an editor save made before a %s is published", async (_operation, lines) => {
+    const dir = await tempDir();
+    const source = path.join(dir, "source.txt");
+    await fs.writeFile(source, "first\n");
+    const onCommitted = vi.fn();
+    const tool = createApplyPatchTool({
+      validateExisting: () => fs.writeFile(source, "updated by editor\n"),
+      onCommitted,
+    });
+    const result = await tool.execute({ patch: [
+      "*** Begin Patch", "*** Add File: extra.txt", "+extra", ...lines, "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("source changed");
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(await fs.readFile(source, "utf8")).toBe("updated by editor\n");
+    expect(await fs.readdir(dir)).toEqual(["source.txt"]);
+  });
+
+  it("leaves an entire patch untouched when moving a source would corrupt its encoding", async () => {
+    const dir = await tempDir();
+    const valid = path.join(dir, "valid.ini");
+    const legacy = path.join(dir, "legacy.ini");
+    const original = Buffer.concat([Buffer.from("title="), Buffer.from("d6d0cec4", "hex"), Buffer.from("\nmode=old\n")]);
+    await fs.writeFile(valid, "mode=old\n");
+    await fs.writeFile(legacy, original);
+    const result = await createApplyPatchTool().execute({ patch: [
+      "*** Begin Patch", "*** Update File: valid.ini", "@@", "-mode=old", "+mode=new",
+      "*** Update File: legacy.ini", "*** Move to: output/legacy.ini", "@@", " mode=old", "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect.soft(result.isError).toBe(true);
+    expect.soft(result.content).toContain("E_NOT_EDITABLE");
+    expect.soft(result.observations).toBeUndefined();
+    expect.soft(await fs.readFile(valid, "utf8")).toBe("mode=old\n");
+    await expect.soft(fs.readFile(legacy)).resolves.toEqual(original);
+    expect((await fs.readdir(dir)).sort()).toEqual(["legacy.ini", "valid.ini"]);
   });
 
   it('bounds escaped ambiguity context and reports omitted insertion anchors', async () => {
@@ -136,7 +201,37 @@ describe("apply_patch", () => {
   });
 
   it.each([
-    { body: '*** Update File: target.txt\n@@\n-old\n+new', reason: 'patch_envelope', facts: { begin_marker: false, end_marker: false } },
+    { name: 'empty first line', first: '', last: '*** End Patch', begin: false, end: true },
+    { name: 'misspelled last line', first: '*** Begin Patch', last: '*** End patch', begin: true, end: false },
+    { name: 'missing markers', first: '', last: '', begin: false, end: false },
+    { name: 'markers inside code fences', first: '```diff\n*** Begin Patch', last: '*** End Patch\n```', begin: false, end: false },
+  ])('identifies only the invalid boundary lines for $name before writing', async ({ first, last, begin, end }) => {
+    const dir = await tempDir();
+    const target = path.join(dir, 'target.txt');
+    await fs.writeFile(target, 'old\n');
+    const body = ['*** Update File: target.txt', '@@', '-old', '+new'];
+    const tool = createApplyPatchTool();
+    const ctx = context(dir);
+    const rejected = await tool.execute({ patch: [first, ...body, last].join('\r\n') }, ctx);
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toContain('E_PATCH_FORMAT');
+    expect(rejected.content.includes('first line must be `*** Begin Patch`')).toBe(!begin);
+    expect(rejected.content.includes('last non-empty line must be `*** End Patch`')).toBe(!end);
+    expect(rejected.content).toContain('No files were modified.');
+    expect(rejected.observations?.fileFailure).toMatchObject({
+      reason: 'patch_envelope', begin_marker: begin, end_marker: end,
+    });
+    expect(JSON.stringify(rejected.observations)).not.toContain('target.txt');
+    expect(await fs.readFile(target, 'utf8')).toBe('old\n');
+
+    const corrected = await tool.execute({
+      patch: ['*** Begin Patch', ...body, '*** End Patch', ''].join('\r\n'),
+    }, ctx);
+    expect(corrected.isError).toBeUndefined();
+    expect(await fs.readFile(target, 'utf8')).toBe('new\n');
+  });
+
+  it.each([
     { body: '*** Begin Patch\n*** Update File: target.txt\n@@\n*** End Patch', reason: 'hunk_without_changes', facts: { line: 3, hunk_index: 1, added_lines: 0, removed_lines: 0, context_lines: 0 } },
     { body: '*** Begin Patch\n*** Update File: target.txt\n@@\n-invalid\nwrong prefix\n*** End Patch', reason: 'hunk_line_prefix', facts: { line: 5, hunk_index: 1 } },
     { body: '*** Begin Patch\n*** Update File: target.txt\n@@\n-absent private text\n+replacement\n*** End Patch', reason: 'no_match', facts: { match_count: 0 } },
@@ -208,6 +303,57 @@ describe("apply_patch", () => {
     expect(await fs.readFile(target, "utf8")).toBe("anchor\nunchanged\n");
   });
 
+  it("explains duplicate resolved paths and accepts the corrected multi-hunk transaction", async () => {
+    const dir = await tempDir();
+    const target = path.join(dir, "target.txt");
+    const other = path.join(dir, "other.txt");
+    const original = "first=old\nkeep\nlast=old\n";
+    await fs.writeFile(target, original);
+    await fs.writeFile(other, "old\n");
+    const committed: string[] = [];
+    const tool = createApplyPatchTool({ onCommitted(file) { committed.push(file.destinationPath); } });
+
+    const rejected = await tool.execute({ patch: [
+      "*** Begin Patch", "*** Update File: other.txt", "@@", "-old", "+new",
+      "*** Update File: target.txt", "@@", "-first=old", "+first=new",
+      `*** Update File: ${target}`, "@@", "-last=old", "+last=new", "*** End Patch",
+    ].join("\n") }, context(dir));
+
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toContain("E_PATCH_CONFLICT");
+    expect(rejected.content).toContain("multiple @@ hunks");
+    expect(rejected.content).toContain("one Update File block");
+    expect(await fs.readFile(target, "utf8")).toBe(original);
+    expect(await fs.readFile(other, "utf8")).toBe("old\n");
+    expect(committed).toEqual([]);
+
+    const corrected = await tool.execute({ patch: [
+      "*** Begin Patch", "*** Update File: target.txt", "@@", "-first=old", "+first=new",
+      "@@", "-last=old", "+last=new",
+      "*** Update File: other.txt", "@@", "-old", "+new", "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect(corrected.isError).toBeFalsy();
+    expect(await fs.readFile(target, "utf8")).toBe("first=new\nkeep\nlast=new\n");
+    expect(await fs.readFile(other, "utf8")).toBe("new\n");
+    expect(committed.sort()).toEqual([other, target].sort());
+  });
+
+  it("explains a move destination collision without moving or creating any file", async () => {
+    const dir = await tempDir();
+    const source = path.join(dir, "source.txt");
+    const dest = path.join(dir, "destination.txt");
+    await fs.writeFile(source, "old\n");
+    const result = await createApplyPatchTool().execute({ patch: [
+      "*** Begin Patch", "*** Update File: source.txt", "*** Move to: destination.txt",
+      "@@", "-old", "+new", "*** Add File: destination.txt", "+another", "*** End Patch",
+    ].join("\n") }, context(dir));
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("E_PATCH_CONFLICT");
+    expect(result.content).toContain("move destinations");
+    expect(await fs.readFile(source, "utf8")).toBe("old\n");
+    await expect(fs.stat(dest)).rejects.toThrow();
+  });
+
   it("commits add, update, move, and delete as one transaction", async () => {
     const dir = await tempDir();
     await fs.writeFile(path.join(dir, "update.txt"), "alpha\r\nbeta\r\n", "utf8");
@@ -266,6 +412,73 @@ describe("apply_patch", () => {
     ]));
   });
 
+  it.each([
+    { operation: "add", patchLines: ["*** Add File: destination.txt", "+from patch"] },
+    { operation: "move", patchLines: [
+      "*** Update File: source.txt", "*** Move to: destination.txt", "@@", "-original", "+from patch",
+    ] },
+  ])("preserves a competing save when a patch tries to $operation at the same path", async ({ patchLines }) => {
+    const dir = await tempDir();
+    const destination = path.join(dir, "destination.txt");
+    const update = path.join(dir, "update.txt");
+    const source = path.join(dir, "source.txt");
+    await fs.writeFile(update, "before\n");
+    await fs.writeFile(source, "original\n");
+    const committed: string[] = [];
+    const tool = createApplyPatchTool({
+      async validateContent(check) {
+        if (check.path === destination) await fs.writeFile(destination, "saved by editor\n", { flag: "wx" });
+      },
+      onCommitted(file) {
+        committed.push(file.destinationPath);
+      },
+    });
+
+    const result = await tool.execute({ patch: [
+      "*** Begin Patch", "*** Add File: extra.txt", "+new file",
+      "*** Update File: update.txt", "@@", "-before", "+after",
+      ...patchLines, "*** End Patch",
+    ].join("\n") }, context(dir));
+
+    expect.soft(result.isError).toBe(true);
+    expect.soft(result.content).toContain("E_PATCH_CONFLICT");
+    expect.soft(result.observations).toBeUndefined();
+    expect.soft(committed).toEqual([]);
+    expect.soft(await fs.readFile(destination, "utf8")).toBe("saved by editor\n");
+    expect.soft(await fs.readFile(update, "utf8")).toBe("before\n");
+    await expect.soft(fs.readFile(source, "utf8")).resolves.toBe("original\n");
+    expect((await fs.readdir(dir)).sort()).toEqual(["destination.txt", "source.txt", "update.txt"]);
+  });
+
+  it("keeps a newer save to a file already published by the patch during rollback", async () => {
+    const dir = await tempDir();
+    const first = path.join(dir, "first.txt");
+    const last = path.join(dir, "last.txt");
+    const tool = createApplyPatchTool({
+      async validateContent(check) {
+        if (check.path === last) await fs.writeFile(last, "other file\n", { flag: "wx" });
+      },
+    });
+    const link = nativeFs.linkSync;
+    const publish = vi.spyOn(nativeFs, "linkSync").mockImplementation((from, to) => {
+      if (to === last) nativeFs.writeFileSync(first, "newer editor content\n");
+      link(from, to);
+    });
+    try {
+      const result = await tool.execute({ patch: [
+        "*** Begin Patch", "*** Add File: first.txt", "+first patch",
+        "*** Add File: last.txt", "+last patch", "*** End Patch",
+      ].join("\n") }, context(dir));
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("E_PATCH_CONFLICT");
+      expect(await fs.readFile(first, "utf8")).toBe("newer editor content\n");
+      expect(await fs.readFile(last, "utf8")).toBe("other file\n");
+      expect((await fs.readdir(dir)).sort()).toEqual(["first.txt", "last.txt"]);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
   it("preflights every path before changing any file", async () => {
     const dir = await tempDir();
     await fs.writeFile(path.join(dir, "first.txt"), "old\n", "utf8");
@@ -315,6 +528,115 @@ describe("apply_patch", () => {
     expect(result.content).toContain("E_PATCH_AMBIGUOUS");
     expect(result.content).toContain("<patch-recovery");
     await expect(fs.readFile(path.join(dir, "target.txt"), "utf8")).resolves.toBe("same\nsame\n");
+  });
+
+  it("writes no file when a later file's hunk matches nothing", async () => {
+    // Model evaluation reports this failure as side-effect free
+    // (requester decision 2026-12-07), which holds only while it commits nothing.
+    const dir = await tempDir();
+    await fs.writeFile(path.join(dir, "first.txt"), "alpha\n", "utf8");
+    await fs.writeFile(path.join(dir, "second.txt"), "beta\n", "utf8");
+    const result = await createApplyPatchTool().execute({
+      patch: [
+        "*** Begin Patch",
+        "*** Update File: first.txt",
+        "@@",
+        "-alpha",
+        "+ALPHA",
+        "*** Update File: second.txt",
+        "@@",
+        "-gamma",
+        "+GAMMA",
+        "*** End Patch",
+      ].join("\n"),
+    }, context(dir));
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("E_PATCH_NO_MATCH");
+    await expect(fs.readFile(path.join(dir, "first.txt"), "utf8")).resolves.toBe("alpha\n");
+    await expect(fs.readFile(path.join(dir, "second.txt"), "utf8")).resolves.toBe("beta\n");
+    expect((await fs.readdir(dir)).sort()).toEqual(["first.txt", "second.txt"]);
+  });
+
+  it.each(["ordinary line", "long escaped line"])(
+    "repairs a late hunk using an original-file anchor after an earlier hunk shifts lines (%s)",
+    async (kind) => {
+      const dir = await tempDir();
+      const target = path.join(dir, "target.txt");
+      const sibling = path.join(dir, "sibling.txt");
+      const header = "configure preview";
+      const prefix = kind === "long escaped line" ? '"\\'.repeat(1500) : "";
+      const current = "preview_timeout = 30";
+      const changed = "preview_timeout = 60";
+      const originalRows = [
+        "revision = 3",
+        ...Array.from({ length: 150 }, (_, index) => `filler row ${index + 1}`),
+        prefix + header,
+        current,
+        "keep this footer",
+      ];
+      const original = originalRows.join("\r\n") + "\r\n";
+      await fs.writeFile(target, original);
+      await fs.writeFile(sibling, "unpublished\n");
+      const tool = createApplyPatchTool();
+      const apply = (oldLine: string) => tool.execute({
+        patch: [
+          "*** Begin Patch", "*** Update File: sibling.txt", "@@", "-unpublished", "+published",
+          "*** Update File: target.txt", "@@", "-revision = 3", "+revision = 4", "+audited = true",
+          "@@ " + header, "-" + oldLine, "+" + changed, "*** End Patch",
+        ].join("\n"),
+      }, context(dir));
+
+      const failure = await apply("preview_timeout = 10");
+      expect(failure.isError).toBe(true);
+      expect(failure.content).toContain("E_PATCH_NO_MATCH");
+      expect(failure.observations?.fileFailure).toMatchObject({ hunk_index: 2, match_count: 0 });
+      await expect(fs.readFile(target, "utf8")).resolves.toBe(original);
+      await expect(fs.readFile(sibling, "utf8")).resolves.toBe("unpublished\n");
+
+      const excerpt = /<patch-recovery>\n([^\n]+)\n<\/patch-recovery>/.exec(failure.content)?.[1];
+      expect(excerpt, "the failure must provide a bounded, targeted excerpt").toBeDefined();
+      expect(excerpt!.length).toBeLessThanOrEqual(1600);
+      const recovery = JSON.parse(excerpt!);
+      expect(recovery).toMatchObject({
+        file_hash: `sha256:${crypto.createHash("sha256").update(original).digest("hex")}`,
+        match_count: 0,
+        anchor: { line: 152, column: prefix.length + 1 },
+      });
+      const { anchor } = recovery;
+      expect(anchor.text).toBe(original.slice(anchor.char_start, anchor.char_end));
+      expect(anchor.text).toContain(header);
+      expect(JSON.stringify(failure.observations)).not.toContain(current);
+      const recoveredLine = anchor.text.split("\r\n").find((line: string) => line.startsWith("preview_timeout"));
+      expect(recoveredLine).toBe(current);
+
+      expect((await apply(recoveredLine)).isError).toBeFalsy();
+      const updated = original.replace("revision = 3", "revision = 4\r\naudited = true").replace(current, changed);
+      await expect(fs.readFile(target, "utf8")).resolves.toBe(updated);
+      await expect(fs.readFile(sibling, "utf8")).resolves.toBe("published\n");
+    },
+  );
+
+  it.each([
+    ["no locator", "@@", ""],
+    ["missing anchor", "@@ configure preview", ""],
+    ["duplicate anchors", "@@ configure preview", "configure preview\nconfigure preview\n"],
+  ])("keeps generic no-match recovery with %s", async (_scenario, locator, anchors) => {
+    const dir = await tempDir();
+    const target = path.join(dir, "target.txt");
+    const original = "file header\n" + "filler row\n".repeat(200) + anchors + "preview_timeout = 30\n";
+    await fs.writeFile(target, original);
+    const result = await createApplyPatchTool().execute({
+      patch: [
+        "*** Begin Patch", "*** Update File: target.txt", locator,
+        "-preview_timeout = 10", "+preview_timeout = 60", "*** End Patch",
+      ].join("\n"),
+    }, context(dir));
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("E_PATCH_NO_MATCH");
+    expect(result.content).toContain('total_chars="' + original.length + '">\nfile header');
+    expect(result.content).not.toContain("preview_timeout = 30");
+    await expect(fs.readFile(target, "utf8")).resolves.toBe(original);
   });
 });
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from report import build_page_evidence
 
 SKILLS_ROOT = Path(__file__).resolve().parents[2]
 MAX_SAMPLE_URLS = 5
+CONSOLE_FLAGS = ("--gsc", "--gsc-pages", "--bing", "--bing-pages")
 
 
 def _relative_out_dir(raw: str) -> Path:
@@ -44,6 +46,34 @@ def _sample_urls(values: list[str]) -> list[str]:
         if len(result) > MAX_SAMPLE_URLS:
             raise ValueError("at most {} distinct --sample-url values are allowed".format(MAX_SAMPLE_URLS))
     return result
+
+
+def _page_key(url: str) -> str:
+    parts = urlsplit(url or "")
+    return "{}://{}{}{}".format(parts.scheme.lower(), (parts.hostname or "").lower(),
+                                parts.path.rstrip("/") or "/", "?" + parts.query if parts.query else "")
+
+
+def _representative_samples(crawl_obj: dict) -> list[str]:
+    """The root crawl's first representative internal pages, seo-crawl's own
+    section-diverse pick, without the page itself. A local-file crawl has no
+    live site behind its links, so it samples nothing."""
+    data = _data(crawl_obj)
+    page = (data.get("pages") or [{}])[0]
+    if "file" in (page.get("source"), (data.get("site") or {}).get("source")):
+        return []
+    scripts = str(_script_path("seo-crawl", "crawl").parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from crawl import representative_internal_links
+    own = {_page_key(page.get(key) or "") for key in ("url", "final_url", "requested_url")}
+    picks = []
+    for link in representative_internal_links(page.get("internal_links") or []):
+        if _page_key(link) not in own and urlsplit(link).scheme in ("http", "https") and link not in picks:
+            picks.append(link)
+        if len(picks) >= MAX_SAMPLE_URLS:
+            break
+    return picks
 
 
 def _script_path(skill: str, script: str) -> Path:
@@ -78,7 +108,8 @@ def _data(payload: dict) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _run_root(crawl_path: Path, out_dir: Path, include_cwv: bool) -> tuple[dict, Optional[str]]:
+def _run_root(crawl_path: Path, out_dir: Path, include_cwv: bool,
+              console: Optional[dict] = None) -> tuple[dict, Optional[str]]:
     outputs = {
         "tech": out_dir / "tech.json",
         "content": out_dir / "content.json",
@@ -94,10 +125,11 @@ def _run_root(crawl_path: Path, out_dir: Path, include_cwv: bool) -> tuple[dict,
         ["--op", "validate", "--input", str(crawl_path), "--out", str(outputs["schema"])],
     )
     _run_script("geo-score", "geo_score", ["--input", str(crawl_path), "--out", str(outputs["geo"])])
+    console_args = [item for flag, path in (console or {}).items() if path for item in (flag, path)]
     _run_script(
         "seo-opportunity",
         "opportunity",
-        ["--crawl", str(crawl_path), "--out", str(outputs["opportunities"])],
+        ["--crawl", str(crawl_path), *console_args, "--out", str(outputs["opportunities"])],
     )
 
     cwv_error = None
@@ -110,6 +142,7 @@ def _run_root(crawl_path: Path, out_dir: Path, include_cwv: bool) -> tuple[dict,
         if url:
             try:
                 _run_script("seo-cwv", "cwv", [url, "--out", str(cwv_path)], timeout=120)
+                outputs["cwv"] = cwv_path
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 cwv_error = str(exc)
     return outputs, cwv_error
@@ -153,12 +186,49 @@ def _run_samples(urls: list[str], out_dir: Path) -> list[dict]:
     return rows
 
 
+def _sample_scope_md(rows: list[dict]) -> str:
+    """Render only the actual sample outcomes, never discovered-link inventory."""
+    lines = ["## Sampled page audit", "",
+             "The root audit above and completed samples below define this run's audit scope. "
+             "Discovered links outside that scope are not audited. A completed audit does not imply HTTP success or indexability.", ""]
+    if not rows:
+        return "\n".join(lines + ["No additional pages were audited.", ""])
+
+    def url_cell(url: str) -> str:
+        # Keep untrusted URL text from breaking the table or becoming markup.
+        return html.escape(url).translate(str.maketrans({
+            ch: "&#{};".format(ord(ch)) for ch in "|\\`[]*_~\r\n"
+        }))
+
+    def observed(value, unavailable="—"):
+        return str(value) if type(value) is int else unavailable
+
+    lines += ["| Requested URL | Audit result | HTTP status (final response) | Tech health | GEO score | Critical / High |",
+              "| --- | --- | --- | --- | --- | --- |"]
+    for row in rows:
+        url = url_cell(row["url"])
+        if row.get("ok") is not True:
+            lines.append("| {} | Failed | Not available | — | — | — |".format(url))
+            continue
+        final_url = (row.get("page_evidence") or {}).get("url")
+        if final_url and final_url != row["url"]:
+            url += " (final: {})".format(url_cell(final_url))
+        lines.append("| {} | Completed | {} | {} | {} | {} / {} |".format(
+            url, observed(row.get("status_code"), "Not observed"),
+            observed(row.get("health_score")), observed(row.get("geo_score")),
+            observed(row.get("critical")), observed(row.get("high"))))
+    return "\n".join(lines + [""])
+
+
 def main(argv: list[str]) -> dict:
     parser = argparse.ArgumentParser(prog="seo-report diagnose")
     parser.add_argument("--crawl", required=True, help="existing root seo-crawl JSON")
     parser.add_argument("--out-dir", default=".orkas-seo-audit")
     parser.add_argument("--sample-url", action="append", default=[])
+    parser.add_argument("--no-samples", action="store_true", help="audit only the crawled page")
     parser.add_argument("--include-cwv", action="store_true")
+    for flag in CONSOLE_FLAGS:
+        parser.add_argument(flag, default=None, help="Search Console / Bing export (CSV or connector JSON)")
     args = parser.parse_args(argv)
 
     crawl_path = Path(args.crawl)
@@ -166,12 +236,23 @@ def main(argv: list[str]) -> dict:
         raise ValueError("--crawl file does not exist")
     out_dir = _relative_out_dir(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.no_samples and args.sample_url:
+        raise ValueError("--no-samples cannot be combined with --sample-url")
+    console = {flag: getattr(args, flag[2:].replace("-", "_")) for flag in CONSOLE_FLAGS}
+    for flag, path in console.items():
+        if path and not Path(path).is_file():
+            raise ValueError("{} file does not exist: {}".format(flag, path))
     samples = _sample_urls(args.sample_url)
+    sample_source = "explicit" if samples else "none"
+    if not samples and not args.no_samples:
+        with crawl_path.open(encoding="utf-8") as handle:
+            samples = _representative_samples(json.load(handle))
+        sample_source = "representative" if samples else "none"
 
-    outputs, cwv_error = _run_root(crawl_path, out_dir, args.include_cwv)
+    outputs, cwv_error = _run_root(crawl_path, out_dir, args.include_cwv, console)
     rows = _run_samples(samples, out_dir)
     with (out_dir / "multi-summary.json").open("w", encoding="utf-8") as handle:
-        json.dump({"ok": True, "pages": rows}, handle, ensure_ascii=False)
+        json.dump({"ok": True, "sample_source": sample_source, "pages": rows}, handle, ensure_ascii=False)
 
     report_args = [
         "--audit", str(outputs["tech"]),
@@ -182,11 +263,12 @@ def main(argv: list[str]) -> dict:
         "--opportunities", str(outputs["opportunities"]),
         "--out", str(out_dir / "report.json"),
     ]
-    cwv_path = out_dir / "cwv.json"
-    if cwv_path.is_file():
-        report_args.extend(["--add", str(cwv_path)])
+    if "cwv" in outputs:
+        report_args.extend(["--add", str(outputs["cwv"])])
     report = _run_script("seo-report", "report", report_args)
+    report["action_plan_md"] = report["action_plan_md"].rstrip() + "\n\n" + _sample_scope_md(rows)
     report["multi_page"] = rows
+    report["sample_source"] = sample_source
     report["cwv_error"] = cwv_error
     report["out_dir"] = str(out_dir)
     return report

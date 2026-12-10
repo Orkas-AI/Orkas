@@ -245,11 +245,19 @@ for (const row of page.records) text(row.value);` }, ctx());
     expect(runProgram.description).toContain("Use bash for local files, shell/CLI, Python, Node");
     expect(runProgram.description).toContain("native dependencies/scripts");
     expect(runProgram.description).toContain("tools.<exact_snake_case_name>(direct args)");
+    expect(runProgram.description).toContain("Pass tool data without retyping");
     expect(runProgram.description).toContain("tool_load reveals schemas, not permission");
     expect(runProgram.description).toContain("child policy/concurrency apply");
     expect(runProgram.description).toContain("Emit a compact result");
     expect(runProgram.description).not.toContain("deterministic compute/data work");
     expect(runProgram.description).not.toContain("Object.keys");
+    const tagged = createRunProgramTool({
+      listToolNames: () => [],
+      invokeTool: async () => ({ status: "completed", result: { content: "unused" } }),
+      eligibilityMarkers: true,
+    });
+    expect(toToolDefinition(tagged).description).toContain("Pass tool data without retyping");
+    expect(tagged.description).toContain("unmarked direct-only");
     expect(runProgram.inputSchema).toEqual({
       type: "object",
       properties: {
@@ -445,6 +453,30 @@ for (const row of page.records) text(row.value);` }, ctx());
     expect(result.isError).toBe(true);
     expect(result.content).toContain("Unknown tools.listFiles");
     expect(result.content).toContain("Did you mean tools.list_files?");
+  });
+
+  it("uses the failing call site for spelling guidance when earlier source mentions other methods", async () => {
+    const runProgram = tool({ names: ["list_files", "read_files"] });
+    const result = await runProgram.execute({ code: `// tools.readFiles({})
+      const example = '😀 tools.readFiles({})'; await tools['listFiles']({});`,
+    }, ctx());
+
+    const failure = incomplete(result);
+    expect(failure.attempted_calls).toBe(0);
+    expect(failure.message).toContain("Did you mean tools.list_files?");
+    expect(failure.message).not.toContain("readFiles");
+  });
+
+  it("preserves the original error when a different expression fails", async () => {
+    const runProgram = tool({ names: ["list_files"] });
+    const result = await runProgram.execute({
+      code: "if (false) tools.listFiles({}); const number = 1; number();",
+    }, ctx());
+
+    const failure = incomplete(result);
+    expect(failure.attempted_calls).toBe(0);
+    expect(failure.message).toContain("not a function");
+    expect(failure.message).not.toContain("listFiles");
   });
 
   it("explains that text and json are output functions, not helper libraries", async () => {
@@ -934,6 +966,40 @@ text('caught quota error');
     });
   });
 
+  it.each([
+    { workingDir: undefined, target: path.resolve("/tmp/orkas-other/report.json") },
+    { workingDir: path.resolve("/tmp/orkas-current"), target: path.resolve("/tmp/orkas-other/report.json") },
+    ...(process.platform === "win32" ? [{ workingDir: "C:\\work", target: "D:\\reports\\report.json" }] : []),
+  ])("returns an actionable artifact and receipt path for $workingDir / $target", async ({ workingDir, target }) => {
+    const runProgram = tool({
+      names: ["write"],
+      invoke: async () => ({
+        status: "completed",
+        result: {
+          content: "saved",
+          observations: {
+            fileChanges: [{
+              operation: "create",
+              sourcePath: target,
+              beforeExists: false,
+              afterExists: true,
+              afterBytes: 12,
+            }],
+          },
+        },
+      }),
+    });
+    const result = await runProgram.execute({
+      code: "const result=await tools.write({}); json(result.artifacts);",
+    }, { workingDir, state: {} });
+    expect(result.isError).toBeFalsy();
+    const artifacts = JSON.parse(result.content.split("\n\n").at(-1)!);
+    const returned = artifacts[0].path;
+    expect(path.resolve(workingDir ?? ".", returned)).toBe(path.resolve(target));
+    expect(receipt(result).changed_files.items[0].path).toBe(returned);
+    expect(result.observations?.fileChanges?.[0].sourcePath).toBe(target);
+  });
+
   it("charges program-visible artifact identities to the aggregate result limit", async () => {
     const runProgram = tool({
       names: ["write"],
@@ -1055,6 +1121,23 @@ text('caught quota error');
     const silentFailure = await failedChild.execute({ code: "await tools.write({ path: 'out.txt' });" }, ctx());
     expect(incomplete(silentFailure).reason).toBe("E_PROGRAM_NO_OUTPUT");
   });
+});
+
+it('advertises and enforces the same configured source limit for code and saved files', async () => {
+  const source = "text('ok')";
+  let savedSource = source;
+  const runProgram = tool({
+    limits: { maxSourceChars: 10 },
+    loadSourceFile: async () => ({ status: 'completed', source: savedSource, resolvedPath: '/tmp/report.js' }),
+  });
+  const fields = toToolDefinition(runProgram).inputSchema.properties as any;
+  expect(fields.code.maxLength).toBe(10);
+  expect(fields.path.description).toMatch(/10 UTF-16/);
+  expect((await runProgram.execute({ path: 'report.js' }, ctx())).content).toContain('ok');
+  savedSource += ' ';
+  for (const input of [{ path: 'report.js' }, { code: savedSource }]) {
+    expect(incomplete(await runProgram.execute(input, ctx())).reason).toBe('E_PROGRAM_SOURCE_LIMIT');
+  }
 });
 
 it('accepts an empty alternate source but never executes conflicting or malformed sources', async () => {

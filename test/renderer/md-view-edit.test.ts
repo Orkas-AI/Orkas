@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 type MarkdownEditorExports = {
   mountMdViewEdit: (options: any) => any;
   _mveApplyMd: (state: any, textarea: FakeTextarea, kind: string) => void;
-  _mveEnterEdit: (state: any) => void;
+  _mveEnterEdit: (state: any) => void | Promise<void>;
   _mveOnKey: (state: any, textarea: FakeTextarea, event: any) => void;
   _mveSave: (state: any) => Promise<void>;
   _mveScanTaskLines: (content: string) => Array<{ lineIdx: number; checked: boolean }>;
@@ -132,6 +132,23 @@ function editorState(content: string, draft = content) {
 }
 
 describe('Markdown view/edit behavior', () => {
+  it('retains the reading surface when a host transition is declined or the host closes during confirmation', async () => {
+    const editor = loadMarkdownEditor(), { state } = editorState('Original file');
+    state.mode = 'view';
+    state.bodyEl.innerHTML = 'Reading surface';
+    const gate = deferred<boolean>();
+    Object.assign(state.callbacks, { beforeEnterEdit: vi.fn(() => gate.promise) });
+    const pending = editor._mveEnterEdit(state);
+    editor._mveEnterEdit(state);
+    gate.resolve(false); await pending;
+    expect(state.mode).toBe('view');
+    expect(state.bodyEl.innerHTML).toBe('Reading surface');
+    expect((state.callbacks as any).beforeEnterEdit).toHaveBeenCalledTimes(1);
+    Object.assign(state.callbacks, { beforeEnterEdit: () => { state.destroyed = true; return true; } });
+    await editor._mveEnterEdit(state);
+    expect(state.bodyEl.innerHTML).toBe('Reading surface');
+    expect(state.callbacks.onDirtyChange).not.toHaveBeenCalled();
+  });
   it('toggles a normally numbered multi-line list off instead of nesting it', () => {
     const editor = loadMarkdownEditor();
     const { state, textarea } = editorState('1. alpha\n2. beta');
@@ -276,10 +293,8 @@ describe('Markdown view/edit behavior', () => {
     const monitor = vi.fn();
     const invoke = vi.fn(async () => ({ ok: true }));
     const editor = loadMarkdownEditor({ monitor, invoke });
-    const state = {
-      source: { kind: 'workspace', absPath: '/workspace/note.md', cid: 'cid-1' },
-      content: '- [ ] pending',
-    };
+    const { state } = editorState('- [ ] pending');
+    state.mode = 'view';
     const liEl = { classList: { toggle: vi.fn() } };
     const boxEl = { checked: false };
 

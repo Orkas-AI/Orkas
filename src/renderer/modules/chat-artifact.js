@@ -215,9 +215,9 @@
         <div class="chat-artifact-viewer-header">
           <div class="chat-artifact-viewer-title"></div>
           <div class="chat-file-viewer-actions">
-            <button type="button" class="chat-file-viewer-save-app chat-artifact-viewer-save" disabled>${window.uiIconHtml('layout-grid', 'chat-file-viewer-save-app-icon')}</button>
-            <button type="button" class="chat-file-viewer-save-new-app chat-artifact-viewer-save-new" hidden>${window.uiIconHtml('plus', 'chat-file-viewer-save-app-icon')}</button>
-            <button type="button" class="modal-close-btn chat-artifact-viewer-close">${window.uiIconHtml('x', 'modal-close-icon')}</button>
+            <button data-action-tooltip type="button" class="chat-file-viewer-save-app chat-artifact-viewer-save" disabled>${window.uiIconHtml('layout-grid', 'chat-file-viewer-save-app-icon')}</button>
+            <button data-action-tooltip type="button" class="chat-file-viewer-save-new-app chat-artifact-viewer-save-new" hidden>${window.uiIconHtml('plus', 'chat-file-viewer-save-app-icon')}</button>
+            <button data-action-tooltip type="button" class="modal-close-btn chat-artifact-viewer-close">${window.uiIconHtml('x', 'modal-close-icon')}</button>
           </div>
         </div>
         <iframe class="chat-artifact-viewer-frame chat-artifact-frame" sandbox="${SANDBOX}" referrerpolicy="no-referrer"></iframe>
@@ -235,8 +235,6 @@
         const button = el.querySelector(`.chat-artifact-viewer-${action}`);
         const label = _t(key, fallback);
         button.setAttribute('aria-label', label);
-        button.setAttribute('title', label);
-        button.dataset.tooltip = label;
       }
     };
     el._updateSaveLabels = updateLabels;
@@ -595,8 +593,9 @@
     moreBtn.className = 'btn btn-sm chat-artifact-more';
     moreBtn.type = 'button';
     moreBtn.textContent = '⋯';
-    moreBtn.title = _t('artifact.more', 'More');
-    moreBtn.setAttribute('aria-label', _t('artifact.more', 'More'));
+    moreBtn.setAttribute('data-action-tooltip', '');
+    moreBtn.setAttribute('data-i18n-aria-label', 'common.more');
+    moreBtn.setAttribute('aria-label', _t('common.more', 'More'));
     header.appendChild(titleEl);
     header.appendChild(typeTag);
     header.appendChild(spacer);

@@ -97,13 +97,13 @@ function _renderAvatarPicker() {
   iconGrid.innerHTML = icons.map((i) => {
     const active = i.id === cur.icon ? ' is-active' : '';
     const label = _avatarLabel('avatar.icon.' + i.id, i.label);
-    return `<button type="button" class="avatar-picker-cell avatar-picker-icon-cell${active}" data-icon="${i.id}" title="${label}" aria-label="${label}">${i.svg}</button>`;
+    return `<button data-action-tooltip type="button" class="avatar-picker-cell avatar-picker-icon-cell${active}" data-icon="${i.id}" aria-label="${label}">${i.svg}</button>`;
   }).join('');
 
   colorGrid.innerHTML = colors.map((c) => {
     const active = c.id === cur.color ? ' is-active' : '';
     const label = _avatarLabel('avatar.color.' + c.id, c.label);
-    return `<button type="button" class="avatar-picker-cell avatar-picker-color-cell${active}" data-color="${c.id}" style="background:${c.bg};color:${c.fg}" title="${label}" aria-label="${label}"></button>`;
+    return `<button data-action-tooltip type="button" class="avatar-picker-cell avatar-picker-color-cell${active}" data-color="${c.id}" style="background:${c.bg};color:${c.fg}" aria-label="${label}"></button>`;
   }).join('');
 
   iconGrid.querySelectorAll('[data-icon]').forEach((btn) => {

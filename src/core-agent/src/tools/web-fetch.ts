@@ -5,7 +5,7 @@
  * No external dependencies — uses Node's built-in fetch() + regex-based
  * HTML tag stripping.
  */
-import { defineTool, type AgentTool, type ToolResult } from "./base.js";
+import { defineTool, type AgentTool, type ToolContext, type ToolResult } from "./base.js";
 import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
 import { createLogger } from "../shared/logger.js";
 import {
@@ -362,6 +362,7 @@ function renderFetchView(
   maxChars: number | null,
   offset: number,
   githubSnapshot: boolean,
+  servedThrough: number,
 ): FetchView {
   if (result.isError) return { result: applyExplicitCharacterLimit(result, maxChars), servedEnd: null };
   const content = result.content;
@@ -385,11 +386,14 @@ function renderFetchView(
     };
   }
   if (offset >= total) {
+    const recovery = servedThrough < total
+      ? `Continue with the same url, "offset": ${servedThrough}, and "maxChars": ${CACHE_GAP_READ_CHARS}.`
+      : "No extracted content remains to be returned for this URL.";
     return {
       result: {
         content:
           `E_WEB_FETCH_OFFSET_OUT_OF_RANGE: offset ${offset} is at or past the end of this URL's `
-          + `extracted content (${total} characters). Use an offset below ${total}.`,
+          + `extracted content (${total} characters). ${recovery}`,
         isError: true,
       },
       servedEnd: null,
@@ -530,6 +534,11 @@ const BINARY_APPLICATION_TYPES = new Set([
 
 /** Share of NUL, control, and replacement characters that marks decoded bytes as binary. */
 const BINARY_NOISE_RATIO = 0.1;
+const PDF_BINARY_KIND = "a PDF document";
+
+function mediaType(contentType: string): string {
+  return contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+}
 
 /**
  * Name the binary payload a response carries, or null for readable text.
@@ -540,8 +549,8 @@ const BINARY_NOISE_RATIO = 0.1;
  * handling even when a missing charset garbles them.
  */
 function binaryContentKind(contentType: string, raw: string): string | null {
-  const type = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (type === "application/pdf" || raw.startsWith("%PDF-")) return "a PDF document";
+  const type = mediaType(contentType);
+  if (type === "application/pdf" || raw.startsWith("%PDF-")) return PDF_BINARY_KIND;
   if (
     (/^(?:image|audio|video|font)\//.test(type) && type !== "image/svg+xml")
     || BINARY_APPLICATION_TYPES.has(type)
@@ -671,6 +680,21 @@ type DirectFetchOutcome = {
   browserRecoverable: boolean;
 };
 
+function binaryFetchOutcome(url: string, kind: string): DirectFetchOutcome {
+  const recovery = kind === PDF_BINARY_KIND
+    ? "For a public PDF, if bash is available and the download is authorized, save the original once in the task workspace "
+      + "and use read_files. If the download is unavailable or fails, ask the user to upload the original PDF."
+    : "Use an HTML or text version of the same document, or another source.";
+  return {
+    result: {
+      content: `E_WEB_FETCH_BINARY_CONTENT: ${url} returned ${kind}, not readable HTML or text; `
+        + `web_fetch does not extract binary files. ${recovery}`,
+      isError: true,
+    },
+    browserRecoverable: false,
+  };
+}
+
 async function httpFetchPage(url: string, signal?: AbortSignal): Promise<DirectFetchOutcome> {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -690,12 +714,20 @@ async function httpFetchPage(url: string, signal?: AbortSignal): Promise<DirectF
       signal: controller.signal,
       redirect: "follow",
     });
-    const body = await readWebFetchResponse(response);
     // SSE's CDN can return a cookie challenge with HTTP 200 and no readable
     // body markers. Use its explicit response diagnostic, not the server brand
     // or a guessed interpretation of the obfuscated JavaScript.
     const headerChallenge = response.headers.get("x-tengine-error")?.trim().toLowerCase() === "denied by bot"
       ? BOT_CHECK_ISSUE : null;
+    const declaredPdf = mediaType(response.headers.get("content-type") ?? "") === "application/pdf";
+    if (response.ok && !headerChallenge && declaredPdf) {
+      // The format is already known. Start cancellation without waiting for
+      // the transport to finish cleaning up the unread stream.
+      void response.body?.cancel().catch(() => undefined);
+      signal?.throwIfAborted();
+      return binaryFetchOutcome(response.url || url, PDF_BINARY_KIND);
+    }
+    const body = await readWebFetchResponse(response);
     if ("error" in body) {
       const base = body.error.startsWith("HTTP") ? `${body.error} for ${url}` : body.error;
       // Preserve explicit header or markup challenge evidence instead of
@@ -703,7 +735,12 @@ async function httpFetchPage(url: string, signal?: AbortSignal): Promise<DirectF
       const challenge = (body.error.startsWith("HTTP") ? headerChallenge : null) ?? (body.errorBody
         ? classifyFetchContent(url, extractTitle(body.errorBody), body.errorBody, htmlToText(body.errorBody))
         : null);
-      if (!challenge) return { result: { content: base, isError: true }, browserRecoverable: false };
+      if (!challenge) {
+        const content = declaredPdf && (response.status === 401 || response.status === 403)
+          ? `${base}. Ask the user to upload the original PDF.`
+          : base;
+        return { result: { content, isError: true }, browserRecoverable: false };
+      }
       return {
         result: { content: `${base}\n${challenge.code}: ${challenge.message}`, isError: true },
         browserRecoverable: challenge.code === "WAF_OR_BOT_CHECK",
@@ -721,17 +758,7 @@ async function httpFetchPage(url: string, signal?: AbortSignal): Promise<DirectF
     }
 
     const binaryKind = binaryContentKind(body.contentType, body.raw);
-    if (binaryKind) {
-      return {
-        result: {
-          content:
-            `E_WEB_FETCH_BINARY_CONTENT: ${response.url || url} returned ${binaryKind}, not readable HTML or text; `
-            + "web_fetch does not extract binary files. Use an HTML or text version of the same document, or another source.",
-          isError: true,
-        },
-        browserRecoverable: false,
-      };
-    }
+    if (binaryKind) return binaryFetchOutcome(response.url || url, binaryKind);
 
     if (body.contentType.includes("json")) {
       try {
@@ -832,7 +859,9 @@ async function fetchGeneralUrl(url: string, signal?: AbortSignal): Promise<ToolR
   return (await renderPage(url, signal)) ?? direct.result;
 }
 
-export const webFetchTool: AgentTool = defineTool({
+export const createWebFetchTool = (
+  managedRead?: (url: string, ctx: ToolContext) => Promise<ToolResult> | undefined,
+): AgentTool => defineTool({
   name: "web_fetch",
   executionMode: "parallel",
   description:
@@ -881,8 +910,8 @@ export const webFetchTool: AgentTool = defineTool({
       : normalizedFetchUrl(url);
     const origin = fetchOrigin(url);
     const epoch = contextEpoch(ctx.state);
-    const serveView = (entry: WebFetchCacheEntry, result: ToolResult): ToolResult => {
-      const view = renderFetchView(result, maxChars, offset, githubSnapshot);
+    const serveView = (entry: WebFetchCacheEntry, result: ToolResult, servedThrough: number): ToolResult => {
+      const view = renderFetchView(result, maxChars, offset, githubSnapshot, servedThrough);
       if (view.servedEnd !== null) recordServedRange(entry, offset, view.servedEnd);
       return view.result;
     };
@@ -902,7 +931,9 @@ export const webFetchTool: AgentTool = defineTool({
         offset,
         compactReplay,
       });
-      return compactReplay ? compactCacheReplay(result, servedThrough, servedThrough < furthest) : serveView(cached, result);
+      return compactReplay
+        ? compactCacheReplay(result, servedThrough, servedThrough < furthest)
+        : serveView(cached, result, servedThrough);
     }
 
     const priorGitHubSnapshot = githubResource?.snapshotComponent
@@ -937,7 +968,7 @@ export const webFetchTool: AgentTool = defineTool({
       : undefined;
     const request = snapshotRequest
       ? snapshotRequest.then(snapshot => snapshot.result)
-      : fetchGeneralUrl(url, ctx.signal);
+      : managedRead?.(url, ctx) ?? fetchGeneralUrl(url, ctx.signal);
     const cacheEntry: WebFetchCacheEntry = { epoch, result: request, githubSnapshot: snapshotRequest };
     fetchCache.set(requestKey, cacheEntry);
     let result = await request;
@@ -980,6 +1011,8 @@ export const webFetchTool: AgentTool = defineTool({
         cacheEntry.result = Promise.resolve(result);
       }
     }
-    return serveView(cacheEntry, result);
+    return serveView(cacheEntry, result, 0);
   },
 });
+
+export const webFetchTool = createWebFetchTool();

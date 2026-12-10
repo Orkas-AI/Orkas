@@ -299,7 +299,7 @@ function _renderProjectRow(p, convs) {
   const folderIcon = expanded
     ? _projectUiIconHtml('folder-open', 'project-folder-icon')
     : _projectUiIconHtml('folder', 'project-folder-icon');
-  const moreTitle = escapeHtml(t('project.menu.more_actions'));
+  const moreLabel = escapeHtml(t('common.more'));
   const safeName = escapeHtml(p.name || '');
   const renameErrorClass = editing && _projectsInlineRenameError ? ' is-error' : '';
   const renameSubmittingState = editing && _projectsInlineRenameSubmitting
@@ -331,9 +331,9 @@ function _renderProjectRow(p, convs) {
       <span class="project-icon">${folderIcon}</span>
       ${nameWithUnread}
       ${runningChip}
-      <button type="button" class="ctx-row-menu-btn project-row-menu-btn" data-project-menu
+      <button data-action-tooltip type="button" class="ctx-row-menu-btn project-row-menu-btn" data-project-menu
               data-pid="${escapeHtml(p.project_id)}"
-              title="${moreTitle}" aria-label="${moreTitle}">⋯</button>
+              aria-label="${moreLabel}">⋯</button>
     </div>
   `;
   if (expanded) {
@@ -365,7 +365,7 @@ function _isProjectSelected(pid) {
 /** Paint cached identity before the deferred project-detail script is parsed.
  * The panel markup is already eager, so first click can acknowledge the target
  * in the same frame instead of showing an anonymous blank surface. */
-function primeProjectDetailShell(pid) {
+function primeProjectDetailShell(pid, projectTab) {
   _projectSidebarPid = pid;
   _projectSidebarRevealPid = pid;
   if (typeof _projectChatDraftCid === 'function' && typeof _chatAttachRenderChips === 'function') {
@@ -382,10 +382,10 @@ function primeProjectDetailShell(pid) {
     content.setAttribute('aria-busy', 'true');
   }
 
-  // A click during entry belongs to this project, even if handlers for the
-  // previous detail are still attached.
+  // Tabs paint before the detail module loads. Remember the latest choice for
+  // this entry, including when the previous project's handlers are still bound.
   _projectTabEntry?.controller.abort();
-  const entry = { tab: undefined, controller: new AbortController() };
+  const entry = { tab: projectTab, controller: new AbortController() };
   _projectTabEntry = entry;
   content?.querySelector('.project-detail-tab-group')?.addEventListener('click', event => {
     const tab = event.target.closest?.('[data-project-tab]');
@@ -976,7 +976,6 @@ window.openProjectsSurface = async function openProjectsSurface(request) {
   const toggle = document.getElementById('projects-section-toggle');
   if (!toggle) return false;
   if (toggle.getAttribute('aria-expanded') === 'false') toggle.click();
-
   if (action === 'open') {
     toggle.scrollIntoView?.({ block: 'nearest' });
     toggle.focus?.();
@@ -1030,6 +1029,9 @@ async function _applyHostProjectRename(payload) {
 document.addEventListener('DOMContentLoaded', () => {
   if (window.orkas && typeof window.orkas.onPushEvent === 'function') {
     window.orkas.onPushEvent('projects:renamed', _applyHostProjectRename);
+    window.orkas.onPushEvent('projects:created', (payload) => {
+      if (typeof currentUserId !== 'undefined' && payload?.userId === currentUserId) return loadProjects(true);
+    });
   }
   // `+` button on the section header.
   const addBtn = document.getElementById('projects-add-btn');

@@ -178,3 +178,36 @@ describe.runIf(process.platform === "win32")("native Windows PowerShell chain ou
     } finally { await fs.rm(cwd, { recursive: true, force: true }); }
   }, 25_000);
 });
+
+// U005 (2026-11-30): Turkish Windows PowerShell wrote cp857 and the decoder
+// read it as windows-1252 (`SÖZLÜK` -> `S™ZLšK`). Characters outside the CI
+// machine's console code page show the same failure without the UTF-8 prelude.
+describe.runIf(process.platform === "win32")("native Windows PowerShell UTF-8 output", () => {
+  const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  const node = process.env.ORKAS_TEST_NODE || process.execPath;
+  const turkish = "SÖZLÜK İZİN ÇALIŞMA klasörünü ığş";
+
+  it("returns PowerShell's own non-ASCII output unchanged", async () => {
+    const result = await new SandboxExecutor({ workingDir: os.tmpdir(), shell: "powershell.exe" }).execute(`Write-Output ${quote(turkish)}`);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout.trim()).toBe(turkish);
+  }, 25_000);
+
+  it("relays a program's UTF-8 output through a PowerShell pipeline unchanged", async () => {
+    // ÖĞRENCİ from code points, so the command line itself stays ASCII.
+    const js = 'process.stdout.write(String.fromCharCode(214,286,82,69,78,67,304,10))';
+    const result = await new SandboxExecutor({ workingDir: os.tmpdir(), shell: "powershell.exe" })
+      .execute(`& ${quote(node)} -e ${quote(js)} | Select-Object -First 1`);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe('ÖĞRENCİ');
+  }, 25_000);
+
+  it("pipes PowerShell text into a program as UTF-8", async () => {
+    const js = 'let b=[];process.stdin.on(`data`,d=>b.push(d));process.stdin.on(`end`,()=>console.log(Buffer.concat(b).toString(`hex`)))';
+    const result = await new SandboxExecutor({ workingDir: os.tmpdir(), shell: "powershell.exe" })
+      .execute(`'çalışma' | & ${quote(node)} -e ${quote(js)}`);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim().startsWith(Buffer.from('çalışma', 'utf8').toString('hex'))).toBe(true);
+  }, 25_000);
+});

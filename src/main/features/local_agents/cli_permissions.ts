@@ -86,6 +86,45 @@ function bounded(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** Tool arguments reach the prompt as data, bounded in total characters,
+ *  depth and breadth so a large call cannot bloat the IPC payload. */
+const MCP_INPUT_CHAR_BUDGET = 4000;
+function boundedJsonValue(value: unknown, budget: { left: number }, depth: number): unknown {
+  if (budget.left <= 0) return '…';
+  if (typeof value === 'string') {
+    const text = bounded(value, Math.min(PREVIEW_MAX, budget.left));
+    budget.left -= text.length;
+    return text;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    budget.left -= 8;
+    return value;
+  }
+  if (!value || typeof value !== 'object' || depth >= 4) return '…';
+  if (Array.isArray(value)) {
+    const items = value.slice(0, 20).map(item => boundedJsonValue(item, budget, depth + 1));
+    return value.length > items.length ? [...items, '…'] : items;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value).slice(0, 40)) {
+    if (budget.left <= 0) break;
+    const name = bounded(key, 80);
+    budget.left -= name.length;
+    out[name] = boundedJsonValue(item, budget, depth + 1);
+  }
+  return out;
+}
+
+function boundedMcpCall(call: LocalCliPermissionRequest['mcpCall']): Record<string, unknown> | undefined {
+  const server = bounded(call?.server, LABEL_MAX);
+  if (!server) return undefined;
+  const tool = bounded(call?.tool, LABEL_MAX);
+  const input = call?.input && typeof call.input === 'object' && !Array.isArray(call.input)
+    ? boundedJsonValue(call.input, { left: MCP_INPUT_CHAR_BUDGET }, 0)
+    : undefined;
+  return { server, ...(tool ? { tool } : {}), ...(input ? { input } : {}) };
+}
+
 function broadcast(channel: string, payload: unknown): boolean {
   try {
     if (broadcastOverride) return broadcastOverride(channel, payload) !== false;
@@ -134,6 +173,7 @@ export async function requestPermission(opts: {
   // answer approves them.
   if (permissionPolicy === 'full_access' && kind !== 'connector') return 'allow_once';
   const requestId = crypto.randomBytes(8).toString('hex');
+  const mcpCall = boundedMcpCall(opts.request.mcpCall);
   const payload = {
     request_id: requestId,
     cid: opts.cid,
@@ -145,6 +185,7 @@ export async function requestPermission(opts: {
     description: bounded(opts.request.description, PREVIEW_MAX),
     command: bounded(opts.request.command, PREVIEW_MAX),
     subject: bounded(opts.request.subject, PREVIEW_MAX),
+    ...(mcpCall ? { mcp_call: mcpCall } : {}),
     can_allow_run: true,
     permission_policy: permissionPolicy,
     permission_policies: [...localCliPermissionPolicies(opts.cli)],

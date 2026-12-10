@@ -12,6 +12,15 @@ export function classifyNativeCommentary(record: GroupMessage): GroupMessage {
   ] };
 }
 
+/** A native message that closed a completed result before the run moved to
+ * live background tasks is a reply. It stays in the turn's body above later
+ * segments instead of becoming process commentary; `turn_end` still belongs
+ * only to the turn's last record. */
+export function classifyNativeSegment(record: GroupMessage, answered: boolean): GroupMessage {
+  if (!answered || !record.text.trim()) return classifyNativeCommentary(record);
+  return { ...record, display_phase: 'final_answer' };
+}
+
 /** Compatibility for the old persisted segmented-record contract: flushed
  * native messages always stored an array (including empty); official terminal
  * records include a runtime end receipt. Commander dispatches are distinct

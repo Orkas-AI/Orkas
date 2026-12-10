@@ -88,6 +88,13 @@ function _settingsResultErrorCode(res, fallback = 'operation_failed') {
   return /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : fallback;
 }
 
+window.addEventListener('orkas:model-thinking-changed', (event) => {
+  const updated = _applyModelThinkingUpdates(_settingsState.entries, event.detail);
+  for (const row of document.querySelectorAll('.entry-row[data-entry-id]')) {
+    if (updated.has(row.dataset.entryId)) row._refreshThinkingLabel?.();
+  }
+});
+
 async function _settingsSafeCall(label, fn) {
   if (typeof fn !== 'function') return;
   try {
@@ -106,6 +113,8 @@ async function loadSettings() {
   _settingsBindAddModalOnce();
   _settingsBindNavOnce();
   _settingsBindLanguageOnce();
+  _settingsBindChatLinksOnce();
+  _settingsBindBrowserOnce();
   _settingsBindTaskNotificationsOnce();
   _settingsBindClientConfigOnce();
   _settingsBindRecycleBinOnce();
@@ -128,6 +137,7 @@ async function loadSettings() {
     _settingsSafeCall('settings metacognition refresh', _settingsRefreshMetacognition),
     _settingsSafeCall('settings data root refresh', _settingsRefreshDataRoot),
     _settingsSafeCall('settings recycle bin refresh', _settingsRefreshRecycleBin),
+    _settingsSafeCall('settings chat links refresh', _settingsRefreshChatLinks),
   ]);
   await _settingsSafeCall('settings picker render', _settingsRenderPicker);
   await _settingsSafeCall('settings entries render', _settingsRenderEntries);
@@ -976,6 +986,318 @@ function _settingsBindLanguageOnce() {
   });
 }
 
+// ── Links in chat ──
+// Stored at preferences.json::chat_link_browser. Main reads it when a link is
+// clicked, so this control only shows and saves the choice.
+
+let _settingsChatLinksSel = null;
+let _settingsChatLinksEpoch = 0;
+
+function _settingsChatLinkOptions() {
+  return [
+    { value: 'orkas', label: t('settings.chat_links.orkas') },
+    { value: 'default', label: t('settings.chat_links.default') },
+  ];
+}
+
+function _settingsBindChatLinksOnce() {
+  if (_settingsChatLinksSel) return;
+  const el = document.getElementById('settings-chat-links-select');
+  if (!el) return;
+  _settingsChatLinksSel = _aiSelectMount(el, {
+    ariaLabel: t('settings.chat_links.title'),
+    options: _settingsChatLinkOptions(),
+    value: 'orkas',
+  });
+  _settingsChatLinksSel.onChange(async (next) => {
+    if (next !== 'orkas' && next !== 'default') return;
+    const epoch = ++_settingsChatLinksEpoch;
+    try {
+      const res = await window.orkas.invoke('prefs.setChatLinkBrowser', { browser: next });
+      if (!res || !res.ok) throw new Error('save failed');
+    } catch (_) {
+      if (epoch !== _settingsChatLinksEpoch) return;
+      _settingsLog.warn('chat link browser save failed');
+      if (typeof uiToast === 'function') uiToast(t('settings.chat_links.save_failed'), { variant: 'error' });
+      await _settingsRefreshChatLinks();
+    }
+  });
+}
+
+async function _settingsRefreshChatLinks() {
+  const epoch = _settingsChatLinksEpoch;
+  try {
+    const res = await window.orkas.invoke('prefs.getChatLinkBrowser');
+    if (!res || !res.ok || epoch !== _settingsChatLinksEpoch || !_settingsChatLinksSel) return;
+    _settingsChatLinksSel.setValue(res.browser === 'default' ? 'default' : 'orkas');
+  } catch (_) { /* keep the shown choice; the next open reads it again */ }
+}
+
+// ── Browser (task browser data on this computer) ──
+// History (main `web_assist_history.ts`), the site choices remembered this
+// session, and clearing the browser profile, all through webAssist.* IPC.
+
+let _settingsBrowserBound = false;
+
+function _settingsBindBrowserOnce() {
+  if (_settingsBrowserBound) return;
+  const history = document.getElementById('settings-browser-history');
+  const permissions = document.getElementById('settings-browser-permissions');
+  const clear = document.getElementById('settings-browser-clear');
+  if (!history || !permissions || !clear) return;
+  _settingsBrowserBound = true;
+  history.addEventListener('click', () => { void _settingsOpenBrowserHistory(); });
+  permissions.addEventListener('click', () => { void _settingsOpenSitePermissions(); });
+  clear.addEventListener('click', () => _settingsOpenClearBrowsingData());
+}
+
+function _settingsBrowserDialog(titleId, title, body, actions) {
+  const previousFocus = document.activeElement;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay ui-dialog-overlay open';
+  overlay.innerHTML = `<div class="modal modal-standard ui-dialog settings-browser-dialog" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
+    <div class="modal-title ui-dialog-title" id="${titleId}">${escapeHtml(title)}</div>
+    <div class="modal-body">${body}</div>
+    <div class="modal-actions">${actions}</div>
+  </div>`;
+  document.body.appendChild(overlay);
+  const onKey = (event) => {
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+    if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus();
+  };
+  document.addEventListener('keydown', onKey, true);
+  overlay.addEventListener('mousedown', (event) => { if (event.target === overlay) close(); });
+  return { overlay, close };
+}
+
+function _settingsBrowserTime(at) {
+  try {
+    return new Date(at).toLocaleString(typeof getLang === 'function' ? getLang() : undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  } catch (_) {
+    return new Date(at).toLocaleString();
+  }
+}
+
+async function _settingsOpenBrowserHistory() {
+  const { overlay, close } = _settingsBrowserDialog('settings-browser-history-title', t('settings.browser.history_title'),
+    `<input type="search" class="settings-browser-search" data-f="query" autocomplete="off" data-i18n-placeholder="settings.browser.history_search" data-i18n-aria-label="settings.browser.history_search">
+     <div class="settings-browser-list settings-browser-history-scroll">
+       <div role="list"></div>
+       <div class="settings-empty" role="status" hidden></div>
+     </div>
+     <div class="ui-dialog-error" role="alert" data-i18n="settings.browser.history_failed" hidden></div>
+     <button type="button" class="settings-link-btn settings-browser-history-more" data-act="more" hidden></button>`,
+    `<button type="button" class="btn btn-danger" data-act="clear-all" data-i18n="settings.browser.history_clear_all"></button>
+     <button type="button" class="btn btn-primary" data-act="close" data-i18n="common.close"></button>`);
+  const scroll = overlay.querySelector('.settings-browser-history-scroll');
+  const list = scroll.querySelector('[role="list"]');
+  const status = scroll.querySelector('[role="status"]');
+  const error = overlay.querySelector('[role="alert"]');
+  const more = overlay.querySelector('[data-act="more"]');
+  const closeButton = overlay.querySelector('[data-act="close"]');
+  const query = overlay.querySelector('[data-f="query"]');
+  overlay.querySelector('.modal-title').dataset.i18n = 'settings.browser.history_title';
+  applyDomI18n(overlay);
+  let request = 0;
+  let timer = 0;
+  let cursor;
+  const setLabel = (element, key) => {
+    element.hidden = !key;
+    element.dataset.i18n = key || '';
+    element.textContent = key ? t(key) : '';
+  };
+  const showEmpty = (text) => setLabel(status, text ? 'settings.browser.history_no_match' : 'settings.browser.history_empty');
+  const load = async (append = false) => {
+    if (!overlay.isConnected) return;
+    clearTimeout(timer);
+    const current = ++request;
+    const text = query.value.trim();
+    if (!append) cursor = undefined;
+    scroll.hidden = false;
+    scroll.setAttribute('aria-busy', 'true');
+    error.hidden = true;
+    more.setAttribute('aria-disabled', 'true');
+    if (append || document.activeElement === more) setLabel(more, 'common.loading');
+    else setLabel(more);
+    if (!list.childElementCount) setLabel(status, 'common.loading');
+
+    let result = null;
+    try { result = await window.orkas.invoke('webAssist.history', { query: text, limit: 50, before: cursor }); } catch (_) { result = null; }
+    if (current !== request || !overlay.isConnected) return;
+    scroll.removeAttribute('aria-busy');
+    more.removeAttribute('aria-disabled');
+    setLabel(status);
+    if (!result?.ok || !Array.isArray(result.entries)) {
+      if (!append) list.replaceChildren();
+      scroll.hidden = !list.childElementCount;
+      error.hidden = false;
+      setLabel(more, 'settings.browser.history_retry');
+      return;
+    }
+    const deleteLabel = escapeHtml(t('settings.browser.history_delete'));
+    const rows = result.entries.map((entry) => `<div class="settings-browser-item" role="listitem">
+      <div class="settings-browser-item-copy">
+        <div class="settings-browser-item-title">${escapeHtml(entry.title || entry.url)}</div>
+        <div class="settings-browser-item-meta"><time data-at="${entry.at}">${escapeHtml(_settingsBrowserTime(entry.at))}</time> · ${escapeHtml(entry.url)}</div>
+      </div>
+      <button data-action-tooltip type="button" class="web-assist-icon-btn" data-delete="${escapeHtml(entry.id)}" data-i18n-aria-label="settings.browser.history_delete"
+        aria-label="${deleteLabel}">${typeof uiIconHtml === 'function' ? uiIconHtml('x') : '×'}</button>
+    </div>`).join('');
+    if (append) list.insertAdjacentHTML('beforeend', rows);
+    else {
+      list.innerHTML = rows;
+      scroll.scrollTop = 0;
+    }
+    if (!list.childElementCount) showEmpty(text);
+    cursor = result.nextCursor;
+    if (cursor === undefined && document.activeElement === more) closeButton.focus({ preventScroll: true });
+    setLabel(more, cursor === undefined ? undefined : 'settings.browser.history_more');
+  };
+  list.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-delete]');
+    if (!button) return;
+    const id = button.dataset.delete;
+    button.disabled = true;
+    let result;
+    try {
+      result = await window.orkas.invoke('webAssist.deleteHistory', { ids: [id] });
+      if (!result?.ok) throw new Error('delete failed');
+    } catch (_) {
+      button.disabled = false;
+      _settingsLog.warn('browser history delete failed');
+      if (overlay.isConnected) uiToast(t('settings.browser.clear_failed'), { variant: 'error' });
+      return;
+    }
+    if (!overlay.isConnected) return;
+    if (!result.removed) {
+      await load();
+      return;
+    }
+    for (const match of list.querySelectorAll(`[data-delete="${CSS.escape(id)}"]`)) {
+      match.closest('[role="listitem"]')?.remove();
+    }
+    if (!list.childElementCount && scroll.getAttribute('aria-busy') !== 'true') {
+      if (cursor !== undefined) await load(true);
+      else showEmpty(query.value.trim());
+    }
+  });
+  query.addEventListener('input', () => {
+    clearTimeout(timer);
+    request += 1;
+    scroll.setAttribute('aria-busy', 'true');
+    error.hidden = true;
+    setLabel(more);
+    timer = setTimeout(load, 150);
+  });
+  more.addEventListener('click', () => {
+    if (more.getAttribute('aria-disabled') !== 'true') return load(cursor !== undefined);
+  });
+  closeButton.addEventListener('click', close);
+  overlay.querySelector('[data-act="clear-all"]').addEventListener('click', async () => {
+    const confirmed = await uiConfirmDanger({
+      title: t('settings.browser.history_clear_confirm'),
+      message: t('settings.browser.history_clear_confirm_body'),
+      dangerLabel: t('settings.browser.history_clear_all'),
+      onConfirm: async () => {
+        const result = await window.orkas.invoke('webAssist.clearData', { history: true });
+        if (!result || !result.ok) throw new Error('clear failed');
+      },
+      errorMessage: t('settings.browser.clear_failed'),
+    });
+    if (confirmed) await load();
+  });
+  query.focus();
+  await load();
+}
+
+async function _settingsOpenSitePermissions() {
+  const { overlay, close } = _settingsBrowserDialog('settings-browser-permissions-title', t('settings.browser.permissions_title'),
+    '<div class="settings-browser-list" role="list"></div>',
+    `<button type="button" class="btn" data-act="reset-all">${escapeHtml(t('settings.browser.permissions_reset_all'))}</button>
+     <button type="button" class="btn btn-primary" data-act="close">${escapeHtml(t('common.close'))}</button>`);
+  const list = overlay.querySelector('.settings-browser-list');
+  const resetAll = overlay.querySelector('[data-act="reset-all"]');
+  const load = async () => {
+    let result = null;
+    try { result = await window.orkas.invoke('webAssist.sitePermissions', {}); } catch (_) { result = null; }
+    if (!overlay.isConnected) return;
+    const sites = new Map();
+    for (const row of (result && result.ok && Array.isArray(result.sites) ? result.sites : [])) {
+      if (!sites.has(row.origin)) sites.set(row.origin, []);
+      sites.get(row.origin).push(t(row.allowed ? 'settings.browser.permission_allowed' : 'settings.browser.permission_blocked', { permission: row.label }));
+    }
+    resetAll.disabled = !sites.size;
+    if (!sites.size) {
+      list.innerHTML = `<div class="settings-empty">${escapeHtml(t('settings.browser.permissions_empty'))}</div>`;
+      return;
+    }
+    list.innerHTML = [...sites.entries()].map(([origin, choices]) => `<div class="settings-browser-item" role="listitem">
+      <div class="settings-browser-item-copy">
+        <div class="settings-browser-item-title">${escapeHtml(origin)}</div>
+        <div class="settings-browser-item-meta">${escapeHtml(choices.join(' · '))}</div>
+      </div>
+      <button type="button" class="settings-link-btn" data-reset="${escapeHtml(origin)}">${escapeHtml(t('settings.browser.permissions_reset'))}</button>
+    </div>`).join('');
+  };
+  list.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-reset]');
+    if (!button) return;
+    button.disabled = true;
+    try { await window.orkas.invoke('webAssist.resetSitePermissions', { origin: button.dataset.reset }); } catch (_) { _settingsLog.warn('site permission reset failed'); }
+    await load();
+  });
+  resetAll.addEventListener('click', async () => {
+    resetAll.disabled = true;
+    try { await window.orkas.invoke('webAssist.resetSitePermissions', {}); } catch (_) { _settingsLog.warn('site permission reset failed'); }
+    await load();
+  });
+  overlay.querySelector('[data-act="close"]').addEventListener('click', close);
+  await load();
+}
+
+function _settingsOpenClearBrowsingData() {
+  const option = (field, key, hintKey) => `<label class="settings-browser-check">
+      <input type="checkbox" data-f="${field}" checked>
+      <span><span>${escapeHtml(t(key))}</span>${hintKey ? `<span class="settings-browser-check-hint">${escapeHtml(t(hintKey))}</span>` : ''}</span>
+    </label>`;
+  const { overlay, close } = _settingsBrowserDialog('settings-browser-clear-title', t('settings.browser.clear_title'),
+    option('history', 'settings.browser.clear_history')
+    + option('cookies', 'settings.browser.clear_cookies', 'settings.browser.clear_cookies_hint')
+    + option('cache', 'settings.browser.clear_cache')
+    + '<div class="ui-dialog-error" role="alert" hidden></div>',
+    `<button type="button" class="btn" data-act="cancel">${escapeHtml(t('common.cancel'))}</button>
+     <button type="button" class="btn btn-danger" data-act="clear">${escapeHtml(t('settings.browser.clear_submit'))}</button>`);
+  const submit = overlay.querySelector('[data-act="clear"]');
+  const error = overlay.querySelector('.ui-dialog-error');
+  const checked = (field) => overlay.querySelector(`[data-f="${field}"]`).checked;
+  const sync = () => { submit.disabled = !['history', 'cookies', 'cache'].some(checked); };
+  overlay.querySelectorAll('input[type="checkbox"]').forEach((box) => box.addEventListener('change', sync));
+  overlay.querySelector('[data-act="cancel"]').addEventListener('click', close);
+  submit.addEventListener('click', async () => {
+    submit.disabled = true;
+    error.hidden = true;
+    let result = null;
+    try {
+      result = await window.orkas.invoke('webAssist.clearData', { history: checked('history'), cookies: checked('cookies'), cache: checked('cache') });
+    } catch (_) { result = null; }
+    if (result && result.ok) {
+      close();
+      if (typeof uiToast === 'function') uiToast(t('settings.browser.clear_done'), { variant: 'success' });
+      return;
+    }
+    error.textContent = t('settings.browser.clear_failed');
+    error.hidden = false;
+    sync();
+  });
+  overlay.querySelector('[data-f="history"]').focus();
+}
+
 function _settingsSyncLanguageRadio() {
   // Function name kept for caller-side compatibility; semantics is now "sync dropdown value".
   const cur = (typeof getLang === 'function') ? getLang() : 'en';
@@ -991,7 +1313,14 @@ function _settingsSyncLanguageRadio() {
 window.addEventListener('i18n-change', () => {
   _settingsRenderRecycleBin();
   void _settingsRefreshOperatorPolicy();
+  document.querySelectorAll('.settings-browser-history-scroll time[data-at]').forEach((time) => {
+    time.textContent = _settingsBrowserTime(Number(time.dataset.at));
+  });
   _settingsSyncLanguageRadio();
+  if (_settingsChatLinksSel) {
+    _settingsChatLinksSel.setOptions(_settingsChatLinkOptions());
+    _settingsChatLinksSel.setAriaLabel(t('settings.chat_links.title'));
+  }
   _settingsRenderLocalExec();
   _settingsRenderPicker();
   _settingsRenderEntries();
@@ -1148,13 +1477,22 @@ function _settingsBindNavOnce() {
 
 async function _settingsRefreshProviders() {
   const res = await window.orkas.invoke('auth.listProviders');
+  if (res && !res.ok && res.code === 'MODEL_CONFIG_READ_FAILED') {
+    if (typeof uiToast === 'function') uiToast(res.error, { variant: 'error' });
+    return;
+  }
   _settingsState.providers = (res && res.ok && Array.isArray(res.providers)) ? res.providers : [];
 }
 
 async function _settingsRefreshEntries() {
-  const res = await window.orkas.invoke('auth.listEntries', { includeUnavailable: true });
-  _settingsState.entries = (res && res.ok && Array.isArray(res.entries)) ? res.entries : [];
-  _settingsRenderOrkasApiCard();
+  const entriesRes = await window.orkas.invoke('auth.listEntries', { includeUnavailable: true });
+  if (entriesRes && !entriesRes.ok && entriesRes.code === 'MODEL_CONFIG_READ_FAILED') {
+    if (typeof uiToast === 'function') uiToast(entriesRes.error, { variant: 'error' });
+    return;
+  }
+  _settingsState.entries = (entriesRes && entriesRes.ok && Array.isArray(entriesRes.entries))
+    ? entriesRes.entries
+    : [];
   _settingsEmitModelEntriesChanged();
 }
 
@@ -1656,6 +1994,7 @@ function _settingsNormalizeCustomBaseUrl(value, protocol) {
 }
 
 function _settingsBuildCustomModelPayload(values) {
+  const contextWindow = String(values.contextWindow ?? '').trim();
   const maxTokens = String(values.maxTokens ?? '').trim();
   return {
     label: String(values.label || '').trim(),
@@ -1663,6 +2002,7 @@ function _settingsBuildCustomModelPayload(values) {
     baseUrl: _settingsNormalizeCustomBaseUrl(values.baseUrl, values.protocol),
     model: String(values.model || '').trim(),
     apiKey: String(values.apiKey || '').trim(),
+    ...(contextWindow ? { contextWindow } : {}),
     ...(maxTokens ? { maxTokens } : {}),
   };
 }
@@ -1691,21 +2031,28 @@ function _settingsShowCustomModelForm(provider) {
       <div class="ai-select custom-protocol-input"></div>
     </div>
     <div class="form-row">
-      <label>${escapeHtml(t('settings.custom.base_url'))}</label>
-      <input type="text" class="custom-base-url-input form-input" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" />
+      <label for="custom-model-base-url">${escapeHtml(t('settings.custom.base_url'))}</label>
+      <input id="custom-model-base-url" type="text" class="custom-base-url-input form-input" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" />
     </div>
     <div class="form-row">
-      <label>${escapeHtml(t('settings.custom.model_id'))}</label>
-      <input type="text" class="custom-model-input form-input" placeholder="${escapeHtml(t('settings.custom.model_placeholder'))}" autocomplete="off" spellcheck="false" />
-    </div>
-    <div class="form-row custom-model-advanced">
-      <label>${escapeHtml(t('settings.custom.max_tokens'))}</label>
-      <input type="number" class="custom-max-tokens-input form-input" min="1" max="16777216" step="1" placeholder="32768" inputmode="numeric" />
-      <div class="form-hint">${escapeHtml(t('settings.custom.max_tokens_hint'))}</div>
+      <label for="custom-model-api-key">API Key</label>
+      <input id="custom-model-api-key" type="password" class="custom-key-input form-input" placeholder="sk-…" autocomplete="new-password" spellcheck="false" />
     </div>
     <div class="form-row">
-      <label>API Key</label>
-      <input type="password" class="custom-key-input form-input" placeholder="sk-…" autocomplete="new-password" spellcheck="false" />
+      <label for="custom-model-id">${escapeHtml(t('settings.custom.model_id'))}</label>
+      <input id="custom-model-id" type="text" class="custom-model-input form-input" placeholder="${escapeHtml(t('settings.custom.model_placeholder'))}" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="custom-model-limits">
+      <div class="form-row">
+        <label for="custom-model-context-window">${escapeHtml(t('settings.custom.context_window'))}</label>
+        <input id="custom-model-context-window" type="number" class="custom-context-window-input form-input" min="32000" max="16777216" step="1" placeholder="131072" inputmode="numeric" aria-describedby="custom-model-context-window-hint" />
+        <div id="custom-model-context-window-hint" class="form-hint">${escapeHtml(t('settings.custom.context_window_hint'))}</div>
+      </div>
+      <div class="form-row">
+        <label for="custom-model-max-tokens">${escapeHtml(t('settings.custom.max_tokens'))}</label>
+        <input id="custom-model-max-tokens" type="number" class="custom-max-tokens-input form-input" min="1" max="16777216" step="1" placeholder="16384" inputmode="numeric" aria-describedby="custom-model-max-tokens-hint" />
+        <div id="custom-model-max-tokens-hint" class="form-hint">${escapeHtml(t('settings.custom.max_tokens_hint'))}</div>
+      </div>
     </div>
     <div class="form-msg"></div>
   `;
@@ -1715,8 +2062,9 @@ function _settingsShowCustomModelForm(provider) {
   const protocolInput = body.querySelector('.custom-protocol-input');
   const baseUrlInput = body.querySelector('.custom-base-url-input');
   const modelInput = body.querySelector('.custom-model-input');
-  const maxTokensInput = body.querySelector('.custom-max-tokens-input');
   const keyInput = body.querySelector('.custom-key-input');
+  const contextWindowInput = body.querySelector('.custom-context-window-input');
+  const maxTokensInput = body.querySelector('.custom-max-tokens-input');
   const msg = body.querySelector('.form-msg');
   const protocolSelect = _aiSelectMount(protocolInput, {
     options: [
@@ -1747,13 +2095,17 @@ function _settingsShowCustomModelForm(provider) {
       protocol: protocolSelect.getValue(),
       baseUrl: baseUrlInput.value,
       model: modelInput.value,
-      maxTokens: maxTokensInput.value,
       apiKey: keyInput.value,
+      contextWindow: contextWindowInput.value,
+      maxTokens: maxTokensInput.value,
     });
     const { label, baseUrl, model, apiKey } = payload;
     let errorCode = _settingsValidateCustomBaseUrl(baseUrl);
-    if (!errorCode && !model) errorCode = 'CUSTOM_MODEL_REQUIRED';
     if (!errorCode && !apiKey) errorCode = 'CUSTOM_API_KEY_REQUIRED';
+    if (!errorCode && !model) errorCode = 'CUSTOM_MODEL_REQUIRED';
+    if (!errorCode && (contextWindowInput.validity?.badInput || maxTokensInput.validity?.badInput)) {
+      errorCode = 'CUSTOM_TOKEN_LIMIT_INVALID';
+    }
     if (errorCode) {
       msg.textContent = _settingsCustomModelError(errorCode);
       msg.className = 'form-msg error';
@@ -1798,10 +2150,11 @@ function _settingsShowCustomModelForm(provider) {
     });
   };
   focusNextOnEnter(labelInput, protocolInput.querySelector('.ai-select-trigger'));
-  focusNextOnEnter(baseUrlInput, modelInput);
-  focusNextOnEnter(modelInput, maxTokensInput);
-  focusNextOnEnter(maxTokensInput, keyInput);
-  keyInput.addEventListener('keydown', (e) => {
+  focusNextOnEnter(baseUrlInput, keyInput);
+  focusNextOnEnter(keyInput, modelInput);
+  focusNextOnEnter(modelInput, contextWindowInput);
+  focusNextOnEnter(contextWindowInput, maxTokensInput);
+  maxTokensInput.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { save(); e.preventDefault(); }
   });
@@ -2199,13 +2552,14 @@ function _settingsRenderEntryRow(entry, priorityIdx) {
       ? 'new_chat.model_picker.recommended_with_savings'
       : 'settings.orkas_api.recommended'))}</span>`
     : '';
-  const modelControl = entry.modelEditable === false
-    ? `<span class="entry-model-static"><span class="entry-model-static-name">${escapeHtml(entry.modelName || entry.model)}</span>${recommendedModelTag}</span>`
+  const hasThinking = entry.selectable !== false;
+  const modelControl = entry.modelEditable === false && !hasThinking
+    ? `<span class="entry-model-static"><span class="entry-model-static-name">${escapeHtml(entry.modelName || entry.model)}</span></span>`
     : '<div class="ai-select ai-select-compact entry-model-select"></div>';
   primary.innerHTML = `
     <span class="entry-provider">${escapeHtml(providerName)}</span>
     <span class="entry-sep">·</span>
-    ${modelControl}
+    ${modelControl}${recommendedModelTag}
     <span class="entry-account-chip" title="${escapeHtml(t('settings.entries.account_title'))}">@ ${escapeHtml(entry.profileLabel || '')}</span>
   `;
   main.appendChild(primary);
@@ -2216,14 +2570,35 @@ function _settingsRenderEntryRow(entry, priorityIdx) {
   // the picker can continue to display that saved selection.
   const modelEl = primary.querySelector('.entry-model-select');
   if (modelEl) {
-    const initialModelState = _settingsEntryModelState(entry, []);
+    const fixedModel = entry.modelEditable === false;
+    const initialModelState = _settingsEntryModelState(entry, fixedModel ? [{ id: entry.model, name: entry.modelName }] : []);
+    const thinking = hasThinking ? _createModelThinkingBar({
+      read: async () => {
+        const result = await window.orkas.invoke('auth.getEntryThinking', { entryId: entry.entryId });
+        return result?.model === entry.model ? result : null;
+      },
+      save: (model, level) => _saveModelThinking(entry.entryId, model, level),
+      onLayout: width => {
+        modelSel.state.minWidth = width;
+        modelSel.reposition();
+      },
+    }) : null;
     const modelSel = _aiSelectMount(modelEl, {
       placeholder: initialModelState.placeholder,
+      options: initialModelState.options,
+      value: initialModelState.value,
+      ...(thinking ? {
+        popupHeader: thinking.element,
+        onOpen: thinking.refresh,
+        onReposition: thinking.updateEdges,
+        formatTriggerLabel: option => _modelLabelWithThinking(option.label, entry.thinkingLevel),
+      } : {}),
     });
+    if (thinking) row._refreshThinkingLabel = () => modelSel.setValue(entry.model);
     // Prevent drag from starting when interacting with the picker.
     modelEl.addEventListener('mousedown', (e) => e.stopPropagation());
     modelEl.setAttribute('draggable', 'false');
-    (async () => {
+    if (!fixedModel) void (async () => {
       const res = await window.orkas.invoke('auth.listModels', { provider: entry.provider });
       const list = (res && res.ok && Array.isArray(res.models)) ? res.models : [];
       const modelState = _settingsEntryModelState(entry, list);
@@ -2338,7 +2713,8 @@ async function _settingsAttachReorderDnd(row, opts) {
     btn.type = 'button';
     btn.className = 'entry-sort-btn';
     btn.textContent = glyph;
-    btn.title = t(labelKey);
+    btn.setAttribute('data-action-tooltip', '');
+    btn.setAttribute('data-i18n-aria-label', labelKey);
     btn.setAttribute('aria-label', t(labelKey));
     btn.disabled = orderIdx < 0
       || (delta < 0 ? orderIdx === 0 : orderIdx >= orderIds.length - 1);
@@ -2437,6 +2813,7 @@ async function _settingsMoveEntry(opts, delta) {
 }
 
 async function _settingsTestEntry(entry, statusEl) {
+  statusEl?.removeAttribute('title');
   _settingsSetRowStatus(statusEl, 'busy', t('settings.entries.testing'), 'entry-status');
   const res = await window.orkas.invoke('auth.testConnection', {
     provider: entry.provider,
@@ -2449,6 +2826,7 @@ async function _settingsTestEntry(entry, statusEl) {
   } else {
     const msg = (res && res.error) || t('settings.entries.conn_failed');
     _settingsSetRowStatus(statusEl, 'error', msg.slice(0, 160), 'entry-status');
+    if (statusEl && msg.length > 160) statusEl.title = msg;
   }
 }
 

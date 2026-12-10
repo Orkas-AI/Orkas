@@ -7,6 +7,8 @@ const shopifySetupRequirements = require('./shopify-setup-requirements.cjs');
 const { refundSignatureHeaders } = require('./ebay-signature.cjs');
 const amazonBusiness = () => require('./amazon-business-api.cjs');
 const squareBusiness = () => require('./square-business-api.cjs');
+const squareHosted = () => require('./square-hosted-mcp.cjs');
+let squareHostedActions;
 const ebayBusiness = () => require('./ebay-business-api.cjs');
 const etsyBusiness = () => require('./etsy-business-api.cjs');
 const bigcommerceBusiness = () => require('./bigcommerce-business-api.cjs');
@@ -1205,6 +1207,11 @@ const XIAOHONGSHU_ARK_ACTIONS = Object.freeze({
 });
 
 function configured(env = process.env) {
+  if (Object.hasOwn(env, 'ORKAS_SQUARE_MCP_ACCESS_TOKEN')) {
+    const token = env.ORKAS_SQUARE_MCP_ACCESS_TOKEN;
+    if (!token || !token.trim()) throw httpFailure(401, 'Square authorization is unavailable');
+    return { provider: 'square', metadata: { environment: 'live' }, credentials: { access_token: token }, squareHosted: true };
+  }
   const provider = String(env.ORKAS_LOCAL_API_PROVIDER || '');
   if (!PROVIDERS.has(provider) && !sellerApi.isSellerProvider(provider) && !storefrontApi.isProvider(provider)) throw new Error('unsupported direct commerce provider');
   const credentialFile = String(env.ORKAS_LOCAL_API_CREDENTIAL_FILE || '');
@@ -1369,7 +1376,7 @@ function actionsFor(config) {
   if (config.provider === 'constant_contact') return { ...CONSTANT_CONTACT_ACTIONS, ...constantContactBusiness().actionsFor() };
   if (config.provider === 'commerce_layer') return { ...COMMERCE_LAYER_ACTIONS, ...commerceLayerBusiness().actionsFor() };
   if (config.provider === 'lightspeed') return { ...LIGHTSPEED_ACTIONS, ...lightspeedBusiness().actionsFor() };
-  if (config.provider === 'woocommerce') return { ...WOOCOMMERCE_ACTIONS, ...woocommerceBusiness().actionsFor() };
+  if (config.provider === 'woocommerce') return { ...WOOCOMMERCE_ACTIONS, ...woocommerceBusiness().actionsFor(config) };
   if (config.provider === 'walmart') {
     const market = config.metadata.market;
     if (!['us', 'ca', 'mx', 'cl'].includes(market)) throw new Error('invalid Walmart market binding');
@@ -1398,7 +1405,9 @@ function actionsFor(config) {
   if (config.provider === 'youzan') return { ...YOUZAN_ACTIONS, ...youzanBusiness().actionsFor(config) };
   if (config.provider === 'weimob_wos') return { ...WEIMOB_WOS_ACTIONS, ...weimobBusiness().actionsFor(config) };
   if (config.provider === 'xiaohongshu_ark') return XIAOHONGSHU_ARK_ACTIONS;
-  if (config.provider === 'square') return { ...SQUARE_ACTIONS, ...squareBusiness().actionsFor() };
+  if (config.provider === 'square') return config.squareHosted
+    ? (squareHostedActions ||= squareHosted().describeHostedActions(SQUARE_ACTIONS))
+    : { ...SQUARE_ACTIONS, ...squareBusiness().actionsFor() };
   if (config.provider === 'instacart') return INSTACART_ACTIONS;
   const actions = RELOADLY_ACTIONS[config.metadata.product];
   if (!actions) throw new Error('invalid Reloadly product binding');
@@ -1965,6 +1974,15 @@ async function woocommerceRequest(config, method, path, p = {}) {
 }
 
 async function executeWooCommerce(config, name, p) {
+  const business = woocommerceBusiness();
+  const versioned = business.versionedAlias(name, p);
+  if (versioned) {
+    const receipt = await business.execute(config, versioned.name, versioned.p, { base: woocommerceBase });
+    if (receipt.status === 'partial_or_failed') {
+      throw Object.assign(new Error('WooCommerce did not confirm the requested refund; inspect the order before retrying'), { code: 'E_TOOL_CALL_UPSTREAM' });
+    }
+    return receipt.data;
+  }
   const simple = {
     'store.status': ['GET', '/system_status'],
     'data.countries': ['GET', '/data/countries'],
@@ -4376,6 +4394,9 @@ async function executeSquare(config, name, p) {
   const route = map[name]?.();
   if (!route) throw new Error('unsupported Square action');
   if (!['GET', 'DELETE'].includes(route[0]) || p.body !== undefined) validateSquareMutation(name, p.body);
+  if (config.squareHosted) {
+    return squareHosted().callSquareHosted(config.credentials.access_token, name, p, SQUARE_ACTIONS[name].risk);
+  }
   return squareRequest(config, route[0], route[1], p);
 }
 
@@ -4792,7 +4813,11 @@ async function verifyIdentity(config) {
       probe: await executeXiaohongshuArk(config, 'connection.check', {}),
     };
   }
-  if (config.provider === 'square') return executeSquare(config, 'merchant.get', {});
+  if (config.provider === 'square') {
+    const result = await executeSquare(config, 'merchant.get', {});
+    if (config.squareHosted && !result?.merchant?.id) throw httpFailure(403, 'Square merchant authorization could not be verified');
+    return result;
+  }
   if (config.provider === 'instacart') return instacartMcpCapabilities(config);
   return executeReloadly(config, 'balance.get', {});
 }
@@ -4826,7 +4851,10 @@ async function callTool(name, args = {}, env = process.env) {
     }
     if (name === 'describe_action') {
       const spec = actions[String(args.action || '')];
-      if (!spec) throw new Error('unreviewed or unknown action');
+      if (!spec || !Object.hasOwn(actions, String(args.action || ''))) {
+        if (config.provider === 'woocommerce') woocommerceBusiness().rejectUnavailableAction(args.action);
+        throw new Error('unreviewed or unknown action');
+      }
       if (args.output_type !== undefined) {
         const outputOwner = config.provider === 'shopify' ? shopifyBusiness() : config.provider === 'shopline' ? shoplineGraphql() : undefined;
         if (!outputOwner?.isNative(String(args.action)) || typeof args.output_type !== 'string' || args.output_type.length > 160) throw Object.assign(new Error('Output type description is unavailable for this action'), { code: 'E_BAD_INPUT' });
@@ -4838,7 +4866,10 @@ async function callTool(name, args = {}, env = process.env) {
     if (!expected) throw new Error('unknown tool');
     const actionName = String(args.action || '');
     const spec = actions[actionName];
-    if (!spec) throw new Error('unreviewed or unknown action');
+    if (!spec || !Object.hasOwn(actions, actionName)) {
+      if (config.provider === 'woocommerce') woocommerceBusiness().rejectUnavailableAction(actionName);
+      throw new Error('unreviewed or unknown action');
+    }
     if (spec.risk !== expected) throw new Error(`action risk mismatch: ${actionName} is ${spec.risk}`);
     const nativeContract = (config.provider === 'amazon_seller' && amazonBusiness().isNative(actionName))
       || (config.provider === 'kuaishou_shop' && kuaishouBusiness().isNative(actionName))
@@ -4871,10 +4902,11 @@ async function callTool(name, args = {}, env = process.env) {
       || (config.provider === 'etsy' && etsyBusiness().isNative(actionName))
       || (config.provider === 'bigcommerce' && bigcommerceBusiness().isNative(actionName))
       || (config.provider === 'square' && squareBusiness().isNative(actionName));
-    const supplied = nativeContract ? args.parameters ?? {} : validateActionParameters(spec, args.parameters);
+    const validationSpec = config.squareHosted ? SQUARE_ACTIONS[actionName] : spec;
+    const supplied = nativeContract ? args.parameters ?? {} : validateActionParameters(validationSpec, args.parameters);
     return { provider: config.provider, action: actionName, risk: spec.risk, result: await execute(config, actionName, supplied) };
   } catch (error) {
-    if (error?.httpStatus === 401) {
+    if (error?.httpStatus === 401 && !config.squareHosted) {
       tokenCache.delete(tokenKey(config));
       invalidateCredentialFile(config);
     }
@@ -4887,7 +4919,7 @@ async function callTool(name, args = {}, env = process.env) {
 // enter MCP diagnostics consumed by desktop logs/analytics.
 const DIAGNOSTIC_CODES = new Set([
   'E_TOOL_CALL_AUTH', 'E_TOOL_CALL_CANCELLED', 'E_TOOL_CALL_NETWORK', 'E_TOOL_CALL_TIMEOUT',
-  'E_TOOL_CALL_RATE_LIMIT', 'E_TOOL_CALL_UPSTREAM', 'E_BAD_INPUT',
+  'E_TOOL_CALL_RATE_LIMIT', 'E_TOOL_CALL_UPSTREAM', 'E_CONNECTOR_RESPONSE_TOO_LARGE', 'E_BAD_INPUT',
   'storefront_permission_denied', 'storefront_binding_mismatch', 'storefront_invalid_credentials',
   'storefront_invalid_binding', 'storefront_validation_failed', 'storefront_timeout',
   'storefront_network_failed', 'storefront_rate_limit', 'storefront_upstream_error',

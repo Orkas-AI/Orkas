@@ -46,6 +46,12 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+async function projectEditRevision(files: typeof import('../../../src/main/features/project_files'), name: string): Promise<string> {
+  const snapshot = await files.readProjectTextFile('u1', 'p1', name);
+  if (!snapshot.ok || !snapshot.editRevision) throw new Error('Expected an editable source');
+  return snapshot.editRevision;
+}
+
 describe('project_files › explicit versioned replacement', () => {
   it.runIf(process.platform !== 'win32')('continues to reject editing a read-only project Library source', async () => {
     const files = await import('../../../src/main/features/project_files');
@@ -54,7 +60,7 @@ describe('project_files › explicit versioned replacement', () => {
     if (!resolved.ok) throw new Error('saved source precondition failed');
     fs.chmodSync(resolved.absPath, 0o444);
     try {
-      expect(await files.updateProjectTextFile('u1', 'p1', 'locked.md', 'changed')).toMatchObject({ ok: false });
+      expect(await files.updateProjectTextFile('u1', 'p1', 'locked.md', 'changed', await projectEditRevision(files, 'locked.md'))).toMatchObject({ ok: false });
       expect(await files.readProjectTextFile('u1', 'p1', 'locked.md')).toMatchObject({ content: 'Protected procedure' });
       expect(enqueueCalls).toHaveLength(1);
     } finally { fs.chmodSync(resolved.absPath, 0o644); }
@@ -92,13 +98,14 @@ describe('project_files › explicit versioned replacement', () => {
     const files = await import('../../../src/main/features/project_files');
     const uploaded = await files.uploadProjectFile('u1', 'p1', 'procedure.md', Buffer.from('Original complete procedure'));
     expect(uploaded.ok).toBe(true);
-    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'Current complete procedure')).toMatchObject({ ok: true });
+    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'Current complete procedure', await projectEditRevision(files, 'procedure.md'))).toMatchObject({ ok: true });
     expect(await files.readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'Current complete procedure' });
     const resolved = await files.resolveProjectFileAbsPath('u1', 'p1', 'procedure.md');
     if (!resolved.ok) throw new Error('saved source precondition failed');
     const target = resolved.absPath;
     if (process.platform !== 'win32') fs.chmodSync(target, 0o640);
     const enqueueCount = enqueueCalls.length;
+    const editRevision = await projectEditRevision(files, 'procedure.md');
     const originalWrite = fs.writeFileSync;
     const write = vi.spyOn(mutableFs, 'writeFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, data: any, options: any) => {
       if (String(file) === target || String(file).startsWith(target + '.')) {
@@ -109,16 +116,60 @@ describe('project_files › explicit versioned replacement', () => {
     }) as typeof fs.writeFileSync);
     syncBuiltinESMExports();
     try {
-      expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure')).toMatchObject({ ok: false });
+      expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: false });
     } finally { write.mockRestore(); syncBuiltinESMExports(); }
     expect(fs.readFileSync(target, 'utf8')).toBe('Current complete procedure');
     expect(await files.readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'Current complete procedure' });
     expect(fs.readdirSync(path.dirname(target)).filter(n => n.startsWith('procedure.md'))).toEqual(['procedure.md']);
     expect(enqueueCalls).toHaveLength(enqueueCount);
-    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure')).toMatchObject({ ok: true });
+    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: true });
     if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o640);
     vi.resetModules();
     expect(await (await import('../../../src/main/features/project_files')).readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'New complete procedure' });
+  });
+
+  it.each([
+    { name: 'orders.csv', bom: '\uFEFF', preview: false },
+    { name: 'preview.tsv', bom: '\uFEFF', preview: true },
+    { name: 'control.csv', bom: '', preview: true },
+  ])('preserves the UTF-8 format of $name across consecutive Library saves', async ({ name, bom, preview }) => {
+    const files = await import('../../../src/main/features/project_files');
+    const separator = name.endsWith('.tsv') ? '\t' : ',';
+    const original = `地区${separator}金额\r\n华东${separator}100\r\n`;
+    const first = original.replace('100', '101');
+    const second = original.replace('100', '102');
+    expect(await files.uploadProjectFile('u1', 'p1', name, Buffer.from(bom + original))).toMatchObject({ ok: true });
+    const resolved = await files.resolveProjectFileAbsPath('u1', 'p1', name);
+    if (!resolved.ok) throw new Error('Missing Library source');
+    const snapshot = await files.readProjectTextFile('u1', 'p1', name, preview);
+    if (!snapshot.ok || !snapshot.editRevision) throw new Error('Expected an editable source');
+    expect(snapshot.content).toBe(original);
+
+    const saved = await files.updateProjectTextFile('u1', 'p1', name, first, snapshot.editRevision);
+    if (!saved.ok) throw new Error(saved.error);
+    expect.soft(fs.readFileSync(resolved.absPath)).toEqual(Buffer.from(bom + first));
+    const savedAgain = await files.updateProjectTextFile('u1', 'p1', name, second, saved.editRevision);
+    expect(savedAgain).toMatchObject({ ok: true });
+    expect.soft(fs.readFileSync(resolved.absPath)).toEqual(Buffer.from(bom + second));
+    expect(await files.readProjectTextFile('u1', 'p1', name, preview)).toMatchObject({ ok: true, content: second });
+  });
+
+  it('preserves the current Library bytes when only the original encoding marker has changed', async () => {
+    const files = await import('../../../src/main/features/project_files');
+    const name = 'orders.csv';
+    const body = '地区,金额\r\n华东,100\r\n';
+    const current = Buffer.from(body);
+    expect(await files.uploadProjectFile('u1', 'p1', name, Buffer.from('\uFEFF' + body))).toMatchObject({ ok: true });
+    const editRevision = await projectEditRevision(files, name);
+    const resolved = await files.resolveProjectFileAbsPath('u1', 'p1', name);
+    if (!resolved.ok) throw new Error('Missing Library source');
+    fs.writeFileSync(resolved.absPath, current);
+    const enqueueCount = enqueueCalls.length;
+
+    expect(await files.updateProjectTextFile('u1', 'p1', name, body.replace('100', '101'), editRevision))
+      .toEqual({ ok: false, error: 'file_edit_conflict' });
+    expect(fs.readFileSync(resolved.absPath)).toEqual(current);
+    expect(enqueueCalls).toHaveLength(enqueueCount);
   });
 
   it('stores a large text upload while retaining the whole-text preview/edit limit', async () => {
@@ -127,7 +178,7 @@ describe('project_files › explicit versioned replacement', () => {
     const uploaded = await files.uploadProjectFile('u1', 'p1', 'large.csv', bytes);
     expect(uploaded).toMatchObject({ ok: true, info: { bytes: bytes.length } });
     expect(await files.readProjectTextFile('u1', 'p1', 'large.csv')).toMatchObject({ ok: false });
-    expect(await files.updateProjectTextFile('u1', 'p1', 'large.csv', bytes.toString())).toMatchObject({ ok: false });
+    expect(await files.updateProjectTextFile('u1', 'p1', 'large.csv', bytes.toString(), 'known-revision')).toMatchObject({ ok: false });
     const resolved = await files.resolveProjectFileAbsPath('u1', 'p1', 'large.csv');
     if (!resolved.ok) throw new Error('Missing stored source');
     expect(fs.readFileSync(resolved.absPath).equals(bytes)).toBe(true);
@@ -147,7 +198,7 @@ describe('project_files › explicit versioned replacement', () => {
     expect(await files.importProjectFileFromPath('u1', 'p1', 'too-large.txt', source)).toMatchObject({ ok: false });
     expect((await files.listProjectFiles('u1', 'p1')).map(file => file.name)).toEqual(['large.txt']);
     expect(enqueueCalls).toHaveLength(1);
-  });
+  }, 60_000); // This case validates and copies a real file at the 200 MiB limit.
 
   it('copies large text but rejects malformed UTF-8 beyond the former 5 MiB boundary', async () => {
     const files = await import('../../../src/main/features/project_files');
@@ -177,20 +228,23 @@ describe('project_files › explicit versioned replacement', () => {
     const files = await import('../../../src/main/features/project_files');
     await files.uploadProjectFile('u1', 'p1', 'report.md', Buffer.from('Original'));
     const working = path.join(tmpDir, 'working.md');
-    const checkout = await files.checkoutProjectFile('u1', 'p1', 'report.md', working);
+    const copied = vi.fn(() => expect(fs.readFileSync(working, 'utf8')).toBe('Original'));
+    const checkout = await files.checkoutProjectFile('u1', 'p1', 'report.md', working, copied);
+    expect(copied).toHaveBeenCalledTimes(1);
     expect(checkout.ok).toBe(true);
     if (!checkout.ok) throw new Error('checkout failed');
     expect(fs.readFileSync(working, 'utf8')).toBe('Original');
     fs.writeFileSync(working, 'Agent revision');
     expect(await files.copyProjectEntryFromPath('u1', 'p1', working, 'report.md'))
       .toMatchObject({ ok: false, error: 'target_exists' });
-    expect(await files.checkoutProjectFile('u1', 'p1', 'report.md', working)).toMatchObject({ ok: false });
+    expect(await files.checkoutProjectFile('u1', 'p1', 'report.md', working, copied)).toMatchObject({ ok: false });
+    expect(copied).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(working, 'utf8')).toBe('Agent revision');
     const saved = await files.replaceProjectFileFromPath('u1', 'p1', working, 'report.md', checkout.revision);
     expect(saved.ok).toBe(true);
     expect(await files.readProjectTextFile('u1', 'p1', 'report.md')).toMatchObject({ content: 'Agent revision' });
     if (!saved.ok) throw new Error('save failed');
-    await files.updateProjectTextFile('u1', 'p1', 'report.md', 'Newer user edit');
+    await files.updateProjectTextFile('u1', 'p1', 'report.md', 'Newer user edit', await projectEditRevision(files, 'report.md'));
     expect(await files.replaceProjectFileFromPath('u1', 'p1', working, 'report.md', saved.revision))
       .toMatchObject({ ok: false, error: expect.stringContaining('conflict') });
     expect(await files.readProjectTextFile('u1', 'p1', 'report.md')).toMatchObject({ content: 'Newer user edit' });
@@ -265,7 +319,7 @@ describe('project_files › diagnostic privacy', () => {
     const renamed = 'Private signed agreement.md';
     const uploaded = await projectFiles.uploadProjectFile('u1', 'p1', name, Buffer.from('original'));
     expect(uploaded.ok).toBe(true);
-    expect(await projectFiles.updateProjectTextFile('u1', 'p1', name, 'revised'))
+    expect(await projectFiles.updateProjectTextFile('u1', 'p1', name, 'revised', await projectEditRevision(projectFiles, name)))
       .toMatchObject({ ok: true });
     expect(await projectFiles.renameProjectFile('u1', 'p1', name, renamed))
       .toMatchObject({ ok: true, name: renamed });
@@ -533,7 +587,7 @@ describe('project_files › path safety', () => {
   type ProjectFiles = typeof import('../../../src/main/features/project_files');
   it.each([
     { goal: 'read a file', run: (files: ProjectFiles) => files.readProjectTextFile('u1', 'p1', 'linked/note.md') },
-    { goal: 'edit a file', run: (files: ProjectFiles) => files.updateProjectTextFile('u1', 'p1', 'linked/note.md', 'replaced') },
+    { goal: 'edit a file', run: (files: ProjectFiles) => files.updateProjectTextFile('u1', 'p1', 'linked/note.md', 'replaced', 'known-revision') },
     { goal: 'upload a file', run: (files: ProjectFiles) => files.uploadProjectFile('u1', 'p1', 'linked/new.md', Buffer.from('new')) },
     { goal: 'create a folder', run: (files: ProjectFiles) => files.createProjectDir('u1', 'p1', 'linked/new-folder') },
     { goal: 'delete a file', run: (files: ProjectFiles) => files.deleteProjectFile('u1', 'p1', 'linked/note.md') },
@@ -576,7 +630,7 @@ describe('project_files › path safety', () => {
         .toMatchObject({ ok: false, error: 'symlink_not_supported' });
       expect(await projectFiles.readProjectTextFile('u1', 'p1', 'leak.md'))
         .toMatchObject({ ok: false, error: 'symlink_not_supported' });
-      expect(await projectFiles.updateProjectTextFile('u1', 'p1', 'leak.md', 'overwritten'))
+      expect(await projectFiles.updateProjectTextFile('u1', 'p1', 'leak.md', 'overwritten', 'known-revision'))
         .toMatchObject({ ok: false, error: 'symlink_not_supported' });
       expect(fs.readFileSync(outside, 'utf8')).toBe('outside');
     },
@@ -584,6 +638,49 @@ describe('project_files › path safety', () => {
 });
 
 describe('observed project Library encoding feedback', () => {
+  it('saves concurrent same-name deliverables to distinct numbered paths and indexes those paths', async () => {
+    const { activateUser } = await import('../../../src/main/features/users');
+    const { setWorkspacePath } = await import('../../../src/main/features/user_workspace');
+    const { createLocalTools } = await import('../../../src/main/model/core-agent/local-tools');
+    const files = await import('../../../src/main/features/project_files');
+    activateUser('u1');
+    expect(setWorkspacePath('u1', tmpDir).ok).toBe(true);
+    const save = createLocalTools({ userId: 'u1', projectId: 'p1' }).find(tool => tool.name === 'library_save')!;
+    await files.uploadProjectFile('u1', 'p1', 'report.md', Buffer.from('Original'));
+    await files.uploadProjectFile('u1', 'p1', 'report-2.md', Buffer.from('Earlier copy'));
+    fs.writeFileSync(path.join(tmpDir, 'first.md'), 'First delivery');
+    fs.writeFileSync(path.join(tmpDir, 'second.md'), 'Second delivery');
+    const ctx = { workingDir: tmpDir, state: {} } as any;
+
+    const results = await Promise.all(['first.md', 'second.md'].map(source_path => (
+      save.execute({ source_path, name: 'report.md' }, ctx)
+    )));
+    for (const result of results) expect(result.isError, result.content).not.toBe(true);
+    const paths = results.map(result => JSON.parse(result.content).path);
+    expect([...paths].sort()).toEqual(['report-3.md', 'report-4.md']);
+    for (const [index, content] of ['First delivery', 'Second delivery'].entries()) {
+      expect(await files.readProjectTextFile('u1', 'p1', paths[index])).toMatchObject({ ok: true, content });
+    }
+    expect(await files.readProjectTextFile('u1', 'p1', 'report.md')).toMatchObject({ ok: true, content: 'Original' });
+    expect(await files.readProjectTextFile('u1', 'p1', 'report-2.md')).toMatchObject({ ok: true, content: 'Earlier copy' });
+    expect(enqueueCalls.map(call => call.name).sort()).toEqual(['report-2.md', 'report-3.md', 'report-4.md', 'report.md']);
+  });
+
+  it('returns a readable numbered path when the requested filename is already at the Library limit', async () => {
+    const files = await import('../../../src/main/features/project_files');
+    const prefix = 'a'.repeat(194);
+    const name = `${prefix}😀z.md`;
+    const numbered = `${prefix}-2.md`;
+    expect(name.length).toBe(200);
+    const source = path.join(tmpDir, 'new.md');
+    fs.writeFileSync(source, 'New delivery');
+    expect(await files.uploadProjectFile('u1', 'p1', name, Buffer.from('Original'))).toMatchObject({ ok: true });
+
+    expect(await files.saveProjectEntryFromPath('u1', 'p1', source, name)).toMatchObject({ ok: true, name: numbered });
+    expect(await files.readProjectTextFile('u1', 'p1', numbered)).toMatchObject({ ok: true, content: 'New delivery' });
+    expect(await files.readProjectTextFile('u1', 'p1', name)).toMatchObject({ ok: true, content: 'Original' });
+  });
+
   it('identifies malformed source text through the real save tool while accepting the corrected bytes at the same destination', async () => {
     const { activateUser } = await import('../../../src/main/features/users');
     const { setWorkspacePath } = await import('../../../src/main/features/user_workspace');

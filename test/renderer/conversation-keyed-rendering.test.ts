@@ -28,6 +28,7 @@ const VIEW_MODEL_SOURCE = fs.readFileSync(
 );
 
 class FakeNode {
+  private attributes = new Set<string>();
   dataset: Record<string, string> = {};
   parentElement: FakeContainer | null = null;
   style: Record<string, string> = {};
@@ -49,6 +50,11 @@ class FakeNode {
   }
 
   querySelectorAll() { return []; }
+  toggleAttribute(name: string, force = !this.attributes.has(name)) {
+    if (force) this.attributes.add(name);
+    else this.attributes.delete(name);
+    return force;
+  }
   appendChild(child: FakeNode) { this.children.push(child); return child; }
   remove() { this.parentElement?.removeChild(this); }
   matches() { return false; }
@@ -73,6 +79,8 @@ class FakeContainer {
   }
 
   insertBefore(node: FakeNode, ref: FakeNode | null) {
+    if (node === ref) return node;
+    node.parentElement?.removeChild(node);
     node.parentElement = this as any;
     const at = ref ? this.rows.indexOf(ref) : -1;
     if (at >= 0) this.rows.splice(at, 0, node);

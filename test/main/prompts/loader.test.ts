@@ -173,8 +173,7 @@ describe('prompts › chat_shared_rules web-search invariants', () => {
     expect(body).toMatch(/actor that owns a time-sensitive factual answer must search before answering/i);
     expect(body).not.toMatch(/choose the owner first/i);
     expect(commander).toMatch(/current intent[\s\S]{0,100}before choosing an owner/i);
-    expect(commander).toMatch(/Choose the best owner[\s\S]{0,100}before drafting/i);
-    expect(commander).toMatch(/choose the best owner for each user-visible outcome/i);
+    expect(commander).toMatch(/Choose owners in this order before drafting/i);
   });
 
   it('retries query-quality failures without duplicating provider recovery', () => {

@@ -36,17 +36,20 @@ function publicObjectEnd(bytes: Buffer, offset = 0, depth = 0): number {
   return offset + size <= bytes.length ? offset + size : -1;
 }
 
-/** Content proof for the shipped credential-path policy, never a general path
- * grant. Bounded reads, no cache (a template may acquire secrets after a write).
- * Comments and trailing data are deliberately not accepted as public proof. */
+/** Read proof for the shipped credential-path policy, never a general path
+ * grant. Keys need content proof: bounded reads, no cache, and comments or
+ * trailing data are deliberately not accepted. A dotenv template is public by
+ * its conventional name (requester decision 2026-12-05); only its identity as
+ * one regular file is checked, so a link or second name of `.env` is not. */
 export function isVerifiedPublicMaterial(file: string): boolean {
   const template = /^\.env\.(?:example|sample|template)$/i.test(path.basename(file));
   if (!/\.(?:pub|pem)$/i.test(file) && !template) return false;
   try {
     const fs = fileSystemForPath(file);
     const st = fs.lstatSync(file);
-    if (!st.isFile() || st.nlink !== 1 || st.size > 64 * 1024) return false;
-    if (st.size === 0) return template;
+    if (!st.isFile() || st.nlink !== 1) return false;
+    if (template) return true;
+    if (st.size > 64 * 1024 || st.size === 0) return false;
     const fd = fs.openSync(file, 'r');
     let text: string;
     try {
@@ -57,10 +60,6 @@ export function isVerifiedPublicMaterial(file: string): boolean {
       if (size !== st.size) return false;
       text = bytes.subarray(0, size).toString('utf8').trim();
     } finally { fs.closeSync(fd); }
-    if (template) {
-      return text.split(/\r?\n/).every(line => !line.trim()
-        || /^(?:export )?[A-Za-z_][A-Za-z0-9_]*=(?:|""|''|\$\{[A-Za-z_][A-Za-z0-9_]*\}|"\$\{[A-Za-z_][A-Za-z0-9_]*\}")$/.test(line.trim()));
-    }
     const pem = /^-----BEGIN (CERTIFICATE|PUBLIC KEY|RSA PUBLIC KEY)-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END \1-----$/.exec(text);
     if (pem) {
       const bytes = Buffer.from(text.split(/\r?\n/).slice(1, -1).join(''), 'base64');

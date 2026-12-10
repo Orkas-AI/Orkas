@@ -17,6 +17,46 @@ test.describe('persistent sidebar', () => {
   });
 });
 
+test.describe('@ picker keyboard guidance', () => {
+
+  test('switches @ picker tabs with the arrow keys without a shortcut hint', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    await page.evaluate(async () => { await (window as any).setLang('en'); });
+    const editor = page.locator('.chat-rich-editor[data-rich-input-id="new-chat-input"]');
+    const picker = page.locator('#agent-picker');
+    const search = picker.locator('#agent-picker-search');
+
+    await editor.press('@');
+    await expect(search).toBeFocused();
+    await expect(picker.getByRole('tab', { name: 'Agents', selected: true })).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(picker.getByRole('tab', { name: 'Skills', selected: true })).toBeVisible();
+    await expect(search).toBeFocused();
+    await page.keyboard.press('ArrowLeft');
+    await expect(picker.getByRole('tab', { name: 'Agents', selected: true })).toBeVisible();
+    await expectComposerText(page.locator('#new-chat-input'), '@');
+
+    // Requester decision 2026-12-05: the tab row carries no "← → Switch tabs" hint.
+    await expect(picker.locator('#agent-picker-tab-shortcuts')).toHaveCount(0);
+    await expect(picker.locator('.skill-picker-tab-bar kbd')).toHaveCount(0);
+    await expect(search).toHaveAccessibleDescription('');
+    await expect(picker.getByRole('tab', { name: 'Library' })).toBeInViewport({ ratio: 1 });
+    await picker.screenshot({ path: testInfo.outputPath('at-picker-tabs-en.png') });
+
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(async () => { await (window as any).setLang('zh'); });
+    await expect(picker.getByText('切换', { exact: true })).toHaveCount(0);
+    await picker.screenshot({ path: testInfo.outputPath('at-picker-tabs-zh.png') });
+
+    await page.evaluate(async () => { await (window as any).setLang('ar'); });
+    await page.keyboard.press('ArrowLeft');
+    await expect(picker.getByRole('tab', { name: 'المكتبة', selected: true })).toBeInViewport({ ratio: 0.99 });
+    await picker.screenshot({ path: testInfo.outputPath('at-picker-tabs-ar.png') });
+    await page.keyboard.press('Escape');
+    await expect(picker).toBeHidden();
+  });
+});
+
 test.describe('new chat composer', () => {
   test('groups both public Orkas API-key models as official models', async ({ appPage, orkas }, testInfo) => {
     const configured = await orkas.invoke<{ ok: boolean; configured: boolean }>(
@@ -322,7 +362,18 @@ test.describe('new chat composer', () => {
     await expect(customRow.locator('.composer-model-menu-meta')).toContainText('Composer-model-choice');
     await expect(customRow.locator('.composer-model-menu-current-model'))
       .toHaveText('custom-composer-model');
-    await expect(customRow.locator('.composer-model-menu-disclosure')).toHaveCount(0);
+    const fixedDisclosure = customRow.locator('.composer-model-menu-disclosure');
+    await expect(fixedDisclosure).toHaveCount(1);
+    await fixedDisclosure.click();
+    const fixedMenu = appPage.locator(
+      `.composer-model-menu-version-list[data-entry-id="${customEntry.entryId}"]`,
+    );
+    await expect(fixedMenu.locator('.composer-model-menu-version-item')).toHaveCount(1);
+    await expect(fixedMenu.locator('.composer-model-menu-version-item'))
+      .toHaveAttribute('aria-checked', 'true');
+    await expect(fixedMenu.locator('.composer-model-menu-version-item'))
+      .toHaveAttribute('data-model', 'custom-composer-model');
+    await fixedDisclosure.click();
 
     const versionedRow = appPage.locator(
       `.composer-model-menu-item[data-entry-id="${versionedEntry.entryId}"]`,
@@ -864,20 +915,20 @@ test.describe('new chat composer', () => {
     await pptCard.hover();
     await expect.poll(() => pptCard.evaluate((element) => {
       const probe = document.createElement('span');
-      probe.style.color = 'var(--primary-text)';
+      probe.style.color = 'var(--text)';
       document.body.appendChild(probe);
-      const primaryColor = getComputedStyle(probe).color;
+      const textColor = getComputedStyle(probe).color;
       probe.remove();
       const card = getComputedStyle(element);
       const tile = getComputedStyle(element.querySelector('.quick-tile')!);
       return {
-        tileUsesPrimary: tile.color === primaryColor,
+        tileUsesText: tile.color === textColor,
         hasTransform: card.transform !== 'none',
-        // Flat-tile pass (2026-09-20): hover is a 1px lift plus a primary
-        // border and tile tint — the drop shadow was dropped on purpose.
+        // P15 (2026-12-07): hover is a 1px lift, a firmer neutral border and a
+        // darker glyph — no primary tint and no drop shadow.
         hasShadow: card.boxShadow !== 'none',
       };
-    })).toEqual({ tileUsesPrimary: true, hasTransform: true, hasShadow: false });
+    })).toEqual({ tileUsesText: true, hasTransform: true, hasShadow: false });
 
     const input = appPage.locator('#new-chat-input');
     for (const item of cases) {
@@ -1034,8 +1085,8 @@ test.describe('new chat composer', () => {
         await appPage.setViewportSize({ width, height: 800 });
         await appPage.locator('.home-below').evaluate((element) => { element.scrollTop = 0; });
         await expect(appPage.locator('#home-explore-context')).toHaveText(locale === 'zh'
-          ? '添加资料或连接邮箱/店铺/办公软件等，让 Orkas 更了解你。从你愿意分享的内容开始。'
-          : "Add materials or connect email, stores, office apps, and more to help Orkas get to know you better. Start with whatever you're comfortable sharing.");
+          ? '添加资料或连接邮箱、店铺、办公软件，它会更懂你。'
+          : 'Add files or connect your email, store, or office apps so it knows you better.');
         await appPage.screenshot({ path: testInfo.outputPath(`home-${locale}-${width}.png`) });
       }
     }
@@ -1299,16 +1350,20 @@ test.describe('new chat composer', () => {
   });
 });
 
-test('keeps all four recipient tabs on one row, including Library', async ({ appPage }) => {
+test('keeps all four recipient tabs evenly arranged and inset in the shared picker', async ({ appPage }, testInfo) => {
   await appPage.locator('#new-chat-recipient-chip').click();
   const tabs = appPage.locator('.skill-picker-tabs [data-agent-picker-tab]');
   await expect(tabs).toHaveCount(4);
   const boxes = await tabs.evaluateAll((elements) => elements.map((element) => {
     const rect = element.getBoundingClientRect();
-    return { top: rect.top, width: rect.width, height: rect.height };
+    const picker = element.closest('#agent-picker')!.getBoundingClientRect();
+    return { top: rect.top, width: rect.width, height: rect.height, inset: rect.left - picker.left };
   }));
   expect(boxes.every((box) => box.width > 0 && box.height > 0)).toBe(true);
   expect(Math.max(...boxes.map((box) => box.top)) - Math.min(...boxes.map((box) => box.top))).toBeLessThan(2);
+  expect(boxes[0].inset).toBeGreaterThanOrEqual(8);
+  expect(Math.max(...boxes.map((box) => box.width)) - Math.min(...boxes.map((box) => box.width))).toBeLessThan(2);
+  await appPage.locator('#agent-picker').screenshot({ path: testInfo.outputPath('recipient-picker.png') });
   await tabs.filter({ hasText: 'Library' }).click();
   await expect(appPage.locator('[data-agent-picker-tab="library"]')).toHaveClass(/\bactive\b/);
 });

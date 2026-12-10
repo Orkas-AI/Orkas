@@ -36,6 +36,7 @@ When the user gives only a goal, choose a platform-neutral default and write the
 - Vary sentence and paragraph length around emphasis. Avoid stacking slogans, forced “不是……而是……” contrasts, and interchangeable future-of-work conclusions.
 - End with one explicit low-friction action or decision prompt. For short social copy, end the main post with an explicit interaction CTA (comment, save, share, or try), then append a compact block with two alternate headlines, one alternate CTA, and editable hashtags. Localize its heading: `可替换选项` in Chinese; `Replaceable options` in English. For longer posts, add three to five hashtags only when they help the channel; hashtags never replace the closing action.
 - For a platform-neutral Chinese social article with no requested length, default to roughly 450–700 Chinese characters. Shorten only when the user asks for a caption, micro-post, or strict platform limit.
+- A request for an article that introduces, explains or analyzes a source, product or topic (文章、介绍、解读、分析) is not a short post. Let length follow the material and the reader's cost of understanding: cover every requested part with mechanism, evidence and implication, and never trim it to a post length.
 
 - For workplace-productivity posts, include at least two qualitative input-to-output mini-examples (for example, scattered notes to decisions/owners/deadlines; blank brief to audience/questions/outline). Never invent time saved or outcome metrics. Add one copy-ready prompt using `[输入材料]`, `[输出格式]`, `[读者]`, and `[待核验项]`. Make `[输出格式]` a per-scenario placeholder for meetings, writing, or information compression, not fixed meeting fields, so only that value needs editing.
 
@@ -48,7 +49,7 @@ Do not impose an article headline or 450–700 characters on a short X post or c
 
 | Platform | Artifact conventions |
 |---|---|
-| Xiaohongshu | title, cover text, first-screen hook, short sections, save/comment CTA and 5–10 relevant tags when useful |
+| Xiaohongshu | two or three title options of at most 20 characters each (every character counts), cover text, first-screen hook, scannable sections, save/comment CTA and 5–10 relevant tags when useful; long-form when an article is requested; plain text, no Markdown (see below) |
 | WeChat Official Account | title, opening, developed sections, closing and share/follow CTA; section count follows the material |
 | Zhihu | direct answer, careful reasoning, evidence and caveats; avoid hard-sell tone |
 | Douyin / Kuaishou / TikTok | post captions, titles, descriptions and tags grounded in the supplied content |
@@ -70,11 +71,26 @@ wrap it in code fences or embed fenced diagrams that a platform renders literall
 Keep title/cover options, editable tags, media requirements and unresolved checks
 separate from the copy-ready body when included.
 
+Xiaohongshu does not render Markdown. Its titles, cover text and copy-ready body
+stay plain text even inside a Markdown file: no `#` heading lines, `**bold**`,
+`*italics*`, `[text](link)`, `![image](path)`, tables or code fences. Mark
+sections with line breaks, ①②③ or emoji; topic tags such as `#论文解读` stay.
+
+In social copy, attribute in plain words beside the claim (for example 报告称 or
+据官方数据) and end with one short source line. Section and page numbers, URLs
+and verification detail go in the verification note, not the copy-ready body.
+State each material limitation once, beside the number it conditions or in one
+short boundary paragraph; do not repeat disclaimers in every section, and never
+drop a limitation the source attaches.
+
 ## Research explainer
 
 - Define the exact question, population, period, and terms that change interpretation.
 - Separate `what happened`, `why it may have happened`, and `what follows`.
 - Prefer original studies/data and explain methodology limits in reader-sized language.
+- These rules also apply when a social post or article explains a report, paper, release or dataset.
+- Before choosing what to feature, find the source's own headline evidence: what its abstract or summary, lead figure, main results table and conclusion emphasize. Read those at their primary location, and check every number you present there, not only in an upstream summary or research note.
+- Give each result or performance number the reference point the source provides (baseline, previous version, strongest peers) and say where the subject trails as well as where it leads. Keep the condition that changes a number's meaning (setting, load, protocol) next to it.
 - Avoid a false neutral midpoint when evidence is asymmetric.
 
 ## Newsletter

@@ -67,7 +67,7 @@ export function runsOnCurrentDevice(cfg: DriverConfig): boolean {
 }
 
 export interface DriverState {
-  /** ISO time of the last advance this device fired. */
+  /** ISO time of the last advance or failed dispatch pass on this device. */
   last_advance_at?: string;
   /** Local YYYY-MM-DD the count below belongs to (reset on a new day). */
   advance_date?: string;
@@ -196,19 +196,27 @@ export async function writeState(uid: string, pid: string, s: DriverState): Prom
 
 // ── Pure decision layer (unit-tested; fires nothing) ────────────────────────
 
-/** Select the eligible to-do with the earliest due date, retaining backlog
- * order for equal or absent dates. Missing dependencies cannot deadlock it. */
-export function nextActionableTask(tasks: readonly ProjectTask[]): ProjectTask | null {
+/** Select actionable to-dos using the full local dependency backlog. */
+export function* actionableTasks(
+  tasks: readonly ProjectTask[],
+): Iterable<ProjectTask> {
   const byId = new Map(tasks.map((t) => [t.id, t]));
-  const resolved = (depId: string): boolean => {
-    const d = byId.get(depId);
-    if (!d) return true;
-    return d.status === 'done';
-  };
-  let pick: ProjectTask | null = null;
   for (const t of tasks) {
     if (t.status !== 'todo') continue;
-    if (!(t.depends_on || []).every(resolved)) continue;
+    if (t.depends_on?.some(id => {
+      const dependency = byId.get(id);
+      return dependency && dependency.status !== 'done';
+    })) continue;
+    yield t;
+  }
+}
+
+/** Prefer the earliest due date and keep backlog order among ties. */
+export function nextActionableTask(
+  tasks: readonly ProjectTask[],
+): ProjectTask | null {
+  let pick: ProjectTask | null = null;
+  for (const t of actionableTasks(tasks)) {
     if (!pick || compareDueFirst(t, pick) < 0) pick = t;
   }
   return pick;

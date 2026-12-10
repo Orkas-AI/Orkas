@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -236,6 +237,53 @@ describe('file-tools › Skill reference validation', () => {
   });
 });
 
+describe('file-tools › program artifact addresses', () => {
+  it('reads the actual generated files from returned artifact paths across workspace directories', async () => {
+    const { tools, wsDir } = await buildTools();
+    const work = path.join(wsDir, 'current-task');
+    fs.mkdirSync(work);
+    const a = path.join(wsDir, 'source-a', 'report.txt');
+    const b = path.join(wsDir, 'source b', 'report.txt');
+    for (const file of [a, b]) fs.mkdirSync(path.dirname(file));
+    const existing = path.join(work, 'report.txt');
+    fs.writeFileSync(existing, 'Existing current-task report');
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const { createRunProgramTool } = await import('../../../../src/core-agent/src/tools/run-program');
+    const local = createLocalTools({ userId: UID, cid: CID });
+    const available = new Map([...tools, ...local].filter(t => ['read_files', 'write_file'].includes(t.name)).map(t => [t.name, t]));
+    const program = createRunProgramTool({
+      listToolNames: () => [...available.keys()],
+      invokeTool: async (name, input, ctx) => ({
+        status: 'completed',
+        result: await available.get(name)!.execute(input, ctx),
+      }),
+    });
+    // Use the actual Host write/read tools and VM result protocol. The
+    // program must consume the returned artifact identities, not its input
+    // paths, to verify that it really reads back the files it just created.
+    const result = await program.execute({ code: [
+      `const a=await tools.write_file({path:${JSON.stringify(a)},content:"First generated report"});`,
+      `const b=await tools.write_file({path:${JSON.stringify(b)},content:"Second generated report"});`,
+      'const paths=[a.artifacts[0].path,b.artifacts[0].path];',
+      'const r=await tools.read_files({paths:paths.map(path=>({path})),raw_text:true});',
+      'json({paths,contents:JSON.parse(r.content).files.map(f=>f.content)});',
+    ].join('\n') }, { workingDir: work, state: {} });
+    expect(result.isError, result.content).toBeFalsy();
+    expect(fs.readFileSync(a, 'utf8')).toBe('First generated report');
+    expect(fs.readFileSync(b, 'utf8')).toBe('Second generated report');
+    expect(fs.readFileSync(existing, 'utf8')).toBe('Existing current-task report');
+    const emitted = JSON.parse(result.content.split('\n\n').at(-1)!);
+    expect(emitted.paths).toEqual(['../source-a/report.txt', '../source b/report.txt']);
+    expect(emitted.contents).toEqual(['First generated report', 'Second generated report']);
+    const receipt = JSON.parse(result.content.split('\n').find(line => line.startsWith('Execution receipt: '))!.slice('Execution receipt: '.length));
+    expect(receipt.changed_files.items.map((file: { path: string }) => file.path)).toEqual(emitted.paths);
+    expect(receipt.failed_calls).toBe(0);
+    // Both original file observations remain available without rewriting or
+    // granting access based on the presentation of their relative paths.
+    expect(result.observations?.fileChanges?.map(change => change.sourcePath)).toEqual([a, b]);
+  }, 60_000); // Includes cold loading of the host tools and the QuickJS runtime.
+});
+
 describe('file-tools › run_program source loader', () => {
   it('loads exact UTF-8 source through the ordinary workspace scope', async () => {
     const perm = await import('../../../../src/main/features/permissions');
@@ -351,6 +399,8 @@ describe('file-tools › list_files', () => {
   it('advertises the existing nonempty path requirement while dot lists the current directory', async () => {
     const { tools, wsDir } = await buildTools();
     fs.writeFileSync(path.join(wsDir, 'accounts.csv'), 'customer,value\nAster,1500\n');
+    fs.mkdirSync(path.join(wsDir, 'nested'));
+    fs.writeFileSync(path.join(wsDir, 'nested', 'child.csv'), 'fixture');
     const tool = getTool(tools, 'list_files');
     const ctx = { workingDir: wsDir, state: {} } as any;
     const invalid = await tool.execute({ path: '' }, ctx);
@@ -359,6 +409,8 @@ describe('file-tools › list_files', () => {
     const listed = await tool.execute({ path: '.' }, ctx);
     expect(listed.isError).toBeFalsy();
     expect(listed.content).toContain('f accounts.csv');
+    expect(listed.content).toContain('d nested');
+    expect(listed.content).not.toContain('child.csv');
     const { toToolDefinition } = await import('../../../../src/core-agent/src/tools');
     const schema = toToolDefinition(tool).inputSchema as any;
     expect(schema.required).toContain('path');
@@ -724,6 +776,91 @@ describe('file-tools › portable skill documents', () => {
 });
 
 describe('file-tools › read_files (rich documents prepare on first read)', () => {
+  it('skips cold DOCX extraction at zero inline capacity and reads it when capacity returns', async () => {
+    const { tools, wsDir } = await buildTools();
+    const { getCachedMeta } = await import('../../../../src/main/features/file_indexer');
+    const read = getTool(tools, 'read_files');
+    const file = path.join(wsDir, 'cold.docx');
+    const missing = path.join(wsDir, 'missing.docx');
+    const metadataFile = path.join(wsDir, 'metadata.docx');
+    const text = 'Read this source when there is room to deliver it';
+    for (const target of [file, metadataFile]) {
+      fs.writeFileSync(target, makeMinimalDocx({ paragraphs: [text] }));
+    }
+    const zero = { workingDir: wsDir, state: {
+      toolResultInlineLedger: { initialTokens: 0, remainingTokens: 0 },
+    } };
+    const blocked = await read.execute({ paths: [{ path: file }, { path: missing }] }, zero);
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content).toContain('E_READ_BUDGET');
+    expect(blocked.content).toContain('E_NOT_FOUND');
+    expect(blocked.observations?.fileReads).toEqual([]);
+    expect(getCachedMeta(UID, file)).toBeNull();
+
+    const metadata = await read.execute({ paths: [{ path: metadataFile }], metadata_only: true }, zero);
+    expect(metadata.isError).toBeFalsy();
+    expect(metadata.content).toMatch(/total_chars="[1-9]\d*"/);
+    expect(getCachedMeta(UID, metadataFile)).not.toBeNull();
+    const readable = await read.execute({ paths: [{ path: file }] }, { workingDir: wsDir, state: {} });
+    expect(readable.isError).toBeFalsy();
+    expect(readable.content).toContain(text);
+    expect(readable.content).toContain('request_complete="true"');
+    expect(readable.observations?.fileReads).toHaveLength(1);
+  });
+
+  it('cancels queued DOCX work promptly while active extractions retain their slots', async () => {
+    const started: string[] = [];
+    let releaseActive!: () => void;
+    const activeGate = new Promise<void>(resolve => { releaseActive = resolve; });
+    vi.doMock('../../../../src/main/features/file_indexer', async (importOriginal) => {
+      const real = await importOriginal<typeof import('../../../../src/main/features/file_indexer')>();
+      return {
+        ...real,
+        async statFile(userId: string, file: string) {
+          started.push(file);
+          await activeGate;
+          return real.statFile(userId, file);
+        },
+      };
+    });
+    const { tools, wsDir } = await buildTools();
+    const { getCachedMeta } = await import('../../../../src/main/features/file_indexer');
+    const [first, second, queued, next] = ['a.docx', 'b.docx', 'c.docx', 'next.docx']
+      .map(name => path.join(wsDir, name));
+    for (const file of [first, second, queued, next]) {
+      fs.writeFileSync(file, makeMinimalDocx({ paragraphs: ['An authorized document.'] }));
+    }
+    const read = getTool(tools, 'read_files');
+    const controller = new AbortController();
+    const reason = new Error('Stopped while queued');
+    const ctx = { workingDir: wsDir, state: {} };
+    let cancellation: unknown;
+    const cancelled = read.execute({ paths: [{ path: first }, { path: second }, { path: queued }] }, {
+      ...ctx, signal: controller.signal,
+    }).catch(error => { cancellation = error; });
+    try {
+      await vi.waitFor(() => expect(started).toEqual([first, second]));
+      const unaffected = read.execute({ paths: [{ path: next }], metadata_only: true }, ctx);
+      try {
+        controller.abort(reason);
+        await vi.waitFor(() => expect(cancellation).toBe(reason));
+        expect(started).toEqual([first, second]);
+      } finally {
+        releaseActive();
+        expect((await unaffected).isError).toBeFalsy();
+      }
+      expect(started).toEqual([first, second, next]);
+      expect(getCachedMeta(UID, queued)).toBeNull();
+      await vi.waitFor(() => {
+        expect(getCachedMeta(UID, first)).not.toBeNull();
+        expect(getCachedMeta(UID, second)).not.toBeNull();
+      });
+    } finally {
+      releaseActive();
+      await cancelled;
+    }
+  });
+
   it('reads and greps the current DOCX revision after an equal-size save preserving mtime', async () => {
     const { tools, wsDir } = await buildTools();
     const file = path.join(wsDir, 'current.docx');
@@ -759,6 +896,7 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
     const read = await run(getTool(tools, 'read_file'), { path: file });
     expect(read.isError).toBeFalsy();
     expect(read.content).toContain('extraction="empty_pages"');
+    expect(read.content).toContain('no_text_pages="1"');
     expect(tools.some((tool) => tool.name === 'ocr_file')).toBe(false);
     const { createPdfTools } = await import('../../../../src/main/model/core-agent/pdf-tools');
     const render = getTool(createPdfTools({ userId: UID, cid: CID }), 'pdf_render');
@@ -769,6 +907,104 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
     expect(pixels.getPixelColor(15, 15)).toBe(0xFF0000FF);
     expect(fs.readFileSync(file)).toEqual(Buffer.from(original));
   });
+
+  it('reports image and blank pages separately from completion of the requested PDF text range', async () => {
+    const { tools, wsDir } = await buildTools();
+    const { PDFDocument } = await import('pdf-lib');
+    const { Jimp } = await import('jimp' as any);
+    const scan = new Jimp({ width: 30, height: 30, color: 0xFF0000FF });
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('source-page-one');
+    const image = await pdf.embedPng(await scan.getBuffer('image/png'));
+    pdf.addPage([30, 30]).drawImage(image, { x: 0, y: 0, width: 30, height: 30 });
+    pdf.addPage();
+    pdf.addPage().drawText('source-page-four');
+    const file = path.join(wsDir, 'mixed.pdf');
+    const source = Buffer.from(await pdf.save());
+    fs.writeFileSync(file, source);
+
+    const read = getTool(tools, 'read_files');
+    const input = { paths: [{ path: file }] };
+    const whole = await run(read, input);
+    expect(whole.isError).toBeFalsy();
+    expect(whole.content).toContain('source-page-one');
+    expect(whole.content).toContain('source-page-four');
+    expect(whole.content).toContain('request_complete="true"');
+    expect(whole.content).toContain('has_more="false"');
+    expect(whole.content).not.toContain('extraction="empty_pages"');
+    expect(whole.content).toContain('no_text_pages="2-3"');
+    expect(whole.content).toContain('pdf_render');
+
+    const metadata = await run(read, { ...input, metadata_only: true });
+    expect(metadata.content).toContain('no_text_pages="2-3"');
+    const textOnly = await run(read, { paths: [{ path: file, range: { unit: 'line', start: 1, end: 2 } }] });
+    expect(textOnly.content).toContain('source-page-one');
+    expect(textOnly.content).toContain('request_complete="true"');
+    expect(textOnly.content).toContain('has_more="true"');
+    expect(textOnly.content).not.toContain('no_text_pages=');
+
+    const { createPdfTools } = await import('../../../../src/main/model/core-agent/pdf-tools');
+    const render = getTool(createPdfTools({ userId: UID, cid: CID }), 'pdf_render');
+    const result = await render.execute({ path: file, page: 2 }, { workingDir: wsDir } as any);
+    expect(result.isError).toBeFalsy();
+    expect(result.images).toHaveLength(1);
+    const pixels = await Jimp.read(Buffer.from(result.images![0].data, 'base64'));
+    expect(pixels.getPixelColor(15, 15)).toBe(0xFF0000FF);
+    expect(fs.readFileSync(file)).toEqual(source);
+  });
+
+  it('bounds sparse PDF page notices and preserves the exact continuation after budget clipping', async () => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'sparse.pdf');
+    const { PDFDocument } = await import('pdf-lib');
+    const pdf = await PDFDocument.create();
+    const lines = Array.from({ length: 120 }, () => 'this is readable text on the first page');
+    pdf.addPage([600, 1800]).drawText(lines.join('\n'), { x: 10, y: 1700, size: 10, lineHeight: 12 });
+    for (let page = 2; page <= 34; page++) {
+      const sheet = pdf.addPage();
+      if (page % 2) sheet.drawText(`text-${page}`);
+    }
+    fs.writeFileSync(file, await pdf.save());
+    const read = getTool(tools, 'read_files');
+    const input = { paths: [{ path: file }] };
+    const metadata = await run(read, { ...input, metadata_only: true });
+    const total = Number(/total_chars="(\d+)"/.exec(metadata.content)?.[1]);
+    expect(total).toBeGreaterThan(2000);
+    const firstRanges = '2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32';
+    expect(metadata.content).toContain(`no_text_pages="${firstRanges}"`);
+    expect(metadata.content).toContain('no_text_pages_truncated="true"');
+
+    const cap = await import('../../../../src/main/util/tool-result-cap');
+    // Allow room for the envelope and receipt, but only a prefix of page one.
+    const budget = 600;
+    const ctx = { workingDir: wsDir, state: {
+      [cap.TOOL_RESULT_INLINE_LEDGER_STATE_KEY]: {
+        initialTokens: budget, remainingTokens: budget, perResultTokens: budget,
+      },
+    } };
+    const clipped = await read.execute(input, ctx);
+    expect(clipped.isError, clipped.content).toBeFalsy();
+    expect(clipped.content).toContain('request_complete="false"');
+    expect(clipped.content).not.toContain('--- page 2 ---');
+    expect(clipped.content).toContain(`no_text_pages="${firstRanges}"`);
+    const admitted = cap.capToolResult('read_files', clipped, ctx, {
+      maxInlineTokens: budget, toolResultsDir: path.join(tmpDir, 'tool-results'),
+    });
+    expect(admitted.content).toBe(clipped.content);
+    expect(admitted.persistedOutput).toBeUndefined();
+    const resumed = /covered="0-(\d+)"/.exec(clipped.content)![1];
+    expect(Number(resumed)).toBeGreaterThan(0);
+    expect(clipped.content).toContain(`remaining_request_range="char:${resumed}-${total}"`);
+
+    const tail = await run(read, { paths: [{ path: file, range: { unit: 'char', start: total - 1, end: total } }] });
+    expect(tail.isError, tail.content).toBeFalsy();
+    expect(tail.content).toContain('no_text_pages="34"');
+    expect(tail.content).not.toContain('no_text_pages_truncated=');
+    expect(tail.content).toContain(`covered="${total - 1}-${total}"`);
+    expect(tail.content).toContain('request_complete="true"');
+    expect(tail.content).toContain('has_more="false"');
+  });
+
   it('extracts and reads a fresh pdf in one call', async () => {
     const { tools, wsDir } = await buildTools();
     const p = path.join(wsDir, 'fresh.pdf');
@@ -777,6 +1013,7 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
     expect(r.isError).toBeFalsy();
     expect(r.content).toContain('Alpha');
     expect(r.content).toContain('Bravo');
+    expect(r.content).not.toContain('no_text_pages=');
   });
 
   it('extracts and reads a fresh xlsx in one call', async () => {
@@ -1082,6 +1319,37 @@ describe('file-tools › read_file scope guards', () => {
     expect(r.content).toContain('<missing-file-recovery>');
     expect(r.content).toContain('ask for the correct accessible path or an attachment');
     expect(r.content).toContain('use search_files to locate the source');
+  });
+
+  it.each([false, true])('does not assume a numbered historical filename is the missing requested file (raw_text=%s)', async rawText => {
+    const { tools, wsDir } = await buildTools();
+    const requested = path.join(wsDir, 'budget.txt');
+    const candidate = path.join(wsDir, 'budget-2.txt');
+    fs.writeFileSync(candidate, 'Unrelated historical budget');
+    const readdir = vi.spyOn(nodeRequire('node:fs'), 'readdirSync');
+    syncBuiltinESMExports();
+    try {
+      const result = await run(getTool(tools, 'read_files'), {
+        paths: [{ path: requested }], raw_text: rawText,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_NOT_FOUND');
+      expect(result.content).not.toContain('budget-2.txt');
+      expect(result.content).not.toContain('<file-renamed-earlier>');
+      expect(result.content).toContain('use search_files to locate the source');
+      expect(readdir.mock.calls.filter(([dir]) => typeof dir === 'string' && path.resolve(dir) === wsDir)).toEqual([]);
+    } finally {
+      readdir.mockRestore();
+      syncBuiltinESMExports();
+    }
+    // An explicit search/read can still discover and consume the real file.
+    const search = await run(getTool(tools, 'search_files'), { root: wsDir, query: 'budget-2.txt' });
+    expect(search.isError).toBeFalsy();
+    expect(searchResults(search.content).files).toEqual([expect.objectContaining({ name: 'budget-2.txt' })]);
+    const read = await run(getTool(tools, 'read_files'), { paths: [{ path: candidate }], raw_text: rawText });
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain('Unrelated historical budget');
+    expect(fs.existsSync(requested)).toBe(false);
   });
 
   it('allows project-scoped conversation attachments', async () => {
@@ -1707,6 +1975,159 @@ describe('file-tools › read_files', () => {
     } finally { fault.restore(); }
   });
 
+  it('advertises the enforced batch limit and lets callers split a larger finite set', async () => {
+    const { tools, wsDir } = await buildTools();
+    const read = getTool(tools, 'read_files');
+    const { toToolDefinition } = await import('../../../../src/core-agent/src/tools');
+    const paths = Array.from({ length: 13 }, (_, index) => ({ path: path.join(wsDir, `batch-${index}.txt`) }));
+    paths.forEach((entry, index) => fs.writeFileSync(entry.path, `record-${index}`));
+    const schema = toToolDefinition(read).inputSchema as any;
+    expect(schema.properties.paths).toMatchObject({ maxItems: 12, description: expect.stringContaining('12') });
+    const oversized = await run(read, { paths });
+    expect(oversized.isError).toBe(true);
+    expect(oversized.content).toContain('at most 12 files per call');
+    const first = await run(read, { paths: paths.slice(0, 12) });
+    const last = await run(read, { paths: paths.slice(12) });
+    expect(first.observations?.fileReadBatch).toMatchObject({ succeeded: 12, failed: 0 });
+    expect(last.observations?.fileReadBatch).toMatchObject({ succeeded: 1, failed: 0 });
+  });
+
+  it.each(['text', 'metadata', 'raw'] as const)('identifies malformed %s item shapes without reading them or losing valid siblings', async (mode) => {
+    const { tools, wsDir } = await buildTools();
+    const valid = path.join(wsDir, 'valid.txt');
+    const target = path.join(wsDir, 'shape-error.txt');
+    fs.writeFileSync(valid, 'VALID-SIBLING');
+    fs.writeFileSync(target, 'RECOVERED-CONTENT');
+    const read = getTool(tools, 'read_files');
+    const shapes = [target, null, [target], 42, true];
+    const types = ['string', 'null', 'array', 'number', 'boolean'];
+    const fault = faultStatForPath(target, 'EACCES');
+    try {
+      const result = await run(read, {
+        paths: [{ path: valid }, ...shapes, {}, { path: '' }, { path: valid }],
+        ...(mode === 'metadata' ? { metadata_only: true } : {}),
+        ...(mode === 'raw' ? { raw_text: true } : {}),
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.observations?.fileReadBatch).toEqual({
+        attempted: 9, succeeded: 2, failed: 7,
+        failures: [1, 2, 3, 4, 5, 6, 7].map(index => ({ index, code: 'E_BAD_INPUT' })),
+      });
+      const items = mode === 'raw'
+        ? JSON.parse(result.content).files.map((file: any) => file.error ?? file.content ?? '')
+        : [...result.content.matchAll(/<read-result index="\d+" ok="(?:true|false)">([\s\S]*?)<\/read-result>/g)].map(match => match[1]);
+      expect(items).toHaveLength(9);
+      for (const [index, type] of types.entries()) {
+        expect(items[index + 1]).toContain(`paths[${index + 1}]`);
+        expect(items[index + 1]).toContain('expected an object');
+        expect(items[index + 1]).toContain(`received ${type}`);
+        expect(items[index + 1]).toContain('{"path":"<file-path>"}');
+        expect(items[index + 1]).not.toContain('must be a non-empty string');
+      }
+      expect(items[6]).toContain('`path` must be a non-empty string');
+      expect(items[7]).toContain('`path` must be a non-empty string');
+      expect(result.content).not.toContain(target);
+      expect(result.content).not.toContain('RECOVERED-CONTENT');
+      expect(fault.statAttempts).toEqual([]);
+      expect(result.observations?.fileReads.map((item: any) => item.path)).toEqual(mode === 'metadata' ? [] : [valid, valid]);
+      if (mode !== 'metadata') {
+        expect(items[0]).toContain('VALID-SIBLING');
+        expect(items[8]).toContain('VALID-SIBLING');
+      }
+    } finally { fault.restore(); }
+
+    const recovered = await run(read, { paths: [{ path: target }] });
+    expect(recovered.isError).toBeFalsy();
+    expect(recovered.content).toContain('RECOVERED-CONTENT');
+    expect(recovered.observations?.fileReads.map((item: any) => item.path)).toEqual([target]);
+  });
+
+  it.each(['text', 'metadata', 'raw'] as const)('keeps valid %s items before and after invalid inputs and missing files', async (mode) => {
+    const { tools, wsDir } = await buildTools();
+    const first = path.join(wsDir, 'first.txt');
+    const last = path.join(wsDir, 'last.txt');
+    const invalid = path.join(wsDir, 'invalid.txt');
+    fs.writeFileSync(first, 'FIRST-PRESERVED\n');
+    fs.writeFileSync(last, 'LAST-PRESERVED\n');
+    fs.writeFileSync(invalid, 'MUST-NOT-READ\n');
+    const fault = faultStatForPath(invalid, 'EACCES');
+    try {
+      const result = await run(getTool(tools, 'read_files'), {
+        paths: [
+          { path: first },
+          { path: invalid, range: { unit: 'line', start: 9, end: 2 } },
+          { path: 123 },
+          { path: path.join(wsDir, 'missing.txt') },
+          { path: last },
+        ],
+        ...(mode === 'metadata' ? { metadata_only: true } : {}),
+        ...(mode === 'raw' ? { raw_text: true } : {}),
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.observations?.fileReadBatch).toEqual({
+        attempted: 5, succeeded: 2, failed: 3,
+        failures: [{ index: 1, code: 'E_BAD_INPUT' }, { index: 2, code: 'E_BAD_INPUT' }, { index: 3, code: 'E_NOT_FOUND' }],
+      });
+      expect(fault.statAttempts).toEqual([]);
+      expect(result.content).not.toContain('MUST-NOT-READ');
+      if (mode === 'raw') {
+        const files = JSON.parse(result.content).files;
+        expect(files.map((file: any) => file.ok)).toEqual([true, false, false, false, true]);
+        expect(files[0]).toMatchObject({ requested_path: first, content: 'FIRST-PRESERVED\n' });
+        expect(files[4]).toMatchObject({ requested_path: last, content: 'LAST-PRESERVED\n' });
+        expect(files[1].error).toContain('E_BAD_INPUT');
+      } else {
+        expect(result.content).toContain('<read-files count="5" errors="3"');
+        const blocks = [...result.content.matchAll(/<read-result index="(\d+)" ok="(true|false)">([\s\S]*?)<\/read-result>/g)];
+        expect(blocks.map((match) => [match[1], match[2]])).toEqual([
+          ['0', 'true'], ['1', 'false'], ['2', 'false'], ['3', 'false'], ['4', 'true'],
+        ]);
+        expect(blocks[1][3]).toContain('start=9');
+        expect(blocks[1][3]).toContain('end=2');
+        if (mode === 'text') {
+          expect(blocks[0][3]).toContain('FIRST-PRESERVED');
+          expect(blocks[4][3]).toContain('LAST-PRESERVED');
+        } else {
+          expect(blocks[0][3]).toContain('total_chars="16"');
+          expect(blocks[4][3]).toContain('total_chars="15"');
+          expect(result.content).not.toContain('FIRST-PRESERVED');
+        }
+      }
+      expect(result.observations?.fileReads.map((read: any) => read.path)).toEqual(mode === 'metadata' ? [] : [first, last]);
+    } finally { fault.restore(); }
+  });
+
+  it.each([false, true])('reports every invalid item when the whole batch fails (raw_text=%s)', async (rawText) => {
+    const { tools, wsDir } = await buildTools();
+    const target = path.join(wsDir, 'invalid.txt');
+    fs.writeFileSync(target, 'MUST-NOT-READ');
+    const fault = faultStatForPath(target, 'EACCES');
+    try {
+      const result = await run(getTool(tools, 'read_files'), {
+        paths: [
+          { path: target, range: { unit: 'line', start: 8, end: 2 } },
+          { path: target, range: null },
+          {},
+          null,
+        ],
+        raw_text: rawText,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.observations?.fileReadBatch).toEqual({
+        attempted: 4, succeeded: 0, failed: 4,
+        failures: [0, 1, 2, 3].map((index) => ({ index, code: 'E_BAD_INPUT' })),
+      });
+      expect(result.observations?.fileReads).toEqual([]);
+      expect(fault.statAttempts).toEqual([]);
+      if (rawText) {
+        expect(JSON.parse(result.content).files.map((file: any) => file.ok)).toEqual([false, false, false, false]);
+      } else {
+        expect(result.content).toContain('<read-files count="4" errors="4"');
+        expect(result.content.match(/ok="false"/g)).toHaveLength(4);
+      }
+    } finally { fault.restore(); }
+  });
+
   it('keeps scope rejection isolated without granting access to an invalid or outside item', async () => {
     const perm = await import('../../../../src/main/features/permissions');
     perm.setLocalExecMode('workspace_approval');
@@ -1744,16 +2165,20 @@ describe('file-tools › read_files', () => {
     const { tools, wsDir } = await buildTools();
     const readFiles = getTool(tools, 'read_files');
     const { toToolDefinition } = await import('../../../../src/core-agent/src/tools');
-    const schema = toToolDefinition(readFiles).inputSchema as any;
+    const definition = toToolDefinition(readFiles);
+    const schema = definition.inputSchema as any;
     const itemSchema = schema.properties.paths.items;
     expect(schema.required).toEqual(['paths']);
     expect(schema.properties.metadata_only.type).toBe('boolean');
-    expect(schema.properties.raw_text).toMatchObject({
-      type: 'boolean',
-      description: 'Return complete text as JSON {files:[{requested_path,ok,path,content,total_chars,...}|{requested_path,ok:false,error}]}. UTF-8 results include file_hash; decoded results include encoding instead. Cannot combine with ranges/metadata_only. Large direct results may be persisted.',
-    });
-    expect(readFiles.description).toMatch(/ranges.*structure or samples/);
-    expect(readFiles.description).toMatch(/raw_text when complete original text is needed/);
+    expect(schema.properties.raw_text.type).toBe('boolean');
+    expect(schema.properties.raw_text.description).toMatch(/plain[- ]text(?: files)? only/i);
+    expect(schema.properties.raw_text.description).toMatch(/full text.*JSON.*files\[\]/i);
+    expect(schema.properties.raw_text.description).toMatch(/file_hash.*UTF-8.*encoding.*decoded/);
+    expect(schema.properties.raw_text.description).toContain('sha256:<64 lowercase hex>');
+    expect(schema.properties.raw_text.description).toMatch(/omit.*range.*metadata_only/i);
+    expect(schema.properties.paths.items.properties.include_revision).toMatchObject({ type: 'boolean' });
+    expect(definition.description).toMatch(/ranges.*structure or samples/);
+    expect(definition.description).toMatch(/PDF and Office.*raw_text is omitted/);
     expect(schema.properties.raw_text.description).not.toContain('run_program only');
     expect(itemSchema.properties).not.toHaveProperty('charStart');
     expect(itemSchema.properties).not.toHaveProperty('lineStart');
@@ -1853,6 +2278,8 @@ describe('file-tools › read_files', () => {
     const r = await run(getTool(tools, 'read_files'), { paths: [{ path: large }] });
     expect(r.isError).toBeFalsy();
     expect(r.content).toContain('covered="0-24000"');
+    expect(r.content).toContain('read_status="complete"');
+    expect(r.content).toContain('has_more="true"');
     expect(r.content.length).toBeLessThan(30_000);
   });
 
@@ -1892,6 +2319,8 @@ describe('file-tools › read_files', () => {
       file_hash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
     });
     expect(payload.files[1].content).toBe(secondBody);
+    expect(payload.files[0]).not.toHaveProperty('revision');
+    expect(payload.files[1]).not.toHaveProperty('revision');
     expect(programmatic.content).not.toContain('<read-files');
     expect(programmatic.content).not.toContain('1\\t');
     expect(programmatic.observations?.fileReads).toHaveLength(2);
@@ -1922,6 +2351,7 @@ describe('file-tools › read_files', () => {
     expect(final.content).toContain('chars omitted; full result is stored');
     expect(final.content.length).toBeLessThan(direct.content.length);
     expect(fs.readFileSync(final.persistedOutput!.path, 'utf8')).toBe(direct.content);
+    expect(cap.persistToolResult(toolResultsDir, 'read_files', programmatic.content)).toBe(final.persistedOutput!.path);
   });
 
   it('keeps raw_text input and result limits explicit and recoverable', async () => {
@@ -1946,6 +2376,33 @@ describe('file-tools › read_files', () => {
     expect(oversized.isError).toBe(true);
     expect(oversized.content).toContain('E_RAW_TEXT_LIMIT');
     expect(oversized.content).not.toContain('private-value');
+  });
+
+  it('guides raw_text document failures back to ordinary Word and PDF reads', async () => {
+    const { tools, wsDir } = await buildTools();
+    const word = path.join(wsDir, 'notes.docx');
+    const pdf = path.join(wsDir, 'appendix.pdf');
+    fs.writeFileSync(word, makeMinimalDocx({ heading: 'Notes', paragraphs: ['Quarterly Word notes'] }));
+    fs.writeFileSync(pdf, makeMinimalPdf(['Quarterly PDF appendix']));
+    const readFiles = getTool(tools, 'read_files');
+    const paths = [{ path: word }, { path: pdf }];
+
+    const refused = await run(readFiles, { paths, raw_text: true });
+    expect(refused.isError).toBe(true);
+    const { files } = JSON.parse(refused.content);
+    expect(files.map((file: { requested_path: string }) => file.requested_path)).toEqual([word, pdf]);
+    for (const file of files) {
+      expect(file.ok).toBe(false);
+      expect(file).not.toHaveProperty('content');
+      expect(file.error).toMatch(/^E_RAW_TEXT_UNSUPPORTED:.*plain-text files only/i);
+      expect(file.error).toMatch(/PDF and Office.*omit raw_text/i);
+      expect(file.error).not.toMatch(/UTF-8.*only/i);
+    }
+
+    const recovered = await run(readFiles, { paths });
+    expect(recovered.isError).toBeFalsy();
+    expect(recovered.content).toContain('Quarterly Word notes');
+    expect(recovered.content).toContain('Quarterly PDF appendix');
   });
 
   it('returns partial raw_text errors without dropping valid files', async () => {
@@ -1996,9 +2453,59 @@ describe('file-tools › read_files', () => {
     fs.writeFileSync(file, body);
     const result = await run(getTool(tools, 'read_files'), { paths: [{ path: file, range }] });
     expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('read_status="complete"');
     expect(result.content).toContain('request_complete="true"');
     expect(result.content).toContain('has_more="false"');
     expect(result.content).not.toContain('remaining_request_range=');
+  });
+
+  it('distinguishes unread text from a partial page and a genuinely empty file in one batch', async () => {
+    const { tools, wsDir } = await buildTools();
+    const first = path.join(wsDir, 'first.txt');
+    const deferred = path.join(wsDir, 'deferred.txt');
+    const empty = path.join(wsDir, 'empty.txt');
+    fs.writeFileSync(first, '甲'.repeat(3000));
+    fs.writeFileSync(deferred, '乙'.repeat(1000));
+    fs.writeFileSync(empty, '');
+    const cap = await import('../../../../src/main/util/tool-result-cap');
+    const ctx = { workingDir: wsDir, state: {
+      [cap.TOOL_RESULT_INLINE_LEDGER_STATE_KEY]: {
+        initialTokens: 900, remainingTokens: 900, perResultTokens: 900,
+      },
+    } };
+    const read = getTool(tools, 'read_files');
+    const result = await read.execute({ paths: [
+      { path: first },
+      { path: deferred, range: { unit: 'char', start: 2, end: 902 } },
+      { path: empty },
+    ] }, ctx);
+    const pages = [...result.content.matchAll(/<file ([^\n]*)>\n([\s\S]*?)\n<\/file>/g)];
+    expect(pages).toHaveLength(3);
+    const [partialPage, unreadPage, emptyPage] = pages;
+    expect(partialPage[2]).toContain('甲');
+    expect(unreadPage[2]).toBe('');
+    const continuation = /remaining_request_range="char:(\d+)-(\d+)"/.exec(unreadPage[1]);
+    expect(continuation?.slice(1)).toEqual(['2', '902']);
+    expect(emptyPage[2]).toBe('');
+    expect(emptyPage[1]).toContain('covered="0-0"');
+    expect(emptyPage[1]).not.toContain('remaining_request_range=');
+    expect(result.content).toContain('<read-result index="1" ok="true">');
+    expect(result.observations?.fileReadBatch).toMatchObject({ attempted: 3, succeeded: 3, failed: 0 });
+    expect(result.observations?.fileReads?.map(({ path }) => path)).toEqual([first, empty]);
+    expect(pages.map(([, header]) => /read_status="([^"]+)"/.exec(header)?.[1]))
+      .toEqual(['partial', 'unread', 'complete']);
+
+    const admitted = cap.capToolResult('read_files', result, ctx, {
+      maxInlineTokens: 900, toolResultsDir: path.join(tmpDir, 'tool-results'),
+    });
+    expect(admitted.content).toBe(result.content);
+    expect(admitted.persistedOutput).toBeUndefined();
+    const next = await run(read, { paths: [{ path: deferred, range: {
+      unit: 'char', start: Number(continuation![1]), end: Number(continuation![2]),
+    } }] });
+    expect(next.content).toContain('read_status="complete"');
+    expect(next.content).toContain('covered="2-902"');
+    expect(/<file [^\n]*>\n([\s\S]*?)\n<\/file>/.exec(next.content)?.[1]).toBe(`1\t${'乙'.repeat(900)}`);
   });
 
   it.each(['line', 'char'] as const)('resumes a budget-clipped %s request exactly without reading beyond it', async (unit) => {
@@ -2647,6 +3154,11 @@ describe('file-tools › read_files encoding', () => {
     expect(ctx.state.readFileState.size).toBe(0);
     expect(result.observations?.fileReads).toEqual([{
       path: gbk, charRange: [0, GBK_TEXT.length], lineRange: [1, expect.any(Number)],
+      pagination: {
+        sourceVersion: expect.any(String), displayPath: gbk,
+        totalChars: GBK_TEXT.length, requestedEnd: GBK_TEXT.length, pageChars: 24_000,
+        encoding: 'gb18030',
+      },
     }]);
     expect(fs.readFileSync(gbk)).toEqual(GBK);
   });
@@ -2755,11 +3267,12 @@ describe('file-tools › read_files encoding', () => {
       `E_RAW_TEXT_ENCODING: ${gbk}: raw_text requires valid UTF-8.\n\n${RAW_NOTE}`,
     );
 
-    const decoded = await read.execute({ paths: [{ path: gbk, encoding: 'gb18030' }], raw_text: true }, ctx);
+    const decoded = await read.execute({ paths: [{ path: gbk, encoding: 'gb18030', include_revision: true }], raw_text: true }, ctx);
     expect(decoded.isError).toBeFalsy();
     const file = JSON.parse(decoded.content).files[0];
     expect(file).toMatchObject({ ok: true, content: GBK_TEXT, encoding: 'gb18030', total_chars: GBK_TEXT.length });
     expect(file).not.toHaveProperty('file_hash');
+    expect(file).not.toHaveProperty('revision');
     expect(ctx.state.readFileState.size).toBe(0);
 
     const wrong = await read.execute({ paths: [{ path: bad, encoding: 'gb18030' }], raw_text: true }, ctx);
@@ -3017,6 +3530,51 @@ describe('file-tools › read_files metadata_only', () => {
 });
 
 describe('file-tools › search_files', () => {
+  it.each([false, true])('skips built-in excluded directories at every depth during recursive search (%s)', async (includeIgnored) => {
+    const { tools, wsDir } = await buildTools();
+    const visible = ['packages/lib/src/real.txt', 'packages/lib/node_modules-notes/guide.txt', 'notes/node_modules'];
+    const excluded = [
+      'node_modules/top.txt',
+      'packages/lib/node_modules/dep.txt',
+      'packages/lib/build/generated.txt',
+      'packages/lib/.git/metadata.txt',
+    ];
+    for (const relative of [...visible, ...excluded]) {
+      const file = path.join(wsDir, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'needle ' + relative);
+    }
+    const request = { root: wsDir, include_ignored: includeIgnored };
+    const search = getTool(tools, 'search_files');
+    const grep = getTool(tools, 'grep_files');
+    const originalPath = process.env.PATH;
+    try {
+      for (const fallback of [false, true]) {
+        if (fallback) process.env.PATH = tmpDir;
+        const listing = await run(search, request);
+        expect(listing.isError, listing.content).toBeFalsy();
+        expect(listing.content).toContain('complete=true');
+        expect(searchResults(listing.content).files.map(hit => hit.path.split(path.sep).join('/')).sort()).toEqual([...visible].sort());
+        for (const glob of [undefined, '*']) {
+          const result = await run(grep, { ...request, pattern: 'needle', glob });
+          expect(result.isError, result.content).toBeFalsy();
+          expect(result.content).toContain('complete=true');
+          const paths = [...result.content.matchAll(/^file: (.+)$/gm)].map(match =>
+            path.relative(wsDir, JSON.parse(match[1])).split(path.sep).join('/'));
+          expect(paths.sort()).toEqual([...visible].sort());
+        }
+      }
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+    const direct = await run(getTool(tools, 'read_files'), {
+      paths: [{ path: path.join(wsDir, 'packages/lib/node_modules/dep.txt') }],
+    });
+    expect(direct.isError).toBeFalsy();
+    expect(direct.content).toContain('needle packages/lib/node_modules/dep.txt');
+  });
+
   it.each(['search_files', 'grep_files'])('keeps file and directory ignore scopes distinct across rescans (%s)', async (name) => {
     const { tools, wsDir } = await buildTools();
     const files = ['excluded.txt/hidden.txt', 'visible/excluded.txt', 'visible/deep/needle.txt',
@@ -3134,7 +3692,9 @@ describe('file-tools › search_files', () => {
     expect(wrong.content).toContain('E_NOT_FOUND');
   });
 
-  it.each(['native', 'fallback'])('discovers an existing admin page outside a guessed app directory without confusing another root (%s)', async backend => {
+  it.for(['native', 'fallback'] as const)('discovers an existing admin page outside a guessed app directory without confusing another root (%s)', async (backend, { skip }) => {
+    // The native case needs ripgrep on PATH; Orkas falls back to the walk without it.
+    if (backend === 'native' && spawnSync('rg', ['--version']).status !== 0) return skip();
     const { wsDir } = await buildTools();
     const cwd = path.join(wsDir, 'apps', 'web');
     const relative = path.join('packages', 'control-panel', '.routes', 'AdminDashboard.tsx');
@@ -3550,22 +4110,195 @@ describe('file-tools › search_files', () => {
   });
 });
 
+describe('file-tools › overlapping visible search roots', () => {
+  it.each(['default', 'fallback'] as const)('counts unique matching files and lines before the result cap (%s)', async backend => {
+    const { wsDir } = await buildTools();
+    const nested = path.join(wsDir, 'referenced-output');
+    const external = path.join(tmpDir, 'other-reference');
+    fs.mkdirSync(nested);
+    fs.mkdirSync(external);
+    const first = path.join(nested, 'report.txt');
+    const second = path.join(wsDir, 'report.txt');
+    const third = path.join(external, 'report.txt');
+    for (const [i, file] of [first, second, third].entries()) {
+      fs.writeFileSync(file, i === 0 ? 'overlap needle\noverlap needle again' : 'overlap needle');
+      fs.utimesSync(file, 1700000030 - i * 10, 1700000030 - i * 10);
+    }
+    const mod = await import('../../../../src/main/model/core-agent/file-tools');
+    const tools = mod.createFileTools({
+      userId: UID, cid: CID, readOnlyExtraRoots: [wsDir, nested, external, nested],
+    });
+    const originalPath = process.env.PATH;
+    if (backend === 'fallback') process.env.PATH = tmpDir;
+    try {
+      const result = await run(getTool(tools, 'search_files'), { query: 'report.txt', max_results: 2 });
+      const { roots, files } = searchResults(result.content);
+      expect(result.content).toContain('3 match(es), showing 2');
+      expect(files.map(file => path.join(roots[file.root], file.path))).toEqual([first, second]);
+      expect(files.every(file => file.source === 'workspace')).toBe(true);
+      const full = await run(getTool(tools, 'search_files'), { query: 'report.txt' });
+      expect(full.content).toContain('complete=true');
+      expect(searchResults(full.content).files).toHaveLength(3);
+
+      const grep = getTool(tools, 'grep_files');
+      for (const regex of [false, true]) {
+        const count = await run(grep, { pattern: 'overlap needle', regex, output_mode: 'count', max_results: 5 });
+        expect(count.content).toContain('3 file(s), 4 match(es)');
+        expect(count.content).toContain('complete=true');
+        expect(count.content).toContain(`${first}: 2`);
+        expect(count.content).toContain(`${second}: 1`);
+        expect(count.content).toContain(`${third}: 1`);
+        const filesOnly = await run(grep, { pattern: 'overlap needle', regex, output_mode: 'files', max_results: 4 });
+        expect(filesOnly.content).toContain('3 file(s) with matches');
+        expect(filesOnly.content).toContain('complete=true');
+        expect(filesOnly.content).toContain(third);
+        const content = await run(grep, { pattern: 'overlap needle', regex, max_results: 5 });
+        expect(content.content).toContain('4 match(es)');
+        expect(content.content).toContain('complete=true');
+        expect(content.content.split('  :1:1  overlap needle')).toHaveLength(4);
+        expect(content.content.split('  :2:1  overlap needle again')).toHaveLength(2);
+      }
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
+
+  it('keeps files that match relative filters only from the nested root', async () => {
+    const { wsDir } = await buildTools();
+    const nested = path.join(wsDir, 'reference');
+    const first = path.join(wsDir, 'selected', 'first.txt');
+    const second = path.join(nested, 'selected', 'second.txt');
+    for (const file of [first, second]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'relative-filter needle');
+    }
+    const mod = await import('../../../../src/main/model/core-agent/file-tools');
+    const tools = mod.createFileTools({ userId: UID, cid: CID, readOnlyExtraRoots: [nested] });
+    const result = await run(getTool(tools, 'search_files'), { include_glob: ['selected/*.txt'] });
+    const { roots, files } = searchResults(result.content);
+    expect(files.map(file => path.join(roots[file.root], file.path)).sort()).toEqual([first, second].sort());
+    const grep = await run(getTool(tools, 'grep_files'), {
+      pattern: 'relative-filter needle', include_glob: ['selected/*.txt'], output_mode: 'count',
+    });
+    expect(grep.content).toContain('2 file(s), 2 match(es)');
+    expect(grep.content).toContain(first);
+    expect(grep.content).toContain(second);
+  });
+
+  it('extracts a referenced rich document only once across overlapping roots', async () => {
+    const { wsDir } = await buildTools();
+    const nested = path.join(wsDir, 'documents');
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, 'report.pdf'), makeMinimalPdf(['Overlap document sentinel']));
+    const mod = await import('../../../../src/main/model/core-agent/file-tools');
+    const tools = mod.createFileTools({ userId: UID, cid: CID, readOnlyExtraRoots: [nested] });
+    const result = await run(getTool(tools, 'grep_files'), { pattern: 'Overlap document sentinel', regex: true, output_mode: 'count' });
+    expect(result.content).toContain('1 file(s), 1 match(es)');
+    expect(result.content).toContain('extracted=1');
+    expect(result.content).toContain('complete=true');
+  });
+});
+
 describe('file-tools › search_files root shape', () => {
-  it('names the two usable calls when root is a file', async () => {
-    // Widening to the parent would read siblings this call never gated, so the
-    // refusal stands; what changes is that the message says what to do next.
+  it('advertises directory roots and returns usable single-file recovery paths', async () => {
     const { tools, wsDir } = await buildTools();
     const file = path.join(wsDir, 'app.js');
     fs.writeFileSync(file, 'console.log(1)');
-    const r = await run(getTool(tools, 'search_files'), { pattern: 'app', root: file });
+    fs.writeFileSync(path.join(wsDir, 'sibling.js'), 'console.log(2)');
+    const search = getTool(tools, 'search_files');
+    const { toToolDefinition } = await import('../../../../src/core-agent/src/tools');
+    expect(toToolDefinition(search).inputSchema.properties!.root.description).toMatch(/optional directory/i);
+    const r = await run(search, { query: 'app.js', root: file });
     expect(r.isError).toBe(true);
     expect(r.content).toContain('E_NOT_DIRECTORY');
     expect(r.content).toContain('grep_files');
     expect(r.content).toContain(path.dirname(file));
+    expect(r.content).toContain('read_files');
+    expect(r.content).toContain('paths[].path');
+    expect(r.content).not.toMatch(/\bread_file\b|sibling\.js/);
+
+    const nearby = await run(search, { query: 'app.js', root: wsDir });
+    expect(nearby.isError).toBeFalsy();
+    expect(nearby.content).toContain('app.js');
+    const match = await run(getTool(tools, 'grep_files'), { pattern: 'console.log', root: file });
+    expect(match.isError).toBeFalsy();
+    expect(match.content).toContain('console.log(1)');
+    expect(match.content).not.toContain('console.log(2)');
+    const read = await run(getTool(tools, 'read_files'), { paths: [{ path: file }] });
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain('console.log(1)');
   });
 });
 
 describe('file-tools › grep_files', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'returns matches from readable files and later roots when ripgrep cannot read one file',
+    async ({ skip }) => {
+      const { tools, wsDir, attDir } = await buildTools();
+      const { listRepositoryFiles } = await import('../../../../src/main/model/core-agent/repository-search');
+      if ((await listRepositoryFiles(wsDir, 1)).backend !== 'rg') return skip();
+      const unreadable = path.join(wsDir, 'unreadable.txt');
+      fs.writeFileSync(unreadable, 'needle unreadable');
+      fs.writeFileSync(path.join(wsDir, 'readable.txt'), 'needle workspace');
+      fs.writeFileSync(path.join(attDir, 'later.txt'), 'needle attachment');
+      fs.chmodSync(unreadable, 0);
+      try {
+        const grep = getTool(tools, 'grep_files');
+        const result = await run(grep, { pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content).toContain('2 match(es)');
+        expect(result.content).toContain('needle workspace');
+        expect(result.content).toContain('needle attachment');
+        expect(result.content).toContain('complete=false reasons=io_error');
+        expect(result.content).not.toContain('needle unreadable');
+      } finally {
+        fs.chmodSync(unreadable, 0o600);
+      }
+    },
+  );
+
+  it.each(['workspace', 'attachment'] as const)(
+    'preserves hits in another root after a native grep error in the %s',
+    async (failedRoot) => {
+      const { tools, wsDir, attDir } = await buildTools();
+      const failureDir = failedRoot === 'workspace' ? wsDir : attDir;
+      const goodFile = path.join(failedRoot === 'workspace' ? attDir : wsDir, 'known.txt');
+      const repository = await import('../../../../src/main/model/core-agent/repository-search');
+      vi.spyOn(repository, 'grepRepository').mockImplementation(async root => ({
+        available: true, scannedBackend: 'rg', capped: false,
+        ...(root === failureDir
+          ? { error: 'injected read failure', hits: [] }
+          : { hits: [{ path: goodFile, line: 1, column: 1, snippet: 'needle retained', before: [], after: [] }] }),
+      }));
+      const result = await run(getTool(tools, 'grep_files'), { pattern: 'needle' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content).toContain('1 match(es)');
+      expect(result.content).toContain('needle retained');
+      expect(result.content).toContain('complete=false reasons=io_error');
+    },
+  );
+
+  it('distinguishes a search error with no usable hits from a complete search with no matches', async () => {
+    const { tools, wsDir } = await buildTools();
+    const repository = await import('../../../../src/main/model/core-agent/repository-search');
+    const response = { available: true, scannedBackend: 'rg', capped: false, hits: [] } as const;
+    vi.spyOn(repository, 'grepRepository')
+      .mockResolvedValueOnce({ ...response, hits: [], error: 'injected read failure' })
+      .mockResolvedValueOnce({ ...response, hits: [] });
+    const grep = getTool(tools, 'grep_files');
+    const request = { root: wsDir, pattern: 'needle' };
+    const failed = await run(grep, request);
+    expect(failed.isError).toBe(true);
+    expect(failed.content).toContain('E_GREP_FAILED');
+    expect(failed.content).toContain('complete=false reasons=io_error');
+    expect(failed.content).not.toContain('No matches');
+    const empty = await run(grep, request);
+    expect(empty.isError).toBeFalsy();
+    expect(empty.content).toContain('No matches');
+    expect(empty.content).toContain('complete=true');
+  });
+
   it('reports incomplete extraction when the rich-document budget is exhausted', async () => {
     const { tools, wsDir } = await buildTools();
     for (let i = 0; i < 2001; i++) fs.writeFileSync(path.join(wsDir, `doc-${i}.docx`), 'unrelated');
@@ -3642,6 +4375,67 @@ describe('file-tools › grep_files', () => {
     expect(r.content).toContain('Termination');
   });
 
+  it('searches document text rather than raw PDF structure, before applying the result limit', async () => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'contract.PDF');
+    const original = makeMinimalPdf(['Visible contract amount']);
+    fs.writeFileSync(file, original);
+    const grep = getTool(tools, 'grep_files');
+    const sourceBefore = fs.statSync(file);
+    for (const root of [file, wsDir]) {
+      for (const regex of [false, true]) {
+        const visible = await run(grep, { root, regex, pattern: 'Visible contract amount' });
+        expect(visible.content).toContain('1 match(es)');
+        expect(visible.content).toContain(':2:1  Visible contract amount');
+        expect(visible.content).not.toContain('Tj ET');
+        expect(visible.content).toContain('complete=true');
+        const hiddenStructure = await run(grep, { root, regex, pattern: 'endstream' });
+        expect(hiddenStructure.content).toContain('No matches');
+        expect(hiddenStructure.content).toContain('complete=true');
+        const capped = await run(grep, { root, regex, pattern: 'Visible contract amount', max_results: 1 });
+        expect(capped.content).toContain(':2:1  Visible contract amount');
+        expect(capped.content).not.toContain('Tj ET');
+        expect(capped.content).toContain('extracted=1');
+      }
+    }
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(fs.statSync(file).mtimeMs).toBe(sourceBefore.mtimeMs);
+    // A replaced source must use the existing source revision/cache contract.
+    const replacement = makeMinimalPdf(['Updated contract amount']);
+    fs.writeFileSync(file, replacement);
+    const updated = await run(grep, { root: wsDir, pattern: 'Updated contract amount' });
+    expect(updated.content).toContain('1 match(es)');
+    expect(updated.content).toContain(':2:1  Updated contract amount');
+    expect((await run(grep, { root: wsDir, pattern: 'Visible contract amount' })).content).toContain('No matches');
+    expect(fs.readFileSync(file)).toEqual(replacement);
+  });
+
+  it('keeps text files in document-named directories and filters recognized non-text sources only', async () => {
+    const { tools, wsDir } = await buildTools();
+    const nested = path.join(wsDir, 'folder.pdf');
+    fs.mkdirSync(nested);
+    const sources = [path.join(nested, 'code.ts'), path.join(wsDir, '.pdf')];
+    for (const file of sources) fs.writeFileSync(file, 'shared visible needle');
+    const pdf = path.join(wsDir, 'upper.PDF');
+    const word = path.join(wsDir, 'notes.docx');
+    const workbook = path.join(wsDir, 'table.xlsx');
+    const slides = path.join(wsDir, 'slides.pptx');
+    fs.writeFileSync(pdf, makeMinimalPdf(['shared visible needle']));
+    fs.writeFileSync(word, makeMinimalDocx({ paragraphs: ['shared visible needle'] }));
+    fs.writeFileSync(workbook, makeMinimalXlsx({ rows: [['shared visible needle']] }));
+    fs.writeFileSync(slides, makeMinimalPptx({ slides: [['shared visible needle']] }));
+    const grep = getTool(tools, 'grep_files');
+    // Compare real document extraction results under the literal native and
+    // regex walk/extraction paths. Both retain independent ordinary files.
+    for (const regex of [false, true]) {
+      const result = await run(grep, { root: wsDir, regex, pattern: 'shared visible needle', output_mode: 'count' });
+      expect(result.content).toContain('6 file(s), 6 match(es)');
+      expect(result.content).toContain('extracted=4');
+      for (const file of [...sources, pdf, word, workbook, slides]) expect(result.content).toContain(`${file}: 1`);
+      expect(result.content).toContain('complete=true');
+    }
+  });
+
   it('extracts xlsx/pptx on cache-miss then greps', async () => {
     const { tools, wsDir } = await buildTools();
     fs.writeFileSync(path.join(wsDir, 'scores.xlsx'), makeMinimalXlsx({ rows: [['Name'], ['Banana KPI']] }));
@@ -3697,17 +4491,39 @@ describe('file-tools › grep_files', () => {
     ['Chinese', '前言 ', 4],
     ['emoji', '前言😀', 5],
     ['a hit beyond the preview limit', '前言😀' + 'a'.repeat(4_200), 4_205],
-  ])('reports the same column for a literal match after %s in a file and its directory', async (_label, prefix, column) => {
+  ])('reports the same column and preview for a literal match after %s in a file and its directory', async (_label, prefix, column) => {
     const { tools, wsDir } = await buildTools();
     const file = path.join(wsDir, 'columns.txt');
-    fs.writeFileSync(file, 'intro\r\n' + prefix + 'needle\r\n');
+    const suffix = 'near first ' + 'z'.repeat(60) + ' needle near second';
+    fs.writeFileSync(file, 'intro\r\n' + prefix + 'needle ' + suffix + '\r\n');
     const grep = getTool(tools, 'grep_files');
+    const previews: string[] = [];
     for (const root of [file, wsDir]) {
       const result = await run(grep, { root, pattern: 'needle' });
       expect(result.isError).toBeFalsy();
       expect(result.content).toContain('1 match(es)');
       expect(result.content).toContain('complete=true');
-      expect(result.content).toContain(`  :2:${column}  `);
+      const hit = result.content.split('\n').find(line => line.startsWith(`  :2:${column}  `));
+      expect(hit).toContain('needle near first');
+      expect(hit).not.toContain('near second');
+      previews.push(hit!);
+    }
+    expect(previews[1]).toBe(previews[0]);
+  });
+
+  it('marks a match that exceeds the preview size and keeps its starting column', async () => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'long-match.txt');
+    const pattern = 'needle' + 'x'.repeat(4_200) + 'end';
+    fs.writeFileSync(file, '前言😀' + pattern);
+    const grep = getTool(tools, 'grep_files');
+    for (const root of [file, wsDir]) {
+      const result = await run(grep, { root, pattern });
+      expect(result.isError).toBeFalsy();
+      expect(result.content).toContain('1 match(es)');
+      const preview = /  :1:5  ([^\n]+)/.exec(result.content)?.[1];
+      expect(preview).toMatch(/^…needlex+…$/);
+      expect(preview!.length).toBeLessThanOrEqual(4_000);
     }
   });
 
@@ -3729,6 +4545,71 @@ describe('file-tools › grep_files', () => {
     expect(r.content).toContain('E_BAD_INPUT');
   });
 
+  it.each([
+    ['lookbehind', '(?<=prefix )match', 'prefix match\nother match', ':1:8  prefix match'],
+    ['variable-length lookbehind', '(?<=a+)x', 'aaax\nbbbx', ':1:4  aaax'],
+    ['JavaScript character classes', '^\\w+$', 'é\nword', ':2:1  word'],
+  ])('applies the same %s to a file and its directory', async (_label, pattern, body, expected) => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'content.txt');
+    fs.writeFileSync(file, body);
+    const grep = getTool(tools, 'grep_files');
+    for (const root of [file, wsDir]) {
+      const result = await run(grep, { root, pattern, regex: true, context_lines: 1 });
+      expect(result.isError, result.content).toBeFalsy();
+      expect(result.content).toContain('1 match(es)');
+      expect(result.content).toContain('complete=true');
+      expect(result.content).toContain(expected);
+      expect(result.content).toMatch(/(?:-1-|\+2\+)/);
+    }
+  });
+
+  it('honours ignore rules, globs and output modes for directory regex', async () => {
+    const { tools, wsDir } = await buildTools();
+    fs.writeFileSync(path.join(wsDir, '.gitignore'), 'hidden.txt\n');
+    fs.writeFileSync(path.join(wsDir, 'visible.txt'), 'prefix match\nprefix match');
+    fs.writeFileSync(path.join(wsDir, 'hidden.txt'), 'prefix match');
+    fs.writeFileSync(path.join(wsDir, 'excluded.txt'), 'prefix match');
+    fs.writeFileSync(path.join(wsDir, 'notes.md'), 'prefix match');
+    const grep = getTool(tools, 'grep_files');
+    const request = {
+      root: wsDir, pattern: '(?<=prefix )match', regex: true, glob: '*.txt', exclude_glob: ['excluded.txt'],
+    };
+    const count = await run(grep, { ...request, output_mode: 'count' });
+    expect(count.isError).toBeFalsy();
+    expect(count.content).toContain('1 file(s), 2 match(es)');
+    const files = await run(grep, { ...request, output_mode: 'files', include_ignored: true });
+    expect(files.isError).toBeFalsy();
+    expect(files.content).toContain('2 file(s) with matches');
+    expect(files.content).toContain('visible.txt');
+    expect(files.content).toContain('hidden.txt');
+    expect(files.content).not.toMatch(/excluded\.txt|notes\.md/);
+  });
+
+  it('searches BOM-marked text and skips an unrecognized binary in a regex scan', async () => {
+    const { tools, wsDir } = await buildTools();
+    fs.writeFileSync(path.join(wsDir, 'utf16.txt'), Buffer.from('\uFEFF前言 needle', 'utf16le'));
+    fs.writeFileSync(path.join(wsDir, 'binary.data'), Buffer.from('needle\0hidden tail'));
+    const result = await run(getTool(tools, 'grep_files'), { root: wsDir, regex: true, pattern: 'needl[e]' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('1 match(es)');
+    expect(result.content).toContain(':1:4  前言 needle');
+    expect(result.content).not.toContain('binary.data');
+  });
+
+  it('uses BOM decoding and binary detection for literal single-file searches', async () => {
+    const { tools, wsDir } = await buildTools();
+    const grep = getTool(tools, 'grep_files');
+    const text = path.join(wsDir, 'utf16.txt');
+    const binary = path.join(wsDir, 'binary.data');
+    fs.writeFileSync(text, Buffer.from('\uFEFF前言 needle', 'utf16le'));
+    fs.writeFileSync(binary, Buffer.from('needle\0binary'));
+    const literal = await run(grep, { root: text, pattern: 'needle' });
+    expect(literal.content).toContain(':1:4  前言 needle');
+    const skipped = await run(grep, { root: binary, pattern: 'needle' });
+    expect(skipped.content).toContain('No matches');
+  });
+
   it('glob without "/" scopes by basename at any depth', async () => {
     const { tools, wsDir } = await buildTools();
     fs.writeFileSync(path.join(wsDir, 'a.md'), 'banana');
@@ -3748,6 +4629,104 @@ describe('file-tools › grep_files', () => {
     expect(r.isError).toBeFalsy();
     expect(r.content).toContain(`file: ${JSON.stringify(path.join(wsDir, 'sub', 'x.md'))}`);
     expect(r.content).not.toContain('top.md');
+  });
+
+  it.each([
+    ['glob', { glob: '*.txt' }, ['NOTES.TXT', 'SKIP.TXT']],
+    ['exclude_glob', { exclude_glob: ['skip.txt'] }, ['NOTES.TXT', 'KEEP.DAT']],
+    ['combined globs', { glob: '*.txt', include_glob: ['keep.dat'], exclude_glob: ['sKiP.TxT'] }, ['NOTES.TXT', 'KEEP.DAT']],
+  ] as const)('matches filenames without regard to case with %s in file and directory searches', async (_label, filters, expected) => {
+    const { tools, wsDir } = await buildTools();
+    const filenames = ['NOTES.TXT', 'SKIP.TXT', 'KEEP.DAT', 'LOWER.TXT'];
+    for (const name of filenames) {
+      fs.writeFileSync(path.join(wsDir, name), name === 'LOWER.TXT' ? 'needle lowercase\n' : 'Needle exact case\n');
+    }
+    const grep = getTool(tools, 'grep_files');
+    const request = { ...filters, pattern: 'Needle', case_sensitive: true, output_mode: 'files' };
+    for (const regex of [false, true]) {
+      const result = await run(grep, { ...request, root: wsDir, regex });
+      expect(result.isError, result.content).toBeFalsy();
+      expect(result.content).toContain('complete=true');
+      const found = filenames.filter(name => result.content.includes(path.join(wsDir, name)));
+      expect(found).toEqual(expected);
+    }
+    for (const name of filenames) {
+      const root = path.join(wsDir, name);
+      const result = await run(grep, { ...request, root });
+      expect(result.isError, result.content).toBeFalsy();
+      expect(result.content.includes(root), name).toBe(expected.some(file => file === name));
+    }
+  });
+
+  it.each([false, true])('applies directory grep include globs after evaluating ignore rules (%s)', async (includeIgnored) => {
+    const { tools, wsDir } = await buildTools();
+    const visible = ['visible.TXT', 'nested/keep.txt'];
+    const ignored = ['hidden.txt', 'generated/output.txt', 'nested/drop.txt', 'dotignored.txt'];
+    fs.writeFileSync(path.join(wsDir, '.gitignore'), 'hidden.txt\ngenerated/\n');
+    fs.writeFileSync(path.join(wsDir, '.ignore'), 'dotignored.txt\n');
+    for (const relative of [...visible, ...ignored, 'excluded.txt', 'other.md']) {
+      const file = path.join(wsDir, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'needle present\n');
+    }
+    fs.writeFileSync(path.join(wsDir, 'nested', '.gitignore'), '*.txt\n!keep.txt\n');
+    const expected = (includeIgnored ? [...visible, ...ignored] : visible).sort();
+    const grep = getTool(tools, 'grep_files');
+    for (const regex of [false, true]) {
+      const result = await run(grep, {
+        root: wsDir, pattern: 'needle', regex, glob: '*.txt',
+        exclude_glob: ['EXCLUDED.TXT'], include_ignored: includeIgnored,
+      });
+      expect(result.isError, result.content).toBeFalsy();
+      expect(result.content).toContain('complete=true');
+      const paths = [...result.content.matchAll(/^file: (.+)$/gm)].map(match =>
+        path.relative(wsDir, JSON.parse(match[1])).split(path.sep).join('/')).sort();
+      expect(paths).toEqual(expected);
+    }
+  });
+
+  it.for(['rg', 'walk'] as const)('keeps glob results consistent across file names and content searches (%s)', async (backend, { skip }) => {
+    const { tools, wsDir } = await buildTools();
+    const { listRepositoryFiles } = await import('../../../../src/main/model/core-agent/repository-search');
+    fs.writeFileSync(path.join(wsDir, '.gitignore'), 'hidden.md\n');
+    const names = ['NOTES.TXT', '.dot.txt', 'visible.md', 'hidden.md', 'skip7.txt', 'other.csv'];
+    for (const name of names) {
+      fs.writeFileSync(path.join(wsDir, name), 'needle present\n');
+    }
+    const savedPath = process.env.PATH;
+    if (backend === 'walk') process.env.PATH = tmpDir;
+    try {
+      const listed = await listRepositoryFiles(wsDir, 1);
+      if (backend === 'rg' && listed.backend !== 'rg') return skip();
+      expect(listed.backend).toBe(backend);
+      const filters = { include_glob: ['*.{txt,md}'], exclude_glob: ['skip[0-9].txt'] };
+      const expected = ['.dot.txt', 'NOTES.TXT', 'visible.md'];
+      const search = getTool(tools, 'search_files');
+      const grep = getTool(tools, 'grep_files');
+      for (const input of [filters, { query: filters.include_glob[0], exclude_glob: filters.exclude_glob }]) {
+        const searchResult = await run(search, { root: wsDir, ...input });
+        expect.soft(searchResult.isError, searchResult.content).toBeFalsy();
+        expect.soft(searchResult.content).toContain('complete=true');
+        const files = searchResult.content.includes('match(es)') ? searchResults(searchResult.content).files : [];
+        expect.soft(files.map(file => file.name).sort()).toEqual(expected);
+      }
+      for (const regex of [false, true]) {
+        const result = await run(grep, { root: wsDir, pattern: 'needle', regex, ...filters });
+        expect.soft(result.isError, result.content).toBeFalsy();
+        expect.soft(result.content).toContain('complete=true');
+        expect.soft(names.filter(name => result.content.includes(JSON.stringify(path.join(wsDir, name)))).sort()).toEqual(expected);
+      }
+      for (const name of ['NOTES.TXT', 'skip7.txt']) {
+        const result = await run(grep, { root: path.join(wsDir, name), pattern: 'needle', ...filters });
+        expect.soft(result.isError, result.content).toBeFalsy();
+        expect.soft(result.content).toContain('complete=true');
+        expect.soft(result.content.includes('needle present')).toBe(name === 'NOTES.TXT');
+      }
+      const excluded = await run(search, { root: wsDir, query: '*.txt', exclude_glob: filters.exclude_glob });
+      expect(searchResults(excluded.content).files.map(file => file.name).sort()).toEqual(['.dot.txt', 'NOTES.TXT']);
+    } finally {
+      process.env.PATH = savedPath;
+    }
   });
 
   it('output_mode "files" returns file paths only (no line snippets)', async () => {

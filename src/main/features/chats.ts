@@ -21,13 +21,13 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { historyRequest, turnIndexRequest, type ProducedPathRecord } from './conversation-history-client';
+import { HISTORY_REQUEST_MS, historyRequest, turnIndexRequest, type ProducedPathPage, type ProducedPathRecord } from './conversation-history-client';
 
 import {
   appConversationOwner, appConversationRoot,
   userChatsDir, userLocalConfigDir, projectChatsDir, projectChatIndexFile, userProjectsDir,
   WS_ROOT, userCloudRoot, projectMetaFile,
-  localCliDirectoryFile,
+  localCliDirectoryFile, userLocalRoot, userRegionQuestionSourcesDir, userRegionQuestionInputsDir, conversationThinkingFile,
 } from '../paths';
 import {
   conversationLayout,
@@ -55,6 +55,7 @@ import {
 } from '../storage';
 import { indexedJsonlStamp } from '../util/indexed-jsonl';
 import { removeCodingDirectory } from './local_agents/project-directory';
+import { prepareConversationWorkspaceMove, purgeConversationWorkspaceBinding } from './user_workspace';
 import { createLogger } from '../logger';
 import { resolveCloudRelPath } from '../util/cloud-path';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
@@ -73,6 +74,7 @@ import { limitNameDisplayText } from '../util/name-limit';
 import { versionChatMediaLocalUrlsInText } from '../util/chat-media-url';
 import { isPathAllowed } from '../util/path-sandbox';
 import { mapFileSnapshots } from '../util/file-snapshot';
+import { nextRecordRevision } from './record_revision';
 import {
   persistedCodexOutputCitationPaths,
   resolveCodexOutputCitationPaths,
@@ -277,18 +279,18 @@ async function _messageDisplayContext(
 ): Promise<MessageDisplayContext> {
   const layout = conversationLayout(userId, cid, projectIdHint);
   const memoKey = `${userId}\u0000${cid}\u0000${layout.projectId || ''}`;
-  let workspaceRoot: string | undefined;
+  let workspaceLocation: { root: string; directoryName?: string } | undefined;
   try {
     const userWorkspace = await import('./user_workspace');
-    workspaceRoot = userWorkspace.getWorkspacePath(userId, layout.projectId || undefined);
+    workspaceLocation = userWorkspace.getWorkspaceLocation(userId, layout.projectId || undefined, cid, true);
   } catch (err) {
     log.warn(`resolve workspace for legacy Codex output cid=${maskId(cid)}: ${(err as Error).message}`);
   }
   const stamp = JSON.stringify([layout.stateFile, _fileStamp(layout.stateFile),
-    _fileStamp(localCliDirectoryFile(userId, cid)), workspaceRoot]);
+    _fileStamp(localCliDirectoryFile(userId, cid)), workspaceLocation]);
   const remembered = _messageDisplayContextMemo.get(memoKey);
   if (remembered && remembered.stamp === stamp) return remembered.context;
-  const context = await _computeMessageDisplayContext(userId, cid, layout, workspaceRoot);
+  const context = await _computeMessageDisplayContext(userId, cid, layout, workspaceLocation);
   if (_messageDisplayContextMemo.size >= MESSAGE_DISPLAY_CONTEXT_MEMO_MAX) {
     const oldest = _messageDisplayContextMemo.keys().next().value;
     if (oldest !== undefined) _messageDisplayContextMemo.delete(oldest);
@@ -301,8 +303,9 @@ async function _computeMessageDisplayContext(
   userId: string,
   cid: string,
   layout: ReturnType<typeof conversationLayout>,
-  workspaceRoot: string | undefined,
+  workspaceLocation: { root: string; directoryName?: string } | undefined,
 ): Promise<MessageDisplayContext> {
+  const workspaceRoot = workspaceLocation?.root;
   const state = await readState(userId, cid, layout.projectId);
   const allowedCitationRoots = [
     state.coding_project_dir,
@@ -316,7 +319,7 @@ async function _computeMessageDisplayContext(
   const { resolveConversationWorkspaceChild } = await import('./group_chat/conv_workspace');
   const taskMediaBaseDir = appRoot
     ? path.join(appRoot, 'workspace')
-    : workspaceRoot ? resolveConversationWorkspaceChild(workspaceRoot, state.workspace_dir) : '';
+    : workspaceRoot ? resolveConversationWorkspaceChild(workspaceRoot, workspaceLocation?.directoryName ?? state.workspace_dir) : '';
   const codingDir = state.coding_project_dir && path.isAbsolute(state.coding_project_dir)
     ? state.coding_project_dir
     : '';
@@ -643,15 +646,23 @@ function _mergeConversationRecord(indexRow: Conversation | undefined, metaRow: C
 async function _readConversationIndexRoot(
   userId: string,
   projectId?: string | null,
+  strict = false,
 ): Promise<Conversation[]> {
   const indexFile = conversationIndexFile(userId, projectId);
-  const data: any = await readJson(indexFile);
+  const data = await readJson<{ items?: unknown[] } | unknown[]>(indexFile, { strict });
   const rawItems = Array.isArray(data)
-    ? data : (data && Array.isArray(data.items) ? data.items : []);
+    ? data : (data && Array.isArray(data.items) ? data.items : null);
+  if (!rawItems) {
+    if (strict) throw new Error('Invalid conversation index');
+    return [];
+  }
   const rows: Conversation[] = [];
   for (const raw of rawItems) {
     const row = _normaliseConversation(raw);
-    if (!row) continue;
+    if (!row) {
+      if (strict) throw new Error('Invalid conversation index row');
+      continue;
+    }
     if (projectId && !row.project_id) row.project_id = projectId;
     rows.push(row);
   }
@@ -1610,6 +1621,7 @@ async function _enrichConversationPage(
     () => false,
     undefined,
     () => Promise.resolve(pageRows),
+    false,
   );
   const next = start + pageRows.length;
   return {
@@ -2181,6 +2193,57 @@ export async function getConversationMetadata(
   return found ? _cloneConversationList([found])[0] : null;
 }
 
+/** A task may replace its conversation binding only after a successful scoped
+ * lookup. A missing index alone cannot establish that a persisted binding was removed. */
+export async function getBoundTaskConversation(
+  userId: string,
+  cid: string,
+  projectId: string | null,
+): Promise<Conversation | null> {
+  if (!safeId(cid) || (projectId && !safeId(projectId))) throw new Error('Invalid automation conversation scope');
+  assertConversationRelocationReady(userId, cid);
+  const readRoot = async (root: string | null) => {
+    try {
+      return await _readConversationIndexRoot(userId, root, true);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+  const scopedRows = await readRoot(projectId);
+  let matches = scopedRows?.filter(row => row.conversation_id === cid) ?? [];
+  if (!matches.length && projectId) {
+    // Older project conversations could still be indexed in the global root.
+    matches = (await readRoot(null))?.filter(row => row.conversation_id === cid) ?? [];
+  }
+  if (matches.length) {
+    const [found] = await _mergeConversationIndexRows(userId, matches, false);
+    return !isDeletedConversation(found) && (found.project_id || null) === projectId ? found : null;
+  }
+  if (!scopedRows) {
+    // A task can move to an empty project while retaining its old binding.
+    // Require a positive match in another root when its new index is absent.
+    for (const otherProjectId of listProjectIds(userId, true)) {
+      if (otherProjectId === projectId) continue;
+      const otherRows = await readRoot(otherProjectId);
+      if (otherRows?.some(row => row.conversation_id === cid && row.project_id === otherProjectId)) return null;
+    }
+    throw new Error('Automation conversation index unavailable');
+  }
+  // An interrupted sync can leave recovery metadata without an index row.
+  // In that state a second conversation would fork the user's history.
+  try {
+    await fsp.stat(_conversationMetaFileForRoot(userId, cid, projectId || ''));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  throw new Error('Automation conversation missing from index');
+}
+
+// Preserve the automation caller and its established error contract.
+export const getBoundAutomationConversation = getBoundTaskConversation;
+
 export interface CreateConversationOptions {
   /** Validated by the owning task entry boundary; persisted without private values. */
   assistance?: ConversationAssistance;
@@ -2202,7 +2265,7 @@ export interface CreateConversationOptions {
   originAutoTaskId?: string;
 }
 
-function normaliseConversationTitle(raw: unknown): string {
+export function normaliseConversationTitle(raw: unknown): string {
   let title = typeof raw === 'string' ? raw.trim() : '';
   title = limitNameDisplayText(title, CONVERSATION_TITLE_MAX_UNITS);
   return title || t('chat.default_title');
@@ -2234,6 +2297,13 @@ export async function createConversation(userId: string, {
       // Externally supplied ids must retain global collision semantics. This
       // rare path may inspect all compact roots; generated ids below do not.
       const existing = await store.findTarget(explicitCid);
+      if (existing && originAutoTaskId && (
+        isDeletedConversation(existing.conversation)
+        || existing.conversation.origin_auto_task_id !== originAutoTaskId
+        || (existing.conversation.project_id || '') !== projectId
+      )) {
+        throw new Error('automation conversation unavailable');
+      }
       if (existing && !isDeletedConversation(existing.conversation)) {
         return { conversation: existing.conversation, action: 'existing' as const };
       }
@@ -2293,12 +2363,13 @@ export async function createConversation(userId: string, {
   });
 
   const conv = outcome.conversation;
-  if (outcome.action === 'existing') return conv;
+  if (outcome.action === 'existing' && !originAutoTaskId) return conv;
 
   // Touch jsonl so subsequent reads don't 404.
   const msgFile = conversationMessageFile(userId, conv.conversation_id, conv.project_id ?? null);
   await fsp.mkdir(path.dirname(msgFile), { recursive: true });
   await fsp.writeFile(msgFile, '', { flag: 'a' });
+  if (outcome.action === 'existing') return conv;
   if (outcome.action === 'revived') {
     log.info(`revived user=${userId} cid=${conv.conversation_id} kind=${kind} agent=${agentId || '-'} skill=${skillId || '-'} project=${projectId || outcome.previousProjectId || '-'}`);
   } else {
@@ -2357,22 +2428,17 @@ export async function setConversationPinned(
   return _withConversationIndexStore(userId, async (store) => {
     const target = await store.findTarget(cid, projectIdHint);
     if (!target || isDeletedConversation(target.conversation)) return null;
-    const next = { ...target.conversation };
-    const pinStateUpdatedAt = nowIso();
-    let changed = false;
-    if (pinned && !next.pinned_at) {
-      next.pinned_at = pinStateUpdatedAt;
-      next.pin_state_updated_at = pinStateUpdatedAt;
-      changed = true;
-    } else if (!pinned && next.pinned_at) {
-      delete next.pinned_at;
-      next.pin_state_updated_at = pinStateUpdatedAt;
-      changed = true;
-    }
-    if (changed) {
-      _stampConversationSync(userId, next);
-      await store.persistTarget(target, next);
-    }
+    const current = target.conversation;
+    if (pinned === !!current.pinned_at) return current;
+
+    const next = {
+      ...current,
+      pin_state_updated_at: nextRecordRevision(current.pin_state_updated_at || current.pinned_at),
+    };
+    if (pinned) next.pinned_at = nowIso();
+    else delete next.pinned_at;
+    _stampConversationSync(userId, next);
+    await store.persistTarget(target, next);
     return next;
   });
 }
@@ -2414,6 +2480,7 @@ export async function moveConversationToProject(
       if (state.status === 'running' || state.in_flight.length > 0 || !bus.isQuiescent(userId, cid)) {
         return { ok: false, error: 'has_running_conv' };
       }
+      prepareConversationWorkspaceMove(userId, cid, undefined, state.workspace_dir);
     } catch { return { ok: false, error: 'move_failed' }; }
 
     // Caches keyed by the old absolute message path have to be dropped with
@@ -2490,6 +2557,7 @@ export async function moveConversationOutOfProject(
       if (state.status === 'running' || state.in_flight.length > 0 || !bus.isQuiescent(userId, cid)) {
         return { ok: false, error: 'has_running_conv' };
       }
+      prepareConversationWorkspaceMove(userId, cid, projectId, state.workspace_dir);
     } catch { return { ok: false, error: 'move_failed' }; }
 
     const oldMessageFile = conversationMessageFile(userId, cid, projectId);
@@ -2557,7 +2625,14 @@ async function _purgeDeletedConversationFiles(userId: string, cid: string, owner
   try {
     const bus = require('./group_chat/bus') as typeof import('./group_chat/bus');
     await bus.dropConv(userId, cid);
-    await purgeGroupDir(userId, cid);
+    const snapshots = require('./group_chat/region-question-snapshots') as typeof import('./group_chat/region-question-snapshots');
+    await snapshots.withSnapshotLifetime(userId, cid, async () => {
+      await purgeGroupDir(userId, cid);
+      for (const cache of [userRegionQuestionSourcesDir(userId, cid), userRegionQuestionInputsDir(userId, cid)]) {
+        if (!isPathAllowed(cache, [userLocalRoot(userId)])) throw new Error('Document cache cleanup unavailable');
+        await fsp.rm(cache, { recursive: true, force: true, maxRetries: 3, retryDelay: 60 });
+      }
+    });
   }
   catch (err) { log.warn(`group_chat dropConv failed user=${userId} cid=${cid}: ${(err as Error).message}`); }
 
@@ -2625,11 +2700,13 @@ async function _purgeDeletedConversationFiles(userId: string, cid: string, owner
   // inventory strictly before claiming durable deletion, including old copies.
   try {
     for (const rel of physicalRoots) await fsp.rm(resolveCloudRelPath(userCloudRoot(userId), rel), { recursive: true, force: true });
+    await fsp.rm(conversationThinkingFile(userId, cid), { force: true });
   } catch (error) {
     log.warn('conversation physical deletion incomplete', { ...logErrorSummary(error) });
     throw new Error('delete_failed');
   }
   removeCodingDirectory(userId, cid);
+  purgeConversationWorkspaceBinding(userId, cid);
   log.info(`deleted user=${userId} cid=${cid}`);
 }
 
@@ -2687,6 +2764,66 @@ export async function getMessages(userId: string, cid: string, limit = 200): Pro
 const _producedReads = new Map<string, Promise<ProducedPathRecord[]>>();
 let _recentProducedRead: { key: string; references: ProducedPathRecord[] } | undefined;
 
+type ProducedPages = {
+  key: string;
+  pages: Map<number | null, ProducedPathPage>;
+  pending: Map<number | null, Promise<ProducedPathPage>>;
+  chars: number;
+};
+let _recentProducedPages: ProducedPages | undefined;
+
+function _readProducedPage(userId: string, sourceFile: string, cache: ProducedPages, before: number | null, deadline: number): Promise<ProducedPathPage> {
+  const page = cache.pages.get(before);
+  if (page) return Promise.resolve(page);
+  const pending = cache.pending.get(before);
+  if (pending) return pending;
+  const request = historyRequest<ProducedPathPage>({ kind: 'produced-paths-page', userId, sourceFile, limit: 500, before }, deadline)
+    .then(result => {
+      let chars = 0;
+      for (const { stored, cited } of result.records) {
+        for (const item of stored) chars += item.length;
+        for (const item of cited) chars += item.length;
+      }
+      if (cache.pages.size < 32 && cache.chars + chars <= 64 * 1024) {
+        cache.pages.set(before, result);
+        cache.chars += chars;
+      }
+      return result;
+    }).finally(() => cache.pending.delete(before));
+  cache.pending.set(before, request);
+  return request;
+}
+
+function _displayProducedPaths(record: ProducedPathRecord, context: MessageDisplayContext): string[] {
+  const cited = resolveCodexOutputCitationPaths(record.cited, context.citationWorkingDir);
+  return _resolveProducedPaths({ stored: record.stored, cited }, context.allowedCitationRoots).display;
+}
+
+/** Page by byte cursor and resolve current scopes on each listing. A page with
+ * no file references still advances through older messages. */
+export async function* iterateConversationProducedPaths(userId: string, cid: string): AsyncGenerator<string[]> {
+  const deadline = performance.now() + HISTORY_REQUEST_MS;
+  const sourceFile = conversationMessageReadFile(userId, cid);
+  const stamp = await indexedJsonlStamp(sourceFile);
+  if (!stamp) return;
+  const key = JSON.stringify([userId, sourceFile, stamp]);
+  const cache = _recentProducedPages?.key === key ? _recentProducedPages
+    : { key, pages: new Map(), pending: new Map(), chars: 0 };
+  _recentProducedPages = cache;
+  let context: MessageDisplayContext | undefined;
+  let before: number | null = null;
+  do {
+    if (performance.now() >= deadline) throw new Error('Conversation file listing deadline exceeded');
+    const page = await _readProducedPage(userId, sourceFile, cache, before, deadline);
+    if (await indexedJsonlStamp(sourceFile) !== stamp) throw new Error('Conversation changed during file listing');
+    if (page.records.length) {
+      const displayContext = context ??= await _messageDisplayContext(userId, cid);
+      yield page.records.slice().reverse().flatMap(record => _displayProducedPaths(record, displayContext));
+    }
+    before = page.nextCursor;
+  } while (before !== null);
+}
+
 /** The worker projects each visible row to file references before retaining it.
  * Keep authorization checks here so every caller checks current roots/files. */
 export async function listProducedPaths(userId: string, cid: string, limit = 200): Promise<string[]> {
@@ -2717,12 +2854,7 @@ export async function listProducedPaths(userId: string, cid: string, limit = 200
   }
   if (!references.length) return [];
   const context = await _messageDisplayContext(userId, cid);
-  const out: string[] = [];
-  for (const { stored, cited } of references) {
-    const resolved = resolveCodexOutputCitationPaths(cited, context.citationWorkingDir);
-    out.push(..._resolveProducedPaths({ stored, cited: resolved }, context.allowedCitationRoots).display);
-  }
-  return out;
+  return references.flatMap(record => _displayProducedPaths(record, context));
 }
 
 /** Resolve process disclosure through the same account/project layout as history. */
@@ -2894,13 +3026,16 @@ export async function purgeConversationTurnIndex(userId: string, cid: string): P
  *  / search index) runs per cid; one cid's failure doesn't abort the rest.
  *  Returns the number actually removed. Used by Settings → "Clear all
  *  conversations". */
-export async function deleteAllConversations(userId: string): Promise<number> {
+export async function deleteAllConversations(
+  userId: string,
+  beforeDelete?: (current: Conversation) => Promise<boolean>,
+): Promise<number> {
   const items = await listConversations(userId);
   if (!items.length) return 0;
   let deleted = 0;
   for (const c of items) {
     try {
-      if (await deleteConversation(userId, c.conversation_id, c.project_id || null)) deleted++;
+      if (await deleteConversation(userId, c.conversation_id, c.project_id || null, beforeDelete)) deleted++;
     } catch (err) {
       log.warn(`bulk-delete failed user=${userId} cid=${c.conversation_id}: ${(err as Error).message}`);
     }
@@ -3215,12 +3350,14 @@ export async function sweepStaleProcessing(activeUserId?: string): Promise<{ swe
       // could leave their ids in the roster; retain their public owner instead.
       // A wholly legacy/missing roster still keeps the original actor fallback.
       const senders = publicActors.size ? interruptedActors.filter(actor => publicActors.has(actor)) : interruptedActors;
-      const ts = new Date().toISOString();
+      const ts_ms = Date.now();
+      const ts = new Date(ts_ms).toISOString();
       const layout = conversationLayout(uid, cid);
       for (const senderId of senders) {
         const interruptedMessage: GroupMessage = {
           id: genId12(),
           ts,
+          ts_ms,
           from: senderId,
           to: ['user'],
           system_kind: 'reply_interrupted',

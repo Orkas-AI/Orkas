@@ -16,7 +16,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-describe('OrkasOpen star reporting', () => {
+describe('Orkas star reporting', () => {
   it('uses the host UID and standard client headers without forwarding renderer data', async () => {
     vi.stubEnv('ORKAS_APP_VERSION', '2026.11.27');
     await recordOpenSourceSupport({ surface: 'home', action: 'show', run_id: 'fixture', uid: 'renderer-supplied' }, '12345678');

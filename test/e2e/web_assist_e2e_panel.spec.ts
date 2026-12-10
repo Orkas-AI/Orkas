@@ -1,8 +1,10 @@
 import { createServer } from 'node:http';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { expect, OrkasTestApp, test } from './fixtures/orkas';
+import { settleTaskBrowserPages } from './fixtures/web-assist-settle';
+import { elementsOf } from './fixtures/observed-elements';
 
 test('resource cache survives restart while website data stays in its original profile', async ({}, testInfo) => {
   test.setTimeout(120_000);
@@ -635,7 +637,11 @@ test('task browser opens ordinary pages as tabs while preserving web navigation 
         .find(view => view instanceof WebContentsView && view.webContents.getTitle() === 'Draft');
       return draft?.getVisible();
     })).toBe(true);
-    await expect(orkas.page!.locator('.web-assist-external-btn')).toBeDisabled();
+    // 2026-11-28 redesign: Open in default browser lives in More; a blank page cannot be opened outside.
+    await orkas.page!.locator('.web-assist-shell [data-act="more"]').click();
+    await expect(orkas.page!.locator('.context-menu-item', { hasText: 'Open in default browser' })).toBeDisabled();
+    await orkas.page!.keyboard.press('Escape');
+    await expect(orkas.page!.locator('.context-menu')).toHaveCount(0);
     const named = await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }, args) => {
       const owner = BrowserWindow.getAllWindows()[0];
       const parent = owner.contentView.children.find(view => view instanceof WebContentsView && view.webContents.getURL() === args.url) as InstanceType<typeof WebContentsView>;
@@ -741,6 +747,7 @@ test('task completion only closes explicitly temporary native tabs and resumes a
     await expect.poll(draft).toBe('A');
     await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.tabs
       .find((tab: any) => tab.tab_id === initial.takeover.active_tab_id)?.retention).toBe('handoff');
+    await settleTaskBrowserPages(orkas);
     await orkas.electronApp!.evaluate((_electron, args) => {
       (process as any).mainModule.require(args.lifecyclePath).finishBrowserTaskRun('account-e2e', args.cid, 'e2e-first');
     }, input);
@@ -764,6 +771,7 @@ test('task completion only closes explicitly temporary native tabs and resumes a
     expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, tab_id: initial.login.state.active_tab_id, display_url: input.url + 'applications' });
     await expect(page.locator('.web-assist-tab')).toHaveCount(5);
     await expect.poll(nativePaths).toEqual(['/applications', '/deliverable', '/explicit-handoff', '/takeover', '/user']);
+    await settleTaskBrowserPages(orkas);
     const closed = await orkas.electronApp!.evaluate((_electron, args) => {
       return (process as any).mainModule.require(args.webPath)
         .closeModelWebAssistTab('account-e2e', args.cid, args.tabId);
@@ -771,6 +779,7 @@ test('task completion only closes explicitly temporary native tabs and resumes a
     expect(closed.ok).toBe(true);
     await expect(page.locator('.web-assist-tab')).toHaveCount(4);
     await expect.poll(nativePaths).toEqual(['/deliverable', '/explicit-handoff', '/takeover', '/user']);
+    await settleTaskBrowserPages(orkas);
     await orkas.invoke('webAssist.close', {});
   } finally {
     server.closeAllConnections();
@@ -810,6 +819,7 @@ test('model last-page closure hides only its task browser while user closure kee
       return String(result.active_tab_id);
     };
     const close = async (cid: string, tabId: string) => {
+      await settleTaskBrowserPages(orkas);
       const result = await orkas.electronApp!.evaluate((_electron, args) => (
         (process as any).mainModule.require(args.webPath).closeModelWebAssistTab('account-e2e', args.cid, args.tabId)
       ), { ...input, cid, tabId });
@@ -834,11 +844,13 @@ test('model last-page closure hides only its task browser while user closure kee
     // Automatic dismissal permits later model work to reveal again in this turn.
     await open(a);
     await expect(details).toBeVisible();
+    await settleTaskBrowserPages(orkas);
     await page.locator('.web-assist-tab-close').click();
     await expect(details).toBeVisible();
     await expect(page.locator('.web-assist-tab')).toHaveCount(1);
     await expect(page.locator('.web-assist-empty')).toBeVisible();
     expect((await orkas.invoke<any>('webAssist.state')).state.tabs[0].created_by).toBe('user');
+    await settleTaskBrowserPages(orkas);
     await orkas.invoke('webAssist.close', {});
     await expect(page.locator('.web-assist-tab')).toHaveCount(0);
     await expect(details).toBeVisible();
@@ -1026,6 +1038,7 @@ test('task browser owns an authorization popup as a tab and preserves its opener
     }, parentUrl);
     expect(nativePopup).toMatchObject({ sharedSession: true, opener: true, visible: true });
 
+    await settleTaskBrowserPages(orkas);
     await orkas.electronApp!.evaluate(async ({ webContents }, id) => {
       await webContents.fromId(id)!.executeJavaScript('document.querySelector("#authorize").click()', true);
     }, nativePopup.id);
@@ -1042,6 +1055,7 @@ test('task browser owns an authorization popup as a tab and preserves its opener
     await expect(orkas.page!.locator('.web-assist-tab')).toHaveCount(2);
     await expect(orkas.page!.locator('.web-assist-tab.is-active')).toContainText('Provider authorization');
     expect(authorizationCookies).toEqual(['provider-session=fixture', 'provider-session=fixture']);
+    await settleTaskBrowserPages(orkas);
     await orkas.invoke('webAssist.close', {});
     await expect.poll(() => orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView }) => (
       BrowserWindow.getAllWindows()[0].contentView.children.filter(child => child instanceof WebContentsView).length
@@ -1167,7 +1181,8 @@ test('background browser work is revealed on return and activity overlays preser
     await button.click();
     await expect(activity).toBeVisible();
     await expect(activity.locator('.web-assist-trail-row')).toHaveCount(1);
-    await expect(activity.locator('.web-assist-trail-url').last()).toHaveText(origin + '/work');
+    // Visits read as the site and path, without the scheme (2026-11-28 redesign).
+    await expect(activity.locator('.web-assist-trail-url').last()).toHaveText(origin.replace(/^https?:\/\//, '') + '/work');
     await expect(activity.locator('.web-assist-download-allow')).toHaveCount(0);
     await expect.poll(async () => (await native()).visible).toBe(false);
     expect(await page.locator('.web-assist-native-host').boundingBox()).toEqual(hostBox);
@@ -1209,7 +1224,7 @@ test('background browser work is revealed on return and activity overlays preser
       modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts') });
     expect(navigated.ok).toBe(true);
     await expect(activity).toBeVisible();
-    await expect(activity.locator('.web-assist-trail-url').first()).toHaveText(origin + '/updated');
+    await expect(activity.locator('.web-assist-trail-url').first()).toHaveText(origin.replace(/^https?:\/\//, '') + '/updated');
     await expect(activity.locator('.web-assist-trail-row')).toHaveCount(3);
     const preview = await orkas.openPreview(() => saved.locator('[data-download-action="view"]').click());
     await expect(preview.locator('.delimited-preview td').filter({ hasText: /^fixture$/ })).toHaveCount(1);
@@ -1308,11 +1323,13 @@ test('a background task clicks its hidden page natively and is refused before in
         setTimeout(() => resolve({ rendering: false, state }), 500);
       })`)
     ), nativeId);
-    const observe = () => orkas.electronApp!.evaluate(async (_electron, args) => {
-      const web = (process as any).mainModule.require(args.modulePath);
-      const observed = await web.observeModelWebAssist('account-e2e', args.cid, args.tabId);
-      return { pageId: observed.page_id as string, ref: observed.elements.find((element: { label: string }) => element.label === 'Continue')?.ref as string };
-    }, tab);
+    const observe = async () => {
+      const observed = await orkas.electronApp!.evaluate(async (_electron, args) => {
+        const web = (process as any).mainModule.require(args.modulePath);
+        return web.observeModelWebAssist('account-e2e', args.cid, args.tabId);
+      }, tab);
+      return { pageId: observed.page_id as string, ref: elementsOf(observed).find(element => element.label === 'Continue')?.ref as string };
+    };
     // The model's own path: the host dispatches Chromium input, not DOM click().
     const act = (target: { pageId: string; ref: string }) => orkas.electronApp!.evaluate(async (_electron, args) => {
       const web = (process as any).mainModule.require(args.modulePath);
@@ -1394,6 +1411,9 @@ test('full-screen task browser keeps keyboard focus out of covered controls and 
   await expect(dialog).toHaveCount(0);
   await expect(details).toHaveClass(/is-web-assist-expanded/);
 
+  // A blank tab shows no page actions (2026-11-28 redesign), so the loop above
+  // can end in the address field, whose Escape only reverts the typed address.
+  await details.locator('.web-assist-add-tab').focus();
   await page.keyboard.press('Escape');
   await expect(details).not.toHaveClass(/is-web-assist-expanded/);
   await page.locator('#chat-send-btn').focus();
@@ -1405,7 +1425,7 @@ test('full-screen task browser keeps keyboard focus out of covered controls and 
   await expect(page.locator('#sidebar-search-btn')).toBeFocused();
 });
 
-test('browser button hints stay clear of the native page and follow keyboard focus', async ({ orkas }, testInfo) => {
+test('browser button hints explain the visible actions without covering the native page', async ({ orkas }, testInfo) => {
   const server = createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html');
     res.end('<title>Browser hints fixture</title><h1>Browser hints fixture</h1>');
@@ -1426,45 +1446,65 @@ test('browser button hints stay clear of the native page and follow keyboard foc
     const shell = page.locator('.web-assist-shell');
     const hint = shell.locator('.web-assist-button-tooltip');
     const action = (name: string) => shell.locator(`[data-act="${name}"]`);
+    const nativeBounds = () => orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView }) => {
+      const children = BrowserWindow.getAllWindows()[0].contentView.children;
+      return children.find(view => view instanceof WebContentsView && view.getVisible())?.getBounds();
+    });
+    const hoverAndRead = async (name: string, copy: string) => {
+      await action(name).hover();
+      await expect(hint).toBeVisible({ timeout: 2000 });
+      await expect(hint).toHaveText(copy);
+    };
+
+    await expect(shell.locator('.web-assist-tab-close')).toHaveCount(1);
+    await hoverAndRead('add', 'New tab');
+    await hoverAndRead('back', 'Back');
     const address = shell.locator('.web-assist-address-input');
-    const nativeBounds = () => orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView }) =>
-      BrowserWindow.getAllWindows()[0].contentView.children
-        .find(view => view instanceof WebContentsView && view.getVisible())?.getBounds(),
-    );
-    await expect(shell).toBeVisible();
+    await address.hover();
+    await expect(hint).toBeHidden();
     await address.fill(`http://127.0.0.1:${(server.address() as { port: number }).port}/`);
     await address.press('Enter');
     await expect(shell.locator('.web-assist-tab-title')).toHaveText('Browser hints fixture');
     await expect.poll(nativeBounds).toBeTruthy();
 
     for (const [name, copy] of [
-      ['add', 'New tab'], ['activity', 'Activity'], ['reload', 'Reload'], ['permissions', 'Reset site permissions'],
+      ['activity', 'Activity'], ['expand', 'Full screen'], ['forward', 'Forward'], ['reload', 'Reload'],
+      ['annotate', 'Annotate'], ['add-to-chat', 'Add to chat'], ['page-size', 'Page size'], ['more', 'More'],
     ]) {
-      await action(name).hover();
-      await expect(hint).toHaveText(copy, { timeout: 2000 });
-      await expect(hint).toBeVisible();
+      await hoverAndRead(name, copy);
       const bounds = await nativeBounds();
       expect(bounds).toBeTruthy();
       const box = (await hint.boundingBox())!;
       expect(box.y + box.height).toBeLessThanOrEqual(bounds!.y);
     }
-    await page.screenshot({ path: testInfo.outputPath('browser-button-hint-en.png') });
+    await page.screenshot({ path: testInfo.outputPath('browser-hint-wide-en.png') });
+    await shell.locator('.web-assist-tab-close').hover();
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText('Close tab');
+    await action('expand').click();
     await address.hover();
-    await expect(hint).toBeHidden();
+    await hoverAndRead('expand', 'Exit full screen');
+    await action('expand').click();
 
     await page.setViewportSize({ width: 880, height: 720 });
+    await expect(shell).toHaveClass(/is-compact/);
+    await hoverAndRead('more', 'More');
     await page.evaluate(() => (window as any).setLang('zh'));
-    await address.focus();
-    await page.keyboard.press('Shift+Tab');
-    await expect(action('reload')).toBeFocused();
     await expect(hint).toBeVisible();
-    await expect(hint).toHaveText('刷新');
-    const box = (await hint.boundingBox())!;
+    await expect(hint).toHaveText('更多');
+    const tip = (await hint.boundingBox())!;
     const panel = (await shell.boundingBox())!;
-    expect(box.x).toBeGreaterThanOrEqual(panel.x);
-    expect(box.x + box.width).toBeLessThanOrEqual(panel.x + panel.width);
-    await page.screenshot({ path: testInfo.outputPath('browser-button-hint-zh.png') });
-    await page.keyboard.press('Escape');
+    expect(tip.x).toBeGreaterThanOrEqual(panel.x);
+    expect(tip.x + tip.width).toBeLessThanOrEqual(panel.x + panel.width);
+    await page.screenshot({ path: testInfo.outputPath('browser-hint-narrow-zh.png') });
+
+    await address.hover();
+    await address.focus();
+    await page.keyboard.press('Tab');
+    await expect(action('more')).toBeFocused();
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText('更多');
+    await page.keyboard.press('Shift+Tab');
     await expect(hint).toBeHidden();
   } finally {
     await orkas.invoke('webAssist.close', {});
@@ -1538,7 +1578,8 @@ test('task-details browser supports tabs, address navigation, resizing, and view
       const status = el.querySelector('.web-assist-status')!.getBoundingClientRect();
       const button = el.querySelector('.web-assist-activity-btn')!.getBoundingClientRect();
       const add = el.querySelector('.web-assist-add-tab')!.getBoundingClientRect();
-      return { centerOffset: status.x + status.width / 2 - (box.x + box.width / 2),
+      const strip = el.querySelector('.web-assist-info')!.getBoundingClientRect();
+      return { statusInset: status.x - box.x, statusRight: box.right - status.right, stripHeight: strip.height,
         gap: button.x - add.right, sameRow: Math.abs(button.y - add.y),
         buttonInset: box.right - button.right };
     });
@@ -1546,7 +1587,12 @@ test('task-details browser supports tabs, address navigation, resizing, and view
     const geometryEpsilon = 0.0001;
     for (const width of [1500, 400]) {
       await page.setViewportSize({ width, height: 900 });
-      await expect.poll(async () => Math.abs((await statusLayout()).centerOffset)).toBeLessThan(1);
+      // 2026-11-28 redesign: the status reads left-aligned after its 14px icon,
+      // in a strip of fixed height, at every panel width.
+      await expect.poll(async () => (await statusLayout()).statusInset).toBeGreaterThanOrEqual(12);
+      expect((await statusLayout()).statusInset).toBeLessThanOrEqual(40);
+      expect((await statusLayout()).statusRight + geometryEpsilon).toBeGreaterThanOrEqual(8);
+      expect((await statusLayout()).stripHeight).toBe(30);
       expect((await statusLayout()).gap + geometryEpsilon).toBeGreaterThanOrEqual(4);
       expect((await statusLayout()).sameRow).toBeLessThan(2);
       expect((await statusLayout()).buttonInset + geometryEpsilon).toBeGreaterThanOrEqual(7);
@@ -1607,7 +1653,7 @@ test('task-details browser supports tabs, address navigation, resizing, and view
     await expect.poll(async () => (await native())?.visible).toBe(false);
     await page.locator('#conversation-info-toggle').click();
     await details.locator('[data-info-tab="attachments"]').click();
-    const field = hiddenObservation.elements.find((element: { label: string }) => element.label === 'Application name');
+    const field = elementsOf(hiddenObservation).find((element: { label: string }) => element.label === 'Application name');
     const hiddenAction = await orkas.electronApp!.evaluate(async (_electron, input) => {
       const web = (process as any).mainModule.require(input.modulePath);
       return web.actOnModelWebAssist('account-e2e', input.cid, {
@@ -1698,7 +1744,17 @@ test('task-details browser supports tabs, address navigation, resizing, and view
     const handle = page.locator('#conversation-info-resize');
     await expect(handle).toHaveAttribute('aria-valuemin', '400');
     expect(Number(await handle.getAttribute('aria-valuemax'))).toBeGreaterThan(400);
+    // The Browser tab opens at half the chat area (2026-11-27). Drag it to the
+    // 400px minimum this resize journey starts from.
+    const area = await page.evaluate(() => document.getElementById('conversation-info-panel')!.parentElement!.getBoundingClientRect().width);
+    await expect.poll(async () => Math.abs((await details.boundingBox())!.width - area / 2)).toBeLessThanOrEqual(1);
+    const startGrip = (await handle.boundingBox())!;
+    await page.mouse.move(startGrip.x + startGrip.width / 2, startGrip.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(startGrip.x + 600, startGrip.y + 100);
+    await page.mouse.up();
     await expect.poll(async () => (await details.boundingBox())!.width).toBe(400);
+    await expect.poll(async () => Math.abs((await native())!.bounds.width - (await browser.boundingBox())!.width)).toBeLessThanOrEqual(1);
     const nativeWidth = (await native())!.bounds.width;
     const grip = (await handle.boundingBox())!;
     const pageBeforeResize = (await native())!.id;
@@ -1801,10 +1857,10 @@ test('task-details browser supports tabs, address navigation, resizing, and view
       modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts'),
     });
     expect(modelObservation).toMatchObject({ ok: true, untrusted_content: true });
-    const inputRef = (modelObservation.elements as Array<{ ref: string; label: string }>)
+    const inputRef = (elementsOf(modelObservation) as Array<{ ref: string; label: string }>)
       .find(element => element.label === 'Application name')?.ref;
     expect(inputRef).toBeTruthy();
-    const purchase = (modelObservation.elements as Array<{
+    const purchase = (elementsOf(modelObservation) as Array<{
       ref: string;
       label: string;
     }>).find(element => element.label === 'Purchase now');
@@ -1845,7 +1901,7 @@ test('task-details browser supports tabs, address navigation, resizing, and view
       tabId: activeState.state.active_tab_id,
       modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts'),
     });
-    const repeatPurchase = (approvedObservation.elements as Array<{ ref: string; label: string }>)
+    const repeatPurchase = (elementsOf(approvedObservation) as Array<{ ref: string; label: string }>)
       .find(element => element.label === 'Purchase now');
     expect(repeatPurchase).toBeTruthy();
     const clickPurchase = () => orkas.electronApp!.evaluate(async (_electron, input) => {
@@ -1909,8 +1965,11 @@ test('task-details browser supports tabs, address navigation, resizing, and view
     await page.evaluate(() => (window as any).ConversationInfo.openAndSetTab('files'));
     await page.setViewportSize({ width: 1800, height: 900 });
     expect(Number(await handle.getAttribute('aria-valuemax'))).toBeGreaterThan(540);
+    // Files keeps the shared width: the Browser drags above saved the Browser
+    // tab's own width, so Files starts from its 30% default (540 at 1800).
+    await expect.poll(async () => (await details.boundingBox())!.width).toBe(540);
     await handle.press('ArrowLeft');
-    await expect.poll(async () => (await details.boundingBox())!.width).toBe(424);
+    await expect.poll(async () => (await details.boundingBox())!.width).toBe(564);
     const wideGrip = (await handle.boundingBox())!;
     await page.mouse.move(wideGrip.x + wideGrip.width / 2, wideGrip.y + 100);
     await page.mouse.down();
@@ -1937,4 +1996,512 @@ test('task-details browser supports tabs, address navigation, resizing, and view
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+// 2026-11-27: the browser was unreadable at the shared 30% panel width, and
+// sizes could not be checked. Page size reuses temporary zoom, so the real
+// renderer must report the exact CSS layout it was given.
+test('opens the browser at half the chat area and lays pages out at the size the user picks', async ({ orkas }, testInfo) => {
+  const server = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<title>Sizing</title><style>body{margin:0;font:16px sans-serif}@media (max-width:600px){h1{color:#16a34a}}</style><h1>Pricing</h1><p>Plans and features</p>');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/pricing`;
+    const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Page size' });
+    const cid = created.conversation.conversation_id;
+    await page.evaluate(async id => {
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', id);
+    }, cid);
+    const input = { cid, url, modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts') };
+    const opened = await orkas.electronApp!.evaluate(async ({ BrowserWindow }, args) => {
+      const web = (process as any).mainModule.require(args.modulePath);
+      web.bindWebAssistConversation('account-e2e', args.cid, BrowserWindow.getAllWindows()[0].webContents);
+      return web.openModelWebAssist('account-e2e', args.cid, { url: args.url });
+    }, input);
+    expect(opened.ok).toBe(true);
+    await page.evaluate(() => (window as any).ConversationInfo.openAndSetTab('browser'));
+    const shell = page.locator('.web-assist-shell');
+    await expect(shell).toBeVisible();
+    const widths = await page.evaluate(() => {
+      const panel = document.getElementById('conversation-info-panel')!;
+      return { panel: panel.getBoundingClientRect().width, area: panel.parentElement!.getBoundingClientRect().width };
+    });
+    expect(Math.abs(widths.panel - widths.area / 2)).toBeLessThanOrEqual(1);
+    const layout = () => orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
+      return view.webContents.executeJavaScript('[innerWidth, innerHeight]') as Promise<[number, number]>;
+    });
+    await expect.poll(async () => (await layout())[0]).toBe(1280);
+    await page.screenshot({ path: testInfo.outputPath('page-size-auto.png') });
+
+    await page.locator('.web-assist-shell [data-act="page-size"]').click();
+    await page.locator('.context-menu-item', { hasText: '390 × 844' }).click();
+    await expect.poll(layout).toEqual([390, 844]);
+    await expect(shell.locator('.web-assist-page-size')).toHaveText(/^390 × 844 · \d+%$/);
+    const observed = await orkas.electronApp!.evaluate(async (_electron, args) =>
+      (process as any).mainModule.require(args.modulePath).observeModelWebAssist('account-e2e', args.cid, args.tabId), { ...input, tabId: opened.active_tab_id });
+    expect(observed).toMatchObject({ ok: true, viewport: [390, 844] });
+    await page.screenshot({ path: testInfo.outputPath('page-size-phone.png') });
+
+    await shell.locator('.web-assist-address-input').focus();
+    await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+0`);
+    await expect.poll(async () => (await layout())[0]).toBe(1280);
+    await expect(shell.locator('.web-assist-page-size')).toHaveText('');
+  } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-27: a caller checking its own web app could not see the page's
+// failures. Probe the real Chromium signals, including uncaught exceptions.
+test('reports the page\'s own console errors and failed requests to observe', async ({ orkas }) => {
+  const server = createServer((req, res) => {
+    if (req.url === '/app') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`<title>Broken app</title><h1>Orders</h1><script>
+        console.error('Order list failed to render');
+        fetch('/api/orders').catch(() => {});
+        const pixel = new Image(); pixel.src = 'http://localhost:' + location.port + '/third-party.gif';
+      </script>`);
+      return;
+    }
+    res.statusCode = 404;
+    res.end('missing');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (server.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${port}/app`;
+    const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Page errors' });
+    const cid = created.conversation.conversation_id;
+    await orkas.page!.evaluate(async id => {
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', id);
+    }, cid);
+    const input = { cid, url, modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts') };
+    const diagnostics = orkas.rendererDiagnosticCheckpoint();
+    const opened = await orkas.electronApp!.evaluate(async ({ BrowserWindow }, args) => {
+      const web = (process as any).mainModule.require(args.modulePath);
+      web.bindWebAssistConversation('account-e2e', args.cid, BrowserWindow.getAllWindows()[0].webContents);
+      return web.openModelWebAssist('account-e2e', args.cid, { url: args.url });
+    }, input);
+    expect(opened.ok).toBe(true);
+    const observe = () => orkas.electronApp!.evaluate(async (_electron, args) =>
+      (process as any).mainModule.require(args.modulePath).observeModelWebAssist('account-e2e', args.cid, args.tabId), { ...input, tabId: opened.active_tab_id });
+    const seen: any[] = [];
+    await expect.poll(async () => {
+      const result = await observe();
+      seen.push(...(result.page_errors || []));
+      return seen.length;
+    }, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+    expect(seen).toEqual([
+      expect.objectContaining({ type: 'request', status: 404, method: 'GET', url: `http://127.0.0.1:${port}/api/orders`, resource: 'xhr' }),
+      expect.objectContaining({ type: 'console', message: 'Order list failed to render', source: `http://127.0.0.1:${port}/app:2` }),
+    ]);
+    // A different site's failure is not this page's error. (A 2026-11-27 run
+    // also showed an uncaught exception arriving as "Uncaught Error: ...";
+    // the harness only acknowledges single-line console errors, so it is not
+    // repeated here.)
+    expect(JSON.stringify(seen)).not.toContain('third-party.gif');
+    // The page's own console output is this case's fixture.
+    await orkas.acknowledgeRendererFailure({ after: diagnostics, count: 1, detail: 'Order list failed to render' });
+    await orkas.acknowledgeRendererFailure({ after: diagnostics, count: 2,
+      detail: 'Failed to load resource: the server responded with a status of 404 (Not Found)' });
+  } finally {
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-27 (browser proposal D4): a plain click on a web link in a task's
+// messages opens it in that task's browser; Shift-click and the "Links in
+// chat" setting keep the default browser.
+test('opens a web link from a task message in the task browser, and Shift-click or the setting uses the default browser', async ({ orkas }, testInfo) => {
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end(`<title>${req.url === '/docs' ? 'Docs' : 'Pricing'}</title><h1>${req.url}</h1>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const modulePath = path.resolve(__dirname, '../../src/main/features/web_assist.ts');
+  await orkas.electronApp!.evaluate(({ shell }) => {
+    const host = globalThis as any;
+    host.__chatLinkExternal = [];
+    host.__chatLinkOpenExternal = shell.openExternal;
+    shell.openExternal = async (url: string) => { host.__chatLinkExternal.push(url); };
+  });
+  const external = () => orkas.electronApp!.evaluate(() => (globalThis as any).__chatLinkExternal as string[]);
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Chat links' });
+    const cid = created.conversation.conversation_id;
+    await page.evaluate(async ({ id, base }) => {
+      const w = window as any;
+      await w.loadConversations();
+      w.setView('conversation', id);
+      await w.loadConversationHistory(id);
+      w.appendChatMessage({ role: 'assistant', content: `See [the docs](${base}/docs) and [pricing](${base}/pricing).`, time: 1000 }, false);
+    }, { id: cid, base });
+    const tabs = () => orkas.electronApp!.evaluate(({ BrowserWindow }, args) => {
+      const web = (process as any).mainModule.require(args.modulePath);
+      const { state } = web.webAssistState(BrowserWindow.getAllWindows()[0].webContents);
+      return { active: state.tabs.find((tab: any) => tab.tab_id === state.active_tab_id)?.display_url,
+        urls: state.tabs.filter((tab: any) => tab.conversation_id === args.cid).map((tab: any) => `${tab.created_by} ${tab.display_url}`) };
+    }, { modulePath, cid });
+    const message = page.locator('#chat-history .chat-message.assistant .markdown-body');
+    await message.getByRole('link', { name: 'the docs' }).click();
+    await expect(page.locator('.web-assist-shell')).toBeVisible();
+    await expect.poll(tabs).toEqual({ active: `${base}/docs`, urls: [`user ${base}/docs`] });
+    await message.getByRole('link', { name: 'pricing' }).click();
+    await expect.poll(tabs).toEqual({ active: `${base}/pricing`, urls: [`user ${base}/docs`, `user ${base}/pricing`] });
+    // The page already open is shown again rather than copied.
+    await message.getByRole('link', { name: 'the docs' }).click();
+    await expect.poll(tabs).toEqual({ active: `${base}/docs`, urls: [`user ${base}/docs`, `user ${base}/pricing`] });
+    await page.screenshot({ path: testInfo.outputPath('chat-link-task-browser.png') });
+    expect(await external()).toEqual([]);
+
+    await message.getByRole('link', { name: 'pricing' }).click({ modifiers: ['Shift'] });
+    await expect.poll(external).toEqual([`${base}/pricing`]);
+    await orkas.invoke('prefs.setChatLinkBrowser', { browser: 'default' });
+    await message.getByRole('link', { name: 'the docs' }).click();
+    await expect.poll(external).toEqual([`${base}/pricing`, `${base}/docs`]);
+    expect((await tabs()).urls).toHaveLength(2);
+    expect(await orkas.invoke('prefs.getChatLinkBrowser', {})).toMatchObject({ browser: 'default' });
+  } finally {
+    await orkas.invoke('prefs.setChatLinkBrowser', { browser: 'orkas' }).catch(() => {});
+    await orkas.electronApp!.evaluate(({ shell }) => {
+      const host = globalThis as any;
+      if (host.__chatLinkOpenExternal) shell.openExternal = host.__chatLinkOpenExternal;
+    });
+    await settleTaskBrowserPages(orkas).catch(() => {});
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-28 (requester-approved, browser review item 9): Annotate picks an
+// element by click (the page does not receive it) and Add to chat takes the
+// whole page. Both land in the task's chat input as a masked screenshot chip
+// and the approved line; Esc ends a pick without adding anything.
+test('points at a page element or the whole page and puts it in the chat input with sensitive fields masked', async ({ orkas }, testInfo) => {
+  const server = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(`<title>订单管理</title><style>body{margin:0;font:16px sans-serif}
+      button{position:absolute;left:40px;top:40px;width:160px;height:48px}
+      input{position:absolute;left:40px;top:160px;width:240px;height:40px}</style>
+      <button onclick="document.title='clicked'">发货</button><input type="password" value="hunter2-secret">`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  const host = `127.0.0.1:${(server.address() as { port: number }).port}`;
+  const url = `http://${host}/orders`;
+  const root = path.resolve(__dirname, '../..');
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(async () => { await (window as any).setLang('zh'); });
+    const cid = (await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Page notes' })).conversation.conversation_id;
+    await page.evaluate(async id => {
+      await (window as any).loadConversations();
+      (window as any).setView('conversation', id);
+    }, cid);
+    expect(await orkas.invoke<any>('webAssist.open', { conversationId: cid, url })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.loading).toBe(false);
+    await page.evaluate(() => (window as any).ConversationInfo.openAndSetTab('browser'));
+    const annotate = page.locator('.web-assist-shell [data-act="annotate"]');
+    const chips = page.locator('#chat-attachments .chat-attach-label');
+    const composer = () => page.evaluate(() => (window as any).composerText('chat-input'));
+    const inPage = <T>(code: string) => orkas.electronApp!.evaluate(({ webContents }, args) =>
+      webContents.getAllWebContents().find(wc => wc.getURL() === args.url)!.executeJavaScript(args.code), { url, code }) as Promise<T>;
+    // The picker's overlay host is the page's last element while picking.
+    const picking = () => inPage<boolean>(`document.documentElement.lastElementChild?.style.zIndex === '2147483647'`);
+    const native = (input: { selector?: string; key?: string }) => orkas.electronApp!.evaluate(async ({ BrowserWindow, webContents }, args) => {
+      const contents = webContents.getAllWebContents().find(wc => wc.getURL() === args.url)!;
+      contents.focus();
+      if (args.key) {
+        contents.sendInputEvent({ type: 'keyDown', keyCode: args.key });
+        contents.sendInputEvent({ type: 'keyUp', keyCode: args.key });
+        return;
+      }
+      const point = await contents.executeJavaScript(`(() => { const r = document.querySelector(${JSON.stringify(args.selector)}).getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2, width: innerWidth }; })()`);
+      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => (v as any).webContents === contents)!;
+      const scale = view.getBounds().width / point.width;
+      const position = { x: Math.round(point.x * scale), y: Math.round(point.y * scale) };
+      contents.sendInputEvent({ type: 'mouseMove', ...position });
+      contents.sendInputEvent({ type: 'mouseDown', ...position, button: 'left', clickCount: 1 });
+      contents.sendInputEvent({ type: 'mouseUp', ...position, button: 'left', clickCount: 1 });
+    }, { url, ...input });
+
+    await annotate.click();
+    await expect(annotate).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.web-assist-status')).toContainText('点选元素或拖动框选区域');
+    await expect.poll(picking).toBe(true);
+    await native({ selector: 'button' });
+    await expect(annotate).toHaveAttribute('aria-pressed', 'false');
+    // 2026-11-30 (requested): the element's CSS selector follows it as code.
+    await expect.poll(composer).toBe(`【网页标注 1】订单管理（${host}/orders）中的按钮“发货” \`button\`：`);
+    await expect(chips).toHaveText(['page-annotation-1.png']);
+    await expect.poll(() => page.locator('#chat-attachments img.chat-attach-thumb').first().evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    // The pick was swallowed: the page's own button never ran.
+    expect(await inPage<string>('document.title')).toBe('订单管理');
+    expect(await picking()).toBe(false);
+    await page.screenshot({ path: testInfo.outputPath('page-annotation.png') });
+
+    // The saved image masks the password field and outlines the button.
+    const pixels = await orkas.electronApp!.evaluate(async ({ webContents }, args) => {
+      const req = (process as any).mainModule.require;
+      const file = req(args.root + '/src/main/features/chat_attachments.ts').resolveAttachmentAbsPath('account-e2e', args.cid, 'page-annotation-1.png');
+      const sharp = req(args.root + '/node_modules/sharp');
+      const { data, info } = await sharp(file.absPath).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      const contents = webContents.getAllWebContents().find(wc => wc.getURL() === args.url)!;
+      const width = await contents.executeJavaScript('innerWidth');
+      const scale = info.width / width;
+      const at = (x: number, y: number) => { const i = (Math.round(y * scale) * info.width + Math.round(x * scale)) * info.channels; return Array.from(data.subarray(i, i + 3)); };
+      // The numbered badge can overlap the left edge when the page is scaled down.
+      return { secret: at(160, 180), outline: at(200, 64), inside: at(70, 50) };
+    }, { root, cid, url });
+    expect(pixels.secret).toEqual([0, 0, 0]);
+    const [r, g, b] = pixels.outline as number[];
+    expect(Math.abs(r - 0x5b) + Math.abs(g - 0x57) + Math.abs(b - 0xd6)).toBeLessThan(90);
+    expect(pixels.inside).not.toEqual(pixels.outline);
+
+    // Esc ends a pick without adding anything.
+    await annotate.click();
+    await expect.poll(picking).toBe(true);
+    await native({ key: 'Escape' });
+    await expect(annotate).toHaveAttribute('aria-pressed', 'false');
+    expect(await picking()).toBe(false);
+    await expect(chips).toHaveText(['page-annotation-1.png']);
+
+    await page.locator('.web-assist-shell [data-act="add-to-chat"]').click();
+    await expect(chips).toHaveText(['page-annotation-1.png', 'page-screenshot.png']);
+    await expect.poll(composer).toBe(`【网页标注 1】订单管理（${host}/orders）中的按钮“发货” \`button\`：\n【网页】订单管理（${host}/orders）`);
+  } finally {
+    await settleTaskBrowserPages(orkas).catch(() => {});
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-28 (browser review item 10; the requester delegated the design):
+// Chrome's shortcuts work with focus in the page or the browser chrome, find
+// counts real matches, and plain typing still reaches the page.
+test('browser shortcuts and find in page work from the page and the browser chrome', async ({ orkas }) => {
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end(`<title>Orders</title><p>order one</p><p>order two</p><input id="q">`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/orders`;
+  const mac = process.platform === 'darwin';
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const cid = (await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Shortcuts' })).conversation.conversation_id;
+    await page.evaluate(async id => { await (window as any).loadConversations(); (window as any).setView('conversation', id); }, cid);
+    expect(await orkas.invoke<any>('webAssist.open', { conversationId: cid, url })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.loading).toBe(false);
+    await page.evaluate(() => (window as any).ConversationInfo.openAndSetTab('browser'));
+    const tabs = async () => (await orkas.invoke<any>('webAssist.state')).state.tabs
+      .filter((tab: any) => tab.conversation_id === cid).map((tab: any) => tab.address_url || '');
+    // Real input events into the page's own WebContents.
+    const inPage = (keyCode: string, modifiers: string[] = []) => orkas.electronApp!.evaluate(({ webContents }, args) => {
+      const contents = webContents.getAllWebContents().find(wc => wc.getURL() === args.url)!;
+      contents.focus();
+      contents.sendInputEvent({ type: 'keyDown', keyCode: args.keyCode, modifiers: args.modifiers as any });
+      if (args.keyCode.length === 1 && !args.modifiers.length) contents.sendInputEvent({ type: 'char', keyCode: args.keyCode });
+      contents.sendInputEvent({ type: 'keyUp', keyCode: args.keyCode, modifiers: args.modifiers as any });
+    }, { url, keyCode, modifiers });
+    const primary = mac ? 'meta' : 'control';
+
+    await inPage('F', [primary]);
+    const find = page.locator('.web-assist-find');
+    await expect(find).toBeVisible();
+    await expect(page.locator('.web-assist-find-input')).toBeFocused();
+    await page.keyboard.type('order');
+    await expect(page.locator('.web-assist-find-count')).toHaveText('1/2');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.web-assist-find-count')).toHaveText('2/2');
+    await page.screenshot({ path: test.info().outputPath('find-in-page.png') });
+    await page.keyboard.press('Escape');
+    await expect(find).toBeHidden();
+
+    await inPage('T', [primary]);
+    await expect.poll(tabs).toEqual([url, '']);
+    await expect(page.locator('.web-assist-address-input')).toBeFocused();
+    await page.keyboard.press(mac ? 'Meta+W' : 'Control+W');
+    await expect.poll(tabs).toEqual([url]);
+
+    await inPage('W', [primary]);
+    await expect.poll(async () => (await tabs()).includes(url)).toBe(false);
+    await page.keyboard.press(mac ? 'Meta+Shift+T' : 'Control+Shift+T');
+    await expect.poll(async () => (await tabs()).includes(url)).toBe(true);
+
+    // Plain typing still belongs to the page.
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.loading).toBe(false);
+    await orkas.electronApp!.evaluate(({ webContents }, u) => webContents.getAllWebContents().find(wc => wc.getURL() === u)!.executeJavaScript(`document.getElementById('q').focus()`), url);
+    await inPage('w');
+    await expect.poll(() => orkas.electronApp!.evaluate(({ webContents }, u) => webContents.getAllWebContents().find(wc => wc.getURL() === u)!.executeJavaScript(`document.getElementById('q').value`), url)).toBe('w');
+  } finally {
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+// 2026-11-28 (browser review item 12; the requester delegated the design):
+// visited pages come back as address suggestions and in Settings, where the
+// user can delete them, see remembered site permissions, and clear browsing
+// data, which really signs the browser out of a site.
+test('remembers visited pages for suggestions and Settings, and clears browsing data', async ({ modelOrkas: orkas }, testInfo) => {
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    const docs = String(req.url).startsWith('/docs');
+    res.end(`<title>${docs ? 'Shipping docs' : 'Orders board'}</title><h1>${req.url}</h1>
+      <script>document.cookie = 'seen=1; max-age=3600; path=/'</script>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const page = orkas.page!;
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const root = path.resolve(__dirname, '../..');
+  const cookies = () => orkas.electronApp!.evaluate(async ({ session }, args) => {
+    const profile = (process as any).mainModule.require(args.root + '/src/main/paths.ts').userWebAssistProfileDir('account-e2e');
+    return (await session.fromPath(profile, { cache: true }).cookies.get({ name: 'seen' })).length;
+  }, { root });
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(async () => { await (window as any).setLang('en'); });
+    const cid = (await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'History' })).conversation.conversation_id;
+    await page.evaluate(async id => { await (window as any).loadConversations(); (window as any).setView('conversation', id); }, cid);
+    const opened = await orkas.invoke<any>('webAssist.open', { conversationId: cid, url: `${origin}/orders` });
+    const tabId = opened.state.active_tab_id;
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.loading).toBe(false);
+    expect(await orkas.invoke<any>('webAssist.navigateTo', { tabId, url: `${origin}/docs` })).toMatchObject({ ok: true });
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.tabs[0]?.page_title).toBe('Shipping docs');
+    await expect.poll(cookies).toBe(1);
+    await page.evaluate(() => (window as any).ConversationInfo.openAndSetTab('browser'));
+
+    // Address suggestions from history.
+    const address = page.locator('.web-assist-address-input');
+    await address.click();
+    await address.fill('orders');
+    const suggest = page.locator('.web-assist-suggest');
+    await expect(suggest).toBeVisible();
+    await expect(suggest.locator('.web-assist-suggest-title')).toHaveText(['Orders board']);
+    await page.screenshot({ path: testInfo.outputPath('address-suggestions.png') });
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect(suggest).toHaveCount(0);
+    await expect.poll(async () => (await orkas.invoke<any>('webAssist.state')).state.tabs[0]?.address_url).toBe(`${origin}/orders`);
+
+    // Settings > General > Browser.
+    await page.evaluate(() => (window as any).setView('settings'));
+    await page.locator('.settings-tab[data-settings-tab="general"]').click();
+    await expect(page.locator('#settings-browser-section')).toBeVisible();
+    await page.locator('#settings-browser-history').click();
+    const dialog = page.locator('.settings-browser-dialog');
+    await expect(dialog.locator('.settings-browser-item-title')).toHaveText(['Orders board', 'Shipping docs', 'Orders board']);
+    await dialog.locator('.settings-browser-search').fill('shipping');
+    await expect(dialog.locator('.settings-browser-item-title')).toHaveText(['Shipping docs']);
+    await page.screenshot({ path: testInfo.outputPath('browser-history.png') });
+    await dialog.locator('[data-delete]').click();
+    await expect(dialog.locator('.settings-empty')).toHaveText('No matching pages');
+    await dialog.locator('[data-act="close"]').click();
+    await expect(dialog).toHaveCount(0);
+
+    await page.locator('#settings-browser-permissions').click();
+    await expect(page.locator('.settings-browser-dialog .settings-empty')).toHaveText('No remembered site permissions');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.settings-browser-dialog')).toHaveCount(0);
+
+    const clearEntry = page.locator('#settings-browser-clear');
+    await expect(clearEntry).toHaveText('Clear');
+    await clearEntry.click();
+    const clear = page.locator('.settings-browser-dialog');
+    await expect(clear.locator('input[type="checkbox"]:checked')).toHaveCount(3);
+    await page.screenshot({ path: testInfo.outputPath('clear-browsing-data.png') });
+    await clear.locator('[data-act="clear"]').click();
+    await expect(clear).toHaveCount(0);
+    await expect.poll(cookies).toBe(0);
+    expect(await orkas.invoke<any>('webAssist.history', {})).toMatchObject({ ok: true, total: 0 });
+  } finally {
+    await orkas.invoke('webAssist.close', {});
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('browses older history in batches of 50 and starts a fresh search', async ({ orkas }, testInfo) => {
+  const file = path.join(orkas.workspaceRoot, 'account-e2e/local/web-assist/history.json');
+  const start = Date.now() - 120_000;
+  const entries = Array.from({ length: 103 }, (_, index) => ({
+    url: `https://example.test/history/${index + 1}`,
+    title: `${index % 2 ? 'Shipping' : 'Orders'} ${index + 1}`,
+    at: start + index * 1000,
+  }));
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ version: 1, entries }));
+
+  const page = orkas.page!;
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(async () => { await (window as any).setLang('en'); (window as any).setView('settings'); });
+  await page.locator('.settings-tab[data-settings-tab="general"]').click();
+  const historyEntry = page.locator('#settings-browser-history');
+  await historyEntry.click();
+
+  const dialog = page.getByRole('dialog', { name: 'Browsing history' });
+  const search = dialog.getByRole('searchbox');
+  const rows = dialog.getByRole('listitem');
+  const more = dialog.getByRole('button', { name: 'Load more' });
+  await expect(rows).toHaveCount(50);
+  await expect(rows.first()).toContainText('Orders 103');
+  await expect(rows.last()).toContainText('Shipping 54');
+  await expect(more).toBeVisible();
+  await dialog.screenshot({ path: testInfo.outputPath('browser-history-first-page.png') });
+
+  await more.focus();
+  await page.keyboard.press('Enter');
+  await expect(rows).toHaveCount(100);
+  await expect(rows.nth(50)).toContainText('Orders 53');
+  await rows.nth(50).getByRole('button').click();
+  await expect(rows).toHaveCount(99);
+  await more.click();
+  await expect(rows).toHaveCount(102);
+  await expect(rows.last()).toContainText('Orders 1');
+  await expect(more).toBeHidden();
+
+  await search.fill('orders');
+  await expect(rows).toHaveCount(50);
+  await expect(rows.last()).toContainText('Orders 3');
+  await more.click();
+  await expect(rows).toHaveCount(51);
+  await expect(rows.last()).toContainText('Orders 1');
+  await expect(more).toBeHidden();
+  await search.fill('no matching term');
+  await expect(dialog.getByText('No matching pages')).toBeVisible();
+  await expect(more).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(historyEntry).toBeFocused();
+
+  await page.setViewportSize({ width: 880, height: 600 });
+  await page.evaluate(async () => { await (window as any).setLang('zh'); });
+  await expect(page.locator('#settings-browser-clear')).toHaveText('清除');
+  await historyEntry.click();
+  const chineseDialog = page.getByRole('dialog', { name: '浏览记录' });
+  await expect(chineseDialog.getByRole('listitem')).toHaveCount(50);
+  await expect(chineseDialog.getByRole('button', { name: '加载更多' })).toBeInViewport();
+  await expect(chineseDialog.getByRole('button', { name: '关闭' })).toBeInViewport();
+  await chineseDialog.screenshot({ path: testInfo.outputPath('browser-history-short-window-zh.png') });
 });

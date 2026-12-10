@@ -50,11 +50,16 @@ for (const method of ['api_key', 'custom'] as const) {
       }
       const input = modal.locator(method === 'custom' ? '.custom-key-input' : '.api-key-input');
       await input.fill('synthetic-native-submit-key');
-      await input.press('Enter');
+      if (method === 'custom') {
+        await input.press('Enter');
+        await expect(modal.locator('.custom-model-input')).toBeFocused();
+      }
+      const submitInput = method === 'custom' ? modal.locator('.custom-max-tokens-input') : input;
+      await submitInput.press('Enter');
       const save = modal.locator('#add-account-actions .btn-primary');
       await expect(save).toBeDisabled();
       await expect.poll(() => app.electronApp!.evaluate(() => (globalThis as any).__settingsSubmitControl.calls)).toBe(1);
-      await input.press('Enter'); await input.press('Enter');
+      await submitInput.press('Enter'); await submitInput.press('Enter');
       // Same-renderer IPC round trip follows the repeated keyboard events.
       const pending = await app.invoke<any>('auth.listEntries', { includeUnavailable: true });
       const calls = await app.electronApp!.evaluate(() => (globalThis as any).__settingsSubmitControl.calls);

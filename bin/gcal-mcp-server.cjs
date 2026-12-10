@@ -23,7 +23,8 @@ const TOOLS = [
     name: 'list_events',
     description:
       'List events on a calendar within a time window. Defaults: calendarId=primary, timeMin=now, ' +
-      'timeMax=now+7d, maxResults=20 (max 50). `q` does free-text search across summary / description / ' +
+      'timeMax=now+7d, maxResults=20 (max 50). Set updatedMin to list changes by update time instead. ' +
+      '`q` does free-text search across summary / description / ' +
       'attendees / location.',
     inputSchema: {
       type: 'object',
@@ -33,6 +34,8 @@ const TOOLS = [
         timeMax: { type: 'string', description: 'RFC3339 upper bound (default now + 7d).' },
         q: { type: 'string', description: 'Free-text query.' },
         maxResults: { type: 'integer', minimum: 1, maximum: 50 },
+        updatedMin: { type: 'string', description: 'RFC3339 lower bound for event changes, including cancellations.' },
+        pageToken: { type: 'string', description: 'The nextPageToken from the same listing.' },
       },
     },
   },
@@ -222,9 +225,18 @@ async function callTool(name, args) {
     const timeMin = args.timeMin || now.toISOString();
     const timeMax = args.timeMax || new Date(now.getTime() + 7 * 86400 * 1000).toISOString();
     const max = Math.min(MAX_LIST, Math.max(1, parseInt(args.maxResults, 10) || 20));
-    const qs = new URLSearchParams({
-      timeMin, timeMax, maxResults: String(max), singleEvents: 'true', orderBy: 'startTime',
-    });
+    const qs = new URLSearchParams({ maxResults: String(max) });
+    if (args.updatedMin) {
+      qs.set('updatedMin', String(args.updatedMin));
+      qs.set('showDeleted', 'true');
+      qs.set('orderBy', 'updated');
+    } else {
+      qs.set('timeMin', timeMin);
+      qs.set('timeMax', timeMax);
+      qs.set('singleEvents', 'true');
+      qs.set('orderBy', 'startTime');
+    }
+    if (args.pageToken) qs.set('pageToken', String(args.pageToken));
     if (args.q) qs.set('q', String(args.q));
     const r = await gFetch(`/calendars/${cid}/events?${qs}`);
     return {
@@ -237,6 +249,7 @@ async function callTool(name, args) {
         attendees: (e.attendees || []).map((a) => ({ email: a.email, responseStatus: a.responseStatus })),
         htmlLink: e.htmlLink,
         status: e.status,
+        ...(args.updatedMin ? { updated: e.updated } : {}),
       })),
       nextPageToken: r.nextPageToken,
     };

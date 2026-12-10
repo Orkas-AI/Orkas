@@ -16,6 +16,8 @@
  * never writes the board itself (D12): it only returns data the host checks.
  */
 
+import { providerCredentialFailure, providerErrorFacts } from '../../../core-agent/src/shared/provider-error-facts';
+
 export interface PlannerCandidate {
   /** Actor id (agent id, or 'commander'). */
   id: string;
@@ -43,14 +45,38 @@ export interface DispatchPlan {
 }
 
 export type DispatchPlanFailure = 'unavailable' | 'failed' | 'timeout' | 'invalid' | 'question' | 'aborted';
+type DispatchValidationCode = 'not_json' | 'task_count' | 'unknown_assignee' | 'empty_part' | 'duplicate_key'
+  | 'after_not_array' | 'after_not_earlier' | 'mention_dropped';
+type DispatchModelErrorCode = 'model_unavailable' | 'model_input_limit' | 'model_output_incomplete'
+  | 'model_auth' | 'model_permission' | 'model_rate_limit' | 'model_balance'
+  | 'model_transport_timeout' | 'model_transport_error' | 'model_http_error' | 'model_request_failed';
 
 export type DispatchPlanResult =
   | { ok: true; plan: DispatchPlan }
-  | { ok: false; reason: DispatchPlanFailure; question?: string; detail?: string };
+  | { ok: false; reason: DispatchPlanFailure; question?: string; detail?: DispatchValidationCode;
+      requestError?: { code: DispatchModelErrorCode; status?: number } };
 
 export const MAX_PLANNED_TASKS = 8;
 const MAX_PART_CHARS = 1000;
-const PLANNER_TIMEOUT_MS = 20_000;
+export const PLANNER_TIMEOUT_MS = 60_000;
+
+/** Keep the existing fallback reason and derive diagnostics from closed machine fields. */
+export function dispatchModelFailure(error: unknown, reason: 'unavailable' | 'failed'): Extract<DispatchPlanResult, { ok: false }> {
+  try {
+    const { codes, status } = providerErrorFacts(error, false);
+    const credential = providerCredentialFailure(error, false);
+    const code: DispatchModelErrorCode = credential ? `model_${credential}`
+      : codes.includes('dispatch_model_unavailable') ? 'model_unavailable'
+      : codes.includes('dispatch_input_limit') ? 'model_input_limit'
+      : codes.includes('dispatch_output_incomplete') ? 'model_output_incomplete'
+      : codes.some(code => ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code))
+        ? 'model_transport_timeout'
+      : status !== undefined ? 'model_http_error'
+      : codes.some(code => ['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_SOCKET'].includes(code))
+        ? 'model_transport_error' : 'model_request_failed';
+    return { ok: false, reason, requestError: { code, ...(status === undefined ? {} : { status }) } };
+  } catch { return { ok: false, reason }; }
+}
 
 type PlannerModel = (input: {
   userId: string;
@@ -111,10 +137,8 @@ export async function planUserDispatch(input: {
   } catch (err) {
     if (input.signal.aborted) return { ok: false, reason: 'aborted' };
     if (timeout.aborted) return { ok: false, reason: 'timeout' };
-    const detail = String((err as Error)?.message || err).slice(0, 160);
-    // Provider errors can echo request text. Only the closed failure reason
-    // may reach the bus diagnostic; validation details below are fixed codes.
-    return { ok: false, reason: /unavailable/i.test(detail) ? 'unavailable' : 'failed' };
+    const message = String((err as Error)?.message || err).slice(0, 160);
+    return dispatchModelFailure(err, /unavailable/i.test(message) ? 'unavailable' : 'failed');
   }
   if (input.signal.aborted) return { ok: false, reason: 'aborted' };
   return validateDispatchPlan(raw, {
@@ -128,7 +152,7 @@ export function validateDispatchPlan(
   raw: string,
   ctx: { keyToId: ReadonlyMap<string, string>; mentioned: readonly string[] },
 ): DispatchPlanResult {
-  const invalid = (detail: string): DispatchPlanResult => ({ ok: false, reason: 'invalid', detail });
+  const invalid = (detail: DispatchValidationCode): DispatchPlanResult => ({ ok: false, reason: 'invalid', detail });
   const parsed = parsePlannerJson(raw);
   if (!parsed) return invalid('not_json');
   const question = typeof parsed.question === 'string' ? parsed.question.trim() : '';

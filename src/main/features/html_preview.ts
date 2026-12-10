@@ -14,6 +14,9 @@ import { chatMediaLocalPathFromUrl, chatMediaLocalUrl } from '../util/chat-media
 import { serveFileRange } from '../util/http-range';
 import { isPathAllowed } from '../util/path-sandbox';
 import { hardenedWebPreferences, withHtmlPreviewAssetPolicy, withHtmlPreviewPolicy } from '../util/window-security';
+import { HTML_PREVIEW_UNAVAILABLE_CHOICE, htmlPreviewStepsScript, parseHtmlPreviewSteps, type HtmlPreviewStep, type HtmlPreviewStepEvidence } from './html_preview_steps';
+import { matchObservedInlineText, parseHtmlPreviewDownloadCheck, HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT,
+  type HtmlPreviewDownloadCheck, type HtmlPreviewDownloadCheckEvidence } from './html_preview_download_check';
 
 const HTML_PREVIEW_TIMEOUT_MS = 20_000;
 const HASH_ROUTE_LIMIT = 3;
@@ -21,6 +24,7 @@ const HASH_ROUTE_BUDGET_MS = 3_000;
 const HASH_ROUTE_SAMPLE_MS = 750;
 const HTML_PREVIEW_MAX_BLOCKED_RESOURCE_SAMPLES = 8;
 const HTML_PREVIEW_MAX_DIAGNOSTICS = 12;
+const HTML_PREVIEW_MAX_KEYBOARD_BASELINES = 64;
 const HTML_PREVIEW_MAX_INLINE_DOWNLOAD_URL_CHARS = 2 * 1024 * 1024;
 const HTML_PREVIEW_MAX_INTERACTION_SAMPLES = 10;
 const HTML_PREVIEW_MAX_DIAGNOSTIC_CHARS = 400;
@@ -31,6 +35,10 @@ const HTML_PREVIEW_DESIGN_MAX_RULES = 20_000;
  *  section title, body, small body, caption, mono); more sizes on one screen
  *  is drift from one-off values, not hierarchy. */
 const HTML_PREVIEW_FONT_SIZE_LIMIT = 8;
+const HTML_PREVIEW_FOCUSABLE_SELECTOR = [
+  'a[href]', 'button:not([disabled])', 'input:not([disabled])', 'select:not([disabled])',
+  'textarea:not([disabled])', '[tabindex]:not([tabindex="-1"])', '[contenteditable="true"]',
+].join(',');
 
 export type HtmlPreviewViewportName = 'desktop' | 'mobile' | 'embed';
 
@@ -126,6 +134,7 @@ export interface HtmlPreviewKeyboardEvidence {
   visibleFocusIndicators: number;
   sequence: string[];
   failures: string[];
+  warnings?: string[];
 }
 
 export interface HtmlPreviewInteractionEvidence {
@@ -159,6 +168,9 @@ export interface HtmlPreviewEvidence {
   /** Per-viewport observations, not a functional verdict or delivery gate. */
   sdkByViewport?: Array<PreviewSdkEvidence & { viewport: HtmlPreviewViewportName }>;
   ok: boolean;
+  /** Ordinary render/runtime/interaction diagnostics before opt-in assertions.
+   * Absent in legacy evidence; ok still covers every requested check. */
+  basePreview?: { status: 'passed' | 'failed'; blockerCount: number };
   entryPath: string;
   blockedResourceCount: number;
   blockedResourceSamples: string[];
@@ -172,11 +184,17 @@ export interface HtmlPreviewEvidence {
     captured: true;
   }>;
   interactions: HtmlPreviewInteractionEvidence;
+  /** Explicit same-page checks, present only when steps were requested. */
+  stepEvidence?: HtmlPreviewStepEvidence;
+  afterSteps?: { status: 'captured'; viewport: HtmlPreviewViewportEvidence }
+    | { status: 'incomplete'; reason: 'steps_not_passed' | 'capture_unavailable' };
+  downloadCheck?: HtmlPreviewDownloadCheckEvidence;
 }
 
 export interface HtmlPreviewRenderResult {
   evidence: HtmlPreviewEvidence;
   screenshots: Buffer[];
+  afterStepsScreenshot?: Buffer;
 }
 
 type ElectronRuntime = {
@@ -192,6 +210,9 @@ export interface HtmlPreviewRuntimeDeps {
 
 export interface HtmlPreviewRenderOptions {
   interactions?: boolean;
+  steps?: readonly HtmlPreviewStep[];
+  captureAfterSteps?: boolean;
+  downloadCheck?: HtmlPreviewDownloadCheck;
   /** Host-owned chat artifact bridge, served without changing the artifact files. */
   bridgeJavaScript?: string;
   /** Check a plain page the way the chat file viewer shows it: through
@@ -703,11 +724,7 @@ function evidenceScript(designAudit: boolean): string {
       issues.push({ selector: selector(element), kind: 'right-overflow', pixels: Math.ceil(rect.right - viewportWidth) });
     }
   }
-  const focusableSelector = [
-    'a[href]', 'button:not([disabled])', 'input:not([disabled])', 'select:not([disabled])',
-    'textarea:not([disabled])', '[tabindex]:not([tabindex="-1"])', '[contenteditable="true"]'
-  ].join(',');
-  const focusableCount = Array.from(document.querySelectorAll(focusableSelector)).filter(visible).length;
+  const focusableCount = Array.from(document.querySelectorAll(${JSON.stringify(HTML_PREVIEW_FOCUSABLE_SELECTOR)})).filter(visible).length;
   const bodyText = String(document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
   const images = Array.from(document.images || []);
   const scrollWidth = Math.max(
@@ -895,6 +912,7 @@ const INTERACTION_SCRIPT = `(async () => {
 
   // Exercise each standalone field once before controls consume its value.
   // Recheck after state changes for newly revealed fields, sharing one budget.
+  const selectableOptions = field => Array.from(field.options).filter(option => !option.closest(${JSON.stringify(HTML_PREVIEW_UNAVAILABLE_CHOICE)}));
   const exercisedFields = new WeakSet();
   let fieldsExercised = 0;
   const exerciseVisibleFields = async () => {
@@ -909,9 +927,9 @@ const INTERACTION_SCRIPT = `(async () => {
       try {
         const before = visibleState();
         if (field instanceof HTMLSelectElement) {
-          const alternatives = Array.from(field.options).filter((option) => !option.disabled);
+          const alternatives = selectableOptions(field);
           const next = alternatives.find((option) => option.value !== field.value);
-          if (next) field.value = next.value;
+          if (next) field.selectedIndex = next.index;
         } else if (field instanceof HTMLInputElement) {
           const type = String(field.type || '').toLowerCase();
           if (type === 'checkbox') field.checked = !field.checked;
@@ -1008,8 +1026,8 @@ const INTERACTION_SCRIPT = `(async () => {
           if (type === 'checkbox' || type === 'radio') {
             if (field.required) field.checked = true;
           } else if (field instanceof HTMLSelectElement) {
-            const option = Array.from(field.options).find((candidate) => !candidate.disabled && candidate.value);
-            if (option) field.value = option.value;
+            const option = selectableOptions(field).find((candidate) => candidate.value);
+            if (option) field.selectedIndex = option.index;
           } else if (
             field instanceof HTMLInputElement
             || field instanceof HTMLTextAreaElement
@@ -1140,27 +1158,50 @@ const INTERACTION_SCRIPT = `(async () => {
   };
 })()`;
 
-// A custom-painted native choice can show focus on its associated label.
-// Compare the label's outline before and after Tab to rule out static borders.
-const KEYBOARD_LABEL_OUTLINES = `
-  const labels = [...document.querySelectorAll('label')].slice(0, 64);
-  const labelOutline = (label) => {
+// Compare a bounded set of visual properties with each control's unfocused
+// appearance. Native choices can render that change on an associated label.
+const KEYBOARD_FOCUS_PAINT = `
+  const limited = (selector) => {
+    const elements = document.querySelectorAll(selector);
+    return Array.from({ length: Math.min(elements.length, ${HTML_PREVIEW_MAX_KEYBOARD_BASELINES}) }, (_, index) => elements[index]);
+  };
+  const controls = limited(${JSON.stringify(HTML_PREVIEW_FOCUSABLE_SELECTOR)});
+  const labels = limited('label');
+  const visibleColor = (color) => !/transparent|(?:^rgba\\([^)]*,|\\/)\\s*0(?:\\.0+)?%?\\)$/i.test(color);
+  const stroke = (line, width, color) =>
+    !['none', 'hidden'].includes(line) && Number.parseFloat(width) > 0 && visibleColor(color)
+      ? [line, width, color].join('|') : '';
+  const focusPaint = (style) => {
+    const outline = stroke(style.outlineStyle, style.outlineWidth, style.outlineColor);
+    const shadow = style.boxShadow.slice(0, 512);
+    const shadowColors = shadow.match(/(?:rgba?|color)\\([^)]*\\)|\\btransparent\\b/g);
+    return [
+      outline && outline + '|' + style.outlineOffset,
+      shadow === 'none' || (shadowColors && !shadowColors.some(visibleColor)) ? '' : shadow,
+      ['Top', 'Right', 'Bottom', 'Left'].map(side =>
+        stroke(style['border' + side + 'Style'], style['border' + side + 'Width'], style['border' + side + 'Color'])).join('|'),
+      style.backgroundColor,
+      style.color,
+    ];
+  };
+  const paintChanged = (before, after) => after.some((paint, index) => paint !== before[index]);
+  const controlIdentity = (control) => [
+    control.tagName, control.id, control.getAttribute('name'), control.getAttribute('href'),
+    control.getAttribute('aria-label'), control.textContent,
+  ].map(value => String(value || '').slice(0, 80)).join('|');
+  const labelPaint = (label) => {
     const control = label.control;
     if (!(control instanceof HTMLInputElement) || !['radio', 'checkbox'].includes(control.type)
       || control.disabled || control.getAttribute('aria-hidden') === 'true'
       || Number(getComputedStyle(control).opacity) !== 0 || label.getAttribute('aria-hidden') === 'true'
       || !label.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return null;
     const { width, height } = label.getBoundingClientRect();
-    const style = getComputedStyle(label);
-    const color = style.outlineColor;
     if (width <= 0.5 || height <= 0.5) return null;
     const labelText = label.innerText.replace(/\\s+/g, ' ').trim().slice(0, 80);
     return {
-      identity: JSON.stringify([control.id.slice(0, 120), control.name.slice(0, 120), control.value.slice(0, 120), labelText]),
+      identity: JSON.stringify([control.id, control.name, control.value, labelText]),
       labelText,
-      paint: JSON.stringify([style.outlineStyle, style.outlineWidth, color]),
-      drawn: !['none', 'hidden'].includes(style.outlineStyle) && Number.parseFloat(style.outlineWidth) > 0
-        && !/transparent|(?:^rgba\\([^)]*,|\\/)\\s*0(?:\\.0+)?%?\\)$/i.test(color)
+      paint: focusPaint(getComputedStyle(label)),
     };
   };
 `;
@@ -1172,22 +1213,29 @@ const KEYBOARD_RESET_SCRIPT = `(() => {
     document.body.setAttribute('tabindex', '-1');
     document.body.focus({ preventScroll: true });
   }
-  ${KEYBOARD_LABEL_OUTLINES}
-  return labels.map(labelOutline);
+  ${KEYBOARD_FOCUS_PAINT}
+  return {
+    controls: controls.map(control => ({ identity: controlIdentity(control), paint: focusPaint(getComputedStyle(control)) })),
+    labels: labels.map(labelPaint),
+  };
 })()`;
 
-const keyboardActiveScript = (before: unknown[]) => `(() => {
+const keyboardActiveScript = (before: { controls: unknown[]; labels: unknown[] }) => `(() => {
   const element = document.activeElement;
   if (!element || element === document.body || element === document.documentElement) return null;
   const style = getComputedStyle(element);
   const rect = element.getBoundingClientRect();
   const focusVisible = element.matches(':focus-visible');
-  ${KEYBOARD_LABEL_OUTLINES}
+  ${KEYBOARD_FOCUS_PAINT}
   const baseline = ${JSON.stringify(before)};
+  const controlIndex = controls.indexOf(element);
+  const identity = controlIdentity(element);
+  const oldControl = baseline.controls[controlIndex];
+  const focusComparable = oldControl?.identity === identity;
   const proxy = focusVisible && labels.map((label, index) => {
     if (label.control !== element) return null;
-    const old = baseline[index], current = labelOutline(label);
-    return old && current?.drawn && old.identity === current.identity && old.paint !== current.paint ? current : null;
+    const old = baseline.labels[index], current = labelPaint(label);
+    return old && current && old.identity === current.identity && paintChanged(old.paint, current.paint) ? current : null;
   }).find(Boolean);
   const label = String(
     element.getAttribute?.('aria-label')
@@ -1199,27 +1247,13 @@ const keyboardActiveScript = (before: unknown[]) => `(() => {
     || element.tagName
     || 'control'
   ).replace(/\\s+/g, ' ').trim().slice(0, 80);
-  const id = String(element.id || '');
-  const name = String(element.getAttribute?.('name') || '');
-  const href = String(element.getAttribute?.('href') || '');
-  const fingerprint = [
-    String(element.tagName || 'element').toLowerCase(),
-    id,
-    name,
-    href,
-    label
-  ].join('|').slice(0, 240);
-  const outlineWidth = Number.parseFloat(style.outlineWidth || '0') || 0;
-  const visibleFocusIndicator = focusVisible && (
-    (style.outlineStyle !== 'none' && outlineWidth > 0)
-    || Boolean(style.boxShadow && style.boxShadow !== 'none')
-  );
   return {
-    fingerprint,
+    fingerprint: controlIndex + '|' + identity,
     label,
     visible: Boolean(proxy) || (style.display !== 'none' && style.visibility !== 'hidden'
       && Number(style.opacity || 1) > 0 && rect.width > 0.5 && rect.height > 0.5),
-    visibleFocusIndicator: Boolean(proxy) || visibleFocusIndicator,
+    visibleFocusIndicator: Boolean(proxy) || (focusVisible && focusComparable && paintChanged(oldControl.paint, focusPaint(style))),
+    focusComparable,
     focusProxy: Boolean(proxy)
   };
 })()`;
@@ -1229,17 +1263,22 @@ async function auditKeyboardTraversal(
   focusableFound: number,
 ): Promise<HtmlPreviewKeyboardEvidence> {
   const failures: string[] = [];
+  const warnings: string[] = [];
   const sequence: string[] = [];
   const fingerprints = new Set<string>();
   let tabStopsVisited = 0;
   let visibleFocusIndicators = 0;
+  let comparableFocusStops = 0;
   let proxiesVisited = 0;
-  const baseline = await webContents.executeJavaScript(KEYBOARD_RESET_SCRIPT, true);
-  const labelOutlines = Array.isArray(baseline) ? baseline : [];
-  const activeScript = keyboardActiveScript(labelOutlines);
+  const baseline = await webContents.executeJavaScript(KEYBOARD_RESET_SCRIPT, true) as
+    | { controls?: unknown[]; labels?: unknown[] }
+    | undefined;
+  const controls = Array.isArray(baseline?.controls) ? baseline.controls : [];
+  const labels = Array.isArray(baseline?.labels) ? baseline.labels : [];
+  const activeScript = keyboardActiveScript({ controls, labels });
   webContents.focus();
 
-  const attempts = Math.min(Math.max(focusableFound + labelOutlines.filter(Boolean).length + 1, 1), 25);
+  const attempts = Math.min(Math.max(focusableFound + labels.filter(Boolean).length + 1, 1), 25);
   for (let index = 0; index < attempts; index += 1) {
     webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
     webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
@@ -1252,6 +1291,7 @@ async function auditKeyboardTraversal(
       label: string;
       visible: boolean;
       visibleFocusIndicator: boolean;
+      focusComparable: boolean;
       focusProxy?: boolean;
     };
     if (!active) continue;
@@ -1266,7 +1306,15 @@ async function auditKeyboardTraversal(
       if (sequence.length < HTML_PREVIEW_MAX_DIAGNOSTICS) {
         sequence.push(boundedDiagnostic(active.label));
       }
-      if (active.visibleFocusIndicator) visibleFocusIndicators += 1;
+      if (active.focusComparable) comparableFocusStops += 1;
+      if (active.visibleFocusIndicator) {
+        visibleFocusIndicators += 1;
+      } else if (warnings.length < HTML_PREVIEW_MAX_DIAGNOSTICS) {
+        const label = boundedDiagnostic(active.label);
+        warnings.push(active.focusComparable
+          ? `Tab reached ${label} without an observed visible focus indicator`
+          : `Could not verify a visible focus indicator for ${label}`);
+      }
     }
     if (focusableFound > 0 && fingerprints.size - proxiesVisited >= focusableFound) break;
   }
@@ -1274,7 +1322,7 @@ async function auditKeyboardTraversal(
   if (focusableFound > 0 && fingerprints.size === 0) {
     failures.push('Tab key did not reach any visible focusable control');
   }
-  if (fingerprints.size > 0 && visibleFocusIndicators === 0) {
+  if (fingerprints.size > 0 && comparableFocusStops === fingerprints.size && visibleFocusIndicators === 0) {
     failures.push('Tab traversal found no visible focus indicator');
   }
 
@@ -1286,6 +1334,7 @@ async function auditKeyboardTraversal(
     visibleFocusIndicators,
     sequence,
     failures: failures.slice(0, HTML_PREVIEW_MAX_DIAGNOSTICS),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -1311,39 +1360,68 @@ function boundedDiagnostic(value: unknown): string {
 
 /** Review prompts from one viewport's design audit. They name the element
  *  and the measured value; none of them blocks the preview or its screenshots. */
-function designWarnings(view: HtmlPreviewViewportEvidence): string[] {
+function designWarnings(view: HtmlPreviewViewportEvidence, label: string): string[] {
   const design = view.design;
   if (!design) return [];
-  if (design.error) return [`${view.name}: design audit did not run: ${boundedDiagnostic(design.error)}`];
+  if (design.error) return [`${label}: design audit did not run: ${boundedDiagnostic(design.error)}`];
   const warnings: string[] = [];
   if (design.incomplete?.length) {
-    warnings.push(boundedDiagnostic(`${view.name}: design audit coverage is partial: ${design.incomplete.join(', ')}`));
+    warnings.push(boundedDiagnostic(`${label}: design audit coverage is partial: ${design.incomplete.join(', ')}`));
   }
   if (design.fontSizes.length > HTML_PREVIEW_FONT_SIZE_LIMIT) {
     warnings.push(boundedDiagnostic(
-      `${view.name}: ${design.fontSizes.length} distinct font sizes on visible text `
+      `${label}: ${design.fontSizes.length} distinct font sizes on visible text `
       + `(${design.fontSizes.join(', ')}px); a type scale needs ${HTML_PREVIEW_FONT_SIZE_LIMIT} or fewer`,
     ));
   }
   if (design.nonTokenColorCount) {
     const samples = design.nonTokenColors.join(', ');
     warnings.push(boundedDiagnostic(design.colorTokenCount
-      ? `${view.name}: ${design.nonTokenColorCount} hard-coded color(s) match no color variable: ${samples}`
-      : `${view.name}: no color variables; ${design.nonTokenColorCount} hard-coded color(s): ${samples}`));
+      ? `${label}: ${design.nonTokenColorCount} hard-coded color(s) match no color variable: ${samples}`
+      : `${label}: no color variables; ${design.nonTokenColorCount} hard-coded color(s): ${samples}`));
   }
   if (design.textOverlaps.length) {
     warnings.push(boundedDiagnostic(
-      `${view.name}: ${design.textOverlaps.length} text overlap(s): `
+      `${label}: ${design.textOverlaps.length} text overlap(s): `
       + design.textOverlaps.map((item) => `${item.selector} × ${item.other}`).join(', '),
     ));
   }
   if (design.lowContrastCount) {
     warnings.push(boundedDiagnostic(
-      `${view.name}: ${design.lowContrastCount} text element(s) below WCAG AA contrast: `
+      `${label}: ${design.lowContrastCount} text element(s) below WCAG AA contrast: `
       + design.lowContrastText.map((item) => `${item.selector} ${item.ratio}:1 < ${item.required}:1`).join(', '),
     ));
   }
   return warnings;
+}
+
+function appendViewportFindings(
+  view: HtmlPreviewViewportEvidence,
+  label: string,
+  blockers: string[],
+  warnings: string[],
+  visitedTabStops = 0,
+): void {
+  if (view.horizontalOverflowPx > 1) {
+    blockers.push(`${label}: horizontal overflow is ${view.horizontalOverflowPx}px `
+      + `(scrollWidth ${view.scrollWidth}px > viewport ${view.width}px)`);
+  }
+  if (view.consoleErrors.length) {
+    blockers.push(`${label}: ${view.consoleErrors.length} console/runtime error(s)`);
+  }
+  for (const selector of view.ineffectiveTransforms || []) {
+    blockers.push(`${label}: CSS transform does not apply to non-replaced inline box: ${selector}`);
+  }
+  if (view.failedImageCount) {
+    blockers.push(`${label}: ${view.failedImageCount} image(s) failed to load`);
+  }
+  if (view.missingAltCount) {
+    warnings.push(`${label}: ${view.missingAltCount} image(s) are missing alt attributes`);
+  }
+  if (!view.focusableCount && !visitedTabStops) {
+    warnings.push(`${label}: no keyboard-focusable control was detected`);
+  }
+  warnings.push(...designWarnings(view, label));
 }
 
 function blockedResourceLabel(raw: string): string {
@@ -1379,6 +1457,7 @@ function registerNetworkIsolation(
   blocked: { count: number; samples: string[] },
   sdkOrigin: { current?: string },
   bridgeJavaScript?: string,
+  offline = false,
 ): void {
   const bridgeUrl = pathToFileURL(path.join(entryRootReal, '__orkas', 'bridge.js')).href;
   ses.webRequest.onBeforeRequest((details, callback) => {
@@ -1387,9 +1466,11 @@ function registerNetworkIsolation(
       callback({ cancel: false });
       return;
     }
-    const allowed = sdkOrigin.current
-      ? /^(?:https?|wss?|data|blob|about):/i.test(raw) || raw.startsWith(sdkOrigin.current + '/')
-      : allowedPreviewRequest(raw, entryRootReal);
+    const allowed = offline
+      ? /^(?:data|blob|about):/i.test(raw) || (raw.startsWith('chat-media:') && allowedPreviewRequest(raw, entryRootReal))
+      : sdkOrigin.current
+        ? /^(?:https?|wss?|data|blob|about):/i.test(raw) || raw.startsWith(sdkOrigin.current + '/')
+        : allowedPreviewRequest(raw, entryRootReal);
     if (!allowed) {
       blocked.count += 1;
       const label = blockedResourceLabel(raw);
@@ -1471,10 +1552,25 @@ function servePreviewRequest(request: Request, entryRootReal: string): Response 
   ));
 }
 
-function registerLocalPreviewProtocol(ses: Session, entryRootReal: string): void {
+function registerLocalPreviewProtocol(ses: Session, entryRootReal: string, offlineBlocked?: { count: number; samples: string[] }): void {
   ses.protocol.handle('chat-media', (request) => {
     try {
-      return servePreviewRequest(request, entryRootReal);
+      if (!offlineBlocked) return servePreviewRequest(request, entryRootReal);
+      // Same read-only offline scope as native hash-route observations.
+      const requested = chatMediaLocalPathFromUrl(request.url);
+      if (!requested || isPathAllowed(requested, [path.join(entryRootReal, '__orkas')])
+        || !['GET', 'HEAD'].includes(request.method)) {
+        offlineBlocked.count += 1;
+        if (offlineBlocked.samples.length < HTML_PREVIEW_MAX_BLOCKED_RESOURCE_SAMPLES
+          && !offlineBlocked.samples.includes('chat-media:offline-request-denied'))
+          offlineBlocked.samples.push('chat-media:offline-request-denied');
+        return new Response(null, { status: 403 });
+      }
+      const response = servePreviewRequest(request, entryRootReal);
+      const headers = new Headers(response.headers);
+      headers.set('Content-Security-Policy', OFFLINE_STEP_CSP);
+      headers.set('X-DNS-Prefetch-Control', 'off');
+      return new Response(response.body, { status: response.status, headers });
     } catch {
       return new Response('error', { status: 500 });
     }
@@ -1522,6 +1618,9 @@ const HASH_ROUTE_CSP = [
   "form-action 'none'",
   'sandbox allow-scripts',
 ].join('; ');
+// Permit native submit events for local validation handlers. No transport,
+// navigation, download, host bridge or storage permission is granted.
+const OFFLINE_STEP_CSP = HASH_ROUTE_CSP.replace('sandbox allow-scripts', 'sandbox allow-scripts allow-forms');
 
 function observeHashRoute(fragment: string): string {
   return `(async () => {
@@ -1671,6 +1770,8 @@ function consoleErrorListener(errors: string[], warnings: string[]) {
   };
 }
 
+type ViewportCapture = { evidence: HtmlPreviewViewportEvidence; screenshot: Buffer };
+
 async function renderViewport(
   BrowserWindow: NonNullable<ElectronRuntime['BrowserWindow']>,
   ses: Session,
@@ -1681,12 +1782,15 @@ async function renderViewport(
   designAudit: boolean,
   bundle: Bundle | null,
   sdkOrigin: { current?: string },
-): Promise<{
-  evidence: HtmlPreviewViewportEvidence;
-  screenshot: Buffer;
+  offline = false,
+  steps?: readonly HtmlPreviewStep[],
+  captureAfterSteps = false,
+): Promise<ViewportCapture & {
   consoleWarnings: string[];
   sdk?: PreviewSdkEvidence;
   interactions?: RenderInteractionEvidence;
+  stepEvidence?: HtmlPreviewStepEvidence;
+  afterSteps?: ViewportCapture;
 }> {
   const consoleErrors: string[] = [];
   const consoleWarnings: string[] = [];
@@ -1705,27 +1809,44 @@ async function renderViewport(
     }),
   });
   const webContents = win.webContents;
-  webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+  let forbiddenNavigation = false;
+  webContents.setWindowOpenHandler?.(() => {
+    if (offline) forbiddenNavigation = true;
+    return { action: 'deny' };
+  });
   webContents.on('will-navigate', (event: { preventDefault(): void }, targetUrl: string) => {
-    if (targetUrl !== entryUrl) event.preventDefault();
+    if (targetUrl !== entryUrl || offline) {
+      if (offline) forbiddenNavigation = true;
+      event.preventDefault();
+    }
+  });
+  if (offline) webContents.on('will-frame-navigate', event => {
+    forbiddenNavigation = true;
+    event.preventDefault();
   });
   webContents.on('console-message', consoleErrorListener(consoleErrors, consoleWarnings));
 
   let sdk: Awaited<ReturnType<typeof createPreviewSdk>> | undefined;
   try {
-    if (captureBounds) {
-      // Windows can clamp the initial window to the work area. Restore its
-      // surface and set Chromium's layout viewport before loading user HTML.
-      win.setContentSize(width, height);
+    if (captureBounds || offline) {
+      // Windows surface setup, or the offline step runner's existing
+      // hash-route WebRTC isolation, before any document script runs.
+      if (captureBounds) win.setContentSize(width, height);
+      if (offline) webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
       await withTimeout((async () => {
         await win.loadURL('about:blank');
         webContents.debugger.attach('1.3');
-        await webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
+        if (captureBounds) await webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
           width,
           height,
           deviceScaleFactor: 0,
           mobile: false,
         });
+        if (offline) await webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: `
+          for (const key of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
+            Object.defineProperty(window, key, { value: undefined, configurable: false, writable: false });
+          }
+        ` });
       })(), `E_HTML_PREVIEW_VIEWPORT_TIMEOUT: ${viewport.name} viewport did not become ready`);
     }
     if (bundle) { sdk = await createPreviewSdk(ses, webContents, bundle); sdkOrigin.current = sdk.origin; }
@@ -1736,26 +1857,79 @@ async function renderViewport(
     const inspected = sdk ? await withTimeout(sdk.attach(), 'E_HTML_PREVIEW_SDK_TIMEOUT: SDK frame did not load') : webContents;
     await withTimeout(
       (async () => {
-        await inspected.executeJavaScript(READY_SCRIPT, true);
+        await inspected.executeJavaScript(READY_SCRIPT, !offline);
         await sdk?.settle();
         // Completed SDK calls can add fonts/images and change the layout.
         if (sdk) await inspected.executeJavaScript(READY_SCRIPT, true);
       })(),
       `E_HTML_PREVIEW_READY_TIMEOUT: ${viewport.name} fonts or images did not settle`,
     );
+    const inspectLayout = () => inspected.executeJavaScript(
+      designAudit ? DESIGN_AUDIT_EVIDENCE_SCRIPT : EVIDENCE_SCRIPT,
+      !offline,
+    ) as Promise<PageEvidence>;
+    const makeCapture = (layout: PageEvidence, image: Electron.NativeImage): ViewportCapture => {
+      const size = image.getSize();
+      return {
+        evidence: {
+          name: viewport.name, width, height,
+          screenshotWidth: size.width, screenshotHeight: size.height,
+          ...layout, consoleErrors,
+        },
+        screenshot: image.toPNG(),
+      };
+    };
     const page = await withTimeout(
-      inspected.executeJavaScript(
-        designAudit ? DESIGN_AUDIT_EVIDENCE_SCRIPT : EVIDENCE_SCRIPT,
-        true,
-      ) as Promise<PageEvidence>,
+      inspectLayout(),
       `E_HTML_PREVIEW_INSPECT_TIMEOUT: ${viewport.name} layout inspection timed out`,
     );
     const image = await withTimeout(
       webContents.capturePage(captureBounds),
       `E_HTML_PREVIEW_CAPTURE_TIMEOUT: ${viewport.name} screenshot timed out`,
     );
+    let stepEvidence: HtmlPreviewStepEvidence | undefined;
+    if (steps) {
+      try {
+        const result = await withTimeout(
+          webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: htmlPreviewStepsScript(steps) }], false),
+          'E_HTML_PREVIEW_STEPS_TIMEOUT: explicit steps did not complete', 15_000,
+        ) as Pick<HtmlPreviewStepEvidence, 'status' | 'results'>;
+        if (!result || !Array.isArray(result.results) || !['passed', 'failed', 'incomplete'].includes(result.status)
+          || !result.results.length || result.results.length > steps.length
+          || result.results.some((row, i) => row.index !== i + 1 || row.action !== steps[i].action
+            || !['passed', 'failed', 'incomplete'].includes(row.status)
+            || (i < result.results.length - 1 && row.status !== 'passed'))
+          || result.results.at(-1)?.status !== result.status
+          || (result.status === 'passed' && result.results.length !== steps.length))
+          throw new Error('Incomplete explicit step evidence');
+        stepEvidence = { viewport: viewport.name, requested: steps.length, ...result };
+        if (forbiddenNavigation) {
+          stepEvidence.status = 'incomplete';
+          stepEvidence.reason = 'navigation_blocked';
+        }
+      } catch {
+        stepEvidence = { viewport: viewport.name, requested: steps.length, status: 'incomplete', results: [], reason: 'playback_unavailable' };
+      }
+    }
+    let afterSteps: ViewportCapture | undefined;
+    if (captureAfterSteps && stepEvidence?.status === 'passed' && !consoleErrors.length) {
+      try {
+        afterSteps = await withTimeout((async () => {
+          await inspected.executeJavaScript(READY_SCRIPT, false);
+          const layout = await inspectLayout();
+          return makeCapture(layout, await webContents.capturePage(captureBounds));
+        })(), 'E_HTML_PREVIEW_AFTER_STEPS_TIMEOUT: final viewport did not settle');
+      } catch {
+        // Keep the initial capture and step results when the final capture is unavailable.
+      }
+    }
     let keyboardEvidence: HtmlPreviewKeyboardEvidence | undefined;
-    const interactions = auditKeyboard
+    const interactions = steps ? {
+        performed: false, ...emptyPageInteractionEvidence(),
+        keyboard: { method: 'tab-key' as const, focusableFound: page.focusableCount,
+          tabStopsVisited: 0, uniqueTabStopsVisited: 0, visibleFocusIndicators: 0,
+          sequence: [], failures: [], warnings: ['Automatic keyboard traversal was not run during explicit steps'] },
+      } : auditKeyboard
       ? await withTimeout(
         (async () => {
           const keyboard = keyboardEvidence = await auditKeyboardTraversal({
@@ -1783,21 +1957,15 @@ async function renderViewport(
       })
       : undefined;
     if (sdk) await withTimeout(sdk.settle(), 'E_HTML_PREVIEW_SDK_TIMEOUT: SDK requests did not settle');
-    const size = image.getSize();
+    if (offline && forbiddenNavigation && !consoleErrors.includes('Offline preview navigation was blocked'))
+      consoleErrors.push('Offline preview navigation was blocked');
     return {
-      evidence: {
-        name: viewport.name,
-        width,
-        height,
-        screenshotWidth: size.width,
-        screenshotHeight: size.height,
-        ...page,
-        consoleErrors,
-      },
-      screenshot: image.toPNG(),
+      ...makeCapture(page, image),
       consoleWarnings,
       ...(sdk ? { sdk: sdk.evidence } : {}),
       ...(interactions ? { interactions } : {}),
+      ...(stepEvidence ? { stepEvidence } : {}),
+      ...(afterSteps ? { afterSteps } : {}),
     };
   } finally {
     try { win.destroy(); } catch { /* best effort */ }
@@ -1820,6 +1988,15 @@ export async function renderResponsiveHtmlPreview(
   options: HtmlPreviewRenderOptions = {},
 ): Promise<HtmlPreviewRenderResult> {
   if (!viewports.length) throw new Error('E_HTML_PREVIEW_VIEWPORT_REQUIRED: at least one viewport is required');
+  const steps = options.steps === undefined ? undefined : parseHtmlPreviewSteps(options.steps);
+  if (typeof steps === 'string') throw new Error(`E_BAD_INPUT: ${steps}`);
+  if (options.captureAfterSteps && !steps) throw new Error('E_BAD_INPUT: capture after steps requires explicit steps');
+  const downloadCheck = options.downloadCheck === undefined ? undefined : parseHtmlPreviewDownloadCheck(options.downloadCheck);
+  if (typeof downloadCheck === 'string') throw new Error(`E_BAD_INPUT: ${downloadCheck}`);
+  if (downloadCheck && (steps || options.interactions === false || !options.fileViewer || options.bridgeJavaScript))
+    throw new Error('E_BAD_INPUT: download_check requires ordinary local HTML preview with interactions enabled');
+  if (steps && (!options.fileViewer || options.bridgeJavaScript || options.interactions === false))
+    throw new Error('E_BAD_INPUT: explicit steps require a plain local HTML path and interactive mode');
   const entryAbs = path.resolve(entryPath);
   const entryReal = fs.realpathSync(entryAbs);
   const entryRootReal = fs.realpathSync(path.dirname(entryReal));
@@ -1831,20 +2008,29 @@ export async function renderResponsiveHtmlPreview(
   }
 
   const bundle = await previewBundle(entryReal);
+  if (steps && bundle) throw new Error('E_BAD_INPUT: explicit steps do not support host SDK apps');
+  if (downloadCheck && bundle) throw new Error('E_BAD_INPUT: download_check does not support host SDK apps');
   const sdkOrigin: { current?: string } = {};
   const blocked = { count: 0, samples: [] as string[] };
   const partition = `html-preview-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
   const ses = electronSession.fromPartition(partition);
   registerPermissionIsolation(ses);
   try {
-    registerNetworkIsolation(ses, entryRootReal, blocked, sdkOrigin, options.bridgeJavaScript);
+    if (steps) ses.enableNetworkEmulation({ offline: true });
+    registerNetworkIsolation(ses, entryRootReal, blocked, sdkOrigin, options.bridgeJavaScript, !!steps);
     // SDK app bundles keep their own shell (see createPreviewSdk).
     const fileViewer = !bundle && options.fileViewer === true;
-    if (fileViewer) registerLocalPreviewProtocol(ses, entryRootReal);
+    if (fileViewer) registerLocalPreviewProtocol(ses, entryRootReal, steps ? blocked : undefined);
     else if (!bundle && options.bridgeJavaScript) registerArtifactPreviewProtocol(ses, entryRootReal, options.bridgeJavaScript);
     const downloads: HtmlPreviewDownloadEvidence[] = [];
     const inlineDownloadMeasurements: Promise<void>[] = [];
+    let checkedCount = 0;
+    let checkedReceipt: HtmlPreviewDownloadCheckEvidence['actual'];
+    let checkedText: Awaited<ReturnType<typeof matchObservedInlineText>>;
+    let checkedMetadataTruncated = false;
+    let checkedSizeObserved = false;
     ses.on('will-download', (event, item) => {
+      if (!downloadCheck && downloads.length >= HTML_PREVIEW_MAX_DIAGNOSTICS) { event.preventDefault(); return; }
       const rawUrl = String(item.getURL?.() || '');
       const urlKind = rawUrl.startsWith('data:')
         ? 'data'
@@ -1853,10 +2039,30 @@ export async function renderResponsiveHtmlPreview(
           : rawUrl.startsWith('file:')
             ? 'file'
             : 'other';
+      const rawFilename = String(item.getFilename?.() || '');
+      const rawMimeType = String(item.getMimeType?.() || '');
+      if (downloadCheck && rawFilename === downloadCheck.filename) {
+        checkedCount++;
+        if (checkedCount === 1) {
+          checkedMetadataTruncated = rawMimeType.length > HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT;
+          const reportedBytes = Number(item.getTotalBytes?.());
+          checkedReceipt = {
+            filename: rawFilename, mimeType: rawMimeType.slice(0, HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT),
+            totalBytes: Number.isSafeInteger(reportedBytes) && reportedBytes > 0 ? reportedBytes : 0, urlKind,
+          };
+          checkedSizeObserved = checkedReceipt.totalBytes > 0;
+          if (downloadCheck.text_contains !== undefined && rawMimeType.length <= HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT) {
+            inlineDownloadMeasurements.push(matchObservedInlineText(rawUrl, rawMimeType, downloadCheck.text_contains).then(result => {
+              checkedText = result;
+              if (result && checkedReceipt) { checkedReceipt.totalBytes = result.totalBytes; checkedSizeObserved = true; }
+            }));
+          }
+        }
+      }
       if (downloads.length < HTML_PREVIEW_MAX_DIAGNOSTICS) {
         const download: HtmlPreviewDownloadEvidence = {
-          filename: boundedDiagnostic(item.getFilename?.()),
-          mimeType: boundedDiagnostic(item.getMimeType?.()),
+          filename: boundedDiagnostic(rawFilename),
+          mimeType: boundedDiagnostic(rawMimeType),
           totalBytes: Math.max(0, Number(item.getTotalBytes?.()) || 0),
           urlKind,
         };
@@ -1869,21 +2075,22 @@ export async function renderResponsiveHtmlPreview(
           inlineDownloadMeasurements.push(
             fetch(rawUrl, { signal: AbortSignal.timeout(1000) })
               .then(response => response.arrayBuffer())
-              .then(bytes => { download.totalBytes = bytes.byteLength; })
+              .then(bytes => {
+                download.totalBytes = bytes.byteLength;
+                if (checkedReceipt && rawFilename === downloadCheck?.filename && checkedCount === 1) {
+                  checkedReceipt.totalBytes = bytes.byteLength;
+                  checkedSizeObserved = true;
+                }
+              })
               .catch(() => { /* retain the unavailable length */ }),
           );
         }
       }
+      // Cancel synchronously after copying the receipt; optional inline decoding never writes a file.
       event.preventDefault();
     });
     const entryUrl = fileViewer ? chatMediaLocalUrl(entryReal) : pathToFileURL(entryReal).toString();
-    const rendered: Array<{
-      evidence: HtmlPreviewViewportEvidence;
-      screenshot: Buffer;
-      consoleWarnings: string[];
-      sdk?: PreviewSdkEvidence;
-      interactions?: RenderInteractionEvidence;
-    }> = [];
+    const rendered: Array<Awaited<ReturnType<typeof renderViewport>>> = [];
     const exerciseInteractions = options.interactions !== false;
     const designAudit = options.designAudit !== false;
     for (const [index, viewport] of viewports.entries()) {
@@ -1893,10 +2100,13 @@ export async function renderResponsiveHtmlPreview(
         entryUrl,
         viewport,
         index === 0,
-        index === 0 && exerciseInteractions,
+        index === 0 && exerciseInteractions && !steps,
         designAudit,
         bundle,
         sdkOrigin,
+        !!steps,
+        index === 0 ? steps : undefined,
+        index === 0 && options.captureAfterSteps === true,
       ));
     }
 
@@ -1906,28 +2116,7 @@ export async function renderResponsiveHtmlPreview(
     for (const item of rendered) {
       const view = item.evidence;
       warnings.push(...item.consoleWarnings.map(message => `${view.name}: ${message}`));
-      if (view.horizontalOverflowPx > 1) {
-        blockers.push(
-          `${view.name}: horizontal overflow is ${view.horizontalOverflowPx}px `
-          + `(scrollWidth ${view.scrollWidth}px > viewport ${view.width}px)`,
-        );
-      }
-      if (view.consoleErrors.length) {
-        blockers.push(`${view.name}: ${view.consoleErrors.length} console/runtime error(s)`);
-      }
-      for (const selector of view.ineffectiveTransforms || []) {
-        blockers.push(`${view.name}: CSS transform does not apply to non-replaced inline box: ${selector}`);
-      }
-      if (view.failedImageCount) {
-        blockers.push(`${view.name}: ${view.failedImageCount} image(s) failed to load`);
-      }
-      if (view.missingAltCount) {
-        warnings.push(`${view.name}: ${view.missingAltCount} image(s) are missing alt attributes`);
-      }
-      if (!view.focusableCount && !item.interactions?.keyboard?.uniqueTabStopsVisited) {
-        warnings.push(`${view.name}: no keyboard-focusable control was detected`);
-      }
-      warnings.push(...designWarnings(view));
+      appendViewportFindings(view, view.name, blockers, warnings, item.interactions?.keyboard?.uniqueTabStopsVisited);
     }
     if (blocked.count) {
       blockers.push(`${blocked.count} external or out-of-directory resource request(s) were blocked`);
@@ -1960,6 +2149,7 @@ export async function renderResponsiveHtmlPreview(
     if (pageInteractions.keyboard.failures.length) {
       blockers.push(`${pageInteractions.keyboard.failures.length} keyboard traversal check(s) failed`);
     }
+    warnings.push(...(pageInteractions.keyboard.warnings ?? []));
     const interactionFailureSamples = pageInteractions.failures
       .slice(0, HTML_PREVIEW_MAX_INTERACTION_SAMPLES)
       .map(boundedDiagnostic)
@@ -2002,10 +2192,87 @@ export async function renderResponsiveHtmlPreview(
       );
     }
 
+    const basePreview: NonNullable<HtmlPreviewEvidence['basePreview']> = {
+      status: blockers.length === 0 ? 'passed' : 'failed',
+      blockerCount: blockers.length,
+    };
+    let downloadCheckEvidence: HtmlPreviewDownloadCheckEvidence | undefined;
+    if (downloadCheck) {
+      downloadCheckEvidence = {
+        status: 'failed', expected: downloadCheck, observedCount: checkedCount,
+        ...(checkedReceipt ? { actual: checkedReceipt } : {}),
+      };
+      if (checkedCount === 0) {
+        downloadCheckEvidence.status = 'incomplete';
+        downloadCheckEvidence.reason = 'download_not_observed';
+      }
+      else if (checkedCount !== 1) {
+        downloadCheckEvidence.status = 'incomplete';
+        downloadCheckEvidence.reason = 'ambiguous_download_receipts';
+      } else if (!checkedReceipt || !checkedReceipt.mimeType || checkedMetadataTruncated
+        || !['data', 'blob', 'file'].includes(checkedReceipt.urlKind)) {
+        downloadCheckEvidence.status = 'incomplete';
+        downloadCheckEvidence.reason = 'download_metadata_unavailable';
+      } else if (downloadCheck.mime_type !== undefined && checkedReceipt.mimeType !== downloadCheck.mime_type) {
+        downloadCheckEvidence.reason = 'mime_type_mismatch';
+      } else if (downloadCheck.text_contains !== undefined && checkedText === undefined) {
+        downloadCheckEvidence.status = 'incomplete';
+        downloadCheckEvidence.reason = 'download_text_unavailable';
+      } else if (!checkedSizeObserved) {
+        downloadCheckEvidence.status = 'incomplete';
+        downloadCheckEvidence.reason = 'download_size_unavailable';
+      } else if (checkedReceipt.totalBytes <= 0) {
+        downloadCheckEvidence.reason = 'download_empty';
+      } else if (checkedText && !checkedText.matched) {
+        downloadCheckEvidence.textMatched = false;
+        downloadCheckEvidence.reason = 'download_text_mismatch';
+      } else {
+        downloadCheckEvidence.status = 'passed';
+        if (checkedText) downloadCheckEvidence.textMatched = true;
+      }
+      if (downloadCheckEvidence.status !== 'passed') blockers.push('Requested download check did not pass');
+    }
+
+    const stepEvidence = steps ? rendered[0]?.stepEvidence ?? {
+      status: 'incomplete' as const, requested: steps.length, viewport: viewports[0].name,
+      results: [], reason: 'playback_unavailable',
+    } : undefined;
+    if (stepEvidence) {
+      if (blocked.count || downloads.length || rendered.some(item => item.evidence.consoleErrors.length)) {
+        stepEvidence.status = 'incomplete';
+        stepEvidence.reason ??= 'preview_boundary_or_runtime_error';
+      }
+      stepEvidence.summary = {
+        passed: stepEvidence.results.filter(row => row.status === 'passed').length,
+        failed: stepEvidence.results.filter(row => row.status === 'failed').length,
+        incomplete: stepEvidence.results.filter(row => row.status === 'incomplete').length,
+        notRun: stepEvidence.requested - stepEvidence.results.length,
+      };
+      if (stepEvidence.status !== 'passed') blockers.push('Explicit preview steps did not pass');
+    }
+    let afterSteps: HtmlPreviewEvidence['afterSteps'];
+    let afterStepsScreenshot: Buffer | undefined;
+    if (options.captureAfterSteps) {
+      const capture = rendered[0]?.afterSteps;
+      if (stepEvidence?.status !== 'passed') {
+        afterSteps = { status: 'incomplete', reason: 'steps_not_passed' };
+      } else if (!capture) {
+        afterSteps = { status: 'incomplete', reason: 'capture_unavailable' };
+        blockers.push('Could not capture the viewport after the preview steps');
+      } else {
+        afterSteps = { status: 'captured', viewport: capture.evidence };
+        afterStepsScreenshot = capture.screenshot;
+        appendViewportFindings(capture.evidence, `${capture.evidence.name} after steps`, blockers, warnings);
+      }
+    }
     return {
       evidence: {
         ok: blockers.length === 0,
+        basePreview,
         entryPath: entryAbs,
+        ...(stepEvidence ? { stepEvidence } : {}),
+        ...(afterSteps ? { afterSteps } : {}),
+        ...(downloadCheckEvidence ? { downloadCheck: downloadCheckEvidence } : {}),
         ...(rendered[0]?.sdk ? { sdk: rendered[0].sdk } : {}),
         ...(rendered.some(item => item.sdk) ? { sdkByViewport: rendered.flatMap(item =>
           item.sdk ? [{ ...item.sdk, viewport: item.evidence.name }] : []) } : {}),
@@ -2032,6 +2299,7 @@ export async function renderResponsiveHtmlPreview(
         },
       },
       screenshots: rendered.map((item) => item.screenshot),
+      ...(afterStepsScreenshot ? { afterStepsScreenshot } : {}),
     };
   } finally {
     await clearPreviewSession(ses);

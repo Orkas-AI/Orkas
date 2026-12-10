@@ -65,6 +65,45 @@ describe('embedded Office page renderer', () => {
     FakeBrowserWindow.instances = [];
   });
 
+  it.each([false, true])('binds the complete Word layout or rejects a missing region page: missing=%s', async missing => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-word-region-'));
+    const ses = fakeSession();
+    const onLayout = vi.fn();
+    mocks.runOfficeCli.mockImplementation(async (args: string[]) => {
+      fs.writeFileSync(args[args.indexOf('-o') + 1], '<html></html>');
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    class RegionWindow extends FakeBrowserWindow {
+      constructor(options: Record<string, unknown>) {
+        super(options);
+        const ordinary = this.webContents.executeJavaScript.getMockImplementation()!;
+        this.webContents.executeJavaScript.mockImplementation(async script => {
+          if (script.includes('orkas-word-region-layout:v1')) {
+            return (missing ? { missingPage: true } : { width: 794, height: 1123, pageCount: 3, page: 2 }) as any;
+          }
+          return ordinary(script);
+        });
+      }
+    }
+    try {
+      const result = renderOfficePageToPng(path.join(cwd, 'source.docx'), cwd, '2', undefined, {
+        loadElectron: async () => ({ BrowserWindow: RegionWindow as any, session: { fromPartition: () => ses as any } }),
+        regionLayout: { onLayout },
+      });
+      if (missing) {
+        await expect(result).rejects.toMatchObject({ code: 'E_OFFICE_RENDER_PAGE_UNAVAILABLE' });
+        expect(onLayout).not.toHaveBeenCalled();
+        expect(FakeBrowserWindow.instances[0].webContents.capturePage).not.toHaveBeenCalled();
+      } else {
+        await result;
+        expect(onLayout).toHaveBeenCalledWith({ page: 2, pageCount: 3, width: 794, height: 1123 });
+        expect(FakeBrowserWindow.instances[0].webContents.capturePage).toHaveBeenCalledWith({ x: 0, y: 0, width: 794, height: 1123 });
+      }
+      expect(mocks.runOfficeCli.mock.calls[0][0]).not.toContain('--page');
+      expect(ses.clearStorageData).toHaveBeenCalled();
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
   it.each([false, true])('keeps the image and reports audit coverage when collection fails=%s', async (fails) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-office-audit-'));
     const audit = { ...unassessedTextCollision('unsupported_text_container'), status: 'partial' };

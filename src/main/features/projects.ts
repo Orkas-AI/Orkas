@@ -62,7 +62,7 @@ import * as autoTasks from './auto_tasks';
 import { readState } from './group_chat/state';
 import { purgeProjectWorkspace } from './user_workspace';
 import { limitNameDisplayText } from '../util/name-limit';
-import { PROJECT_INSTRUCTIONS_CHAR_LIMIT } from '../../../bin/project-instructions-contract.cjs';
+import { PROJECT_INSTRUCTIONS_CHAR_LIMIT, applyProjectInstructionsEdit } from '../../../bin/project-instructions-contract.cjs';
 import { FileSnapshotCache } from '../util/file-snapshot';
 import { fileEditLock } from '../util/locks';
 
@@ -473,11 +473,12 @@ export async function renameProjectForUser(uid: string, projectId: string, name:
 
 // ── Project instructions (ORKAS.md) ─────────────────────────────────────────
 //
-// A per-project markdown file: the project's standing goal + rules, injected
-// into the system prompt of every session that belongs to the project
-// (runner.ts). The USER edits it in the project settings UI; the COMMANDER may
-// and named project actors can replace it via `project_instructions` using
-// the conditional writer.
+// A per-project markdown file: the project's standing rules (the goal has its
+// own record), injected into the system prompt of every session that belongs
+// to the project (runner.ts). The USER edits it in the project settings UI;
+// the COMMANDER and named project actors edit it in place via
+// `project_instructions` (`editProjectInstructions`: one exact passage, or an
+// append).
 
 export { PROJECT_INSTRUCTIONS_CHAR_LIMIT };
 
@@ -549,27 +550,30 @@ export async function writeProjectInstructions(
   });
 }
 
-export type ProjectInstructionsConditionalWriteError =
+export type ProjectInstructionsEditError =
   | ProjectError
-  | 'conflict'
   | 'read_failed';
 
+export type ProjectInstructionsEditResult =
+  | { ok: true }
+  | { ok: false; error: ProjectInstructionsEditError; limit?: number; actual?: number }
+  | { ok: false; error: 'old_text_not_found'; message: string; current: string }
+  | { ok: false; error: 'old_text_ambiguous'; message: string; occurrences: number };
+
 /**
- * Replace ORKAS.md only when it still contains the exact text observed by the
- * caller. Model turns use this compare-and-set path because their prompt can
- * become stale while the user edits project instructions in the UI. All local
- * instruction writers share the same lock, so a renderer save cannot slip
- * between the comparison and the atomic replacement.
+ * Model write path for ORKAS.md: replace one exact passage of the current
+ * rules, or append when `oldText` is undefined. The edit applies to the file as
+ * it is now, under the lock every local instruction writer shares, so a rule
+ * the user saved in the UI during the turn is kept; a passage that no longer
+ * exists is refused with the current text. Inputs come from
+ * `projectInstructionsEditInput`.
  */
-export async function writeProjectInstructionsIfUnchanged(
+export async function editProjectInstructions(
   uid: string,
   projectId: string,
-  expectedContent: string,
-  content: string,
-): Promise<{ ok: true } | { ok: false; error: ProjectInstructionsConditionalWriteError; limit?: number; actual?: number }> {
-  if (content.length > PROJECT_INSTRUCTIONS_CHAR_LIMIT) {
-    return { ok: false, error: 'too_long', limit: PROJECT_INSTRUCTIONS_CHAR_LIMIT, actual: content.length };
-  }
+  oldText: string | undefined,
+  newText: string,
+): Promise<ProjectInstructionsEditResult> {
   return withProjectInstructionsMutationLock(uid, projectId, async () => {
     const cur = await _readProject(uid, projectId);
     if (!cur) return { ok: false, error: 'not_found' };
@@ -579,15 +583,21 @@ export async function writeProjectInstructionsIfUnchanged(
       currentContent = await fsp.readFile(projectInstructionsFile(uid, projectId), 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        log.warn('instructions compare read failed', { uid: maskId(uid), pid: projectId, error: logErrorSummary(err) });
+        log.warn('instructions edit read failed', { uid: maskId(uid), pid: projectId, error: logErrorSummary(err) });
         return { ok: false, error: 'read_failed' };
       }
     }
-    if (currentContent !== expectedContent) return { ok: false, error: 'conflict' };
+    const edited = applyProjectInstructionsEdit(currentContent, oldText, newText);
+    if (!edited.ok) return edited;
+    const content = edited.content;
+    if (content.length > PROJECT_INSTRUCTIONS_CHAR_LIMIT) {
+      return { ok: false, error: 'too_long', limit: PROJECT_INSTRUCTIONS_CHAR_LIMIT, actual: content.length };
+    }
+    if (content === currentContent) return { ok: true };
 
     writeTextAtomicSync(projectInstructionsFile(uid, projectId), content);
     _notifyInstructionsChanged(uid, projectId);
-    log.info('instructions conditionally saved', { uid: maskId(uid), pid: projectId, chars: content.length });
+    log.info('instructions edited', { uid: maskId(uid), pid: projectId, chars: content.length, append: oldText === undefined });
     return { ok: true };
   });
 }

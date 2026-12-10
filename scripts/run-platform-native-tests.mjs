@@ -38,11 +38,13 @@ const commonSuites = [
   'test/main/features/html_preview.test.ts',
   'test/main/features/connectors/local-cli.test.ts',
   'test/main/features/connectors/local-cli-stdio-adapter.test.ts',
+  'test/main/features/connectors/wps365-native-contract.test.ts',
   'test/main/model/local-tools.test.ts',
   'test/main/model/core-agent/video-timeline-tool.test.ts',
   'test/main/model/core-agent/image-studio-tool.test.ts',
   'test/main/model/core-agent/office-tools.test.ts',
   'test/main/model/core-agent/pdf-tools.test.ts',
+  'test/main/features/group_chat/region-question-document.test.ts',
   'test/main/features/office/office_engine.test.ts',
   'test/main/features/notification_permissions.test.ts',
   'test/main/features/connectors/mcp-client.test.ts',
@@ -87,6 +89,7 @@ const platformSuites = process.platform === 'win32'
     ? [
         'test/main/features/platform-foundations.test.ts',
         'test/main/features/user_workspace.test.ts',
+        'test/main/features/local_agents/codex_computer_use.test.ts',
         'test/main/conversation-files.test.ts',
         'test/main/native/notification-permissions-darwin.test.ts',
       ]

@@ -232,6 +232,44 @@ describe('context menu', () => {
     expect(button.children[2].innerHTML).toContain('data-icon="check"');
   });
 
+  // 2026-11-28 browser redesign: grouped menus and an opener that shows its menu is open.
+  it('separates groups without changing keyboard order or item indices', () => {
+    const harness = createHarness();
+    const zoom = vi.fn();
+    harness.window.showContextMenu({ clientX: 20, clientY: 20 }, [
+      { label: 'Auto', onClick: vi.fn() },
+      { label: 'Zoom in', separatorBefore: true, onClick: zoom },
+      { label: 'Phone', separatorBefore: true, onClick: vi.fn() },
+    ]);
+    const menu = harness.menu()!;
+    expect(menu.children.map(child => child.className.split(' ')[0])).toEqual([
+      'context-menu-item', 'context-menu-separator', 'context-menu-item', 'context-menu-separator', 'context-menu-item',
+    ]);
+    expect(menu.children[1].getAttribute('role')).toBe('separator');
+    harness.dispatchDocument('keydown', { key: 'ArrowDown', preventDefault: vi.fn() });
+    harness.dispatchDocument('keydown', { key: 'Enter', preventDefault: vi.fn() });
+    expect(zoom).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a separator on the first item and reports every dismissal to the opener', () => {
+    const harness = createHarness();
+    const onClose = vi.fn();
+    harness.window.showContextMenu({ clientX: 20, clientY: 20 }, [
+      { label: 'Only', separatorBefore: true, onClick: vi.fn() },
+    ], { onClose });
+    expect(harness.menu()!.children.map(child => child.className.split(' ')[0])).toEqual(['context-menu-item']);
+    harness.dispatchDocument('keydown', { key: 'Escape', preventDefault: vi.fn() });
+    expect(onClose).toHaveBeenCalledOnce();
+    // Choosing an item and replacing the menu both end it too, once each.
+    const chosen = vi.fn();
+    harness.window.showContextMenu({ clientX: 20, clientY: 20 }, [{ label: 'Pick', onClick: vi.fn() }], { onClose: chosen });
+    harness.dispatchDocument('keydown', { key: 'Enter', preventDefault: vi.fn() });
+    const replaced = vi.fn();
+    harness.window.showContextMenu({ clientX: 20, clientY: 20 }, [{ label: 'A', onClick: vi.fn() }], { onClose: replaced });
+    harness.window.showContextMenu({ clientX: 20, clientY: 20 }, [{ label: 'B', onClick: vi.fn() }]);
+    expect([onClose, chosen, replaced].map(fn => fn.mock.calls.length)).toEqual([1, 1, 1]);
+  });
+
   it('wraps keyboard navigation, supports Home/End, and ignores IME keystrokes', () => {
     const harness = createHarness();
     const first = vi.fn();

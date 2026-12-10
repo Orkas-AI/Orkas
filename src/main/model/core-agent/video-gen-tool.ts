@@ -30,6 +30,9 @@ const CREDITS_EXHAUSTED_MESSAGE =
   'E_CREDITS_EXHAUSTED: The configured Orkas API key does not have enough credits for this clip. '
   + 'Do not retry until the user tops up the API account; already-produced clips remain saved.';
 
+const MAX_REFERENCE_IMAGES = 30;
+const MAX_REFERENCE_VIDEOS = 10;
+
 export interface VideoGenToolOpts {
   userId: string;
   cid?: string;
@@ -98,7 +101,7 @@ export function createVideoGenTool(opts: VideoGenToolOpts): AgentTool {
         reference_image_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local image paths inside workspace/attachment scope.',
+          description: `Local image paths in workspace/attachments. Max ${MAX_REFERENCE_IMAGES} across paths and URLs combined. Model limits may be lower.`,
         },
         reference_video_urls: {
           type: 'array',
@@ -108,7 +111,7 @@ export function createVideoGenTool(opts: VideoGenToolOpts): AgentTool {
         reference_video_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Local video paths inside the workspace or attachments, for the same uses as reference_video_urls.',
+          description: `Local video paths in workspace/attachments. Max ${MAX_REFERENCE_VIDEOS} across paths and URLs combined. Model limits may be lower.`,
         },
         first_frame: {
           type: 'string',
@@ -199,11 +202,11 @@ export function createVideoGenTool(opts: VideoGenToolOpts): AgentTool {
     const referenceVideoPathInputs: string[] = Array.isArray(input.reference_video_paths)
       ? (input.reference_video_paths as unknown[]).map(String).map((s) => s.trim()).filter(Boolean)
       : [];
-    if (referenceImageUrls.length + referenceImagePathInputs.length > 30) {
-      return { content: 'reference images: at most 30 entries allowed; the configured model may allow fewer', isError: true } as ToolResult;
+    if (referenceImageUrls.length + referenceImagePathInputs.length > MAX_REFERENCE_IMAGES) {
+      return { content: `reference images: at most ${MAX_REFERENCE_IMAGES} entries allowed; the configured model may allow fewer`, isError: true } as ToolResult;
     }
-    if (referenceVideoUrls.length + referenceVideoPathInputs.length > 10) {
-      return { content: 'reference videos: at most 10 entries allowed; the configured model may allow fewer', isError: true } as ToolResult;
+    if (referenceVideoUrls.length + referenceVideoPathInputs.length > MAX_REFERENCE_VIDEOS) {
+      return { content: `reference videos: at most ${MAX_REFERENCE_VIDEOS} entries allowed; the configured model may allow fewer`, isError: true } as ToolResult;
     }
     const operation = input.operation === 'edit' ? 'edit' : 'generate';
     if (operation === 'edit' && referenceVideoUrls.length + referenceVideoPathInputs.length < 1) {

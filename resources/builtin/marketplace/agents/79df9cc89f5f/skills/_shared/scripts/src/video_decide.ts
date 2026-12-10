@@ -210,6 +210,8 @@ export interface PhraseLine {
   pauseAfterSec: number | null;
   /** A short excerpt bounded by silence, for checking audio with no aligned word. */
   review?: Span;
+  /** The line's words with their trimmed times, when asked for (`withWords`). */
+  words?: Word[];
 }
 
 function untranscribedPhrases(words: Word[], quiet: Span[]): Array<Word & { review: Span }> {
@@ -238,7 +240,7 @@ function untranscribedPhrases(words: Word[], quiet: Span[]): Array<Word & { revi
 const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const LEADING_PUNCT = /^[\p{P}\p{S}]/u;
 
-function joinTokens(left: string, right: string): string {
+export function joinTokens(left: string, right: string): string {
   if (!left) return right;
   const a = left[left.length - 1];
   const b = right[0];
@@ -256,7 +258,7 @@ function joinTokens(left: string, right: string): string {
  * least PHRASE_MIN_PAUSE_SEC are shown inline as `(0.31s)`. Pure.
  */
 export function packTranscriptPhrases(words: Word[], silences: Span[], opts: {
-  breakSec?: number; segments?: boolean; includeUntranscribed?: boolean;
+  breakSec?: number; segments?: boolean; includeUntranscribed?: boolean; withWords?: boolean;
 } = {}): PhraseLine[] {
   const breakSec = isNum(opts.breakSec) && opts.breakSec > 0 ? opts.breakSec : PHRASE_BREAK_SEC;
   const quiet = silences
@@ -329,10 +331,12 @@ export function packTranscriptPhrases(words: Word[], silences: Span[], opts: {
         lines.push(current);
       }
       current = { startSec, endSec: w.endSec, text: w.text, pauseAfterSec: null, ...(w.review ? { review: w.review } : {}) };
+      if (opts.withWords && !w.review) current.words = [{ text: w.text, startSec: w.startSec, endSec: w.endSec }];
     } else {
       const marked = gap.sec >= PHRASE_MIN_PAUSE_SEC ? `${current.text} (${gap.sec.toFixed(2)}s)` : current.text;
       current.text = gap.sec >= PHRASE_MIN_PAUSE_SEC ? `${marked} ${w.text}` : joinTokens(current.text, w.text);
       current.endSec = Math.max(current.endSec, w.endSec);
+      current.words?.push({ text: w.text, startSec: w.startSec, endSec: w.endSec });
     }
     previousEnd = Math.max(previousEnd, w.endSec);
   }

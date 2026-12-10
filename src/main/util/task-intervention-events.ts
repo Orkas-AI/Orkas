@@ -3,11 +3,11 @@
  * action gate. Producers may live in model, feature, or IPC code, so this
  * registry deliberately has no Electron or feature dependency.
  *
- * The native task-notification feature is the only production consumer. It
- * applies account, preference, foreground, and OS-support policy; publishing
- * here never implies that a system notification will be shown.
+ * Consumers apply their own account and preference policies. Native task
+ * notifications also check foreground state and OS support before display.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from '../logger';
 
 const log = createLogger('task-intervention-events');
@@ -24,6 +24,7 @@ export interface TaskInterventionEvent {
   bash_request_id?: string;
   user_id: string;
   conversation_id: string;
+  run_id?: string;
   kind: TaskInterventionKind;
 }
 
@@ -35,6 +36,15 @@ const _listeners: Set<TaskInterventionListener> =
 const _INTERACTIVE_WAITING_KEY = Symbol.for('orkas.task_intervention.interactive_waiting');
 const _interactiveWaiting: Set<string> =
   ((globalThis as any)[_INTERACTIVE_WAITING_KEY] ??= new Set<string>());
+type TaskInterventionOrigin = Pick<TaskInterventionEvent, 'user_id' | 'conversation_id' | 'run_id'>;
+const ORIGIN_KEY = Symbol.for('orkas.task_intervention.origin');
+const taskInterventionOrigin = ((globalThis as typeof globalThis & {
+  [ORIGIN_KEY]?: AsyncLocalStorage<TaskInterventionOrigin>;
+})[ORIGIN_KEY] ??= new AsyncLocalStorage<TaskInterventionOrigin>());
+
+export function withTaskInterventionOrigin<T>(origin: TaskInterventionOrigin, action: () => T): T {
+  return taskInterventionOrigin.run(origin, action);
+}
 
 export function subscribeTaskInterventions(listener: TaskInterventionListener): () => void {
   _listeners.add(listener);
@@ -43,8 +53,12 @@ export function subscribeTaskInterventions(listener: TaskInterventionListener): 
 
 export function emitTaskIntervention(event: TaskInterventionEvent): void {
   if (!event.attention_id || !event.user_id || !event.conversation_id) return;
+  const origin = taskInterventionOrigin.getStore();
+  const signal = !event.run_id && origin?.run_id && origin.user_id === event.user_id
+    && origin.conversation_id === event.conversation_id
+    ? { ...event, run_id: origin.run_id } : event;
   for (const listener of _listeners) {
-    try { listener(event); }
+    try { listener(signal); }
     catch (error) {
       // An attention layer must never break the gated task operation.
       log.warn('task intervention listener failed', { error });

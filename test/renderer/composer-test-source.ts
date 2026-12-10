@@ -9,7 +9,7 @@ const parsed = ts.createSourceFile('composer-input.js', source, ts.ScriptTarget.
 // model/Electron cases; no reimplementation of the accessor behavior lives here.
 const names = new Set(['_composerElement', '_composerApi', 'composerText', 'composerSetText',
   'composerHasText', 'composerIncludes', 'composerSelection', 'composerSetSelection', 'composerChangeEvent', 'composerNotify',
-  'composerSnapshot', 'composerBindOwner', 'composerSetDisabled', 'composerPlaceholder', 'composerSetPlaceholder']);
+  'composerSnapshot', 'composerBindOwner', 'composerDiscardStoredDraft', 'composerSetDisabled', 'composerPlaceholder', 'composerSetPlaceholder']);
 export const composerAccessorSource = 'var _composerNavigationEpoch; _composerNavigationEpoch ??= 0;\n' + parsed.statements.filter(node =>
   ts.isFunctionDeclaration(node) && names.has(node.name?.text || '')).map(node => node.getText(parsed)).join('\n');
 

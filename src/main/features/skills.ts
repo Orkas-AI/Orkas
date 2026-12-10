@@ -24,6 +24,7 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import AdmZip from 'adm-zip';
+import { parseFrontmatter as parsePortableSkillFrontmatter } from '../../core-agent/src/skills/frontmatter';
 
 import {
   userSkillsDir, userSkillChatDir, userSessionFile, WS_ROOT, SRC_ROOT,
@@ -38,6 +39,8 @@ import { t, buildLanguageDirective, descriptionLang } from '../i18n';
 import { buildAttachmentManifest } from './chat_attachments';
 import { getLanguage } from './config';
 import { logErrorSummary } from '../util/log-redact';
+import { downloadBinaryWithProxyPolicy, isPublicRemoteIp, publicHttpsDownloadUrl } from '../util/proxy-dispatcher';
+import { repositoryCliNames } from './packages';
 import {
   appendEditChatCommentaryProcessItem,
   ensureEditChatRuntimeProcessItem,
@@ -300,13 +303,22 @@ interface SkillImportMetadata {
   targets: Record<string, string>;
 }
 
+interface SkillUrlImport {
+  id: string;
+  url: string;
+  version: string;
+  preview?: { fingerprint: string; offset: number; choices: { key: string; name: string }[] };
+}
+
 export interface SkillChatMeta {
   session_id?: string;
   import_metadata?: SkillImportMetadata;
+  url_import?: SkillUrlImport;
   [k: string]: unknown;
 }
 
 export interface SkillOrkasMeta {
+  imported_name?: string;
   category?: string;
   descriptions?: { zh?: string; en?: string; [lang: string]: string | undefined };
   description_zh?: string;
@@ -347,6 +359,7 @@ export function parseSkillFrontmatter(text: string): SkillFrontmatter {
   const end = frontmatterCloseIndex(text);
   if (end === -1) return meta;
   const lines = text.slice(3, end).split('\n');
+  let portable: Record<string, string> | undefined;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line || !line.trim()) continue;
@@ -359,7 +372,12 @@ export function parseSkillFrontmatter(text: string): SkillFrontmatter {
     if (!key) continue;
 
     if (!raw) continue;
-    meta[key] = _parseFrontmatterScalar(raw);
+    if (/^[|>][+-]?\d*$/.test(raw)) {
+      portable ??= parsePortableSkillFrontmatter(text).data;
+      meta[key] = portable[key] || '';
+    } else {
+      meta[key] = _parseFrontmatterScalar(raw);
+    }
   }
   return meta;
 }
@@ -814,7 +832,7 @@ async function _allSkillListingsCached(): Promise<SkillCatalogSnapshot> {
           const meta = parseSkillFrontmatter(fs.readFileSync(skillMd, 'utf8'));
           const sidecar = readSkillOrkasMetaSync(skillDir);
           descPair = _resolveSkillDescriptions(meta, sidecar);
-          displayName = meta.name as string || name;
+          displayName = sidecar.imported_name === meta.name ? name : meta.name as string || name;
           category = _resolveSkillCategory(meta, sidecar);
           status = _resolveSkillStatus(meta, sidecar) || undefined;
           ownerAgent = typeof meta.ownerAgent === 'string' ? meta.ownerAgent.trim() : '';
@@ -1192,8 +1210,8 @@ function _getCustomSkillForUser(skillId: string, userId: string): CustomSkill | 
   if (fs.existsSync(md)) {
     try {
       const { meta } = splitSkillMd(fs.readFileSync(md, 'utf8'));
-      name = meta.name || skillId;
       const sidecar = readSkillOrkasMetaSync(d);
+      name = sidecar.imported_name === meta.name ? skillId : meta.name || skillId;
       descPair = _resolveSkillDescriptions(meta, sidecar);
       category = _resolveSkillCategory(meta, sidecar);
       status = _resolveSkillStatus(meta, sidecar);
@@ -1309,7 +1327,23 @@ export async function updateCustomSkill(
     try { ({ meta, body } = splitSkillMd(fs.readFileSync(md, 'utf8'))); }
     catch { /* ignore */ }
   }
-  const newName = Object.prototype.hasOwnProperty.call(updates, 'name') ? (updates.name as string) : (meta.name || skillId);
+  const sidecar = readSkillOrkasMetaSync(d);
+  if (sidecar.imported_name && Object.keys(updates).every(key => key === 'category')) {
+    const proposed = mergeSkillOrkasMeta(sidecar, updates);
+    const reports = await validateWithOperatorPolicy(userId, { kind: 'files', files: [
+      { relpath: '_meta.json', content: JSON.stringify(proposed, null, 2) },
+    ] });
+    if (userId !== getActiveUserId() || options.isCancelled?.() || reports.some(hasBlockingOperatorPolicy)
+      || JSON.stringify(readSkillOrkasMetaSync(d)) !== JSON.stringify(sidecar)) {
+      throw new Error(t('quality.operator.incomplete'));
+    }
+    writeJsonSync(skillMetaFile(d), proposed);
+    _invalidateSkillListCache({ userId });
+    invalidateCoreAgentSkills().catch(() => {});
+    return _getCustomSkillForUser(skillId, userId);
+  }
+  const newName = Object.prototype.hasOwnProperty.call(updates, 'name') ? (updates.name as string)
+    : (sidecar.imported_name === meta.name ? skillId : meta.name || skillId);
   // Resolve descriptions: explicit localized updates win; a single
   // `description` update belongs to the current UI language; otherwise carry
   // over the persisted pair (re-parsed from frontmatter).
@@ -1330,7 +1364,6 @@ export async function updateCustomSkill(
     ? String(updates.category || '')
     : _resolveSkillCategory(meta, readSkillOrkasMetaSync(d));
 
-  const sidecar = readSkillOrkasMetaSync(d);
   const proposedSidecar = _stripSkillSidecarDescriptions(mergeSkillOrkasMeta(sidecar, {
     category: newCategory,
     status: String(meta.status || meta.state || sidecar.status || 'approved'),
@@ -1351,11 +1384,11 @@ export async function updateCustomSkill(
   // the edge case where the user crashes mid-edit before clicking Done.
   if (newName !== skillId && !options.skipRename) {
     const err = validateSkillName(newName);
-    if (err) throw new Error(err);
+    if (err) throw Object.assign(new Error(err), { code: 'invalid_skill_name' });
     const target = customSkillDir(newName, userId);
-    if (fs.existsSync(target)) throw new Error(t('skills.errors.skill_exists', { name: newName }));
+    if (fs.existsSync(target)) throw Object.assign(new Error(t('skills.errors.skill_exists', { name: newName })), { code: 'skill_exists' });
     if (fs.existsSync(path.join(userMarketplaceSkillsDir(userId), newName))) {
-      throw new Error(t('skills.errors.builtin_conflict', { name: newName }));
+      throw Object.assign(new Error(t('skills.errors.builtin_conflict', { name: newName })), { code: 'builtin_conflict' });
     }
     fs.renameSync(d, target);
     d = target;
@@ -1600,8 +1633,19 @@ function _walkImportSource(root: string): {
   return { files, fileCount, totalBytes };
 }
 
+// Closed, content-free directory import diagnostics. Preserve the localized error
+// and all import decisions; only the desktop result carries this locating code.
+type DirectoryImportFailureCode =
+  | 'name_invalid' | 'import_path_not_absolute' | 'import_source_unavailable'
+  | 'import_source_inaccessible' | 'import_path_not_dir' | 'import_source_refused'
+  | 'import_empty' | 'import_too_many_files' | 'import_too_large' | 'import_no_skill_md'
+  | 'import_name_conflict' | 'import_source_validation' | 'import_stage_prepare_failed'
+  | 'import_copy_failed' | 'import_metadata_failed' | 'quality_validation'
+  | 'import_activation_failed' | 'import_create_failed';
+
 export interface ImportResult {
   ok: boolean;
+  code?: DirectoryImportFailureCode;
   skill?: CustomSkill;
   skills?: CustomSkill[];
   seedModelText?: string;
@@ -1610,6 +1654,7 @@ export interface ImportResult {
   // text, not as visible UI copy.
   seedMessage?: string | false;
   report?: QualityReport;
+  forceable?: false;
   skillId?: string;
   failures?: ImportFailure[];
   error?: string;
@@ -1734,20 +1779,38 @@ function _filesForSourceSkillRoot(
       }
       return true;
     })
-    .map((f) => ({ ...f, rel: path.relative(resolvedRoot, f.src).replace(/\\/g, '/') }))
+    .map((f) => ({ ...f, rel: path.relative(resolvedRoot, f.src).split(path.sep).join('/') }))
     .filter((f) => f.rel && !f.rel.startsWith('..') && f.rel !== '.');
 }
 
-function _copyImportedSkillFilesPreservingSource(skillDir: string, files: { src: string; rel: string; size: number }[], fallbackName = path.basename(skillDir)): void {
-  for (const { src, rel } of files) {
-    const dst = path.join(skillDir, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    if (rel.toUpperCase() === 'SKILL.MD') {
-      const raw = fs.readFileSync(src, 'utf8');
-      writeTextAtomicSync(dst, normalizeSkillMdForWrite(raw, fallbackName));
-    } else {
-      fs.copyFileSync(src, dst);
+function _checkImportPaths(entries: Iterable<{ rel: string; file: boolean }>): boolean {
+  const seen = new Map<string, { name: string; file: boolean }>();
+  for (const { rel, file } of entries) {
+    const parts = rel.split('/');
+    let name = '';
+    for (const [index, part] of parts.entries()) {
+      if (!part || part === '.' || part === '..' || /[\\:*?"<>|\u0000-\u001f]/.test(part)
+        || /[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)) return false;
+      name += (name ? '/' : '') + part;
+      const isFile = file && index === parts.length - 1;
+      const key = name.normalize('NFC').toLowerCase();
+      const previous = seen.get(key);
+      if (previous && (previous.name !== name || previous.file || isFile)) return false;
+      if (!previous) seen.set(key, { name, file: isFile });
     }
+  }
+  return true;
+}
+
+function _copyImportedSkillFilesPreservingSource(skillDir: string, files: { src: string; rel: string; size: number }[]): void {
+  for (const { src, rel, size } of files) {
+    const dst = path.join(skillDir, rel);
+    const stat = fs.lstatSync(src);
+    if (!stat.isFile() || stat.size !== size || fs.realpathSync.native(src) !== src) {
+      throw new Error('Skill source changed before copying');
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
   }
 }
 
@@ -1769,10 +1832,21 @@ function _dropSourceMetaFiles(files: { src: string; rel: string; size: number }[
   return files.filter((f) => path.basename(f.rel).toLowerCase() !== '_meta.json');
 }
 
+function _readSourceSkillSidecar(root: string): SkillOrkasMeta {
+  const file = skillMetaFile(root);
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isFile() && stat.size <= 64 * 1024 && fs.realpathSync.native(file) === file) {
+      return readSkillOrkasMetaSync(root);
+    }
+  } catch { /* optional legacy metadata */ }
+  return {};
+}
+
 function _sourceSkillImportDescription(sourceSkillMd: string, fallback: string): string {
   try {
     const meta = parseSkillFrontmatter(fs.readFileSync(sourceSkillMd, 'utf8'));
-    const sidecar = readSkillOrkasMetaSync(path.dirname(sourceSkillMd));
+    const sidecar = _readSourceSkillSidecar(path.dirname(sourceSkillMd));
     const desc = _resolveSkillDescriptions(meta, sidecar);
     const lang = descriptionLang(getLanguage());
     return lang === 'zh'
@@ -1783,23 +1857,23 @@ function _sourceSkillImportDescription(sourceSkillMd: string, fallback: string):
   }
 }
 
-function _sourceSkillInstallMeta(sourceRoot: string, sourceSkillMd: string): SkillOrkasMeta {
-  let filePatch: SkillOrkasMeta = {};
-  try {
-    filePatch = _skillSidecarPatchFromFrontmatter(splitSkillMd(fs.readFileSync(sourceSkillMd, 'utf8')).meta);
-  } catch { /* best effort */ }
-  const sourceMeta = readSkillOrkasMetaSync(sourceRoot);
+function _sourceSkillInstallMeta(sourceRoot: string, meta: SkillFrontmatter): SkillOrkasMeta {
+  const sourceMeta = _readSourceSkillSidecar(sourceRoot);
   const category = normalizeMarketplaceCategoryCode(
-    typeof filePatch.category === 'string' ? filePatch.category : (
+    typeof meta.category === 'string' ? meta.category : (
       typeof sourceMeta.category === 'string' ? sourceMeta.category : ''
     ),
     DEFAULT_MARKETPLACE_CATEGORY_CODE,
   );
-  const status = String(filePatch.status || sourceMeta.status || sourceMeta.state || 'approved').trim() || 'approved';
-  // Bootstrap only. The visible metadata-check chat rewrites _meta.json with
-  // model-authored category/routing, so source bookkeeping or legacy fields
-  // must not leak into the installed skill.
-  return { category, status };
+  const legacyDescriptions = _sidecarBilingualDescriptions(sourceMeta);
+  return {
+    category,
+    status: 'approved',
+    imported_name: String(meta.name || '').trim(),
+    ...(!meta.description && !meta.description_zh && !meta.description_en && legacyDescriptions.description_en
+      ? { descriptions: { zh: legacyDescriptions.description_zh, en: legacyDescriptions.description_en } }
+      : {}),
+  };
 }
 
 function _sourceSkillMetadataSeed(createdSkills: CustomSkill[]): string {
@@ -1824,158 +1898,138 @@ function _hasNonOverrideableAuthoringViolation(report: QualityReport): boolean {
   return hasBlockingOperatorPolicy(report) || report.violations.some((violation) => violation.rule === 'skill_script_requires_runner');
 }
 
+interface SkillInstallDraft {
+  id: string;
+  version: string;
+}
+
 async function _installSourceSkillRoots(
   name: string | null,
-  description: string | null,
-  _realSrc: string,
   files: { src: string; rel: string; size: number }[],
   sourceRoots: string[],
   totalBytes: number,
   opts: {
-    force?: boolean;
     continueOnError?: boolean;
     rejectExisting?: boolean;
-    requireSkillMd?: boolean;
     beforeCopy?: () => void;
     seedMetadataChat?: boolean;
+    draft?: SkillInstallDraft;
   } = {},
 ): Promise<ImportResult> {
   const uid = getActiveUserId();
+  const parent = userSkillsDir(uid);
+  // The sync scanner excludes .tmp trees within Skills.
+  const stagingRoot = path.join(parent, '.tmp');
   const metadataTargets: Record<string, string> = Object.create(null);
   const reserved = new Set<string>();
-  const createdIds: string[] = [];
   const createdSkills: CustomSkill[] = [];
   const failures: ImportFailure[] = [];
-  const single = sourceRoots.length === 1;
-
-  const rollbackCreated = async (): Promise<void> => {
-    for (const id of createdIds) {
-      try { await deleteCustomSkill(id); } catch { /* best-effort rollback */ }
-    }
-  };
+  let firstFailureCode: DirectoryImportFailureCode | undefined;
 
   for (const sourceRoot of sourceRoots) {
     const sourceName = path.basename(sourceRoot) || 'skill';
     const sourceSkillMd = path.join(sourceRoot, 'SKILL.md');
-    const baseName = single && (name || '').trim()
-      ? (name || '').trim()
-      : _skillNameFromSourceSkillMd(sourceSkillMd, sourceRoot);
-    const nameTaken = reserved.has(baseName)
-      || fs.existsSync(customSkillDir(baseName))
-      || fs.existsSync(path.join(userMarketplaceSkillsDir(getActiveUserId()), baseName));
-    if (opts.rejectExisting && nameTaken) {
-      const failure: ImportFailure = {
-        sourceName,
-        skillId: baseName,
-        error: t('skills.errors.skill_exists', { name: baseName }),
-      };
-      failures.push(failure);
-      if (!opts.continueOnError) {
-        await rollbackCreated();
-        return { ok: false, error: failure.error, failures };
-      }
-      continue;
-    }
-
-    const effectiveName = opts.rejectExisting
-      ? (reserved.add(baseName), baseName)
-      : _dedupeImportName(baseName, reserved);
-    const effectiveDesc = single && (description || '').trim()
-      ? (description || '').trim()
-      : _sourceSkillImportDescription(sourceSkillMd, t('skills.import.default_desc_dir'));
-    let created: CustomSkill | null = null;
-    const uid = getActiveUserId();
-    const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-policy-import-'));
+    const baseName = (sourceRoots.length === 1 ? name?.trim() : '') || _skillNameFromSourceSkillMd(sourceSkillMd, sourceRoot);
+    const replacingDraft = opts.draft?.id === baseName;
+    const marketplaceConflict = fs.existsSync(path.join(userMarketplaceSkillsDir(uid), baseName));
+    const nameTaken = marketplaceConflict || reserved.has(baseName)
+      || (!replacingDraft && fs.existsSync(customSkillDir(baseName, uid)));
+    const effectiveName = opts.rejectExisting ? baseName : _dedupeImportName(baseName, reserved);
+    const target = customSkillDir(effectiveName, uid);
+    let failure: ImportFailure | undefined;
+    let failureCode: DirectoryImportFailureCode = 'import_source_validation';
+    let stage = '';
+    let draftBackup = '';
+    let activated = false;
     try {
-      if (opts.requireSkillMd) {
-        // Check the source before normalization can fill a missing name or
-        // description. Native import accepts an existing Skill, not a draft.
-        const report = validateSkillFile({ relpath: 'SKILL.md', content: fs.readFileSync(sourceSkillMd, 'utf8') });
-        const invalidIdentity = report.violations.some((violation) =>
-          violation.rule === 'frontmatter_name_invalid'
-          || (violation.rule === 'frontmatter_description_missing'
-            && !_sourceSkillImportDescription(sourceSkillMd, '')));
-        if (!report.ok || invalidIdentity) {
-          report.ok = false;
-          const failure: ImportFailure = {
-            sourceName, skillId: effectiveName, error: t('skills.errors.validation_blocked'), report,
-          };
-          failures.push(failure);
-          if (!opts.continueOnError) {
-            await rollbackCreated();
-            return { ok: false, error: failure.error, report, failures };
+      if (opts.rejectExisting && nameTaken) {
+        failureCode = 'import_name_conflict';
+        failure = { sourceName, skillId: baseName, error: t('skills.errors.skill_exists', { name: baseName }) };
+      } else {
+        if (validateSkillName(effectiveName) || !_checkImportPaths([{ rel: effectiveName, file: false }])) {
+          throw new Error('Invalid Skill install id');
+        }
+        opts.beforeCopy?.();
+        const rootFiles = _dropSourceMetaFiles(_filesForSourceSkillRoot(sourceRoot, files, sourceRoots));
+        if (!rootFiles.some(file => file.rel === 'SKILL.md' && file.size <= 64 * 1024)
+          || !_checkImportPaths(rootFiles.map(file => ({ rel: file.rel, file: true })))) {
+          throw new Error('Skill entry exceeds limits or package paths are unsafe');
+        }
+        failureCode = 'import_stage_prepare_failed';
+        fs.mkdirSync(stagingRoot, { recursive: true });
+        if (!fs.lstatSync(stagingRoot).isDirectory()) throw new Error('Invalid Skill staging directory');
+        stage = fs.mkdtempSync(path.join(stagingRoot, 'skill-import-'));
+        failureCode = 'import_copy_failed';
+        _copyImportedSkillFilesPreservingSource(stage, rootFiles);
+        failureCode = 'import_metadata_failed';
+        const entryFile = path.join(stage, 'SKILL.md');
+        const entry = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(entryFile));
+        const frontmatter = parseSkillFrontmatter(entry);
+        const meta = _sourceSkillInstallMeta(sourceRoot, frontmatter);
+        writeJsonSync(skillMetaFile(stage), meta);
+    failureCode = 'quality_validation';
+        const [report] = await validateWithOperatorPolicy(uid, {
+          kind: 'directory', dir: stage, options: { externalImport: true },
+        });
+        if (!/^\uFEFF?---[ \t]*\r?\n/.test(entry) || validateSkillName(meta.imported_name || '')) report.ok = false;
+        if (!report.ok) {
+          failure = { sourceName, skillId: effectiveName, error: t('skills.errors.validation_blocked'), report };
+        } else {
+          failureCode = 'import_activation_failed';
+          if (getActiveUserId() !== uid) throw new Error('Account changed before Skill install');
+          fs.utimesSync(entryFile, new Date(), new Date());
+          if (replacingDraft) {
+            if (_sourceSkillMetadataVersion(target) !== opts.draft!.version || !_isPristineImportDraftSkillSync(effectiveName)) {
+              throw new Error('Skill draft changed before import');
+            }
+            draftBackup = stage + '.draft';
+            fs.renameSync(target, draftBackup);
+          } else if (fs.existsSync(target)) {
+            throw new Error('Skill install target changed');
           }
-          continue;
+          // Keep the ordinary create path's freshness for sync tombstones.
+          fs.renameSync(stage, target);
+          stage = '';
+          activated = true;
+          const fresh = _getCustomSkillForUser(effectiveName, uid)!;
+          createdSkills.push(fresh);
+          reserved.add(effectiveName);
+          if (opts.seedMetadataChat) metadataTargets[effectiveName] = _sourceSkillMetadataVersion(target) || '';
+          void persistQualityReport({ uid, kind: 'skill', id: effectiveName, report });
         }
       }
-      opts.beforeCopy?.();
-      const rootFiles = _dropSourceMetaFiles(_filesForSourceSkillRoot(sourceRoot, files, sourceRoots));
-      _copyImportedSkillFilesPreservingSource(staged, rootFiles, effectiveName);
-      writeSkillOrkasMetaFullSync(staged, _sourceSkillInstallMeta(sourceRoot, sourceSkillMd));
-      const [report] = await validateWithOperatorPolicy(uid, { kind: 'directory', dir: staged });
-      if (uid !== getActiveUserId()) throw new Error(t('quality.operator.incomplete'));
-      void persistQualityReport({
-        uid: getActiveUserId(), kind: 'skill', id: effectiveName, report,
-      });
-      if (!report.ok && (opts.force !== true || _hasNonOverrideableAuthoringViolation(report))) {
-        const failure: ImportFailure = {
-          sourceName,
-          skillId: effectiveName,
-          error: t('skills.errors.validation_blocked'),
-          report,
-        };
-        failures.push(failure);
-        if (!opts.continueOnError) {
-          await rollbackCreated();
-          return {
-            ok: false,
-            error: failure.error,
-            report,
-            skillId: effectiveName,
-            failures,
-          };
+    } catch (error) {
+      if (draftBackup && !fs.existsSync(target)) {
+        try { fs.renameSync(draftBackup, target); }
+        catch (restoreError) {
+          log.warn('Could not restore Skill import draft', { error: logErrorSummary(restoreError) });
         }
-        continue;
       }
-
-      opts.beforeCopy?.();
-      created = _createCustomSkillSync(effectiveName, effectiveDesc);
-      if (!created) throw new Error(t('skills.errors.create_failed'));
-      fs.cpSync(staged, customSkillDir(created.id), { recursive: true });
-      const version = opts.seedMetadataChat ? _sourceSkillMetadataVersion(customSkillDir(created.id, uid)) : undefined;
-      const fresh = await getCustomSkill(created.id);
-      if (!fresh) throw new Error(t('skills.errors.create_failed'));
-      if (opts.seedMetadataChat) metadataTargets[created.id] = version || '';
-      createdIds.push(created.id);
-      createdSkills.push(fresh);
-    } catch (err) {
-      if (created) {
-        try { await deleteCustomSkill(created.id); } catch { /* best-effort rollback */ }
-      }
-      const failure: ImportFailure = {
-        sourceName,
-        ...(created?.id ? { skillId: created.id } : {}),
-        error: opts.continueOnError
-          ? t('skills.errors.package_item_failed')
-          : t('skills.errors.copy_failed', { message: (err as Error).message }),
-      };
+      failure = { sourceName, skillId: effectiveName, error: t('skills.errors.package_item_failed') };
+      log.warn('Skill package install failed', { error: logErrorSummary(error) });
+    } finally {
+      try {
+        if (stage) fs.rmSync(stage, { recursive: true, force: true });
+        if (activated && draftBackup) fs.rmSync(draftBackup, { recursive: true, force: true });
+        fs.rmdirSync(stagingRoot);
+      } catch { /* another import or a recoverable staging artifact may exist */ }
+    }
+    if (failure) {
       failures.push(failure);
-      log.warn('import-dir skill install failed', {
-        source_type: 'skill_root',
-        created_count: createdIds.length,
-        error: logErrorSummary(err),
-      });
+      firstFailureCode ??= failureCode;
       if (!opts.continueOnError) {
-        await rollbackCreated();
-        return { ok: false, error: failure.error, failures };
+        for (const created of createdSkills) await deleteCustomSkill(created.id);
+        return { ok: false, error: failure.error, report: failure.report, forceable: false, skillId: failure.skillId, failures,
+          ...(opts.seedMetadataChat ? { code: failureCode } : {}) };
       }
-    } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+    }
   }
 
   if (createdSkills.length === 0) {
     return {
       ok: false,
       error: failures[0]?.error || t('skills.errors.create_failed'),
+      ...(opts.seedMetadataChat ? { code: firstFailureCode ?? 'import_create_failed' } : {}),
       ...(failures.length ? { failures } : {}),
     };
   }
@@ -2090,7 +2144,18 @@ export async function createFromUrl(
     });
     return { ok: false, error: t('skills.errors.create_failed') };
   }
-  markSkillImportDraftSync(customSkillDir(created.id), 'url');
+  const dir = customSkillDir(created.id);
+  markSkillImportDraftSync(dir, 'url');
+  let importMetadataId: string | undefined;
+  if (_skillUrlSource(trimmedUrl) || sourceType === 'raw_skill' || sourceType === 'archive') {
+    const version = _sourceSkillMetadataVersion(dir);
+    if (version) {
+      importMetadataId = crypto.randomUUID();
+      writeJsonSync(skillChatMetaPath(getActiveUserId(), created.id), {
+        url_import: { id: importMetadataId, url: trimmedUrl, version },
+      } satisfies SkillChatMeta);
+    }
+  }
 
   log.info('url import seeded edit chat', {
     source_type: sourceType,
@@ -2104,6 +2169,7 @@ export async function createFromUrl(
     skill: created,
     seedModelText,
     seedMessage: seedModelText,
+    ...(importMetadataId ? { importMetadataId } : {}),
   };
 }
 
@@ -2228,46 +2294,46 @@ export async function createFromDir(
     requireSkillMd?: boolean;
   } = {},
 ): Promise<ImportResult> {
+  const nameError = name?.trim() ? validateSkillName(name.trim()) : '';
+  if (nameError) return { ok: false, code: 'name_invalid', error: nameError };
   if (!srcDir || !path.isAbsolute(srcDir)) {
-    return { ok: false, error: t('skills.errors.path_not_absolute') };
+    return { ok: false, code: 'import_path_not_absolute', error: t('skills.errors.path_not_absolute') };
   }
   let realSrc: string;
   try { realSrc = fs.realpathSync(srcDir); }
-  catch { return { ok: false, error: t('errors.dir_not_exists') }; }
+  catch { return { ok: false, code: 'import_source_unavailable', error: t('errors.dir_not_exists') }; }
 
   let st: fs.Stats;
   try { st = fs.statSync(realSrc); }
-  catch { return { ok: false, error: t('skills.errors.dir_inaccessible') }; }
-  if (!st.isDirectory()) return { ok: false, error: t('skills.errors.path_not_dir') };
+  catch { return { ok: false, code: 'import_source_inaccessible', error: t('skills.errors.dir_inaccessible') }; }
+  if (!st.isDirectory()) return { ok: false, code: 'import_path_not_dir', error: t('skills.errors.path_not_dir') };
 
   const black = _isBlacklistedImportSource(realSrc);
-  if (black.blocked) return { ok: false, error: t('skills.errors.import_refused', { reason: black.reason || '' }) };
+  if (black.blocked) return { ok: false, code: 'import_source_refused', error: t('skills.errors.import_refused', { reason: black.reason || '' }) };
 
   // Stats walk first so we fail fast before any copy.
   const { files, fileCount, totalBytes } = _walkImportSource(realSrc);
-  if (fileCount === 0) return { ok: false, error: t('skills.errors.dir_empty') };
+  if (fileCount === 0) return { ok: false, code: 'import_empty', error: t('skills.errors.dir_empty') };
   if (fileCount > IMPORT_MAX_FILES) {
-    return { ok: false, error: t('skills.errors.too_many_files', { count: fileCount, max: IMPORT_MAX_FILES }) };
+    return { ok: false, code: 'import_too_many_files', error: t('skills.errors.too_many_files', { count: fileCount, max: IMPORT_MAX_FILES }) };
   }
   if (totalBytes > IMPORT_MAX_BYTES) {
-    return { ok: false, error: t('skills.errors.too_large', { mb: (totalBytes / 1024 / 1024).toFixed(1) }) };
+    return { ok: false, code: 'import_too_large', error: t('skills.errors.too_large', { mb: (totalBytes / 1024 / 1024).toFixed(1) }) };
   }
 
   const sourceRoots = _findSourceSkillRoots(realSrc, files);
   if (sourceRoots.length > 0) {
     return _installSourceSkillRoots(
-      name, description, realSrc, files, sourceRoots, totalBytes, {
-        force: opts.force,
+      name, files, sourceRoots, totalBytes, {
         continueOnError: opts.continueOnError,
         rejectExisting: opts.rejectExisting,
-        requireSkillMd: opts.requireSkillMd,
         seedMetadataChat: true,
       },
     );
   }
 
   if (opts.requireSkillMd) {
-    return { ok: false, error: t('skills.errors.no_skill_md') };
+    return { ok: false, code: 'import_no_skill_md', error: t('skills.errors.no_skill_md') };
   }
 
   return _createEditableDraftFromImportDir(
@@ -2326,17 +2392,34 @@ async function _withSkillPackage<T extends ImportResult>(sourcePath: string, vis
     };
   }
 
+  return _withSkillArchive(() => fs.readFileSync(realSource), visit);
+}
+
+async function _withSkillArchive<T extends ImportResult>(
+  readArchive: () => Buffer,
+  visit: (root: string, archiveStamp: string, files: ReturnType<typeof inspectMarketplaceBundle>) => Promise<T>,
+): Promise<T | ImportResult> {
   let extractDir = '';
   try {
-    const archiveBytes = fs.readFileSync(realSource);
+    const archiveBytes = readArchive();
     const zip: AdmZip = parseMarketplaceBundle(archiveBytes);
-    const unsafeEntry = inspectMarketplaceBundle(zip)
-      .some(({ entry, relPath }) => !entry.isDirectory && !relPath);
-    if (unsafeEntry) return { ok: false, error: t('skills.errors.archive_unsafe') };
+    const files = inspectMarketplaceBundle(zip);
+    const archivePaths = new Set<string>();
+    if (files.some(({ entry, relPath }) => {
+      if (!relPath
+      || entry.entryName.replace(/\/$/, '') !== relPath.replace(/\/$/, '')
+      || ((entry.attr >>> 16) & 0o170000) === 0o120000) return true;
+      const key = relPath.replace(/\/$/, '');
+      if (archivePaths.has(key)) return true;
+      archivePaths.add(key);
+      return false;
+    }) || !_checkImportPaths(files.map(({ entry, relPath }) => ({ rel: relPath!.replace(/\/$/, ''), file: !entry.isDirectory })))) {
+      return { ok: false, error: t('skills.errors.archive_unsafe') };
+    }
 
     extractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-skill-package-'));
     extractBundleSafely(zip, extractDir);
-    return await visit(fs.realpathSync.native(extractDir), crypto.createHash('sha256').update(archiveBytes).digest('hex'));
+    return await visit(fs.realpathSync.native(extractDir), crypto.createHash('sha256').update(archiveBytes).digest('hex'), files);
   } catch (err) {
     log.warn('skill package archive import failed', {
       source_type: 'zip',
@@ -2364,6 +2447,132 @@ export interface SkillPackageCandidate {
 export interface SkillPackageResult extends ImportResult {
   preview?: { fingerprint: string; candidates: SkillPackageCandidate[]; unsupported: string[] };
   nextOffset?: number | null;
+  externalCliNames?: string[];
+}
+
+function _githubSkillSource(source: string): { archiveUrl: string; folder: string[] } | undefined {
+  if (source.length > 2_048 || !/^https:\/\/(?:www\.)?github\.com\//i.test(source)) return;
+  // Parse the literal path, since URL normalizes dot segments before validation.
+  const match = /^https:\/\/(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9_.-]+)(?:\/tree\/([^?#]+?))?\/?$/i.exec(source);
+  if (!match) return;
+  const [, owner, repository, tree] = match;
+  const repo = repository.replace(/\.git$/i, '');
+  if (!repo || repo === '.' || repo === '..') return;
+  const parts = tree ? tree.split('/').map(decodeURIComponent) : [];
+  const [ref, ...folder] = parts;
+  const safePathPart = (part: string) => !!part && part !== '.' && part !== '..'
+    && !/[\\/:*?"<>|\u0000-\u001f]/.test(part);
+  if ((ref && !ref.split('/').every(safePathPart)) || !folder.every(safePathPart)) return;
+  const base = 'https://api.github.com/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/zipball';
+  return { archiveUrl: ref ? base + '/' + encodeURIComponent(ref) : base, folder };
+}
+
+/** A GitHub file URL still identifies a repository-backed Skill and its resources. */
+function _skillUrlSource(source: string): { repository: string } | { url: URL; raw: boolean } | undefined {
+  if (source.length > 2_048) return;
+  const url = publicHttpsDownloadUrl(source);
+  if (!url) return;
+  try {
+    if (_githubSkillSource(source)) return { repository: source };
+    const entry = _isGitHubHost(url.hostname)
+      ? /^\/([^/]+)\/([^/]+)\/blob\/([^/]+)(\/.*)?\/SKILL\.md$/.exec(url.pathname)
+      : url.hostname === 'raw.githubusercontent.com'
+        ? /^\/([^/]+)\/([^/]+)\/([^/]+)(\/.*)?\/SKILL\.md$/.exec(url.pathname)
+        : null;
+    if (entry) {
+      const [, owner, repo, ref, folder = ''] = entry;
+      const repository = `https://github.com/${owner}/${repo}/tree/${ref}${folder}`;
+      if (_githubSkillSource(repository)) return { repository };
+    }
+  } catch { return; }
+  if (/\/SKILL\.md$/i.test(url.pathname) && !_isGitHubHost(url.hostname)) return { url, raw: true };
+  if (/\.zip$/i.test(url.pathname)) return { url, raw: false };
+}
+
+type SkillPackageOptions = {
+  preview?: boolean;
+  selection?: string[];
+  all?: boolean;
+  offset?: number;
+  expectedFingerprint?: string;
+  signal?: AbortSignal;
+  draft?: SkillInstallDraft;
+};
+
+export async function importSkillPackageFromUrl(source: string, options: SkillPackageOptions = {}): Promise<SkillPackageResult> {
+  const detected = _skillUrlSource(source);
+  if (!detected) return { ok: false, error: t('skills.errors.path_not_package') };
+  if ('repository' in detected) return importSkillPackageFromGitHub(detected.repository, options);
+  const uid = getActiveUserId();
+  try {
+    const timeout = AbortSignal.timeout(10 * 60 * 1000);
+    const { body } = await downloadBinaryWithProxyPolicy(detected.url.href, {
+      label: 'skill download',
+      maxBytes: detected.raw ? 64 * 1024 : MAX_MARKETPLACE_BUNDLE_BYTES,
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+      validateRedirectUrl: url => !!publicHttpsDownloadUrl(url.href),
+      isAllowedDirectAddress: isPublicRemoteIp,
+    });
+    if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: t('skills.errors.package_item_failed') };
+    return _withSkillArchive(() => {
+      if (!detected.raw) return body;
+      const zip = new AdmZip();
+      zip.addFile('SKILL.md', body);
+      return zip.toBuffer();
+    }, (root, stamp) => _importNativeSkillPackage(uid, root, stamp, options));
+  } catch (error) {
+    log.warn('Skill download failed', { error: logErrorSummary(error) });
+    return { ok: false, error: t('skills.errors.package_item_failed') };
+  }
+}
+
+export async function importSkillPackageFromGitHub(source: string, options: SkillPackageOptions = {}): Promise<SkillPackageResult> {
+  const uid = getActiveUserId();
+  let github: ReturnType<typeof _githubSkillSource>;
+  try { github = _githubSkillSource(source); } catch { /* malformed URL escape */ }
+  if (!github) return { ok: false, error: 'Supply a public HTTPS GitHub repository or tree URL, or attach a Skill ZIP.' };
+  if (options.signal?.aborted) return { ok: false, error: 'Skill import cancelled.' };
+
+  let body: Buffer;
+  try {
+    const timeout = AbortSignal.timeout(10 * 60 * 1000);
+    const download = await downloadBinaryWithProxyPolicy(github.archiveUrl, {
+      label: 'skill repository download',
+      headers: { 'User-Agent': 'Orkas' },
+      maxBytes: MAX_MARKETPLACE_BUNDLE_BYTES,
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+      validateRedirectUrl: (url) => url.origin === 'https://codeload.github.com' && !url.username && !url.password,
+    });
+    body = download.body;
+  } catch (err) {
+    log.warn('skill repository download failed', { error: logErrorSummary(err) });
+    return { ok: false, error: 'Could not download the public GitHub repository within the import limits. Attach the Skill folder as a ZIP to continue.' };
+  }
+  if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: 'Skill import cancelled or account changed.' };
+
+  const folder = github.folder;
+  return _withSkillArchive(() => body, async (root, archiveStamp, files): Promise<SkillPackageResult> => {
+    const wrappers = new Set(files.filter(({ entry }) => !entry.isDirectory).map(({ relPath }) => relPath!.split('/')[0]));
+    const [wrapper] = wrappers;
+    if (wrappers.size !== 1 || !wrapper || !fs.statSync(path.join(root, wrapper)).isDirectory()) {
+      return { ok: false, error: t('skills.errors.archive_invalid') };
+    }
+    const repoRoot = path.join(root, wrapper);
+    const selectedRoot = path.join(repoRoot, ...folder);
+    if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) {
+      return { ok: false, error: 'The directory is missing from the selected GitHub ref. Attach that Skill directory as a ZIP if the ref contains a slash.' };
+    }
+    if (options.expectedFingerprint && options.expectedFingerprint !== archiveStamp) {
+      return { ok: false, error: 'The source changed after preview. Scan it again before selecting Skills.' };
+    }
+    if (!folder.length) {
+      const executablePaths = new Set(files.filter(({ entry }) => !entry.isDirectory && ((entry.attr >>> 16) & 0o111))
+        .map(({ relPath }) => relPath!.slice(wrapper.length + 1)));
+      const cliNames = repositoryCliNames(repoRoot, executablePaths);
+      if (cliNames.length) return { ok: true, externalCliNames: cliNames.slice(0, 20) };
+    }
+    return _importNativeSkillPackage(uid, selectedRoot, archiveStamp, options);
+  });
 }
 
 /** Native package limits apply to individual Skills, not the entire source.
@@ -2446,68 +2655,71 @@ async function _scanNativeSkillPackage(root: string, archiveStamp?: string, sign
   return { entries, fingerprint: archiveStamp || crypto.createHash('sha256').update(root).update(stamps.sort().join('\n')).digest('hex'), unsupported: [...unsupported].sort() };
 }
 
-export async function importSkillPackageFromPath(sourcePath: string, options: {
-  preview?: boolean;
-  selection?: string[];
-  all?: boolean;
-  offset?: number;
-  expectedFingerprint?: string;
-  signal?: AbortSignal;
-} = {}): Promise<SkillPackageResult> {
+export async function importSkillPackageFromPath(sourcePath: string, options: SkillPackageOptions = {}): Promise<SkillPackageResult> {
   const uid = getActiveUserId();
+  return _withSkillPackage(sourcePath, (root, archiveStamp) => _importNativeSkillPackage(uid, root, archiveStamp, options));
+}
+
+async function _importNativeSkillPackage(
+  uid: string, root: string, archiveStamp: string | undefined, options: SkillPackageOptions,
+): Promise<SkillPackageResult> {
   try {
-    return await _withSkillPackage(sourcePath, async (root, archiveStamp): Promise<SkillPackageResult> => {
-      const scan = await _scanNativeSkillPackage(root, archiveStamp, options.signal);
-      if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: 'Skill import cancelled or account changed.' };
-      if (!scan.entries.length) return { ok: false, error: t('skills.errors.no_skill_md') };
-      if (options.expectedFingerprint && options.expectedFingerprint !== scan.fingerprint) {
-        return { ok: false, error: 'The source changed after preview. Scan it again before selecting Skills.' };
+    const scan = await _scanNativeSkillPackage(root, archiveStamp, options.signal);
+    if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: 'Skill import cancelled or account changed.' };
+    if (options.draft && _sourceSkillMetadataVersion(customSkillDir(options.draft.id, uid)) !== options.draft.version) {
+      return { ok: false, error: t('process.skill.final_no_changes') };
+    }
+    if (!scan.entries.length) return { ok: false, error: t('skills.errors.no_skill_md') };
+    if (options.expectedFingerprint && options.expectedFingerprint !== scan.fingerprint) {
+      return { ok: false, error: 'The source changed after preview. Scan it again before selecting Skills.' };
+    }
+    if (options.preview || (scan.entries.length > 1 && !options.selection && !options.all)) {
+      return { ok: true, preview: { fingerprint: scan.fingerprint, candidates: scan.entries.map(e => e.candidate), unsupported: scan.unsupported } };
+    }
+    const offset = options.offset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || (options.selection && (options.all || offset !== 0
+      || !options.selection.length || options.selection.length > SKILL_PACKAGE_BATCH_SIZE
+      || new Set(options.selection).size !== options.selection.length
+      || options.selection.some(key => !scan.entries.some(e => e.candidate.key === key))))) {
+      return { ok: false, error: 'Select 1–10 distinct preview keys, or all with a non-negative offset.' };
+    }
+    const selected = options.selection ? scan.entries.filter(e => options.selection!.includes(e.candidate.key))
+      : scan.entries.slice(offset, offset + SKILL_PACKAGE_BATCH_SIZE);
+    const skills: CustomSkill[] = [];
+    const failures: ImportFailure[] = [];
+    let processed = 0;
+    let draft = options.draft;
+    for (const item of selected) {
+      if (getActiveUserId() !== uid || options.signal?.aborted
+        || (draft && _sourceSkillMetadataVersion(customSkillDir(draft.id, uid)) !== draft.version)) {
+        failures.push({ sourceName: item.candidate.name, error: 'Skill import cancelled or account changed.' });
+        break;
       }
-      if (options.preview || (scan.entries.length > 1 && !options.selection && !options.all)) {
-        return { ok: true, preview: { fingerprint: scan.fingerprint, candidates: scan.entries.map(e => e.candidate), unsupported: scan.unsupported } };
-      }
-      const offset = options.offset ?? 0;
-      if (!Number.isSafeInteger(offset) || offset < 0 || (options.selection && (options.all || offset !== 0
-        || !options.selection.length || options.selection.length > SKILL_PACKAGE_BATCH_SIZE
-        || new Set(options.selection).size !== options.selection.length
-        || options.selection.some(key => !scan.entries.some(e => e.candidate.key === key))))) {
-        return { ok: false, error: 'Select 1–10 distinct preview keys, or all with a non-negative offset.' };
-      }
-      const selected = options.selection ? scan.entries.filter(e => options.selection!.includes(e.candidate.key))
-        : scan.entries.slice(offset, offset + SKILL_PACKAGE_BATCH_SIZE);
-      const skills: CustomSkill[] = [];
-      const failures: ImportFailure[] = [];
-      let processed = 0;
-      for (const item of selected) {
-        if (getActiveUserId() !== uid || options.signal?.aborted) {
-          failures.push({ sourceName: item.candidate.name, error: 'Skill import cancelled or account changed.' });
-          break;
-        }
-        if (item.candidate.issue) {
-          failures.push({ sourceName: item.candidate.name, error: `${item.candidate.issue}: each Skill supports at most 1,000 files, 10 MiB, and a 64 KiB SKILL.md.` });
-          processed++;
-          continue;
-        }
-        const result = await _installSourceSkillRoots(null, null, root, item.files, [item.sourceRoot], item.candidate.bytes,
-          { continueOnError: true, rejectExisting: true, requireSkillMd: true, beforeCopy: () => {
-            if (getActiveUserId() !== uid || options.signal?.aborted) throw new Error('Skill import cancelled.');
-            for (const file of item.files) {
-              const st = fs.lstatSync(file.src);
-              if (!st.isFile() || fs.realpathSync.native(file.src) !== file.src
-                || JSON.stringify([st.size, st.mtimeMs, st.ctimeMs, st.ino]) !== file.stamp) {
-                throw new Error('The source changed before copying.');
-              }
-            }
-          } });
-        skills.push(...(result.skills || []));
-        failures.push(...(result.failures || []));
+      if (item.candidate.issue) {
+        failures.push({ sourceName: item.candidate.name, error: `${item.candidate.issue}: each Skill supports at most 1,000 files, 10 MiB, and a 64 KiB SKILL.md.` });
         processed++;
-        await new Promise<void>(resolve => setImmediate(resolve));
+        continue;
       }
-      return { ok: skills.length > 0, skills, skill: skills[0], failures,
-        ...(!skills.length ? { error: failures[0]?.error || 'No Skills selected at this offset.' } : {}),
-        nextOffset: options.all && offset + processed < scan.entries.length ? offset + processed : null };
-    });
+      const result = await _installSourceSkillRoots(null, item.files, [item.sourceRoot], item.candidate.bytes,
+        { continueOnError: true, rejectExisting: true, draft, beforeCopy: () => {
+          if (getActiveUserId() !== uid || options.signal?.aborted) throw new Error('Skill import cancelled.');
+          for (const file of item.files) {
+            const st = fs.lstatSync(file.src);
+            if (!st.isFile() || fs.realpathSync.native(file.src) !== file.src
+              || JSON.stringify([st.size, st.mtimeMs, st.ctimeMs, st.ino]) !== file.stamp) {
+              throw new Error('The source changed before copying.');
+            }
+          }
+        } });
+      if (draft && result.skills?.some(skill => skill.id === draft?.id)) draft = undefined;
+      skills.push(...(result.skills || []));
+      failures.push(...(result.failures || []));
+      processed++;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return { ok: skills.length > 0, skills, skill: skills[0], failures,
+      ...(!skills.length ? { error: failures[0]?.error || 'No Skills selected at this offset.' } : {}),
+      nextOffset: options.all && offset + processed < scan.entries.length ? offset + processed : null };
   } catch {
     return { ok: false, error: 'Skill discovery failed or exceeded its bounds. Select a narrower readable directory and scan again.' };
   }
@@ -2532,6 +2744,7 @@ async function _renameSkillByFrontmatterIfNeeded(currentId: string, isCancelled?
   catch { return null; }
   const intended = (meta.name || '').trim();
   if (!intended || intended === currentId) return null;
+  if (readSkillOrkasMetaSync(path.dirname(md)).imported_name === intended) return null;
   if (validateSkillName(intended) !== '') return null;
   // Don't clobber an existing skill (custom or builtin) at the new id
   if (fs.existsSync(customSkillDir(intended))) return null;
@@ -3099,6 +3312,11 @@ function _skillSidecarReplacementFromMetadataUpdate(
     DEFAULT_MARKETPLACE_CATEGORY_CODE,
   );
   const next: SkillOrkasMeta = { category };
+  if (current.imported_name) {
+    next.imported_name = current.imported_name;
+    if (current.descriptions) next.descriptions = current.descriptions;
+  }
+  if (typeof current.requires_credits === 'boolean') next.requires_credits = current.requires_credits;
   const routing = _sanitizedRoutingForSidecar(updates.routing);
   if (routing) next.routing = routing;
   const status = typeof current.status === 'string' ? current.status.trim() : '';
@@ -3918,6 +4136,76 @@ interface SkillEditStreamOptions {
   importMetadataId?: unknown;
 }
 
+const URL_SKILL_PREVIEW_PAGE_SIZE = 20;
+const activeUrlSkillImports = new Set<string>();
+
+async function _runUrlSkillImport(
+  userId: string, skillId: string, content: string, meta: SkillChatMeta, operation: SkillUrlImport,
+  opts: SkillEditStreamOptions,
+): Promise<{ text: string; failed?: boolean; skills?: CustomSkill[] } | undefined> {
+  const dir = customSkillDir(skillId, userId);
+  const key = `${userId}:${skillId}`;
+  if (getActiveUserId() !== userId || activeUrlSkillImports.has(key)
+    || _sourceSkillMetadataVersion(dir) !== operation.version) {
+    return { text: t('process.skill.final_no_changes'), failed: true };
+  }
+  activeUrlSkillImports.add(key);
+  try {
+    const preview = operation.preview;
+    const initial = opts.importMetadataId === operation.id;
+    const draft = { id: skillId, version: operation.version };
+    const selection = preview && !initial
+      ? content.split(/[,，\n]/).map(value => value.trim()).filter(Boolean)
+        .map(value => {
+          const numeric = /^[1-9]\d*$/.test(value) ? preview.choices[Number(value) - 1] : undefined;
+          const named = preview.choices.filter(choice => choice.key === value || choice.name === value);
+          return numeric?.key || (named.length === 1 ? named[0].key : '');
+        })
+      : undefined;
+    const validSelection = selection?.length && selection.length <= SKILL_PACKAGE_BATCH_SIZE
+      && selection.every(Boolean) && new Set(selection).size === selection.length;
+    const result = !preview || initial || validSelection
+      ? await importSkillPackageFromUrl(operation.url, {
+        draft, signal: opts.abortSignal,
+        ...(validSelection ? { selection, expectedFingerprint: preview!.fingerprint } : {}),
+      })
+      : undefined;
+    if (getActiveUserId() !== userId || (opts.abortSignal?.aborted && !result?.skills?.length)) {
+      return { text: '', failed: true };
+    }
+    if (result?.externalCliNames?.length) {
+      const { url_import: _retired, ...remaining } = meta;
+      writeJsonSync(skillChatMetaPath(userId, skillId), remaining);
+      return undefined;
+    }
+    if (result?.preview || (!result && preview)) {
+      const next = result?.preview
+        ? { fingerprint: result.preview.fingerprint, offset: 0, choices: result.preview.candidates.map(({ key, name }) => ({ key, name })) }
+        : { ...preview!, offset: content.trim() === '+' ? preview!.offset + URL_SKILL_PREVIEW_PAGE_SIZE : preview!.offset };
+      if (next.offset >= next.choices.length) next.offset = 0;
+      writeJsonSync(skillChatMetaPath(userId, skillId), { ...meta, url_import: { ...operation, preview: next } });
+      const rows = next.choices.slice(next.offset, next.offset + URL_SKILL_PREVIEW_PAGE_SIZE)
+        .map((choice, index) => `${next.offset + index + 1}. ${choice.name}`);
+      const more = next.choices.length > URL_SKILL_PREVIEW_PAGE_SIZE ? t('skills.import.more_choices') : '';
+      return { text: [t('skills.import.choose'), rows.join('\n'), more].filter(Boolean).join('\n\n') };
+    }
+    if (!result?.ok || !result.skills?.length) {
+      if (validSelection) {
+        const { preview: _previous, ...retry } = operation;
+        writeJsonSync(skillChatMetaPath(userId, skillId), { ...meta, url_import: retry });
+      }
+      return { text: result?.error || t('skills.errors.package_item_failed'), failed: true };
+    }
+    const { url_import: _retired, ...remaining } = meta;
+    writeJsonSync(skillChatMetaPath(userId, skillId), remaining);
+    const summary = t('process.skill.final_imported', { count: result.skills.length });
+    const failures = (result.failures || []).map(failure => `- ${failure.skillId || failure.sourceName} · ${failure.error}`);
+    return { text: [summary, ...failures].join('\n'), skills: result.skills };
+  } finally {
+    activeUrlSkillImports.delete(key);
+  }
+}
+
 async function _applyImportedSkillMetadata(
   userId: string, skillId: string, requestId: unknown, extracted: InlineSkillEditExtraction,
   signal?: AbortSignal,
@@ -3968,7 +4256,7 @@ async function _applyImportedSkillMetadata(
       retired = true;
     }
     try {
-      writeSkillOrkasMetaFullSync(dir, sidecar);
+      writeJsonSync(skillMetaFile(dir), sidecar);
       updated.push(id);
     } catch (error) {
       log.warn('Could not update imported Skill metadata', logErrorSummary(error));
@@ -3988,10 +4276,18 @@ export async function* streamSendToSkillChat(
   opts: SkillEditStreamOptions = {},
 ): AsyncGenerator<any, void, unknown> {
   const settled = trackSkillEditChat(userId, skillId);
+  let replacedUrlDraft = false;
   try {
-    yield* _streamSendToSkillChat(userId, skillId, content, opts);
+    for await (const event of _streamSendToSkillChat(userId, skillId, content, opts)) {
+      if (event.type === 'event' && event.event?.stream === 'skill_import_replaced') replacedUrlDraft = true;
+      yield event;
+    }
   } finally {
     settled();
+    if (replacedUrlDraft) {
+      await discardImportDraftIfPristine(skillId, userId).catch(error =>
+        log.warn('Could not recycle replaced Skill draft', { error: logErrorSummary(error) }));
+    }
   }
 }
 
@@ -4013,7 +4309,31 @@ async function* _streamSendToSkillChat(
 
   const meta = await loadSkillChatMeta(userId, skillId);
   const sessionId = meta.session_id || defaultSkillSessionId(skillId);
-  const importMetadataId = opts.importMetadataId;
+  let importMetadataId = opts.importMetadataId;
+  const operation = meta.url_import;
+  if (operation && (importMetadataId === operation.id || (importMetadataId === undefined && operation.preview))) {
+    const imported = await _runUrlSkillImport(userId, skillId, content, meta, operation, opts);
+    if (imported) {
+      if (!imported.text) return;
+      const target = imported.skills?.find(item => item.id === skillId)?.id || imported.skills?.[0]?.id || skillId;
+      await _appendSkillChatMessage(userId, target, {
+        time: nowIso(), role: 'user', content,
+        ...(imported.failed ? { import_metadata_id: operation.id } : {}),
+      });
+      await _appendSkillChatMessage(userId, target, {
+        time: nowIso(), role: 'assistant', content: imported.text, ...(imported.failed ? { failed: true } : {}),
+      });
+      if (imported.failed) {
+        yield { type: 'error', text: imported.text };
+        return;
+      }
+      const created = imported.skills?.map(item => ({ skill_id: item.id, name: item.name, kind: 'created' }));
+      if (target !== skillId) yield { type: 'event', event: { stream: 'skill_import_replaced', data: { skillId: target, skills: created } } };
+      yield { type: 'final', text: imported.text, written: [], ...(created ? { created } : {}) };
+      return;
+    }
+    importMetadataId = undefined;
+  }
   const directImportMetadataOnly = importMetadataId !== undefined;
   if (directImportMetadataOnly && (skill.source !== 'custom' || getActiveUserId() !== userId
     || !_isSkillImportMetadataRequest(meta, skillId, importMetadataId))) {

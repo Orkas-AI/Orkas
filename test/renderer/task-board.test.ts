@@ -60,7 +60,7 @@ function boardHarness() {
       addEventListener() {},
       getElementById: (id: string) => (id === 'chat-task-board' ? panel : id === 'chat-task-board-list' ? list : null),
     },
-    window: {}, currentCid: 'c1',
+    window: new EventTarget(), currentCid: 'c1',
     t: (key: string, params?: Record<string, unknown>) => (params && 'name' in params ? `${key}:${params.name}` : key),
     escapeHtml: (value: unknown) => String(value ?? ''),
     uiIconHtml: () => '',
@@ -86,6 +86,22 @@ function runStatusLabel(status: string, labels: Record<string, string>): string 
 }
 
 describe('renderer task board › live rows', () => {
+  it('relocalizes a live local queue when the language changes', () => {
+    const { board, context, list } = boardHarness();
+    vm.runInContext("_taskBoardMapFor('c1').set('queued', { task_id: 'queued', assignee: 'reviewer', status: 'queued' });", context);
+    board.render('c1');
+    expect(list.innerHTML).toContain('chat.task_status_queued');
+    context.t = (key: string) => key === 'chat.task_status_queued' ? '排队中' : key;
+    context.window.dispatchEvent(new Event('i18n-change'));
+    expect(list.innerHTML).toContain('排队中');
+  });
+
+  it('lists only this device’s own tasks, with no way to add another member’s runs', () => {
+    // User decision 2026-12-07: another member's run stays in the transcript.
+    const { board } = boardHarness();
+    expect(board).not.toHaveProperty('setSharedRows');
+  });
+
   it('filters terminal rows and orders running > waiting_input > blocked > queued', () => {
     const rows = runLiveRows([
       { task_id: 'q1', status: 'queued', created_at: '2026-01-01T00:00:01Z' },
@@ -173,9 +189,12 @@ describe('renderer task board › Send now eligibility', () => {
     expect(source).toContain("'chat.queue_send_now'");
   });
 
-  it('shows Send now on a user correction while the same Agent runs a Commander-dispatched task', () => {
+  it.each([
+    { steerable: true },
+    { steerable: false, accepts_queued_sends: true },
+  ])('shows Send now on a user correction during a Commander-dispatched run with %j', (capability) => {
     const { context, list, board } = boardHarness();
-    context._latestActiveTurns = new Map([['c1', [{ actor: 'agentA', steerable: true }]]]);
+    context._latestActiveTurns = new Map([['c1', [{ actor: 'agentA', ...capability }]]]);
     board.onEvent('c1', { task: { task_id: 'child', assignee: 'agentA', created_by: 'commander',
       status: 'running', instruction: 'Implement the feature.' } });
     board.onEvent('c1', { task: { task_id: 'correction', assignee: 'agentA', created_by: 'user',
@@ -365,6 +384,37 @@ describe('renderer task board › assignee label', () => {
     expect(html).toContain('data-act="task-cancel"');
     expect(html).not.toMatch(/data-act="task-(reassign|after)"/);
     expect(html).not.toMatch(/<select|<input|contenteditable/);
+  });
+
+  it.each(['running', 'waiting_input', 'done', 'resume-pending', 'resume-unavailable'] as const)(
+    'shows the real remaining dependency after a terminal transfer (%s)', scenario => {
+      const html = renderBoardRows([
+        { task_id: 'original', status: 'done', assignee: 'commander', instruction: 'Collect verified source',
+          dependency_completion: { task_id: 'delegate',
+            ...(scenario === 'resume-pending' || scenario === 'resume-unavailable' ? { resume_id: 'ledger' } : {}),
+            ...(scenario === 'resume-unavailable' ? { resume_unavailable: true } : {}) } },
+        { task_id: 'delegate', status: scenario.startsWith('resume-') ? 'done' : scenario, assignee: 'researcher', instruction: 'Find the source' },
+        { task_id: 'merge', status: 'queued', assignee: 'writer', instruction: 'Summarize', after: ['original'] },
+        { task_id: 'independent', status: 'running', assignee: 'agentC', instruction: 'Independent work' },
+      ]);
+      if (scenario === 'done') expect(html).not.toContain('chat.task_waiting_on:');
+      else expect(html).toContain('chat.task_waiting_on:');
+    });
+
+  it('does not restore a superseded dependency receipt from a delayed terminal event', () => {
+    const { board, list } = boardHarness();
+    const original = { task_id: 'original', status: 'done', assignee: 'commander', _sync_rev: 2,
+      dependency_completion: { task_id: 'delegate', resume_id: 'ledger' } };
+    board.onEvent('c1', { task: original });
+    board.onEvent('c1', { task: { task_id: 'delegate', assignee: 'researcher', status: 'done' } });
+    board.onEvent('c1', { task: { task_id: 'merge', assignee: 'writer', status: 'queued', after: ['original'] } });
+    board.onEvent('c1', { task: { task_id: 'independent', assignee: 'agentC', status: 'running' } });
+    expect(list.innerHTML).toContain('chat.task_waiting_on:');
+    board.onEvent('c1', { task: { ...original, _sync_rev: 3, dependency_completion: { task_id: 'resume' } } });
+    board.onEvent('c1', { task: { task_id: 'resume', assignee: 'commander', status: 'done' } });
+    expect(list.innerHTML).not.toContain('chat.task_waiting_on:');
+    board.onEvent('c1', { task: original });
+    expect(list.innerHTML).not.toContain('chat.task_waiting_on:');
   });
 
   it('names every unfinished predecessor of a multi-dependency row and drops finished ones (D29)', () => {
@@ -767,7 +817,7 @@ describe('renderer task board › visibility (multi-task only, adjudicated 2026-
         const panel: any = { style: {}, querySelector: () => null, addEventListener() {} };
         let snapshot: any = { task_id: 'send', assignee: 'commander', status: 'queued', admission_pending: true };
         const context: any = {
-          window: {}, currentCid: 'c1', setTimeout, clearTimeout,
+          window: new EventTarget(), currentCid: 'c1', setTimeout, clearTimeout,
           document: { addEventListener() {}, getElementById: (id: string) => id === 'chat-task-board' ? panel : id === 'chat-task-board-list' ? list : null },
           t: (key: string) => key, escapeHtml: (v: unknown) => String(v ?? ''), uiIconHtml: () => '',
           apiFetch: async () => ({ json: async () => ({ ok: true, tasks: [snapshot] }) }),

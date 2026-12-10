@@ -1,7 +1,7 @@
 ---
 name: data-analysis
 description_zh: "从文件、数据库、API、连接器、工具结果或混合来源的数据中形成可复核结论，覆盖指标汇总、分组比较、趋势与异常诊断、实验、预测和分析验证，并处理口径、数据质量与不确定性。用于需要从多条定量或结构化证据推导结论的任务；不用于仅制作表格格式、复述现成结论或普通资料检索。"
-description_en: "Analyze quantitative evidence: exact totals, comparisons, experiments and causal uncertainty. Excludes formatting-only work."
+description_en: "Analyze quantitative evidence: exact totals, comparisons, metric-change diagnosis, experiments and causal uncertainty. Excludes formatting-only work."
 ---
 
 # Data Analysis
@@ -52,7 +52,8 @@ applicable. Apply this to the final recommendation, not just the calculations.
 1. **Frame the claim.** Establish the population, entity grain, period, metric,
    denominator, units, comparison, and deliverable. Distinguish description,
    prediction, and causal inference. Resolve ambiguities that could change the
-   answer; otherwise state a reasonable assumption.
+   answer; otherwise state a reasonable assumption. To explain a metric change,
+   locate when it changed before fixing comparison windows.
 2. **Establish the evidence.** Inspect source provenance, freshness, schema,
    counts, keys, and boundaries. A preview or sample describes only its covered
    scope; retrieve the complete records required by the claim using the source's
@@ -98,6 +99,11 @@ execute any precision-sensitive result that did not pass the precision gate.
 
 ## Conditional references
 
+- To explain why a metric rose, fell, or looks anomalous, read
+  [change-diagnosis.md](references/change-diagnosis.md) before choosing
+  comparison periods, run its `change-scan` on the period series when the metric
+  is a binary-outcome rate, and review the conclusion against
+  [validation.md](references/validation.md) before delivering.
 - For a requested numerical confidence, binomial rate/difference intervals,
   missing binary outcome bounds, multiple-testing correction, or exact decimal
   totals/reconciliation, read [calculations.md](references/calculations.md) and

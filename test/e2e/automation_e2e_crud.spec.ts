@@ -1,3 +1,5 @@
+import { unlinkSync } from 'node:fs';
+import path from 'node:path';
 import type { Page } from '@playwright/test';
 import { openSidebarEntry, expect, OrkasTestApp, test as base } from './fixtures/orkas';
 
@@ -514,6 +516,216 @@ test.describe('automation', () => {
       schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
     });
     expect(listed.tasks[0].last_run_at).toBeUndefined();
+  });
+
+  test.describe('attachment availability', () => {
+
+
+    for (const source of ['manual', 'scheduled'] as const) {
+      test(`reports a missing input at ${source} trigger and can run after the input returns`, async ({ modelOrkas }, info) => {
+        const page = modelOrkas.page!;
+        await page.evaluate(async () => { await (window as any).setLang('en'); });
+        const { id } = await modelOrkas.invoke<{ id: string }>('autoTasks.allocateDraftId');
+        const names = ['current.md', 'baseline.md'];
+        const upload = (name: string) => modelOrkas.invoke('autoTasks.attachments.upload', {
+          taskId: id, name, dataBase64: Buffer.from(`Fixture input for ${name}`).toString('base64'),
+        });
+        for (const name of names) expect(await upload(name)).toMatchObject({ ok: true, name });
+        await modelOrkas.invoke('autoTasks.create', {
+          id, title: 'Compare inputs', content: 'Compare both source documents.',
+          attachments: names, enabled: source === 'scheduled',
+          schedule: { type: 'one_time', at: new Date(Date.now() + 3_000).toISOString() },
+        });
+        unlinkSync(path.join(modelOrkas.workspaceRoot, 'account-e2e', 'cloud', 'auto_tasks', id, 'attachments', names[1]));
+        expect(await modelOrkas.invoke('autoTasks.attachments.list', { taskId: id })).toMatchObject({ items: [names[0]] });
+        await openAutomation(page);
+        const row = page.locator(`.auto-row[data-task-id="${id}"]`);
+        const runFromMenu = async () => {
+          await row.hover();
+          await row.locator('.auto-row-more').click();
+          await page.locator('.auto-row-menu [data-action="run-now"]').click();
+        };
+        if (source === 'manual') await runFromMenu();
+        const toast = page.locator('.ui-toast.is-error', { hasText: 'Some attachments could not be read. Upload them again and retry.' });
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toBeVisible();
+        await page.screenshot({ path: info.outputPath(`attachments-unavailable-${source}.png`) });
+        await expect(page.locator('#panel-auto')).toHaveClass(/\bactive\b/);
+        await expect(page.locator('.ui-dialog-overlay:visible')).toHaveCount(0);
+        expect(modelOrkas.modelRequests).toHaveLength(0);
+        const conversations = await modelOrkas.invoke<{ conversations: Array<{ origin_auto_task_id?: string }> }>('conversations.list');
+        expect(conversations.conversations.filter(item => item.origin_auto_task_id === id)).toHaveLength(0);
+
+        expect(await upload(names[1])).toMatchObject({ ok: true, name: names[1] });
+        modelOrkas.setModelTextReplies(['Received both inputs.']);
+        await runFromMenu();
+        await expect(page.locator('#chat-history .chat-message.assistant[data-finalized="1"]')).toContainText('Received both inputs.');
+        const delivered = page.locator('#chat-history .chat-message.user .chat-msg-attach');
+        await expect(delivered).toHaveCount(2);
+        for (const name of names) await expect(delivered.filter({ hasText: name })).toBeVisible();
+        expect(modelOrkas.modelRequests).toHaveLength(1);
+        for (const name of names) expect(JSON.stringify(modelOrkas.modelRequests[0])).toContain(name);
+      });
+    }
+  });
+
+  test('admits two concurrent first launches to one conversation before model completion', async ({ modelOrkas }) => {
+    const app = modelOrkas;
+    const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Check the report.', title: 'Concurrent launches', enabled: false,
+      schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
+    });
+    app.setModelMode('controlled-slow');
+    try {
+      const launch = () => app.invoke<{ ok: boolean; cid: string }>('autoTasks.runNow', { taskId: task.id });
+      const [first, second] = await Promise.all([launch(), launch()]);
+      expect(first).toMatchObject({ ok: true, cid: expect.any(String) });
+      expect(second).toMatchObject({ ok: true, cid: first.cid });
+      const { conversations } = await app.invoke<{
+        conversations: Array<{ conversation_id: string; origin_auto_task_id?: string }>;
+      }>('conversations.list');
+      expect(conversations.filter(row => row.origin_auto_task_id === task.id))
+        .toMatchObject([{ conversation_id: first.cid }]);
+      const { tasks } = await app.invoke<{ tasks: Array<AutoTask & { conversation_id?: string; run_count?: number }> }>(
+        'autoTasks.list',
+      );
+      expect(tasks.find(row => row.id === task.id)).toMatchObject({
+        conversation_id: first.cid, run_count: 2, enabled: false,
+      });
+      await expect.poll(() => app.modelRequests.length).toBe(1);
+    } finally {
+      app.releaseControlledModelChunk();
+      app.finishControlledModelStream();
+    }
+    await expect.poll(() => app.modelRequests.length, { timeout: 20_000 }).toBe(2);
+  });
+
+  test.describe('queued automation run facts', () => {
+
+
+    test('gives the next run the prior run’s own completed result while continuing in the same conversation', async ({ modelOrkas: app }) => {
+      const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
+        title: 'Review the report', content: 'Review the report.', enabled: false,
+        schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
+      });
+      const launch = () => app.invoke<{ cid: string }>('autoTasks.runNow', { taskId: task.id });
+      type Run = { cid: string; started_at: string; ended_at?: string; status: string };
+      type Facts = AutoTask & { run_count?: number; previous_run?: Run; last_run?: Run };
+      const saved = async () => (await app.invoke<{ tasks: Facts[] }>('autoTasks.list'))
+        .tasks.find(row => row.id === task.id);
+      app.setModelMode('controlled-slow');
+      let first: { cid: string };
+      let firstStarted: string | undefined;
+      try {
+        first = await launch();
+        await expect.poll(() => app.modelRequests.length).toBe(1);
+        firstStarted = (await saved())?.last_run?.started_at;
+        expect(firstStarted).toBeTruthy();
+        expect(await launch()).toMatchObject({ ok: true, cid: first.cid });
+        expect(await saved()).toMatchObject({
+          run_count: 2, previous_run: { cid: first.cid, started_at: firstStarted, status: 'running' },
+        });
+        expect(app.modelRequests).toHaveLength(1);
+        app.setModelMode('success');
+      } finally {
+        app.releaseControlledModelChunk();
+        app.finishControlledModelStream();
+      }
+      await expect.poll(() => app.modelRequests.length).toBe(2);
+      expect(JSON.stringify(app.modelRequests[1])).toContain(
+        `The previous run started ${firstStarted} in this conversation and ended with status completed.`,
+      );
+      await expect.poll(saved).toMatchObject({
+        run_count: 2, last_run: { cid: first.cid, status: 'completed' },
+        previous_run: { cid: first.cid, started_at: firstStarted, status: 'completed', ended_at: expect.any(String) },
+      });
+      expect(app.modelRequests).toHaveLength(2);
+    });
+  });
+
+  test.describe('bound conversation lookup', () => {
+
+
+    test('reuses the bound conversation after a read fault and replaces it only after deletion', async ({ modelOrkas: app }) => {
+      const uid = 'account-e2e';
+      const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
+        title: 'Continue the same report', content: 'Read the report.', enabled: false,
+        schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
+      });
+      const launch = () => app.invoke<{ cid: string }>('autoTasks.runNow', { taskId: task.id });
+      type RunFacts = AutoTask & { conversation_id?: string; run_count?: number; last_run?: { status: string } };
+      const saved = async () => (await app.invoke<{ tasks: RunFacts[] }>('autoTasks.list'))
+        .tasks.find(row => row.id === task.id);
+      const liveConversationIds = async () => (await app.invoke<{
+        conversations: Array<{ conversation_id: string; origin_auto_task_id?: string }>;
+      }>('conversations.list')).conversations.filter(row => row.origin_auto_task_id === task.id)
+        .map(row => row.conversation_id);
+      const waitForRun = async (count: number, cid: string) => {
+        await expect.poll(saved).toMatchObject({ conversation_id: cid, run_count: count, last_run: { status: 'completed' } });
+        expect(app.modelRequests).toHaveLength(count);
+        expect(await liveConversationIds()).toEqual([cid]);
+      };
+      const failIndexReads = async (failures: number, code: 'EIO' | 'ENOENT' | 'bad_index' = 'EIO') => {
+        await app.electronApp!.evaluate(({ ipcMain }, input) => {
+          const req = (process as any).mainModule.require.bind((process as any).mainModule);
+          const fs = req('node:fs/promises');
+          const { AsyncLocalStorage } = req('node:async_hooks');
+          const runScope = new AsyncLocalStorage();
+          const sync = req('node:module').syncBuiltinESMExports;
+          const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+          ipcMain.removeHandler('orkas.invoke');
+          ipcMain.handle('orkas.invoke', async (event, packet) => {
+            if (packet.channel !== 'autoTasks.runNow') return original(event, packet);
+            ipcMain.removeHandler('orkas.invoke');
+            ipcMain.handle('orkas.invoke', original);
+            req(input.chats).invalidateConversationCaches(input.uid);
+            const read = fs.readFile;
+            let hits = 0;
+            fs.readFile = async (file: unknown, ...args: unknown[]) => {
+              if (!runScope.getStore() || file !== input.index || hits >= input.failures) return read(file, ...args);
+              hits++;
+              if (input.code === 'bad_index') return '{}';
+              throw Object.assign(new Error('Controlled conversation index read failure'), { code: input.code });
+            };
+            sync();
+            try { return await runScope.run(true, () => original(event, packet)); }
+            finally {
+              fs.readFile = read;
+              sync();
+              (globalThis as any).__automationIndexFaultHits = hits;
+            }
+          });
+        }, { uid, code, failures, chats: path.resolve(__dirname, '../../src/main/features/chats.ts'),
+          index: path.join(app.workspaceRoot, uid, 'cloud', 'chats', '_index.json') });
+      };
+      const faultHits = () => app.electronApp!.evaluate(() => (globalThis as any).__automationIndexFaultHits);
+
+      const first = await launch();
+      await waitForRun(1, first.cid);
+      await failIndexReads(1);
+      const second = await launch();
+      expect(await faultHits()).toBe(1);
+      expect(second.cid).toBe(first.cid);
+      await waitForRun(2, first.cid);
+
+      const before = await saved();
+      for (const [code, expected] of [['EIO', 2], ['bad_index', 1], ['ENOENT', 1]] as const) {
+        await failIndexReads(10, code);
+        expect(await launch()).toMatchObject({ ok: false, error: 'send_not_ok' });
+        expect(await faultHits()).toBe(expected);
+        expect(await saved()).toEqual(before);
+        expect(await liveConversationIds()).toEqual([first.cid]);
+        expect(app.modelRequests).toHaveLength(2);
+      }
+      expect((await launch()).cid).toBe(first.cid);
+      await waitForRun(3, first.cid);
+      await app.acknowledgeInvokeFailures('autoTasks.runNow', 3);
+
+      expect(await app.invoke('conversations.delete', { cid: first.cid })).toMatchObject({ ok: true, deleted: true });
+      const replacement = await launch();
+      expect(replacement.cid).not.toBe(first.cid);
+      await waitForRun(4, replacement.cid);
+    });
   });
 
   test('keeps a later Run now in the conversation the first run opened', async ({ modelOrkas }) => {

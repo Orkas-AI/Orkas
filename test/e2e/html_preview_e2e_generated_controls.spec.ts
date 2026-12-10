@@ -58,6 +58,39 @@ for (const broken of [false, true]) {
   });
 }
 
+for (const [variant, submitStyle, indicators] of [
+  ['no focus paint', '', 1],
+  ['static shadow', '#submit{box-shadow:0 0 0 2px #082645}', 1],
+  ['focus border', '#submit:focus-visible{border-color:#0062c4}', 2],
+] as const) {
+  test(`separates per-button focus from working click responses (${variant})`, async ({ sdkOrkas: orkas }) => {
+    const entry = orkas.createWorkspaceFile('button-focus/index.html', `<!doctype html>
+      <style>button{appearance:none;outline:none;box-shadow:none;border:2px solid #999}
+        #draft:focus-visible{outline:3px solid #082645}${submitStyle}</style>
+      <button id="draft" type="button">Save draft</button>
+      <button id="submit" type="button">Send form</button>
+      <output>Ready</output><script>
+        const status = document.querySelector('output');
+        document.getElementById('draft').onclick = () => { status.textContent = 'Draft saved'; };
+        document.getElementById('submit').onclick = () => { status.textContent = 'Sent'; };
+      </script>`);
+    const evidence = await orkas.electronApp!.evaluate(async (_, args) => {
+      const preview = (process as any).mainModule.require(args.modulePath);
+      return (await preview.renderInteractiveHtmlSmoke(args.entry)).evidence;
+    }, { entry, modulePath: path.resolve(__dirname, '../../src/main/features/html_preview.ts') });
+    expect(evidence.interactions).toMatchObject({
+      stateTransitionsObserved: 2,
+      stateTransitionControls: ['Save draft', 'Send form'],
+      failures: [],
+      keyboard: { sequence: ['Save draft', 'Send form'], visibleFocusIndicators: indicators, failures: [] },
+    });
+    const focusWarnings = evidence.warnings.filter((warning: string) => warning.includes('visible focus indicator'));
+    expect(focusWarnings).toEqual(indicators === 1
+      ? ['Tab reached Send form without an observed visible focus indicator'] : []);
+    expect(evidence.ok).toBe(true);
+  });
+}
+
 for (const label of ['Resume', 'Continue', 'Download resume']) {
   test(`observes the same state change regardless of the button label: ${label}`, async ({ sdkOrkas: orkas }, info) => {
     const entry = orkas.createWorkspaceFile('state-action/index.html', `<!doctype html>
@@ -219,6 +252,27 @@ for (const empty of [false, true]) {
     }
   });
 }
+
+test('observes a published standalone resume download in an offline local browser', async ({ sdkOrkas: orkas }) => {
+  const content = 'Sample resume: Product designer';
+  orkas.createWorkspaceFile('standalone-resume/resume.txt', content);
+  const entry = orkas.createWorkspaceFile('standalone-resume/index.html', `<!doctype html>
+    <style>a:focus-visible{outline:2px solid blue}</style>
+    <a href="resume.txt" download="resume.txt">Download resume</a>`);
+  const evidence = await orkas.electronApp!.evaluate(async ({ BrowserWindow, session }, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    return (await preview.renderResponsiveHtmlPreview(args.entry, [{ name: 'desktop', width: 1440, height: 900 }],
+      { loadElectron: async () => ({BrowserWindow, session: {fromPartition: (partition: string) => {
+        const isolated = session.fromPartition(partition);
+        isolated.enableNetworkEmulation({ offline: true });
+        return isolated;
+      }}}) }, { fileViewer: false, designAudit: false })).evidence;
+  }, { entry, modulePath: path.resolve(__dirname, '../../src/main/features/html_preview.ts') });
+  expect(evidence.interactions.downloads).toEqual([{
+    filename: 'resume.txt', mimeType: 'text/plain', totalBytes: Buffer.byteLength(content), urlKind: 'file',
+  }]);
+  expect(evidence.ok).toBe(true);
+});
 
 for (const broken of [false, true]) {
   test(`fills an editor before download and retains empty-payload rejection (${broken ? 'broken' : 'working'})`, async ({ sdkOrkas: orkas }, info) => {
@@ -539,4 +593,122 @@ test('bounds the number of isolated hash routes that can be verified', async ({ 
   expect(verified).toBeGreaterThan(0);
   expect(verified).toBeLessThanOrEqual(3);
   expect(actual.interactions.hashRoutesUnverified).toBe(5 - verified);
+});
+
+test('download_check compares an actual canceled inline text receipt and rejects stale content', async ({ sdkOrkas: orkas }) => {
+  const text = 'Resume: sample@example.com';
+  const entry = orkas.createWorkspaceFile('download-check/index.html', `<!doctype html>
+    <style>a:focus-visible{outline:2px solid blue}</style>
+    <a download="resume.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(text)}">Download resume</a>`);
+  const outcomes = await orkas.electronApp!.evaluate(async (_, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    const results = [];
+    for (const expected of ['sample@example.com', 'stale@example.com']) {
+      const result = await preview.renderResponsiveHtmlPreview(args.entry, [{name:'desktop',width:1280,height:800}],
+        {}, {fileViewer:true,downloadCheck:{filename:'resume.txt',mime_type:'text/plain',text_contains:expected}});
+      results.push(result.evidence);
+    }
+    return results;
+  }, {entry, modulePath:path.resolve(__dirname,'../../src/main/features/html_preview.ts')});
+  expect(outcomes[0].ok).toBe(true);
+  expect(outcomes[0].downloadCheck).toMatchObject({status:'passed', observedCount:1, textMatched:true,
+    actual:{filename:'resume.txt',mimeType:'text/plain',totalBytes:Buffer.byteLength(text),urlKind:'data'}});
+  expect(outcomes[1].ok).toBe(false);
+  expect(outcomes[1].downloadCheck).toMatchObject({status:'failed',reason:'download_text_mismatch',textMatched:false});
+});
+
+test('download_check does not treat an absent receipt or an unobserved Blob payload as verified text', async ({ sdkOrkas: orkas }) => {
+  const entry = orkas.createWorkspaceFile('download-check-unavailable/index.html', `<!doctype html>
+    <button id="download">Download</button><script>
+    document.querySelector('button').onclick=()=>{
+      const a=document.createElement('a');a.download='resume.txt';
+      a.href=URL.createObjectURL(new Blob(['Sample resume'],{type:'text/plain'}));a.click();
+    };</script>`);
+  const outcomes = await orkas.electronApp!.evaluate(async (_, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    const results = [];
+    for (const filename of ['resume.txt','missing.txt']) {
+      const result = await preview.renderResponsiveHtmlPreview(args.entry, [{name:'desktop',width:1280,height:800}],
+        {}, {fileViewer:true,downloadCheck:{filename,text_contains:'Sample'}});
+      results.push(result.evidence);
+    }
+    return results;
+  }, {entry,modulePath:path.resolve(__dirname,'../../src/main/features/html_preview.ts')});
+  expect(outcomes[0].downloadCheck).toMatchObject({status:'incomplete',reason:'download_text_unavailable',observedCount:1});
+  expect(outcomes[0].ok).toBe(false);
+  expect(outcomes[1].downloadCheck).toMatchObject({status:'incomplete',reason:'download_not_observed',observedCount:0});
+  expect(outcomes[1].ok).toBe(false);
+});
+
+test('download_check permits metadata-only Blob receipts and rejects ambiguous matches', async ({ sdkOrkas: orkas }) => {
+  const blob = orkas.createWorkspaceFile('download-check-boundary/blob.html', `<!doctype html><button>Download</button><script>
+    document.querySelector('button').onclick=()=>{const a=document.createElement('a');a.download='resume.txt';
+      a.href=URL.createObjectURL(new Blob(['Sample'],{type:'text/plain'}));a.click();};</script>`);
+  const duplicates = orkas.createWorkspaceFile('download-check-boundary/duplicates.html', `<!doctype html>
+    <a href="data:text/plain,One" download="resume.txt">First</a>
+    <a href="data:text/plain,Two" download="resume.txt">Second</a>`);
+  const outcomes = await orkas.electronApp!.evaluate(async (_, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    const results = [];
+    for (const entry of [args.blob,args.duplicates]) {
+      const result = await preview.renderResponsiveHtmlPreview(entry,[{name:'desktop',width:1280,height:800}],{},
+        {fileViewer:true,downloadCheck:{filename:'resume.txt',mime_type:'text/plain'}});
+      results.push(result.evidence);
+    }
+    return results;
+  }, {blob,duplicates,modulePath:path.resolve(__dirname,'../../src/main/features/html_preview.ts')});
+  expect(outcomes[0].downloadCheck).toMatchObject({status:'passed',observedCount:1,actual:{urlKind:'blob',totalBytes:6}});
+  expect(outcomes[0].downloadCheck.textMatched).toBeUndefined();
+  expect(outcomes[1].downloadCheck).toMatchObject({status:'incomplete',observedCount:2,reason:'ambiguous_download_receipts'});
+  expect(outcomes[1].ok).toBe(false);
+});
+
+test('separates the absent viewer download receipt from actual responsive render blockers', async ({ sdkOrkas: orkas }) => {
+  orkas.createWorkspaceFile('split-preview/resume.txt', 'Sample resume');
+  const makePage = (overflow: boolean) => `<!doctype html><meta charset="utf-8">
+    <style>a:focus-visible{outline:2px solid blue} ${overflow ? 'main{width:2000px}' : ''}</style>
+    <main><a href="mailto:sample@example.com">Contact</a><a href="resume.txt" download="resume.txt">Download</a></main>`;
+  const valid = orkas.createWorkspaceFile('split-preview/working.html', makePage(false));
+  const broken = orkas.createWorkspaceFile('split-preview/overflow.html', makePage(true));
+  const evidence = await orkas.electronApp!.evaluate(async (_, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    const results = [];
+    for (const entry of [args.valid,args.broken]) {
+      const result = await preview.renderResponsiveHtmlPreview(entry,
+        [{name:'desktop',width:1440,height:900},{name:'mobile',width:390,height:844}], {},
+        {fileViewer:true,downloadCheck:{filename:'resume.txt'}});
+      results.push(result.evidence);
+    }
+    return results;
+  }, {valid,broken,modulePath:path.resolve(__dirname,'../../src/main/features/html_preview.ts')});
+  expect(evidence[0]).toMatchObject({ok:false,basePreview:{status:'passed',blockerCount:0},
+    downloadCheck:{status:'incomplete',reason:'download_not_observed',observedCount:0}});
+  expect(evidence[0].blockers).toEqual(['Requested download check did not pass']);
+  expect(evidence[0].interactions.downloads).toEqual([]);
+  expect(evidence[1]).toMatchObject({ok:false,basePreview:{status:'failed'},downloadCheck:{status:'incomplete'}});
+  expect(evidence[1].basePreview.blockerCount).toBeGreaterThan(0);
+});
+
+test('ordinary sampling selects the available option in standalone fields and forms', async ({ sdkOrkas: orkas }) => {
+  const options = '<option value="">Choose</option><optgroup disabled><option value="x">Retired</option></optgroup>'
+    + '<option hidden value="x">Hidden</option><option value="x">Current</option>';
+  const entry = orkas.createWorkspaceFile('sample-select/index.html', `<!doctype html>
+    <label>Plan<select id="plan">${options}</select></label>
+    <form><label>Term<select id="term">${options}</select></label><button>Export</button></form>
+    <output>Ready</output><script>
+    document.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      const selected = Array.from(document.querySelectorAll('select'), field => field.selectedOptions[0].text);
+      const link = document.createElement('a');
+      link.download = selected.join('-') + '.txt';
+      link.href = 'data:text/plain,receipt';
+      link.click();
+      document.querySelector('output').textContent = link.download;
+    };
+    </script>`);
+  const evidence = await orkas.electronApp!.evaluate(async (_, args) => {
+    const preview = (process as any).mainModule.require(args.modulePath);
+    return (await preview.renderInteractiveHtmlSmoke(args.entry)).evidence;
+  }, { entry, modulePath: path.resolve(__dirname, '../../src/main/features/html_preview.ts') });
+  expect(evidence.interactions.downloads.map((item: { filename: string }) => item.filename)).toContain('Current-Current.txt');
 });
