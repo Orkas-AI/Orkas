@@ -231,6 +231,56 @@ test.describe('library and global search', () => {
     await expect(overlay).toBeHidden();
   });
 
+  test.describe('project Library search recovery', () => {
+    test('keeps search open when a project Library hit is renamed and opens the refreshed file', async ({ orkas }, info) => {
+      await installProjectLibraryEmbeddingFixture(orkas);
+      const page = orkas.page!;
+      const projectName = 'Operations Library';
+      const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: projectName });
+      const projectId = project.project_id;
+      const oldName = 'dock-inventory-063.md';
+      const newName = 'terminal-review-814.md';
+      const body = 'Eighteen deliveries were received at the north bay.';
+      expect(await orkas.invoke('projects.files.upload', {
+        projectId, name: oldName, data: Buffer.from(body).toString('base64'),
+      })).toMatchObject({ ok: true });
+      await page.evaluate(() => (window as any).setLang('en'));
+      await expect(page.locator('#panel-new-chat')).toHaveClass(/\bactive\b/);
+
+      const search = page.locator('#search-overlay');
+      const input = search.locator('#search-input');
+      const result = (name: string) => search.locator('.search-result').filter({
+        has: page.locator('.search-result-title').filter({ hasText: name }),
+      });
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
+      await input.fill(oldName);
+      await input.press('Enter');
+      await search.locator('[data-tab="context"]').click();
+      await expect(result(oldName)).toContainText(projectName);
+
+      expect(await orkas.invoke('projects.files.rename', { projectId, oldName, name: newName })).toMatchObject({ ok: true });
+      const windowsBeforeClick = orkas.electronApp!.windows().length;
+      await result(oldName).click();
+      await expect(page.locator('.ui-toast-message').filter({ hasText: oldName })).toContainText('no longer exists');
+      await expect(search).toBeVisible();
+      await expect(input).toHaveValue(oldName);
+      await expect(input).toBeFocused();
+      await expect(search.locator('[data-tab="context"]')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.locator('#panel-new-chat')).toHaveClass(/\bactive\b/);
+      await expect(search.locator('.search-result-meta').filter({ hasText: oldName })).toHaveCount(0);
+      expect(orkas.electronApp!.windows()).toHaveLength(windowsBeforeClick);
+      await page.screenshot({ path: info.outputPath('renamed-project-search-hit.png') });
+
+      await input.fill(newName);
+      await input.press('Enter');
+      await expect(result(newName)).toContainText(projectName);
+      const preview = await orkas.openPreview(() => result(newName).click());
+      await expect(search).toBeHidden();
+      await expect(page.locator('#panel-project')).toHaveClass(/\bactive\b/);
+      await expect(preview.locator('.chat-file-viewer')).toContainText(body);
+    });
+  });
+
   test('scopes Library body search across global and project sources and opens the owning file', async ({ orkas }) => {
     test.setTimeout(90_000);
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');

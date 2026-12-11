@@ -1913,7 +1913,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!safeId(projectId)) throw new Error('invalid projectId');
     if (typeof name !== 'string' || !name) throw new Error('invalid name');
     const r = await projectFiles.resolveProjectFileAbsPath(ctx.userId, projectId, name);
-    if (!r.ok) return { ok: false, error: (r as { error?: string }).error || 'failed' };
+    if (r.ok === false) return r;
     return { ok: true, path: r.absPath, kind: r.kind };
   },
 

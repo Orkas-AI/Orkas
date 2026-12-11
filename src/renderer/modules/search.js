@@ -14,6 +14,7 @@ const _SEARCH_ALL_PER_SECTION = 10; // "all" tab shows up to N per section, over
 const _SEARCH_PRESS_HOLD_MAX_MS = 2000; // a lost mouse release must not freeze result paints
 let _searchTimer = null;
 let _searchSeq = 0;
+let _searchProjectOpenSeq = 0;
 let _searchStreamHandle = null;
 let _searchSnippetHandle = null;
 let _searchSnippetTimer = null;
@@ -790,23 +791,46 @@ async function _gotoSearchResult(r) {
   const agentReturnTarget = r.kind === 'agent' && typeof _captureAgentDetailReturnTarget === 'function'
     ? _captureAgentDetailReturnTarget()
     : null;
-  closeGlobalSearch();
-  if (r.kind === 'context') {
-    if (r.library_scope === 'project' && r.project_id) {
-      setView('project', r.project_id);
-      setTimeout(async () => {
-        try {
-          const res = await window.orkas.invoke('projects.files.absPath', { projectId: r.project_id, name: r.path });
-          if (res && res.ok && typeof openChatFileViewer === 'function') {
-            // Preserve the source extension for viewer kind detection. A
-            // semantic hit title may be an extracted document heading rather
-            // than a filename, which would otherwise fall into "unsupported".
-            openChatFileViewer(res.path, r.path, { projectId: r.project_id });
-          }
-        } catch (_) { /* navigation best-effort */ }
-      }, 120);
+  if (r.kind === 'context' && r.library_scope === 'project' && r.project_id) {
+    const seq = _searchSeq;
+    const openSeq = ++_searchProjectOpenSeq;
+    const userId = typeof currentUserId === 'string' ? currentUserId : '';
+    let file;
+    try {
+      file = await window.orkas.invoke('projects.files.absPath', { projectId: r.project_id, name: r.path });
+    } catch { /* Display the same actionable read failure as a rejected operation. */ }
+    if (seq !== _searchSeq || openSeq !== _searchProjectOpenSeq
+      || userId !== (typeof currentUserId === 'string' ? currentUserId : '')) return;
+
+    if (!file?.ok || !file.path || typeof openChatFileViewer !== 'function') {
+      const missing = file?.error === 'not_found' && (!file.failure_kind || file.failure_kind === 'not_found');
+      const message = missing
+        ? t('chat.file_missing_toast', { name: r.path.split('/').pop() })
+        : t('contexts.read_failed');
+      uiToast(message, { variant: missing ? 'warning' : 'error' });
+      const input = document.getElementById('search-input');
+      input?.focus();
+      if (missing) {
+        if (input?.value.trim() === _searchLastQuery) await _runSearchNow(_searchLastQuery);
+        else {
+          _searchResults = _searchResults.filter(row => !(row.kind === 'context' && row.library_scope === 'project'
+            && row.project_id === r.project_id && row.path === r.path));
+          _renderSearchResults(_searchLastQuery);
+        }
+      }
       return;
     }
+
+    closeGlobalSearch();
+    setView('project', r.project_id);
+    // The hit title can be a document heading. Use the filename to preserve its extension.
+    try { await openChatFileViewer(file.path, r.path, { projectId: r.project_id }); }
+    catch { uiToast(t('contexts.read_failed'), { variant: 'error' }); }
+    return;
+  }
+
+  closeGlobalSearch();
+  if (r.kind === 'context') {
     setView('contexts');
     const loader = typeof loadRendererFeature === 'function' ? loadRendererFeature : window.loadRendererFeature;
     if (typeof loader === 'function') await loader('contexts');
