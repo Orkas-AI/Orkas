@@ -24,6 +24,7 @@ const ConversationInfo = (() => {
   let _fileSeq = 0;
   const _fileSnapshotReads = new Map();
   let _attachmentSeq = 0;
+  let _attachmentPreviewSeq = 0;
   let _appliedAttachmentSeq = 0;
   let _attachmentInventoryConfirmed = false;
   let _attachmentInventoryIncomplete = false;
@@ -1269,8 +1270,11 @@ const ConversationInfo = (() => {
 
   async function _openAttachment(name, cid = _cid, reveal = false) {
     if (!cid || !name || (!reveal && typeof openChatFileViewer !== 'function')) return;
+    const seq = reveal ? _attachmentPreviewSeq : ++_attachmentPreviewSeq;
+    const isPreviewCurrent = () => reveal || seq === _attachmentPreviewSeq;
     try {
       const res = await window.orkas.invoke('attachments.absPath', { cid, name });
+      if (!isPreviewCurrent()) return;
       if (!res || !res.ok || !res.path) {
         _infoLog.warn('attachment preview resolve failed');
         const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
@@ -1279,8 +1283,9 @@ const ConversationInfo = (() => {
         return;
       }
       if (reveal) return _revealEntry(res.path, cid);
-      openChatFileViewer(res.path, name, { cid });
+      return openChatFileViewer(res.path, name, { cid }, isPreviewCurrent);
     } catch (_) {
+      if (!isPreviewCurrent()) return;
       _infoLog.warn('attachment preview threw');
       const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
       if (typeof uiToast === 'function') uiToast(message, { variant: 'warning' });
@@ -1370,7 +1375,7 @@ const ConversationInfo = (() => {
           void refreshAttachments(_cid).finally(() => { retryAttachments.disabled = false; });
           return;
         }
-        const ciAttach = ev.target.closest('.ci-attach-row[data-attachment-name]');
+        const ciAttach = ev.target.closest('.ci-attach-row-open[data-attachment-name]');
         if (ciAttach) {
           ev.preventDefault();
           _openAttachment(ciAttach.dataset.attachmentName || '');

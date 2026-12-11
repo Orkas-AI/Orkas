@@ -36,12 +36,14 @@
 //     which validates an existing absolute path without granting read access.
 //
 // Usage:
-//   openChatFileViewer(absPath, displayName?, opts?)
+//   openChatFileViewer(absPath, displayName?, opts?, isPreviewCurrent?)
 //     opts.cid — pass through when the file is a per-conv attachment, so
 //                main can include the cid's attachment dir in the read scope.
 //                Workspace-only paths can omit it.
 //     opts.projectId — pass through when the file belongs to a project file
 //                pool so text preview can include that scope.
+//     isPreviewCurrent — caller's selection check when the open starts
+//                before the path is resolved.
 
 let _viewerEl = null;
 let _viewerBody = null;
@@ -1521,10 +1523,11 @@ async function _statViewerFile(absPath, cid, projectId) {
   return window.orkas.invoke('workspace.statPath', payload);
 }
 
-async function _ensureViewerFileExists(absPath, cid, projectId) {
+async function _ensureViewerFileExists(absPath, cid, projectId, isPreviewCurrent) {
   if (!window.orkas || typeof window.orkas.invoke !== 'function') return {};
   try {
     const res = await _statViewerFile(absPath, cid, projectId);
+    if (!isPreviewCurrent()) return false;
     if (res && res.ok && res.exists) return { readOnly: res.readOnly === true, fileRevision: res.fileRevision };
     const name = String(absPath || '').split(/[\\/]/).pop() || String(absPath || '');
     if (!res || !res.ok) {
@@ -1544,6 +1547,7 @@ async function _ensureViewerFileExists(absPath, cid, projectId) {
     else if (typeof uiAlert === 'function') await uiAlert(message);
     return false;
   } catch {
+    if (!isPreviewCurrent()) return false;
     _viewerLog.warn('statPath failed', { error_code: 'stat_failed' });
     return {};
   }
@@ -1551,13 +1555,13 @@ async function _ensureViewerFileExists(absPath, cid, projectId) {
 
 // ── Public entry point ───────────────────────────────────────────────────
 
-async function openChatFileViewer(absPath, displayName, opts) {
+async function openChatFileViewer(absPath, displayName, opts, isPreviewCurrent = () => true) {
   if (!absPath) return;
   const cid = (opts && opts.cid) || null;
   const projectId = (opts && opts.projectId) || null;
   const name = displayName || (absPath.split(/[\\/]/).pop() || absPath);
-  const exists = await _ensureViewerFileExists(absPath, cid, projectId);
-  if (!exists) return;
+  const exists = await _ensureViewerFileExists(absPath, cid, projectId, isPreviewCurrent);
+  if (!exists || !isPreviewCurrent()) return;
   // Main's write boundary is authoritative; a caller may request stricter
   // read-only behavior, but cannot re-enable editing for an external file.
   if (exists.readOnly) opts = { ...opts, readOnly: true };
