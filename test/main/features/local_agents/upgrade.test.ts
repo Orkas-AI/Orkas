@@ -174,22 +174,21 @@ setInterval(() => {}, 1000);`], 1000, 'failure');
 });
 
 describe('CLI installation ownership', () => {
-  it.each([false, true])('binds the official MiniMax Code launcher to its active release and validated receipt (Windows: %s)', async windows => {
-    const prefix = fs.realpathSync(root);
-    const { bin, registry, receipt } = managedMcode(prefix, windows);
-    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
-    try {
-      Object.defineProperty(process, 'platform', { configurable: true, value: windows ? 'win32' : 'darwin' });
-      expect(await findManagedMcode(bin)).toEqual({ prefix, registry, release: '0.8.4' });
-      fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify({ ...receipt, registry: 'https://example.test/' }));
-      expect(await findManagedMcode(bin)).toBeNull();
-      fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify(receipt));
-      fs.writeFileSync(path.join(prefix, 'current'), '../another-install');
-      expect(await findManagedMcode(bin)).toBeNull();
-      fs.writeFileSync(path.join(prefix, 'current'), '0.8.4');
-      fs.writeFileSync(bin, 'unrelated wrapper');
-      expect(await findManagedMcode(bin)).toBeNull();
-    } finally { Object.defineProperty(process, 'platform', descriptor); }
+  it('binds the official MiniMax Code launcher to its active release and validated receipt', async () => {
+    // Use the same canonical path form as the updater. In particular, the
+    // hosted Windows runner may expose a short 8.3 path through its temp root.
+    const prefix = await fs.promises.realpath(root);
+    const { bin, registry, receipt } = managedMcode(prefix, process.platform === 'win32');
+    const launcher = await fs.promises.realpath(bin);
+    expect(await findManagedMcode(launcher)).toEqual({ prefix, registry, release: '0.8.4' });
+    fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify({ ...receipt, registry: 'https://example.test/' }));
+    expect(await findManagedMcode(launcher)).toBeNull();
+    fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify(receipt));
+    fs.writeFileSync(path.join(prefix, 'current'), '../another-install');
+    expect(await findManagedMcode(launcher)).toBeNull();
+    fs.writeFileSync(path.join(prefix, 'current'), '0.8.4');
+    fs.writeFileSync(bin, 'unrelated wrapper');
+    expect(await findManagedMcode(launcher)).toBeNull();
   });
   it.each([
     ['claude', '@anthropic-ai/claude-code', 'claude'],
