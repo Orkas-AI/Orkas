@@ -349,6 +349,8 @@ describe('global search conversation navigation', () => {
     const context: any = {
       _SEARCH_KIND_META: { context: {} },
       _searchActiveIdx: 0,
+      _searchSeq: 1,
+      _searchProjectOpenSeq: 0,
       closeGlobalSearch: vi.fn(),
       setView,
       setTimeout: (fn: () => void) => { void fn(); return 1; },
@@ -373,6 +375,7 @@ describe('global search conversation navigation', () => {
       projectId: 'project-a',
       name: fileName,
     });
+    expect(invoke.mock.invocationCallOrder[0]).toBeLessThan(setView.mock.invocationCallOrder[0]);
     expect(openChatFileViewer).toHaveBeenCalledWith(
       `/project/${fileName}`,
       fileName,
@@ -380,34 +383,80 @@ describe('global search conversation navigation', () => {
     );
   });
 
-  it('does not open a viewer when a stale project search hit no longer resolves', async () => {
+  it.each([
+    { failureKind: 'not_found', message: 'chat.file_missing_toast', query: 'deleted.pdf', refreshes: 1 },
+    { failureKind: 'permission_denied', message: 'contexts.read_failed', query: 'deleted.pdf', refreshes: 0 },
+    { failureKind: 'not_found', message: 'chat.file_missing_toast', query: 'Unsubmitted search', refreshes: 0 },
+  ])('keeps the input and explains a project Library open failure ($failureKind, $query)', async ({ failureKind, message, query, refreshes }) => {
     const openChatFileViewer = vi.fn();
+    const input = { value: query, focus: vi.fn() };
+    const stale = { kind: 'context', library_scope: 'project', project_id: 'project-a', path: 'deleted.pdf' };
+    const sameName = { ...stale, project_id: 'project-b' };
     const context: any = {
       _SEARCH_KIND_META: { context: {} },
       _searchActiveIdx: 0,
+      _searchSeq: 1,
+      _searchProjectOpenSeq: 0,
+      _searchLastQuery: 'deleted.pdf',
+      _searchResults: [stale, sameName],
+      _renderSearchResults: vi.fn(),
       closeGlobalSearch: vi.fn(),
       setView: vi.fn(),
       setTimeout: (fn: () => void) => { void fn(); return 1; },
       openChatFileViewer,
+      uiToast: vi.fn(), t: (key: string) => key,
+      document: { getElementById: () => input },
+      _runSearchNow: vi.fn(async () => {}),
       window: {
         orkas: {
-          invoke: vi.fn(async () => ({ ok: false, error: 'not_found' })),
+          invoke: vi.fn(async () => ({ ok: false, error: 'not_found', failure_kind: failureKind })),
         },
       },
     };
     vm.createContext(context);
     vm.runInContext(extractFunction(searchSource, '_gotoSearchResult'), context);
 
-    await context._gotoSearchResult({
-      kind: 'context',
-      library_scope: 'project',
-      project_id: 'project-a',
-      path: 'deleted.pdf',
-      match_source: 'content',
-    });
+    await context._gotoSearchResult(stale);
     await Promise.resolve();
 
     expect(openChatFileViewer).not.toHaveBeenCalled();
+    expect(context.closeGlobalSearch).not.toHaveBeenCalled();
+    expect(context.setView).not.toHaveBeenCalled();
+    expect(context.uiToast).toHaveBeenCalledWith(message, expect.any(Object));
+    expect(input.focus).toHaveBeenCalledOnce();
+    expect(input.value).toBe(query);
+    expect(context._runSearchNow).toHaveBeenCalledTimes(refreshes);
+    if (refreshes) expect(context._runSearchNow).toHaveBeenCalledWith('deleted.pdf');
+    if (query !== 'deleted.pdf') {
+      expect(context._searchResults).toEqual([sameName]);
+      expect(context._renderSearchResults).toHaveBeenCalledWith('deleted.pdf');
+    }
+  });
+
+  it.each(['search closed', 'newer file selected'])('ignores a pending project file open after the %s', async (action) => {
+    let finish!: (result: { ok: boolean; path: string }) => void;
+    const invoke = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ ok: true, path: '/project/current.md' });
+    const context: any = {
+      _SEARCH_KIND_META: { context: {} }, _searchActiveIdx: 0, _searchSeq: 1, _searchProjectOpenSeq: 0,
+      closeGlobalSearch: vi.fn(), setView: vi.fn(), openChatFileViewer: vi.fn(), uiToast: vi.fn(),
+      setTimeout: (fn: () => void) => { void fn(); return 1; },
+      window: { orkas: { invoke } },
+    };
+    vm.createContext(context);
+    vm.runInContext(extractFunction(searchSource, '_gotoSearchResult'), context);
+    const hit = { kind: 'context', library_scope: 'project', project_id: 'p1' };
+    const stale = context._gotoSearchResult({ ...hit, path: 'previous.md' });
+    if (action === 'search closed') context._searchSeq++;
+    else await context._gotoSearchResult({ ...hit, path: 'current.md' });
+    finish({ ok: true, path: '/project/previous.md' });
+    await stale;
+    const expectedOpens = action === 'search closed' ? 0 : 1;
+    expect(context.setView).toHaveBeenCalledTimes(expectedOpens);
+    expect(context.openChatFileViewer).toHaveBeenCalledTimes(expectedOpens);
+    if (expectedOpens) expect(context.openChatFileViewer).toHaveBeenCalledWith('/project/current.md', 'current.md', { projectId: 'p1' });
+    expect(context.uiToast).not.toHaveBeenCalled();
   });
 
   
