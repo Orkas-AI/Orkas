@@ -66,14 +66,16 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
         }
       });
     `;
-    await makeAcpBackend({
+    const resumes = mode === 'resume' || mode === 'load';
+    const backend = resumes ? mcodeBackend : makeAcpBackend({
       logName: 'local-agents:test-expanded-acp', argv: ['-e', program],
       clientName: 'orkas-test', cliName: 'Test CLI', resume: 'negotiated',
-    }).run({
-      binPath: process.env.ORKAS_TEST_NODE || process.execPath,
+    });
+    await backend.run({
+      binPath: resumes ? `fixture:${program}` : process.env.ORKAS_TEST_NODE || process.execPath,
       cwd: process.cwd(), prompt: 'Continue the task',
       signal: new AbortController().signal, timeoutMs: mode === 'unacknowledged' ? 800 : 3000,
-      resumeSessionId: mode === 'resume' || mode === 'load' ? 'bound' : undefined,
+      resumeSessionId: resumes ? 'bound' : undefined,
       bridge: { server: { command: 'bridge-node', args: ['bridge.cjs'], env: {} }, mcpConfigPath: 'run-local.json' },
       onEvent: event => events.push(event),
     });

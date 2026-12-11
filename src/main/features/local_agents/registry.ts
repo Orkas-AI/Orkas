@@ -279,6 +279,14 @@ export function localCliSearchDirs(
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
   // The official installer adds this to shell profiles, which GUI apps do not load.
   if (type === 'opencode' && home) dirs.push(pathApi.join(home, '.opencode', 'bin'));
+  if (type === 'mcode') {
+    const prefixes = [env.MCODE_INSTALL_DIR, home && pathApi.join(home, '.minimax-code')];
+    for (const prefix of prefixes) {
+      if (!prefix || !pathApi.isAbsolute(prefix)) continue;
+      if (platform === 'win32') dirs.push(prefix);
+      dirs.push(pathApi.join(prefix, 'bin'));
+    }
+  }
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || (home ? path.win32.join(home, 'AppData', 'Local') : '');
     const appData = env.APPDATA || (home ? path.win32.join(home, 'AppData', 'Roaming') : '');
