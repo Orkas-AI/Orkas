@@ -128,6 +128,35 @@ function renderFilesHtml(snapshot: {
 }
 
 describe('ConversationInfo files tab', () => {
+  it('discards an older attachment lookup even when the same attachment is selected again', async () => {
+    await renderFilesResult({ activeTab: 'attachments', history: [], files: { items: [] } }, async context => {
+      type Lookup = { ok: true; path: string } | { ok: false; error: string };
+      let finishFirst!: (value: Lookup) => void;
+      const first = new Promise<Lookup>(resolve => { finishFirst = resolve; });
+      context.window.orkas = { invoke: vi.fn(async (): Promise<Lookup> => ({ ok: true, path: '/workspace/notes.txt' }))
+        .mockReturnValueOnce(first) };
+      context.openChatFileViewer = vi.fn();
+      context.uiToast = vi.fn();
+      const clickAttachment = () => context.document.getElementById('conversation-info-body').onclick({
+        preventDefault() {},
+        target: { closest: (selector: string) => selector === '.ci-attach-row-open[data-attachment-name]' ? { dataset: { attachmentName: 'notes.txt' } } : null },
+      });
+
+      clickAttachment();
+      clickAttachment();
+      await vi.waitFor(() => expect(context.openChatFileViewer).toHaveBeenCalledOnce());
+      expect(context.openChatFileViewer.mock.calls[0].slice(0, 3)).toEqual(['/workspace/notes.txt', 'notes.txt', { cid: 'c1' }]);
+      finishFirst({ ok: false, error: 'not_found' });
+      // Let the VM's attachment click handler consume the deferred result.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(context.uiToast).not.toHaveBeenCalled();
+
+      context.window.orkas.invoke.mockResolvedValueOnce({ ok: false, error: 'not_found' });
+      clickAttachment();
+      await vi.waitFor(() => expect(context.uiToast).toHaveBeenCalledWith('The file no longer exists.', { variant: 'warning' }));
+    });
+  });
+
   it('lists old sent attachments outside the recent history page alongside pending uploads', async () => {
     const result = await renderFilesResult({
       activeTab: 'attachments',

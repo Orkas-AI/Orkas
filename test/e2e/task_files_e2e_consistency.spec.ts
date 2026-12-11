@@ -268,6 +268,75 @@ test('keeps a confirmed attachment during a temporary inventory read failure', a
   await expect(row).toHaveCount(0);
 });
 
+test('keeps the last selected attachment in the native preview after an older file check finishes', async ({ orkas }, info) => {
+  const page = orkas.page!;
+  const { conversation: { conversation_id: cid } } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+    'conversations.create', { title: 'Compare two attachments' },
+  );
+  const first = { name: 'draft-notes.txt', text: 'Draft numbers for internal review.' };
+  const latest = { name: 'approved-notes.txt', text: 'Approved numbers for the client.' };
+  for (const file of [first, latest]) {
+    const uploaded = await orkas.invoke<{ ok: boolean }>('conversations.attachments.upload', {
+      cid, name: file.name, data: Buffer.from(file.text).toString('base64'),
+    });
+    expect(uploaded.ok).toBe(true);
+  }
+  const source = await orkas.invoke<AttachmentPath>('attachments.absPath', { cid, name: first.name });
+  expect(source.ok).toBe(true);
+  await orkas.electronApp!.evaluate(({ ipcMain }, target) => {
+    const handler = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+    ipcMain.removeHandler('orkas.invoke');
+    ipcMain.handle('orkas.invoke', async (event, request) => {
+      const response = await handler(event, request);
+      if (request.channel === 'workspace.statPath' && request.payload?.path === target) {
+        ipcMain.removeHandler('orkas.invoke');
+        ipcMain.handle('orkas.invoke', handler);
+        await new Promise<void>(resolve => { (globalThis as any).releaseFirstAttachmentCheck = resolve; });
+      }
+      return response;
+    });
+  }, source.path);
+  await page.evaluate(async cid => {
+    const win = window as any;
+    const open = win.openChatFileViewer;
+    win.attachmentPreviewResults = [];
+    win.openChatFileViewer = async (...args: any[]) => {
+      const result = await open(...args);
+      win.attachmentPreviewResults.push({ name: args[1], opened: !!result?.ok });
+      return result;
+    };
+    await win.setLang('en');
+    await win.loadConversations();
+    await win.setView('conversation', cid);
+  }, cid);
+  const panel = page.locator('#conversation-info-panel');
+  if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+  await panel.locator('[data-info-tab="attachments"]').click();
+  const clickFile = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await clickFile(first.name);
+  await expect.poll(() => orkas.electronApp!.evaluate(() => typeof (globalThis as any).releaseFirstAttachmentCheck))
+    .toBe('function');
+  const preview = await orkas.openPreview(() => clickFile(latest.name));
+  const body = preview.locator('.chat-file-viewer-body');
+  await expect(preview).toHaveTitle(latest.name);
+  await expect(body).toContainText(latest.text);
+
+  await orkas.electronApp!.evaluate(() => (globalThis as any).releaseFirstAttachmentCheck());
+  const firstResult = () => page.evaluate(name => (window as any).attachmentPreviewResults.find((result: any) => result.name === name), first.name);
+  await expect.poll(firstResult).toBeDefined();
+  // On a regression the older open is accepted asynchronously. Wait for its
+  // resulting paint so the content assertion sees the replacement.
+  if ((await firstResult()).opened) await expect(preview).toHaveTitle(first.name);
+  await expect(body).toContainText(latest.text);
+  await expect(preview).toHaveTitle(latest.name);
+  await preview.screenshot({ path: info.outputPath('last-attachment-preview.png') });
+
+  await clickFile(first.name);
+  await expect(body).toContainText(first.text);
+  await expect(preview).toHaveTitle(first.name);
+  await orkas.closePreview(preview);
+});
+
 test('shows a regenerated report without reviving the deleted file from an old scan', async ({ modelOrkas: app }) => {
   const page = app.page!;
   const name = 'weekly-report.txt';
