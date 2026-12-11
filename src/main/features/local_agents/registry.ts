@@ -163,6 +163,7 @@ export const LOCAL_CLI_CAPABILITIES = {
   copilot: expandedCodingCli,
   cursor: expandedCodingCli,
   antigravity: expandedCodingCli,
+  mcode: expandedCodingCli,
 } as const satisfies Record<string, LocalCliCapabilities>;
 
 export type LocalCliType = keyof typeof LOCAL_CLI_CAPABILITIES;
@@ -234,6 +235,7 @@ const BIN_NAMES: Record<LocalCliType, string> = {
   hermes: 'hermes',
   kimi: 'kimi', dsh: 'dsh', traecli: 'traecli', zcode: 'zcode',
   copilot: 'copilot', cursor: 'cursor-agent', antigravity: 'agy',
+  mcode: 'mcode',
 };
 
 /** Env var to override default binary path per CLI. */
@@ -246,6 +248,7 @@ const ENV_KEYS: Record<LocalCliType, string> = {
   kimi: 'ORKAS_KIMI_PATH', dsh: 'ORKAS_DSH_PATH', traecli: 'ORKAS_TRAECLI_PATH',
   zcode: 'ORKAS_ZCODE_PATH', copilot: 'ORKAS_COPILOT_PATH',
   cursor: 'ORKAS_CURSOR_PATH', antigravity: 'ORKAS_ANTIGRAVITY_PATH',
+  mcode: 'ORKAS_MCODE_PATH',
 };
 
 /** Documented version probes for each CLI, in compatibility order. */

@@ -34,7 +34,7 @@ const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 const stableCliTypes = ['claude', 'codex', 'openclaw', 'opencode', 'hermes'];
 const expandedCliCommands = {
   kimi: 'kimi', dsh: 'dsh', traecli: 'traecli', zcode: 'zcode', copilot: 'copilot',
-  cursor: 'cursor-agent', antigravity: 'agy',
+  cursor: 'cursor-agent', antigravity: 'agy', mcode: 'mcode',
 };
 const allCliTypes = [...stableCliTypes, ...Object.keys(expandedCliCommands)];
 

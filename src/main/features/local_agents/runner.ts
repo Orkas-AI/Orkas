@@ -48,7 +48,7 @@ import { codexBackend } from './backends/codex.js';
 import { openclawBackend } from './backends/openclaw.js';
 import { opencodeBackend } from './backends/opencode.js';
 import { hermesBackend } from './backends/hermes.js';
-import { antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, traecliBackend } from './backends/expanded-acp.js';
+import { antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, mcodeBackend, traecliBackend } from './backends/expanded-acp.js';
 import { zcodeBackend } from './backends/zcode.js';
 import { isExpandedLocalCli } from './expanded-cli-types.js';
 import { getLocalCliSupportedFlags } from './runtime_options.js';
@@ -232,6 +232,7 @@ const BACKENDS: Record<LocalCliType, LocalBackend> = {
   copilot: copilotBackend,
   cursor: cursorBackend,
   antigravity: antigravityBackend,
+  mcode: mcodeBackend,
 };
 
 const MAX_PUBLIC_DIAGNOSTIC_CHARS = 4_096;
@@ -2539,6 +2540,7 @@ function _cliBrandLabel(cli: LocalCliType): string {
     case 'copilot': return 'GitHub Copilot';
     case 'cursor': return 'Cursor';
     case 'antigravity': return 'Antigravity';
+    case 'mcode': return 'MiniMax Code';
     default: return cli;
   }
 }
