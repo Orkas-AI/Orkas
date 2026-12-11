@@ -33,6 +33,7 @@ const ConversationInfo = (() => {
   let _loadingSource = '';
   let _loadingSeq = 0;
   let _error = '';
+  let _fileMenuSeq = 0;
   let _fileMenuScrollHost = null;
   let _fileMenuAnchor = null;
   let _attachmentMenuAnchor = null;
@@ -749,7 +750,10 @@ const ConversationInfo = (() => {
 
   function _setOpen(next) {
     if (next) window.VideoCanvas?.close();
-    else _panelResize?.finish();
+    else {
+      _panelResize?.finish();
+      if (_fileMenuAnchor) _closeFileMenu();
+    }
     _open = !!next;
     _syncChrome('user');
     if (_open && _activeTab !== 'browser') refresh(_cid);
@@ -978,6 +982,7 @@ const ConversationInfo = (() => {
   }
 
   function _closeFileMenu() {
+    _fileMenuSeq++;
     const menu = document.getElementById('conversation-info-file-menu');
     if (!menu || !menu.style) return;
     menu.style.display = 'none';
@@ -1004,22 +1009,38 @@ const ConversationInfo = (() => {
 
   function _onFileMenuOutside(ev) {
     const menu = document.getElementById('conversation-info-file-menu');
-    if (!menu || menu.style.display === 'none') return;
+    if (!menu || !_fileMenuAnchor) return;
     if (menu.contains(ev.target)) return;
     if (ev.target && ev.target.closest && ev.target.closest('.conversation-info-file-menu-btn, .chat-msg-produced-menu-btn')) return;
     _closeFileMenu();
   }
 
   function _onFileMenuKeyDown(ev) {
-    if (ev.key === 'Escape') _closeFileMenu();
+    if (ev.key === 'Escape' && !ev.isComposing && ev.keyCode !== 229) _closeFileMenu();
   }
 
   async function _openFileMenu(anchorBtn, absPath, displayName, kind, options = {}) {
     if (!anchorBtn || !absPath) return;
     const menu = _ensureFileMenu();
-    const sameFile = menu.dataset.filePath === absPath && menu.style.display !== 'none';
-    if (sameFile) { _closeFileMenu(); return; }
+    const sameFile = menu.dataset.filePath === absPath
+      && (_fileMenuAnchor === anchorBtn || menu.style.display !== 'none');
     _closeFileMenu();
+    if (sameFile) return;
+
+    // Own dismissal from the initial click, even before the menu is painted.
+    const seq = _fileMenuSeq;
+    const navigation = typeof _composerNavigationEpoch === 'number' ? _composerNavigationEpoch : 0;
+    const user = typeof currentUserId === 'string' ? currentUserId : '';
+    const ownsMenu = () => seq === _fileMenuSeq && anchorBtn.isConnected !== false
+      && navigation === (typeof _composerNavigationEpoch === 'number' ? _composerNavigationEpoch : 0)
+      && user === (typeof currentUserId === 'string' ? currentUserId : '');
+    _fileMenuAnchor = anchorBtn;
+    menu.dataset.filePath = absPath;
+    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced, .chat-history, .skills-chat-messages, .agents-chat-messages');
+    _fileMenuScrollHost?.addEventListener('scroll', _closeFileMenu, { passive: true });
+    document.addEventListener('mousedown', _onFileMenuOutside, true);
+    document.addEventListener('keydown', _onFileMenuKeyDown, true);
+    window.addEventListener('resize', _closeFileMenu);
 
     const name = displayName || _baseName(absPath);
     const entryKind = kind === 'dir' ? 'dir' : 'file';
@@ -1036,6 +1057,10 @@ const ConversationInfo = (() => {
       saveTarget = inspected?.target;
       canSaveApp = !!(inspected && inspected.ok !== false && (inspected.canSave || inspected.reason === 'app_bundle_root'));
     } catch (_) { canSaveApp = false; }
+    if (!ownsMenu()) {
+      if (seq === _fileMenuSeq) _closeFileMenu();
+      return;
+    }
     const addItem = entryKind === 'file' && _canAddEntryToChat(name || absPath)
       ? `<div class="ctx-row-menu-item" data-action="add-to-chat">${escapeHtml(addLabel)}</div>`
       : '';
@@ -1052,35 +1077,29 @@ const ConversationInfo = (() => {
       ${addItem}
       <div class="ctx-row-menu-item is-danger" data-action="delete">${escapeHtml(deleteLabel)}</div>
     `;
-    menu.dataset.filePath = absPath;
     menu.dataset.fileName = name;
     menu.dataset.entryKind = entryKind;
     const row = anchorBtn.closest('.conversation-info-file, .conversation-info-dir-summary, .chat-msg-produced-item');
     if (row) row.classList.add('is-menu-open');
-    _fileMenuAnchor = anchorBtn;
     if (typeof anchorBtn.setAttribute === 'function') {
       anchorBtn.setAttribute('aria-expanded', 'true');
     }
     _positionFileMenu(menu, anchorBtn);
-    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced, .chat-history, .skills-chat-messages, .agents-chat-messages');
-    if (_fileMenuScrollHost && _fileMenuScrollHost.addEventListener) {
-      _fileMenuScrollHost.addEventListener('scroll', _closeFileMenu, { passive: true });
-    }
 
     menu.querySelectorAll('.ctx-row-menu-item').forEach((item) => {
       item.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (seq !== _fileMenuSeq) return;
+        const active = ownsMenu();
         const action = item.dataset.action || '';
         _closeFileMenu();
+        if (!active) return;
         await _runFileMenuAction(action, absPath, name, entryKind, {
           cid: targetCid,
           onDeleted: typeof options.onDeleted === 'function' ? options.onDeleted : null,
         });
       });
     });
-    document.addEventListener('mousedown', _onFileMenuOutside, true);
-    document.addEventListener('keydown', _onFileMenuKeyDown, true);
-    window.addEventListener('resize', _closeFileMenu);
   }
 
   async function _revealEntry(absPath, cidOverride) {
