@@ -6,7 +6,7 @@ Orkas is an open-source (MIT), local-first multi-agent desktop app — an AI ass
 
 Orkas is built to keep a project moving, not just answer one prompt. A **project** holds the goal, rules, memory and files, so every new conversation picks up where the last one left off. **To-dos** split the work between people and agents, **Auto-advance** lets the team take on the next to-do by itself, and **scheduled automations** repeat routine work hourly, daily, weekly or monthly. In the packaged app, teammates can also work in the same task, each with their own agents, in one shared thread. Your data stays on your computer unless you choose to sync or share it, and finished work comes back for your review — so you can trust Orkas with the ongoing work of your business.
 
-**[⬇ Download Orkas for macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — free, with 500 credits for the built-in Orkas model, so you don't need an API key to start. Prefer your own keys? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, or a local OpenAI-compatible endpoint.
+**[⬇ Download Orkas for macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — free, with starter credits for the built-in Orkas model, so you don't need an API key to start. Prefer your own keys? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, or a local OpenAI-compatible endpoint.
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
@@ -88,7 +88,7 @@ One task is a good start. Orkas is built for the work that keeps going.
 - **Shared projects and tasks** *(packaged app)* — invite a teammate or VA, give each to-do to a person or an agent, and add teammates to a task so everyone works with their own agents in the same thread.
 
 > [!NOTE]
-> Shared projects, cloud sync and web-app publishing are only in the packaged app — the open-source build doesn't support them yet. To use them, **[download Orkas for macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (free, with 500 credits to start).
+> Shared projects, cloud sync and web-app publishing are only in the packaged app — the open-source build doesn't support them yet. To use them, **[download Orkas for macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (free, with starter credits).
 
 Voice input also works in the source build. Configure an **Orkas API Key** in **Settings → Models**, then click the microphone beside a composer. Allow microphone access when prompted. Audio is sent to Orkas for recognition and uses the key owner’s Orkas credits. Click again to stop, review the text, and send it yourself. If access was denied, enable the microphone in your system settings.
 
@@ -121,7 +121,7 @@ The open-source desktop app reports each view, GitHub button click, and dismissa
 | | Packaged app (recommended) | Run from source |
 | --- | --- | --- |
 | Platforms | macOS 12+ (Apple Silicon & Intel), Windows 10+ | macOS, Windows, glibc 2.34+ Linux x64/arm64 |
-| Account | Sign in — 500 free credits | None |
+| Account | Sign in — free starter credits | None |
 | Models | Built-in Orkas model, or your own keys | Your own keys or a local endpoint |
 | Also includes | Project collaboration, app publishing, cloud sync, and more | — |
 | Get it | **[Download Orkas](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** | [Quick start](#quick-start) |
@@ -149,7 +149,7 @@ The download link detects your system and starts the right installer.
 | --- | --- | --- |
 | **Claude Code** | Anthropic's agentic coding tool — in the terminal, IDE, desktop and web, built on Claude models. | Not either-or: Orkas runs Claude Code as one of its agents. Around it, Orkas adds a model-agnostic team for the work beyond code — research, content, video and more — with projects, to-dos and automations that keep it moving. [Orkas vs Claude Code →](https://orkas.ai/compare/orkas-vs-claude-code/?source=gh-orkas) |
 | **Codex** | OpenAI's coding agent — in the terminal, your editor and the cloud. | Not either-or: Orkas runs Codex as one of its agents, next to Claude Code and OpenCode. The Commander can hand the coding to Codex and the review to another agent, then cover the non-code half of a release — docs, launch posts and videos. [Orkas vs Codex →](https://orkas.ai/compare/orkas-vs-codex/?source=gh-orkas) |
-| **Claude Cowork** | Anthropic's agent for everyday work, now part of Claude — on desktop, web and mobile with a paid Claude plan. It runs in Anthropic's cloud by default and uses Claude models. | An open-source (MIT) alternative to Claude Cowork that's free to start, with 500 credits. Orkas runs its agents on your computer and keeps your data local by default, with the built-in Orkas model, your own provider keys or a local endpoint. The Commander can also bring in Claude Code, Codex and other CLI agents. The trade-off: Orkas needs your computer awake, while Cowork's cloud tasks can keep running without it. [Claude Cowork alternatives →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
+| **Claude Cowork** | Anthropic's agent for everyday work, now part of Claude — on desktop, web and mobile with a paid Claude plan. It runs in Anthropic's cloud by default and uses Claude models. | An open-source (MIT) alternative to Claude Cowork that's free to start, with starter credits. Orkas runs its agents on your computer and keeps your data local by default, with the built-in Orkas model, your own provider keys or a local endpoint. The Commander can also bring in Claude Code, Codex and other CLI agents. The trade-off: Orkas needs your computer awake, while Cowork's cloud tasks can keep running without it. [Claude Cowork alternatives →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
 | **Manus** | An AI agent that plans and runs tasks in Manus's cloud by default. The Manus Studio desktop app (macOS and Windows) can also work in a folder you choose, with tasks still planned in the cloud. | An open-source (MIT) alternative to Manus. Orkas runs its agents on your computer and keeps your data local by default, with the built-in Orkas model, your own provider keys or a local endpoint. Projects, to-dos and automations keep the work moving. The trade-off: Orkas needs your computer awake, while Manus's cloud tasks can keep running without it. [Open-source Manus alternative →](https://orkas.ai/open-source-manus-alternative/?source=gh-orkas) |
 | **LangChain** | A developer framework/library for building LLM apps and agents — code-first, embedded in your own Python/JS app. | Orkas is a desktop app you direct through chat, not by writing orchestration code. Data stays local by default. |
 | **CrewAI** | A Python framework for orchestrating role-playing autonomous agents — you define crews and agents in code. | Orkas brings multi-agent orchestration into a desktop app, with projects, to-dos, automations and per-agent self-improvement built in. |
@@ -238,7 +238,7 @@ See the [reflection scheduler](./src/main/features/reflection-orchestrator.ts) a
 Orkas is an open-source (MIT), local-first multi-agent desktop app. Its Commander turns your goal into to-dos and coordinates 16 built-in specialist agents — plus Claude Code, Codex, OpenCode, OpenClaw and Hermes-Agent — to deliver finished files. Not a single chatbot, not a code framework, not a hosted SaaS.
 
 **Do I need an API key?**
-No. The packaged app comes with 500 credits for the built-in Orkas model. After that, buy credits, choose a paid plan or add your own provider keys; provider charges are separate.
+No. The packaged app comes with starter credits for the built-in Orkas model. After that, buy credits, choose a paid plan or add your own provider keys; provider charges are separate.
 
 **Is Orkas a local LLM?**
 No. Orkas runs on your machine and calls the models you choose — the built-in Orkas model, your own API keys, or a local model endpoint. It orchestrates agents and tools; it is not itself a model.
@@ -259,7 +259,7 @@ The source build can run fully offline against a local model endpoint. The packa
 No — Orkas runs on your computer, so Auto-advance and automations need the computer awake and Orkas running. From v1.9, each automation catches up its most recent missed run within 12 hours when the computer wakes or Orkas starts.
 
 **Can I build and publish apps?**
-Yes. Local apps that run inside Orkas are free. Publishing a web app to a public link needs a paid plan (up to 50 apps on every plan), and published web apps don't include every capability available inside Orkas.
+Yes. Local apps that run inside Orkas are free. Publishing a web app to a public link needs a paid plan, and published web apps don't include every capability available inside Orkas. [Pricing →](https://orkas.ai/pricing/?source=gh-orkas)
 
 **Do I need an Orkas account?**
 The packaged desktop app asks you to sign in when you first launch it. The source build in this repository has no account layer at all — it boots straight into the app.
@@ -271,7 +271,7 @@ Yes. Orkas can drive five external CLI agents as local subprocesses — the codi
 Claude Code and Codex don't let two people drive one session: their share links are read-only, so each person runs their own session. In the Orkas packaged app, add a teammate to a task in a shared project, and you both write in the same thread, attach files and @-mention agents. Each person's agents, including their own Claude Code, Codex, OpenClaw or Hermes-Agent, run on that person's computer with that person's login, keys or credits, and read the task's recent conversation first, so they pick up what your teammate and their agents already did. Tasks stay private until you add someone. [Share a Claude Code session with your team →](https://orkas.ai/blog/share-claude-code-session/?source=gh-orkas)
 
 **How do I share an AI chat with a teammate without sharing my account?**
-Don't share the login. Each person signs in to the packaged app with their own free Orkas account. Invite them to a shared project, then add them to the task: they see the whole conversation and its shared files, and continue it with their own agents. A free account can share up to 5 projects with up to 5 people each. [Use ChatGPT or Claude together without sharing an account →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?source=gh-orkas)
+Don't share the login. Each person signs in to the packaged app with their own free Orkas account. Invite them to a shared project, then add them to the task: they see the whole conversation and its shared files, and continue it with their own agents. [Pricing →](https://orkas.ai/pricing/?source=gh-orkas) [Use ChatGPT or Claude together without sharing an account →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?source=gh-orkas)
 
 **Can several people use OpenClaw or Hermes-Agent together?**
 Both can take requests from several allowed people in a Telegram, Discord or Slack group, but everyone allowed shares the agent's tools, keys and memory, and both projects recommend one agent per person when people need to be kept apart. In Orkas, each person runs their own OpenClaw or Hermes-Agent on their own computer, and a shared task is where the people and their agents meet. Nobody can run another member's agent or use their keys; only the messages and files posted in the task are shared. [OpenClaw and Hermes for multiple users →](https://orkas.ai/blog/openclaw-multi-user/?source=gh-orkas)
@@ -283,7 +283,7 @@ Claude Code and Codex are coding agents — Orkas runs both as members of its te
 macOS 12+ (Apple Silicon and Intel) and Windows 10+ have packaged installers. glibc 2.34+ Linux x64/arm64 runs from source today, with no installer yet. Local speech transcription is supported on Linux through the pinned whisper.cpp runtime prepared on first launch. Alpine and other musl-based distributions are not supported. The source bootstrap needs Node 22.12+; Python 3 and a C/C++ build toolchain are needed only when a native npm package has no compatible prebuilt binary and must be rebuilt locally.
 
 **Is Orkas free and open source?**
-Yes — the app is MIT licensed and free to use. The packaged app includes 500 credits for the built-in Orkas model; paid plans from $5.99/month add monthly credits, cloud sync, more shared projects and app publishing. With your own keys, model usage is billed by your provider; Orkas does not add a markup. [Pricing →](https://orkas.ai/pricing/?source=gh-orkas)
+Yes — the app is MIT licensed and free to use. The packaged app includes starter credits for the built-in Orkas model; paid plans add monthly credits, cloud sync, more shared projects and app publishing. With your own keys, model usage is billed by your provider; Orkas does not add a markup. [Pricing →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 
