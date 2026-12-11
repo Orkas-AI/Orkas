@@ -22,6 +22,10 @@ export const cursorBackend = makeAcpBackend({
   logName: 'local-agents:cursor', cliName: 'Cursor', clientName: 'orkas',
   argv: ['acp'], resume: 'negotiated',
 });
+export const mcodeBackend = makeAcpBackend({
+  logName: 'local-agents:mcode', cliName: 'MiniMax Code', clientName: 'orkas',
+  argv: ['acp'], resume: 'negotiated',
+});
 export const antigravityBackend = makeAcpBackend({
   logName: 'local-agents:antigravity', cliName: 'Antigravity', clientName: 'orkas',
   argv: ['acp'], resume: 'negotiated',

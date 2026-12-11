@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { makeAcpBackend } from '../../../../src/main/features/local_agents/backends/_acp';
 import {
-  antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, traecliBackend,
+  antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, mcodeBackend, traecliBackend,
 } from '../../../../src/main/features/local_agents/backends/expanded-acp';
 import type { LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
@@ -66,14 +66,16 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
         }
       });
     `;
-    await makeAcpBackend({
+    const resumes = mode === 'resume' || mode === 'load';
+    const backend = resumes ? mcodeBackend : makeAcpBackend({
       logName: 'local-agents:test-expanded-acp', argv: ['-e', program],
       clientName: 'orkas-test', cliName: 'Test CLI', resume: 'negotiated',
-    }).run({
-      binPath: process.env.ORKAS_TEST_NODE || process.execPath,
+    });
+    await backend.run({
+      binPath: resumes ? `fixture:${program}` : process.env.ORKAS_TEST_NODE || process.execPath,
       cwd: process.cwd(), prompt: 'Continue the task',
       signal: new AbortController().signal, timeoutMs: mode === 'unacknowledged' ? 800 : 3000,
-      resumeSessionId: mode === 'resume' || mode === 'load' ? 'bound' : undefined,
+      resumeSessionId: resumes ? 'bound' : undefined,
       bridge: { server: { command: 'bridge-node', args: ['bridge.cjs'], env: {} }, mcpConfigPath: 'run-local.json' },
       onEvent: event => events.push(event),
     });
@@ -102,7 +104,7 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
   },
 );
 
-it.each([kimiBackend, dshBackend, traecliBackend, copilotBackend, cursorBackend, antigravityBackend])(
+it.each([kimiBackend, dshBackend, traecliBackend, copilotBackend, cursorBackend, antigravityBackend, mcodeBackend])(
   'retains a bounded terminal diagnostic when an expanded CLI exits before its protocol result (%#)', async backend => {
     const events: LocalEvent[] = [];
     await backend.run({
@@ -126,6 +128,7 @@ it.each([
   { vendor: 'Copilot', backend: copilotBackend, args: ['--acp', '--stdio'] },
   { vendor: 'Cursor', backend: cursorBackend, args: ['acp'] },
   { vendor: 'Antigravity', backend: antigravityBackend, args: ['acp'] },
+  { vendor: 'MiniMax Code', backend: mcodeBackend, args: ['acp'] },
 ])('launches $vendor in its native ACP mode and honors denial', async ({ backend, args }) => {
   const fixture = String.raw`
     const assert = require('node:assert/strict');

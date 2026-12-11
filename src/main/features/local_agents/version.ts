@@ -43,6 +43,8 @@ export const MIN_VERSIONS: Readonly<Record<LocalCliType, string>> = {
   copilot: '1.0.109',
   cursor: '2026.10.22',
   antigravity: '1.5.1',
+  // Verified against the `mcode acp` stdio server in 0.8.4.
+  mcode: '0.8.4',
 };
 
 /** Anthropic's upstream CHANGELOG.md, 2.1.81: --bare was introduced for

@@ -15,12 +15,12 @@ describe('CLI upgrade IPC authority', () => {
     await expect(invokeHandlers[channel]({ agent_id: 'ordinary' })).rejects.toThrow('invalid CLI Agent');
     expect(mocks.info).not.toHaveBeenCalled(); expect(mocks.upgrade).not.toHaveBeenCalled();
   });
-  it.each(['claude', 'codex', 'opencode', 'openclaw', 'hermes'])('uses the current %s Agent binding and ignores supplied command targets', async cli => {
+  it.each(['claude', 'codex', 'opencode', 'openclaw', 'hermes', 'mcode'])('uses the current %s Agent binding and ignores supplied command targets', async cli => {
     mocks.getAgent.mockResolvedValue({ runtime: { kind: 'cli', cli } });
     await invokeHandlers['localAgents.upgrade']({ agent_id: 'saved_agent', type: 'codex', path: '/other', command: 'unsafe' } as any);
     expect(mocks.upgrade).toHaveBeenCalledExactlyOnceWith(cli);
   });
-  it.each(['claude', 'codex', 'opencode', 'openclaw', 'hermes'])('routes machine-scoped maintenance to exactly %s', async cli => {
+  it.each(['claude', 'codex', 'opencode', 'openclaw', 'hermes', 'mcode'])('routes machine-scoped maintenance to exactly %s', async cli => {
     await invokeHandlers['localAgents.upgradeInfo']({ type: cli });
     await invokeHandlers['localAgents.upgrade']({ type: cli });
     expect(mocks.info).toHaveBeenCalledExactlyOnceWith(cli);

@@ -34,7 +34,7 @@ const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 const stableCliTypes = ['claude', 'codex', 'openclaw', 'opencode', 'hermes'];
 const expandedCliCommands = {
   kimi: 'kimi', dsh: 'dsh', traecli: 'traecli', zcode: 'zcode', copilot: 'copilot',
-  cursor: 'cursor-agent', antigravity: 'agy',
+  cursor: 'cursor-agent', antigravity: 'agy', mcode: 'mcode',
 };
 const allCliTypes = [...stableCliTypes, ...Object.keys(expandedCliCommands)];
 
@@ -644,6 +644,24 @@ describe('local_agents/registry', () => {
     expect(await detectOne('opencode')).toMatchObject({ available: false, path: null, error: 'not_found' });
   });
 
+  it('discovers the official MiniMax Code install without shell PATH and enforces its ACP version', async () => {
+    process.env.PATH = '';
+    vi.stubEnv('MCODE_INSTALL_DIR', undefined);
+    vi.stubEnv('ORKAS_MCODE_PATH', undefined);
+    const directory = path.join(process.env.HOME!, '.minimax-code', ...(isWindows ? [] : ['bin']));
+    const bin = writeMockCli(path.join(directory, 'mcode'), '0.8.3');
+    try {
+      const presence = (await findAllInstalled()).find(entry => entry.type === 'mcode');
+      expect(presence).toMatchObject({ available: true, validation: 'pending', version: null });
+      expect(presence?.path && fs.realpathSync.native(presence.path)).toBe(fs.realpathSync.native(bin));
+      expect(await resolveCliForDispatch('mcode')).toMatchObject({ available: false, version: '0.8.3', error: 'version_too_old' });
+      writeMockCli(path.join(directory, 'mcode'), '0.8.4');
+      expect(await resolveCli('mcode', { force: true })).toMatchObject({ available: true, version: '0.8.4' });
+      vi.stubEnv('ORKAS_MCODE_PATH', path.join(tmpDir, 'missing-mcode'));
+      expect(await resolveCli('mcode', { force: true })).toMatchObject({ available: false, path: null, error: 'not_found' });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.runIf(isWindows)('discovers a native Antigravity install without PATH and still validates its version and explicit pin', async () => {
     process.env.PATH = '';
     vi.stubEnv('ORKAS_ANTIGRAVITY_PATH', undefined);
@@ -884,6 +902,17 @@ describe('local_agents/registry', () => {
 });
 
 describe('local_agents/registry › Windows GUI search paths', () => {
+  it('uses the correct MiniMax Code launcher locations for each operating system', () => {
+    expect(localCliSearchDirs('mcode', 'win32', { MCODE_INSTALL_DIR: 'D:\\MiniMax Code' }, 'C:\\Users\\fixture').slice(0, 4)).toEqual([
+      'D:\\MiniMax Code', 'D:\\MiniMax Code\\bin', 'C:\\Users\\fixture\\.minimax-code', 'C:\\Users\\fixture\\.minimax-code\\bin',
+    ]);
+    expect(localCliSearchDirs('mcode', 'darwin', { MCODE_INSTALL_DIR: '/custom/mcode' }, '/users/fixture').slice(0, 2)).toEqual([
+      '/custom/mcode/bin', '/users/fixture/.minimax-code/bin',
+    ]);
+    expect(localCliSearchDirs('mcode', 'linux', { MCODE_INSTALL_DIR: 'relative' }, '/home/fixture')[0])
+      .toBe('/home/fixture/.minimax-code/bin');
+  });
+
   it.each([
     [{ LOCALAPPDATA: 'D:\\Local Profile' }, 'D:\\Local Profile\\agy\\bin'],
     [{}, 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin'],

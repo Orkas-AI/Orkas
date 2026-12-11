@@ -567,7 +567,8 @@ function _renderCliUpgradeElapsed(root) {
 function _renderCliUpgradeState(root) {
   const button = root.querySelector('.local-cli-upgrade-btn');
   const pending = root.dataset.state === 'upgrading';
-  const cli = t('agent_modal.runtime_cli_' + root.dataset.cli);
+  const defaults = getCliDefaults(root.dataset.cli);
+  const cli = defaults?.label || defaults?.name || root.dataset.cli;
   const phase = root.dataset.phase;
   button.textContent = pending
     ? t(phase === 'checking' ? 'cli_upgrade.checking' : phase === 'verifying' ? 'cli_upgrade.verifying' : 'cli_upgrade.pending')

@@ -14,6 +14,7 @@ import { killProcessTree } from './backends/base.js';
 import { resolveCli, invalidateCache, type LocalCliType, type LocalCliEntry } from './registry.js';
 import { detectVersionResult, checkMinVersion, cliVersionAtLeast } from './version.js';
 import { whichBin } from './which.js';
+import { findManagedMcode, mcodeInstallerCommand, MCODE_NPM_UPDATE_ARGS, MCODE_PACKAGE, prepareMcodeInstaller, type McodeInstall } from './mcode-upgrade.js';
 import { createLogger } from '../../logger.js';
 import { sanitizeLogTextForUpload } from '../../util/log-sanitize.js';
 import { redactPaths } from '../../util/redact.js';
@@ -26,10 +27,11 @@ const PACKAGES: Partial<Record<LocalCliType, readonly string[]>> = {
   codex: ['@openai/codex'], claude: ['@anthropic-ai/claude-code'],
   opencode: ['opencode-ai', '@opencode/cli'], openclaw: ['openclaw'],
   kimi: ['@moonshot-ai/kimi-code'], dsh: ['@deepseek-ai/dsh'], copilot: ['@github/copilot'],
+  mcode: [MCODE_PACKAGE],
 };
 type UnavailableReason = 'path_missing' | 'path_unresolved' | 'bundled_app' | 'owner_unknown'
   | 'owner_tool_missing' | 'owner_mismatch' | 'native_command_unverified' | 'vendor_manual_only';
-export type CliUpgradePlan = { method: 'native' | 'npm' | 'brew' | 'winget' | 'unavailable'; command?: string; args?: string[]; reason_code?: UnavailableReason };
+export type CliUpgradePlan = { method: 'native' | 'npm' | 'brew' | 'winget' | 'unavailable'; command?: string; args?: string[]; mcodeInstall?: McodeInstall; reason_code?: UnavailableReason };
 const unavailable = (reason_code: UnavailableReason): CliUpgradePlan => ({ method: 'unavailable', reason_code });
 export type CliUpgradeInfo = { type: LocalCliType; version: string | null; can_upgrade: boolean; method: CliUpgradePlan['method']; reason_code?: UnavailableReason };
 type CliUpgradeOutcome = CliUpgradeInfo & { ok: boolean; outcome?: 'upgraded' | 'up_to_date'; error_code?: 'failed' | 'timeout' | 'output_limit' | 'verification_failed' | 'changed_installation' | 'unavailable'; error_detail?: string; entry?: LocalCliEntry };
@@ -48,7 +50,7 @@ type CommandFailureDiagnostic =
 
 /** Help capture stays private. Explicit maintenance may return a redacted failure
  * tail to the local UI only; output never enters logs or telemetry. */
-export function runUpgradeCommand(command: string, args: string[], timeoutMs: number, capture: boolean | 'failure' = false): Promise<{ ok: boolean; text: string; error?: 'failed' | 'timeout' | 'output_limit'; error_detail?: string; diagnostic?: CommandFailureDiagnostic }> {
+export function runUpgradeCommand(command: string, args: string[], timeoutMs: number, capture: boolean | 'failure' = false, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; text: string; error?: 'failed' | 'timeout' | 'output_limit'; error_detail?: string; diagnostic?: CommandFailureDiagnostic }> {
   return new Promise(resolve => {
     const launch = resolveCliCommand(command, args);
     let settled = false; let bytes = 0; let text = '';
@@ -56,7 +58,7 @@ export function runUpgradeCommand(command: string, args: string[], timeoutMs: nu
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     let timer: NodeJS.Timeout | undefined;
     const child = spawn(launch.command, launch.args, {
-      cwd: os.homedir(), env: buildCliSpawnEnv(command), stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: os.homedir(), env: env ?? buildCliSpawnEnv(command), stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments,
       detached: process.platform !== 'win32',
     });
@@ -258,7 +260,8 @@ export async function planCliUpgrade(type: LocalCliType, binPath: string): Promi
           const expected = process.platform === 'win32' ? prefix : path.join(prefix, 'bin');
           if (await fs.realpath(path.dirname(binPath)) !== await fs.realpath(expected)) return unavailable('owner_mismatch');
           const npm = await whichBin('npm', { extraDirs: [expected] });
-          if (npm) return { method: 'npm', command: npm, args: ['install', '--global', `${pkg.name}@latest`, '--prefix', prefix, '--no-audit', '--no-fund'] };
+          if (npm) return { method: 'npm', command: npm, args: ['install', '--global', `${pkg.name}@latest`, '--prefix', prefix, '--no-audit', '--no-fund',
+            ...(type === 'mcode' ? MCODE_NPM_UPDATE_ARGS : [])] };
           return unavailable('owner_tool_missing');
         }
         return unavailable('owner_unknown');
@@ -267,6 +270,12 @@ export async function planCliUpgrade(type: LocalCliType, binPath: string): Promi
     const parent = path.dirname(dir); if (parent === dir) break; dir = parent;
   }
   if (segments.includes('node_modules')) return unavailable('owner_mismatch');
+  if (type === 'mcode') {
+    const mcodeInstall = await findManagedMcode(real);
+    if (!mcodeInstall) return unavailable('owner_unknown');
+    const command = await mcodeInstallerCommand();
+    return command ? { method: 'native', command, args: [], mcodeInstall } : unavailable('owner_tool_missing');
+  }
   const native = await nativeUpgradeSpec(type, real);
   if (!native) return unavailable('owner_unknown');
   const { command, aliases, flags = [] } = native;
@@ -330,7 +339,28 @@ export function upgradeLocalCli(type: LocalCliType, onProgress?: ProgressListene
       return { ...metadata, ok: false, error_code: 'changed_installation' };
     }
     advance('upgrading');
-    const result = await runUpgradeCommand(plan.command, plan.args, 10 * 60_000, 'failure');
+    let result: Awaited<ReturnType<typeof runUpgradeCommand>>;
+    let installerDirectory: string | undefined;
+    try {
+      if (plan.mcodeInstall) {
+        installerDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'orkas-mcode-upgrade-'));
+        const { args, env } = await prepareMcodeInstaller(installerDirectory, plan.mcodeInstall, entry.path);
+        // The download can take time. Do not use a stale launcher or receipt.
+        const real = await fs.realpath(entry.path).catch(() => null);
+        const active = real && await findManagedMcode(real);
+        if (!active || active.prefix !== plan.mcodeInstall.prefix || active.release !== plan.mcodeInstall.release
+          || active.registry !== plan.mcodeInstall.registry) {
+          return { ...metadata, ok: false, error_code: 'changed_installation' };
+        }
+        result = await runUpgradeCommand(plan.command, args, 10 * 60_000, 'failure', env);
+      } else {
+        result = await runUpgradeCommand(plan.command, plan.args, 10 * 60_000, 'failure');
+      }
+    } catch {
+      result = { ok: false, text: '', error: 'failed' };
+    } finally {
+      if (installerDirectory) await fs.rm(installerDirectory, { recursive: true, force: true }).catch(() => {});
+    }
     invalidateCache(type);
     if (!result.ok) {
       // Only explicit maintenance logs one bounded receipt. Capability probes

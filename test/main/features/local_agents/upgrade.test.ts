@@ -6,6 +6,7 @@ import * as spawnCommand from '../../../../src/main/features/local_agents/spawn-
 import * as which from '../../../../src/main/features/local_agents/which';
 import { planCliUpgrade, runUpgradeCommand, upgradeLocalCli } from '../../../../src/main/features/local_agents/upgrade';
 import { invalidateCache } from '../../../../src/main/features/local_agents/registry';
+import { findManagedMcode } from '../../../../src/main/features/local_agents/mcode-upgrade';
 const warningLog = vi.hoisted(() => vi.fn());
 vi.mock('../../../../src/main/logger', () => ({ createLogger: () => ({
   warn: warningLog, info: vi.fn(), debug: vi.fn(), error: vi.fn(),
@@ -15,6 +16,29 @@ let root = ''; let previous: string | undefined;
 function executable(file: string, source: string) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `#!${TEST_NODE}\n${source}\n`); fs.chmodSync(file, 0o755); return file;
+}
+function managedMcode(prefix: string, windows: boolean) {
+  const registry = 'https://registry.npmjs.org/';
+  const bin = path.join(prefix, ...(windows ? ['mcode.cmd'] : ['bin', 'mcode']));
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, windows
+    ? '@ECHO off\r\nSETLOCAL\r\nSET /P MCODE_RELEASE=<"%~dp0current"\r\nCALL "%~dp0releases\\%MCODE_RELEASE%\\.mcode-launcher.cmd" %*\r\n'
+    : '#!/bin/sh\nroot=$(cd -- "$(dirname -- "$0")/.." && pwd -P)\nrelease=$(cat "$root/current")\nexec "$root/releases/$release/.mcode-launcher" "$@"\n', { mode: 0o700 });
+  const receipt = { schemaVersion: 2, product: 'minimax-code', updateOwner: 'npm-prefix', packageManager: 'npm',
+    packageName: '@minimax-ai/code', registry, distTag: 'latest', prefix, layoutVersion: 2, releasesDirectory: 'releases', currentFile: 'current' };
+  fs.writeFileSync(path.join(prefix, 'install.json'), (windows ? '\uFEFF' : '') + JSON.stringify(receipt));
+  function release(version: string) {
+    const destination = path.join(prefix, 'releases', version);
+    const packageRoot = path.join(destination, ...(windows ? [] : ['lib']), 'node_modules', '@minimax-ai/code');
+    fs.mkdirSync(packageRoot, { recursive: true });
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: '@minimax-ai/code', version }));
+    if (windows) fs.writeFileSync(path.join(destination, '.mcode-launcher.cmd'), `@ECHO off\r\nECHO ${version}\r\n`);
+    else executable(path.join(destination, '.mcode-launcher'), `console.log('${version}');`);
+  }
+  release('0.8.4');
+  release('0.8.8');
+  fs.writeFileSync(path.join(prefix, 'current'), '0.8.4\n');
+  return { bin, prefix, registry, receipt };
 }
 beforeEach(() => { warningLog.mockClear(); root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-upgrade-')); previous = process.env.ORKAS_CODEX_PATH; invalidateCache(); });
 afterEach(() => { vi.restoreAllMocks(); if (previous === undefined) delete process.env.ORKAS_CODEX_PATH; else process.env.ORKAS_CODEX_PATH = previous; invalidateCache(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -150,6 +174,22 @@ setInterval(() => {}, 1000);`], 1000, 'failure');
 });
 
 describe('CLI installation ownership', () => {
+  it('binds the official MiniMax Code launcher to its active release and validated receipt', async () => {
+    // Use the same canonical path form as the updater. In particular, the
+    // hosted Windows runner may expose a short 8.3 path through its temp root.
+    const prefix = await fs.promises.realpath(root);
+    const { bin, registry, receipt } = managedMcode(prefix, process.platform === 'win32');
+    const launcher = await fs.promises.realpath(bin);
+    expect(await findManagedMcode(launcher)).toEqual({ prefix, registry, release: '0.8.4' });
+    fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify({ ...receipt, registry: 'https://example.test/' }));
+    expect(await findManagedMcode(launcher)).toBeNull();
+    fs.writeFileSync(path.join(prefix, 'install.json'), JSON.stringify(receipt));
+    fs.writeFileSync(path.join(prefix, 'current'), '../another-install');
+    expect(await findManagedMcode(launcher)).toBeNull();
+    fs.writeFileSync(path.join(prefix, 'current'), '0.8.4');
+    fs.writeFileSync(bin, 'unrelated wrapper');
+    expect(await findManagedMcode(launcher)).toBeNull();
+  });
   it.each([
     ['claude', '@anthropic-ai/claude-code', 'claude'],
     ['opencode', '@opencode/cli', 'opencode'],
@@ -183,6 +223,7 @@ describe('CLI installation ownership', () => {
     ['dsh', '@deepseek-ai/dsh', 'dsh'],
     ['kimi', '@moonshot-ai/kimi-code', 'kimi'],
     ['copilot', '@github/copilot', 'copilot'],
+    ['mcode', '@minimax-ai/code', 'mcode'],
   ] as const)('updates the owning npm prefix for %s', async (type, pkg, alias) => {
     const packageRoot = path.join(root, 'lib', 'node_modules', pkg);
     const entry = executable(path.join(packageRoot, 'bin', alias), '');
@@ -191,7 +232,9 @@ describe('CLI installation ownership', () => {
     const bin = path.join(root, 'bin', alias);
     fs.symlinkSync(entry, bin);
     vi.spyOn(which, 'whichBin').mockResolvedValue(npm);
-    expect(await planCliUpgrade(type, bin)).toEqual({ method: 'npm', command: npm, args: ['install', '--global', pkg + '@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'] });
+    const args = ['install', '--global', pkg + '@latest', '--prefix', fs.realpathSync(root), '--no-audit', '--no-fund'];
+    if (type === 'mcode') args.push('--registry', 'https://registry.npmjs.org/', '--include=optional', '--ignore-scripts=false', '--allow-scripts=@minimax-ai/code,better-sqlite3', '--foreground-scripts');
+    expect(await planCliUpgrade(type, bin)).toEqual({ method: 'npm', command: npm, args });
     vi.spyOn(which, 'whichBin').mockResolvedValue(null);
     expect(await planCliUpgrade(type, bin)).toEqual({ method: 'unavailable', reason_code: 'owner_tool_missing' });
   });
@@ -417,7 +460,73 @@ else process.exit(9);`);
     expect(await planCliUpgrade('codex', path.join(root, 'Cellar/codex/0.156.1/bin/codex'))).toMatchObject({ method: 'unavailable' });
   });
 });
+it.runIf(process.platform === 'win32')('upgrades a managed MiniMax Code release through Windows PowerShell', async () => {
+  const { bin } = managedMcode(fs.realpathSync(root), true);
+  vi.stubEnv('ORKAS_MCODE_PATH', bin);
+  const download = vi.fn(async () => new Response(`<# Fixture. #>
+$ErrorActionPreference = 'Stop'
+if ($env:MCODE_NO_MODIFY_PATH -ne '1') { throw 'Persistent PATH updates must be disabled.' }
+Set-Content -LiteralPath (Join-Path $env:MCODE_INSTALL_DIR 'current') -Value '0.8.8' -Encoding ASCII
+`));
+  vi.stubGlobal('fetch', download);
+  try {
+    expect(await upgradeLocalCli('mcode')).toMatchObject({ ok: true, method: 'native', outcome: 'upgraded', version: '0.8.8' });
+    expect(download).toHaveBeenCalledExactlyOnceWith('https://filecdn.minimax.chat/public/install.ps1', expect.objectContaining({ redirect: 'error' }));
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+});
 describe.skipIf(process.platform === 'win32')('CLI maintenance lifecycle', () => {
+  it('upgrades a managed MiniMax Code release through its existing installation and verifies the same launcher', async () => {
+    const { bin, prefix } = managedMcode(fs.realpathSync(root), false);
+    vi.stubEnv('ORKAS_MCODE_PATH', bin);
+    vi.stubEnv('MCODE_NATIVE_MANIFEST_URL', 'https://example.test/');
+    const receiptBefore = fs.readFileSync(path.join(prefix, 'install.json'), 'utf8');
+    const download = vi.fn(async () => new Response(`#!/bin/bash
+set -eu
+[[ "$MCODE_INSTALL_DIR" == ${JSON.stringify(prefix)} ]]
+[[ "$MCODE_NO_MODIFY_PATH" == 1 && -z "\${MCODE_NATIVE_MANIFEST_URL:-}" ]]
+printf '0.8.8\\n' > "$MCODE_INSTALL_DIR/current"
+`));
+    vi.stubGlobal('fetch', download);
+    try {
+      const plan = await planCliUpgrade('mcode', bin);
+      expect(plan).toMatchObject({ method: 'native', mcodeInstall: { prefix, release: '0.8.4' } });
+      expect(download).not.toHaveBeenCalled();
+      const progress = vi.fn();
+      const upgrading = upgradeLocalCli('mcode', progress);
+      expect(upgradeLocalCli('mcode')).toBe(upgrading);
+      expect(await upgrading).toMatchObject({ ok: true, method: 'native', outcome: 'upgraded', version: '0.8.8', entry: { path: bin } });
+      expect(progress.mock.calls.map(([event]) => event.phase)).toEqual(['checking', 'upgrading', 'verifying']);
+      expect(download).toHaveBeenCalledExactlyOnceWith('https://filecdn.minimax.chat/public/install.sh', expect.objectContaining({ redirect: 'error' }));
+      expect(fs.readFileSync(path.join(prefix, 'install.json'), 'utf8')).toBe(receiptBefore);
+      expect(await upgradeLocalCli('mcode')).toMatchObject({ ok: true, outcome: 'up_to_date', version: '0.8.8' });
+    } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+  });
+
+  it('leaves MiniMax Code usable after an invalid installer download and allows recovery on retry', async () => {
+    const { bin, prefix } = managedMcode(fs.realpathSync(root), false);
+    vi.stubEnv('ORKAS_MCODE_PATH', bin);
+    const download = vi.fn().mockResolvedValueOnce(new Response('invalid installer'))
+      .mockResolvedValueOnce(new Response('#!/bin/bash\nprintf "0.8.8\\n" > "$MCODE_INSTALL_DIR/current"\n'));
+    vi.stubGlobal('fetch', download);
+    try {
+      expect(await upgradeLocalCli('mcode')).toMatchObject({ ok: false, error_code: 'failed', version: '0.8.4' });
+      expect(fs.readFileSync(path.join(prefix, 'current'), 'utf8').trim()).toBe('0.8.4');
+      expect(await upgradeLocalCli('mcode')).toMatchObject({ ok: true, outcome: 'upgraded', version: '0.8.8' });
+    } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+  });
+  it('does not run a downloaded MiniMax Code installer if another updater already changed the active release', async () => {
+    const { bin, prefix } = managedMcode(fs.realpathSync(root), false);
+    vi.stubEnv('ORKAS_MCODE_PATH', bin);
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      fs.writeFileSync(path.join(prefix, 'current'), '0.8.8\n');
+      return new Response('#!/bin/bash\nprintf "0.8.4\\n" > "$MCODE_INSTALL_DIR/current"\n');
+    }));
+    try {
+      expect(await upgradeLocalCli('mcode')).toMatchObject({ ok: false, error_code: 'changed_installation' });
+      expect(fs.readFileSync(path.join(prefix, 'current'), 'utf8').trim()).toBe('0.8.8');
+    } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+  });
+
   function native(mode: string, initialVersion = '0.144.0') {
     const state = path.join(root, 'version'); fs.writeFileSync(state, initialVersion);
     const updates = path.join(root, 'updates');
