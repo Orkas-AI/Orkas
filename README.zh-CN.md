@@ -4,9 +4,9 @@
 
 Orkas 是一个开源（MIT）、本地优先的多智能体桌面应用，也是一支协同工作的 AI 助手团队。把要做的事告诉**指挥官**（Commander）：很多任务它自己就能直接完成；遇到更大的工作，它会拆分步骤，调动专业智能体，以及你已在使用的编程与个人智能体——**Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent**——一起协作完成。
 
-Orkas 为持续推进的项目而设计，而不只是回答一次提问。**项目**汇集目标、规则、记忆和文件，每次新对话都能接着上次继续；**待办**把工作分给人和智能体；**Auto-advance**（自动推进）让团队自己接手下一项待办；**定时自动化**按小时、每天、每周或每月重复例行工作。所有数据都保存在你的电脑上，完成的成果交回给你审核——生意上需要持续推进的事，可以放心交给 Orkas。
+Orkas 为持续推进的项目而设计，而不只是回答一次提问。**项目**汇集目标、规则、记忆和文件，每次新对话都能接着上次继续；**待办**把工作分给人和智能体；**Auto-advance**（自动推进）让团队自己接手下一项待办；**定时自动化**按小时、每天、每周或每月重复例行工作。安装版里，同事还可以进到同一个任务，各自带着自己的智能体，在同一个对话里一起推进。除非你选择同步或共享，数据都保存在你的电脑上，完成的成果交回给你审核——生意上需要持续推进的事，可以放心交给 Orkas。
 
-**[⬇ 下载 Orkas：macOS 与 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** —— 免费使用，内置 Orkas 模型赠送 500 积分，开始使用无需 API Key。也可以用自己的 Key：Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao，或接入本地 OpenAI 兼容模型端点。
+**[⬇ 下载 Orkas：macOS 与 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** —— 免费使用，内置 Orkas 模型赠送入门积分，开始使用无需 API Key。也可以用自己的 Key：Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao，或接入本地 OpenAI 兼容模型端点。
 
 [![下载 macOS 与 Windows 版](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
@@ -85,10 +85,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **定时自动化** —— 按小时、每天、每周或每月执行任务。Orkas 在你的电脑上运行；从 1.9 起，电脑唤醒或应用启动后，每个自动化会补跑 12 小时内最近一次错过的任务。
 - **连接器** —— 接入 Gmail、Google Calendar、Sheets、Drive、Notion、Slack、Shopify、Stripe 等服务。默认情况下，Orkas 会在发送、发帖或删除前询问你。
 - **应用** —— 描述你需要的工具，Orkas 就能将它做成桌面应用内的本地应用；在安装版中，付费会员还可以将其发布为带公开链接的网页应用。
-- **共享项目**（安装版）—— 邀请同事或虚拟助理加入，将每条待办分配给人或智能体。
+- **共享项目和任务**（安装版）—— 邀请同事或虚拟助理加入，将每条待办分配给人或智能体；也可以把同事加进同一个任务，每个人带着自己的智能体在同一个对话里推进。
 
 > [!NOTE]
-> 共享项目、云同步和网页应用发布目前只在安装版中提供，开源版暂不支持。需要这些功能，可以 **[下载 Orkas：macOS 与 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)**（免费，赠送 500 积分）。
+> 共享项目、云同步和网页应用发布目前只在安装版中提供，开源版暂不支持。需要这些功能，可以 **[下载 Orkas：macOS 与 Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)**（免费，赠送入门积分）。
 
 源码版也支持语音输入。在 **设置 → 模型** 中配置 **Orkas API Key**，然后点击输入框旁的麦克风。出现提示时允许访问麦克风。音频会发送到 Orkas 进行识别，并消耗该 Key 所有者的 Orkas 积分。再次点击即可停止，检查文字后由你自己发送。如果之前拒绝了麦克风权限，请在系统设置中开启。
 
@@ -119,7 +119,7 @@ Orkas 将你已安装的 CLI 智能体作为本地会话运行，与内置专业
 | | 安装版（推荐） | 源码版 |
 | --- | --- | --- |
 | 平台 | macOS 12+（Apple Silicon 与 Intel）、Windows 10+ | macOS、Windows、glibc 2.34+ Linux x64/arm64 |
-| 账号 | 登录即送 500 积分 | 无需账号 |
+| 账号 | 登录即送入门积分 | 无需账号 |
 | 模型 | 内置 Orkas 模型，或使用自己的 Key | 自己的 Key，或本地模型端点 |
 | 另含 | 项目协作、应用发布、云端同步等 | — |
 | 获取方式 | **[下载 Orkas](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** | [快速开始](#快速开始) |
@@ -147,7 +147,7 @@ Orkas 将你已安装的 CLI 智能体作为本地会话运行，与内置专业
 | --- | --- | --- |
 | **Claude Code** | Anthropic 的编程智能体，可在终端、IDE、桌面和网页中使用，基于 Claude 模型。 | 两者不是二选一：Orkas 把 Claude Code 作为团队中的一个智能体来运行；在此之上，Orkas 提供不绑定模型的智能体团队，处理代码之外的工作（研究、内容、视频等），并用项目、待办和自动化让工作持续推进。[Orkas 与 Claude Code 对比 →](https://orkas.ai/compare/orkas-vs-claude-code/?source=gh-orkas) |
 | **Codex** | OpenAI 的编程智能体，可在终端、编辑器和云端使用。 | 两者不是二选一：Orkas 把 Codex 作为其中一个智能体来运行，与 Claude Code、OpenCode 并列。指挥官可以把编码交给 Codex、把审查交给另一个智能体，再完成发布中代码之外的部分（文档、发布帖和视频）。[Orkas 与 Codex 对比 →](https://orkas.ai/compare/orkas-vs-codex/?source=gh-orkas) |
-| **Claude Cowork** | Anthropic 面向日常工作的智能体，现已并入 Claude，可在桌面、网页和手机上使用，需要付费 Claude 套餐。默认在 Anthropic 云端运行，基于 Claude 模型。 | Claude Cowork 的开源（MIT）替代方案，可免费开始，赠送 500 积分。智能体在你的电脑上运行，数据默认保存在本地，模型可以用内置 Orkas 模型、自己的服务商 Key 或本地端点。指挥官还能调动 Claude Code、Codex 等 CLI 智能体。代价是 Orkas 需要电脑保持唤醒，而 Cowork 的云端任务可以不依赖你的电脑继续运行。[Claude Cowork 替代方案 →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
+| **Claude Cowork** | Anthropic 面向日常工作的智能体，现已并入 Claude，可在桌面、网页和手机上使用，需要付费 Claude 套餐。默认在 Anthropic 云端运行，基于 Claude 模型。 | Claude Cowork 的开源（MIT）替代方案，可免费开始，赠送入门积分。智能体在你的电脑上运行，数据默认保存在本地，模型可以用内置 Orkas 模型、自己的服务商 Key 或本地端点。指挥官还能调动 Claude Code、Codex 等 CLI 智能体。代价是 Orkas 需要电脑保持唤醒，而 Cowork 的云端任务可以不依赖你的电脑继续运行。[Claude Cowork 替代方案 →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
 | **Manus** | 默认在 Manus 云端规划并执行任务的 AI 智能体。桌面应用 Manus Studio（macOS 和 Windows）也可以在你选择的文件夹中工作，但任务仍在云端规划。 | Manus 的开源（MIT）替代方案。智能体在你的电脑上运行，数据默认保存在本地，模型可以用内置 Orkas 模型、自己的服务商 Key 或本地端点，并用项目、待办和自动化让工作持续推进。代价是 Orkas 需要电脑保持唤醒，而 Manus 的云端任务可以不依赖你的电脑继续运行。[开源 Manus 替代方案 →](https://orkas.ai/open-source-manus-alternative/?source=gh-orkas) |
 | **LangChain** | 面向开发者的 LLM 应用与智能体框架，通过代码嵌入 Python/JS 应用。 | Orkas 是通过对话指挥的桌面应用，数据默认保存在本地。 |
 | **CrewAI** | 通过 Python 代码定义团队与角色、编排自治智能体的框架。 | Orkas 将多智能体编排做成桌面应用，内置项目、待办、自动化与各智能体的经验积累。 |
@@ -234,7 +234,7 @@ sqlite-vec，并准备随包 Node、在独立进程中验证 sharp 后才报告�
 Orkas 是开源（MIT）、本地优先的多智能体桌面应用。指挥官将目标拆成待办，协调 16 个内置专业智能体，以及 Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent，交付成品文件。它不是单个聊天机器人，不是代码框架，也不是托管的 SaaS。
 
 **需要 API Key 吗？**
-不需要。安装版赠送 500 积分，可直接使用内置 Orkas 模型。用完后可购买积分、选择付费会员，或添加自己的模型服务商 Key；自有服务商的费用单独计算。
+不需要。安装版赠送入门积分，可直接使用内置 Orkas 模型。用完后可购买积分、选择付费会员，或添加自己的模型服务商 Key；自有服务商的费用单独计算。
 
 **Orkas 是本地大模型吗？**
 不是。Orkas 在你的电脑上运行，调用你选择的内置 Orkas 模型、自有 API Key 或本地模型端点。它负责协调智能体与工具，本身不是模型。
@@ -255,13 +255,22 @@ Orkas 是开源（MIT）、本地优先的多智能体桌面应用。指挥官�
 不会。Auto-advance 和定时自动化需要电脑保持唤醒，且 Orkas 正在运行。从 1.9 起，电脑唤醒或应用启动后，每个自动化会补跑 12 小时内最近一次错过的任务。
 
 **能做应用和发布应用吗？**
-可以。在 Orkas 内运行的本地应用免费。将网页应用发布为公开链接需要付费会员，Lite、Pro、Max 分别可发布 5、8、15 个；公开网页应用不包含 Orkas 桌面应用内的全部能力。
+可以。在 Orkas 内运行的本地应用免费。将网页应用发布为公开链接需要付费会员；公开网页应用不包含 Orkas 桌面应用内的全部能力。[价格 →](https://orkas.ai/pricing/?source=gh-orkas)
 
 **需要 Orkas 账号吗？**
 安装版首次启动时需要登录。本仓库的源码版没有账号模块，启动后直接进入应用。
 
 **能驱动 Claude Code 等 CLI 智能体吗？**
 可以。Orkas 能将五个外部 CLI 智能体作为本地子进程运行：Claude Code、Codex、OpenCode、OpenClaw 和 Hermes-Agent；也可接入 HyperFrames 等开源工具，在同一个对话中协调工作。
+
+**两个人能在同一个 AI 任务里一起干活吗？能一起用 Claude Code 吗？**
+Claude Code 和 Codex 本身不支持两个人操作同一个会话：它们的分享链接只能看，每个人只能跑自己的会话。在 Orkas 安装版里，把同事加进共享项目里的某个任务，你们就在同一个对话里发消息、传文件、@智能体。每个人的智能体（包括各自的 Claude Code、Codex、OpenClaw、Hermes-Agent）都在本人电脑上运行，用本人的登录、Key 或积分；开始干活前会先读这个任务最近的对话，所以能接上同事和同事的智能体已经做过的事。任务默认私有，加人之后才共享。[怎么和团队共享 Claude Code 会话 →](https://orkas.ai/blog/share-claude-code-session/?lang=zh&source=gh-orkas)
+
+**怎么把 AI 对话分享给同事，又不共用账号？**
+别共用登录。每个人用自己的免费 Orkas 账号登录安装版；你把对方邀请进共享项目，再把对方加进任务。对方能看到完整对话和共享的文件，并用自己的智能体接着做。[价格 →](https://orkas.ai/pricing/?source=gh-orkas) [ChatGPT、Claude 怎么两个人一起用，又不共享账号 →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?lang=zh&source=gh-orkas)
+
+**OpenClaw、Hermes-Agent 能几个人一起用吗？**
+两者都能放进 Telegram、Discord 或 Slack 群里，接受多个被允许的人的请求；但所有被允许的人共用这个智能体的工具、Key 和记忆，两个项目的官方建议都是：需要互相隔开时，一人一个智能体。在 Orkas 里，每个人在自己电脑上运行自己的 OpenClaw 或 Hermes-Agent，共享任务是人和各自智能体碰头的地方。谁都不能调用别人的智能体、用别人的 Key；共享的只有发到任务里的消息和文件。[OpenClaw 和 Hermes 多人使用指南 →](https://orkas.ai/blog/openclaw-multi-user/?lang=zh&source=gh-orkas)
 
 **和 Claude Code、Codex、CrewAI、LangChain 有什么不同？**
 Claude Code 和 Codex 是编程智能体，Orkas 可以把它们都作为团队成员来运行，不必二选一；CrewAI 和 LangChain 是代码优先的框架。Orkas 是开源桌面应用，由指挥官协调专业智能体与 CLI 智能体，可选择不同模型服务商，数据与 Key 默认保存在本地。[查看完整对比](https://orkas.ai/compare/?source=gh-orkas)。
@@ -270,7 +279,7 @@ Claude Code 和 Codex 是编程智能体，Orkas 可以把它们都作为团队�
 macOS 12+（Apple Silicon 与 Intel）和 Windows 10+ 提供安装包。glibc 2.34+ Linux x64/arm64 目前通过源码运行，尚无安装包；首次启动会准备固定版本的 whisper.cpp 运行时，支持本地语音转写。不支持 Alpine 等基于 musl 的发行版。源码启动需要 Node 22.12+；只有原生 npm 包缺少兼容的预编译文件、需要本地重建时，才需要 Python 3 和 C/C++ 构建工具链。
 
 **Orkas 免费且开源吗？**
-是的，应用采用 MIT 许可证，可免费使用。安装版赠送 500 积分；付费会员每月 $11.99 起，增加月度积分、云同步、更多共享项目和网页应用发布能力。使用自己的 Key 时，模型用量由服务商计费，Orkas 不加价。[价格 →](https://orkas.ai/pricing/?source=gh-orkas)
+是的，应用采用 MIT 许可证，可免费使用。安装版赠送入门积分；付费会员提供月度积分、云同步、更多共享项目和网页应用发布能力。使用自己的 Key 时，模型用量由服务商计费，Orkas 不加价。[价格 →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 
