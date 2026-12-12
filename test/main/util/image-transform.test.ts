@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   flattenTransparentImageToJpeg,
   prepareFeedbackUploadImage,
   toCompressedJpeg,
 } from '../../../src/main/util/image-transform';
+import { closeImageRuntime } from '../../../src/main/util/sharp-runtime';
 
 let sourcePng: Buffer;
 
@@ -19,6 +20,8 @@ beforeAll(async () => {
   });
   sourcePng = await img.getBuffer('image/png');
 });
+
+afterAll(closeImageRuntime);
 
 describe('image-transform › toCompressedJpeg', () => {
   it('downscales long edge to maxDim and emits JPEG', async () => {
@@ -61,6 +64,15 @@ describe('image-transform › toCompressedJpeg', () => {
     const result = await toCompressedJpeg(input, { maxDim: 300 });
     expect(result).toMatchObject({ sourceWidth: 400, sourceHeight: 600, width: 200, height: 300 });
     expect(await sharp(result.buf).metadata()).toMatchObject({ width: 200, height: 300 });
+  });
+
+  it('uses displayed dimensions for a rotated WebP that needs downscaling', async () => {
+    const { default: sharp } = await import('sharp');
+    const input = await sharp({ create: { width: 600, height: 400, channels: 3, background: '#324c69' } })
+      .webp().withMetadata({ orientation: 6 }).toBuffer();
+    const result = await toCompressedJpeg(input, { maxDim: 300 });
+    expect(result).toMatchObject({ sourceWidth: 400, sourceHeight: 600, width: 200, height: 300 });
+    expect(await sharp(result.buf).metadata()).toMatchObject({ format: 'jpeg', width: 200, height: 300 });
   });
 
   it('flattens transparent images onto white before JPEG encoding', async () => {

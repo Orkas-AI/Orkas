@@ -4,6 +4,7 @@
  * Preserve color in model inputs while bounding image dimensions and JPEG
  * quality. User feedback only compresses upload payloads when useful.
  */
+import { encodeWebpPreview } from './sharp-runtime';
 
 export interface ImageTransformOpts {
   /** Long-edge pixel cap. Default 1024. */
@@ -93,6 +94,14 @@ export async function toCompressedJpeg(
   }
   const maxDim = Math.max(64, opts.maxDim ?? 1024);
   const quality = Math.min(100, Math.max(1, opts.quality ?? 70));
+
+  // Jimp cannot decode WebP. Use the existing worker for a single JPEG conversion.
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
+    const { data, info, sourceWidth, sourceHeight } = await encodeWebpPreview(buf, {
+      maxDim: Math.trunc(maxDim), quality: Math.round(quality),
+    });
+    return { buf: data, mimeType: 'image/jpeg', sourceWidth, sourceHeight, width: info.width, height: info.height };
+  }
 
   const Jimp: any = await loadJimp();
   let img: any = await Jimp.read(buf);
