@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import * as fs from 'node:fs';
 import mutableFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -2578,9 +2578,11 @@ describe('chat_attachments › buildAttachmentManifest', () => {
   });
 
   it.each([
-    { label: 'small opaque', width: 240, height: 120, transparent: false },
-    { label: 'large transparent', width: 1600, height: 800, transparent: true },
-  ])('preserves reference colors on first delivery and reread for $label images', async ({ width, height, transparent }) => {
+    { format: 'png', label: 'small opaque', width: 240, height: 120, transparent: false },
+    { format: 'png', label: 'large transparent', width: 1600, height: 800, transparent: true },
+    { format: 'webp', label: 'small opaque', width: 240, height: 120, transparent: false },
+    { format: 'webp', label: 'large transparent', width: 1600, height: 800, transparent: true },
+  ])('preserves reference colors on first delivery and reread for $label $format images', async ({ format, width, height, transparent }) => {
     const { Jimp } = await import('jimp' as any);
     const source: any = new Jimp({ width, height, color: transparent ? 0x00000000 : 0xFFFFFFFF });
     // The source palette, not a second production transform, is the oracle.
@@ -2590,14 +2592,26 @@ describe('chat_attachments › buildAttachmentManifest', () => {
       source.composite(patch, Math.floor(width * (index + 0.5) / 4), height / 4);
     });
     const png: Buffer = await source.getBuffer('image/png');
+    let input = png;
+    if (format === 'webp') {
+      const { encodeImage, closeImageRuntime } = await import('../../../src/main/util/sharp-runtime');
+      onTestFinished(closeImageRuntime);
+      input = (await encodeImage(png, { format: 'webp', encodeOptions: { lossless: transparent } })).data;
+    }
+    const name = `reference.${format}`;
     const m = await loadMod();
-    expect(await m.uploadAttachment(UID, CID, 'reference.png', png)).toMatchObject({ ok: true });
-    const delivered = await m.buildAttachmentManifest(UID, CID, ['reference.png']);
+    expect(await m.uploadAttachment(UID, CID, name, input)).toMatchObject({ ok: true });
+    const deferred = await m.buildAttachmentManifest(UID, CID, [name], { maxImages: 0 });
+    expect(deferred.images).toEqual([]);
+    expect(deferred.skipped).toEqual([]);
+    expect(deferred.manifest).toContain('attached="deferred"');
+    const delivered = await m.buildAttachmentManifest(UID, CID, [name]);
     expect(delivered.skipped).toEqual([]);
     expect(delivered.images).toHaveLength(1);
+    expect(delivered.manifest).toContain(`name="${name}"`);
     expect(delivered.manifest).toContain(`source_dimensions="${width}x${height}" preview_dimensions="${Math.min(width, 1024)}x${Math.min(height, 512)}"`);
     const indexer = await import('../../../src/main/features/file_indexer');
-    const reread = await indexer.readImageAsJpeg(UID, path.join(attDir(), 'reference.png'));
+    const reread = await indexer.readImageAsJpeg(UID, path.join(attDir(), name));
     for (const data of [delivered.images[0].data, reread.base64]) {
       const decoded: any = await Jimp.read(Buffer.from(data, 'base64'));
       expect(decoded.bitmap.width).toBe(Math.min(width, 1024));
@@ -2615,8 +2629,8 @@ describe('chat_attachments › buildAttachmentManifest', () => {
       const background = decoded.getPixelColor(5, 5);
       for (const shift of [24, 16, 8]) expect((background >>> shift) & 0xFF).toBeGreaterThan(240);
     }
-    expect(fs.readFileSync(path.join(attDir(), 'reference.png'))).toEqual(png);
-    expect(fs.readdirSync(attDir())).toEqual(['.selected-attachments.json', 'reference.png']);
+    expect(fs.readFileSync(path.join(attDir(), name))).toEqual(input);
+    expect(fs.readdirSync(attDir())).toEqual(['.selected-attachments.json', name]);
   });
 
   it('skips missing files gracefully', async () => {
@@ -2627,18 +2641,21 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     expect(r.skipped[0].reason).toMatch(/no longer exists|不存在/);
   });
 
-  it('keeps valid files usable when a mixed turn contains a corrupt image', async () => {
+  it.each([
+    { name: 'broken.png', bytes: Buffer.from('not an image') },
+    { name: 'broken.webp', bytes: Buffer.from('524946461800000057454250565038580a000000', 'hex') },
+  ])('keeps valid files usable when a mixed turn contains $name', async ({ name, bytes }) => {
     const m = await loadMod();
     await m.uploadAttachment(UID, CID, 'usable.md', Buffer.from('# usable attachment\n'));
-    await m.uploadAttachment(UID, CID, 'broken.png', Buffer.from('not an image'));
+    await m.uploadAttachment(UID, CID, name, bytes);
 
-    const r = await m.buildAttachmentManifest(UID, CID, ['usable.md', 'broken.png']);
+    const r = await m.buildAttachmentManifest(UID, CID, ['usable.md', name]);
 
     expect(r.manifest).toContain('name="usable.md"');
-    expect(r.manifest).not.toContain('name="broken.png"');
+    expect(r.manifest).not.toContain(`name="${name}"`);
     expect(r.images).toEqual([]);
     expect(r.skipped).toHaveLength(1);
-    expect(r.skipped[0]).toMatchObject({ name: 'broken.png' });
+    expect(r.skipped[0]).toMatchObject({ name });
     expect(r.skipped[0].reason).toMatch(/compression failed|图片压缩失败/i);
     expect(r.metadata).toEqual({ hasAttachments: true, attachmentTypes: ['text', 'image'] });
   });
