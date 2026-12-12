@@ -161,6 +161,8 @@ async function _ensureAutoCurrentDevice() {
   return _autoCurrentDevice;
 }
 let _autoCurrentRecipient = { kind: 'commander' };
+let _autoAgentNames = new Map();
+let _autoAgentNamesRevision = 0;
 let _autoRecipientValidationSeq = 0;
 // Skill / connector pinned to this draft. Mirrors the commander composer's
 // single-chip slot: setting one clears the other (matches the bus-side
@@ -373,6 +375,38 @@ function _autoTaskMessagePreviewHtml(task, maxLength = 160) {
   return `${html}${truncated ? '…' : ''}`;
 }
 
+function _autoRecipientName(id, savedName) {
+  return _autoAgentNames.get(id) || savedName || id;
+}
+
+function _autoRefreshRecipientNames(agents) {
+  ++_autoAgentNamesRevision;
+  _autoAgentNames = new Map(agents.map((agent) => [agent.agent_id, agent.name]));
+  for (const chip of document.querySelectorAll('.auto-row-chip[data-recipient-agent-id]')) {
+    const name = _autoRecipientName(chip.dataset.recipientAgentId, chip.dataset.savedName);
+    if (chip.title === name) continue;
+    chip.title = name;
+    chip.querySelector('.auto-row-chip-label').textContent = name;
+  }
+  if (_autoCurrentRecipient.kind === 'agent' && document.getElementById('auto-task-dialog-overlay')?.classList.contains('open')) {
+    _paintAutoRecipientName();
+  }
+}
+
+async function _autoLoadRecipientNames(tasks) {
+  if (!tasks.some((task) => task?.recipient?.kind === 'agent')) return;
+  // A catalog refresh can arrive while a list read is in flight.
+  const revision = ++_autoAgentNamesRevision;
+  try {
+    const res = await window.orkas.invoke('agents.list', { summary: true });
+    if (revision === _autoAgentNamesRevision && res?.ok && Array.isArray(res.agents)) {
+      _autoRefreshRecipientNames(res.agents);
+    }
+  } catch (_) {
+    // The saved label is still usable when the Agent catalog is unavailable.
+  }
+}
+
 // ─── Row rendering (shared between global tab and project-detail card) ──
 
 function _autoRenderRow(task, opts) {
@@ -396,9 +430,11 @@ function _autoRenderRow(task, opts) {
   // Metadata chip row — skill and connector belong to the message preview
   // above, matching the current chat composer instead of forming a second row.
   const chips = [];
-  if (task.recipient && task.recipient.kind === 'agent' && task.recipient.name) {
-    chips.push(`<span class="auto-row-chip is-agent" title="${escapeHtml(task.recipient.name)}">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${escapeHtml(task.recipient.name)}</span></span>`);
-  } else if (!task.recipient || task.recipient.kind !== 'agent') {
+  if (task.recipient?.kind === 'agent') {
+    const { id, name: savedName } = task.recipient;
+    const name = escapeHtml(_autoRecipientName(id, savedName));
+    chips.push(`<span class="auto-row-chip is-agent" data-recipient-agent-id="${escapeHtml(id)}" data-saved-name="${escapeHtml(savedName || '')}" title="${name}">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${name}</span></span>`);
+  } else {
     chips.push(`<span class="auto-row-chip is-agent">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${escapeHtml(t('chat.recipient_commander'))}</span></span>`);
   }
   // Device chip — always shown so the user can tell at a glance which
@@ -887,7 +923,10 @@ async function loadAutoList(force) {
   try {
     const res = await window.orkas.invoke('autoTasks.list', {});
     _autoTasks = (res && Array.isArray(res.tasks)) ? res.tasks : [];
-    await _autoLoadTaskConversationCounts(_autoTasks.map((task) => task && task.id));
+    await Promise.all([
+      _autoLoadTaskConversationCounts(_autoTasks.map((task) => task && task.id)),
+      _autoLoadRecipientNames(_autoTasks),
+    ]);
   } catch (err) {
     _autoTasks = [];
     _autoLog.warn('list failed', err);
@@ -990,7 +1029,10 @@ async function loadProjectAutoList(projectId) {
   try {
     const res = await window.orkas.invoke('autoTasks.list', { projectId });
     tasks = (res && Array.isArray(res.tasks)) ? res.tasks : [];
-    await _autoLoadTaskConversationCounts(tasks.map((task) => task && task.id));
+    await Promise.all([
+      _autoLoadTaskConversationCounts(tasks.map((task) => task && task.id)),
+      _autoLoadRecipientNames(tasks),
+    ]);
   } catch (err) {
     _autoLog.warn('project list failed', err);
   }
@@ -1819,18 +1861,21 @@ function _autoSyncEndRows(type) {
   if ((oneTime || type !== 'date') && _autoEndDatePicker) _autoEndDatePicker.close();
 }
 
-function _repaintAutoRecipientChip() {
+function _paintAutoRecipientName() {
   const nameEl = document.getElementById('auto-recipient-name');
   const rec = _autoCurrentRecipient;
-  if (nameEl) {
-    if (!rec || rec.kind === 'commander' || !rec.id) {
-      nameEl.textContent = t('chat.recipient_commander');
-      nameEl.setAttribute('data-i18n', 'chat.recipient_commander');
-    } else {
-      nameEl.removeAttribute('data-i18n');
-      nameEl.textContent = rec.name || rec.id;
-    }
+  if (!nameEl) return;
+  if (!rec || rec.kind !== 'agent' || !rec.id) {
+    nameEl.textContent = t('chat.recipient_commander');
+    nameEl.setAttribute('data-i18n', 'chat.recipient_commander');
+  } else {
+    nameEl.removeAttribute('data-i18n');
+    nameEl.textContent = _autoRecipientName(rec.id, rec.name);
   }
+}
+
+function _repaintAutoRecipientChip() {
+  _paintAutoRecipientName();
   if (typeof _syncComposerModelChipAvailability === 'function') {
     _syncComposerModelChipAvailability('auto');
   }
@@ -2189,7 +2234,7 @@ async function _autoSubmitForm() {
       ? {
           kind: 'agent',
           id: _autoCurrentRecipient.id,
-          name: _autoCurrentRecipient.name || _autoCurrentRecipient.id,
+          name: _autoRecipientName(_autoCurrentRecipient.id, _autoCurrentRecipient.name),
         }
       : { kind: 'commander' };
     const payload = {
@@ -2273,6 +2318,7 @@ async function _autoSubmitForm() {
 
 if (typeof window !== 'undefined') {
   window.loadAutoList = loadAutoList;
+  window.refreshAutoRecipientNames = _autoRefreshRecipientNames;
   window.refreshAutoProjectGroups = _autoRenderList;
   window.loadProjectAutoList = loadProjectAutoList;
   window.openAutoTaskDialog = openAutoTaskDialog;

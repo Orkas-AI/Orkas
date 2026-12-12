@@ -170,6 +170,75 @@ test.describe('automation', () => {
     });
   });
 
+  test('refreshes bound Agent names in automation cards and an open editor', async ({ orkas }, testInfo) => {
+    const oldName = 'OriginalAutomationReviewer';
+    const newName = '自动化发布审核助手';
+    const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+      name: oldName, description: 'Review release status', category: 'general',
+    });
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+      name: 'Automation rename project',
+    });
+    await orkas.invoke('projects.bindings.add', { projectId: project.project_id, kind: 'agent', id: agent.agent_id });
+    const input = {
+      content: 'Review the release status', enabled: false,
+      schedule: { type: 'daily', hour: 9, minute: 0 },
+      recipient: { kind: 'agent', id: agent.agent_id, name: oldName },
+    };
+    const { task: globalTask } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      ...input, title: 'Global release review',
+    });
+    const { task: projectTask } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      ...input, title: 'Project release review', project_id: project.project_id,
+    });
+    const page = await orkas.relaunch();
+    await openAutomation(page);
+    const globalChip = page.locator(`#auto-list [data-task-id="${globalTask.id}"] .is-agent`);
+    await expect(globalChip).toHaveText(oldName);
+
+    await openSidebarEntry(page, '#agents-btn');
+    await page.locator(`.agent-card[data-id="${agent.agent_id}"]`).click();
+    await page.locator('#agent-edit-btn').click();
+    await page.locator('#agents-detail-name-input').fill(newName);
+    await page.locator('#agent-edit-btn').click();
+    await expect(page.locator('#agents-detail-name')).toHaveText(newName);
+    await openAutomation(page);
+    await expect(globalChip).toHaveText(newName);
+    await expect(globalChip).toHaveAttribute('title', newName);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.screenshot({ path: testInfo.outputPath('automation-renamed-global.png') });
+
+    await page.locator(`#projects-list .project-row[data-pid="${project.project_id}"]`).click();
+    await page.locator('[data-project-tab="auto"]').click();
+    const projectRow = page.locator(`#project-auto-list [data-task-id="${projectTask.id}"]`);
+    const projectChip = projectRow.locator('.is-agent');
+    await expect(projectChip).toHaveText(newName);
+    await projectRow.hover();
+    await projectRow.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="edit"]').click();
+    await expect(page.locator('#auto-recipient-name')).toHaveText(newName);
+    const draft = page.locator('#auto-task-input');
+    await draft.fill('Review the release status and remaining checks');
+
+    // Refresh the local Agent catalog while an edit is in progress.
+    const nextName = 'ReleaseReviewAutomationLongName';
+    await orkas.invoke('agents.update', { agent_id: agent.agent_id, updates: { name: nextName } });
+    await page.evaluate(() => (window as any).loadAgents(true, { summary: true }));
+    await expect(projectChip).toHaveText(nextName);
+    await expect(page.locator('#auto-recipient-name')).toHaveText(nextName);
+    await expect(draft).toHaveText('Review the release status and remaining checks');
+    await expect(draft).toBeFocused();
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await page.screenshot({ path: testInfo.outputPath('automation-renamed-editor-narrow.png') });
+    await page.locator('#auto-dialog-cancel-btn').click();
+
+    const { tasks } = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list');
+    expect(tasks).toEqual(expect.arrayContaining([globalTask, projectTask].map(task => expect.objectContaining({
+      id: task.id, content: input.content, recipient: input.recipient,
+    }))));
+  });
+
   test('switches automation projects and keeps the selected scope through project renames', async ({ orkas }, testInfo) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const project10 = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Automation 10' });
