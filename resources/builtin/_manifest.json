@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "content_tree_sha256": "e362c94576a4400d21c1366261ab9cd660f632919301ad0936b12a9b454d8d0e",
+  "content_tree_sha256": "d9bf14900bd7a0546eb47035bce761ae1cdbc7aac7a5328952b843d13b5394f0",
   "files": [
     {
       "path": "apps/builtin-content-workbench/__orkas-meta.json",
@@ -849,8 +849,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/crawl.py",
-      "bytes": 38880,
-      "sha256": "14e0e6ea30a7e1caeabd36ba146c90084f8227a31c0f058319176697b2c14951"
+      "bytes": 39522,
+      "sha256": "d9e967c7536c5fc2429272c3ad46f7ab65d0ad41c9f1e3688e96a3722a5804d5"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/url_safety.py",
