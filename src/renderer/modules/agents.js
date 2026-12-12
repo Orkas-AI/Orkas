@@ -558,6 +558,7 @@ async function loadAgents(forceRefresh, opts = {}) {
           return ka < kb ? -1 : ka > kb ? 1 : 0;
         });
         _agentsCache = sortedAgents;
+        window.refreshAutoRecipientNames?.(sortedAgents);
         if (typeof refreshAllChatComposers === 'function') refreshAllChatComposers();
         _agentsCacheIsSummary = summary;
         if (typeof _renderRecipientChip === 'function') {
