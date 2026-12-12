@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import * as fs from 'node:fs';
 import mutableFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -2592,9 +2592,12 @@ describe('chat_attachments › buildAttachmentManifest', () => {
       source.composite(patch, Math.floor(width * (index + 0.5) / 4), height / 4);
     });
     const png: Buffer = await source.getBuffer('image/png');
-    const input = format === 'webp'
-      ? await (await import('sharp')).default(png).webp({ lossless: transparent }).toBuffer()
-      : png;
+    let input = png;
+    if (format === 'webp') {
+      const { encodeImage, closeImageRuntime } = await import('../../../src/main/util/sharp-runtime');
+      onTestFinished(closeImageRuntime);
+      input = (await encodeImage(png, { format: 'webp', encodeOptions: { lossless: transparent } })).data;
+    }
     const name = `reference.${format}`;
     const m = await loadMod();
     expect(await m.uploadAttachment(UID, CID, name, input)).toMatchObject({ ok: true });
