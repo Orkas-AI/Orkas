@@ -307,6 +307,22 @@ describe('conversation polling stays out of live rendering', () => {
     { id: 'a1', from: 'commander', text: 'answer' },
   ];
 
+  it('defers an idle history read during recycling, then resumes if cleanup failed', async () => {
+    const { context, callbacks, recovered, requestUrls } = runPollContext([{ ok: true, processing: false }]);
+    let removing = '';
+    context.window.TaskCleanupNavigation = { isRemoving: (cid: string) => cid === removing };
+    context.startPolling('c1');
+    const tick = callbacks.get(1)!;
+    const running = tick();
+    removing = 'c1';
+    await running;
+    expect(requestUrls).toEqual(['/api/conversations/c1/runtime?project_id=']);
+    expect(recovered).toHaveLength(0);
+    removing = 'c2';
+    await tick();
+    expect(recovered).toHaveLength(1);
+  });
+
   it('renders nothing while runtime is busy and still rescues the turn once it goes idle', async () => {
     const { context, callbacks, recovered, rendererCalls, requestUrls } = runPollContext([
       { ok: true, processing: true, processing_since: null },

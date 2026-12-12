@@ -180,6 +180,8 @@ function startPolling(cid) {
         : 0;
       const runtimeTimedOut = runtimeBusy && elapsedSec > 2100;
       if (runtimeBusy && !runtimeTimedOut) return;
+      // A skipped or failed removal keeps the timer for the next tick.
+      if (globalThis.window?.TaskCleanupNavigation?.isRemoving?.(cid)) return;
 
       const historyUrl = typeof _historyRequestUrl === 'function'
         ? _historyRequestUrl(cid)
