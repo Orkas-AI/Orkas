@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "content_tree_sha256": "e362c94576a4400d21c1366261ab9cd660f632919301ad0936b12a9b454d8d0e",
+  "content_tree_sha256": "7519f405456f38ab9684df08b9428920cff25ac36b3fa42a6d78d9c40e1f0fc4",
   "files": [
     {
       "path": "apps/builtin-content-workbench/__orkas-meta.json",
@@ -929,8 +929,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/scripts/audit.py",
-      "bytes": 26477,
-      "sha256": "b7bec91ca2571c8063f2d0743edcf81ffc70f6385a57f878439624a5004e3f4a"
+      "bytes": 26823,
+      "sha256": "3dba73cef469c55d350d7e8a723a7433283a165772d63301d69381c8d16454d6"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/SKILL.md",
