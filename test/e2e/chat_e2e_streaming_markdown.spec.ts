@@ -488,6 +488,22 @@ test('seals complete commentary in order without delayed writes into the next ro
   expect(result.commits).toBeLessThan(16);
 });
 
+test('dashboard paragraphs preserve literal examples in the rendered card', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const spec = { root: { type: 'Markdown', props: {
+      text: String.raw`Open C:\new\notes.txt.\n\nNext, type ` + '`' + String.raw`\n` + '`' + '.',
+    } } };
+    const content = [':::dashboard', JSON.stringify(spec), ':::'].join('\n');
+    document.querySelector('#chat-history')!.innerHTML = (window as any)._renderMessageMarkdown(content);
+  });
+  const paragraphs = page.locator('.db-markdown > p');
+  await expect(paragraphs).toHaveCount(2);
+  await expect(paragraphs.first()).toHaveText(String.raw`Open C:\new\notes.txt.`);
+  await expect(paragraphs.last().locator('code')).toHaveText(String.raw`\n`);
+  await expect(paragraphs.last()).toBeVisible();
+});
+
 test('incremental blocks match the canonical DOM at syntax boundaries and reject unsafe HTML', async ({ page }) => {
   await setup(page);
   const result = await page.evaluate(() => {
