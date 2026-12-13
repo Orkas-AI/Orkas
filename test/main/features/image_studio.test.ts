@@ -120,6 +120,27 @@ describe('ImageStudio project contract', () => {
     expect(validateImageStudioManifest(manifest({ entry: 'index.html', raster_source: 'source.png' })).issues.map(item => item.code)).toContain('E_MANIFEST_FINAL_SOURCE_CONFLICT');
   });
 
+  it('accepts original pixel dimensions for local raster composition while keeping other canvas limits', () => {
+    for (const canvas of [{ width: 1, height: 1 }, { width: 256, height: 40 }]) {
+      const result = validateImageStudioManifest(manifest({ canvas, raster_source: 'candidate.png' }));
+      expect(result.issues).toEqual([]);
+      expect(result.manifest?.canvas).toEqual(canvas);
+    }
+    for (const width of [0, 1.5, 4097, true, [1]]) {
+      const result = validateImageStudioManifest(manifest({ canvas: { width, height: 128 }, raster_source: 'candidate.png' }));
+      expect(result.issues.map(issue => issue.code)).toContain('E_MANIFEST_CANVAS_WIDTH');
+    }
+    const smallCanvas = { width: 127, height: 128 };
+    for (const source of [
+      { entry: 'index.html' },
+      { raster_source: '   ' },
+      { route: 'generate', raster_source: 'candidate.png', generation_budget: { max_calls: 1 } },
+    ]) {
+      expect(validateImageStudioManifest(manifest({ canvas: smallCanvas, ...source })).issues.map(issue => issue.code))
+        .toContain('E_MANIFEST_CANVAS_WIDTH');
+    }
+  });
+
   it('compiles an evidence scorecard and enforces reference-specific scoring', () => {
     const scorecard = compileImageQualityScorecard({
       intent_alignment: 92,

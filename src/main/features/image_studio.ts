@@ -446,14 +446,19 @@ export function validateImageStudioManifest(value: unknown): {
   const route = typeof value.route === 'string' ? value.route.toLowerCase() as ImageStudioRoute : undefined;
   if (!route || !ROUTES.has(route)) pushIssue(issues, 'E_MANIFEST_ROUTE', 'route must be compose, hybrid, generate, or edit.');
 
+  const entry = value.entry === undefined ? undefined : String(value.entry).trim();
+  const rasterSource = value.raster_source === undefined ? undefined : String(value.raster_source).trim();
+  const minCanvasSide = route === 'compose' && !entry && nonEmptyString(value.raster_source) ? 1 : 128;
   const canvas = isRecord(value.canvas) ? value.canvas : {};
   const width = Number(canvas.width);
   const height = Number(canvas.height);
-  if (!Number.isInteger(width) || width < 128 || width > 4096) {
-    pushIssue(issues, 'E_MANIFEST_CANVAS_WIDTH', 'canvas.width must be an integer from 128 to 4096.');
+  const validCanvasSide = (side: number, raw: unknown) => Number.isInteger(side) && side >= minCanvasSide && side <= 4096
+    && (side >= 128 || typeof raw === 'number' || typeof raw === 'string');
+  if (!validCanvasSide(width, canvas.width)) {
+    pushIssue(issues, 'E_MANIFEST_CANVAS_WIDTH', `canvas.width must be an integer from ${minCanvasSide} to 4096.`);
   }
-  if (!Number.isInteger(height) || height < 128 || height > 4096) {
-    pushIssue(issues, 'E_MANIFEST_CANVAS_HEIGHT', 'canvas.height must be an integer from 128 to 4096.');
+  if (!validCanvasSide(height, canvas.height)) {
+    pushIssue(issues, 'E_MANIFEST_CANVAS_HEIGHT', `canvas.height must be an integer from ${minCanvasSide} to 4096.`);
   }
   if (Number.isFinite(width) && Number.isFinite(height) && width * height > 16_777_216) {
     pushIssue(issues, 'E_MANIFEST_CANVAS_AREA', 'canvas area must not exceed 16,777,216 pixels.');
@@ -488,8 +493,6 @@ export function validateImageStudioManifest(value: unknown): {
     pushIssue(issues, 'E_GENERATE_GENERATION_BUDGET', 'GENERATE requires a generation budget of at least one call.');
   }
 
-  const entry = value.entry === undefined ? undefined : String(value.entry).trim();
-  const rasterSource = value.raster_source === undefined ? undefined : String(value.raster_source).trim();
   if (entry !== undefined && !entry) pushIssue(issues, 'E_MANIFEST_ENTRY', 'entry must be a non-empty relative path when present.');
   if (entry && rasterSource) pushIssue(issues, 'E_MANIFEST_FINAL_SOURCE_CONFLICT', 'Choose entry for the final HTML composition or raster_source for the final raster, not both.');
   if (rasterSource !== undefined && !rasterSource) pushIssue(issues, 'E_MANIFEST_RASTER_SOURCE', 'raster_source must be a non-empty relative path when present.');
