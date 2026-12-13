@@ -774,6 +774,59 @@ test('stored native classification survives live delivery, recovery and standalo
   await page.screenshot({ path: testInfo.outputPath('stored-classification.png') });
 });
 
+for (const [locale, width, height] of [['zh', 1280, 800], ['en', 760, 560]] as const) {
+  test(`reply actions follow runtime failure state in live and reopened messages (${locale})`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    await setup(page);
+    const dictionary = JSON.parse(fs.readFileSync(path.join(renderer, 'locales', `${locale}.json`), 'utf8'));
+    const example = '<span class="msg-error" style="color:var(--danger)">Access denied.</span>';
+    const text = locale === 'zh' ? '这是错误提示的 HTML 示例。' : 'Here is an HTML example of the error notice.';
+    const denied = locale === 'zh' ? '模型服务拒绝访问（HTTP 403）。' : 'The model provider denied access (HTTP 403).';
+    const records = [
+      { id: 'completed-reply', text: `${text}\n\n\`\`\`html\n${example}\n\`\`\`` },
+      { id: 'failed-reply', text: denied, failure_kind: 'model', failure_code: 'provider_permission' },
+    ].map((record, i) => ({ ...record, from: 'claude', to: ['user'], seg: 0,
+      ts: new Date(Date.UTC(2026, 11, 12, 1, i)).toISOString(), turn_id: `turn-${i}` }));
+    for (const live of [true, false]) {
+      await page.evaluate(({ dictionary, locale, records, live }) => {
+        const w = window as any;
+        w.t = (key: string, values: Record<string, unknown> = {}) => String(dictionary[key] || key)
+          .replace(/\{(\w+)\}/g, (_: string, name: string) => String(values[name] ?? ''));
+        document.documentElement.lang = locale;
+        document.querySelector('#composer')?.remove();
+        const history = document.querySelector('#chat-history') as HTMLElement;
+        history.style.width = '100%';
+        history.replaceChildren();
+        for (const record of records) {
+          if (live) {
+            const message = w._createStreamingAssistantMessage(history, { archive: true });
+            w._stampRenderKey(message, 'fixture', w._segmentRenderKey(record.turn_id, record.seg));
+            w._finalizeActorPlaceholder(message, record, 'fixture', true);
+          } else {
+            w.appendChatMessage(w._groupMsgToLegacy(record), false, { archive: true, historyHydration: true });
+          }
+        }
+      }, { dictionary, locale, records, live });
+      const completed = page.locator('[data-msg-id="completed-reply"]');
+      await expect(completed).toContainText(text);
+      await expect(completed.locator('pre code')).toContainText(example);
+      await expect(completed.locator('.bubble-retry-btn')).toHaveCount(0);
+      const archive = completed.locator('.bubble-archive-btn');
+      await archive.focus();
+      await expect(archive).toBeFocused();
+      await expect(archive).toBeInViewport();
+      const failed = page.locator('[data-msg-id="failed-reply"]');
+      await expect(failed).toContainText(denied);
+      await expect(failed.locator('.bubble-archive-btn')).toHaveCount(0);
+      const retry = failed.locator('.bubble-retry-btn');
+      await retry.focus();
+      await expect(retry).toBeFocused();
+      await expect(retry).toBeInViewport();
+      await page.screenshot({ path: testInfo.outputPath(live ? 'live-reply-actions.png' : 'history-reply-actions.png') });
+    }
+  });
+}
+
 for (const expanded of [false, true]) {
 test(`a forward history page preserves process open=${expanded}`, async ({ page }) => {
   await setup(page);

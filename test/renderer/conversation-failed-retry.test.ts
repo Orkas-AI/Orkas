@@ -26,13 +26,12 @@ function extractFunction(name: string): string {
   throw new Error(`unterminated ${name}`);
 }
 
-function loadFailedClassifier(): (raw: string, message?: Record<string, unknown> | null) => boolean {
+function loadFailedClassifier(): (message: Record<string, unknown>) => boolean {
   const fnSource = [
     extractFunction('_isRetiredNonFailureCode'),
     extractFunction('_isStructuredFailure'),
-    extractFunction('_isFailedAssistantContent'),
   ].join('\n');
-  return vm.runInNewContext(`${fnSource}\n_isFailedAssistantContent;`, {});
+  return vm.runInNewContext(`${fnSource}\n_isStructuredFailure;`, {});
 }
 
 function loadInterruptedClassifier(): (message?: Record<string, unknown> | null) => boolean {
@@ -84,14 +83,14 @@ describe('conversation failed assistant retry actions', () => {
   it('offers retry from recorded failure state even without error prose, but not for successful empty deliveries', () => {
     const isFailed = loadFailedClassifier();
     for (const text of ['', 'Partial answer', '一部の回答']) {
-      expect(isFailed(text, { failure_kind: 'model', failure_code: 'empty_response' })).toBe(true);
+      expect(isFailed({ text, failure_kind: 'model', failure_code: 'empty_response' })).toBe(true);
     }
-    expect(isFailed('', { failure_kind: 'dependency', failure_code: 'missing_cli' })).toBe(true);
+    expect(isFailed({ text: '', failure_kind: 'dependency', failure_code: 'missing_cli' })).toBe(true);
     for (const message of [{}, { produced: ['report.md'] }, { form: { fields: [] } }, { terminalDelivery: true }]) {
-      expect(isFailed('', message)).toBe(false);
+      expect(isFailed({ ...message, text: '' })).toBe(false);
     }
     // Retired host heuristics must not regain authority through legacy prose.
-    expect(isFailed('Model call failed', {
+    expect(isFailed({ text: 'Model call failed',
       failure_kind: 'operation', failure_code: 'agent_reported_failure',
     })).toBe(false);
   });
@@ -170,16 +169,13 @@ describe('conversation failed assistant retry actions', () => {
     expect(alerts).toEqual(['chat.retry_no_source']);
   });
 
-  it('does not infer retryable failure from prose and preserves legacy host markup', () => {
+  it('requires recorded failure state even for older replies with error markup', () => {
     const isFailed = loadFailedClassifier();
-
-    expect(isFailed('⚠️ 模型调用失败：503 系统繁忙，请稍后重试')).toBe(false);
-    expect(isFailed('Model call failed: 503 service unavailable')).toBe(false);
-    expect(isFailed('Model response failed: aborted')).toBe(false);
-    expect(isFailed('<span style="color:var(--danger)">⚠️ 模型调用失败：503</span>')).toBe(true);
-    expect(isFailed('普通回复，没有失败状态')).toBe(false);
-    expect(isFailed('Explain what Model call failed means.', { failed: false })).toBe(false);
-    expect(isFailed('A normal response', { failed: true })).toBe(true);
+    const text = '<span style="color:var(--danger)">模型调用失败：503</span>';
+    expect(isFailed({ text })).toBe(false);
+    expect(isFailed({ text, failed: false })).toBe(false);
+    expect(isFailed({ text, failed: true })).toBe(true);
+    expect(isFailed({ text, error: true })).toBe(true);
   });
 
   it('classifies persisted stop and startup-recovery records without matching ordinary prose', () => {
@@ -224,7 +220,7 @@ describe('conversation failed assistant retry actions', () => {
   it('routes live failed and interrupted placeholders through retry actions', () => {
     const finalizeBody = extractFunction('_finalizeActorPlaceholder');
 
-    expect(finalizeBody).toContain('const failedAssistant = _isFailedAssistantContent(text, gm);');
+    expect(finalizeBody).toContain('const failedAssistant = _isStructuredFailure(gm);');
     expect(finalizeBody).toContain('const interruptedAssistant = _isInterruptedAssistantMessage(gm);');
     expect(finalizeBody).toContain('archive: archive && !failedAssistant && !interruptedAssistant');
     expect(finalizeBody).toContain('_attachFailedAssistantActions(ph, () => _messageTextForActions(ph, text));');
