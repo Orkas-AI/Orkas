@@ -1102,7 +1102,7 @@ function _dbAlert(props, children = []) {
   const titleRaw = props.title ?? props.heading ?? props.label ?? props.name;
   const bodyRaw = props.body ?? props.message ?? props.text ?? props.content ?? props.description;
   const titleText = String(titleRaw == null ? '' : titleRaw);
-  const bodyText = String(bodyRaw == null ? '' : bodyRaw);
+  const bodyText = _dbNormalizeLiteralNewlines(String(bodyRaw == null ? '' : bodyRaw));
   // Fallback: some models put the alert copy in child nodes (e.g. a nested
   // Markdown) instead of a text prop. Render those as the body so the alert
   // body is retained even when a title is supplied. Explicit body text wins.
@@ -1161,12 +1161,42 @@ function _dbCode(props) {
   return `<pre class="db-code"${langAttr}><code>${code}</code></pre>`;
 }
 
+// Models sometimes escape line breaks twice inside the dashboard JSON
+// (`\\n` in the source), so after JSON.parse a text prop holds the two
+// characters `\` `n` instead of a newline and the card shows "\n\n" verbatim
+// (2026-12-13: "…偏正面。\n\n**大范围…" in a Markdown card). Convert them only
+// when the text has no real line break at all AND a literal `\n` sits where a
+// break is obvious: doubled, before a Markdown block marker, or after
+// sentence-ending punctuation. That keeps look-alikes such as `C:\new\notes`
+// or a regex example intact. Inline code spans (1–2 backticks) are left as
+// written; fence runs (3+) are converted so a one-line fence becomes real.
+const _DB_LITERAL_BREAK_HINT_RE = /(?<!\\)\\n(?:\\n|[ \t]*(?:[-*+][ \t]|#{1,6}[ \t]|>|\||\d+[.)][ \t]|\*\*|```))|[。！？；.!?;](?:\\r)?\\n/;
+// A break elsewhere in the card must not turn drive path segments into lines.
+// Stop before an escaped paragraph or a standalone trailing line break.
+const _DB_LITERAL_BREAK_RE = /((?:\b|(?<=\\n))[A-Za-z]:(?:\\(?!r\\n|n(?:\\n|$|[ \t*#>|\x60]|\d+[.)][ \t]))[^\\\s/:*?"<>|。！？；，、]+)+)|(?<!\\)\\r\\n|(?<!\\)\\n/g;
+
+function _dbNormalizeLiteralNewlines(text) {
+  if (!text || text.indexOf('\\n') === -1 || /[\r\n]/.test(text)) return text;
+  if (!_DB_LITERAL_BREAK_HINT_RE.test(text)) return text;
+  const convert = (s) => s.replace(_DB_LITERAL_BREAK_RE, (_, path) => path || '\n');
+  let out = '';
+  let last = 0;
+  const spanRe = /(`+)[\s\S]*?\1(?!`)/g;
+  let m;
+  while ((m = spanRe.exec(text))) {
+    out += convert(text.slice(last, m.index));
+    out += m[1].length >= 3 ? convert(m[0]) : m[0];
+    last = m.index + m[0].length;
+  }
+  return out + convert(text.slice(last));
+}
+
 function _dbMarkdown(props) {
   // Accept `text` (schema name) or `content` (common model guess) — without
   // this alias the model's `{ Markdown: { content: "..." } }` silently
   // collapses to an empty bubble and the section disappears.
   const raw = props.text != null ? props.text : props.content;
-  const text = String(raw == null ? '' : raw);
+  const text = _dbNormalizeLiteralNewlines(String(raw == null ? '' : raw));
   // Recursive call back into renderMarkdownFull keeps the same feature set
   // (tables / lists / inline code / autolinks); strip leading `:::dashboard`
   // re-entry to prevent an infinite-render loop if the model nests one.
