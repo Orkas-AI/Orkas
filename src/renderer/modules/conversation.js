@@ -144,17 +144,6 @@ function _highlightMentionsIn(rootEl) {
   }
 }
 
-function _isFailedAssistantContent(rawContent, message = null) {
-  // Current records carry authoritative failure state, independent of prose
-  // and presentation. Legacy host error markup remains compatible.
-  if (message && (message.failure_kind || message.failure_code)) return _isStructuredFailure(message);
-  if (message && (message.failed === true || message.error === true)) return true;
-  const raw = String(rawContent || '');
-  return /\bmsg-error\b/.test(raw)
-    || /color\s*:\s*var\(--danger\)/i.test(raw)
-    || /style=["'][^"']*var\(--danger\)/i.test(raw);
-}
-
 function _mountEmptyResponseNotice(msgDiv, message) {
   // This is renderer-owned status, never an assistant reply or a new failure
   // inference. Successful file/form/handoff-only turns have no failure tag.
@@ -6478,8 +6467,7 @@ function _isRetiredNonFailureCode(value) {
 // do NOT sniff the rendered text or `var(--danger)` styling: a normal, healthy
 // reply that merely discusses errors ("模型调用失败", danger colors — e.g. a chat
 // about this very feature) would otherwise false-flag the whole conversation.
-// Per-bubble actions share this state. Their legacy text fallback must never
-// drive the conversation-level failed mark.
+// Reply actions and conversation status share this rule for saved replies.
 function _isStructuredFailure(m) {
   if (m && _isRetiredNonFailureCode(m.failure_code || m._failure_code)) return false;
   return !!(m && (m.failure_kind || m.failed === true || m.error === true));
@@ -9528,7 +9516,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   const referencesHtml = (role === 'user' && Array.isArray(message.references) && message.references.length)
     ? _renderMessageReferencesHtml(message.references, messageCid)
     : '';
-  const failedAssistant = role === 'assistant' && _isFailedAssistantContent(rawContent, message);
+  const failedAssistant = role === 'assistant' && _isStructuredFailure(message);
   const interruptedAssistant = role === 'assistant' && _isInterruptedAssistantMessage(message);
   const createdAgentsList = role === 'assistant' ? _normalizeCreatedAgents(message) : null;
   const createdAgentHtml = createdAgentsList
@@ -16453,7 +16441,7 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
   // .stream-process rail (collapsed if non-empty, hidden if empty) so
   // tool calls stay scannable after the reply lands.
   const text = gm.display_phase === 'commentary' ? '' : String(gm.text || '');
-  const failedAssistant = _isFailedAssistantContent(text, gm);
+  const failedAssistant = _isStructuredFailure(gm);
   const interruptedAssistant = _isInterruptedAssistantMessage(gm);
   // The merged body already carries the replies settled earlier in the turn.
   if (Array.isArray(gm._answer_segs) && gm._answer_segs.length && typeof ph.querySelectorAll === 'function') {
