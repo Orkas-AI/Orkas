@@ -1898,6 +1898,7 @@ export async function buildAttachmentManifest(
         entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="image" attached="model-bounded" image_order="${images.length}" `
           + `source_dimensions="${compressed.sourceWidth}x${compressed.sourceHeight}" preview_dimensions="${compressed.width}x${compressed.height}"/>`);
       } catch (err) {
+        entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="image" model_readable="false"/>`);
         skipped.push({ name: nm, reason: t('attachments.skipped.compress_failed', { message: (err as Error).message }) });
       }
       continue;

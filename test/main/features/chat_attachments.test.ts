@@ -2652,12 +2652,55 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     const r = await m.buildAttachmentManifest(UID, CID, ['usable.md', name]);
 
     expect(r.manifest).toContain('name="usable.md"');
-    expect(r.manifest).not.toContain(`name="${name}"`);
+    expect(r.manifest).toContain(`<file name="${name}" path="${path.join(attDir(), name)}" kind="image" model_readable="false"/>`);
     expect(r.images).toEqual([]);
     expect(r.skipped).toHaveLength(1);
     expect(r.skipped[0]).toMatchObject({ name });
     expect(r.skipped[0].reason).toMatch(/compression failed|图片压缩失败/i);
     expect(r.metadata).toEqual({ hasAttachments: true, attachmentTypes: ['text', 'image'] });
+    expect(fs.readFileSync(path.join(attDir(), name))).toEqual(bytes);
+  });
+
+  it('keeps failed images in source order without consuming vision ordinals', async () => {
+    const m = await loadMod();
+    const names = ['broken.png', 'red.png', 'broken.webp', 'blue.png'];
+    const bytes = [Buffer.from('not an image'), await makePng(0xDC2020FF),
+      Buffer.from('524946461800000057454250565038580a000000', 'hex'), await makePng(0x2040DCFF)];
+    for (let i = 0; i < names.length; i++) await m.uploadAttachment(UID, CID, names[i], bytes[i]);
+    const r = await m.buildAttachmentManifest(UID, CID, names);
+    expect([...r.manifest.matchAll(/<file name="([^"]+)"/g)].map(match => match[1])).toEqual(names);
+    expect([...r.manifest.matchAll(/<file name="([^"]+)"[^>]*image_order="(\d+)"/g)].map(match => [match[1], Number(match[2])]))
+      .toEqual([['red.png', 1], ['blue.png', 2]]);
+    expect(r.manifest.match(/model_readable="false"/g)).toHaveLength(2);
+    expect(r.images).toHaveLength(2);
+    expect(r.skipped.map(entry => entry.name)).toEqual(['broken.png', 'broken.webp']);
+    const { Jimp } = await import('jimp' as any);
+    for (const [i, color] of [0xDC2020FF, 0x2040DCFF].entries()) {
+      const image = await Jimp.read(Buffer.from(r.images[i].data, 'base64'));
+      const pixel = image.getPixelColor(0, 0);
+      for (const shift of [24, 16, 8]) expect(Math.abs(((pixel >>> shift) & 255) - ((color >>> shift) & 255))).toBeLessThan(15);
+    }
+    for (let i = 0; i < names.length; i++) expect(fs.readFileSync(path.join(attDir(), names[i]))).toEqual(bytes[i]);
+
+    const bounded = await m.buildAttachmentManifest(UID, CID, names, { maxImages: 1 });
+    expect(bounded.images).toHaveLength(1);
+    expect(bounded.skipped.map(entry => entry.name)).toEqual(['broken.png']);
+    expect(bounded.manifest.match(/attached="deferred"/g)).toHaveLength(2);
+    expect(bounded.manifest.match(/model_readable="false"/g)).toHaveLength(1);
+    expect([...bounded.manifest.matchAll(/image_order="(\d+)"/g)].map(match => Number(match[1]))).toEqual([1]);
+  });
+
+  it('escapes a failed image name and its path in the manifest', async () => {
+    const m = await loadMod();
+    const name = 'broken&copy.png';
+    await m.uploadAttachment(UID, CID, name, Buffer.from('not an image'));
+    const r = await m.buildAttachmentManifest(UID, CID, [name]);
+    expect(r.manifest).toContain('name="broken&amp;copy.png"');
+    expect(r.manifest).toContain(`path="${path.join(attDir(), name).replace(/&/g, '&amp;')}"`);
+    expect(r.manifest).toContain('kind="image" model_readable="false"');
+    expect(r.manifest).not.toMatch(/image_order=|attached="model-bounded"/);
+    expect(r.images).toEqual([]);
+    expect(r.skipped.map(entry => entry.name)).toEqual([name]);
   });
 });
 
