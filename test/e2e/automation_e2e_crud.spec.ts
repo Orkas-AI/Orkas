@@ -1162,6 +1162,54 @@ test.describe('automation', () => {
     expect(persistedGlobal.tasks[0].project_id).toBeUndefined();
   });
 
+  test('enables a paused hourly automation without running the missed intervals', async ({ modelOrkas }) => {
+    const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Review inventory on the next interval', enabled: false,
+      schedule: { type: 'hourly', interval_hours: 1 },
+      end_condition: { type: 'count', max_runs: 1 },
+    });
+    const fixture = { main: path.resolve(__dirname, '../../src/main'), taskId: task.id };
+    await modelOrkas.electronApp!.evaluate(async (_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const userId = require(path.join(main, 'features/users.ts')).getActiveUserId();
+      const configPath = require(path.join(main, 'paths.ts')).autoTaskConfigFile(userId, taskId);
+      const { readJson, writeJson } = require(path.join(main, 'storage.ts'));
+      const config = await readJson(configPath);
+      const old = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+      await writeJson(configPath, { ...config, created_at: old, updated_at: old,
+        definition_updated_at: old, scheduled_count_started_at: old, enabled_change: { at: old, enabled: false } });
+    }, fixture);
+    const scheduleState = () => modelOrkas.electronApp!.evaluate(async (_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const userId = require(path.join(main, 'features/users.ts')).getActiveUserId();
+      const auto = require(path.join(main, 'features/auto_tasks.ts'));
+      const task = await auto.getTask(userId, taskId);
+      return { dueAt: auto.armedDueAtForTest(taskId), enabledAt: Date.parse(task.enabled_change.at),
+        count: task.scheduled_run_count, lastRun: task.last_run_at ?? null };
+    }, fixture);
+
+    const rowOn = (page: Page) => page.locator(`.auto-row[data-task-id="${task.id}"]`);
+    const page = modelOrkas.page!;
+    await openAutomation(page);
+    const row = rowOn(page);
+    await expect(row).toHaveClass(/\bis-disabled\b/);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="toggle-enabled"]').click();
+    await expect(row).not.toHaveClass(/\bis-disabled\b/);
+    const enabled = await scheduleState();
+    expect(enabled).toMatchObject({ dueAt: enabled.enabledAt + 60 * 60 * 1000, count: 0, lastRun: null });
+
+    const relaunched = await modelOrkas.relaunch();
+    await openAutomation(relaunched);
+    await expect(rowOn(relaunched)).toBeVisible();
+    await expect(rowOn(relaunched)).not.toHaveClass(/\bis-disabled\b/);
+    await expect.poll(scheduleState, { timeout: 25_000 }).toEqual(enabled);
+    expect(modelOrkas.modelRequests).toHaveLength(0);
+  });
+
   test('creates, edits, disables, persists, and deletes an automatic task', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const page = orkas.page;
