@@ -16564,8 +16564,9 @@ button.skill-picker-item {
   background: var(--primary-soft);
 }
 .entry-row.dragging { opacity: 0.5; cursor: grabbing; }
-.entry-row.drop-before { box-shadow: 0 -2px 0 var(--primary) inset; }
-.entry-row.drop-after  { box-shadow: 0  2px 0 var(--primary) inset; }
+/* A positive inset offset paints the top edge of the row. */
+.entry-row.drop-before { box-shadow: 0  2px 0 var(--primary) inset; }
+.entry-row.drop-after  { box-shadow: 0 -2px 0 var(--primary) inset; }
 
 .entry-drag-handle {
   flex: 0 0 auto;
