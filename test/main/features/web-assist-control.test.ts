@@ -184,6 +184,7 @@ vi.mock('electron', () => {
     }
     reload(): void {}
     stop = vi.fn();
+    focus = vi.fn();
     setAudioMuted = vi.fn();
     close(options?: { waitForBeforeUnload?: boolean }): void {
       if (options?.waitForBeforeUnload && this.vetoUnload) { this.emit('will-prevent-unload', {}); return; }
@@ -5308,6 +5309,150 @@ describe('task browser observation failure causes', () => {
       } as any)).toMatchObject({ ok: false });
       vi.restoreAllMocks();
       expect(await observeModelWebAssist('u1', cid, opened.active_tab_id)).toMatchObject({ ok: true });
+    },
+  );
+});
+
+describe('task browser keyboard focus', () => {
+  const shown = { x: 0, y: 0, width: 600, height: 700 };
+  beforeEach(() => { electronMock.createWindow?.(); });
+  afterEach(() => { closeWebAssist(electronMock.renderer); vi.restoreAllMocks(); });
+
+  it('builds task tabs and page-opened tabs that never take focus by navigating', async () => {
+    bindWebAssistConversation('u1', 'c-focus-prefs', electronMock.renderer);
+    expect((await openModelWebAssist('u1', 'c-focus-prefs', { url: 'https://example.com/a' })).ok).toBe(true);
+    expect(electronMock.viewPreferences).toMatchObject({ focusOnNavigation: false, sandbox: true });
+    const request = electronMock.page.windowOpenHandler!({ url: 'https://example.com/b', disposition: 'foreground-tab' });
+    expect(request.overrideBrowserWindowOptions.webPreferences).toMatchObject({ focusOnNavigation: false, sandbox: true });
+  });
+
+  it('hands focus to the page the user navigates once it has committed on screen, and only then', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-focus-user';
+    setActiveWebAssistConversation(renderer, cid);
+    const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
+    if (!opened.ok) throw new Error('open failed');
+    const page = electronMock.page;
+    // The page committed before the drawer laid it out: it is not on screen yet.
+    expect(page.focus).not.toHaveBeenCalled();
+    layoutWebAssist(renderer, shown);
+    expect(page.focus).toHaveBeenCalledTimes(1);
+    // Resizing the drawer and the page's own later navigations do not refocus.
+    layoutWebAssist(renderer, { ...shown, width: 640 });
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+    // The address bar on the page in front: focus follows the commit.
+    expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url: 'https://example.com/next' })).toMatchObject({ ok: true });
+    expect(page.focus).toHaveBeenCalledTimes(2);
+    // Back, forward and reload from the toolbar.
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    expect(page.focus).toHaveBeenCalledTimes(2);
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(3);
+  });
+
+  it('never hands focus to a page the Agent navigates, on screen or in a background task', async () => {
+    const { renderer } = electronMock;
+    bindWebAssistConversation('u1', 'c-focus-back', renderer);
+    bindWebAssistConversation('u1', 'c-focus-front', renderer);
+    setActiveWebAssistConversation(renderer, 'c-focus-front');
+    const front = await openModelWebAssist('u1', 'c-focus-front', { url: 'https://example.com/front' });
+    const frontPage = electronMock.page;
+    layoutWebAssist(renderer, shown);
+    const back = await openModelWebAssist('u1', 'c-focus-back', { url: 'https://example.com/back' });
+    const backPage = electronMock.page;
+    expect(backPage).not.toBe(frontPage);
+    expect(webAssistState(renderer).state.active_tab_id).toBe(front.active_tab_id);
+    for (const [cid, tabId] of [['c-focus-front', front.active_tab_id], ['c-focus-back', back.active_tab_id]]) {
+      expect(await navigateModelWebAssist('u1', cid, { tabId, action: 'goto', url: `https://example.com/${cid}/next` }))
+        .toMatchObject({ ok: true });
+      expect(await navigateModelWebAssist('u1', cid, { tabId, action: 'reload' })).toMatchObject({ ok: true });
+    }
+    // Links the Agent clicked commit later, as the page's own navigations.
+    frontPage.emit('did-navigate');
+    backPage.emit('did-navigate');
+    layoutWebAssist(renderer, { ...shown, width: 640 });
+    expect(frontPage.focus).not.toHaveBeenCalled();
+    expect(backPage.focus).not.toHaveBeenCalled();
+  });
+
+  it('consumes a main-frame same-document hand-off and clears a failed navigation', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-focus-retry';
+    setActiveWebAssistConversation(renderer, cid);
+    const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
+    if (!opened.ok) throw new Error('open failed');
+    const page = electronMock.page;
+    layoutWebAssist(renderer, shown);
+    page.focus.mockClear();
+    vi.spyOn(page, 'loadURL').mockResolvedValue(undefined);
+
+    const url = 'https://example.com/start#section';
+    expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url })).toMatchObject({ ok: true });
+    page.emit('did-navigate-in-page', {}, url, false);
+    expect(page.focus).not.toHaveBeenCalled();
+    page.emit('did-navigate-in-page', {}, url, true);
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+
+    page.focus.mockClear();
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-fail-load', {}, -105, '', url, true);
+    page.emit('did-navigate');
+    expect(page.focus).not.toHaveBeenCalled();
+
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['agent takes the tab', 'browser hidden', 'other tab selected'])(
+    'drops the user\'s focus hand-off when, before the page commits, the %s', async change => {
+      const { renderer } = electronMock;
+      const cid = 'c-focus-cancel';
+      bindWebAssistConversation('u1', cid, renderer);
+      setActiveWebAssistConversation(renderer, cid);
+      const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
+      if (!opened.ok) throw new Error('open failed');
+      const page = electronMock.page;
+      layoutWebAssist(renderer, shown);
+      page.focus.mockClear();
+      // Hold the commit so something else can happen while the page loads.
+      vi.spyOn(page, 'loadURL').mockResolvedValue(undefined);
+      expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url: 'https://example.com/slow' })).toMatchObject({ ok: true });
+      if (change === 'agent takes the tab') {
+        expect(await navigateModelWebAssist('u1', cid, { tabId: opened.tab_id, action: 'goto', url: 'https://example.com/agent' }))
+          .toMatchObject({ ok: true });
+      } else if (change === 'browser hidden') {
+        layoutWebAssist(renderer, { visible: false });
+      } else {
+        expect(await addWebAssistTab('u1', renderer, { conversationId: cid })).toMatchObject({ ok: true });
+        layoutWebAssist(renderer, shown);
+      }
+      page.emit('did-navigate');
+      if (change !== 'other tab selected') {
+        expect(activateWebAssistTab(renderer, opened.tab_id)).toMatchObject({ ok: true });
+        layoutWebAssist(renderer, shown);
+      }
+      expect(page.focus).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([['foreground-tab', 1], ['background-tab', 0]] as const)(
+    'focuses a page the user opens from a page in a %s only when it is selected', async (disposition, focused) => {
+      const { renderer } = electronMock;
+      const cid = 'c-focus-popup';
+      bindWebAssistConversation('u1', cid, renderer);
+      setActiveWebAssistConversation(renderer, cid);
+      const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/shop' });
+      if (!opened.ok) throw new Error('open failed');
+      layoutWebAssist(renderer, shown);
+      const guest = electronMock.createPage!();
+      guest.focus = vi.fn();
+      electronMock.page.windowOpenHandler!({ url: 'https://example.com/receipt', disposition }).createWindow({ webContents: guest });
+      guest.emit('did-navigate');
+      layoutWebAssist(renderer, shown);
+      expect(guest.focus).toHaveBeenCalledTimes(focused);
     },
   );
 });

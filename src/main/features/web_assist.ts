@@ -282,6 +282,9 @@ interface WebAssistTabRecord {
   loading: boolean;
   /** Accepted destination until commit; used only by trusted address chrome. */
   pendingAddressUrl?: string;
+  /** The user asked this tab to navigate; the page takes keyboard focus when
+   *  it commits on screen. See `requestPageFocus`. */
+  focusRequest?: 'navigating' | 'committed';
   errorCode?: WebAssistSnapshot['error_code'];
   controlContext?: WebAssistControlContext;
   assistantAction?: WebAssistSnapshot['assistant_action'];
@@ -1075,6 +1078,33 @@ function setTabVisible(tab: WebAssistTabRecord, visible: boolean): void {
   if (tab.visible && !visible) tab.userActivity?.release();
   tab.visible = visible;
   tab.view?.setVisible(visible && !tab.presentationSuppressed);
+  if (!visible) tab.focusRequest = undefined;
+  else if (tab.focusRequest === 'committed') focusRequestedPage(tab);
+}
+
+/** Electron gives a page keyboard focus whenever its main frame commits
+ *  (`focusOnNavigation`, default on). Task tabs are child views of the app
+ *  window and usually off screen, so they turn that off: an Agent browsing in
+ *  the background must never take the user's typing out of the composer.
+ *  A navigation the user asks for still hands focus to the page
+ *  in front of them, as a browser does after the address bar. */
+const TASK_TAB_FOCUS_PREFERENCES = { focusOnNavigation: false } as const;
+
+/** Record who asked for the navigation about to start on this tab. Only the
+ *  user's own request may move focus, and only to a page on screen. */
+function requestPageFocus(tab: WebAssistTabRecord, userRequested: boolean): void {
+  tab.focusRequest = userRequested ? 'navigating' : undefined;
+}
+
+function focusRequestedPage(tab: WebAssistTabRecord): void {
+  const contents = tab.view?.webContents;
+  if (!contents || contents.isDestroyed() || !tab.visible || tab.presentationSuppressed || !tab.view?.getVisible()) {
+    // The page committed before the drawer laid it out; focus follows on show.
+    if (tab.focusRequest) tab.focusRequest = 'committed';
+    return;
+  }
+  tab.focusRequest = undefined;
+  contents.focus();
 }
 
 function clearDeferredWebAssistBounds(tab: WebAssistTabRecord): void {
@@ -1281,7 +1311,10 @@ function navigateTabHistory(record: WebAssistRecord, tab: WebAssistTabRecord, ac
   const saved = tab.suspended;
   const index = saved ? saved.index + (action === 'back' ? -1 : action === 'forward' ? 1 : 0) : undefined;
   if (saved && action !== 'reload' && (index! < 0 || index! >= saved.entries.length)) return unavailable;
-  if (saved) tab.modelControlRunId = modelInitiated ? browserTaskRunId(record.ownerUserId, tab.conversationId) : undefined;
+  if (saved) {
+    tab.modelControlRunId = modelInitiated ? browserTaskRunId(record.ownerUserId, tab.conversationId) : undefined;
+    requestPageFocus(tab, !modelInitiated);
+  }
   if (!ensureTabLoaded(record, tab, true, index)) {
     return { ok: false, code: 'page_loading', error: 'The page is being restored; wait before navigating.' };
   }
@@ -1291,6 +1324,7 @@ function navigateTabHistory(record: WebAssistRecord, tab: WebAssistTabRecord, ac
     if (action === 'back' && !contents.navigationHistory.canGoBack()
       || action === 'forward' && !contents.navigationHistory.canGoForward()) return unavailable;
     tab.modelControlRunId = modelInitiated ? browserTaskRunId(record.ownerUserId, tab.conversationId) : undefined;
+    requestPageFocus(tab, !modelInitiated);
     if (action === 'back') contents.navigationHistory.goBack();
     else if (action === 'forward') contents.navigationHistory.goForward();
     else contents.reload();
@@ -1809,6 +1843,7 @@ function mountTab(
     ...(options.webContents ? { webContents: options.webContents } : {}),
     webPreferences: hardenedWebPreferences({
       ...options.webPreferences,
+      ...TASK_TAB_FOCUS_PREFERENCES,
       session: ses,
       devTools: false,
       // Electron needs this flag to run sandboxed preloads in child frames.
@@ -1936,7 +1971,8 @@ function mountTab(
         action: 'allow',
         outlivesOpener: true,
         overrideBrowserWindowOptions: {
-          webPreferences: hardenedWebPreferences({ session: ses, devTools: false, spellcheck: true }),
+          // Chromium creates the guest with these; the adopting view cannot change them.
+          webPreferences: hardenedWebPreferences({ ...TASK_TAB_FOCUS_PREFERENCES, session: ses, devTools: false, spellcheck: true }),
         },
         createWindow: (windowOptions) => {
           // Electron supplies this guest at runtime; its constructor type omits it.
@@ -1956,6 +1992,7 @@ function mountTab(
           }, tab.id);
           if (!created) throw new Error('The browser task has no available tab slot.');
           const child = created.tab;
+          requestPageFocus(child, activate && createdBy === 'user');
           tab.relatedTabs.add(child.id);
           child.relatedTabs.add(tab.id);
           if (activate) {
@@ -2033,6 +2070,7 @@ function mountTab(
     if (tab.view !== view) return;
     tab.navigationRevision = (tab.navigationRevision || 0) + 1;
     tab.pendingAddressUrl = undefined;
+    if (tab.focusRequest === 'navigating') focusRequestedPage(tab);
     // Error documents also emit did-finish-load; only a committed navigation
     // proves that a new page has replaced the previous load failure.
     if (tab.errorCode === 'page_load_failed') tab.errorCode = undefined;
@@ -2045,7 +2083,10 @@ function mountTab(
   });
   contents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
     if (tab.view !== view) return;
-    if (isMainFrame !== false) tab.navigationRevision = (tab.navigationRevision || 0) + 1;
+    if (isMainFrame !== false) {
+      tab.navigationRevision = (tab.navigationRevision || 0) + 1;
+      if (tab.focusRequest === 'navigating') focusRequestedPage(tab);
+    }
     tab.pendingAddressUrl = undefined;
     // Ads, widgets and embedded modules change their own address constantly.
     // That cannot change the main document's refs, so a read of it survives;
@@ -2057,6 +2098,7 @@ function mountTab(
   contents.on('page-title-updated', () => { if (tab.view === view) emit(record); });
   contents.on('did-fail-load', (_event, errorCode, _description, _url, isMainFrame) => {
     if (tab.view === view && isMainFrame && errorCode !== -3) {
+      tab.focusRequest = undefined;
       handleLoadFailure(record, tab, errorCode);
     }
   });
@@ -2071,6 +2113,7 @@ function mountTab(
     tab.loading = false;
     tab.pendingAddressUrl = undefined;
     tab.errorCode = 'page_load_failed';
+    tab.focusRequest = undefined;
     if (details?.reason !== 'clean-exit') {
       logWebAssistFailure(record.owner.webContents, 'renderer_gone', undefined, details);
     }
@@ -2246,6 +2289,7 @@ async function openWebAssistAt(
   tab.assistantAction = undefined;
   invalidateObservation(tab);
   tab.modelControlRunId = createdBy === 'model' ? browserTaskRunId(userId, conversationId) : undefined;
+  requestPageFocus(tab, createdBy === 'user' && foreground);
   tab.loading = true;
   tab.pendingAddressUrl = url;
   if (foreground) {
@@ -2341,6 +2385,7 @@ export async function navigateWebAssistTo(
   invalidateObservation(tab);
   tab.loading = true;
   tab.modelControlRunId = modelInitiated ? browserTaskRunId(record.ownerUserId, tab.conversationId) : undefined;
+  requestPageFocus(tab, !modelInitiated && activate);
   tab.pendingAddressUrl = url;
   if (activate) record.activeTabId = tab.id;
   emit(record);
@@ -2395,7 +2440,10 @@ export async function openWebAssistLocalPage(
     const shown = activateWebAssistTab(sender, existing.id);
     if (shown.ok) {
       // The file may have changed since: show what is on disk now.
-      if (existing.view && !existing.view.webContents.isDestroyed() && !existing.suspended) existing.view.webContents.reload();
+      if (existing.view && !existing.view.webContents.isDestroyed() && !existing.suspended) {
+        requestPageFocus(existing, true);
+        existing.view.webContents.reload();
+      }
       return { ok: true, state: shown.state, tab_id: existing.id };
     }
   }
