@@ -4817,14 +4817,12 @@ function _focusInput(input) {
   }, 0);
 }
 
-// Recipient chip + composer textarea anchor pairs. Three sticky composers
-// (commander conversation, new-chat landing, project detail) get bound at
-// boot from this table; the auto modal calls `bindRecipientAnchor`
-// directly when it mounts so its DOM ID joins the wiring on the fly.
+// The sticky composers bind at boot; the automation dialog also binds when it mounts.
 const _RECIPIENT_ANCHOR_PAIRS = [
   { chip: 'chat-recipient-chip',         input: 'chat-input' },
   { chip: 'new-chat-recipient-chip',     input: 'new-chat-input' },
   { chip: 'project-chat-recipient-chip', input: 'project-chat-input' },
+  { chip: 'auto-recipient-chip',         input: 'auto-task-input' },
 ];
 
 function _recipientTextareaFromEventTarget(target) {
@@ -4953,7 +4951,15 @@ function bindAgentPickers() {
     // composed; without this early-return, pressing Enter to commit an
     // English candidate would also fire our select-active-item handler.
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') { _atKeyMark = null; _closeAgentPicker(); e.preventDefault(); return; }
+    if (e.key === 'Escape') {
+      const anchorId = document.getElementById('agent-picker')?.dataset.anchorId;
+      const anchor = _RECIPIENT_ANCHOR_PAIRS.find(({ chip }) => chip === anchorId);
+      const input = anchor && document.getElementById(anchor.input);
+      _closeAgentPicker();
+      if (input) _focusInput(input);
+      e.preventDefault();
+      return;
+    }
     if ((e.key === 'Backspace' || e.key === 'Delete') && !searchInput.value && _atKeyMark) {
       const input = _consumeAtKeyChar();
       _closeAgentPicker();
