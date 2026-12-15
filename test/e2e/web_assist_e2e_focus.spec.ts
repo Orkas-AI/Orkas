@@ -7,7 +7,7 @@ import { settleTaskBrowserPages } from './fixtures/web-assist-settle';
 // verifies app-driven focus without bringing the application forward.
 // Set ORKAS_E2E_NATIVE_FOCUS=1 to check Chromium focus in a foreground window.
 const NATIVE_FOCUS = process.env.ORKAS_E2E_NATIVE_FOCUS === '1';
-const test = base.extend({
+const test = base.extend<{ browserOrkas: OrkasTestApp }>({
   browserOrkas: async ({}, use, testInfo) => {
     const app = new OrkasTestApp(testInfo, { softwareRendering: true, nativeWindowVisible: NATIVE_FOCUS });
     try { await app.launch(); await use(app); } finally { await app.dispose(); }
