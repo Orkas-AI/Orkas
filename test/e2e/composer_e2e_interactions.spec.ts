@@ -606,6 +606,21 @@ test.describe('new chat composer', () => {
       }, position);
     };
 
+    await appPage.locator('#home-tab-activity').click();
+    const picker = appPage.locator('#agent-picker');
+    await appPage.locator('#new-chat-recipient-chip').click();
+    const search = picker.locator('#agent-picker-search');
+    await expect(search).toBeFocused();
+    await search.fill('OrkasCodex');
+    await search.press('Enter');
+    await expect(agentChip).toHaveText('@OrkasCodex');
+    await search.press('Escape');
+    await expect(picker).toBeHidden();
+    await expect(editor).toBeFocused();
+    await appPage.keyboard.press('Backspace');
+    await expectComposerText(input, '');
+    await expect(appPage.locator('#new-chat-recipient-name')).toHaveText('Commander');
+
     await appPage.locator('#new-chat-recipient-chip').click();
     await appPage.locator(`.skill-picker-item[data-id="${agent.agent_id}"]`).click();
     await appPage.locator(`.skill-picker-item[data-id="${agent.agent_id}"]`).press('Escape');
