@@ -1,4 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
+import type { Page } from '@playwright/test';
+import sharp from 'sharp';
 import { expect, test } from './fixtures/orkas';
 
 declare const _settingsState: {
@@ -210,6 +212,77 @@ test.describe('settings modules and model guard', () => {
       'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6 Luna', 'GPT-5.6 Sol', 'GPT-5.6 Terra', 'GPT-5.6 Luna',
     ]);
     await testInfo.attach('settings-model-order', { body: await popover.screenshot(), contentType: 'image/png' });
+  });
+
+  test('drops a model on the indicated side of the target row', async ({ modelOrkas: orkas }, testInfo) => {
+    const page = orkas.page!;
+    for (const model of ['reorder-fixture-a', 'reorder-fixture-b']) {
+      const added = await orkas.invoke('auth.addCustomModelEntry', {
+        label: model, model, baseUrl: 'https://reorder-fixture.invalid/v1', apiKey: 'synthetic-fixture-key',
+        contextWindow: 32000, maxTokens: 8192,
+      });
+      expect(added).toMatchObject({ entryId: expect.any(String) });
+    }
+    await openSettingsTab(page, 'credentials');
+    const rows = (page: Page) => page.locator('#settings-entries .entry-row[draggable="true"]');
+    const firstId = await rows(page).nth(0).getAttribute('data-entry-id');
+    const secondId = await rows(page).nth(1).getAttribute('data-entry-id');
+    const rowOrder = (page: Page) => rows(page).evaluateAll(
+      (entries) => entries.slice(0, 2).map((entry) => entry.getAttribute('data-entry-id')),
+    );
+
+    async function dragFirstModel(page: Page, side: 'before' | 'after') {
+      const source = rows(page).and(page.locator(`[data-entry-id="${firstId}"]`));
+      const target = rows(page).and(page.locator(`[data-entry-id="${secondId}"]`));
+      await target.scrollIntoViewIfNeeded();
+      const box = (await target.boundingBox())!;
+      const clientX = box.x + box.width / 2;
+      const clientY = box.y + box.height * (side === 'before' ? 0.25 : 0.75);
+      const primary = await target.evaluate(row => getComputedStyle(row).getPropertyValue('--primary').trim());
+      const markerColor = await sharp({ create: { width: 1, height: 1, channels: 3, background: primary } })
+        .raw().toBuffer();
+
+      // Drive Chromium's drag events directly so OS pointer interception cannot
+      // end the drag while the screenshot is capturing the insertion marker.
+      const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+      const event = { dataTransfer, clientX, clientY, bubbles: true, cancelable: true };
+      await source.locator('.entry-drag-handle').dispatchEvent('dragstart', event);
+      try {
+        await target.dispatchEvent('dragover', event);
+        await expect(target).toHaveClass(new RegExp(`\\bdrop-${side}\\b`));
+        await target.dispatchEvent('dragleave', event);
+        await expect(target).not.toHaveClass(/\bdrop-(before|after)\b/);
+        await target.dispatchEvent('dragover', event);
+        const screenshot = await target.screenshot({ scale: 'css', animations: 'disabled' });
+        await testInfo.attach(`drop-${side}`, { body: screenshot, contentType: 'image/png' });
+        const { data, info } = await sharp(screenshot).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+        const column = Math.floor(info.width / 2);
+        const hasMarker = (edge: number[]) => edge.some(line => {
+          const start = (line * info.width + column) * info.channels;
+          return markerColor.every((channel, index) => Math.abs(data[start + index] - channel) <= 8);
+        });
+        expect({
+          top: hasMarker([0, 1, 2, 3]),
+          bottom: hasMarker([1, 2, 3, 4].map(offset => info.height - offset)),
+        }).toEqual({ top: side === 'before', bottom: side === 'after' });
+        await target.dispatchEvent('drop', event);
+      } finally {
+        await source.dispatchEvent('dragend', event);
+        await dataTransfer.dispose();
+      }
+    }
+
+    await dragFirstModel(page, 'after');
+    await expect.poll(() => rowOrder(page)).toEqual([secondId, firstId]);
+    const reopened = await orkas.relaunch();
+    await reopened.setViewportSize({ width: 960, height: 720 });
+    await reopened.evaluate(() => (window as any).setLang('zh'));
+    await openSettingsTab(reopened, 'credentials');
+    await expect.poll(() => rowOrder(reopened)).toEqual([secondId, firstId]);
+    await dragFirstModel(reopened, 'before');
+    await expect.poll(() => rowOrder(reopened)).toEqual([firstId, secondId]);
+    await expect(rows(reopened).and(reopened.locator('.drop-before, .drop-after'))).toHaveCount(0);
+    expect(orkas.modelRequests).toHaveLength(0);
   });
 
   test('persists a masked model credential entry and removes it from the UI', async ({ orkas }) => {
