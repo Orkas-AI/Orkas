@@ -1745,6 +1745,85 @@ describe('run conversation', () => {
 
 describe('scheduler dispatch', () => {
   it.each([
+    { entry: 'menu', schedule: { type: 'daily', hour: 9, minute: 0 }, next: new Date(2026, 4, 23, 9) },
+    { entry: 'editor', schedule: { type: 'daily', hour: 9, minute: 0 }, next: new Date(2026, 4, 23, 9) },
+    { entry: 'menu', schedule: { type: 'weekly', weekday: 5, hour: 9, minute: 0 }, next: new Date(2026, 4, 29, 9) },
+    { entry: 'menu', schedule: { type: 'monthly', day: 22, hour: 9, minute: 0 }, next: new Date(2026, 5, 22, 9) },
+    { entry: 'menu', schedule: { type: 'hourly', interval_hours: 1 }, next: new Date(2026, 4, 22, 11, 15) },
+  ] as const)('skips the disabled interval for a $schedule.type automation enabled from the $entry', async ({ entry, schedule, next }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const created = await createTask(TEST_UID, { content: 'Review the inventory', schedule,
+      end_condition: { type: 'count', max_runs: 1 } });
+    if (!created.ok) throw new Error('Failed to create the automation fixture');
+    const id = created.task.id;
+    expect(await setTaskEnabled(TEST_UID, id, false)).toMatchObject({ ok: true });
+    expect(armedDueAtForTest(id)).toBeNull();
+    const resumed = new Date(2026, 4, 22, 10, 15);
+    vi.setSystemTime(resumed);
+    const enabled = entry === 'menu' ? await setTaskEnabled(TEST_UID, id, true)
+      : await updateTask(TEST_UID, id, { enabled: true, schedule });
+    if (!enabled.ok) throw new Error('Failed to re-enable the automation fixture');
+    expect(armedDueAtForTest(id)).toBe(next.getTime());
+    expect(catchUpBoundaryForTest(enabled.task, resumed)).toBeNull();
+
+    // The persisted enable choice must also protect a scheduler reconstructed
+    // from disk or checking a stale callback before the next boundary.
+    await rescheduleAllForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(next.getTime());
+    vi.setSystemTime(new Date(next.getTime() - 1));
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect(await getTask(TEST_UID, id)).toMatchObject({ scheduled_run_count: 0 });
+
+    vi.setSystemTime(next);
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    expect(await getTask(TEST_UID, id)).toMatchObject({ scheduled_run_count: 1, last_run_at: next.toISOString() });
+    expect(armedDueAtForTest(id)).toBeNull();
+  });
+
+  it('keeps the upcoming hourly occurrence and a repeated enable does not move an armed boundary', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const created = await createTask(TEST_UID, { content: 'Review the inventory', schedule: { type: 'hourly', interval_hours: 1 } });
+    if (!created.ok) throw new Error('Failed to create the automation fixture');
+    const id = created.task.id;
+    expect(await setTaskEnabled(TEST_UID, id, false)).toMatchObject({ ok: true });
+    vi.setSystemTime(new Date(2026, 4, 22, 8, 30));
+    expect(await setTaskEnabled(TEST_UID, id, true)).toMatchObject({ ok: true });
+    const due = new Date(2026, 4, 22, 9);
+    expect(armedDueAtForTest(id)).toBe(due.getTime());
+
+    const now = new Date(2026, 4, 22, 9, 5);
+    vi.setSystemTime(now);
+    expect(await setTaskEnabled(TEST_UID, id, true)).toMatchObject({ ok: true });
+    expect(armedDueAtForTest(id)).toBe(due.getTime());
+    expect(catchUpBoundaryForTest((await getTask(TEST_UID, id))!, now)).toEqual(due);
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+  });
+
+  it('drops an old armed boundary when sync delivers a newer disable and re-enable cycle', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const created = await createTask(TEST_UID, { content: 'Review the inventory', schedule: { type: 'daily', hour: 9, minute: 0 } });
+    if (!created.ok) throw new Error('Failed to create the automation fixture');
+    const id = created.task.id;
+    expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 22, 9).getTime());
+
+    const resumed = new Date(2026, 4, 22, 10);
+    vi.setSystemTime(resumed);
+    fs.writeFileSync(autoTaskConfigFile(TEST_UID, id), JSON.stringify({ ...created.task,
+      updated_at: resumed.toISOString(), enabled_change: { enabled: true, at: resumed.toISOString() } }));
+    await rescheduleAllAfterSyncForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 23, 9).getTime());
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect((await getTask(TEST_UID, id))?.last_run_at).toBeUndefined();
+  });
+
+  it.each([
     { kind: 'daily', catchUp: false },
     { kind: 'one_time', catchUp: false },
     { kind: 'one_time', catchUp: true },

@@ -946,6 +946,8 @@ export async function setTaskEnabled(
     const cur = await _readOne(uid, taskId);
     if (expectedProjectId !== undefined && (cur?.project_id ?? null) !== expectedProjectId) return { ok: false as const, error: 'not_found' as const };
     if (!cur) return { ok: false as const, error: 'not_found' as const };
+    // Reaffirming an active recurring schedule must not move its boundary.
+    if (enabled && cur.enabled && cur.schedule.type !== 'one_time') return { ok: true as const, task: cur };
     const updatedAt = nextRecordRevision(cur.updated_at, cur.definition_updated_at, automationEnableChoice(cur).at);
     const next: AutoTask = {
       ...cur, enabled: !!enabled, updated_at: updatedAt, enabled_change: { at: updatedAt, enabled: !!enabled },
@@ -2272,10 +2274,16 @@ function _scheduleBaseline(task: AutoTask): Date | null {
     const d = new Date(task.last_run_at);
     if (!Number.isNaN(d.getTime())) lastRun = d;
   }
-  if (task.schedule.type === 'hourly') return _hourlyBaseline(task, lastRun);
-  if (lastRun) return lastRun;
-  if (task.schedule.type === 'one_time') return null;
-  return _validTaskCreatedAt(task);
+  const schedule = task.schedule;
+  if (schedule.type === 'one_time') return lastRun;
+  const hourly = schedule.type === 'hourly';
+  const baseline = hourly ? _hourlyBaseline(task, lastRun) : lastRun ?? _validTaskCreatedAt(task);
+  const resumedAt = task.enabled_change?.enabled === true ? recordRevision(task.enabled_change.at) : 0;
+  const interval = hourly ? schedule.interval_hours * HOUR_MS : 0;
+  // Skip occurrences covered by the persisted enable choice. For hourly
+  // schedules, keep an upcoming interval or begin a fresh one after a miss.
+  if (resumedAt && (!baseline || resumedAt >= baseline.getTime() + interval)) return new Date(resumedAt);
+  return baseline;
 }
 
 /** Compute the next moment a task should fire, or null if it never will
@@ -2393,6 +2401,7 @@ function _scheduleStateKey(task: AutoTask): string {
     schedule,
     task.schedule_anchor_at || '',
     task.last_run_at || '',
+    task.schedule.type === 'one_time' ? '' : _scheduleBaseline(task)?.getTime() ?? '',
     endCondition,
     String(_scheduledRunCount(task)),
   ].join('\u0000');
