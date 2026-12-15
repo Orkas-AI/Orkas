@@ -191,13 +191,11 @@ let _autoProjectSel = null;
 let _autoRunDeviceSel = null;
 let _autoDatePicker = null;
 let _autoEndDatePicker = null;
-// Set by `openAutoTaskDialog({projectId})` from the project-detail entry —
-// the task gets bound to this project on save. Global-tab opens omit it,
-// producing a project-less task. (No project picker inside the modal; the
-// project a task lives under is determined by where it was created from.)
+// Project detail pins the picker. On edit, keep the draft independent of
+// the sidebar cache so a missing option cannot be mistaken for Global.
 let _autoLockedProjectId = '';
 let _autoEditingProjectId = '';
-let _autoEditingDeviceTask = null;
+let _autoOriginalTask = null;
 // Optional callback the dialog opener can pass to be notified after a
 // successful save. Used by project-detail's auto tab to refresh its list.
 let _autoOnSaved = null;
@@ -1129,20 +1127,13 @@ function _autoValidProjectId(projectId) {
   return pid && _autoProjectExists(pid) ? pid : '';
 }
 
-function _autoHasProjects() {
-  try {
-    return typeof _projectsCache !== 'undefined'
-      && Array.isArray(_projectsCache)
-      && _projectsCache.some((p) => p && p.project_id);
-  } catch (_) { return false; }
-}
-
 function _autoSelectedProjectId() {
+  if (_autoEditingTaskId) return _autoEditingProjectId;
   if (_autoLockedProjectId) return _autoValidProjectId(_autoLockedProjectId);
   const projectRow = document.getElementById('auto-row-project');
   const projectRowVisible = projectRow && !projectRow.hidden;
   if (projectRowVisible && _autoProjectSel) return _autoValidProjectId(_autoProjectSel.getValue() || '');
-  return _autoEditingTaskId ? _autoValidProjectId(_autoEditingProjectId || '') : '';
+  return '';
 }
 
 function _autoRefreshProjectScopedPicker() {
@@ -1155,18 +1146,21 @@ function _autoRefreshProjectOptions(removedProjectId = '') {
   const removedPid = String(removedProjectId || '');
   if (removedPid && _autoLockedProjectId === removedPid) _autoLockedProjectId = '';
   if (_autoLockedProjectId && !_autoProjectExists(_autoLockedProjectId)) _autoLockedProjectId = '';
-  if (removedPid && _autoEditingProjectId === removedPid) _autoEditingProjectId = '';
-  if (_autoEditingProjectId && !_autoProjectExists(_autoEditingProjectId)) _autoEditingProjectId = '';
+  if (removedPid && _autoEditingProjectId === removedPid) {
+    _autoEditingProjectId = _autoOriginalTask?.project_id || '';
+  }
 
+  const options = _autoProjectOptions();
+  const retained = _autoEditingProjectId || _autoOriginalTask?.project_id;
+  if (retained && !options.some(option => option.value === retained)) {
+    options.push({ value: retained, label: t('auto.project_unavailable'), iconName: 'folder' });
+  }
   const projectRow = document.getElementById('auto-row-project');
-  const showProjectRow = !_autoLockedProjectId && _autoHasProjects();
+  const showProjectRow = !_autoLockedProjectId && options.length > 1;
   if (projectRow) projectRow.hidden = !showProjectRow;
   if (_autoProjectSel) {
-    const current = _autoProjectSel.getValue() || '';
-    _autoProjectSel.setOptions(_autoProjectOptions(), { value: current });
-    if (!showProjectRow || !_autoValidProjectId(_autoProjectSel.getValue() || '')) {
-      _autoProjectSel.setValue('');
-    }
+    const current = _autoEditingTaskId ? _autoEditingProjectId : _autoValidProjectId(_autoProjectSel.getValue());
+    _autoProjectSel.setOptions(options, { value: showProjectRow ? current : '' });
   }
   _autoRefreshProjectScopedPicker();
   if (removedPid && _autoLoadedOnce) loadAutoList(true).catch(() => {});
@@ -1350,7 +1344,8 @@ function _mountAutoForm() {
     _autoProjectSel = _aiSelectMount(projectMount, {
       options: _autoProjectOptions(),
       value: '',
-      onChange: () => {
+      onChange: (value) => {
+        if (_autoEditingTaskId) _autoEditingProjectId = value;
         _autoRefreshProjectScopedPicker();
         _autoClearRecipientIfOutsideProject().catch(() => {});
       },
@@ -1407,7 +1402,10 @@ function _mountAutoForm() {
   }
 
   // Keep i18n labels updating on lang switch.
-  window.addEventListener('i18n-change', _autoRepaintLabels);
+  window.addEventListener('i18n-change', () => {
+    _autoRepaintLabels();
+    _autoRefreshProjectOptions();
+  });
 
   _bindAutoTitleNameLimit();
   _autoFormMounted = true;
@@ -1883,7 +1881,7 @@ function _repaintAutoRecipientChip() {
 
 function _autoRefreshRunDevicePicker(resetValue = false) {
   const row = document.getElementById('auto-row-run-device');
-  const options = _autoRunDeviceOptions(_autoEditingDeviceTask);
+  const options = _autoRunDeviceOptions(_autoOriginalTask);
   const visible = options.length > 0;
   if (row) row.hidden = !visible;
   if (!_autoRunDeviceSel) return;
@@ -1933,7 +1931,7 @@ function _autoResetForm() {
   composerBindOwner('auto-task-input', {});
   _autoEditingTaskId = null;
   _autoEditingProjectId = '';
-  _autoEditingDeviceTask = null;
+  _autoOriginalTask = null;
   _autoCurrentRecipient = { kind: 'commander' };
   _autoCurrentTaskId = '';
   _autoCurrentAttachments = [];
@@ -1981,18 +1979,9 @@ function openAutoTaskDialog(opts = {}) {
   _autoLockedProjectId = _autoValidProjectId((opts.projectId && typeof opts.projectId === 'string') ? opts.projectId : '');
   _autoOnSaved = (typeof opts.onSaved === 'function') ? opts.onSaved : null;
 
-  // Project picker visibility:
-  //   - hidden when the host already pinned a project (project-detail entry)
-  //   - hidden when the user has zero projects (default = none is automatic)
-  //   - otherwise visible, options refreshed from `_projectsCache` so newly
-  //     created projects show up without a reload
-  const projectRow = document.getElementById('auto-row-project');
-  const showProjectRow = !_autoLockedProjectId && _autoHasProjects();
-  if (projectRow) projectRow.hidden = !showProjectRow;
-  if (showProjectRow && _autoProjectSel) {
+  if (!task && _autoProjectSel) {
     _autoProjectSel.setOptions(_autoProjectOptions());
-    // Editing keeps the task's scope; group creation starts in that group.
-    _autoProjectSel.setValue(_autoValidProjectId(task ? task.project_id : opts.initialProjectId));
+    _autoProjectSel.setValue(_autoValidProjectId(opts.initialProjectId));
   }
 
   if (task) _autoFillForm(task);
@@ -2042,7 +2031,7 @@ function _autoFillForm(task) {
   composerBindOwner('auto-task-input', {});
   _autoEditingTaskId = task.id;
   _autoEditingProjectId = task.project_id || '';
-  _autoEditingDeviceTask = task;
+  _autoOriginalTask = task;
   _autoCurrentTaskId = task.id;
   _autoCurrentAttachments = (Array.isArray(task.attachments) ? task.attachments : [])
     .map((name) => ({
@@ -2255,7 +2244,8 @@ async function _autoSubmitForm() {
       // Send `null` to clear an existing chip on update; omit on create.
       ...(skillField ? { skill: skillField } : (_autoEditingTaskId ? { skill: null } : {})),
       ...(connectorField ? { connector: connectorField } : (_autoEditingTaskId ? { connector: null } : {})),
-      ...(projectId ? { project_id: projectId } : (_autoEditingTaskId ? { project_id: null } : {})),
+      // Omit unchanged scope. Only an explicit move to Global sends null.
+      ...(projectId !== (_autoOriginalTask?.project_id || '') ? { project_id: projectId || null } : {}),
       ...(attachmentNames.length ? { attachments: attachmentNames } : (_autoEditingTaskId ? { attachments: [] } : {})),
       // Carry the pre-allocated draft id (or current task id when editing) so
       // the backend adopts it — the already-uploaded files live under

@@ -239,6 +239,57 @@ test.describe('automation', () => {
     }))));
   });
 
+  test('keeps the automation project on rename when the sidebar list is stale', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    await openAutomation(page);
+    // Populate the automation list before the sidebar learns of the new project.
+    await page.evaluate(() => (window as any).loadAutoList(true));
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Release' });
+    const projectId = project.project_id;
+    const { task } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      title: 'Original', content: 'Check the release plan', project_id: projectId,
+      schedule: { type: 'daily', hour: 9, minute: 0 }, enabled: false,
+    });
+    await page.evaluate(() => (window as any).loadAutoList(true));
+    const scope = page.locator(`#auto-list .todo-scope-chip[data-project-id="${projectId}"]`);
+    await expect(scope).toContainText('Project unavailable');
+    await scope.click();
+    const row = page.locator(`#auto-list .auto-row[data-task-id="${task.id}"]`);
+    const edit = async () => {
+      await row.hover();
+      await row.locator('.auto-row-more').click();
+      await page.locator('.auto-row-menu [data-action="edit"]').click();
+    };
+    const save = async () => {
+      await page.locator('#auto-submit-btn').click();
+      await expect(page.locator('#auto-task-dialog-overlay')).toBeHidden();
+    };
+    await edit();
+    const title = 'Review release readiness and update the project checklist';
+    await page.locator('#auto-title-input').fill(title);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator('.auto-task-dialog').screenshot({ path: testInfo.outputPath('missing-project-en.png') });
+    await save();
+    const listed = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list', { projectId });
+    expect(listed.tasks).toEqual([expect.objectContaining({ id: task.id, project_id: projectId, title, enabled: false })]);
+
+    await edit();
+    const trigger = page.locator('#auto-project-select .ai-select-trigger');
+    await expect(trigger).toContainText('Project unavailable');
+    await trigger.click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#auto-project-select-listbox')).toBeHidden();
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await page.setViewportSize({ width: 800, height: 600 });
+    await expect(page.locator('#auto-project-select')).toContainText('项目不可用');
+    await page.locator('.auto-task-dialog').screenshot({ path: testInfo.outputPath('missing-project-zh.png') });
+    await selectAiOption(page, '#auto-project-select', '全局');
+    await save();
+    const global = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list', { projectId: null });
+    expect(global.tasks.map(item => item.id)).toEqual([task.id]);
+    expect(global.tasks[0].project_id).toBeUndefined();
+  });
+
   test('switches automation projects and keeps the selected scope through project renames', async ({ orkas }, testInfo) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const project10 = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Automation 10' });
