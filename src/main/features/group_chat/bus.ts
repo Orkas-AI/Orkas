@@ -13620,9 +13620,9 @@ async function _runCliAgentTurn(opts: {
   }
 
   // Drop the stale binding before saving a transparently recovered session or
-  // returning a failed turn. Done unconditionally on rejection: the resume id
-  // we sent is gone and must never win a later persistence race.
-  if (resumeRejected) {
+  // returning a failed turn. An isolated retry does not own the current
+  // conversation binding and must leave it available to later messages.
+  if (resumeRejected && !isolatedRetry) {
     log.warn('cli session expired; clearing resume binding', { cli: runtime.cli });
     await cliSessions.clearForAgent(opts.uid, opts.cid, opts.agent.agent_id);
   }

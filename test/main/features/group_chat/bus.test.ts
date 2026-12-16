@@ -6119,29 +6119,46 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(cliRunMock.calls[2].prompt).toContain('第三轮');
   });
 
-  it('runs an older Codex retry in a fresh thread and keeps the current binding', async () => {
-    const paths = await import('../../../../src/main/paths');
-    const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
-    const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
-    spec.runtime = { kind: 'cli', cli: 'codex' };
-    fs.writeFileSync(agentFile, JSON.stringify(spec));
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const sessions = await import('../../../../src/main/features/local_agents/sessions');
-    const cid = 'cid-older-codex-retry';
-    cliRunMock.nextResult = { runId: 'newer-run', status: 'completed', output: 'Newer task done.', sessionId: 'newer-thread' };
-    const source = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Process the older report.' });
-    await waitForQuiescent(TEST_UID, cid);
-    const current = await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex');
-    expect(current?.sessionId).toBe('newer-thread');
+  it.each(['completed', 'interrupted', 'rejected'])(
+    'isolates an older Codex retry and keeps the current binding (%s)', async outcome => {
+      const paths = await import('../../../../src/main/paths');
+      const agentFile = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+      const spec = JSON.parse(fs.readFileSync(agentFile, 'utf8'));
+      spec.runtime = { kind: 'cli', cli: 'codex' };
+      fs.writeFileSync(agentFile, JSON.stringify(spec));
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const sessions = await import('../../../../src/main/features/local_agents/sessions');
+      const cid = 'cid-older-codex-retry';
+      cliRunMock.nextResult = { runId: 'newer-run', status: 'completed', output: 'Newer task done.', sessionId: 'newer-thread' };
+      const source = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Process the older report.' });
+      await waitForQuiescent(TEST_UID, cid);
+      const current = await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex');
+      expect(current?.sessionId).toBe('newer-thread');
 
-    cliRunMock.nextResult = { runId: 'retry-run', status: 'completed', output: 'Older report ready.', sessionId: 'isolated-thread' };
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Continue',
-      model_text: 'Retry the selected failure of the older report.', failedTurnRetryMode: 'recover', retrySourceMessageId: source.id });
-    await waitForQuiescent(TEST_UID, cid);
-    expect(cliRunMock.calls[1].resumeSessionId).toBeUndefined();
-    expect(cliRunMock.calls[1].prompt).toContain('Retry the selected failure of the older report.');
-    expect(await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex')).toEqual(current);
-  });
+      if (outcome === 'rejected') cliRunMock.nextEvents.push({ type: 'status', status: 'resume-rejected' });
+      cliRunMock.nextResult = {
+        runId: 'retry-run', sessionId: 'isolated-thread',
+        ...(outcome === 'completed' ? { status: 'completed', output: 'Older report ready.' } : {
+          status: 'failed', failureCategory: 'cli_failed_after_output', error: 'Isolated request failed',
+        }),
+      };
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Continue',
+        model_text: 'Retry the selected failure of the older report.', failedTurnRetryMode: 'recover', retrySourceMessageId: source.id });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls[1].resumeSessionId).toBeUndefined();
+      expect(cliRunMock.calls[1].prompt).toContain('Retry the selected failure of the older report.');
+      if (outcome !== 'completed') {
+        const group = await import('../../../../src/main/features/group_chat');
+        const failure = (await group.readMessages(TEST_UID, cid)).find(row => row.from === AGENT_ID && row.failure_kind);
+        expect(failure?.failure_code).toBe('cli_failed_after_output');
+      }
+      expect(await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex')).toEqual(current);
+
+      cliRunMock.nextResult = { runId: 'follow-up', status: 'completed', output: 'Continuing recent work.', sessionId: 'newer-thread' };
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Continue the current conversation.' });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls[2].resumeSessionId).toBe('newer-thread');
+    });
 
   it('does not mark a fresh user-message slash session as durably bootstrapped', async () => {
     const paths = await import('../../../../src/main/paths');
