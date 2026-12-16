@@ -321,12 +321,14 @@ describe('chats › message history tombstones', () => {
       tmpDir, TEST_UID, 'cloud', 'chats', `${conv.conversation_id}.jsonl`);
     const deckPath = path.join(tmpDir, 'workspace', 'analysis.pptx');
     const recoveredDeckPath = path.join(tmpDir, 'workspace', 'recovered.pptx');
+    const copyPath = path.join(tmpDir, 'workspace', 'recovered (1).pptx');
     const supportingPath = path.join(tmpDir, 'workspace', 'supporting.md');
     const outsidePath = path.join(tmpDir, 'outside', 'private.pdf');
     fs.mkdirSync(path.dirname(deckPath), { recursive: true });
     fs.mkdirSync(path.dirname(outsidePath), { recursive: true });
     fs.writeFileSync(deckPath, 'deck');
     fs.writeFileSync(recoveredDeckPath, 'recovered deck');
+    fs.writeFileSync(copyPath, 'recovered copy');
     fs.writeFileSync(supportingPath, 'supporting notes');
     fs.writeFileSync(outsidePath, 'private');
     const groupState = await import('../../../src/main/features/group_chat/state');
@@ -340,6 +342,7 @@ describe('chats › message history tombstones', () => {
     const recoveredDirective = `:codex-file-citation{path="${recoveredDeckPath}" purpose="output"}`;
     const outsideDirective = `:codex-file-citation{path="${outsidePath}" purpose="output"}`;
     const recoveredLink = `[recovered.pptx](${recoveredDeckPath})`;
+    const copyLink = `[recovered (1).pptx](<${copyPath}>)`;
     const rows = [
       {
         id: 'm1', ts: '2026-07-10T10:00:00Z', from: 'codex-agent', to: ['user'],
@@ -364,6 +367,11 @@ describe('chats › message history tombstones', () => {
         id: 'm5', ts: '2026-07-10T10:04:00Z', from: 'codex-agent', to: ['user'],
         text: `${recoveredLink}${recoveredDirective}`,
       },
+      {
+        id: 'm6', ts: '2026-07-10T10:05:00Z', from: 'codex-agent', to: ['user'],
+        text: `${copyLink}:codex-file-citation{path="${copyPath}" purpose="output"}`,
+        produced: [supportingPath],
+      },
     ];
     fs.writeFileSync(historyFile, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 
@@ -378,6 +386,8 @@ describe('chats › message history tombstones', () => {
     expect(page.history[3].produced).toEqual([recoveredDeckPath]);
     expect(page.history[4].text).toBe(recoveredLink);
     expect(page.history[4].produced).toEqual([recoveredDeckPath]);
+    expect(page.history[5].text).toBe(copyLink);
+    expect(page.history[5].produced).toEqual([copyPath]);
 
     const indexed = await chats.getMessagesPageAtIndex(
       TEST_UID,
@@ -393,6 +403,7 @@ describe('chats › message history tombstones', () => {
     expect(persisted[0].text).toContain(backedDirective);
     expect(persisted[3].text).toContain(recoveredDirective);
     expect(persisted[3].produced).toBeUndefined();
+    expect(persisted[5]).toEqual(rows[5]);
   });
 
   it('shares a single history scan across a burst of callers and reads new output after a rewrite', async () => {

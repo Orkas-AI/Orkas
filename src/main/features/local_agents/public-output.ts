@@ -67,6 +67,28 @@ function codexCitationPathIdentity(rawPath: string): string {
   return value.replace(/\\/g, '/');
 }
 
+// Walk back from the link terminator so parentheses in a filename belong
+// to the destination, and earlier links on the same line stay untouched.
+function trailingLinkDestination(text: string): string | null {
+  if (!text.endsWith(')')) return null;
+  if (text.endsWith('>)')) {
+    const opening = text.lastIndexOf('<', text.length - 3);
+    if (opening > 0 && text[opening - 1] === '(' && /\[[^\]\n]+\]$/u.test(text.slice(0, opening - 1))) {
+      return text.slice(opening, -1);
+    }
+  }
+  let depth = 1;
+  for (let i = text.length - 2; i >= 0; i--) {
+    if (text[i] === ')') depth++;
+    if (text[i] !== '(') continue;
+    depth--;
+    if (depth > 0) continue;
+    if (!/\[[^\]\n]+\]$/u.test(text.slice(0, i))) return null;
+    return text.slice(i + 1, -1);
+  }
+  return null;
+}
+
 /**
  * Besides the current standalone wire shape, some older Codex builds emitted
  * the directive immediately after a Markdown link to the same file. Keep that
@@ -81,11 +103,10 @@ function parseCodexFileCitationPresentationLine(line: string): ParsedCodexFileCi
   if (markerIndex <= 0) return null;
   const citation = parseCodexFileCitationLine(line.slice(markerIndex));
   if (!citation) return null;
-  const leading = line.slice(0, markerIndex);
-  const link = /\[[^\]\n]+\]\(([^)\n]+)\)\s*$/u.exec(leading);
-  if (!link) return null;
-  if (codexCitationPathIdentity(link[1]) !== codexCitationPathIdentity(citation.path)) return null;
-  return { citation, replacement: leading.trimEnd() };
+  const leading = line.slice(0, markerIndex).trimEnd();
+  const destination = trailingLinkDestination(leading);
+  if (!destination || codexCitationPathIdentity(destination) !== codexCitationPathIdentity(citation.path)) return null;
+  return { citation, replacement: leading };
 }
 
 function markdownFenceToken(line: string): string {
