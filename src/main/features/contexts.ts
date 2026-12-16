@@ -491,8 +491,8 @@ function writeContextSourceAtomic(target: string, data: string | Uint8Array): vo
     fs.accessSync(resolved, fs.constants.W_OK);
     mode = fs.statSync(resolved).mode & 0o777;
   }
-  if (typeof data === 'string') writeTextAtomicSync(resolved, data, 'utf8', { mode });
-  else writeBytesAtomicSync(resolved, data, { mode });
+  if (typeof data === 'string') writeTextAtomicSync(resolved, data, 'utf8', { replacementMode: mode });
+  else writeBytesAtomicSync(resolved, data, { replacementMode: mode });
 }
 
 export function writeContextFile(relpath: string, content: string): Result<{ path: string }> {
