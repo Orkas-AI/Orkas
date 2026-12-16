@@ -214,6 +214,18 @@ function renameWithRetrySyncUsing(
   }
 }
 
+// A creation mode alone loses existing permission bits to the process umask.
+// Restore them only for replacements, on the descriptor we exclusively created.
+function stageReplacement(tmp: string, data: string | Uint8Array, encoding: BufferEncoding, mode: number): void {
+  const fd = fs.openSync(tmp, 'wx', mode);
+  try {
+    fs.writeFileSync(fd, data, { encoding });
+    if (process.platform !== 'win32') fs.fchmodSync(fd, mode & 0o777);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Guarded small-text publication. Check and rename share one main-process
  * critical section, including Windows retries; no event-loop yield between them. */
 export function writeTextAtomicGuardedSync(
@@ -222,7 +234,8 @@ export function writeTextAtomicGuardedSync(
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = atomicTmpPath(filePath);
   try {
-    fs.writeFileSync(tmp, text, mode === undefined ? 'utf8' : { encoding: 'utf8', mode });
+    if (mode === undefined) fs.writeFileSync(tmp, text, 'utf8');
+    else stageReplacement(tmp, text, 'utf8', mode);
     return renameWithRetrySyncUsing(tmp, filePath, fs.renameSync, () => shouldCommit(tmp));
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -263,7 +276,7 @@ export async function replaceTextAtomic(filePath: string, text: string, expected
   if (utf8Bom && Buffer.byteLength(storedText, 'utf8') > maxBytes) throw new Error(TEXT_EDIT_TOO_LARGE);
   const tmp = atomicTmpPath(filePath);
   try {
-    fs.writeFileSync(tmp, storedText, { encoding: 'utf8', mode });
+    stageReplacement(tmp, storedText, 'utf8', mode);
     const staged = fs.statSync(tmp);
     const committed = await renameWithRetry(tmp, filePath, () =>
       matchesTextEditRevision(filePath, expectedRevision, maxBytes, { utf8Bom }));
@@ -359,13 +372,13 @@ export function writeTextAtomicSync(
   filePath: string,
   text: string,
   encoding: BufferEncoding = 'utf8',
-  opts?: { mode?: number },
+  opts?: { mode?: number; replacementMode?: number },
 ): void {
   writeFileAtomicSync(filePath, text, encoding, opts);
 }
 
 /** Publish binary bytes with the same bounded rename and cleanup as text. */
-export function writeBytesAtomicSync(filePath: string, bytes: Uint8Array, opts?: { mode?: number }): void {
+export function writeBytesAtomicSync(filePath: string, bytes: Uint8Array, opts?: { mode?: number; replacementMode?: number }): void {
   writeFileAtomicSync(filePath, bytes, 'utf8', opts);
 }
 
@@ -373,7 +386,7 @@ function writeFileAtomicSync(
   filePath: string,
   data: string | Uint8Array,
   encoding: BufferEncoding,
-  opts?: { mode?: number },
+  opts?: { mode?: number; replacementMode?: number },
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = atomicTmpPath(filePath);
@@ -381,7 +394,8 @@ function writeFileAtomicSync(
   // by secret-bearing writers (connectors.json, auth profiles) that need 0600.
   try {
     // A failed (e.g. disk-full) write must not leave a partial sibling behind.
-    fs.writeFileSync(tmp, data, { encoding, ...(opts && opts.mode !== undefined ? { mode: opts.mode } : {}) });
+    if (opts?.replacementMode !== undefined) stageReplacement(tmp, data, encoding, opts.replacementMode);
+    else fs.writeFileSync(tmp, data, { encoding, ...(opts && opts.mode !== undefined ? { mode: opts.mode } : {}) });
     renameWithRetrySync(tmp, filePath);
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch {}
