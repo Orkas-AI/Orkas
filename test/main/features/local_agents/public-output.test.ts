@@ -151,6 +151,41 @@ describe('local_agents/public-output', () => {
       expect(sanitizePersistedCodexFileCitations(mismatched, [deckPath])).toBe(mismatched);
     });
 
+    it.each([
+      ['报告 (1).pdf', '<报告 (1).pdf>'],
+      ['报告 (1).pdf', '报告%20(1).pdf'],
+      ['archive(2026)/report(v2(1)).pdf', 'archive(2026)/report(v2(1)).pdf'],
+      ['report(draft.pdf', '<report(draft.pdf>'],
+    ])('selects only the legacy output %s linked as %s', (name, destination) => {
+      const report = path.join(workingDir, name);
+      const producedPaths = [path.join(workingDir, 'notes.md'), report];
+      const link = `[Notes](notes.md) · [Report](${destination})`;
+      const directive = `:codex-file-citation{path="${name}" purpose="output"}`;
+      const text = link + directive;
+
+      expect(normalizeLocalAgentPublicOutput({ cli: 'codex', text, workingDir, producedPaths }))
+        .toEqual({ text: link, publishedPaths: [report] });
+      const filter = new CodexFileCitationStreamFilter();
+      const split = link.lastIndexOf(')');
+      expect(filter.push(text.slice(0, split)) + filter.push(text.slice(split)) + filter.flush()).toBe(link);
+      expect(persistedCodexOutputCitationPaths(text, workingDir)).toEqual([report]);
+      expect(sanitizePersistedCodexFileCitations(text, producedPaths, workingDir)).toBe(link);
+      expect(sanitizePersistedCodexFileCitations(text, [], workingDir)).toBe(text);
+    });
+
+    it.each([
+      ['[Report](report(1).pdf)', 'report(2).pdf'],
+      ['[Report](report(1).pdf) (draft)', 'report(1).pdf'],
+      ['[Report](report(1.pdf)', 'report(1.pdf'],
+      ['[Report](report)1.pdf)', 'report)1.pdf'],
+    ])('preserves unmatched or malformed legacy link %s', (link, name) => {
+      const text = `${link}:codex-file-citation{path="${name}" purpose="output"}`;
+      const producedPaths = [path.join(workingDir, name)];
+      expect(normalizeLocalAgentPublicOutput({ cli: 'codex', text, workingDir, producedPaths }))
+        .toEqual({ text, publishedPaths: [] });
+      expect(persistedCodexOutputCitationPaths(text, workingDir)).toEqual([]);
+    });
+
     it('never streams a split directive and keeps fenced examples visible', () => {
       const filter = new CodexFileCitationStreamFilter();
       const chunks = [
