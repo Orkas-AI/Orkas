@@ -1744,6 +1744,68 @@ describe('run conversation', () => {
 });
 
 describe('scheduler dispatch', () => {
+  it('keeps an already enabled one-time task eligible when a repeated enable arrives after its date', async () => {
+    vi.useFakeTimers();
+    activateUser(TEST_UID);
+    const id = 'at_88889999';
+    const at = new Date(2026, 4, 22, 9);
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const schedule = { type: 'one_time' as const, at: at.toISOString() };
+    const created = await createTask(TEST_UID, { id, content: 'Review inventory', schedule });
+    expect(created).toMatchObject({ ok: true });
+    vi.setSystemTime(at.getTime() + 1);
+    expect(await setTaskEnabled(TEST_UID, id, true)).toEqual(created);
+    expect(armedDueAtForTest(id)).toBe(at.getTime());
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+  });
+
+  it.each(['menu', 'editor'])('skips a one-time occurrence missed while disabled via the %s, then runs a new date', async entry => {
+    vi.useFakeTimers();
+    activateUser(TEST_UID);
+    const id = 'at_88889999';
+    const at = new Date(2026, 4, 22, 9);
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const schedule = { type: 'one_time' as const, at: at.toISOString() };
+    expect(await createTask(TEST_UID, { id, content: 'Review inventory', schedule })).toMatchObject({ ok: true });
+    await setTaskEnabled(TEST_UID, id, false);
+    vi.setSystemTime(at.getTime() + 1);
+    const enabled = entry === 'menu' ? await setTaskEnabled(TEST_UID, id, true)
+      : await updateTask(TEST_UID, id, { enabled: true, schedule });
+    expect(enabled).toMatchObject({ ok: true, task: { enabled: true, schedule } });
+    expect(armedDueAtForTest(id)).toBeNull();
+    await _onTimerFireForTest(TEST_UID, id); // A callback queued before the pause.
+    await rescheduleAllAfterSyncForTest(TEST_UID);
+    suspendSchedulerForTest();
+    await resumeSchedulerForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBeNull();
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect(await getTask(TEST_UID, id)).not.toHaveProperty('last_run_at');
+
+    const future = new Date(2026, 4, 23, 10);
+    await updateTask(TEST_UID, id, { schedule: { type: 'one_time', at: future.toISOString() } });
+    expect(armedDueAtForTest(id)).toBe(future.getTime());
+    vi.setSystemTime(future);
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    expect(await getTask(TEST_UID, id)).toMatchObject({ enabled: false, last_run_at: future.toISOString() });
+  });
+
+  it.each(['menu', 'editor'])('honors a one-time schedule enabled at its exact instant via the %s', async entry => {
+    vi.useFakeTimers();
+    const id = 'at_88889999';
+    const at = new Date(2026, 4, 22, 9);
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const schedule = { type: 'one_time' as const, at: at.toISOString() };
+    await createTask(TEST_UID, { id, content: 'Review inventory', schedule, enabled: false });
+    vi.setSystemTime(at);
+    if (entry === 'menu') await setTaskEnabled(TEST_UID, id, true);
+    else await updateTask(TEST_UID, id, { enabled: true });
+    expect(armedDueAtForTest(id)).toBe(at.getTime());
+    await _onTimerFireForTest(TEST_UID, id);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { entry: 'menu', schedule: { type: 'daily', hour: 9, minute: 0 }, next: new Date(2026, 4, 23, 9) },
     { entry: 'editor', schedule: { type: 'daily', hour: 9, minute: 0 }, next: new Date(2026, 4, 23, 9) },
@@ -1804,10 +1866,13 @@ describe('scheduler dispatch', () => {
     expect(autoRuntime.send).toHaveBeenCalledOnce();
   });
 
-  it('drops an old armed boundary when sync delivers a newer disable and re-enable cycle', async () => {
+  it.each([
+    { schedule: { type: 'daily', hour: 9, minute: 0 }, next: new Date(2026, 4, 23, 9).getTime() },
+    { schedule: { type: 'one_time', at: new Date(2026, 4, 22, 9).toISOString() }, next: null },
+  ] as const)('drops an old $schedule.type boundary when sync delivers a newer disable and re-enable cycle', async ({ schedule, next }) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 4, 22, 8));
-    const created = await createTask(TEST_UID, { content: 'Review the inventory', schedule: { type: 'daily', hour: 9, minute: 0 } });
+    const created = await createTask(TEST_UID, { content: 'Review the inventory', schedule });
     if (!created.ok) throw new Error('Failed to create the automation fixture');
     const id = created.task.id;
     expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 22, 9).getTime());
@@ -1817,7 +1882,7 @@ describe('scheduler dispatch', () => {
     fs.writeFileSync(autoTaskConfigFile(TEST_UID, id), JSON.stringify({ ...created.task,
       updated_at: resumed.toISOString(), enabled_change: { enabled: true, at: resumed.toISOString() } }));
     await rescheduleAllAfterSyncForTest(TEST_UID);
-    expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 23, 9).getTime());
+    expect(armedDueAtForTest(id)).toBe(next);
     await _onTimerFireForTest(TEST_UID, id);
     expect(autoRuntime.send).not.toHaveBeenCalled();
     expect((await getTask(TEST_UID, id))?.last_run_at).toBeUndefined();

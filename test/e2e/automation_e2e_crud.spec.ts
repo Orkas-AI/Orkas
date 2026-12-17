@@ -1213,6 +1213,31 @@ test.describe('automation', () => {
     expect(persistedGlobal.tasks[0].project_id).toBeUndefined();
   });
 
+  test('enables a paused one-time automation silently without replaying the past date after restart', async ({ modelOrkas }) => {
+    const page = modelOrkas.page!;
+    const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Review the report', enabled: false,
+      schedule: { type: 'one_time', at: new Date(Date.now() - 3600_000).toISOString() },
+    });
+    const state = async () => (await modelOrkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list'))
+      .tasks.find(item => item.id === task.id);
+    await openAutomation(page);
+    const row = page.locator(`.auto-row[data-task-id="${task.id}"]`);
+    await expect(row).toHaveClass(/\bis-disabled\b/);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="toggle-enabled"]').click();
+    await expect(row).not.toHaveClass(/\bis-disabled\b/);
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect.poll(async () => (await state())?.enabled).toBe(true);
+    const relaunched = await modelOrkas.relaunch();
+    await openAutomation(relaunched);
+    const saved = await state();
+    expect(saved).toMatchObject({ enabled: true, schedule: task.schedule });
+    expect(saved?.last_run_at).toBeUndefined();
+    expect(modelOrkas.modelRequests).toHaveLength(0);
+  });
+
   test('enables a paused hourly automation without running the missed intervals', async ({ modelOrkas }) => {
     const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
       content: 'Review inventory on the next interval', enabled: false,
