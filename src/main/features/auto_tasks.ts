@@ -901,14 +901,13 @@ export async function updateTask(
       ? cur.definition_updated_at ?? cur.updated_at : updatedAt;
     await _writeOne(uid, next);
     log.info(`task updated uid=${maskId(uid)} id=${taskId}`);
-    // A changed schedule starts at its next valid boundary. Preserve an
-    // immediate occurrence only when the unchanged schedule already had that
-    // boundary armed; all other edits reuse the restore/sync no-backfill rule.
+    // Match the menu when re-enabling a one-time task through the editor.
+    const resumedOnce = !cur.enabled && next.enabled && next.schedule.type === 'one_time';
     const preserveArmedDueBoundary = !scheduleChanged
       && !endConditionChanged
       && priorDueAtMs !== undefined
       && priorDueAtMs <= updatedAtDate.getTime();
-    const scheduleBaseline = preserveArmedDueBoundary
+    const scheduleBaseline = resumedOnce || preserveArmedDueBoundary
       ? undefined
       : (scheduleChanged && next.schedule.type === 'hourly'
           ? updatedAtDate
@@ -946,8 +945,8 @@ export async function setTaskEnabled(
     const cur = await _readOne(uid, taskId);
     if (expectedProjectId !== undefined && (cur?.project_id ?? null) !== expectedProjectId) return { ok: false as const, error: 'not_found' as const };
     if (!cur) return { ok: false as const, error: 'not_found' as const };
-    // Reaffirming an active recurring schedule must not move its boundary.
-    if (enabled && cur.enabled && cur.schedule.type !== 'one_time') return { ok: true as const, task: cur };
+    // Reaffirming an active schedule must not move its boundary.
+    if (enabled && cur.enabled) return { ok: true as const, task: cur };
     const updatedAt = nextRecordRevision(cur.updated_at, cur.definition_updated_at, automationEnableChoice(cur).at);
     const next: AutoTask = {
       ...cur, enabled: !!enabled, updated_at: updatedAt, enabled_change: { at: updatedAt, enabled: !!enabled },
@@ -2275,10 +2274,15 @@ function _scheduleBaseline(task: AutoTask): Date | null {
     if (!Number.isNaN(d.getTime())) lastRun = d;
   }
   const schedule = task.schedule;
-  if (schedule.type === 'one_time') return lastRun;
+  const resumedAt = task.enabled_change?.enabled === true ? recordRevision(task.enabled_change.at) : 0;
+  if (schedule.type === 'one_time') {
+    // Creation also records the initial switch value. Only a later enable
+    // skips an earlier occurrence, without fabricating run history.
+    return resumedAt > recordRevision(task.created_at) && resumedAt > Date.parse(schedule.at)
+      ? new Date(resumedAt) : lastRun;
+  }
   const hourly = schedule.type === 'hourly';
   const baseline = hourly ? _hourlyBaseline(task, lastRun) : lastRun ?? _validTaskCreatedAt(task);
-  const resumedAt = task.enabled_change?.enabled === true ? recordRevision(task.enabled_change.at) : 0;
   const interval = hourly ? schedule.interval_hours * HOUR_MS : 0;
   // Skip occurrences covered by the persisted enable choice. For hourly
   // schedules, keep an upcoming interval or begin a fresh one after a miss.
@@ -2401,7 +2405,7 @@ function _scheduleStateKey(task: AutoTask): string {
     schedule,
     task.schedule_anchor_at || '',
     task.last_run_at || '',
-    task.schedule.type === 'one_time' ? '' : _scheduleBaseline(task)?.getTime() ?? '',
+    _scheduleBaseline(task)?.getTime() ?? '',
     endCondition,
     String(_scheduledRunCount(task)),
   ].join('\u0000');

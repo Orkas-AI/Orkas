@@ -44,6 +44,24 @@ const run = async (tool: ReturnType<typeof createTool>, args: Record<string, unk
 };
 
 describe('auto_tasks shared tool', () => {
+  it('enables an expired one-time automation without replaying it and accepts a future time', async () => {
+    const tool = createTool({ userId: uid, projectId: pid });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-05-22T08:00:00Z'));
+      const schedule = { type: 'one_time', at: '2026-05-22T09:00:00Z' };
+      const { taskId } = await run(tool, { action: 'create', ...draft, schedule });
+      vi.setSystemTime(new Date('2026-05-23T10:00:00Z'));
+      expect(await run(tool, { action: 'enable', task_id: taskId })).toMatchObject({
+        ok: true, kind: 'enabled', task: { enabled: true },
+      });
+      expect(tasks.armedDueAtForTest(taskId)).toBeNull();
+      const at = '2026-05-24T11:00:00Z';
+      expect(await run(tool, { action: 'update', task_id: taskId, schedule: { ...schedule, at } })).toMatchObject({ ok: true });
+      expect(tasks.armedDueAtForTest(taskId)).toBe(Date.parse(at));
+    } finally { vi.useRealTimers(); }
+  });
+
   it('refuses titles that would be shortened before creating or updating the automation', async () => {
     const tool = createTool({ userId: uid, projectId: null });
     expect((tool.inputSchema.properties as any).title.description).toMatch(/60 display units/);
