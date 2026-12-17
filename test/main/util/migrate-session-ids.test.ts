@@ -50,6 +50,31 @@ afterEach(() => {
 });
 
 describe('migrate-session-ids', () => {
+  it('preserves kind words in current session tails in files and stored references', async () => {
+    const skill = 'skill-first-skill';
+    const worker = 'gworker-new-agent-task';
+    const file = path.join(cloudSessionsDir(TEST_UID), skill + '.jsonl');
+    const local = path.join(localSessionsDir(TEST_UID), worker + '.jsonl');
+    const meta = skillChatMetaFile(TEST_UID, 'first-skill');
+    const index = chatsIndexFile(TEST_UID);
+    touch(file, 'existing');
+    touch(local, 'worker');
+    touch(meta, JSON.stringify({ session_id: skill }));
+    touch(index, JSON.stringify([{ session_id: 'gconv-old-agent-job' }, { session_id: 'orkas-skill-bot-agent' }]));
+
+    const { migrateLegacySessionIds } = await import('../../../src/main/util/migrate-session-ids');
+    const stats = migrateLegacySessionIds(TEST_UID);
+
+    expect(stats.renamed).toBe(0);
+    expect(stats.fieldsRewritten).toBe(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('existing');
+    expect(fs.readFileSync(local, 'utf8')).toBe('worker');
+    expect(JSON.parse(fs.readFileSync(meta, 'utf8')).session_id).toBe(skill);
+    expect(JSON.parse(fs.readFileSync(index, 'utf8'))).toEqual([
+      { session_id: 'gconv-old-agent-job' }, { session_id: 'skill-bot-agent' },
+    ]);
+  });
+
   it('strips brand prefix (aiteam- / orkas-) AND uid prefix to land at `<kind>-<tail>.jsonl`', async () => {
     const dir = cloudSessionsDir(TEST_UID);
     touch(path.join(dir, 'aiteam-99999999-agent-a1.jsonl'), 'old1');
