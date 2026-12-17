@@ -1,9 +1,13 @@
 /**
  * PDF → text chunks. Pure function, reusable anywhere in main/.
  *
- * Uses pdfjs-dist's legacy ESM build (no worker thread, runs fine in main proc).
+ * Uses pdfjs-dist's legacy ESM build. In Node pdfjs parses on the calling thread, so
+ * `pdfBufferToPages` hands the parse to the document extraction threads
+ * (`office-extract.ts`); a large or crafted PDF then cannot stall the main process.
  * Dynamic import because pdfjs-dist is ESM-only and main runs under tsx/cjs.
  */
+
+import { extractPdfPages } from './office-extract';
 
 export interface PdfExtractOpts {
   /** Per-chunk char budget. Default 8000 — a LLM-consumption unit sized to
@@ -57,13 +61,22 @@ export async function pdfBufferToChunks(buf: Buffer, opts: PdfExtractOpts = {}):
  * Extract per-page plain text from a PDF buffer. Returns one entry per page
  * (may be empty for blank/image-only pages). Used by file_indexer when it
  * needs to build a pageMap for range reads — KB and the legacy chunker both
- * still go through `pdfBufferToChunks` above.
+ * still go through `pdfBufferToChunks` above. Parses in an extraction thread.
  */
 export async function pdfBufferToPages(buf: Buffer): Promise<string[]> {
+  assertPdfBuffer(buf);
+  return extractPdfPages(buf);
+}
+
+function assertPdfBuffer(buf: Buffer): void {
   if (!buf || !(buf instanceof Buffer) || buf.length === 0) {
     throw new Error('pdfBufferToPages: empty or invalid buffer');
   }
+}
 
+/** The parse itself, on the calling thread. Only the extraction thread calls this. */
+export async function pdfBufferToPagesInProcess(buf: Buffer): Promise<string[]> {
+  assertPdfBuffer(buf);
   const pdfjs: any = await loadPdfjs();
   const data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   const loadingTask = pdfjs.getDocument({
