@@ -22,7 +22,6 @@ import type { PredecessorHistoryRecord } from '../chat-history-records';
 import * as fs from 'node:fs';
 import { isIP } from 'node:net';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { t } from '../../i18n.js';
 import { CLI_TASK_HELP_ARGS, adaptCliRuntimeOverrides, unsupportedCliOverride } from './compatibility.js';
@@ -80,6 +79,7 @@ import {
   mediaExtensionHint,
   stableRemoteMediaName,
   inspectLocalAgentMedia,
+  resolveLocalMediaPath,
   decodeLocalAgentMediaData,
   isPublicRemoteMediaIp,
   downloadLocalAgentMedia,
@@ -1576,15 +1576,13 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     if (uri.toLowerCase().startsWith('data:')) {
       return decodeLocalAgentMediaData(uri, item.mediaType);
     }
-    let candidate: string;
+    let candidate: string | undefined;
     try {
-      if (uri.toLowerCase().startsWith('file:')) candidate = fileURLToPath(uri);
-      else if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(uri)) return { ok: false, reason: 'unsupported_format' };
-      else candidate = path.isAbsolute(uri) ? uri : path.resolve(opts.cwd, uri);
+      candidate = resolveLocalMediaPath(uri, opts.cwd);
     } catch {
       return { ok: false, reason: 'malformed' };
     }
-    if (!isPathAllowed(candidate, [opts.cwd])) return { ok: false, reason: 'unsupported_format' };
+    if (!candidate || !isPathAllowed(candidate, [opts.cwd])) return { ok: false, reason: 'unsupported_format' };
     try {
       const stat = fs.statSync(candidate);
       if (!stat.isFile()) return { ok: false, reason: 'not_media' };

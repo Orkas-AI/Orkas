@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as net from 'node:net';
+import { pathToFileURL } from 'node:url';
 import type { BackendRunOptions, LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
 // Mocks must be declared at top-level for vi to hoist them. The
@@ -2796,6 +2797,43 @@ describe('local_agents/runner', () => {
     const attachments = await import('../../../../src/main/features/chat_attachments');
     expect(attachments.listAttachments(TEST_UID, cid)).toEqual([]);
     expect(attachments.listPendingAttachments(TEST_UID, cid)).toEqual([]);
+  });
+
+  it('distinguishes Windows drive-rooted media from unsupported URI schemes', async () => {
+    const { resolveLocalMediaPath } = await import('../../../../src/main/features/local_agents/media');
+    const cwd = 'C:\\work';
+    for (const file of ['C:\\work\\result.png', 'c:/work/result.png']) {
+      expect(resolveLocalMediaPath(file, cwd, path.win32)).toBe(file);
+      expect(resolveLocalMediaPath(file, '/work', path.posix)).toBeUndefined();
+    }
+    for (const uri of ['C:relative.png', 'custom:result.png', 'javascript:alert(1)']) {
+      expect(resolveLocalMediaPath(uri, cwd, path.win32)).toBeUndefined();
+    }
+  });
+
+  it('delivers one workspace image across ACP path forms and rejects an existing outside file', async () => {
+    const cwd = path.join(tmpDir, 'work');
+    fs.mkdirSync(cwd);
+    const file = path.join(cwd, 'image 1.png');
+    const outside = path.join(tmpDir, 'outside.png');
+    for (const target of [file, outside]) fs.writeFileSync(target, Buffer.from(PNG_1X1_BASE64, 'base64'));
+    mockDetect.mockResolvedValue({ type: 'hermes', available: true, path: '/fake/hermes', version: '2026.4.11' });
+    mockHermesBackendImpl = async ({ onEvent }) => {
+      const paths = [file, file.replaceAll('\\', '/'), path.basename(file), pathToFileURL(file).href, outside];
+      onEvent({ type: 'media-output', source: 'acp', callId: 'image', items: paths.map(uri => ({ uri })) });
+      onEvent({ type: 'done', status: 'completed', output: 'done' });
+    };
+    const events: LocalEvent[] = [];
+    await (await loadRunner()).run({
+      uid: TEST_UID, cid: 'c-acp-image', agentId: 'a', cli: 'hermes', prompt: 'image', cwd,
+      signal: new AbortController().signal, onEvent: e => events.push(e),
+    });
+    expect(events.find(e => e.type === 'media-output')).toMatchObject({ materializedCount: 1, rejectedCount: 1 });
+    const files = events.filter(e => e.type === 'file-change').flatMap(e => e.paths as string[]);
+    expect(files).toHaveLength(1);
+    expect(files[0]).not.toBe(file);
+    expect(fs.readFileSync(files[0], 'base64')).toBe(PNG_1X1_BASE64);
+    expect(remoteMediaDownloadMock.download).not.toHaveBeenCalled();
   });
 
   it('materializes CLI media privately, keeps safe remote images, and rejects paths outside cwd', async () => {
