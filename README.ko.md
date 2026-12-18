@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **프로젝트** — 프로젝트 안의 모든 대화가 목표와 규칙, 메모리, 파일에서 출발하므로 매번 상황을 새로 설명할 필요가 없습니다.
 - **할 일과 자동 진행** — 모든 프로젝트에는 사람과 에이전트를 위한 할 일 목록이 있습니다. 자동 진행을 켜면 팀이 다음 항목을 스스로 맡아 처리하고, 완성된 결과물을 검토할 수 있게 다시 가져옵니다.
 - **예약 자동화** — 어떤 작업이든 매시간, 매일, 매주 또는 매월 실행할 수 있습니다. Orkas는 내 컴퓨터에서 실행됩니다. v1.9부터는 컴퓨터가 절전 상태에서 깨어나거나 Orkas가 시작될 때, 각 자동화가 12시간 이내에 놓친 가장 최근 실행을 한 번 보충 실행합니다.
-- **커넥터** — Gmail, Google Calendar, Sheets 및 Drive, Notion, Slack, Shopify, Stripe 등 다양한 서비스를 연결할 수 있습니다. 기본적으로 Orkas는 무언가를 보내거나 게시하거나 삭제하기 전에 확인을 요청합니다.
+- **커넥터** — Gmail, Google Calendar, Sheets 및 Drive, Google Search Console, Notion, Slack, Shopify, Stripe 등 다양한 서비스를 연결할 수 있습니다. 기본적으로 Orkas는 무언가를 보내거나 게시하거나 삭제하기 전에 확인을 요청합니다.
 - **앱** — 필요한 도구를 설명하면 Orkas가 데스크톱 앱 안에서 실행되는 로컬 앱으로 만들어 줍니다. 패키지 버전에서는 유료 플랜을 사용하면 공개 링크가 있는 웹 앱으로 게시할 수도 있습니다.
 - **공유 프로젝트와 작업** *(패키지 버전)* — 팀원이나 가상 비서(VA)를 초대하고, 각 할 일을 사람이나 에이전트에게 맡길 수 있습니다. 작업에 팀원을 추가하면 모두가 각자의 에이전트와 함께 같은 스레드에서 일할 수 있습니다.
 
@@ -133,6 +133,8 @@ Orkas는 이미 설치해 둔 CLI 에이전트를 자체 전문 에이전트와 
 - **마케팅 콘텐츠** — 브랜드 톤에 맞춘 출시 영상, 제품 페이지, 게시물, 뉴스레터. [콘텐츠 작성](https://orkas.ai/use/content-writing/?source=gh-orkas) · [동영상](https://orkas.ai/use/make-videos/?source=gh-orkas)
 - **스토어 운영** — 주간 매출 브리핑, 리뷰 답변, 상품 등록, 경쟁사 점검. [이커머스](https://orkas.ai/use/ecommerce/?source=gh-orkas)
 - **리서치와 보고서** — 출처가 달린 보고서와 프레젠테이션 자료를 필요할 때마다 또는 매주. [리서치](https://orkas.ai/use/researchers/?source=gh-orkas) · [데이터 분석](https://orkas.ai/use/data-analysis/?source=gh-orkas)
+- **AI로 Google Search Console 데이터 분석** — Orkas에서 [Google Search Console을 읽기 전용으로 연결](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#orkas)하면 MCP 서버를 따로 설정할 필요가 없습니다. 지휘 에이전트에게 검색 유입 추이 분석을, SeoGeoAgent에게는 먼저 개선할 페이지 선정을 맡겨 보세요. Claude Code를 사용한다면 사이트 소스 코드 검토와 수정도 요청할 수 있습니다. [분석 예시](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#audit)
+  > 지난 28일 동안 노출 수는 많았지만 클릭이 한 번도 없었던 페이지는 어디야? 어떤 페이지부터 개선하면 좋을지 이유도 알려 줘.
 - **문서와 대화하기** — 내 파일을 근거로 한 답변과 원문 구절로 이어지는 인용. [문서와 대화하기](https://orkas.ai/use/chat-with-documents/?source=gh-orkas)
 - **클라이언트 업무** — 회의 브리핑 자료, 월간 클라이언트 보고서, 업데이트 프레젠테이션 자료를 내 템플릿으로. [월간 클라이언트 보고서 템플릿](https://orkas.ai/blog/monthly-client-report-template/?source=gh-orkas)
 - **제품 출시** — 랜딩 페이지, 테스트를 포함한 버그 수정, 변경 로그, 출시 게시물. [개발자](https://orkas.ai/use/developers/?source=gh-orkas)

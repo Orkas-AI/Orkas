@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **專案** —— 目標與規則、記憶、檔案隨專案共享，每個新對話都能接著做，不必從頭交代背景。
 - **待辦事項與 Auto-advance** —— 專案中的待辦事項可交給人或智能體；開啟自動推進後，團隊會自行接手下一項工作，並將完成的成果交回給你稽核。
 - **定時自動化** —— 按小時、每天、每週或每月執行任務。Orkas 在你的電腦上執行；從 1.9 起，電腦喚醒或應用啟動後，每個自動化會補跑 12 小時內最近一次錯過的任務。
-- **聯結器** —— 接入 Gmail、Google Calendar、Sheets、Drive、Notion、Slack、Shopify、Stripe 等服務。預設情況下，Orkas 會在傳送、發帖或刪除前詢問你。
+- **聯結器** —— 接入 Gmail、Google Calendar、Sheets、Drive、Google Search Console、Notion、Slack、Shopify、Stripe 等服務。預設情況下，Orkas 會在傳送、發帖或刪除前詢問你。
 - **應用** —— 描述你需要的工具，Orkas 就能將它做成桌面應用內的本地應用；在安裝版中，付費會員還可以將其釋出為帶公開連結的網頁應用。
 - **共享專案和任務**（安裝版）—— 邀請同事或虛擬助理加入，將每條待辦事項分配給人或智能體；也可以把同事加進同一個任務，每個人帶著自己的智能體在同一個對話裡推進。
 
@@ -133,6 +133,8 @@ Orkas 將你已安裝的 CLI 智能體作為本地會話執行，與內建專業
 - **營銷內容** —— 用你的品牌語氣製作釋出影片、產品頁面、帖子與簡報。[內容寫作](https://orkas.ai/use/content-writing/?source=gh-orkas) · [影片](https://orkas.ai/use/make-videos/?source=gh-orkas)
 - **店鋪經營** —— 銷售週報、評價回覆、商品文案與競品檢查。[電商](https://orkas.ai/use/ecommerce/?source=gh-orkas)
 - **研究與報告** —— 按需或定期交付帶來源的報告與幻燈片。[研究](https://orkas.ai/use/researchers/?source=gh-orkas) · [資料分析](https://orkas.ai/use/data-analysis/?source=gh-orkas)
+- **用 AI 分析 Google Search Console 資料** —— 在 Orkas 中[以唯讀權限連結 Google Search Console](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#orkas)，無須另外設定 MCP 伺服器。請指揮官分析搜尋流量的變化，或讓 SeoGeoAgent 找出值得優先改善的網頁。如果你也用 Claude Code，還可以請它檢查網站原始碼並進行修改。[查看分析範例](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#audit)
+  > 過去 28 天，哪些網頁曝光次數高卻沒有人點擊？我應該先改善哪些網頁？為什麼？
 - **和文件對話** —— 基於你自己的檔案回答問題，並標註來源段落，方便核對。[文件問答](https://orkas.ai/use/chat-with-documents/?source=gh-orkas)
 - **客戶專案** —— 按你的模板製作會議簡報、客戶月報與進度幻燈片。[客戶月報模板](https://orkas.ai/blog/monthly-client-report-template/?source=gh-orkas)
 - **產品釋出** —— 落地頁、帶測試的缺陷修復、更新日誌與釋出帖子。[面向開發者](https://orkas.ai/use/developers/?source=gh-orkas)
