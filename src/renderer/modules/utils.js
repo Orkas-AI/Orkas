@@ -1229,20 +1229,21 @@ function _dbPie(data) {
   const total = items.reduce((a, d) => a + Number(d.value), 0);
   if (!total) return '<div class="db-chart-empty"></div>';
   const cx = 50, cy = 50, r = 45;
+  const point = angle => `${(cx + r * Math.cos(angle)).toFixed(6)},${(cy + r * Math.sin(angle)).toFixed(6)}`;
   let acc = 0;
   const segs = items.map((d, i) => {
     const v = Number(d.value);
     const startAngle = (acc / total) * Math.PI * 2 - Math.PI / 2;
     acc += v;
     const endAngle = (acc / total) * Math.PI * 2 - Math.PI / 2;
-    const large = (v / total) > 0.5 ? 1 : 0;
-    const x1 = cx + r * Math.cos(startAngle), y1 = cy + r * Math.sin(startAngle);
-    const x2 = cx + r * Math.cos(endAngle),   y2 = cy + r * Math.sin(endAngle);
     // A full turn has coincident endpoints; SVG needs two arcs to paint it.
     if (items.length === 1) {
       return `<path d="M${cx},${cy - r} A${r},${r} 0 1 1 ${cx},${cy + r} A${r},${r} 0 1 1 ${cx},${cy - r} Z" class="db-chart-slice" data-idx="0"></path>`;
     }
-    return `<path d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" class="db-chart-slice" data-idx="${i % 6}"></path>`;
+    // Split major arcs so even near-full turns survive endpoint rounding.
+    const arc = angle => `A${r},${r} 0 0 1 ${point(angle)}`;
+    const mid = v > total / 2 ? arc((startAngle + endAngle) / 2) + ' ' : '';
+    return `<path d="M${cx},${cy} L${point(startAngle)} ${mid}${arc(endAngle)} Z" class="db-chart-slice" data-idx="${i % 6}"></path>`;
   }).join('');
   const legend = items.map((d, i) =>
     `<li data-idx="${i % 6}"><span class="db-chart-swatch"></span>${escapeHtml(d.label || '')} <span class="db-chart-val">${escapeHtml(String(d.value))}</span></li>`

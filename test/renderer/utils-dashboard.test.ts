@@ -277,6 +277,24 @@ describe('renderDashboard — component coverage (set A)', () => {
     expect(html).toContain('class="db-chart-legend"');
   });
 
+  it.each([[100], [100, 0], [99999, 1], [1, 99999], [1e12, 1], [60, 40]].map(values => ({ values })))(
+    'paints the whole pie and keeps the original legend for $values', async ({ values }) => {
+      const data = values.map((value, i) => ({ label: 'Category ' + i, value }));
+      const html = renderMarkdown(fence({ root: { type: 'Chart', props: { kind: 'pie', data } } }));
+      const svg = html.match(/<svg\b[^>]*>[\s\S]*?<\/svg>/)![0];
+      const positive = data.filter(d => d.value > 0);
+      expect(html.match(/class="db-chart-slice"/g)).toHaveLength(positive.length);
+      for (const { label, value } of positive) {
+        expect(html).toContain(label + ' <span class="db-chart-val">' + value + '</span>');
+      }
+      // SVG paths can exist with zero painted area. Check the rendered 90%-diameter disk.
+      const alpha: Buffer = await require('sharp')(Buffer.from(svg))
+        .resize(200, 200).ensureAlpha().extractChannel(3).raw().toBuffer();
+      const filled = alpha.filter(pixel => pixel >= 128).length;
+      expect(Math.abs(filled - Math.PI * 90 ** 2)).toBeLessThan(300);
+    },
+  );
+
   it('Chart pie: a single category paints a complete disk and retains its legend', () => {
     const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'pie', data: [
       { label: 'Complete', value: 100 },
