@@ -12,12 +12,23 @@
 
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { composeAbortSignal } from '../../util/abort.js';
 import { MAX_IMAGE_ATTACHMENT_BYTES } from '../chat_attachments.js';
 import { downloadBinaryWithProxyPolicy, isPublicRemoteIp, publicHttpsDownloadUrl } from '../../util/proxy-dispatcher.js';
 
 export { isPublicRemoteIp as isPublicRemoteMediaIp } from '../../util/proxy-dispatcher.js';
+
+/** Resolve a candidate for the runner's workspace containment check. */
+export function resolveLocalMediaPath(uri: string, cwd: string, paths = path): string | undefined {
+  // On Windows, a drive-rooted path has a colon without a URI scheme.
+  if (paths.isAbsolute(uri)) return uri;
+  if (uri.toLowerCase().startsWith('file:')) return fileURLToPath(uri);
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(uri)) return undefined;
+  return paths.resolve(cwd, uri);
+}
+
 
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const JPEG_SIGNATURE = Buffer.from('ffd8', 'hex');
