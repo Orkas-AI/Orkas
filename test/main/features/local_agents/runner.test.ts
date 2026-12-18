@@ -2341,6 +2341,34 @@ describe('local_agents/runner', () => {
     expect(captured?.idleKillMs).toBeUndefined();
   });
 
+  it('keeps Codex diagnostics visible without extending the idle deadline', async () => {
+    mockDetect.mockResolvedValue({ type: 'codex', available: true, path: '/fake/codex', version: '0.177.3' });
+    const events: LocalEvent[] = [];
+    const ages: number[] = [];
+    mockCodexBackendImpl = async opts => {
+      const now = vi.spyOn(Date, 'now');
+      try {
+        const start = Date.now();
+        now.mockReturnValue(start);
+        opts.onEvent({ type: 'status', status: 'running' });
+        for (const type of ['stderr-line', 'raw-line', 'log']) {
+          now.mockReturnValue(start + (ages.length + 1) * 600_000);
+          opts.onEvent(type === 'log' ? { type, level: 'warn', message: 'diagnostic' } : { type, line: 'diagnostic' });
+          ages.push(Date.now() - opts.lastEventAt());
+        }
+        opts.onEvent({ type: 'status', status: 'retrying', attempt: 1 });
+        ages.push(Date.now() - opts.lastEventAt());
+      } finally { now.mockRestore(); }
+      opts.onEvent({ type: 'done', status: 'completed', output: 'done' });
+    };
+    await (await loadRunner()).run({
+      uid: TEST_UID, cid: 'c-diagnostics', agentId: 'a', cli: 'codex', prompt: 'work', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: e => events.push(e),
+    });
+    expect(events.map(e => e.type)).toEqual(expect.arrayContaining(['stderr-line', 'raw-line', 'log', 'done']));
+    expect(ages).toEqual([600_000, 1_200_000, 1_800_000, 0]);
+  });
+
   it('counts throttled protocol activity but not synthetic UI pulses as real progress', async () => {
     mockDetect.mockResolvedValue({ type: 'codex', available: true, path: '/fake/codex', version: '2026.4.11' });
     mockCodexBackendImpl = async (opts) => {

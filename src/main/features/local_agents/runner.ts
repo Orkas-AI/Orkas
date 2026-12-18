@@ -1606,7 +1606,11 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     // bytes, so only real protocol/process activity may slide the independent
     // hang deadline; otherwise a wedged Codex item could pulse forever.
     if (e.type !== 'idle') lastVisibleActivityAt = eventAtMs;
-    if (e.type !== 'idle' && e.synthetic !== true) activityClock.progress();
+    // Codex sends command output through protocol deltas. Its process logs
+    // remain available for diagnostics even when the turn itself is stuck.
+    const codexDiagnostic = opts.cli === 'codex'
+      && (e.type === 'stderr-line' || e.type === 'raw-line' || e.type === 'log');
+    if (e.type !== 'idle' && e.synthetic !== true && !codexDiagnostic) activityClock.progress();
     if (e.type === 'tool-event') {
       const callId = String(e.callId || '').trim();
       const phase = String(e.phase || '').toLowerCase();
