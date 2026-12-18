@@ -918,10 +918,11 @@ export const codexBackend: LocalBackend = {
       // raw reasoning text. Summary pulses may update the live activity label,
       // but only the completed aggregate becomes a persisted process row.
       if (method === 'item/reasoning/summaryTextDelta') {
+        if (typeof params.delta !== 'string' || !params.delta) return;
         const itemId = String(params.itemId || 'reasoning');
         activity.startReasoning(itemId);
         const state = reasoningState(itemId);
-        if (typeof params.delta === 'string') state.streamedSummary += params.delta;
+        state.streamedSummary += params.delta;
         emitReasoningActivity(itemId, state);
         return;
       }
@@ -935,14 +936,16 @@ export const codexBackend: LocalBackend = {
         return;
       }
       if (method === 'item/reasoning/textDelta') {
+        if (typeof params.delta !== 'string' || !params.delta) return;
         const itemId = String(params.itemId || 'reasoning');
         const state = reasoningState(itemId);
-        if (typeof params.delta === 'string') state.rawChars += params.delta.length;
+        state.rawChars += params.delta.length;
         opts.onActivity?.();
         if (activity.startReasoning(itemId)) emitReasoningActivity(itemId, state);
         return;
       }
       if (method === 'item/commandExecution/outputDelta') {
+        if (typeof params.delta !== 'string' || !params.delta) return;
         const itemId = String(params.itemId || 'command');
         opts.onActivity?.();
         if (activity.startCommand(itemId)) {

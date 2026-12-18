@@ -12,6 +12,7 @@ import {
   codexBackend,
 } from '../../../../src/main/features/local_agents/backends/codex';
 import * as userInput from '../../../../src/main/features/local_agents/cli_user_input';
+import type { LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -164,6 +165,7 @@ const specialScenarios = [
   'user-input-146',
   'user-input-151',
   'async-question',
+  'delta-activity',
   'mcp-elicitation-form',
   'mcp-elicitation-started',
   'mcp-elicitation',
@@ -329,6 +331,16 @@ process.stdin.on('data', (chunk) => {
         send({ jsonrpc: '2.0', method: 'turn/started', params: {
           threadId: 'fresh-thread', turn: { id: 'turn-1' },
         } });
+        if (scenario === 'delta-activity') {
+          const notify = (method, params) => send({ method, params: { threadId: 'fresh-thread', turnId: 'turn-1', ...params } });
+          for (const method of ['item/commandExecution/outputDelta', 'item/reasoning/textDelta', 'item/reasoning/summaryTextDelta']) {
+            for (const delta of ['', undefined, null]) notify(method, { itemId: 'empty', delta });
+          }
+          notify('item/commandExecution/outputDelta', { itemId: 'command', delta: '\\n' });
+          notify('item/reasoning/textDelta', { itemId: 'thinking', delta: 'x' });
+          notify('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+          continue;
+        }
         if (scenario.startsWith('eof-')) {
           if (scenario === 'eof-failed' || scenario === 'eof-truncated') {
             send({ method: 'item/agentMessage/delta', params: { threadId: 'fresh-thread', itemId: 'answer', delta: 'Partial reply.' } });
@@ -1084,6 +1096,20 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
       onEvent: event => { if (event.type === 'done') ticks.push('done'); },
     });
     expect(ticks).toEqual(['fresh-thread', 'done']);
+  });
+
+  it('keeps empty Codex deltas off the idle clock and activity rail while counting real bytes', async () => {
+    const events: LocalEvent[] = [];
+    const onActivity = vi.fn();
+    await codexBackend.run({
+      binPath: fakeCodexPath, cwd: tempDir, prompt: 'review', customArgs: ['--delta-activity'],
+      signal: new AbortController().signal, timeoutMs: 5_000, onActivity, onEvent: e => events.push(e),
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+    expect(onActivity).toHaveBeenCalledTimes(2);
+    expect(events.some(e => e.itemId === 'empty' || e.callId === 'empty')).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'thinking', itemId: 'thinking', chars: 1 }));
+    expect(events).toContainEqual(expect.objectContaining({ status: 'tool-progress', callId: 'command' }));
   });
 
   it('rejects an expired required checkpoint before starting a new thread or submitting a turn', async () => {
