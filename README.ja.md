@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **プロジェクト** — 目標とルール、メモリ、ファイルを、プロジェクト内のすべての会話の出発点にします。毎回ゼロから説明し直す必要はありません。
 - **ToDo と自動推進** — すべてのプロジェクトに、人とエージェントのための ToDo リストがあります。自動推進をオンにすると、チームが次の項目に自ら取りかかり、完成した成果物をレビューのために戻してくれます。
 - **定期オートメーション** — どんなタスクでも毎時・毎日・毎週・毎月実行できます。Orkas はあなたのコンピューター上で動作します。v1.9 以降、コンピューターのスリープ解除時や Orkas の起動時に、各オートメーションは 12 時間以内に逃した直近の実行を 1 回分取り戻します。
-- **コネクター** — Gmail、Google Calendar、Sheets、Drive、Notion、Slack、Shopify、Stripe など多数に対応しています。デフォルトでは、Orkas は何かを送信、投稿、削除する前に確認を求めます。
+- **コネクター** — Gmail、Google Calendar、Sheets、Drive、Google Search Console、Notion、Slack、Shopify、Stripe など多数に対応しています。デフォルトでは、Orkas は何かを送信、投稿、削除する前に確認を求めます。
 - **アプリ** — ツールの内容を説明すると、Orkas がデスクトップアプリ内のローカルアプリとして構築します。パッケージ版アプリでは、有料プランなら公開リンク付きの Web アプリとして公開することもできます。
 - **共有プロジェクトとタスク** *（パッケージ版アプリ）* — チームメイトやアシスタント（VA）を招待し、各 ToDo を人またはエージェントに割り当てられます。タスクにチームメイトを追加すれば、全員がそれぞれ自分のエージェントと一緒に同じスレッドで作業できます。
 
@@ -133,6 +133,8 @@ Orkas は、すでにインストール済みの CLI エージェント（コー
 - **マーケティングコンテンツ** — あなたらしいトーンのローンチ動画、製品ページ、投稿、ニュースレター。[コンテンツ執筆](https://orkas.ai/use/content-writing/?source=gh-orkas) · [動画](https://orkas.ai/use/make-videos/?source=gh-orkas)
 - **ストア運営** — 週次の売上レポート、レビューへの返信、出品、競合チェック。[EC](https://orkas.ai/use/ecommerce/?source=gh-orkas)
 - **リサーチとレポート** — 出典付きのレポートや資料を、必要なときに、または毎週。[リサーチ](https://orkas.ai/use/researchers/?source=gh-orkas) · [データ分析](https://orkas.ai/use/data-analysis/?source=gh-orkas)
+- **AI で Google Search Console のデータを分析** — Orkas で [Google Search Console に読み取り専用で接続](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#orkas)します。MCP サーバーを別途設定する必要はありません。検索流入の変化は Commander に、優先して改善すべきページの特定は SeoGeoAgent に任せられます。Claude Code をお使いなら、サイトのソースコードの確認や修正も依頼できます。[分析例を見る](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#audit)
+  > 過去 28 日間で表示回数が多いのにクリックが 0 件だったページはどれですか？どのページから改善すべきか、理由とともに教えてください。
 - **ドキュメントとのチャット** — 自分のファイルに基づき、出典箇所への引用付きで回答します。[ドキュメントとのチャット](https://orkas.ai/use/chat-with-documents/?source=gh-orkas)
 - **クライアントワーク** — 会議の資料、クライアント向け月次レポート、アップデート資料を、あなたのテンプレートで。[クライアント月次レポートのテンプレート](https://orkas.ai/blog/monthly-client-report-template/?source=gh-orkas)
 - **プロダクトのローンチ** — ランディングページ、テスト付きのバグ修正、変更履歴、ローンチ投稿。[開発者向け](https://orkas.ai/use/developers/?source=gh-orkas)

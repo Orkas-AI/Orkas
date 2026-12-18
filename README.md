@@ -83,7 +83,7 @@ One task is a good start. Orkas is built for the work that keeps going.
 - **Projects** — goals & rules, memory and files that every conversation in the project starts from, so you never brief from scratch.
 - **To-dos and Auto-advance** — every project has a to-do list for people and agents; with Auto-advance on, the team picks up the next item on its own and brings finished work back for your review.
 - **Scheduled automations** — run any task hourly, daily, weekly or monthly. Orkas runs on your computer. From v1.9, each automation catches up its most recent missed run within 12 hours when the computer wakes or Orkas starts.
-- **Connectors** — Gmail, Google Calendar, Sheets and Drive, Notion, Slack, Shopify, Stripe and many more. By default, Orkas asks before it sends, posts or deletes anything.
+- **Connectors** — Gmail, Google Calendar, Sheets and Drive, Google Search Console, Notion, Slack, Shopify, Stripe and many more. By default, Orkas asks before it sends, posts or deletes anything.
 - **Apps** — describe a tool and Orkas builds it as a local app inside the desktop app. In the packaged app, paid plans can also publish it as a web app with a public link.
 - **Shared projects and tasks** *(packaged app)* — invite a teammate or VA, give each to-do to a person or an agent, and add teammates to a task so everyone works with their own agents in the same thread.
 
@@ -135,6 +135,8 @@ The download link detects your system and starts the right installer.
 - **Marketing content** — launch videos, product pages, posts and newsletters in your voice. [Content writing](https://orkas.ai/use/content-writing/?source=gh-orkas) · [Videos](https://orkas.ai/use/make-videos/?source=gh-orkas)
 - **Store operations** — weekly sales briefs, review replies, listings and competitor checks. [E-commerce](https://orkas.ai/use/ecommerce/?source=gh-orkas)
 - **Research and reports** — sourced reports and decks, on demand or every week. [Research](https://orkas.ai/use/researchers/?source=gh-orkas) · [Data analysis](https://orkas.ai/use/data-analysis/?source=gh-orkas)
+- **Analyze Google Search Console data with AI** — [Connect Google Search Console (GSC)](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#orkas) in Orkas for read-only access without setting up a separate MCP server. Ask the Commander to analyze search traffic trends or SeoGeoAgent to identify pages worth improving. If you use Claude Code, you can also ask it to review and update your site’s source files. [Sample SEO audit](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#audit)
+  > Which pages had the most impressions but no clicks in the last 28 days? Which should I optimize first, and why?
 - **Chat with your documents** — answers grounded in your own files, with citations back to the source passages. [Chat with documents](https://orkas.ai/use/chat-with-documents/?source=gh-orkas)
 - **Client work** — meeting briefs, monthly client reports and update decks in your template. [Monthly client report template](https://orkas.ai/blog/monthly-client-report-template/?source=gh-orkas)
 - **Product launch** — landing pages, bug fixes with tests, changelogs and launch posts. [Developers](https://orkas.ai/use/developers/?source=gh-orkas)
