@@ -504,6 +504,38 @@ test('dashboard paragraphs preserve literal examples in the rendered card', asyn
   await expect(paragraphs.last()).toBeVisible();
 });
 
+test('a streaming delivery waits for its task media URL without fetching an app-relative file', async ({ page }) => {
+  const logs = await setup(page);
+  const requests: string[] = [];
+  page.on('request', req => { if (req.resourceType() === 'media') requests.push(req.url()); });
+  const body = page.locator('[data-role="final"]');
+  const stream = (text: string) => page.evaluate(piece => {
+    const w = window as any;
+    w._streamingAppendFinalDelta(w.msg, piece, 'final_answer');
+  }, text);
+  await stream('[销售周报](sales-weekly/versions/demo.mp4)');
+  await expect(body).toContainText('销售周报');
+  await expect(body.locator('video')).toHaveCount(0);
+  await stream('\n\n[Download cut](chat-media://local/temporary/userWorkSpace/%E7%94');
+  await expect(body).toContainText('Download cut');
+  await expect(body).not.toContainText('userWorkSpace');
+  expect(requests).toEqual([]);
+  // Main normally supplies a versioned chat-media URL. Use a real local clip
+  // through the browser's test origin for the same resolved-link transition.
+  await page.route('https://video.test/**', route => route.fulfill({
+    path: path.join(__dirname, 'fixtures/content-workbench-preview.mp4'), contentType: 'video/mp4',
+  }));
+  await page.evaluate(() => {
+    const w = window as any;
+    w._streamingSetFinal(w.msg, '[销售周报](https://video.test/demo.mp4)');
+  });
+  await expect(body.locator('video')).toHaveCount(1);
+  await expect.poll(() => body.locator('video').evaluate((v: HTMLVideoElement) => v.videoWidth)).toBeGreaterThan(0);
+  expect(requests.length).toBeGreaterThan(0);
+  expect(requests.every(url => url === 'https://video.test/demo.mp4')).toBe(true);
+  expect(logs.filter(item => item.level === 'error')).toEqual([]);
+});
+
 test('incremental blocks match the canonical DOM at syntax boundaries and reject unsafe HTML', async ({ page }) => {
   await setup(page);
   const result = await page.evaluate(() => {

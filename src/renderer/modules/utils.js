@@ -351,7 +351,7 @@ function _renderMarkdownFullInner(md, blockCache) {
   const formatInline = (text) => {
     // Media/link rendering can depend on whole-message deduplication and UI
     // locale. Re-evaluate those lines; ordinary prose/code tokens are pure.
-    if (!nextInline || text.includes('[')) return inlineFormat(text);
+    if (!nextInline || text.includes('[')) return inlineFormat(text, !!blockCache);
     const html = nextInline.get(text) ?? previousInline?.get(text) ?? inlineFormat(text);
     nextInline.set(text, html);
     return html;
@@ -2294,7 +2294,12 @@ function _collectEmbeddedMediaKeys(md) {
   return keys;
 }
 
-function inlineFormat(text) {
+function inlineFormat(text, streaming = false) {
+  // A chunk may end inside the app-local URL. Keep the link label visible
+  // while its destination is incomplete. Code spans are already protected.
+  if (streaming && text.includes('](chat-media://')) {
+    text = text.replace(/!?\[([^[\]\r\n]*)\]\(chat-media:\/\/(?:local|cid)\/[^)\s]*$/, '$1');
+  }
   // Phase 1: media + markdown links + `<url>` / `<email>` autolinks + emphasis.
   const phase1 = text
     // Media: ![alt](src) — dispatch to <video> when src looks like a video
@@ -2304,6 +2309,9 @@ function inlineFormat(text) {
         const src = _normalizeLocalMediaSrc(rawSrc.startsWith('<') ? rawSrc.slice(1, -1) : rawSrc);
         const mediaMeta = _parseOrkasMediaTitle(title);
         if (_isHtmlSrc(src)) return _markdownHtmlEmbedHtml(src, alt, title);
+        // Main resolves task-relative media at send time. During streaming
+        // Chromium would otherwise fetch from the renderer's file directory.
+        if (streaming && !URL.canParse(src)) return escapeHtml(_markdownMediaLabel(src, alt, ''));
         if (mediaMeta ? mediaMeta.kind === 'video' : _isVideoSrc(src)) {
           // `preload=metadata` so listings don't auto-fetch the whole file;
           // controls visible so user can play/seek.
@@ -2318,9 +2326,8 @@ function inlineFormat(text) {
         if (rawUrl.startsWith('<')) rawUrl = rawUrl.slice(1, -1);
         // Media links get the same rewrite as `![](…)`: an agent delivering a
         // finished file writes `[视频成片](<path>)` as often as an embed.
-        const url = _isImageSrc(rawUrl) || _isVideoSrc(rawUrl) || _isAudioSrc(rawUrl)
-          ? _normalizeLocalMediaSrc(rawUrl)
-          : rawUrl;
+        const media = _isImageSrc(rawUrl) || _isVideoSrc(rawUrl) || _isAudioSrc(rawUrl);
+        const url = media ? _normalizeLocalMediaSrc(rawUrl) : rawUrl;
         // …but an agent also writes both: a download link *and* the embed for
         // one file, which rendered that file twice in the same bubble
         // (2026-08-27, ImageStudio: `[下载卡片图](…png?v=…)` on one line and
@@ -2330,9 +2337,8 @@ function inlineFormat(text) {
         // is dropped. Scoped to link-upgraded media only: two explicit embeds of
         // one path still render twice, and a link with no matching embed still
         // upgrades — that case is why the upgrade exists.
-        if (_mdEmbeddedMediaKeys
-          && (_isImageSrc(url) || _isVideoSrc(url) || _isAudioSrc(url))
-          && _mdEmbeddedMediaKeys.has(_mediaDedupKey(url))) return '';
+        if (media && _mdEmbeddedMediaKeys?.has(_mediaDedupKey(url))) return '';
+        if (streaming && media && !URL.canParse(url)) return escapeHtml(txt);
         if (_isImageSrc(url)) return _markdownImageHtml(url, txt, title);
         if (_isVideoSrc(url)) return _markdownVideoHtml(url, txt, title);
         if (_isAudioSrc(url)) return _markdownAudioHtml(url, txt, title);

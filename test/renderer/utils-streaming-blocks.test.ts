@@ -56,6 +56,41 @@ describe('streamed Markdown block compatibility', () => {
     }
   });
 
+  it('waits for resolved chat media without changing standalone document paths', () => {
+    const cache = {};
+    for (const file of ['sales-weekly/versions/demo.mp4', 'cover.png', './take.wav']) {
+      for (const prefix of ['', '!']) {
+        const source = prefix + '[演示](' + file + ')';
+        const preview = renderMarkdown(source, cache);
+        expect(preview).toContain('演示');
+        expect(preview).not.toContain('src=');
+        expect(renderMarkdown(source)).toContain('src="' + file + '"');
+        expect(renderMarkdown(prefix + '[演示](chat-media://local/dir/' + file + ')', cache))
+          .toContain('src="chat-media://local/dir/' + file + '"');
+      }
+    }
+    for (const source of ['[cut](/Users/test/a.mp4)', '![clip](https://example.test/a.webm)',
+      '[clip](sandbox:/Users/test/a.mp4)', '![absolute](chat-media://cid/clip.mp4)']) {
+      expect(renderMarkdown(source, cache)).toBe(renderMarkdown(source));
+    }
+  });
+
+  it('keeps code literal and deduplicates a link and embed when the media URL arrives', () => {
+    const cache = {};
+    const partial = '[cut](chat-media://local/tmp/clip';
+    const code = '`' + partial + '`';
+    expect(renderMarkdown(code, cache)).toContain(partial);
+    expect(renderMarkdown(partial)).toContain(partial);
+    expect(renderMarkdown(partial, cache)).not.toContain('chat-media:');
+    const pair = '[cut](clip.mp4)\n\n![cut](clip.mp4)';
+    const preview = renderMarkdown(pair, cache);
+    expect(preview.match(/cut/g)).toHaveLength(1);
+    expect(preview).not.toContain('<video');
+    const resolved = pair.replaceAll('clip.mp4', 'chat-media://local/tmp/clip.mp4?v=1');
+    expect(renderMarkdown(resolved, cache).match(/<video /g)).toHaveLength(1);
+    expect(renderMarkdown(resolved, cache)).toBe(renderMarkdown(resolved));
+  });
+
   it('retains only the current document as a reply grows and is replaced', () => {
     const cache: any = {};
     const prefix = '# Stable\n\nParagraph **one**.\n\n';
