@@ -1567,6 +1567,7 @@ describe('run conversation', () => {
   it.each([
     ['done', 'failed', 'failed', 'user', {}, 'completed'],
     ['failed', 'done', 'completed', 'user', {}, 'failed'],
+    ['done', 'done', 'completed', 'user', {}, 'completed'],
     ['done', 'failed', 'failed', 'commander', {}, 'failed'],
     ['done', 'failed', 'failed', 'user', { absorbed_into_turn_id: 'report_turn' }, 'failed'],
     ['done', 'failed', 'failed', 'user', { parent_task_id: 'report_task' }, 'failed'],

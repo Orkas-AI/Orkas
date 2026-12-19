@@ -1323,10 +1323,14 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       _endActiveRun(uid, cid, taskId, startedAt);
       // An independent user question can finish after the automation in the same bus.
       // Use the report's own receipt when that later reply explains the aggregate.
+      const finishedAt = new Date(event.finished_at_ms).toISOString();
       if (directTerminal && (shared || laterUserResult === status)) {
-        void save(directTerminal.status, directTerminal.endedAt, 'either', directTerminal.failureCode);
+        // Activity matches the latest completed run to the unread receipt by exact instant.
+        const endedAt = directTerminal.status === 'completed' && status === 'completed'
+          ? finishedAt : directTerminal.endedAt;
+        void save(directTerminal.status, endedAt, 'either', directTerminal.failureCode);
       } else {
-        void save(status, new Date(event.finished_at_ms).toISOString(), shared ? 'latest' : 'either', event.failure?.error_code);
+        void save(status, finishedAt, shared ? 'latest' : 'either', event.failure?.error_code);
       }
     };
     if (startedAt) finish();
