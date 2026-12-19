@@ -1255,50 +1255,72 @@ function _dbPie(data) {
 }
 
 function _dbXyChart(kind, data) {
-  // data: [{x, y}, ...] — x is label (string), y is numeric.
-  const points = data.map(d => ({ x: String((d && d.x) ?? ''), y: Number((d && d.y) ?? 0) }))
-    .filter(p => Number.isFinite(p.y));
-  if (!points.length) return '<div class="db-chart-empty"></div>';
-  const W = 320, H = 140, padL = 32, padR = 16, padT = 8, padB = 22;
+  // Keep category positions even when a measurement is unavailable.
+  let minY = 0, maxY = 0, hasValues = false;
+  const points = data.map(d => {
+    const raw = d?.y;
+    const y = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+    const x = String(d?.x ?? '');
+    if (!Number.isFinite(y)) return { x, y: null };
+    hasValues = true;
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    return { x, y };
+  });
+  if (minY === maxY) maxY = 1;
+  const span = maxY - minY;
+  const W = 320, H = 140, padR = 16, padT = 12, padB = 22;
+  const ticks = hasValues ? [minY, minY / 2 + maxY / 2, maxY].map(value => {
+    const rounded = Number(value.toPrecision(4));
+    return String(Number.isFinite(rounded) ? rounded : value);
+  }) : [];
+  const padL = Math.max(32, ...ticks.map(label => 8 + label.length * 8));
   const innerW = W - padL - padR, innerH = H - padT - padB;
-  const maxY = Math.max(...points.map(p => p.y), 0);
-  const minY = Math.min(...points.map(p => p.y), 0);
-  const span = (maxY - minY) || 1;
-  // Bars occupy bands, while line/area points span the plot endpoints. Center
-  // each bar inside its band so the first/last bar cannot cover the axis or
-  // extend outside the SVG. Values and the y scale are unchanged.
   const xOf = (i) => padL + (kind === 'bar'
     ? ((i + 0.5) / points.length) * innerW
     : (points.length === 1 ? innerW / 2 : (i / (points.length - 1)) * innerW));
-  const yOf = (y) => padT + innerH - ((y - minY) / span) * innerH;
-  const yTicks = [0, 0.5, 1].map((ratio) => {
-    const y = padT + innerH - ratio * innerH;
-    const val = minY + ratio * span;
-    const label = Math.abs(val) >= 10 ? Math.round(val) : Number(val.toFixed(1));
+  const yOf = (y) => padT + innerH - (Number.isFinite(span)
+    ? (y - minY) / span : (y / 2 - minY / 2) / (maxY / 2 - minY / 2)) * innerH;
+  const yTicks = ticks.map((label, i) => {
+    const y = padT + innerH - i * innerH / 2;
     return `<line x1="${padL}" y1="${y.toFixed(2)}" x2="${W - padR}" y2="${y.toFixed(2)}" class="db-chart-gridline"></line>` +
-      `<text x="${(padL - 6).toFixed(2)}" y="${(y + 3).toFixed(2)}" class="db-chart-ylabel" text-anchor="end">${escapeHtml(String(label))}</text>`;
+      `<text x="${(padL - 6).toFixed(2)}" y="${(y + 3).toFixed(2)}" class="db-chart-ylabel" text-anchor="end">${escapeHtml(label)}</text>`;
   }).join('');
   const axis = `<line x1="${padL}" y1="${padT + innerH}" x2="${W - padR}" y2="${padT + innerH}" class="db-chart-axis"></line>`;
-  let body = '';
-  if (kind === 'bar') {
-    const barW = innerW / points.length * 0.6;
-    body = points.map((p, i) => {
-      const x = xOf(i) - barW / 2;
+  const body = [], marks = [];
+  const barW = innerW / points.length * 0.6;
+  let segment = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const x = xOf(i);
+    if (p.y === null) {
+      body.push(`<text x="${x.toFixed(2)}" y="${padT + innerH / 2}" class="db-chart-xlabel" text-anchor="middle">—</text>`);
+      continue;
+    }
+    if (kind === 'bar') {
       const y = yOf(Math.max(p.y, 0));
       const h = Math.abs(yOf(p.y) - yOf(0));
-      return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}" rx="3" class="db-chart-bar-rect" data-idx="${i % 6}"></rect>`;
-    }).join('');
-  } else {
-    const path = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(2)},${yOf(p.y).toFixed(2)}`).join(' ');
-    if (kind === 'area') {
-      const area = `M${xOf(0).toFixed(2)},${yOf(minY).toFixed(2)} ` +
-        points.map((p, i) => `L${xOf(i).toFixed(2)},${yOf(p.y).toFixed(2)}`).join(' ') +
-        ` L${xOf(points.length - 1).toFixed(2)},${yOf(minY).toFixed(2)} Z`;
-      body = `<path d="${area}" class="db-chart-area"></path><path d="${path}" class="db-chart-line"></path>`;
-    } else {
-      body = `<path d="${path}" class="db-chart-line"></path>` +
-        points.map((p, i) => `<circle cx="${xOf(i).toFixed(2)}" cy="${yOf(p.y).toFixed(2)}" r="2.5" class="db-chart-dot" data-idx="${i % 6}"></circle>`).join('');
+      body.push(`<rect x="${(x - barW / 2).toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}" rx="3" class="db-chart-bar-rect" data-idx="${i % 6}"></rect>`);
+      continue;
     }
+    // End each contiguous run at a gap. A singleton has no stroke or area.
+    const end = points[i + 1]?.y == null;
+    const xy = `${x.toFixed(2)},${yOf(p.y).toFixed(2)}`;
+    segment.push(xy);
+    if (kind === 'line' || (end && segment.length === 1)) {
+      marks.push(`<circle cx="${x.toFixed(2)}" cy="${yOf(p.y).toFixed(2)}" r="2.5" class="db-chart-dot" data-idx="${i % 6}"></circle>`);
+    }
+    if (!end) continue;
+    if (segment.length > 1) {
+      const path = segment.join(' L');
+      if (kind === 'area') {
+        const start = xOf(i + 1 - segment.length);
+        const base = yOf(minY).toFixed(2);
+        body.push(`<path d="M${start.toFixed(2)},${base} L${path} L${x.toFixed(2)},${base} Z" class="db-chart-area"></path>`);
+      }
+      body.push(`<path d="M${path}" class="db-chart-line"></path>`);
+    }
+    segment = [];
   }
   const labels = points.map((p, i) => {
     if (points.length > 8 && i % Math.ceil(points.length / 6) !== 0 && i !== points.length - 1) return '';
@@ -1306,7 +1328,7 @@ function _dbXyChart(kind, data) {
   }).join('');
   return `<div class="db-chart" data-kind="${kind}">
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" class="db-chart-svg">
-      ${yTicks}${axis}${body}${labels}
+      ${yTicks}${axis}${body.join('')}${marks.join('')}${labels}
     </svg>
   </div>`;
 }

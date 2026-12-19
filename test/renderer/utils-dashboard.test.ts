@@ -269,6 +269,62 @@ describe('renderDashboard — component coverage (set A)', () => {
     for (const label of ['Negative', 'Zero', 'Positive']) expect(html).toContain(label);
   });
 
+  describe('dashboard series with missing values', () => {
+    function chart(kind: string, values: unknown[]): string {
+      const data = values.map((y, i) => ({ x: 'T' + i, y }));
+      return renderMarkdown(fence({ schema_version: 1, root: { type: 'Chart', props: { kind, data } } }));
+    }
+
+    it.each(['line', 'area', 'bar'])('distinguishes missing samples from zero in %s', kind => {
+      const html = chart(kind, [1, 0, null, '2', 3]);
+      expect(html).toContain('T2');
+      expect(html).toContain('—');
+      expect(html).not.toMatch(/NaN|Infinity/);
+      if (kind === 'bar') {
+        expect(html.match(/<rect /g)).toHaveLength(4);
+        expect(html).toContain('height="0.00"');
+      } else {
+        const lines = [...html.matchAll(/<path d="([^"]+)" class="db-chart-line"/g)].map(m => m[1]).join(' ');
+        expect(lines.match(/M/g)).toHaveLength(2);
+        expect(lines.match(/L/g)).toHaveLength(2);
+        if (kind === 'area') expect(html.match(/class="db-chart-area"/g)).toHaveLength(2);
+      }
+    });
+
+    it('keeps isolated measurements visible even in an area series', () => {
+      for (const values of [[7], [undefined, ' ', -2, false, []], [0, null, 3]]) {
+        const html = chart('area', values);
+        expect(html.match(/<circle /g)).toHaveLength(values.length === 3 ? 2 : 1);
+        expect(html).not.toContain('class="db-chart-area"');
+      }
+    });
+
+    it('does not invent a scale or measurements for an entirely missing series', () => {
+      const html = chart('line', [null, '', 'unavailable']);
+      expect(html).not.toMatch(/<circle |db-chart-ylabel|db-chart-line/);
+      expect(html).toContain('—');
+      for (const x of ['T0', 'T1', 'T2']) expect(html).toContain(x);
+    });
+  });
+
+  it('keeps Y ticks distinct for small fractions and signed series', () => {
+    for (const [lo, hi] of [[0, 0.02], [-0.02, 0.02], [-0.001, 0], [0, 2e-8], [0, 20]]) {
+      const data = [{ x: 'a', y: lo }, { x: 'b', y: hi }];
+      const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
+      const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
+      expect(ticks).toEqual([lo, (lo + hi) / 2, hi]);
+    }
+  });
+
+  it('keeps the axis and points finite at both ends of the numeric range', () => {
+    const data = [{ x: 'Low', y: -Number.MAX_VALUE }, { x: 'High', y: Number.MAX_VALUE }];
+    const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
+    expect(html).not.toMatch(/NaN|Infinity/);
+    expect(html.match(/<circle /g)).toHaveLength(2);
+    const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
+    expect(ticks).toEqual([-Number.MAX_VALUE, 0, Number.MAX_VALUE]);
+  });
+
   it('Chart pie: emits one slice per item and a legend', () => {
     const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'pie', data: [
       { label: 'A', value: 1 }, { label: 'B', value: 2 }, { label: 'C', value: 3 },
