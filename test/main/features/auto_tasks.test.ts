@@ -1564,6 +1564,48 @@ describe('run conversation', () => {
     });
   });
 
+  it.each([
+    ['done', 'failed', 'failed', 'user', {}, 'completed'],
+    ['failed', 'done', 'completed', 'user', {}, 'failed'],
+    ['done', 'done', 'completed', 'user', {}, 'completed'],
+    ['done', 'failed', 'failed', 'commander', {}, 'failed'],
+    ['done', 'failed', 'failed', 'user', { absorbed_into_turn_id: 'report_turn' }, 'failed'],
+    ['done', 'failed', 'failed', 'user', { parent_task_id: 'report_task' }, 'failed'],
+    ['done', 'failed', 'stopped', 'user', {}, 'stopped'],
+  ] as const)('attributes a %s report followed by a %s reply on a %s bus (%s, %j)', async (
+    report, other, status, owner, context, expected,
+  ) => {
+    openConversation('cid_source');
+    const taskId = await createdFrom('cid_source');
+    admitsInto('mixed_bus', 'report');
+    await runTaskNow(TEST_UID, taskId);
+    const send = (event: Record<string, unknown>) => {
+      for (const listen of autoRuntime.conversationListeners) listen(event);
+    };
+    const reportEndedAt = '2026-12-19T23:08:00.000Z';
+    send({ type: 'message', turn_end: true, msg: {
+      id: 'report_reply', source_message_id: 'report', to: ['user'],
+      ...(report === 'failed' ? { failure_code: 'provider_timeout' } : {}),
+    } });
+    send({ type: 'task_state', task: {
+      source_msg_id: 'report', result_msg_id: 'report_reply', status: report, ended_at: reportEndedAt,
+    } });
+    send({ type: 'task_state', task: {
+      source_msg_id: 'different', result_msg_id: 'other_reply', status: other, created_by: owner, ...context,
+    } });
+    const finishedAt = Date.parse('2026-12-19T23:08:07.000Z');
+    emitTerminal({ run_id: 'mixed_bus', user_id: TEST_UID, conversation_id: 'cid_source',
+      status, finished_at_ms: finishedAt, failure: { error_code: 'provider_rate_limit' } });
+    const result = (await getTask(TEST_UID, taskId))?.last_run;
+    const ownResult = (report === 'done' ? 'completed' : report) !== status && expected !== status;
+    expect(result).toMatchObject({ status: expected,
+      ended_at: ownResult ? reportEndedAt : new Date(finishedAt).toISOString(),
+    });
+    expect(result?.failure_code).toBe(expected !== 'failed' ? undefined
+      : ownResult ? 'provider_timeout' : 'provider_rate_limit');
+    expect(autoRuntime.conversationListeners.size).toBe(0);
+  });
+
   it('retains a queued predecessor’s own failure when the later run succeeds', async () => {
     openConversation('cid_source');
     const taskId = await createdFrom('cid_source');
