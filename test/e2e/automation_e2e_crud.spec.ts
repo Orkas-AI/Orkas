@@ -723,6 +723,45 @@ test.describe('automation', () => {
   test.describe('queued automation run facts', () => {
 
 
+    test('keeps a completed report when an independent queued question fails', async ({ modelOrkas: app }) => {
+      const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
+        title: 'Weekly report', content: 'Compare orders with the previous week.', enabled: false,
+        schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
+      });
+      const launch = () => app.invoke<{ cid: string }>('autoTasks.runNow', { taskId: task.id });
+      app.setModelMode('controlled-slow');
+      let cid: string;
+      try {
+        ({ cid } = await launch());
+        await expect.poll(() => app.modelRequests.length).toBe(1);
+        expect(await app.invoke('groupChat.send', { cid, content: 'How many vowels are in spring?' })).toMatchObject({ ok: true });
+      } finally {
+        app.setModelMode('http-error');
+        app.releaseControlledModelChunk();
+        app.finishControlledModelStream();
+      }
+      type Row = { status: string };
+      const board = async () => (await app.invoke<{ tasks: Row[] }>('groupChat.tasks.list', { cid })).tasks;
+      await expect.poll(async () => (await board()).map(row => row.status), { timeout: 45_000 }).toEqual(['done', 'failed']);
+      const count = app.modelRequests.length;
+      expect(count).toBeGreaterThan(1);
+      const failures = app.apiResponses.filter(row => row.method === 'POST'
+        && (row.path === '/api/v1/chat/completions' || row.path === '/api/v1/responses') && row.status === 500);
+      expect(failures.length).toBeGreaterThan(0);
+      for (const failure of failures) app.expectApiFailure(failure.method, failure.path, failure.status);
+      type Facts = AutoTask & { run_count?: number; last_run?: { status: string }; previous_run?: { status: string } };
+      const saved = async () => (await app.invoke<{ tasks: Facts[] }>('autoTasks.list')).tasks.find(row => row.id === task.id);
+      await expect.poll(saved).toMatchObject({ run_count: 1, last_run: { status: 'completed' } });
+
+      app.setModelMode('success');
+      expect(await launch()).toMatchObject({ cid });
+      await expect.poll(() => app.modelRequests.length).toBe(count + 1);
+      expect(JSON.stringify(app.modelRequests[count])).toContain('ended with status completed.');
+      await expect.poll(saved).toMatchObject({
+        run_count: 2, last_run: { status: 'completed' }, previous_run: { status: 'completed' },
+      });
+    });
+
     test('gives the next run the prior run’s own completed result while continuing in the same conversation', async ({ modelOrkas: app }) => {
       const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
         title: 'Review the report', content: 'Review the report.', enabled: false,

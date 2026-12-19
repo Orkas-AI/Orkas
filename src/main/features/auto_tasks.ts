@@ -1298,6 +1298,7 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
   let pending: (() => void) | undefined;
   let directReplyId: string | undefined;
   let directFailureCode: string | undefined;
+  let laterUserResult: 'completed' | 'failed' | undefined;
   let directTerminal: { status: AutoRunStatus; endedAt: string; failureCode?: string } | undefined;
   let unsubscribeBus: (() => void) | undefined;
   let busRun: { watchers: number; shared: boolean } | undefined;
@@ -1320,7 +1321,9 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       // Actual run ownership ends even if its task was deleted or terminal
       // persistence fails. A late terminal must not clear a newer run.
       _endActiveRun(uid, cid, taskId, startedAt);
-      if (shared && directTerminal) {
+      // An independent user question can finish after the automation in the same bus.
+      // Use the report's own receipt when that later reply explains the aggregate.
+      if (directTerminal && (shared || laterUserResult === status)) {
         void save(directTerminal.status, directTerminal.endedAt, 'either', directTerminal.failureCode);
       } else {
         void save(status, new Date(event.finished_at_ms).toISOString(), shared ? 'latest' : 'either', event.failure?.error_code);
@@ -1337,12 +1340,22 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       directReplyId = event.msg.id;
       directFailureCode = event.msg.failure_code;
     }
-    if (event.type !== 'task_state' || event.task.source_msg_id !== directMessageId
-        || !directReplyId || event.task.result_msg_id !== directReplyId) return;
+    if (event.type !== 'task_state') return;
+    const task = event.task;
+    if (task.source_msg_id !== directMessageId) {
+      if (directTerminal && task.source_msg_id && task.created_by === 'user' && !task.parent_task_id
+          && !task.absorbed_into_turn_id && task.result_msg_id && task.result_msg_id !== directReplyId
+          && (task.status === 'done' || task.status === 'failed')) {
+        laterUserResult = task.status === 'done' ? 'completed' : 'failed';
+      }
+      return;
+    }
+    if (!directReplyId || task.result_msg_id !== directReplyId) return;
     const status = event.task.status === 'done' ? 'completed' : event.task.status;
     if (status !== 'completed' && status !== 'failed' && status !== 'stopped'
         && status !== 'waiting_input' && status !== 'cancelled') return;
-    directTerminal = { status, endedAt: event.task.ended_at || new Date().toISOString(), failureCode: directFailureCode };
+    laterUserResult = undefined;
+    directTerminal = { status, endedAt: task.ended_at || new Date().toISOString(), failureCode: directFailureCode };
     void save(status, directTerminal.endedAt, 'previous', directTerminal.failureCode);
   };
   return {
