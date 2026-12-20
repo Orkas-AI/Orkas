@@ -110,6 +110,32 @@ describe('local_agents/public-output', () => {
       })).toEqual({ text: raw, publishedPaths: [] });
     });
 
+    it('leaves code and paragraph spacing intact when a real file follows the answer', () => {
+      const body = ['Example:', '', '', '~~~js', 'const data = `A', '', '', 'B`;', '~~~'].join('\r\n');
+      const text = `${body}\r\n\r\n:codex-file-citation{path="${deckPath}" purpose="output"}`;
+      expect(normalizeLocalAgentPublicOutput({ cli: 'codex', text, producedPaths: [deckPath] }))
+        .toEqual({ text: body, publishedPaths: [deckPath] });
+      expect(sanitizePersistedCodexFileCitations(text, [deckPath])).toBe(body);
+    });
+
+    it.each(['~~~', '```'])('keeps a %s example with a language tag inside the enclosing fence', fence => {
+      const notes = path.join(workingDir, 'notes.md');
+      const example = [
+        fence + 'text',
+        fence + 'js',
+        `:codex-file-citation{path="${notes}" purpose="output"}`,
+        fence + '  ',
+      ].join('\n');
+      const text = `${example}\n:codex-file-citation{path="${deckPath}" purpose="output"}`;
+      const producedPaths = [notes, deckPath];
+      const filter = new CodexFileCitationStreamFilter();
+      expect(filter.push(text) + filter.flush()).toBe(example + '\n');
+      expect(normalizeLocalAgentPublicOutput({ cli: 'codex', text, producedPaths }))
+        .toEqual({ text: example, publishedPaths: [deckPath] });
+      expect(persistedCodexOutputCitationPaths(text)).toEqual([deckPath]);
+      expect(sanitizePersistedCodexFileCitations(text, producedPaths)).toBe(example);
+    });
+
     it('does not interpret a Codex directive emitted by another CLI adapter', () => {
       const raw = `:codex-file-citation{path="${deckPath}" purpose="output"}`;
       expect(normalizeLocalAgentPublicOutput({
