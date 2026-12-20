@@ -448,7 +448,11 @@ export function validateImageStudioManifest(value: unknown): {
 
   const entry = value.entry === undefined ? undefined : String(value.entry).trim();
   const rasterSource = value.raster_source === undefined ? undefined : String(value.raster_source).trim();
-  const minCanvasSide = route === 'compose' && !entry && nonEmptyString(value.raster_source) ? 1 : 128;
+  const budget = isRecord(value.generation_budget) ? value.generation_budget : {};
+  const maxCalls = Number(budget.max_calls);
+  // A local edit can trim an existing image below the generation canvas minimum.
+  const localRaster = route === 'compose' || (route === 'edit' && (budget.max_calls === 0 || budget.max_calls === '0'));
+  const minCanvasSide = localRaster && !entry && nonEmptyString(value.raster_source) ? 1 : 128;
   const canvas = isRecord(value.canvas) ? value.canvas : {};
   const width = Number(canvas.width);
   const height = Number(canvas.height);
@@ -481,8 +485,6 @@ export function validateImageStudioManifest(value: unknown): {
     }
   }
 
-  const budget = isRecord(value.generation_budget) ? value.generation_budget : {};
-  const maxCalls = Number(budget.max_calls);
   if (!Number.isInteger(maxCalls) || maxCalls < 0 || maxCalls > 2) {
     pushIssue(issues, 'E_MANIFEST_GENERATION_BUDGET', 'generation_budget.max_calls must be an integer from 0 to 2.');
   } else if (route === 'compose' && maxCalls !== 0) {

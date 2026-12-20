@@ -9,6 +9,37 @@ import { bayerDng } from '../../eval/model-eval/regression/raw-fixture';
 const modulePath = path.resolve(__dirname, '../../src/main/features/image_studio.ts');
 const scores = { intent_alignment: 90, composition: 90, craft: 90, text_legibility: 90, defect_freedom: 90, specificity: 90 };
 
+test('exports a small offline raster edit at its reviewed pixel size', async ({ sdkOrkas: orkas }) => {
+  const canvas = { width: 9, height: 13 };
+  const project = path.dirname(orkas.createWorkspaceFile('stamp/image-manifest.json', JSON.stringify({
+    schema_version: 1, route: 'edit', canvas, raster_source: 'candidate.png', generation_budget: { max_calls: 0 },
+    brief: { purpose: 'Rotate a stamp', audience: 'Owner', required_copy: [], must_include: [], must_avoid: [] },
+    art_direction: { subject_world: 'Stamp', one_job: 'Rotate', visual_tradition: 'Pixel art', composition: 'Original',
+      signature_device: 'Stamp', typography: 'None', color_light_material: 'Original colors' },
+    references: [{ id: 'stamp', path: 'original.png', role: 'edit_source', strength: 1, required: true,
+      preserve: ['color'], may_change: ['orientation'], region_ids: [] }],
+    reference_intent: { mode: 'edit', basis: 'user', instructions: ['Rotate clockwise'], minimum_score: 80 },
+  })));
+  const original = await sharp({ create: { width: 13, height: 9, channels: 4, background: '#58c044' } }).png().toBuffer();
+  const candidate = await sharp(original).rotate(90).png().toBuffer();
+  writeFileSync(path.join(project, 'original.png'), original);
+  writeFileSync(path.join(project, 'candidate.png'), candidate);
+  const output = path.join(project, 'final.png');
+  await orkas.electronApp!.evaluate(async (_, args) => {
+    const studio = (process as any).mainModule.require(args.modulePath);
+    const { stateAbsPath } = args;
+    const inspection = await studio.recordRasterEvidence({ projectDirAbs: args.project, stateAbsPath });
+    if (!inspection.ok) throw new Error(JSON.stringify(inspection.blockers));
+    await studio.submitImageStudioDesignReview({ stateAbsPath, evidenceAbsPath: inspection.evidence_path,
+      verdict: 'passed', scope: 'Check source colors', findings: [], qualityScores: { ...args.scores, reference_fidelity: 90 } });
+    await studio.exportImageStudioProject({ stateAbsPath, outputAbsPath: args.output, format: 'png' });
+  }, { modulePath, project, output, stateAbsPath: path.join(project, 'state.json'), scores });
+  const delivered = await sharp(output).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  expect(delivered.info).toMatchObject({ ...canvas, channels: 4 });
+  expect(delivered.data.equals(await sharp(candidate).ensureAlpha().raw().toBuffer())).toBe(true);
+  expect(readFileSync(path.join(project, 'original.png'))).toEqual(original);
+});
+
 test('reproduces at source size and preserves every pixel outside the approved title region', async ({ sdkOrkas: orkas }) => {
   const canvas = { width: 1200, height: 1500 };
   const title = { left: 120, top: 500, width: 940, height: 240 };
