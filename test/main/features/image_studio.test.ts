@@ -120,6 +120,28 @@ describe('ImageStudio project contract', () => {
     expect(validateImageStudioManifest(manifest({ entry: 'index.html', raster_source: 'source.png' })).issues.map(item => item.code)).toContain('E_MANIFEST_FINAL_SOURCE_CONFLICT');
   });
 
+  it('preserves small raster sizes only for source edits with no generation calls', () => {
+    const edit = manifest({
+      route: 'edit', raster_source: 'trimmed.png', canvas: { width: 9, height: 13 },
+      references: [{ id: 'stamp', path: 'stamp.png', role: 'edit_source', strength: 1, required: true,
+        preserve: ['soft edges'], may_change: ['orientation'], region_ids: [] }],
+      reference_intent: { mode: 'edit', basis: 'user', instructions: ['Rotate and trim'], minimum_score: 80 },
+    });
+    expect(validateImageStudioManifest(edit).issues).toEqual([]);
+    expect(validateImageStudioManifest({ ...edit, generation_budget: { max_calls: '0' } }).issues).toEqual([]);
+    for (const patch of [
+      { generation_budget: { max_calls: 1 } },
+      { generation_budget: { max_calls: null } },
+      { generation_budget: { max_calls: 'invalid' } },
+      { generation_budget: undefined },
+      { raster_source: undefined, entry: 'index.html' },
+      { canvas: { width: 0, height: 13 } },
+    ]) {
+      expect(validateImageStudioManifest({ ...edit, ...patch }).issues.map(issue => issue.code))
+        .toContain('E_MANIFEST_CANVAS_WIDTH');
+    }
+  });
+
   it('accepts original pixel dimensions for local raster composition while keeping other canvas limits', () => {
     for (const canvas of [{ width: 1, height: 1 }, { width: 256, height: 40 }]) {
       const result = validateImageStudioManifest(manifest({ canvas, raster_source: 'candidate.png' }));
