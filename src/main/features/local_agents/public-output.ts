@@ -109,15 +109,20 @@ function parseCodexFileCitationPresentationLine(line: string): ParsedCodexFileCi
   return { citation, replacement: leading };
 }
 
-function markdownFenceToken(line: string): string {
-  const match = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
-  return match?.[1] || '';
-}
-
-function isClosingMarkdownFence(token: string, openFence: string): boolean {
-  return !!token
-    && token[0] === openFence[0]
-    && token.length >= openFence.length;
+// Preview, final output and history must agree on which lines are examples.
+function createCodexCitationParser() {
+  let openFence = '';
+  return (line: string): ParsedCodexFileCitationLine | null => {
+    const match = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+    if (match) {
+      const token = match[1];
+      if (!openFence) openFence = token;
+      else if (token[0] === openFence[0] && token.length >= openFence.length
+          && /^[ \t]*\r?$/u.test(line.slice(match[0].length))) openFence = '';
+      return null;
+    }
+    return openFence ? null : parseCodexFileCitationPresentationLine(line);
+  };
 }
 
 function resolveCitationPath(rawPath: string, workingDir?: string): string | null {
@@ -146,22 +151,10 @@ function normalizeCodexFileCitations(args: {
 
   const published = new Set<string>();
   const kept: string[] = [];
-  let openFence = '';
+  const parseLine = createCodexCitationParser();
   let removed = false;
-  for (const line of text.replace(/\r/g, '').split('\n')) {
-    const fence = markdownFenceToken(line);
-    if (fence) {
-      if (!openFence) openFence = fence;
-      else if (isClosingMarkdownFence(fence, openFence)) openFence = '';
-      kept.push(line);
-      continue;
-    }
-    if (openFence) {
-      kept.push(line);
-      continue;
-    }
-
-    const parsed = parseCodexFileCitationPresentationLine(line);
+  for (const line of text.split('\n')) {
+    const parsed = parseLine(line);
     if (!parsed) {
       kept.push(line);
       continue;
@@ -178,9 +171,11 @@ function normalizeCodexFileCitations(args: {
     kept.push(line);
   }
 
-  const normalizedText = removed
-    ? kept.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()
-    : text;
+  // Drop blank separators at the end, never reflow the body or trim a code line.
+  if (removed) {
+    while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+  }
+  const normalizedText = removed ? kept.join('\n').replace(/\r$/u, '') : text;
   return { text: normalizedText, publishedPaths: Array.from(published) };
 }
 
@@ -244,16 +239,9 @@ export function persistedCodexOutputCitations(text: string): string[] {
   if (!source.includes(CODEX_FILE_CITATION_PREFIX)) return [];
 
   const found = new Set<string>();
-  let openFence = '';
-  for (const line of source.replace(/\r/g, '').split('\n')) {
-    const fence = markdownFenceToken(line);
-    if (fence) {
-      if (!openFence) openFence = fence;
-      else if (isClosingMarkdownFence(fence, openFence)) openFence = '';
-      continue;
-    }
-    if (openFence) continue;
-    const parsed = parseCodexFileCitationPresentationLine(line);
+  const parseLine = createCodexCitationParser();
+  for (const line of source.split('\n')) {
+    const parsed = parseLine(line);
     if (!parsed || parsed.citation.purpose !== 'output') continue;
     found.add(parsed.citation.path);
   }
@@ -283,7 +271,7 @@ export function storedProducedPaths(value: unknown): string[] {
 export class CodexFileCitationStreamFilter {
   private buffer = '';
 
-  private openFence = '';
+  private readonly parseLine = createCodexCitationParser();
 
   push(chunk: string): string {
     this.buffer += String(chunk || '').replace(/\r/g, '');
@@ -305,16 +293,8 @@ export class CodexFileCitationStreamFilter {
   }
 
   private filterCompleteLine(line: string, ending: string): string {
-    const fence = markdownFenceToken(line);
-    if (fence) {
-      if (!this.openFence) this.openFence = fence;
-      else if (isClosingMarkdownFence(fence, this.openFence)) this.openFence = '';
-      return `${line}${ending}`;
-    }
-    if (!this.openFence) {
-      const parsed = parseCodexFileCitationPresentationLine(line);
-      if (parsed) return `${parsed.replacement}${parsed.replacement ? ending : ''}`;
-    }
+    const parsed = this.parseLine(line);
+    if (parsed) return parsed.replacement ? parsed.replacement + ending : '';
     return `${line}${ending}`;
   }
 }
