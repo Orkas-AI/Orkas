@@ -116,6 +116,38 @@ for (const { canvas, overlay } of [
   });
 }
 
+test('preserves the reviewed straight alpha colors in a raster PNG export', async ({ sdkOrkas: orkas }) => {
+  const canvas = { width: 137, height: 145 };
+  const project = path.dirname(orkas.createWorkspaceFile('stamp/image-manifest.json', JSON.stringify({
+    schema_version: 1, route: 'edit', canvas, raster_source: 'candidate.png', generation_budget: { max_calls: 0 },
+    brief: { purpose: 'Rotate a stamp', audience: 'Owner', required_copy: [], must_include: [], must_avoid: [] },
+    art_direction: { subject_world: 'Stamp', one_job: 'Rotate', visual_tradition: 'Pixel art', composition: 'Original',
+      signature_device: 'Stamp', typography: 'None', color_light_material: 'Original colors' },
+    references: [{ id: 'stamp', path: 'original.png', role: 'edit_source', strength: 1, required: true,
+      preserve: ['color'], may_change: ['orientation'], region_ids: [] }],
+    reference_intent: { mode: 'edit', basis: 'user', instructions: ['Rotate clockwise'], minimum_score: 80 },
+  })));
+  const original = await sharp({ create: { width: canvas.height, height: canvas.width,
+    channels: 4, background: '#58c0447f' } }).png().toBuffer();
+  const candidate = await sharp(original).rotate(90).withExif({ IFD0: { Artist: 'Fixture author' } }).png().toBuffer();
+  writeFileSync(path.join(project, 'original.png'), original);
+  writeFileSync(path.join(project, 'candidate.png'), candidate);
+  const output = path.join(project, 'final.png');
+  await orkas.electronApp!.evaluate(async (_, args) => {
+    const studio = (process as any).mainModule.require(args.modulePath);
+    const { stateAbsPath } = args;
+    const inspection = await studio.recordRasterEvidence({ projectDirAbs: args.project, stateAbsPath });
+    if (!inspection.ok) throw new Error(JSON.stringify(inspection.blockers));
+    await studio.submitImageStudioDesignReview({ stateAbsPath, evidenceAbsPath: inspection.evidence_path,
+      verdict: 'passed', scope: 'Check source colors', findings: [], qualityScores: { ...args.scores, reference_fidelity: 90 } });
+    await studio.exportImageStudioProject({ stateAbsPath, outputAbsPath: args.output, format: 'png' });
+  }, { modulePath, project, output, stateAbsPath: path.join(project, 'state.json'), scores });
+  expect((await sharp(candidate).metadata()).exif).toBeDefined();
+  expect((await sharp(output).metadata()).exif).toBeUndefined();
+  const delivered = await sharp(output).ensureAlpha().raw().toBuffer();
+  expect(delivered.equals(await sharp(candidate).ensureAlpha().raw().toBuffer())).toBe(true);
+});
+
 test('exports the verified pixels when evidence is replaced during validation and rechecks the next request', async ({ sdkOrkas: orkas }) => {
   for (const format of ['png', 'jpeg'] as const) {
     const input = createPoster(orkas, `verified-export-${format}`, '');

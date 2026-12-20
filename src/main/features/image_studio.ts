@@ -870,7 +870,7 @@ async function collectManifestReferenceResources(
   return resources;
 }
 
-async function sha256Files(parts: Array<{ label: string; absPath: string; content?: string }>): Promise<string> {
+async function sha256Files(parts: Array<{ label: string; absPath: string; content?: string | Buffer }>): Promise<string> {
   const hash = crypto.createHash('sha256');
   for (const part of parts.sort((a, b) => a.label.localeCompare(b.label))) {
     hash.update(part.label);
@@ -928,6 +928,7 @@ export async function inspectImageStudioProject(
   projectDirAbs: string,
   explicitRasterAbsPath?: string,
   pageId?: string,
+  captureRaster?: (bytes: Buffer) => void,
 ): Promise<ImageStudioInspection> {
   const projectDir = path.resolve(projectDirAbs);
   const read = await readManifest(projectDir, pageId);
@@ -1021,11 +1022,14 @@ export async function inspectImageStudioProject(
     if (analysis.width !== manifest.canvas.width || analysis.height !== manifest.canvas.height) {
       pushIssue(blockers, 'E_RASTER_CANVAS_SIZE_MISMATCH', `Raster is ${analysis.width}x${analysis.height}; manifest canvas is ${manifest.canvas.width}x${manifest.canvas.height}.`);
     }
+    // Use the same input for signing and export. The file can change after validation.
+    const rasterBytes = captureRaster ? await fs.readFile(sourceAbs) : undefined;
     const signature = await sha256Files([
       { label: 'image-manifest.json', absPath: read.manifestPath },
-      { label: `raster:${serializedProjectRelativePath(projectDir, sourceAbs)}`, absPath: sourceAbs },
+      { label: `raster:${serializedProjectRelativePath(projectDir, sourceAbs)}`, absPath: sourceAbs, content: rasterBytes },
       ...referenceResources.map(({ reference, absPath }) => ({ label: `reference:${reference.id}:${reference.path}`, absPath })),
     ]);
+    if (rasterBytes) captureRaster?.(rasterBytes);
     return {
       ok: blockers.length === 0,
       route: manifest.route,
@@ -1458,10 +1462,10 @@ export async function imageStudioEvidencePixelsMatch(state: Pick<ImageStudioEvid
   return imageStudioBytesHash(image.toBitmap()) === state.image_hash;
 }
 
-async function readCurrentEvidenceSources(stateAbsPath: string) {
+async function readCurrentEvidenceSources(stateAbsPath: string, captureRaster?: (bytes: Buffer) => void) {
   const state = await readImageStudioEvidenceState(stateAbsPath);
   if (!state) throw new Error('E_IMAGE_REVIEW_EVIDENCE_REQUIRED: inspect or snapshot the current image first.');
-  const inspection = await inspectImageStudioProject(state.project_dir, state.source_path, state.page_id);
+  const inspection = await inspectImageStudioProject(state.project_dir, state.source_path, state.page_id, captureRaster);
   if (!inspection.ok || inspection.signature !== state.signature) {
     throw new Error('E_IMAGE_REVIEW_EVIDENCE_STALE: project sources changed after the evidence was captured.');
   }
@@ -1474,8 +1478,8 @@ function assertEvidencePixelsMatch(matches: boolean): void {
   }
 }
 
-async function readVerifiedEvidence(stateAbsPath: string) {
-  const { state, inspection } = await readCurrentEvidenceSources(stateAbsPath);
+async function readVerifiedEvidence(stateAbsPath: string, captureRaster?: (bytes: Buffer) => void) {
+  const { state, inspection } = await readCurrentEvidenceSources(stateAbsPath, captureRaster);
   const image = await nativeImageFromPath(state.evidence_path);
   const analysis = analyzeNativeImage(image);
   assertEvidencePixelsMatch(analysis.hash === state.image_hash);
@@ -1553,7 +1557,12 @@ export async function exportImageStudioProject(input: {
   finalizeOutput?: (absPath: string) => Promise<void>;
   onVerifiedPng?: (absPath: string, version: string) => void;
 }): Promise<{ output_path: string; signature: string; is_generation: boolean; image: ReturnType<typeof analyzeNativeImage> }> {
-  const { state, inspection, image, analysis } = await readVerifiedEvidence(input.stateAbsPath);
+  let rasterPng: Buffer | undefined;
+  const { state, inspection, image, analysis } = await readVerifiedEvidence(input.stateAbsPath, input.format === 'png'
+    ? bytes => {
+      if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) rasterPng = bytes;
+    }
+    : undefined);
   if (!imageStudioEvidenceIsGeneration(state)
     && (!state.review || state.review.verdict !== 'passed' || state.review.signature !== state.signature)) {
     throw new Error('E_IMAGE_REVIEW_PASS_REQUIRED: the exact current evidence needs a passing design review before export.');
@@ -1634,8 +1643,20 @@ export async function exportImageStudioProject(input: {
     } catch (error) { await fs.rm(input.outputAbsPath, { force: true }); throw error; }
     return { output_path: input.outputAbsPath, signature: state.signature, is_generation: imageStudioEvidenceIsGeneration(state), image: analysis };
   }
-  const bytes = input.format === 'jpeg' ? image.toJPEG(92) : image.toPNG();
+  // NativeImage premultiplies RGB by alpha, so its PNG round trip can
+  // change soft edges. Re-encode the reviewed PNG without copying metadata.
+  let bytes: Buffer;
+  if (input.format === 'jpeg') bytes = image.toJPEG(92);
+  else if (rasterPng) {
+    input.signal?.throwIfAborted();
+    const { data } = await encodeImage(rasterPng, { format: 'png' });
+    const { nativeImage } = await import('electron');
+    // If color management differs between decoders, keep the reviewed rendering.
+    const decoded = nativeImage.createFromBuffer(data);
+    bytes = !decoded.isEmpty() && imageStudioBytesHash(decoded.toBitmap()) === state.image_hash ? data : image.toPNG();
+  } else bytes = image.toPNG();
   await fs.mkdir(path.dirname(input.outputAbsPath), { recursive: true });
+  if (rasterPng) input.signal?.throwIfAborted();
   await fs.writeFile(input.outputAbsPath, bytes);
   await input.finalizeOutput?.(input.outputAbsPath);
   const pngVersion = input.format === 'png' && input.onVerifiedPng
