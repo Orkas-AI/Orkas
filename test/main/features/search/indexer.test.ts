@@ -6,7 +6,7 @@ import * as path from 'node:path';
 // Pass-through by default. One case needs to hold a single `stat` so two
 // deferred upserts would reach the index out of order; the namespace of a
 // built-in cannot be spied, so the seam lives here.
-const statHook = vi.hoisted(() => ({ holdNextChatStat: false, holdNextCatalogStat: false, holdMs: 40 }));
+const statHook = vi.hoisted(() => ({ holdNextChatStat: false, holdNextCatalogStat: false, holdMs: 40, appendClose: undefined as (() => void) | undefined }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   const stat = (async (target: unknown, ...rest: unknown[]) => {
@@ -20,7 +20,17 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }
     return (actual.stat as (...args: unknown[]) => unknown)(target, ...rest);
   }) as typeof actual.stat;
-  return { ...actual, default: { ...actual, stat }, stat };
+  const open: typeof actual.open = async (...args) => {
+    const handle = await actual.open(...args);
+    if (args[1] === 'a' && statHook.appendClose) {
+      const close = handle.close.bind(handle);
+      const afterClose = statHook.appendClose;
+      statHook.appendClose = undefined;
+      handle.close = async () => { await close(); afterClose(); };
+    }
+    return handle;
+  };
+  return { ...actual, default: { ...actual, stat, open }, stat, open };
 });
 
 const searchDiagnosticLog = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
@@ -110,6 +120,49 @@ function appendChat(uid: string, cid: string, message: unknown): void {
   const file = path.join(tmpDir, uid, 'cloud', 'chats', `${cid}.jsonl`);
   fs.appendFileSync(file, JSON.stringify(message) + '\n');
 }
+
+it.each(['finalized', 'replaced', 'missing'] as const)(
+  'indexes the latest message when Windows closes its writer (%s)',
+  async outcome => {
+    const ix = await loadIndexer();
+    const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+    const cid = 'closing-receipt';
+    const file = conversationMessageFile(TEST_UID, cid);
+    const text = 'closingstampmark';
+    const replacement = 'differentmsgmark';
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    statHook.appendClose = () => {
+      if (outcome === 'finalized') fs.utimesSync(file, 1600000000, 1600000000);
+      if (outcome === 'missing') fs.unlinkSync(file);
+      if (outcome === 'replaced') {
+        const bytes = fs.readFileSync(file, 'utf8');
+        const edited = bytes.replace(text, replacement);
+        expect(Buffer.byteLength(edited)).toBe(Buffer.byteLength(bytes));
+        fs.writeFileSync(file + '.new', edited);
+        fs.renameSync(file + '.new', file);
+      }
+    };
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const result = await appendJsonlAtomic(file, { role: 'assistant', content: text }, true).finally(() => {
+      Object.defineProperty(process, 'platform', platform);
+      statHook.appendClose = undefined;
+    });
+
+    expect(result.msgIndex).toBe(0);
+    expect(result.source).toBeDefined();
+    await ix.indexChatMessage(TEST_UID, cid, result.msgIndex, result.source!);
+    if (outcome === 'finalized') {
+      expect(await chatTermIsIndexed(TEST_UID, text)).toBe(true);
+      expect(await chatDoc(TEST_UID, cid, 0)).toBeDefined();
+    } else {
+      expect(await chatDocIds()).toEqual([]);
+      await ix.reconcileChatsIndex(TEST_UID);
+      expect(await chatTermIsIndexed(TEST_UID, text)).toBe(false);
+      expect(await chatTermIsIndexed(TEST_UID, replacement)).toBe(outcome === 'replaced');
+    }
+  },
+);
 
 describe('search/indexer › reconcileContextsIndex', () => {
   it('returns silently when CONTEXTS_DIR is missing', async () => {

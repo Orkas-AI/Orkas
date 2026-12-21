@@ -494,6 +494,15 @@ export async function appendJsonlAtomic<T>(filePath: string, record: T, withSour
             beforeMtime: before.mtimeMs, mtime: after.mtimeMs, size: after.size,
             beforeStamp: indexedJsonlStampFromStat(before), stamp: indexedJsonlStampFromStat(after) };
         } finally { await handle.close(); }
+        // Windows can finalize the last-write time on close. Keep the handle's
+        // identity and byte range even if the path was moved or replaced.
+        if (process.platform === 'win32') {
+          const closed = await fsp.stat(filePath).catch(() => undefined);
+          if (closed && closed.dev === source.dev && closed.ino === source.ino && closed.size === source.size) {
+            source.mtime = closed.mtimeMs;
+            source.stamp = indexedJsonlStampFromStat(closed);
+          }
+        }
       } else await fsp.appendFile(filePath, line, 'utf8');
     } catch (error) {
       // A failed write may have left part of this line. Recount on the next
