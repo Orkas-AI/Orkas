@@ -169,6 +169,38 @@ describe('shipVideoFile against a timeline', () => {
     expect(codes(result)).toContain('DELIVERY_NARRATION_OVERLAP');
   });
 
+  // 2026-12-19: a page video's manifest.json could not be read, so check and render failed. The
+  // Agent rendered the file itself and accepted the findings; the version lost its video and the
+  // canvas showed the film apart from its storyboard.
+  it('delivers a file named for a video only while that video has a readable timeline', async () => {
+    const root = makeRoot();
+    const { production, video } = project(root, { schema_version: 3, id: 'main', label: 'Ad' });
+    const manifest = path.join(video, 'manifest.json');
+    const file = path.join(root, 'own-render.mp4');
+    picture(file, 2);
+    const anyway = { codes: ['TIMELINE_SCHEMA_INVALID', 'PROJECT_FILE_NOT_JSON', 'TIMELINE_MANIFEST_MISSING'], reason: 'Deliver it anyway' };
+    const ship = (override?: typeof anyway) => shipVideoFile({
+      productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file, ...(override ? { override } : {}),
+    });
+    for (const result of [await ship(), await ship(anyway)]) {
+      expect(result).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_NO_TIMELINE', message: expect.stringContaining('video.render') });
+      expect(codes(result)).toContain('TIMELINE_SCHEMA_INVALID');
+    }
+    fs.writeFileSync(manifest, '{"schema_version": 3,');
+    expect(await ship(anyway)).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_NO_TIMELINE' });
+    // A video cut only with ffmpeg has no timeline: it is delivered without naming one.
+    fs.rmSync(manifest);
+    expect(await ship(anyway)).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_NO_TIMELINE', message: expect.stringContaining('without video_id') });
+    expect(fs.existsSync(path.join(production, 'versions.json'))).toBe(false);
+
+    fs.writeFileSync(manifest, JSON.stringify(timeline([{ id: 'a', duration: 2 }])));
+    expect(await ship()).toMatchObject({ ok: true, version: { id: 'v1', video_id: 'main' } });
+    const direct = await shipVideoFile({ productionDirAbs: production, allowedRoots: [root], videoPathAbs: file });
+    expect(direct).toMatchObject({ ok: true, version: { id: 'v2' } });
+    expect(JSON.parse(fs.readFileSync(path.join(production, 'versions.json'), 'utf8')).versions
+      .map((cut: { video_id?: string }) => cut.video_id ?? null)).toEqual(['main', null]);
+  }, 60_000);
+
   it('leaves a frame of each delivered scene for whatever shows the scenes', async () => {
     const root = makeRoot();
     const { production, video } = project(root, timeline([{ id: 'a', duration: 1 }, { id: 'b', duration: 2 }]));

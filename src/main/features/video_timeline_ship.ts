@@ -907,6 +907,22 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
     : null;
   if (declared) issues.push(...declared.issues);
   const timeline = declared?.timeline ?? null;
+  // A file named for a video is recorded under it, so that video's timeline must be readable.
+  // On 2026-12-19 accepted timeline findings delivered a hand-rendered film without its video,
+  // and the canvas showed it apart from its storyboard. No accepted finding waives this.
+  if (p.videoDirAbs && declared && !timeline) {
+    const name = path.basename(p.videoDirAbs);
+    const unreadable = declared.issues.filter((issue) => issue.severity === 'error');
+    return {
+      ok: false,
+      op,
+      errorCode: 'E_VIDEO_SHIP_NO_TIMELINE',
+      message: unreadable.some((issue) => issue.code === 'TIMELINE_MANIFEST_MISSING')
+        ? `videos/${name} has no manifest.json, so no file can be delivered as that video. A video cut only with ffmpeg or edit_video has no timeline: deliver it without video_id.`
+        : `videos/${name}/manifest.json cannot be read as a timeline, so no file can be delivered as that video, whatever findings are accepted. Fix the issues listed, check it, render it with video.render and deliver the file video.render returns.`,
+      issues: unreadable,
+    };
+  }
   if (timeline && previewDirAbs && timeline.sceneEnds.slice(0, DELIVERED_SCENE_FRAMES_MAX).some((scene, index) =>
     !isPathAllowed(path.join(previewDirAbs, `${String(index + 1).padStart(2, '0')}-${scene.id}-end.png`), [p.productionDirAbs]))) {
     return { ok: false, op, errorCode: 'E_VIDEO_SHIP_OUT_OF_SCOPE', message: 'That file is outside the files this task can use.' };
