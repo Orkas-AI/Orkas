@@ -988,6 +988,13 @@ describe('local_agents/bridge › auth + skills', () => {
         operations: [{ action: 'replace', old_text: 'Corrected decision.', content: 'Updated decision.' }, { action: 'add', content: 'Second decision.' }] });
       expect(batch.result).toMatchObject({ ok: true, changed: true });
       expect([...memory.listEntries(TEST_UID, { project: pid }).entries].sort()).toEqual(['Second decision.', 'Updated decision.']);
+      const current = memory.listEntries(TEST_UID, { project: pid });
+      const selector = { id: current.items!.find(item => item.text === 'Second decision.')!.id, old_text: 'Updated decision.' };
+      for (const operation of [{ action: 'remove' }, { action: 'replace', content: 'Ambiguous edit.' }]) {
+        const refused = await call('memory.agent', { target: 'project', ...operation, ...selector });
+        expect(refused.ok).toBe(false);
+        expect(memory.listEntries(TEST_UID, { project: pid })).toEqual(current);
+      }
       const staleBatch = await call('memory.agent', { action: 'batch', target: 'project', expected_revision: snapshot.revision,
         operations: [{ action: 'remove', old_text: 'Updated decision.' }] });
       expect(staleBatch.result).toMatchObject({ ok: false, error: expect.stringContaining('conflict') });

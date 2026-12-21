@@ -498,6 +498,9 @@ export function applyMemoryBatch(
       : op.action === 'replace' ? ['action', 'old_text', 'id', 'content']
       : op.action === 'remove' ? ['action', 'old_text', 'id'] : null;
     if (!allowed || Object.keys(op).some(key => !allowed.includes(key))) return fail('invalid batch operation fields');
+    if (typeof op.id === 'string' && op.id.trim() && typeof op.old_text === 'string' && op.old_text.trim()) {
+      return fail('batch id and old_text are mutually exclusive');
+    }
     let text = '';
     if (op.action !== 'remove') {
       if (typeof op.content !== 'string') return fail('batch content is required');
@@ -564,6 +567,9 @@ function applySectionBatch(
       : op.action === 'replace' ? ['action', 'old_text', 'id', 'content']
       : op.action === 'remove' ? ['action', 'old_text', 'id'] : null;
     if (!allowed || Object.keys(op).some(key => !allowed.includes(key))) return fail('invalid batch operation fields');
+    if (typeof op.id === 'string' && op.id.trim() && typeof op.old_text === 'string' && op.old_text.trim()) {
+      return fail('batch id and old_text are mutually exclusive');
+    }
     let text = '';
     if (op.action !== 'remove') {
       if (typeof op.content !== 'string') return fail('batch content is required');

@@ -635,7 +635,6 @@ function _buildMethods(
       if (target !== 'user' && !(target === 'project' && projectWritable)) {
         throw new Error(projectWritable ? 'target must be "project" or "user"' : 'target must be "user"');
       }
-      const selector = String(params.id || params.old_text || '');
       if (target === 'user') {
         switch (action) {
           case 'list': return memory.toolListReceipt(opts.uid, 'user');
@@ -648,6 +647,12 @@ function _buildMethods(
       assertActive();
       const scope = { project: opts.projectId! };
       const writeOpts = { signal: call.signal, modelWriter: 'cli' as const };
+      const id = typeof params.id === 'string' ? params.id.trim() : '';
+      const oldText = typeof params.old_text === 'string' ? params.old_text : '';
+      if ((action === 'replace' || action === 'remove') && id && oldText.trim()) {
+        throw new Error('id and old_text are mutually exclusive');
+      }
+      const selector = id || oldText;
       switch (action) {
         case 'batch': return memory.toolWriteReceipt(await batchMemoryEntries(opts.uid, scope, params.expected_revision, params.operations, writeOpts));
         case 'add': return memory.toolWriteReceipt(await addMemoryEntry(opts.uid, scope, String(params.content || ''), writeOpts));
