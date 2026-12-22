@@ -122,6 +122,54 @@ describe('local_agents/spawn-command', () => {
     }
   });
 
+  it.each(['win32', 'darwin', 'linux'] as const)('isolates packaged esbuild from CLI project builds on %s', (platform) => {
+    const paths = platform === 'win32' ? path.win32 : path.posix;
+    const resources = platform === 'win32' ? 'C:\\Example App\\resources' : '/Example App/resources';
+    const key = platform === 'win32' ? 'Esbuild_Binary_Path' : 'ESBUILD_BINARY_PATH';
+    const binary = paths.join(resources, 'app.asar.unpacked', 'node_modules', '@esbuild',
+      platform + '-' + process.arch, platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
+    const original = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+    Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true });
+    try {
+      const env = { [key]: binary };
+      expect(buildCliSpawnEnv('cli', env, platform)[key]).toBeUndefined();
+      expect(env[key]).toBe(binary);
+      const custom = paths.join(resources, 'custom', 'esbuild');
+      expect(buildCliSpawnEnv('cli', { [key]: custom }, platform)[key]).toBe(custom);
+      const other = binary.replace('Example App', 'Another App');
+      expect(buildCliSpawnEnv('cli', { [key]: other }, platform)[key]).toBe(other);
+    } finally {
+      if (original) Object.defineProperty(process, 'resourcesPath', original);
+      else Reflect.deleteProperty(process, 'resourcesPath');
+    }
+  });
+
+  it('starts a real CLI child without passing the app binary to its project build', async () => {
+    const resources = path.join(os.tmpdir(), 'example packaged app', 'resources');
+    const bundled = path.join(resources, 'app.asar.unpacked', 'node_modules', '@esbuild',
+      process.platform + '-' + process.arch, process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
+    const original = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+    Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true });
+    try {
+      const child = spawnCli(TEST_NODE, ['-p', 'JSON.stringify(process.env.ESBUILD_BINARY_PATH ?? null)'], os.tmpdir(),
+        { ...process.env, ESBUILD_BINARY_PATH: bundled });
+      let output = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      expect(exitCode, stderr).toBe(0);
+      expect(stderr).toBe('');
+      expect(JSON.parse(output)).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(process, 'resourcesPath', original);
+      else Reflect.deleteProperty(process, 'resourcesPath');
+    }
+  });
+
   it('augments a minimal macOS GUI PATH for npm-installed CLIs', () => {
     const env = buildCliSpawnEnv(
       '/Users/user/.npm-global/bin/codex',

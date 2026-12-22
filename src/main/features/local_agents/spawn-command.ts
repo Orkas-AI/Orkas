@@ -39,6 +39,18 @@ export function buildCliSpawnEnv(
   delete out.ELECTRON_NO_ASAR;
   const delimiter = platform === 'win32' ? ';' : ':';
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  // bootstrap.cjs pins esbuild for Orkas's own loader. Project builds must
+  // resolve their own version. Preserve user overrides and the parent env.
+  if (process.resourcesPath) {
+    const bundled = pathApi.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules',
+      '@esbuild', platform + '-' + process.arch, platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
+    const keys = platform === 'win32'
+      ? Object.keys(out).filter(key => key.toUpperCase() === 'ESBUILD_BINARY_PATH')
+      : ['ESBUILD_BINARY_PATH'];
+    for (const key of keys) {
+      if (out[key] === bundled) delete out[key];
+    }
+  }
   // Node's `spawn({ cwd })` does not rewrite an explicitly inherited PWD.
   // Some POSIX CLIs prefer PWD over getcwd(), so give them the same resolved
   // directory the process will actually start in. PWD has no equivalent
