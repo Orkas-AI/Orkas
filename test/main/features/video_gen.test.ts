@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { bundledFfmpegPaths } from '../../../src/main/util/bundled-runtime';
 
 const mocks = vi.hoisted(() => ({
   profiles: [] as Array<{
@@ -11,6 +13,8 @@ const mocks = vi.hoisted(() => ({
     apiKey: string;
     label: string;
     createdAt: number;
+    workspaceId?: string;
+    region?: string;
   }>,
   registerGeneratedMediaUrl: vi.fn(),
   downloadBinaryWithProxyPolicy: vi.fn(),
@@ -92,6 +96,63 @@ describe('native Doubao model serialization', () => {
     expect(posts).toHaveLength(1);
     expect(posts[0]).toMatchObject({ model: 'doubao-seedance-2-5-flash-261115', omni_reference_task_type: 'edit', duration: -1,
       content: expect.arrayContaining([expect.objectContaining({ type: 'video_url', role: 'reference_video' })]) });
+  });
+});
+
+describe('native Wan video request lifecycle', () => {
+  it.each(['cn-beijing', 'ap-southeast-1'])('polls the accepted Wan job with query headers in %s', async region => {
+    const base = `https://workspace123.${region}.maas.aliyuncs.com/api/v1`;
+    const videoUrl = 'https://video.example/wan.mp4';
+    mocks.profiles = [
+      { id: 'wan', label: 'Wan', provider: 'aliyun', model: 'wan3.0-video', apiKey: 'fixture-key',
+        region, workspaceId: 'workspace123', createdAt: 1 },
+    ];
+    const input = path.join(tmpDir, 'wan-fixture.mp4');
+    const { ffmpeg, ffprobe } = bundledFfmpegPaths();
+    const media = spawnSync(ffmpeg!, ['-nostdin', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=teal:s=1280x720:r=8:d=1', '-c:v', 'libx264',
+      '-threads', '2', '-pix_fmt', 'yuv420p', input], { encoding: 'utf8', timeout: 30_000 });
+    expect(media.stderr).toBe('');
+    expect(media.status).toBe(0);
+    const clip = fs.readFileSync(input);
+    mocks.downloadBinaryWithProxyPolicy.mockImplementation(async (url, options) => {
+      expect(url).toBe(videoUrl);
+      expect(new Headers(options?.headers).has('authorization')).toBe(false);
+      options?.validate?.(clip);
+      return { body: clip, finalUrl: videoUrl };
+    });
+    let queries = 0;
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      if (url === base + '/services/aigc/video-generation/video-synthesis' && init?.method === 'POST') {
+        expect(headers.get('authorization')).toBe('Bearer fixture-key');
+        expect(headers.get('x-dashscope-async')).toBe('enable');
+        expect(headers.get('content-type')).toBe('application/json');
+        expect(JSON.parse(String(init.body))).toMatchObject({ model: 'wan3.0-video' });
+        return Response.json({ output: { task_id: 'wan-job' } });
+      }
+      if (url === base + '/tasks/wan-job' && init?.method === 'GET') {
+        if (headers.has('x-dashscope-async') || headers.has('content-type')
+          || headers.get('authorization') !== 'Bearer fixture-key') {
+          return Response.json({ code: 'InvalidHeader' }, { status: 400 });
+        }
+        if (++queries === 1) return Response.json({ output: { task_status: 'RUNNING' } });
+        return Response.json({ output: { task_status: 'SUCCEEDED', video_url: videoUrl } });
+      }
+      throw new Error(`unexpected fixture request: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const output = path.join(tmpDir, 'wan-output.mp4');
+    const result = await generateVideo({ prompt: 'A quiet landscape', outputAbsPath: output,
+      resolution: '720p', pollIntervalMs: 1, timeoutMs: 5000 });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, provider: 'aliyun', taskId: 'wan-job' });
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(queries).toBe(2);
+    const probe = spawnSync(ffprobe!, ['-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height', '-of', 'json', output], { encoding: 'utf8', timeout: 30_000 });
+    expect(probe.stderr).toBe('');
+    expect(probe.status).toBe(0);
+    expect(JSON.parse(probe.stdout).streams).toEqual([{ width: 1280, height: 720 }]);
   });
 });
 
