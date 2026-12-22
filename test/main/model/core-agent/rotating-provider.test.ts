@@ -3716,6 +3716,75 @@ describe('all configured models rate limited', () => {
 });
 
 
+describe.each(['stream', 'complete'] as const)('timed provider throttling (%s)', method => {
+  beforeEach(() => { _clearAll(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); _clearAll(); });
+
+  async function invoke(provider: LLMProvider): Promise<string> {
+    const events = method === 'stream' ? await collect(provider.stream(PARAMS)) : (await provider.complete(PARAMS)).content;
+    return events.map(event => 'text' in event ? event.text : '').join('');
+  }
+
+  function preferredThenHealthy(error: Error, sends: string[]): RotatingCandidate {
+    let first = true;
+    const attempt = () => {
+      sends.push('primary');
+      if (first) { first = false; throw error; }
+    };
+    return {
+      profileId: 'primary-key', providerId: 'custom', modelId: 'primary',
+      build: async () => ({
+        ...fakeProvider('primary', {}),
+        async *stream() { attempt(); yield { type: 'text_delta', text: 'primary' }; },
+        async complete() {
+          attempt();
+          return { model: 'primary', content: [{ type: 'text', text: 'primary' }], stopReason: 'end_turn',
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+        },
+      }),
+    };
+  }
+
+  const waitHeader = { 'retry-after': '3' };
+  const throttle = (fields: Record<string, unknown>) => Object.assign(new Error('throttled'), fields);
+
+  it.each([
+    ['HTTP Retry-After', { status: 429, headers: waitHeader }, 'primary'],
+    ['adapter-confirmed in-band rejection', { providerRequestRejected: true, providerStreamRejection: true,
+      cause: { code: 'rate_limit_exceeded' }, retryAfterMs: 3000 }, 'primary'],
+    ['an untimed limit', { status: 429 }, 'backup'],
+    ['a delay without confirmed provider rejection', { code: 'rate_limit_exceeded', retryAfterMs: 3000 }, 'backup'],
+  ] as const)('honours %s before choosing the configured model again', async (_label, fields, next) => {
+    const sends: string[] = [];
+    const provider = createRotatingProvider({ providerId: 'custom', networkRetryAttempts: 0, candidates: [
+      preferredThenHealthy(throttle(fields), sends),
+      candidate('backup-key', { streamEvents: [{ type: 'text_delta', text: 'backup' }],
+        completeResult: { content: [{ type: 'text', text: 'backup' }], stopReason: 'end_turn',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } }, 'custom', 'backup'),
+    ] });
+    expect(await invoke(provider)).toBe('backup');
+    vi.advanceTimersByTime(2999);
+    expect(await invoke(provider)).toBe('backup');
+    expect(sends).toEqual(['primary']);
+    vi.advanceTimersByTime(1);
+    expect(await invoke(provider)).toBe(next);
+    expect(sends).toEqual(next === 'primary' ? ['primary', 'primary'] : ['primary']);
+  });
+
+  it('rechecks the only configured model after its wait expires', async () => {
+    const sends: string[] = [];
+    const provider = createRotatingProvider({ providerId: 'custom', networkRetryAttempts: 0,
+      candidates: [preferredThenHealthy(throttle({ status: 429, headers: waitHeader }), sends)] });
+    await expect(invoke(provider)).rejects.toMatchObject({ code: 'PROVIDER_RATE_LIMIT_EXHAUSTED' });
+    vi.advanceTimersByTime(2999);
+    await expect(invoke(provider)).rejects.toMatchObject({ code: 'PROVIDER_RATE_LIMIT_EXHAUSTED' });
+    expect(sends).toEqual(['primary']);
+    vi.advanceTimersByTime(1);
+    expect(await invoke(provider)).toBe('primary');
+    expect(sends).toEqual(['primary', 'primary']);
+  });
+});
+
 describe('user-owned provider balance isolation', () => {
   beforeEach(() => _clearAll());
   it('keeps an Orkas-looking quota code from a user endpoint as an ordinary balance failure', async () => {

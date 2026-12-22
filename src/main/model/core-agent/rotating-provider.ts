@@ -406,7 +406,10 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     && candidates.every(candidate => rateLimitedCandidates.has(modelKeyFor(candidate)));
   const markUnavailable = (candidate: RotatingCandidate, kind: KeyFailureKind, reason: string): void => {
     if (kind === 'rate_limit') {
-      rateLimitedCandidates.add(modelKeyFor(candidate));
+      // An explicit provider wait already makes the candidate ineligible until it expires.
+      if (!getCooldown(cooldownIdFor(candidate))?.providerWait) {
+        rateLimitedCandidates.add(modelKeyFor(candidate));
+      }
     } else {
       markCooldown(cooldownIdFor(candidate), kind, reason);
       unavailableProfiles.add(cooldownIdFor(candidate));
@@ -450,12 +453,20 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
 
   let terminalRateLimit: Error | undefined;
 
+  function throwIfRateLimitExhausted(): void {
+    if (!exhaustedRateLimitError) return;
+    if (candidates.every(isUnavailable)) throw exhaustedRateLimitError;
+    exhaustedRateLimitError = undefined;
+  }
+
   function observeFailure(cand: RotatingCandidate, params: CompletionParams, error: unknown, committed = false): void {
     if (isCooldownProbe(cand)) unavailableProfiles.add(cooldownIdFor(cand));
     const { status } = providerErrorFacts(error, false);
-    const waitMs = status !== undefined ? providerRetryAfterMs(error) : undefined;
+    const inBandThrottle = status === undefined && providerRequestWasRejected(error) && isProviderRateLimitError(error);
+    const waitMs = status !== undefined || inBandThrottle ? providerRetryAfterMs(error) : undefined;
     if (waitMs) {
-      markCooldown(cooldownIdFor(cand), 'rate_limit', `HTTP ${status}`, waitMs, true);
+      const reason = status === undefined ? 'Provider rate limit' : `HTTP ${status}`;
+      markCooldown(cooldownIdFor(cand), 'rate_limit', reason, waitMs, true);
     }
     if (terminalRateLimit) throw terminalRateLimit;
     // The endpoint itself refused the request size (not host admission): a
@@ -1143,7 +1154,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       const authRefreshAttempted = new Set<string>();
       reportCandidates();
       throwIfAborted(params.signal);
-      if (exhaustedRateLimitError) throw exhaustedRateLimitError;
+      throwIfRateLimitExhausted();
       const requestRound = ++requestRounds;
       let requestAttempt = 0;
       const { admitted, capacityError } = await admitCandidates(params, requestRound);
@@ -1282,7 +1293,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       const authRefreshAttempted = new Set<string>();
       reportCandidates();
       throwIfAborted(params.signal);
-      if (exhaustedRateLimitError) throw exhaustedRateLimitError;
+      throwIfRateLimitExhausted();
       const requestRound = ++requestRounds;
       let requestAttempt = 0;
       const { admitted, capacityError, recoverable, maxSummary } = await admitCandidates(params, requestRound);
