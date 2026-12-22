@@ -1746,14 +1746,15 @@ async function callKling4Video(req: AdapterVideoRequest): Promise<AdapterVideoRe
 
 async function callWanVideo(req: AdapterVideoRequest): Promise<AdapterVideoResult> {
   const base = `https://${req.workspaceId}.${req.region}.maas.aliyuncs.com/api/v1`;
-  const headers = { Authorization: `Bearer ${req.apiKey}`, 'Content-Type': 'application/json', 'X-DashScope-Async': 'enable' };
+  const headers = { Authorization: `Bearer ${req.apiKey}` };
   const media = [
     ...(req.firstFrameUrl ? [{ type: 'first_frame', url: req.firstFrameUrl }] : []),
     ...(req.lastFrameUrl ? [{ type: 'last_frame', url: req.lastFrameUrl }] : []),
     ...req.referenceImageUrls.map(url => ({ type: 'reference_image', url })),
     ...req.referenceVideoUrls.map(url => ({ type: 'reference_video', url })),
   ];
-  const created = await requestJson(`${base}/services/aigc/video-generation/video-synthesis`, { method: 'POST', headers, body: JSON.stringify({
+  const created = await requestJson(`${base}/services/aigc/video-generation/video-synthesis`, { method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json', 'X-DashScope-Async': 'enable' }, body: JSON.stringify({
     model: req.model, input: { prompt: req.prompt, ...(media.length ? { media } : {}) },
     parameters: { resolution: req.resolution.toUpperCase(), ratio: req.ratio, duration: req.duration, audio: req.generateAudio,
       ...(req.seed !== undefined ? { seed: req.seed } : {}) },
