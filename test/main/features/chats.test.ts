@@ -1483,6 +1483,42 @@ describe('chats › index repair', () => {
     expect(second.map((c) => c.conversation_id)).toContain(conv.conversation_id);
   });
 
+  it.each(['members', 'history'])('retries incomplete participant backfill after a %s read failure', async failure => {
+    const chats = await loadChats();
+    const dir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    const cid = 'abc123def456';
+    const index = path.join(dir, '_index.json');
+    const members = path.join(dir, cid, 'members.json');
+    const history = path.join(dir, cid + '.jsonl');
+    const at = '2026-05-28T01:02:03.000Z';
+    const rows = [cid, 'def456abc123'].map(conversation_id => ({
+      conversation_id, title: 'legacy', kind: 'normal', agent_id: '', skill_id: '',
+      session_id: 'gconv-' + conversation_id, created_at: at, updated_at: at,
+    }));
+    fs.mkdirSync(path.dirname(members), { recursive: true });
+    fs.writeFileSync(index, JSON.stringify(rows));
+    const roster = JSON.stringify({ version: 1, actors: [{ kind: 'agent', id: 'agent-one', joined_at: at }] });
+    const line = JSON.stringify({ id: 'm1', from: 'commander', to: ['user'], text: 'hello', ts: at }) + '\n';
+    fs.writeFileSync(members, failure === 'members' ? '{' : roster);
+    if (failure === 'history') fs.mkdirSync(history);
+    else fs.writeFileSync(history, line);
+    const first = await chats.listConversations(TEST_UID);
+    expect(first).toHaveLength(2);
+    const persisted = () => JSON.parse(fs.readFileSync(index, 'utf8')) as Array<Record<string, unknown>>;
+    const partial = persisted();
+    expect(partial.find(r => r.conversation_id !== cid)?.participant_summary_updated_at).toBe(at);
+    if (failure === 'history') fs.rmdirSync(history);
+    fs.writeFileSync(history, line);
+    fs.writeFileSync(members, roster);
+    chats.invalidateConversationCaches(TEST_UID);
+    const restored = (await chats.listConversations(TEST_UID)).find(r => r.conversation_id === cid);
+    expect(restored).toMatchObject({ agent_ids: ['agent-one'], commander_in_chat: true });
+    expect(partial.find(r => r.conversation_id === cid)?.participant_summary_updated_at).toBeUndefined();
+    expect(persisted().find(r => r.conversation_id === cid)).toMatchObject({
+      agent_ids: ['agent-one'], commander_in_chat: true, participant_summary_updated_at: at,
+    });
+  });
+
   it('backfills participant summaries for legacy records', async () => {
     const cid = 'abc123def456';
     const chatsDir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');

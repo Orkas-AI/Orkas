@@ -330,17 +330,23 @@ export async function readMembers(
   uid: string,
   cid: string,
   projectIdHint?: string | null,
+  opts?: { strict?: boolean },
 ): Promise<MembersFile> {
   const layout = conversationLayout(uid, cid, projectIdHint);
   sweepLegacyVisibilityDir(uid, cid, layout.groupDir);
   const file = layout.membersFile;
-  if (!fs.existsSync(file)) return { version: 1, actors: [] };
+  if (!opts?.strict && !fs.existsSync(file)) return { version: 1, actors: [] };
   try {
-    const data: any = await readJson(file);
+    const data: any = await readJson(file, opts);
     if (data && typeof data === 'object' && Array.isArray(data.actors)) {
       return { version: 1, actors: data.actors as Actor[] };
     }
+    if (opts?.strict) throw new Error('Invalid conversation members');
   } catch (err) {
+    if (opts?.strict) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, actors: [] };
+      throw err;
+    }
     log.warn(`read members failed user=${uid} cid=${cid}: ${(err as Error).message}`);
   }
   return { version: 1, actors: [] };
