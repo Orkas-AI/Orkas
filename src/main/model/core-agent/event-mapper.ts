@@ -1307,6 +1307,17 @@ export async function* mapCoreAgentEvents(
         break;
 
       case 'done': {
+        // A tool_start removes its proposal before execution. Only proposals
+        // still in the map can be closed without inventing a receipt.
+        for (const [id, name] of toolDeltaNames) {
+          if (earlyToolStarts.has(id)) yield {
+            type: 'event',
+            event: { stream: 'tool', data: { phase: 'end', execution_state: 'skipped', id, name } },
+          };
+          earlyToolStarts.delete(id);
+          toolLifecycleStartedAt.delete(id);
+        }
+        toolDeltaNames.clear();
         const result = ev.result;
         // Only a successful host boundary permits a textless result. A tool
         // call or provider tool_use stop alone does not establish a handoff.

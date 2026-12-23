@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { retryProcessToolEvidence } from '../../../src/main/features/group_chat/recovery-evidence';
 import {
   mapCoreAgentEvents,
   friendlyRetryReason,
@@ -105,6 +106,24 @@ type AgentRunEvent =
 async function* toAsync<T>(items: T[]): AsyncIterable<T> {
   for (const it of items) yield it;
 }
+
+it('clears unstarted proposals from retry evidence while retaining an interrupted tool', async () => {
+  const out = await collect([
+    { type: 'tool_delta', id: 'running', name: 'save_record', inputDelta: '{}' },
+    { type: 'tool_delta', id: 'waiting', name: 'publish_record', inputDelta: '{}' },
+    { type: 'tool_start', id: 'running', name: 'save_record', input: {} },
+    { type: 'done', result: { text: '', meta: { error: { kind: 'timeout', message: 'timeout' } } } },
+  ]);
+  const ends = out.filter(e => e.event?.stream === 'tool' && e.event.data.phase === 'end');
+  expect(ends.map(e => e.event.data)).toEqual([
+    { phase: 'end', execution_state: 'skipped', id: 'waiting', name: 'publish_record' },
+  ]);
+  expect(out.at(-1)?.type).toBe('error');
+  expect(retryProcessToolEvidence([{
+    id: 'failed-reply', from: 'commander', to: ['user'], text: '', ts: '2026-12-24T00:00:00Z',
+    process: out.filter(e => e.event?.stream === 'tool').map(({ event }) => ({ event })),
+  }])).toMatchObject({ uncertainOperations: ['save_record'], completedOperations: [] });
+});
 
 async function collect(
   events: AgentRunEvent[],
