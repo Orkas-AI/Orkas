@@ -14,6 +14,43 @@ function isAlive(pid: number): boolean {
 }
 
 describe('local_agents/backends/_acp process lifecycle', () => {
+  it('keeps ACP inspection images out of generated attachments across partial updates', async () => {
+    const fixture = String.raw`
+      const send = message => process.stdout.write(JSON.stringify(message) + '\n');
+      const update = update => send({ method: 'session/update', params: { sessionId: 'native-1', update } });
+      const image = [{ type: 'content', content: { type: 'image', data: 'AAAA', mimeType: 'image/png' } }];
+      const start = (toolCallId, title, kind) => update({ sessionUpdate: 'tool_call', toolCallId, title, kind });
+      const result = (toolCallId, status) => update({ sessionUpdate: 'tool_call_update', toolCallId, status, content: image });
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
+        if (request.method === 'session/new') send({ id: request.id, result: { sessionId: 'native-1' } });
+        if (request.method === 'session/prompt') {
+          start('browser', 'inner_browser (orkas MCP Server)', 'other');
+          start('read', 'Inspect input', 'read');
+          start('generate', 'inner_browser (studio MCP Server)', 'other');
+          start('failed', 'Generate image', 'other');
+          result('browser', undefined);
+          result('browser', 'completed');
+          result('read', 'completed');
+          result('generate', 'completed');
+          result('failed', 'failed');
+          update({ sessionUpdate: 'agent_message_chunk', content: { text: 'answer' } });
+          send({ id: request.id, result: { stopReason: 'end_turn' } });
+        }
+      });`;
+    const events: Array<{ type: string; phase?: string; callId?: string }> = [];
+    await makeAcpBackend({ logName: 'local-agents:test-inspection', argv: ['-e', fixture],
+      clientName: 'fixture', resume: 'negotiated' }).run({
+      binPath: TEST_NODE, cwd: process.cwd(), prompt: 'Inspect and generate one image',
+      signal: new AbortController().signal, timeoutMs: 5_000,
+      onEvent: event => events.push(event),
+    });
+    expect(events.filter(e => e.type === 'tool-event' && e.phase === 'result').map(e => e.callId))
+      .toEqual(['browser', 'browser', 'read', 'generate', 'failed']);
+    expect(events.filter(e => e.type === 'media-output').map(e => e.callId)).toEqual(['generate']);
+  });
+
   it.each(['not-submitted', 'unconfirmed', 'acknowledged'])('checkpoints only the matching ACP prompt: %s', async mode => {
     const fixture = String.raw`
       const mode = process.argv[1];

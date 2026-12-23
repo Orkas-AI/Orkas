@@ -305,6 +305,27 @@ describe('local_agents/backends/claude › mapClaudeEvent', () => {
     expect(state.toolNamesByCallId.has('read-1')).toBe(false);
   });
 
+  it('does NOT publish screenshots the Orkas browser returned for inspection', () => {
+    const state = { sawTextStreamEvent: false, toolNamesByCallId: new Map<string, string>() };
+    mapClaudeEvent({
+      type: 'assistant',
+      message: { content: [{
+        type: 'tool_use', id: 'shot-1', name: 'mcp__orkas__inner_browser', input: { operation: 'screenshot' },
+      }] },
+    }, 'sess', state);
+    const r = mapClaudeEvent({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'shot-1', content: [
+        { type: 'text', text: '{"ok":true}' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      ] }] },
+    }, 'sess', state);
+    const emitted = r?.events ?? (r?.event ? [r.event] : []);
+    expect(emitted).toEqual([
+      { type: 'tool-event', tool: 'tool_result', callId: 'shot-1', phase: 'result', output: '{"ok":true}' },
+    ]);
+  });
+
   it('still publishes images from a non-read tool', () => {
     const state = { sawTextStreamEvent: false, toolNamesByCallId: new Map<string, string>() };
     mapClaudeEvent({

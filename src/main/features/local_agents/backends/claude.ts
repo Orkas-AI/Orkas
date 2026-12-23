@@ -31,7 +31,7 @@ import {
   armKillWatchdog,
   LineSplitter,
   levelOrInfo,
-  isFileReadToolName,
+  isInspectionToolName,
   ORKAS_BRIDGE_BROWSER_TOOL,
 } from './base.js';
 
@@ -1278,10 +1278,11 @@ export function mapClaudeEvent(
           ? partialState.toolNamesByCallId?.get(callId) || ''
           : '';
         if (callId) partialState.toolNamesByCallId?.delete(callId);
-        // `Read` returns the file itself as an image block. Publishing that
+        // `Read` returns the file itself as an image block, and the Orkas
+        // browser returns its screenshots the same way. Publishing those
         // republished whatever the agent looked at — including the user's own
         // upload — as `![generated image]`.
-        if (mediaItems.length && !isFileReadToolName(originTool)) {
+        if (mediaItems.length && !isInspectionToolName(originTool)) {
           events.push({
             type: 'media-output',
             source: 'claude',
