@@ -1433,7 +1433,7 @@ async function _listConversationsUncached(
     const stale = lastActiveMs > 0 && (now - lastActiveMs) > STALE_MS;
     const [stateRes, membersRes, commRes] = await Promise.allSettled([
       stale ? Promise.resolve(null) : readState(userId, c.conversation_id, c.project_id ?? null),
-      summaryFresh ? Promise.resolve(null) : readMembers(userId, c.conversation_id, c.project_id ?? null),
+      summaryFresh ? Promise.resolve(null) : readMembers(userId, c.conversation_id, c.project_id ?? null, { strict: true }),
       // Substring scan of `<cid>.jsonl` for any `from:"commander"` line.
       // Cheaper than per-line JSON.parse and good enough — `commander` is
       // an actor id, never legitimately a free-form value of any other
@@ -1442,11 +1442,13 @@ async function _listConversationsUncached(
       // which is the conservative outcome: show commander when in doubt).
       summaryFresh ? Promise.resolve(null) : (async () => {
         const file = conversationMessageReadFile(userId, c.conversation_id, c.project_id ?? null);
-        if (!fs.existsSync(file)) return false;
         try {
           const text = await fsp.readFile(file, 'utf8');
           return /"from"\s*:\s*"commander"/.test(text);
-        } catch { return false; }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw err;
+        }
       })(),
     ]);
     if (stale) {
@@ -1477,7 +1479,9 @@ async function _listConversationsUncached(
     } else if (!summaryFresh && c.agent_id) {
       agentIds = [c.agent_id];
     }
-    if (!summaryFresh) {
+    // A partial scan is usable for this list, but must not hide participants
+    // permanently by marking the incomplete summary as current.
+    if (!summaryFresh && membersRes.status === 'fulfilled' && commRes.status === 'fulfilled') {
       c.agent_ids = _normaliseAgentIds(agentIds);
       c.commander_in_chat = commanderInChat;
       c.participant_summary_updated_at = c.updated_at;
