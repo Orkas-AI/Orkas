@@ -61,12 +61,27 @@ const FILE_READ_TOOL_NAMES = new Set([
   'view',
 ]);
 
-/** True when a tool result's media came from reading a file rather than
- *  producing one. Unknown tool names return false so genuinely generated
- *  media is never dropped. */
-export function isFileReadToolName(name: unknown): boolean {
+/** Orkas's own browser tool, as registered by bin/orkas-bridge.cjs on the
+ *  `orkas` MCP server. */
+export const ORKAS_BRIDGE_BROWSER_TOOL = 'inner_browser';
+
+// Match complete CLI labels. Another MCP server can legitimately use the
+// same unqualified tool name or include it in a longer generator name.
+const BROWSER_TOOL_NAMES = new Set([
+  ORKAS_BRIDGE_BROWSER_TOOL,
+  `mcp__orkas__${ORKAS_BRIDGE_BROWSER_TOOL}`,
+  `orkas_${ORKAS_BRIDGE_BROWSER_TOOL}`,
+  `${ORKAS_BRIDGE_BROWSER_TOOL} (orkas mcp server)`,
+]);
+
+/** True when a tool result's image is something the agent LOOKED AT — a file
+ *  it read or a browser page it captured to check — rather than media it
+ *  produced. Unknown tool names return false so genuinely generated media is
+ *  never dropped. */
+export function isInspectionToolName(name: unknown): boolean {
   if (typeof name !== 'string') return false;
-  return FILE_READ_TOOL_NAMES.has(name.trim().toLowerCase());
+  const normalized = name.trim().toLowerCase();
+  return FILE_READ_TOOL_NAMES.has(normalized) || BROWSER_TOOL_NAMES.has(normalized);
 }
 
 export interface LocalEvent {
@@ -123,10 +138,6 @@ export function rpcErrorMessage(error: unknown): string | undefined {
 /** Host decision scope. `allow_run` is owned by Orkas and must never be
  * translated into a durable/native CLI-session grant. */
 export type LocalCliPermissionDecision = 'allow_once' | 'allow_run' | 'deny';
-
-/** Orkas's own browser tool, as registered by bin/orkas-bridge.cjs on the
- *  `orkas` MCP server. */
-export const ORKAS_BRIDGE_BROWSER_TOOL = 'inner_browser';
 
 export interface LocalCliPermissionRequest {
   /** Opaque upstream request id used only for the persisted process rail. */

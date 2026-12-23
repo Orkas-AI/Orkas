@@ -28,6 +28,7 @@ import {
   armKillWatchdog,
   reapCliAfterProtocolTerminal,
   rpcErrorMessage,
+  isInspectionToolName,
   LineSplitter,
 } from './base.js';
 
@@ -74,6 +75,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       let nativeError: string | undefined;
       let compatibilityFailure: 'parameter_unsupported' | 'tool_restore_failed' | undefined;
       const toolNames = new Map<string, string>();
+      const suppressedMediaCalls = new Set<string>();
       // Captured upstream-provider error text from stderr. ACP servers
       // (notably hermes 0.9) treat upstream HTTP 400/auth errors as
       // "non-retryable" and still return `stopReason: end_turn` with
@@ -501,7 +503,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
               source: 'acp',
             });
           },
-        });
+        }, suppressedMediaCalls);
       };
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
@@ -663,7 +665,7 @@ interface AcpHandlers {
  *   - Some older / draft variants use `update.kind` instead.
  *   We check `sessionUpdate` first, then `kind` so both work.
  */
-export function handleAcpMessage(env: any, h: AcpHandlers): void {
+export function handleAcpMessage(env: any, h: AcpHandlers, suppressedMediaCalls?: Set<string>): void {
   if (!env || typeof env !== 'object') return;
   // Notifications: { method: "session/update", params: { sessionId, update: {...} } }
   if (env.method === 'session/update') {
@@ -695,7 +697,7 @@ export function handleAcpMessage(env: any, h: AcpHandlers): void {
         callId,
         input: upd.rawInput ?? tool.input ?? {},
       });
-      emitAcpMedia(upd, callId, h);
+      emitAcpMedia(upd, tool, callId, h, suppressedMediaCalls);
       return;
     }
     if (kind === 'tool_call_update') {
@@ -706,7 +708,7 @@ export function handleAcpMessage(env: any, h: AcpHandlers): void {
         callId,
         output: acpToolOutput(upd, tool),
       });
-      emitAcpMedia(upd, callId, h);
+      emitAcpMedia(upd, tool, callId, h, suppressedMediaCalls);
       return;
     }
     if (kind === 'available_commands_update') {
@@ -754,7 +756,22 @@ function acpToolOutput(upd: any, tool: any): string {
   }).join('\n');
 }
 
-function emitAcpMedia(upd: any, callId: string, h: AcpHandlers): void {
+function emitAcpMedia(
+  upd: any,
+  tool: any,
+  callId: string,
+  h: AcpHandlers,
+  suppressedCalls?: Set<string>,
+): void {
+  const status = upd.status ?? tool.status;
+  if (upd.kind === 'read' || tool.kind === 'read'
+      || isInspectionToolName(upd.title) || isInspectionToolName(tool.name)
+      || status === 'failed' || status === 'cancelled') {
+    if (callId) suppressedCalls?.add(callId);
+    return;
+  }
+  // ACP result updates can omit both the tool name and its kind.
+  if (callId && suppressedCalls?.has(callId)) return;
   const items: Array<Record<string, string>> = [];
   if (Array.isArray(upd.content)) {
     for (const entry of upd.content) {
