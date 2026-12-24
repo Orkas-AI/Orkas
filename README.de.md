@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Recherche mit Quellen](./examples/yosemite-breakfast/research.md) · [Bearbeitbare Folien (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Kurzvideo (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Untertitel (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Ablauf und manuelle Prüfungen](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Gespräch zwischen Caféleitung und vier Agenten ansehen</summary>
+
+[![Teamarbeit in Orkas. Der Commander koordiniert Recherche, Präsentation und Video zum Testverkauf der Frühstückspakete.](./examples/yosemite-breakfast/chat/de.png)](./examples/yosemite-breakfast/chat/de.png)
+
+</details>
+
 16 Spezialisten sind in der App enthalten, jeder mit eigenen Skills, eigenem Gedächtnis und eigenen Tools. Im [Agent-Marketplace](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) finden Sie über 30 Agenten, oder Sie beschreiben die Rolle, die Sie brauchen, und der Commander erstellt einen maßgeschneiderten Agenten für Sie.
 
 <details>

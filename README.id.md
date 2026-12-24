@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Laporan riset beserta sumber](./examples/yosemite-breakfast/research.md) · [Presentasi yang bisa disunting (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Video pendek (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Takarir (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Proses pembuatan dan hal yang perlu diperiksa langsung](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Lihat percakapan pemilik kafe dengan empat agen</summary>
+
+[![Contoh kerja tim di Orkas. Komandan mengoordinasikan riset, presentasi, dan video singkat untuk uji jual paket sarapan.](./examples/yosemite-breakfast/chat/id.png)](./examples/yosemite-breakfast/chat/id.png)
+
+</details>
+
 16 spesialis sudah disertakan dalam aplikasi, masing-masing dengan keterampilan, memori, dan alatnya sendiri. Jelajahi 30+ agen di [pasar agen](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), atau jelaskan peran yang Anda butuhkan dan Komandan akan membuatkan agen kustom untuk Anda.
 
 <details>

@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Research with sources](./examples/yosemite-breakfast/research.md) · [Editable slides (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Short video (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Subtitles (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [How it was made and what a person needs to check](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>View the conversation between the café owner and the four agents</summary>
+
+[![Orkas team chat showing how the Commander coordinates a research brief, editable slides and a short video for a café’s breakfast trial.](./examples/yosemite-breakfast/chat/en.png)](./examples/yosemite-breakfast/chat/en.png)
+
+</details>
+
 16 specialists ship with the app, each with its own skills, memory and tools. Browse 30+ agents in the [agent marketplace](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), or describe the role you need and the Commander builds a custom agent for you.
 
 <details>

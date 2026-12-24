@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Báo cáo có trích nguồn](./examples/yosemite-breakfast/research.md) · [Bản trình chiếu có thể chỉnh sửa (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Video ngắn (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Phụ đề (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Quy trình thực hiện và các bước cần người kiểm tra](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Xem cuộc trò chuyện của chủ quán với bốn tác nhân AI</summary>
+
+[![Ví dụ phối hợp trong Orkas. Commander điều phối việc nghiên cứu, làm slide và video ngắn về đợt bán thử suất ăn sáng.](./examples/yosemite-breakfast/chat/vi.png)](./examples/yosemite-breakfast/chat/vi.png)
+
+</details>
+
 Ứng dụng có sẵn 16 tác tử chuyên môn, mỗi tác tử có kỹ năng, bộ nhớ và công cụ riêng. Khám phá 30+ tác tử trong [kho tác tử](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), hoặc mô tả vai trò bạn cần và Commander sẽ tạo một tác tử tùy chỉnh cho bạn.
 
 <details>

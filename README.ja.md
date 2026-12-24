@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [出典付き調査レポート](./examples/yosemite-breakfast/research.md) · [編集可能なスライド (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [ショート動画 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [字幕 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [制作の流れと人が確認する点](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>店主と4つのエージェントのやり取りを見る</summary>
+
+[![OrkasでCommanderが調査、スライド作成、朝食セットの試験販売を紹介する動画制作を各エージェントに割り振る例。](./examples/yosemite-breakfast/chat/ja.png)](./examples/yosemite-breakfast/chat/ja.png)
+
+</details>
+
 アプリには 16 の専門エージェントが同梱されており、それぞれが独自のスキル、メモリ、ツールを持っています。[Agentマーケット](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)で 30 以上のエージェントを探せるほか、必要な役割を説明すれば Commander がカスタムエージェントを作成します。
 
 <details>

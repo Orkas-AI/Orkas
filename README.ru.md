@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Исследование с источниками](./examples/yosemite-breakfast/research.md) · [Редактируемая презентация (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Короткое видео (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Субтитры (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Как создавались материалы и что нужно проверить вручную](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Посмотреть беседу владельца кафе с четырьмя агентами</summary>
+
+[![Командир в Orkas координирует подготовку исследования, презентации и короткого видео о пробной продаже завтраков.](./examples/yosemite-breakfast/chat/ru.png)](./examples/yosemite-breakfast/chat/ru.png)
+
+</details>
+
 В приложение входят 16 специалистов, у каждого свои навыки, память и инструменты. Просматривайте 30+ агентов в [маркетплейсе агентов](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) или опишите нужную роль — и Командир создаст для вас собственного агента.
 
 <details>

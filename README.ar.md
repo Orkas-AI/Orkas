@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [تقرير البحث مع المصادر](./examples/yosemite-breakfast/research.md) · [عرض تقديمي قابل للتعديل (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [فيديو قصير (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [ترجمة نصية (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [طريقة الإعداد وما يحتاج إلى مراجعة بشرية](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>عرض المحادثة بين صاحب المقهى والوكلاء الأربعة</summary>
+
+[![ينسّق القائد في Orkas عمل الفريق لإعداد البحث والعرض والفيديو القصير لتجربة بيع وجبات الفطور.](./examples/yosemite-breakfast/chat/ar.png)](./examples/yosemite-breakfast/chat/ar.png)
+
+</details>
+
 يأتي التطبيق مع 16 وكيلًا متخصصًا، لكل منهم مهاراته وذاكرته وأدواته الخاصة. تصفّح أكثر من 30 وكيلًا في [متجر الوكلاء](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)، أو صِف الدور الذي تحتاج إليه ليبني لك القائد وكيلًا مخصصًا.
 
 <details>

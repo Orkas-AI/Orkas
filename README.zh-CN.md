@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [带引用的调研报告](./examples/yosemite-breakfast/research.md) · [可编辑演示稿 (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [短视频 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [字幕 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [制作过程和人工确认点](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>查看店主和四个智能体的协作对话</summary>
+
+[![Orkas 团队协作示例，指挥官协调调研、制作演示稿和早餐包试卖短片。](./examples/yosemite-breakfast/chat/zh-CN.png)](./examples/yosemite-breakfast/chat/zh-CN.png)
+
+</details>
+
 16 个专业智能体随应用内置，各有自己的技能、记忆和工具。[智能体库](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)中有 30+ 个智能体可供选择；也可以描述所需角色，让指挥官为你创建自定义智能体。
 
 <details>

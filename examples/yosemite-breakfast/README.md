@@ -12,6 +12,12 @@ This is an Orkas production example, not a customer success story. The files are
 
 If a binary file doesn't preview on GitHub, use **Download raw file**. You don't need an installer to read this example.
 
+## Team conversation
+
+Follow the café owner’s question from the first message to the recommendation. The conversation and desktop interface are localized. The video preview shows the original Chinese clip.
+
+[English](./chat/en.png) · [简体中文](./chat/zh-CN.png) · [日本語](./chat/ja.png) · [한국어](./chat/ko.png) · [Español](./chat/es.png) · [Bahasa Indonesia](./chat/id.png) · [Español (Latinoamérica)](./chat/es-419.png) · [Русский](./chat/ru.png) · [Português (Brasil)](./chat/pt-BR.png) · [Türkçe](./chat/tr.png) · [繁體中文](./chat/zh-TW.png) · [Tiếng Việt](./chat/vi.png) · [Deutsch](./chat/de.png) · [ไทย](./chat/th.png) · [Français](./chat/fr.png) · [Italiano](./chat/it.png) · [Português (Portugal)](./chat/pt-PT.png) · [العربية](./chat/ar.png)
+
 ## One source, three jobs
 
 1. In Orkas, the coordinator asked the research agent to compare two months using the [US National Park Service's Yosemite visitation table](https://www.nps.gov/yose/planyourvisit/visitation.htm). The cited brief separates the park's observations from the café's decisions.

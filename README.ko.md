@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [출처가 명시된 조사 보고서](./examples/yosemite-breakfast/research.md) · [편집 가능한 슬라이드 (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [짧은 동영상 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [자막 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [제작 과정과 사람이 확인할 사항](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>카페 주인과 AI 에이전트 4명의 대화 보기</summary>
+
+[![Orkas에서 지휘 에이전트가 여러 에이전트에게 아침 세트 시범 판매를 위한 조사와 발표 자료, 짧은 영상 제작을 맡기는 예시.](./examples/yosemite-breakfast/chat/ko.png)](./examples/yosemite-breakfast/chat/ko.png)
+
+</details>
+
 앱에는 16개의 전문 에이전트가 기본 탑재되어 있으며, 각 에이전트는 고유한 스킬, 메모리, 도구를 갖추고 있습니다. [에이전트 마켓플레이스](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)에서 30개 이상의 에이전트를 둘러보거나, 필요한 역할을 설명하면 지휘 에이전트가 맞춤 에이전트를 만들어 줍니다.
 
 <details>

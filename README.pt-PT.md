@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Relatório com fontes](./examples/yosemite-breakfast/research.md) · [Apresentação editável (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Vídeo curto (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Legendas (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Como foi feito e o que requer revisão humana](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Ver a conversa entre o dono do café e os quatro agentes</summary>
+
+[![Trabalho em equipa no Orkas. O Commander coordena o estudo, a apresentação e o vídeo sobre a venda experimental de pequenos-almoços.](./examples/yosemite-breakfast/chat/pt-PT.png)](./examples/yosemite-breakfast/chat/pt-PT.png)
+
+</details>
+
 A aplicação inclui 16 especialistas, cada um com as suas próprias competências, memória e ferramentas. Explore mais de 30 agentes no [catálogo de agentes](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) ou descreva a função de que precisa e o Commander cria um agente personalizado para si.
 
 <details>

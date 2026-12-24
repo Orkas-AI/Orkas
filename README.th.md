@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [รายงานวิจัยพร้อมแหล่งอ้างอิง](./examples/yosemite-breakfast/research.md) · [สไลด์ที่แก้ไขได้ (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [วิดีโอสั้น (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [คำบรรยาย (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [ขั้นตอนการจัดทำและสิ่งที่คนต้องตรวจสอบ](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>ดูบทสนทนาระหว่างเจ้าของร้านกับเอเจนต์ทั้ง 4 ตัว</summary>
+
+[![ตัวอย่างการทำงานร่วมกันใน Orkas ผู้บัญชาการประสานงานวิจัย ทำสไลด์และคลิปสั้นสำหรับทดลองขายชุดอาหารเช้า](./examples/yosemite-breakfast/chat/th.png)](./examples/yosemite-breakfast/chat/th.png)
+
+</details>
+
 แอปมาพร้อมเอเจนต์ผู้เชี่ยวชาญ 16 ตัว แต่ละตัวมีทักษะ หน่วยความจำ และเครื่องมือของตัวเอง เลือกดูเอเจนต์ 30+ ตัวใน[มาร์เก็ตเพลซเอเจนต์](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) หรืออธิบายบทบาทที่คุณต้องการ แล้วผู้บัญชาการจะสร้างเอเจนต์แบบกำหนดเองให้คุณ
 
 <details>

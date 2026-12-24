@@ -44,6 +44,13 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 
 [Kaynaklı araştırma raporu](./examples/yosemite-breakfast/research.md) · [Düzenlenebilir sunum (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Kısa video (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Altyazılar (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Hazırlık süreci ve elle kontrol edilmesi gerekenler](./examples/yosemite-breakfast/README.md)
 
+<details>
+<summary>Kafe sahibi ile dört ajanın konuşmasını görüntüle</summary>
+
+[![Orkas’ta Commander, kahvaltı paketi denemesi için araştırma, sunum ve kısa video hazırlayan ekibi koordine ediyor.](./examples/yosemite-breakfast/chat/tr.png)](./examples/yosemite-breakfast/chat/tr.png)
+
+</details>
+
 Uygulamayla birlikte 16 uzman gelir; her birinin kendi becerileri, belleği ve araçları vardır. [Ajan mağazasında](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) 30+ ajana göz atın ya da ihtiyacınız olan rolü tarif edin; Commander sizin için özel bir ajan oluşturur.
 
 <details>
