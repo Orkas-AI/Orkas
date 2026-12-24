@@ -581,6 +581,8 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
             durationMs: Date.now() - startedAt,
             sessionId: (def.resume ? sessionReported : promptSent) ? sessionId : undefined,
             ...(!promptSent ? { executionNotStarted: true } : {}),
+            ...(status === 'failed' && endReason !== 'spawn_error'
+              ? { protocolRecordCount: Math.min(summary.messages, 1_000_000) } : {}),
             ...extra,
             ...(pendingText ? { output: pendingText.output() } : {}),
           });
@@ -635,7 +637,10 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           if (watchdog.fired() && mcpRefreshPending) return failToolRestore('timeout');
           if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`, output: resultText, stderrTail: tail.toString() });
           const err = resultError || (code !== 0 ? `cli exited with code ${code}` : 'cli closed without prompt result');
-          finish('failed', { error: err, output: resultText, stderrTail: tail.toString() });
+          finish('failed', {
+            error: err, output: resultText, stderrTail: tail.toString(),
+            ...(code !== null && Number.isInteger(code) && code >= 0 && code <= 65535 ? { exitCode: code } : {}),
+          });
         });
       });
     },
