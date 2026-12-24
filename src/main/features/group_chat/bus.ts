@@ -1310,6 +1310,8 @@ interface CidState {
      * override this: the metric is the activation round's reply success, not
      * the success of every implementation attempt inside it. */
     successfulReplyObserved?: boolean;
+    /** A prior reply cannot complete work discarded at admission. */
+    droppedByLimit?: true;
     /** Waiting task rows produced in this activation, removed on resume or cancel. */
     waitingTaskIds?: Set<string>;
     /** Hand-offs admitted or continued in this activation. */
@@ -1661,7 +1663,7 @@ function _emitTaskRunTerminalIfQuiescent(state: CidState, stateFile?: StateFile)
     status = 'cancelled';
   } else if (waitingForUser || (run.status === 'waiting_input' && !run.successfulReplyObserved)) {
     status = 'waiting_input';
-  } else if (run.status === 'stopped') {
+  } else if (run.status === 'stopped' || run.droppedByLimit) {
     status = 'stopped';
   } else if (run.successfulReplyObserved) {
     status = 'completed';
@@ -4749,17 +4751,11 @@ async function _admitLoop(state: CidState): Promise<void> {
       // old loop): halt admission, drop the queue visibly, notify once.
       if (state.turnsThisActivation >= MAX_WORKER_TURNS) {
         log.error(`conversation hit MAX_WORKER_TURNS (${MAX_WORKER_TURNS}) cid=${state.cid} — dropping queue + halting`);
-        _recordTaskRunOutcome(
-          state,
-          'failed',
-          _taskFailureDiagnostic('runtime', 'turn_limit_reached', undefined, 'turn_limit'),
-        );
         await _haltPendingAndNotify(state, 'chat.turn_limit_reached');
         return;
       }
       if (isOverTaskBudget(state.cid)) {
         log.error(`task cost backstop hit cid=${state.cid}: ${taskTokens(state.cid)} >= ${maxTaskTokens()} tokens — dropping queue + halting`);
-        _recordTaskRunOutcome(state, 'failed');
         await _haltPendingAndNotify(state, 'chat.cost_limit_reached');
         return;
       }
@@ -5585,6 +5581,7 @@ function _cancelBoardTasksForDroppedItems(state: CidState, items: QueueItem[], p
  *  backstops. Running executions are left to finish on their own. */
 async function _haltPendingAndNotify(state: CidState, noticeKey: string): Promise<void> {
   const dropped = state.queue.slice();
+  if (state.taskRun && dropped.length) state.taskRun.droppedByLimit = true;
   state.queue.length = 0;
   state.turnsThisActivation = 0;
   _cancelBoardTasksForDroppedItems(state, dropped);
