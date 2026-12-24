@@ -10,6 +10,10 @@ Orkas は、1 つのプロンプトに答えるだけでなく、プロジェク
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **デスクトップ版インストーラー** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[VideoStudio のソースコード](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — Claude Code または Codex で使用
+- **サンプルプロジェクト (ZIP)** — [海辺の列車](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [香水の広告](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — 練習用の素材です。インストーラーではありません。
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Word、Excel、PowerPoint、PDF ファイル** — OfficeWorker
 - **EC 業務** — 5 つの EC エージェントによる商品リサーチ、出品、レビュー分析、売上分析、カタログ変更
 - **複数のエージェントが必要な複雑な仕事** — Commander が仕事を分割し、各部分を適切なエージェントに渡して結果をまとめます。たとえば、市場調査からレポート、スライド資料、ローンチ動画までを作成できます
+
+**ヨセミテ近郊のカフェで、ハイカー向けの朝食セットを試験販売できるのは朝の2日間だけ。9月と10月のどちらを選ぶ？** 架空のカフェを例に、Orkas が公園の来園者数をまとめた公開統計表1点から以下の中国語資料を作成しました。
+
+[出典付き調査レポート](./examples/yosemite-breakfast/research.md) · [編集可能なスライド (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [ショート動画 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [字幕 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [制作の流れと人が確認する点](./examples/yosemite-breakfast/README.md)
 
 アプリには 16 の専門エージェントが同梱されており、それぞれが独自のスキル、メモリ、ツールを持っています。[Agentマーケット](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)で 30 以上のエージェントを探せるほか、必要な役割を説明すれば Commander がカスタムエージェントを作成します。
 

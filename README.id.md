@@ -10,6 +10,10 @@ Orkas dibuat untuk menjaga proyek terus berjalan, bukan sekadar menjawab satu pr
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **Penginstal desktop** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[Kode sumber VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — untuk Claude Code atau Codex
+- **Contoh proyek (ZIP)** — [Kereta di tepi laut](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [Iklan parfum](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — Berkas latihan, bukan penginstal.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **File Word, Excel, PowerPoint, dan PDF** — OfficeWorker
 - **Pekerjaan e-commerce** — riset produk, listing produk, analisis ulasan, analisis penjualan, dan perubahan katalog, oleh lima agen e-commerce
 - **Pekerjaan kompleks yang membutuhkan beberapa agen** — Komandan memecahnya, menyerahkan setiap bagian kepada agen yang tepat, lalu menggabungkan hasilnya; misalnya, riset pasar yang menjadi laporan, slide presentasi, dan video peluncuran
+
+**Sebuah kedai kopi di dekat Yosemite hanya punya dua pagi untuk menguji penjualan paket sarapan bagi pendaki. September atau Oktober?** Kedai ini fiktif. Orkas membuat berkas berbahasa Mandarin berikut dari satu tabel statistik kunjungan taman yang tersedia untuk umum.
+
+[Laporan riset beserta sumber](./examples/yosemite-breakfast/research.md) · [Presentasi yang bisa disunting (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Video pendek (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Takarir (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Proses pembuatan dan hal yang perlu diperiksa langsung](./examples/yosemite-breakfast/README.md)
 
 16 spesialis sudah disertakan dalam aplikasi, masing-masing dengan keterampilan, memori, dan alatnya sendiri. Jelajahi 30+ agen di [pasar agen](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), atau jelaskan peran yang Anda butuhkan dan Komandan akan membuatkan agen kustom untuk Anda.
 

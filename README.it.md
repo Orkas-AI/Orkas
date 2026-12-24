@@ -10,6 +10,10 @@ Orkas è pensato per far avanzare un progetto, non solo per rispondere a un sing
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **Programma di installazione desktop** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[Codice sorgente di VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — per Claude Code o Codex
+- **Progetti di esempio (ZIP)** — [Treno sul mare](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [Spot di un profumo](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — File per esercitarsi, non programmi di installazione.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **File Word, Excel, PowerPoint e PDF** — OfficeWorker
 - **Lavoro per l'e-commerce** — ricerca prodotti, schede prodotto, analisi delle recensioni, analisi delle vendite e modifiche al catalogo, grazie a cinque agenti dedicati all'e-commerce
 - **Lavori complessi che richiedono più agenti** — il Commander li suddivide, assegna ogni parte all'agente giusto e unisce i risultati; per esempio, una ricerca di mercato che diventa un report, una presentazione e un video di lancio
+
+**Un bar vicino a Yosemite ha solo due mattine per provare a vendere una colazione per escursionisti. Settembre o ottobre?** Il bar è immaginario. Orkas ha creato questi file in cinese a partire da una sola tabella pubblica sulle visite al parco.
+
+[Ricerca con fonti](./examples/yosemite-breakfast/research.md) · [Presentazione modificabile (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Breve video (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Sottotitoli (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Come sono stati creati i file e cosa verificare di persona](./examples/yosemite-breakfast/README.md)
 
 16 specialisti sono inclusi nell'app, ognuno con abilità, memoria e strumenti propri. Sfoglia oltre 30 agenti nel [Marketplace degli agenti](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), oppure descrivi il ruolo che ti serve e il Commander creerà per te un agente personalizzato.
 

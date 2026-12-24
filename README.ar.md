@@ -10,6 +10,10 @@
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **مثبّت تطبيق سطح المكتب** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[الشفرة المصدرية لـ VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — للاستخدام مع Claude Code أو Codex
+- **مشاريع نموذجية (ZIP)** — [قطار على شاطئ البحر](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [إعلان عطر](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — ملفات للتدريب وليست برامج تثبيت.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **ملفات بصيغ Word وExcel وPowerPoint وPDF** — OfficeWorker
 - **أعمال التجارة الإلكترونية** — البحث عن المنتجات، وقوائم المنتجات، وتحليل المراجعات، وتحليل المبيعات، وتعديلات الكتالوج، ويتولاها خمسة وكلاء متخصصين في التجارة الإلكترونية
 - **الأعمال المعقدة التي تتطلب عدة وكلاء** — يقسّمها القائد إلى أجزاء، ويسند كل جزء إلى الوكيل المناسب، ثم يجمع النتائج؛ مثل بحث سوقي يتحول إلى تقرير وعرض تقديمي وفيديو إطلاق
+
+**لمقهى قرب يوسيميتي صباحان فقط لتجربة بيع وجبات إفطار لهواة المشي. هل يختار سبتمبر أم أكتوبر؟** المقهى افتراضي. استخدم Orkas جدولًا واحدًا متاحًا للعامة عن عدد زيارات المتنزه لإعداد هذه الملفات باللغة الصينية.
+
+[تقرير البحث مع المصادر](./examples/yosemite-breakfast/research.md) · [عرض تقديمي قابل للتعديل (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [فيديو قصير (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [ترجمة نصية (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [طريقة الإعداد وما يحتاج إلى مراجعة بشرية](./examples/yosemite-breakfast/README.md)
 
 يأتي التطبيق مع 16 وكيلًا متخصصًا، لكل منهم مهاراته وذاكرته وأدواته الخاصة. تصفّح أكثر من 30 وكيلًا في [متجر الوكلاء](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)، أو صِف الدور الذي تحتاج إليه ليبني لك القائد وكيلًا مخصصًا.
 

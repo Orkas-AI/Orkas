@@ -10,6 +10,10 @@ Orkas สร้างมาเพื่อให้โปรเจกต์เ�
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **ตัวติดตั้งแอปเดสก์ท็อป** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[ซอร์สโค้ด VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — สำหรับ Claude Code หรือ Codex
+- **โปรเจกต์ตัวอย่าง (ZIP)** — [รถไฟริมทะเล](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [โฆษณาน้ำหอม](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — ไฟล์ฝึกทำ ไม่ใช่ตัวติดตั้ง
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **ไฟล์ Word, Excel, PowerPoint และ PDF** — OfficeWorker
 - **งานอีคอมเมิร์ซ** — การวิจัยสินค้า การลงรายการสินค้า การวิเคราะห์รีวิว การวิเคราะห์ยอดขาย และการปรับเปลี่ยนแคตตาล็อก โดยเอเจนต์อีคอมเมิร์ซห้าตัว
 - **งานซับซ้อนที่ต้องใช้หลายเอเจนต์** — ผู้บัญชาการจะแบ่งงาน ส่งแต่ละส่วนให้เอเจนต์ที่เหมาะสม แล้วรวมผลลัพธ์เข้าด้วยกัน เช่น งานวิจัยตลาดที่ต่อยอดเป็นรายงาน สไลด์นำเสนอ และวิดีโอเปิดตัว
+
+**ร้านกาแฟใกล้โยเซมิตีมีเวลาทดลองขายชุดอาหารเช้าสำหรับนักเดินป่าเพียงสองเช้า ควรเลือกเดือนกันยายนหรือตุลาคม?** ร้านนี้เป็นกรณีสมมติ Orkas ใช้ตารางสถิติผู้เข้าชมอุทยานที่เผยแพร่ต่อสาธารณะเพียงตารางเดียวเพื่อสร้างไฟล์ภาษาจีนเหล่านี้
+
+[รายงานวิจัยพร้อมแหล่งอ้างอิง](./examples/yosemite-breakfast/research.md) · [สไลด์ที่แก้ไขได้ (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [วิดีโอสั้น (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [คำบรรยาย (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [ขั้นตอนการจัดทำและสิ่งที่คนต้องตรวจสอบ](./examples/yosemite-breakfast/README.md)
 
 แอปมาพร้อมเอเจนต์ผู้เชี่ยวชาญ 16 ตัว แต่ละตัวมีทักษะ หน่วยความจำ และเครื่องมือของตัวเอง เลือกดูเอเจนต์ 30+ ตัวใน[มาร์เก็ตเพลซเอเจนต์](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) หรืออธิบายบทบาทที่คุณต้องการ แล้วผู้บัญชาการจะสร้างเอเจนต์แบบกำหนดเองให้คุณ
 

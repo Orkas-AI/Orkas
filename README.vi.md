@@ -10,6 +10,10 @@ Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ 
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **Bộ cài ứng dụng máy tính** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[Mã nguồn VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — dùng với Claude Code hoặc Codex
+- **Dự án mẫu (ZIP)** — [Tàu hỏa ven biển](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [Quảng cáo nước hoa](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — Đây là tệp thực hành, không phải bộ cài.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Tệp Word, Excel, PowerPoint và PDF** — OfficeWorker
 - **Công việc thương mại điện tử** — nghiên cứu sản phẩm, tin đăng sản phẩm, phân tích đánh giá, phân tích doanh số và thay đổi danh mục, do năm tác tử thương mại điện tử đảm nhận
 - **Công việc phức tạp cần nhiều tác tử** — Commander chia nhỏ công việc, giao từng phần cho đúng tác tử rồi tổng hợp kết quả; ví dụ, một nghiên cứu thị trường được chuyển thành báo cáo, bộ slide và video ra mắt
+
+**Một quán cà phê gần Yosemite chỉ có hai buổi sáng để bán thử phần ăn sáng cho khách đi bộ đường dài. Nên chọn tháng 9 hay tháng 10?** Quán cà phê là giả định. Orkas đã tạo các tệp tiếng Trung sau đây từ một bảng thống kê công khai về lượt khách đến công viên.
+
+[Báo cáo có trích nguồn](./examples/yosemite-breakfast/research.md) · [Bản trình chiếu có thể chỉnh sửa (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Video ngắn (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Phụ đề (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Quy trình thực hiện và các bước cần người kiểm tra](./examples/yosemite-breakfast/README.md)
 
 Ứng dụng có sẵn 16 tác tử chuyên môn, mỗi tác tử có kỹ năng, bộ nhớ và công cụ riêng. Khám phá 30+ tác tử trong [kho tác tử](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), hoặc mô tả vai trò bạn cần và Commander sẽ tạo một tác tử tùy chỉnh cho bạn.
 

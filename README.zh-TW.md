@@ -10,6 +10,10 @@ Orkas 為持續推進的專案而設計，而不只是回答一次提問。**專
 
 [![下載 macOS 與 Windows 版](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **桌面版安裝程式** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[VideoStudio 開源專案](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — 搭配 Claude Code 或 Codex 使用
+- **範例專案 (ZIP)** — [海邊列車](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [香水廣告](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — 練習素材，並非安裝程式。
+
 [![許可證：MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Word、Excel、PowerPoint 與 PDF 檔案** —— OfficeWorker
 - **電商工作** —— 5 個電商智能體負責選品、商品文案、評價分析、經營分析與商品運營
 - **需要多個智能體配合的複雜任務** —— 指揮官拆分任務，把每一部分交給合適的智能體，再把結果整合起來；比如一次市場調研，最後交付報告、幻燈片和釋出影片
+
+**優勝美地附近的咖啡店只有兩個早晨能試賣健行早餐包，該選 9 月還是 10 月？** Orkas 根據一份公開的公園遊客統計表製作了以下簡體中文檔案。咖啡店為虛構情境。
+
+[附來源的調查報告](./examples/yosemite-breakfast/research.md) · [可編輯簡報 (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [短片 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [字幕 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [製作過程與人工確認事項](./examples/yosemite-breakfast/README.md)
 
 16 個專業智能體隨應用內建，各有自己的技能、記憶和工具。[智能體庫](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)中有 30+ 個智能體可供選擇；也可以描述所需角色，讓指揮官為你建立自訂智能體。
 

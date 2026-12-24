@@ -10,6 +10,10 @@ Orkas는 프롬프트 하나에 답하는 데서 그치지 않고 프로젝트�
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **데스크톱 설치 파일** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[VideoStudio 소스 코드](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — Claude Code 또는 Codex와 함께 사용
+- **예제 프로젝트 (ZIP)** — [해변 열차](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [향수 광고](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — 실습용 자료이며 설치 파일이 아닙니다.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Release](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Word, Excel, PowerPoint, PDF 파일** — OfficeWorker
 - **이커머스 업무** — 이커머스 에이전트 5개가 맡는 상품 리서치, 상품 등록, 리뷰 분석, 매출 분석, 카탈로그 변경
 - **여러 에이전트가 필요한 복잡한 일** — 지휘 에이전트가 일을 나누어 각 부분을 알맞은 에이전트에게 맡기고 결과를 하나로 모읍니다. 예를 들어 시장 조사를 바탕으로 보고서, 프레젠테이션 자료, 출시 영상까지 만들어 낼 수 있습니다.
+
+**요세미티 인근 카페에서 등산객용 아침 세트를 딱 이틀 아침에만 시범 판매한다면 9월과 10월 중 언제가 좋을까요?** 가상의 카페를 예로 들어 Orkas가 공원의 공개 방문 통계표 한 장으로 다음 중국어 자료를 만들었습니다.
+
+[출처가 명시된 조사 보고서](./examples/yosemite-breakfast/research.md) · [편집 가능한 슬라이드 (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [짧은 동영상 (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [자막 (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [제작 과정과 사람이 확인할 사항](./examples/yosemite-breakfast/README.md)
 
 앱에는 16개의 전문 에이전트가 기본 탑재되어 있으며, 각 에이전트는 고유한 스킬, 메모리, 도구를 갖추고 있습니다. [에이전트 마켓플레이스](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas)에서 30개 이상의 에이전트를 둘러보거나, 필요한 역할을 설명하면 지휘 에이전트가 맞춤 에이전트를 만들어 줍니다.
 

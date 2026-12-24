@@ -10,6 +10,10 @@ Orkas, yalnızca tek bir isteme yanıt vermek için değil, bir projeyi ilerletm
 
 [![macOS ve Windows için indir](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
+- **Masaüstü yükleyicisi** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[VideoStudio kaynak kodu](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — Claude Code veya Codex ile kullanım için
+- **Örnek projeler (ZIP)** — [Sahil treni](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [Parfüm reklamı](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — Bunlar alıştırma dosyalarıdır, yükleyici değildir.
+
 [![Lisans: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub yıldızları](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
 [![Sürüm](https://img.shields.io/github/v/release/Orkas-AI/Orkas?color=blue)](https://github.com/Orkas-AI/Orkas/releases)
@@ -35,6 +39,10 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Word, Excel, PowerPoint ve PDF dosyaları** — OfficeWorker
 - **E-ticaret işleri** — ürün araştırması, ürün listelemeleri, yorum analizi, satış analizi ve katalog değişiklikleri; bunları beş e-ticaret ajanı üstlenir
 - **Birkaç ajan gerektiren karmaşık işler** — Commander işi parçalara ayırır, her parçayı doğru ajana verir ve sonuçları birleştirir; örneğin bir rapora, bir sunuma ve bir lansman videosuna dönüşen bir pazar araştırması
+
+**Yosemite yakınındaki bir kafenin yürüyüşçülere kahvaltı paketi satmayı denemek için yalnızca iki sabahı var. Eylül mü, ekim mi?** Kafe kurgusaldır. Orkas, parkın ziyaretçi sayılarını gösteren halka açık tek bir tablodan bu Çince dosyaları oluşturdu.
+
+[Kaynaklı araştırma raporu](./examples/yosemite-breakfast/research.md) · [Düzenlenebilir sunum (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Kısa video (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Altyazılar (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Hazırlık süreci ve elle kontrol edilmesi gerekenler](./examples/yosemite-breakfast/README.md)
 
 Uygulamayla birlikte 16 uzman gelir; her birinin kendi becerileri, belleği ve araçları vardır. [Ajan mağazasında](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas) 30+ ajana göz atın ya da ihtiyacınız olan rolü tarif edin; Commander sizin için özel bir ajan oluşturur.
 
