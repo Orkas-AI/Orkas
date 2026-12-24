@@ -1108,6 +1108,7 @@
   "connectors.catalog.canva.description": "デザインを作成・エクスポートし、素材、フォルダー、コメントを管理します。",
   "connectors.catalog.capsule-crm.description": "顧客、商談、プロジェクト、フォローアップタスクを管理します。",
   "connectors.catalog.cdr-platform.description": "炭素除去クレジットを見積もり・購入します。",
+  "connectors.catalog.claude-mem.description": "段階的開示、タイムライン文脈、プロジェクト単位の観測記録を備えたセッション横断の永続エージェントメモリを検索・保存します。",
   "connectors.catalog.clickup.description": "タスク、リスト、文書、チームのコメントを管理します。",
   "connectors.catalog.close.description": "Close CRM の見込み客、連絡先、商談、タスク、連絡記録を検索・更新します。",
   "connectors.catalog.cloudcart.description": "オンラインストアのカタログ、顧客、カート、注文、割引、購読者、ストアコンテンツを管理します。",

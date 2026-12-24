@@ -1108,6 +1108,7 @@
   "connectors.catalog.canva.description": "Tasarımlar oluşturun ve dışa aktarın; öğeleri, klasörleri ve yorumları yönetin.",
   "connectors.catalog.capsule-crm.description": "Kişileri, fırsatları, projeleri ve takip görevlerini yönetin.",
   "connectors.catalog.cdr-platform.description": "Karbon giderim kredileri için fiyat alın ve satın alın.",
+  "connectors.catalog.claude-mem.description": "Aşamalı açıklama, zaman çizelgesi bağlamı ve projeye özel gözlemlerle oturumlar arası kalıcı ajan belleğini arayın ve kaydedin.",
   "connectors.catalog.clickup.description": "Görevleri, listeleri, belgeleri ve ekip yorumlarını yönetin.",
   "connectors.catalog.close.description": "Close CRM potansiyel müşterilerini, kişilerini, fırsatlarını, görevlerini ve iletişim kayıtlarını sorgulayın ve güncelleyin.",
   "connectors.catalog.cloudcart.description": "Çevrimiçi mağaza kataloglarını, müşterileri, sepetleri, siparişleri, indirimleri, aboneleri ve mağaza içeriğini yönetin.",

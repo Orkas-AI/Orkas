@@ -1108,6 +1108,7 @@
   "connectors.catalog.canva.description": "أنشئ التصاميم وصدّرها؛ وأدِر الأصول والمجلدات والتعليقات.",
   "connectors.catalog.capsule-crm.description": "أدِر جهات الاتصال والفرص والمشاريع ومهام المتابعة.",
   "connectors.catalog.cdr-platform.description": "احصل على عروض أسعار أرصدة إزالة الكربون واشترها.",
+  "connectors.catalog.claude-mem.description": "ابحث عن ذاكرة الوكلاء المستمرة عبر الجلسات واحفظها مع الكشف التدريجي وسياق الخط الزمني والملاحظات المعزولة لكل مشروع.",
   "connectors.catalog.clickup.description": "أدِر المهام والقوائم والمستندات وتعليقات الفريق.",
   "connectors.catalog.close.description": "استعلم عن العملاء المحتملين وجهات الاتصال والفرص والمهام وسجلات التواصل في Close CRM وحدّثها.",
   "connectors.catalog.cloudcart.description": "أدِر كتالوجات المتاجر الإلكترونية والعملاء وسلال التسوق والطلبات والخصومات والمشتركين ومحتوى واجهة المتجر.",

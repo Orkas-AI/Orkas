@@ -563,6 +563,61 @@ describe('features/connectors/oauth-dcr', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/register'))).toBe(false);
   });
 
+  it('authorizes Claude-Mem via CIMD, PKCE S256, and strict issuer validation without DCR writes', async () => {
+    const fetchMock = vi.fn(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw);
+      if (url.pathname.endsWith('/client-metadata')) return jsonResponse({
+        client_id: 'https://account.example/api/connectors/oauth/client-metadata',
+        redirect_uris: ['https://account.example/api/connectors/oauth/dcr-callback'],
+        token_endpoint_auth_method: 'none',
+      });
+      if (url.pathname === '/api/mcp/.well-known/oauth-protected-resource') return jsonResponse({}, false, 404);
+      if (url.pathname === '/.well-known/oauth-protected-resource/api/mcp') return jsonResponse({
+        authorization_servers: ['https://cmem.ai'],
+        resource: 'https://cmem.ai/api/mcp',
+      });
+      if (url.pathname === '/.well-known/oauth-authorization-server') return jsonResponse({
+        issuer: 'https://cmem.ai',
+        authorization_endpoint: 'https://cmem.ai/oauth/authorize',
+        token_endpoint: 'https://cmem.ai/oauth/token',
+        registration_endpoint: 'https://cmem.ai/oauth/register',
+        token_endpoint_auth_methods_supported: ['none'],
+        client_id_metadata_document_supported: true,
+        authorization_response_iss_parameter_supported: true,
+      });
+      if (url.pathname.endsWith('/dcr-exchange')) return jsonResponse({
+        code: 0,
+        oauth_code: 'cmem-code',
+        oauth_state: new URL(String(electronMock.openExternal.mock.calls[0][0])).searchParams.get('state'),
+        oauth_issuer: 'https://cmem.ai',
+      });
+      if (url.pathname === '/oauth/token') {
+        const params = new URLSearchParams(String(init?.body));
+        expect(params.get('client_id')).toBe('https://account.example/api/connectors/oauth/client-metadata');
+        expect(params.get('resource')).toBe('https://cmem.ai/api/mcp');
+        expect(params.get('code_verifier')).toBeTruthy();
+        return jsonResponse({ access_token: 'cmem-access', refresh_token: 'cmem-refresh', expires_in: 3600 });
+      }
+      throw new Error(`Unexpected Claude-Mem OAuth request: ${raw}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const oauth = await import('../../../../src/main/features/connectors/oauth-dcr');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const flow = oauth.startMcpDcrOAuth('uid-1', findCatalogEntry('claude-mem')!);
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledTimes(1));
+    const opened = new URL(String(electronMock.openExternal.mock.calls[0][0]));
+    expect(opened.origin + opened.pathname).toBe('https://cmem.ai/oauth/authorize');
+    expect(opened.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(opened.searchParams.get('resource')).toBe('https://cmem.ai/api/mcp');
+    await oauth.handleDcrCallbackUrl('orkas://connectors/oauth/dcr-callback?exchange_code=receipt');
+    await expect(flow).resolves.toMatchObject({
+      grant: { access_token: 'cmem-access', refresh_token: 'cmem-refresh' },
+      client: { client_id: 'https://account.example/api/connectors/oauth/client-metadata', token_endpoint_auth_method: 'none', resource: 'https://cmem.ai/api/mcp' },
+    });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/oauth/register'))).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/dcr-store'))).toBe(false);
+  });
+
   it('registers Square only at the configured first-party OAuth resource and retains the grant locally', async () => {
     const square = 'https://mcp.squareup.com';
     const resource = square + '/mcp';

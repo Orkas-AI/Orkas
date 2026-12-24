@@ -1108,6 +1108,7 @@
   "connectors.catalog.canva.description": "Erstellen und exportieren Sie Designs; verwalten Sie Assets, Ordner und Kommentare.",
   "connectors.catalog.capsule-crm.description": "Verwalten Sie Kontakte, Verkaufschancen, Projekte und Folgeaufgaben.",
   "connectors.catalog.cdr-platform.description": "Holen Sie Angebote ein und kaufen Sie CO₂-Entnahmezertifikate.",
+  "connectors.catalog.claude-mem.description": "Suchen und speichern Sie sitzungsübergreifendes Agentengedächtnis mit schrittweiser Offenlegung, Zeitachsenkontext und projektbezogenen Beobachtungen.",
   "connectors.catalog.clickup.description": "Verwalten Sie Aufgaben, Listen, Dokumente und Teamkommentare.",
   "connectors.catalog.close.description": "Fragen Sie Close CRM-Leads, Kontakte, Verkaufschancen, Aufgaben und Kommunikationsaufzeichnungen ab und aktualisieren Sie sie.",
   "connectors.catalog.cloudcart.description": "Verwalten Sie Onlineshop-Kataloge, Kunden, Warenkörbe, Bestellungen, Rabatte, Abonnenten und Shopinhalte.",

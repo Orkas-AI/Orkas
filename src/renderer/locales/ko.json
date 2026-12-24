@@ -1108,6 +1108,7 @@
   "connectors.catalog.canva.description": "디자인을 만들고 내보내고 에셋, 폴더, 댓글을 관리합니다.",
   "connectors.catalog.capsule-crm.description": "연락처, 영업 기회, 프로젝트, 후속 작업을 관리합니다.",
   "connectors.catalog.cdr-platform.description": "탄소 제거 크레딧의 견적을 받고 구매합니다.",
+  "connectors.catalog.claude-mem.description": "점진적 공개, 타임라인 맥락, 프로젝트별 관찰 기록을 통해 세션 간 영구 에이전트 메모리를 검색하고 저장합니다.",
   "connectors.catalog.clickup.description": "작업, 목록, 문서, 팀 댓글을 관리합니다.",
   "connectors.catalog.close.description": "Close CRM 잠재 고객, 연락처, 영업 기회, 작업, 커뮤니케이션 기록을 조회하고 업데이트합니다.",
   "connectors.catalog.cloudcart.description": "온라인 스토어의 카탈로그, 고객, 장바구니, 주문, 할인, 구독자, 스토어 콘텐츠를 관리합니다.",
