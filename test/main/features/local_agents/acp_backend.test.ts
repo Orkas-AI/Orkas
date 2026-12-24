@@ -273,6 +273,9 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       });
       expect(events.filter(event => event.type === 'done')).toHaveLength(1);
       const summaries = events.filter(event => event.source === 'acp-diagnostics');
+      // A later cleanup exit cannot describe a protocol result, timeout or cancellation.
+      expect(events.at(-1)).not.toHaveProperty('exitCode');
+      if (expected.status !== 'failed') expect(events.at(-1)).not.toHaveProperty('protocolRecordCount');
       expect(summaries).toHaveLength(1);
       const summary = JSON.parse(summaries[0].message.slice(4));
       expect(summary).toMatchObject({
@@ -341,7 +344,7 @@ describe('local_agents/backends/_acp process lifecycle', () => {
     if (scenario === 'answer') expect(events.at(-1).error).toBe('cli closed without prompt result');
   });
 
-  it.each(['missing-terminal', 'upstream-error'] as const)('preserves failure evidence for %s', async mode => {
+  it.each(['missing-terminal', 'early-exit', 'upstream-error'] as const)('preserves failure evidence for %s', async mode => {
     const events: any[] = [];
     let diagnosticReceived!: () => void;
     const diagnostic = new Promise<void>(resolve => { diagnosticReceived = resolve; });
@@ -351,6 +354,7 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       let promptId;
       require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
         const m = JSON.parse(line);
+        if (mode === 'early-exit') process.exit(7);
         if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1 } });
         if (m.method === 'session/new') send({ id: m.id, result: { sessionId: 'failure-acp' } });
         if (m.method === 'session/prompt') {
@@ -373,12 +377,16 @@ describe('local_agents/backends/_acp process lifecycle', () => {
         if (event.type === 'stderr-line') diagnosticReceived();
       },
     });
+    expect(events.filter(event => event.type === 'done')).toHaveLength(1);
     expect(events.at(-1)).toMatchObject({
       status: 'failed', output: '',
-      error: mode === 'missing-terminal'
-        ? 'cli closed without prompt result'
-        : expect.stringContaining('HTTP 400: synthetic upstream failure'),
+      ...({
+        'early-exit': { error: 'cli exited with code 7', exitCode: 7, protocolRecordCount: 0 },
+        'missing-terminal': { error: 'cli closed without prompt result', exitCode: 0, protocolRecordCount: 2 },
+        'upstream-error': { error: expect.stringContaining('HTTP 400: synthetic upstream failure'), protocolRecordCount: 4 },
+      })[mode],
     });
+    if (mode === 'upstream-error') expect(events.at(-1)).not.toHaveProperty('exitCode');
     expect(events.filter(event => event.type === 'stderr-line').map(event => event.line)).toEqual(
       mode === 'upstream-error' ? ['HTTP 400: synthetic upstream failure'] : [],
     );
