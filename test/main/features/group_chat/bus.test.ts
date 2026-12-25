@@ -7001,6 +7001,95 @@ describe('deferred user-message bubble (queued-until-execution, 2026-08-27)', ()
     return (await userRowRecords(cid)).map((row: any) => String(row.text));
   }
 
+  it.each(['idle', 'aborted', 'busy'] as const)(
+    'keeps rejected recovery writes out of task runs and admits the next send once (%s)', async initial => {
+      const chat = await import('../../../../src/main/features/group_chat');
+      const bus = await import('../../../../src/main/features/group_chat/bus');
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const storage = await import('../../../../src/main/storage');
+      const paths = await import('../../../../src/main/paths');
+      const { browserTaskRunId } = await import('../../../../src/main/features/web_assist_lifecycle');
+      const { recordUsageTokens, taskTokens } = await import('../../../../src/main/util/conversation-cost-meter');
+      const cid = 'cid-recovery-refusal-' + initial;
+      cidsToDrop.add(cid);
+      const terminals: any[] = [];
+      const stop = bus.subscribeTaskTerminals(event => { if (event.conversation_id === cid) terminals.push(event); });
+      let release = () => {};
+      if (initial === 'busy') {
+        streamProbe.slowGate = new Promise<void>(resolve => { release = resolve; });
+        await chat.send({ userId: TEST_UID, cid, text: 'DEFERRED_SLOW_TURN_TEST ongoing' });
+      } else if (initial === 'aborted') await state.setStatus(TEST_UID, cid, 'aborted');
+      const active = bus._cidStateForTest(TEST_UID, cid)?.taskRun?.runId;
+      if (initial === 'busy') {
+        expect(active).toBeDefined();
+        recordUsageTokens(cid, { totalTokens: 37 });
+      }
+      const original = storage.writeJson;
+      const write = vi.spyOn(storage, 'writeJson').mockImplementation(async (...args) => {
+        if (path.dirname(args[0]) === paths.queuedMessageRecoveryDir(TEST_UID, cid)) {
+          throw Object.assign(new Error('injected recovery write failure'), { code: 'EACCES' });
+        }
+        return original(...args);
+      });
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          loggerMocks.warn.mockClear();
+          expect(await chat.send({ userId: TEST_UID, cid, text: 'cannot queue' }))
+            .toMatchObject({ ok: false, admission_rejected: true, rejection_code: 'recovery_write_failed' });
+          expect(loggerMocks.warn).toHaveBeenCalledWith('queued message recovery write failed', expect.any(Object));
+          if (!active) await waitForQuiescent(TEST_UID, cid);
+          expect.soft(browserTaskRunId(TEST_UID, cid)).toBe(active);
+          expect.soft(taskTokens(cid)).toBe(initial === 'busy' ? 37 : 0);
+          expect.soft(bus._cidStateForTest(TEST_UID, cid)?.taskRun?.runId).toBe(active);
+        }
+        expect.soft(terminals).toHaveLength(0);
+        expect.soft((await state.readState(TEST_UID, cid)).status).toBe(initial === 'busy' ? 'running' : initial);
+        expect(await userRows(cid)).not.toContain('cannot queue');
+        expect(streamProbe.messages.some(text => text.includes('cannot queue'))).toBe(false);
+        write.mockRestore();
+        release();
+        await waitForQuiescent(TEST_UID, cid);
+        expect(await chat.send({ userId: TEST_UID, cid, text: 'cannot queue' })).toMatchObject({ ok: true });
+        await waitForQuiescent(TEST_UID, cid);
+        expect((await userRows(cid)).filter(text => text === 'cannot queue')).toHaveLength(1);
+        expect(terminals.map(t => t.status)).toEqual(initial === 'busy' ? ['completed', 'completed'] : ['completed']);
+      } finally {
+        write.mockRestore();
+        release();
+        stop();
+      }
+    },
+  );
+
+  it('keeps a fresh Stop during a recovery write and never replays the cancelled send', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const storage = await import('../../../../src/main/storage');
+    const paths = await import('../../../../src/main/paths');
+    const cid = 'cid-stop-during-recovery-write';
+    cidsToDrop.add(cid);
+    await state.setStatus(TEST_UID, cid, 'aborted');
+    const dir = paths.queuedMessageRecoveryDir(TEST_UID, cid);
+    let stopping: ReturnType<typeof bus.abort> | undefined;
+    const original = storage.writeJson;
+    const write = vi.spyOn(storage, 'writeJson').mockImplementation(async (...args) => {
+      await original(...args);
+      if (path.dirname(args[0]) === dir) stopping = bus.abort(TEST_UID, cid);
+    });
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'stop before recovery returns' });
+      expect(stopping).toBeDefined();
+      await stopping;
+      await waitForQuiescent(TEST_UID, cid);
+      expect((await state.readState(TEST_UID, cid)).status).toBe('aborted');
+      expect(fs.readdirSync(dir)).toEqual([]);
+      expect(await userRows(cid)).toEqual([]);
+      expect(streamProbe.messages.some(text => text.includes('stop before recovery returns'))).toBe(false);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('rejects the first to-do dispatch when its source cannot be saved, then accepts a retry', async () => {
     const chat = await import('../../../../src/main/features/group_chat');
     const storage = await import('../../../../src/main/storage');

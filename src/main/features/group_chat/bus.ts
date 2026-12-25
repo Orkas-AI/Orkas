@@ -3070,7 +3070,7 @@ async function _enqueueBody(
   }
   // Only an accepted user request starts a run or clears the stopped state.
   // Worker replies, including abort cleanup, must never clear user Stop.
-  if (fromActorId === USER_ID) {
+  const beginUserRun = () => {
     if (!state.taskRun) {
       state.taskRun = {
         runId: genId12(), startedAtMs: enqueueStartedAtMs,
@@ -3085,9 +3085,8 @@ async function _enqueueBody(
       };
       beginBrowserTaskRun(uid, cid, state.taskRun.runId);
     }
-    if ((await readState(uid, cid)).status === 'aborted') await setStatus(uid, cid, 'idle');
     resetTaskTokens(cid);
-  }
+  };
   // Unknown text follows the validated composer target. An empty resolved
   // plan means no description, so it must never trigger a fallback task.
   if (!to.length && !routeMentionOnly && unknown.length && fromKind === 'user') {
@@ -3342,6 +3341,15 @@ async function _enqueueBody(
     && !params.hostTodoRun && !params.automaticTodo && !params.failedTurnRetryMode
     && params.notificationKind !== 'automation'
     && !decodeSubmission(persistedText);
+
+  // An ordinary queued send starts a run after its recovery record is kept.
+  // Region and beforeDispatch owners need the run ID before handing off.
+  const deferRun = fromActorId === USER_ID && recoverableSend && !params.regionBatch && !params.beforeDispatch;
+  if (fromActorId === USER_ID && !deferRun) {
+    beginUserRun();
+    if ((await readState(uid, cid)).status === 'aborted') await setStatus(uid, cid, 'idle');
+  }
+
   const recoverablePlan = plannedDispatch && projectAgentIds !== null
     && !projectRecipientScopeUnavailable && !appConversationOwner(cid)
     && !params.hostTodoRun && !params.automaticTodo && !params.automaticTodoTarget
@@ -3536,6 +3544,23 @@ async function _enqueueBody(
           log.warn('queued message recovery write failed', { cid: maskId(cid), error: logErrorSummary(error) });
           throw Object.assign(new Error('Could not save the pending message.'), { code: QUEUED_RECOVERY_WRITE_FAILED });
         }
+      }
+      if (deferRun) {
+        // A fresh Stop during persistence owns the stopped state. The admission
+        // guard below clears the cancelled send's recovery record.
+        if (initialFloor.status === 'aborted') {
+          try {
+            await transitionStatus(uid, cid, current =>
+              current === 'aborted' && recoveryEpoch === state.abortEpoch ? 'idle' : null);
+          } catch (error) {
+            if (recoverable) {
+              if (state.shuttingDown || params.queuedRecoveryId) releaseQueuedMessage(uid, cid, msgId);
+              else await forgetQueuedMessage(uid, cid, msgId);
+            }
+            throw error;
+          }
+        }
+        if (recoveryEpoch === state.abortEpoch) beginUserRun();
       }
       if (boardTaskId) msg.task_id = boardTaskId;
       if (!boardTaskId) {
