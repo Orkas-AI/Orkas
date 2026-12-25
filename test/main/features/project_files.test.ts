@@ -319,6 +319,31 @@ describe('project_files › diagnostic privacy', () => {
     return records;
   }
 
+  it('distinguishes checkout collisions, missing parents and a copy with no revision', async () => {
+    const records = await captureDiagnostics();
+    const files = await import('../../../src/main/features/project_files');
+    await files.uploadProjectFile('u1', 'p1', 'report.md', Buffer.from('source'));
+    const checkout = (target: string, onCopied?: () => void) =>
+      files.checkoutProjectFile('u1', 'p1', 'report.md', target, onCopied);
+    const target = path.join(tmpDir, 'private-working.md');
+    fs.writeFileSync(target, 'keep');
+    expect(await checkout(target)).toEqual({ ok: false, error: expect.stringMatching(/source_path already exists.*new workspace filename/i) });
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep');
+    expect(await checkout(path.join(tmpDir, 'missing', 'copy.md'))).toEqual({
+      ok: false, error: expect.stringMatching(/checkout_failed:.*existing workspace parent folder/i),
+    });
+    const copied = path.join(tmpDir, 'copy.md');
+    const moved = path.join(tmpDir, 'moved.md');
+    const result = await checkout(copied, () => fs.renameSync(copied, moved));
+    expect(result).toEqual({
+      ok: false, error: expect.stringMatching(/checkout_failed:.*copy completed.*revision unavailable.*before retrying/i),
+    });
+    expect(files.libraryFailureCode(result.ok ? '' : result.error)).toBe('checkout_failed');
+    expect(fs.readFileSync(moved, 'utf8')).toBe('source');
+    expect(records.filter(([message]) => message === 'project Library checkout failed')).toHaveLength(3);
+    expect(await checkout(copied)).toMatchObject({ ok: true, bytes: 6, revision: expect.any(String) });
+  });
+
   it('reports failed checkout and replacement privately while preserving Library bytes', async () => {
     const records = await captureDiagnostics();
     const files = await import('../../../src/main/features/project_files');
