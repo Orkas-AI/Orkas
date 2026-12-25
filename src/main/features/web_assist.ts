@@ -2289,6 +2289,7 @@ function mountTab(
   contents.on('page-title-updated', () => { if (tab.view === view) emit(record); });
   contents.on('did-fail-load', (_event, errorCode, description, _url, isMainFrame) => {
     if (tab.view === view && isMainFrame && errorCode !== -3) {
+      tab.focusRequest = undefined;
       tab.loadError = description;
       handleLoadFailure(record, tab, errorCode);
     }
