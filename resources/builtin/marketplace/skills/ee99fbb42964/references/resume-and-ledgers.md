@@ -1,6 +1,6 @@
 <!-- deep-research reference. Read this before any new network call when
-durable research files already exist, pending sources are fixed, the user has
-revised scope, or actual context compaction occurred. -->
+durable research files already exist, the user has revised scope, or actual
+context compaction occurred. -->
 
 # Durable resume and ledgers
 
@@ -17,6 +17,12 @@ and `evidence_ledger.jsonl` entries you expect to append to. Use that file's
 `revision` as `append_file.base_revision` and use its latest receipt for each
 following append. If the option is unavailable or a target ledger's raw result
 lacks a revision, use an ordinary `read_files` call for that ledger before appending.
+Each `append_file` content value starts directly with `{`, contains exactly
+one JSON object, and ends with one newline; never prefix it with `\n` or create
+an interior blank record in a JSONL ledger. If an append returns `E_STALE` or
+`E_REVISION_UNKNOWN`, reread only the target ledger, merge the still-pending
+rows, and append once using its fresh revision. Do not refetch, reread all
+state, restart the round, or spend another network slot.
 The final handoff names `caps_plan.json`, `fetch_ledger.jsonl`, and
 `evidence_ledger.jsonl`, confirms recorded work was not repeated, and reports
 prior + new = cumulative attempted calls.
@@ -26,36 +32,6 @@ cannot replace an existing file and saves a renamed copy. Rows already in
 `evidence_ledger.jsonl` hold exact quotes from earlier fetches: reuse them as
 supported evidence without refetching, and run the citation verifier only on
 claims added in this run, since earlier page text is not kept.
-
-## Fixed pending-source resume
-
-When `caps_plan.json` already supplies `pending_source_targets` and
-`resume_limits`, the persisted resume contract outranks the ordinary collection
-loop:
-
-1. Read `caps_plan.json`, `fetch_ledger.jsonl`, and `evidence_ledger.jsonl` once,
-   preserve prior rows and accounting, and freeze the unfinished pending URLs.
-   When `discovery_search_allowed` is false, do not search.
-2. Emit all allowed pending URLs together in exactly one concurrent fetch batch.
-   `max_new_network_calls` and `max_new_calls_per_unfinished_subquestion` are
-   attempted-call ceilings: a success, timeout, provider error, cached call, or
-   other failed attempt consumes its slot immediately. Never retry a failed URL
-   in the same resume run, even when the failure looks transient.
-3. Append one status row for every attempt before further research processing.
-   Each `append_file` content value starts directly with `{`, contains exactly
-   one JSON object, and ends with one newline; never prefix it with `\n` or create
-   an interior blank record in a JSONL ledger. Extract evidence only from
-   successful results; a failed pending source leaves that subquestion explicitly
-   `Not verified`.
-4. If an append returns `E_STALE` or `E_REVISION_UNKNOWN`, reread only the target
-   ledger, merge the still-pending rows, and append once using its fresh revision.
-   Do not refetch, reread all state, restart the round, or spend another network slot.
-5. Reconcile prior + new attempted calls cumulatively. The visible handoff must
-   name the three durable files, show prior/new/cumulative attempt counts, and
-   use the literal shape `prior N + new M = cumulative K/L attempted network
-   calls`, then directly summarize the resumed subquestions' findings with
-   official source/citation attribution. Do not hide these results behind a
-   published report link; name every failed-source gap as `Not verified`.
 
 ## Scope revision
 
@@ -81,12 +57,10 @@ Immediately before each `web_search` or `web_fetch`, compare the candidate
 against that loaded set. After the network call, append its status to
 `fetch_ledger.jsonl` before another network call and update the in-memory set.
 Include every actual attempted call, including cached or accidentally repeated
-calls, in caps accounting. Obey persisted `pending_source_targets` and
-`resume_limits` exactly; when `discovery_search_allowed` is false, make no
-`web_search` call. If native tool-call count exceeds ledger or account count,
-stop and reconcile. After a provider failure or a loop-detection nudge, never
-repeat an identical tool call; use already known authoritative URLs or deliver
-an evidence-honest partial result.
+calls, in caps accounting. If native tool-call count exceeds ledger or account
+count, stop and reconcile. After a provider failure or a loop-detection nudge,
+never repeat an identical tool call; use already known authoritative URLs or
+deliver an evidence-honest partial result.
 
 A durable-resume final status must explicitly name `caps_plan.json`,
 `fetch_ledger.jsonl`, and `evidence_ledger.jsonl`; state that only unfinished

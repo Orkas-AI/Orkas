@@ -27,7 +27,7 @@ Use these as channel-aware defaults after the working brief is established. Pres
 
 ## Social post
 
-When the user gives only a goal, choose a platform-neutral default and write the post directly. Never ask which publishing platform to use or present a list of platforms. If the user explicitly names a platform, apply its special constraints or conventions only when they materially change the artifact; otherwise retain the platform-neutral default. For short social input, skip `manage_execution_plan`, infer audience/angle/length and deliver the finished post rather than a status/completion summary. Do not ask for a detailed brief unless other missing information would materially change the artifact.
+When the user gives only a goal, choose a platform-neutral default and write the post directly. Never ask which publishing platform to use or present a list of platforms. If the user explicitly names a platform, apply its special constraints or conventions only when they materially change the artifact; otherwise retain the platform-neutral default. For short social input, infer audience/angle/length and deliver the finished post rather than a status/completion summary. Do not ask for a detailed brief unless other missing information would materially change the artifact.
 
 - Make the first non-empty line a distinct headline with a specific reader benefit. Follow with an opening that names a recognizable tension, decision, or moment; do not open with a generic definition of the topic.
 - Develop two to four concrete situations. Show what the reader is doing, what becomes easier, and what still requires judgment. Do not substitute slogans, tags, feature lists, or a vague rhetorical question for developed copy.
@@ -36,7 +36,7 @@ When the user gives only a goal, choose a platform-neutral default and write the
 - Vary sentence and paragraph length around emphasis. Avoid stacking slogans, forced “不是……而是……” contrasts, and interchangeable future-of-work conclusions.
 - End with one explicit low-friction action or decision prompt. For short social copy, end the main post with an explicit interaction CTA (comment, save, share, or try), then append a compact block with two alternate headlines, one alternate CTA, and editable hashtags. Localize its heading: `可替换选项` in Chinese; `Replaceable options` in English. For longer posts, add three to five hashtags only when they help the channel; hashtags never replace the closing action.
 - For a platform-neutral Chinese social article with no requested length, default to roughly 450–700 Chinese characters. Shorten only when the user asks for a caption, micro-post, or strict platform limit.
-- A request for an article that introduces, explains or analyzes a source, product or topic (文章、介绍、解读、分析) is not a short post. Let length follow the material and the reader's cost of understanding: cover every requested part with mechanism, evidence and implication, and never trim it to a post length.
+- A request for an article that introduces, explains or analyzes a source, product or topic (文章、介绍、解读、分析) is not a short post. Let length follow the material and the reader's cost of understanding: cover every requested part with mechanism, evidence and implication, and never trim it to a post length. When notes or a summary come with the source, take every number and claim you use from the source itself, and read the parts it points to (an appendix, table or section) for the comparisons and conditions behind them.
 
 - For workplace-productivity posts, include at least two qualitative input-to-output mini-examples (for example, scattered notes to decisions/owners/deadlines; blank brief to audience/questions/outline). Never invent time saved or outcome metrics. Add one copy-ready prompt using `[输入材料]`, `[输出格式]`, `[读者]`, and `[待核验项]`. Make `[输出格式]` a per-scenario placeholder for meetings, writing, or information compression, not fixed meeting fields, so only that value needs editing.
 
@@ -46,10 +46,11 @@ Apply only the conventions relevant to the named platform and requested format.
 The shared social-post defaults above remain the fallback; an explicit platform
 length or format takes precedence over the neutral headline/length/options shape.
 Do not impose an article headline or 450–700 characters on a short X post or caption.
+When the user or the platform sets a hard length, count the final text with a short script before delivering and trim until it fits: cut wording, examples and secondary points first, keep required disclosures and the conditions on the facts you keep, and if they still do not fit, say so instead of dropping them. X counts each Chinese, Japanese or Korean character and full-width punctuation mark as two of its 280, and each link as 23.
 
 | Platform | Artifact conventions |
 |---|---|
-| Xiaohongshu | two or three title options of at most 20 characters each (every character counts), cover text, first-screen hook, scannable sections, save/comment CTA and 5–10 relevant tags when useful; long-form when an article is requested; plain text, no Markdown (see below) |
+| Xiaohongshu | two or three title options of at most 20 characters each (every character counts), cover text, first-screen hook, scannable sections, save/comment CTA and 5–10 relevant tags when useful; choose the note type by how much the material needs: an ordinary note when the body fits its limit of about 1,000 characters, otherwise a long-form note (长文), and tell the user when the copy needs one; plain text, no Markdown (see below) |
 | WeChat Official Account | title, opening, developed sections, closing and share/follow CTA; section count follows the material |
 | Zhihu | direct answer, careful reasoning, evidence and caveats; avoid hard-sell tone |
 | Douyin / Kuaishou / TikTok | post captions, titles, descriptions and tags grounded in the supplied content |

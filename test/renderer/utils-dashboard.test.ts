@@ -162,6 +162,73 @@ describe('renderDashboard — component coverage (set A)', () => {
     expect(html.match(/class="dashboard"/g)).toHaveLength(1);
   });
 
+  // Double-escaped line breaks (`\\n` in the JSON source → literal `\` `n`
+  // after parse). Matching shapes become real breaks; look-alikes stay as is.
+  it('Markdown: literal \\n\\n from double-escaped JSON becomes paragraph breaks', () => {
+    const text = '**小范围试点：**甚至可能偏正面。\\n\\n**大范围持有：**估值也可能承压。';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).not.toContain('\\n');
+    expect((html.match(/<p>/g) || []).length).toBe(2);
+    expect(html).toContain('<strong>大范围持有：</strong>');
+  });
+
+  it('Markdown: literal \\n before list markers becomes a list', () => {
+    const text = '要点：\\n- 第一条\\n- 第二条';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).toContain('<li>第一条');
+    expect(html).toContain('<li>第二条');
+  });
+
+  it('Markdown: a one-line fence with literal \\n becomes a real code block', () => {
+    const text = '示例：\\n```js\\nconst a = 1;\\n```';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).toContain('const a = 1;');
+    expect(html).not.toContain('\\n');
+  });
+
+  it('Markdown look-alike: literal \\n inside inline code stays as written', () => {
+    const text = '换行写成 `\\n`，不要写成 `\\\\n`。\\n\\n第二段。';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).toContain('<code>\\n</code>');
+    expect(html).toContain('第二段');
+  });
+
+  it('Markdown look-alike: a Windows path with \\n is not split', () => {
+    const text = '日志在 C:\\new\\notes.txt 里';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).toContain('C:\\new\\notes.txt');
+  });
+
+  it('preserves Windows paths alongside escaped paragraphs in Markdown and Alert', () => {
+    for (const type of ['Markdown', 'Alert']) {
+      const text = '路径 C:\\new\\notes.txt。\\n\\n另见 D:\\work\\notes.txt\\n\\n**结束**';
+      const html = renderDashboard({ root: { type, props: { text } } });
+      expect(html).toContain('C:\\new\\notes.txt');
+      expect(html).toContain('D:\\work\\notes.txt');
+      for (const suffix of ['\\r\\n\\r\\n后文', '\\n**状态**']) {
+        const body = '说明。\\n\\nD:\\work\\notes.txt' + suffix;
+        const mixed = renderDashboard({ root: { type, props: { text: body } } });
+        expect(mixed).toContain('D:\\work\\notes.txt');
+        expect(mixed).not.toContain('\\r');
+        expect(mixed).not.toContain('txt\\n');
+      }
+      expect(html).not.toContain('\\n\\n');
+      expect(html).toContain('结束');
+    }
+  });
+
+  it('Markdown look-alike: text with real newlines keeps its literal \\n', () => {
+    const text = '第一行\n正则 a\\nb 匹配换行。\\n';
+    const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
+    expect(html).toContain('a\\nb');
+  });
+
+  it('Alert: literal \\n\\n in body no longer shows verbatim', () => {
+    const html = renderDashboard({ root: { type: 'Alert', props: { level: 'warning', title: 't', body: '第一句。\\n\\n第二句。' } } });
+    expect(html).not.toContain('\\n');
+    expect(html).toContain('第二句。');
+  });
+
   it('Image: src + alt + caption', () => {
     const html = renderDashboard({ root: { type: 'Image', props: { src: 'https://x.test/a.png', alt: 'A', caption: 'fig 1' } } });
     expect(html).toContain('src="https://x.test/a.png"');
@@ -200,6 +267,72 @@ describe('renderDashboard — component coverage (set A)', () => {
     expect(bars[1].height).toBe(0);
     expect(bars[0].y).toBeCloseTo(bars[2].y + bars[2].height, 2);
     for (const label of ['Negative', 'Zero', 'Positive']) expect(html).toContain(label);
+  });
+
+  describe('desktop dashboard series', () => {
+    const renderer = utils;
+    it.each([[100], [100, 0], [99999, 1], [1, 99999], [1e12, 1], [60, 40]].map(values => ({ values })))(
+      'paints the whole pie and keeps the original legend for $values', async ({ values }) => {
+        const data = values.map((value, i) => ({ label: 'Category ' + i, value }));
+        const html = renderer.renderMarkdown(fence({ root: { type: 'Chart', props: { kind: 'pie', data } } }));
+        const svg = html.match(/<svg\b[^>]*>[\s\S]*?<\/svg>/)[0];
+        const positive = data.filter(d => d.value > 0);
+        expect(html.match(/class="db-chart-slice"/g)).toHaveLength(positive.length);
+        for (const { label, value } of positive) {
+          expect(html).toContain(label + ' <span class="db-chart-val">' + value + '</span>');
+        }
+        // SVG paths can exist with zero painted area. Check the rendered 90%-diameter disk.
+        const alpha: Buffer = await require('sharp')(Buffer.from(svg))
+          .resize(200, 200).ensureAlpha().extractChannel(3).raw().toBuffer();
+        const filled = alpha.filter(pixel => pixel >= 128).length;
+        expect(Math.abs(filled - Math.PI * 90 ** 2)).toBeLessThan(300);
+      },
+    );
+
+    function chart(kind: string, values: unknown[]): string {
+      const data = values.map((y, i) => ({ x: 'T' + i, y }));
+      return renderer.renderMarkdown(fence({ schema_version: 1, root: { type: 'Chart', props: { kind, data } } }));
+    }
+
+    it.each(['line', 'area', 'bar'])('distinguishes missing samples from zero in %s', kind => {
+      const html = chart(kind, [1, 0, null, '2', 3]);
+      expect(html).toContain('T2');
+      expect(html).toContain('—');
+      expect(html).not.toMatch(/NaN|Infinity/);
+      if (kind === 'bar') {
+        expect(html.match(/<rect /g)).toHaveLength(4);
+        expect(html).toContain('height="0.00"');
+      } else {
+        const lines = [...html.matchAll(/<path d="([^"]+)" class="db-chart-line"/g)].map(m => m[1]).join(' ');
+        expect(lines.match(/M/g)).toHaveLength(2);
+        expect(lines.match(/L/g)).toHaveLength(2);
+        if (kind === 'area') expect(html.match(/class="db-chart-area"/g)).toHaveLength(2);
+      }
+    });
+
+    it('keeps isolated measurements visible even in an area series', () => {
+      for (const values of [[7], [undefined, ' ', -2, false, []], [0, null, 3]]) {
+        const html = chart('area', values);
+        expect(html.match(/<circle /g)).toHaveLength(values.length === 3 ? 2 : 1);
+        expect(html).not.toContain('class="db-chart-area"');
+      }
+    });
+
+    it('does not invent a scale or measurements for an entirely missing series', () => {
+      const html = chart('line', [null, '', 'unavailable']);
+      expect(html).not.toMatch(/<circle |db-chart-ylabel|db-chart-line/);
+      expect(html).toContain('—');
+      for (const x of ['T0', 'T1', 'T2']) expect(html).toContain(x);
+    });
+  });
+
+  it('keeps Y ticks distinct for small fractions and signed series', () => {
+    for (const [lo, hi] of [[0, 0.02], [-0.02, 0.02], [-0.001, 0], [0, 2e-8], [0, 20]]) {
+      const data = [{ x: 'a', y: lo }, { x: 'b', y: hi }];
+      const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
+      const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
+      expect(ticks).toEqual([lo, (lo + hi) / 2, hi]);
+    }
   });
 
   it('Chart pie: emits one slice per item and a legend', () => {
@@ -584,6 +717,17 @@ describe('renderMarkdown integration — set B (must not break existing surfaces
     expect((html.match(/class="db-table"/g) || []).length).toBe(2);
     expect(html).toContain('<td>A</td>');
     expect(html).toContain('<td>B</td>');
+  });
+
+  it('double-escaped \\n in a dashboard Markdown card renders as paragraphs (2026-12-13 case)', () => {
+    // Source JSON carries `\\n` (escaped twice), exactly as the model wrote it.
+    const md = String.raw`:::dashboard
+{"schema_version":1,"root":{"type":"Stack","props":{"gap":"md"},"children":[{"type":"Card","props":{"title":"对股票的含义","tone":"neutral"},"children":[{"type":"Markdown","props":{"text":"**小范围试点：**甚至可能偏正面。\\n\\n**大范围由英伟达出资并持有设备：**估值也可能承压。"}}]}]}}
+:::`;
+    const html = renderMarkdown(md);
+    expect(html).not.toContain('dashboard-parse-error');
+    expect(html).not.toContain('\\n');
+    expect(html).toContain('<strong>大范围由英伟达出资并持有设备：</strong>');
   });
 
   it('unclosed :::dashboard at end of doc → not a dashboard, body kept', () => {

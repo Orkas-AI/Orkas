@@ -10,7 +10,7 @@ description_en: Produce revisable narration, transcription, audio cleanup, vocal
 Choose only the route needed for the current audio deliverable:
 
 - Text narration, multi-role scripts or a spoken-segment revision: read [narration.md](references/narration.md).
-- Recording transcription, local cuts, cleanup or mixing: read [local-audio.md](references/local-audio.md).
+- Recording transcription, local cuts, loop seam repair, cleanup or mixing: read [local-audio.md](references/local-audio.md).
 - Timed file overlays or music transitions: read [timeline-mixing.md](references/timeline-mixing.md).
 - Word-timed transcription or transcript-index cuts: read [word-editing.md](references/word-editing.md).
 - Video audio extraction, format conversion, export specifications or music ducking: read [media-delivery.md](references/media-delivery.md).
@@ -21,7 +21,7 @@ Use the host-bound command template for `scripts/audio.js` with the argument ord
 
 Write request JSON with workspace file tools before invoking the script. Set `project` to the saved revision's absolute JSON file path (not its directory) from its write receipt, which can differ from the requested filename. Use the request file's actual path from its write receipt in the host command template. Run one operation per command and quote the absolute request path. Prepare media separately; keep loops and computed paths out of the invocation command because unresolved targets require approval.
 
-Keep one topic-named project directory in the current workspace. Copy supplied media into its `sources/` directory through existing scoped file/shell tools before referencing it. Preserve originals. Paths inside the saved project are relative to this directory; no external paths or symlink escapes. Run project mutations sequentially.
+Keep one topic-named project directory in the current workspace. Copy supplied media into its `sources/` directory with the existing scoped file/shell tools, using the confirmed path of the selected source. A task-relative `search_files` result (`read_path`) is relative to the task directory: copy from there or use the verified absolute local path. For attachments or shared media, use the scoped tool's resolved local source path. Preserve originals. Paths inside the saved project are relative to the project directory; no external paths or symlink escapes. Run project mutations sequentially.
 
 Narration uses configured TTS. Editing, cleanup and transcription use local components. Background music and effects are supplied files. Voice cloning/design, generated music, source separation, sung songs, generated sound effects, diarization and professional restoration are outside this package's declared capability. Do not silently approximate one of those requests as a supported operation.
 

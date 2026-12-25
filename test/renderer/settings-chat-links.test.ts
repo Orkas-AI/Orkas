@@ -1,15 +1,15 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
+import { SUPPORTED_LANGS } from '../../src/main/i18n';
 
-// 2026-11-27 (browser proposal D4): Settings > General "Links in chat" picks
+// Settings > General > Browser picks
 // whether a plain click on a web link in a task opens the Orkas browser or the
 // default browser. Main reads the choice at click time; this control shows and
 // saves it.
 const rendererRoot = resolve(__dirname, '../../src/renderer');
 const settingsSource = readFileSync(resolve(rendererRoot, 'modules/settings.js'), 'utf8');
-const htmlSource = readFileSync(resolve(rendererRoot, 'index.html'), 'utf8');
 const KEYS = ['title', 'sub', 'orkas', 'default', 'save_failed'].map(key => `settings.chat_links.${key}`);
 
 function loadHarness(invoke: (channel: string, payload?: any) => Promise<any>) {
@@ -95,16 +95,14 @@ describe('Settings > General links in chat', () => {
     expect(select.ariaLabel).toBe('ja:settings.chat_links.title');
   });
 
-  it('sits in the preferences sheet with copy in every renderer locale', () => {
-    const row = htmlSource.slice(htmlSource.indexOf('id="settings-chat-links-row"'));
-    expect(row.slice(0, 600)).toMatch(/data-i18n="settings\.chat_links\.title"[\s\S]*data-i18n="settings\.chat_links\.sub"[\s\S]*class="ai-select settings-row-select" id="settings-chat-links-select"/);
-    const preferences = htmlSource.slice(htmlSource.indexOf('data-i18n="settings.general.preferences_title"'), htmlSource.indexOf('data-i18n="settings.general.agent_title"'));
-    expect(preferences).toContain('id="settings-chat-links-row"');
-    const locales = readdirSync(resolve(rendererRoot, 'locales')).filter(name => name.endsWith('.json'));
-    expect(locales).toHaveLength(19);
-    for (const name of locales) {
-      const table = JSON.parse(readFileSync(resolve(rendererRoot, 'locales', name), 'utf8'));
-      for (const key of KEYS) expect(String(table[key] || '').trim(), `${name} ${key}`).not.toBe('');
+  it('provides chat link controls and guidance in every registered locale', () => {
+    for (const lang of SUPPORTED_LANGS) {
+      const table = JSON.parse(readFileSync(resolve(rendererRoot, 'locales', lang + '.json'), 'utf8'));
+      for (const key of KEYS) expect(table[key], `${lang} ${key}`).toMatch(/\S/);
+      if (lang === 'zh') {
+        expect(table['settings.chat_links.title']).toBe('链接打开方式');
+        expect(table['settings.chat_links.sub']).toMatch(/对话.*Shift.*默认浏览器/);
+      }
     }
   });
 });

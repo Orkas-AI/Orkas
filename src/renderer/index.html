@@ -111,7 +111,7 @@
                 <div class="chat-attachments" id="new-chat-attachments" style="display:none"></div>
               </div>
               <div class="chat-quote-preview" id="new-chat-quote-preview" style="display:none"></div>
-              <div data-composer="1" id="new-chat-input" data-i18n-placeholder="new_chat.home.input_placeholder" placeholder="Describe what you want to accomplish, or attach the files to work on"></div>
+              <div data-composer="1" id="new-chat-input" data-i18n-placeholder="chat.input_placeholder" placeholder="Type @ to choose agents, skills, connectors, or Library items. You can select more than one."></div>
               <!-- Composer bottom bar order matches PC/docs/design/PATTERNS.md
                    P11: [+] | divider | [To] | [workspace - JS-injected] |
                    [skill] | spacer | [microphone] | [send]. -->
@@ -271,8 +271,9 @@
                 </div>
               </div>
               <div class="chat-input-area">
+                <div class="chat-shot-refs" id="chat-shot-refs" hidden></div>
                 <div class="chat-quote-preview" id="chat-quote-preview" style="display:none"></div>
-                <div data-composer="1" id="chat-input" data-i18n-placeholder="chat.input_placeholder" placeholder="Type @ to choose agents, skills, connectors, Library files. Agents support parallel execution: @A @B analyze data; sequential execution: @A analyze data @B write a report."></div>
+                <div data-composer="1" id="chat-input" data-i18n-placeholder="chat.input_placeholder" placeholder="Type @ to choose agents, skills, connectors, or Library items. You can select more than one."></div>
                 <!-- Composer bottom bar order matches PC/docs/design/PATTERNS.md
                      P11: [+] | divider | [To] | [workspace - JS-injected] |
                      [skill] | spacer | [send].                      by `chat-send-btn { margin-left: auto }`. -->
@@ -365,30 +366,35 @@
             <div class="chat-md-drawer-header video-canvas-header">
               <div class="chat-md-drawer-title" id="video-canvas-title" data-i18n="video_canvas.title">Video canvas</div>
               <div class="video-canvas-production" id="video-canvas-production" hidden></div>
-              <span class="video-canvas-pill is-running" id="video-canvas-status" hidden></span>
+              <span class="video-canvas-pill is-running" id="video-canvas-status" role="status" hidden></span>
+              <button data-action-tooltip type="button" class="video-canvas-icon-btn" id="video-canvas-menu"
+                      data-i18n-aria-label="video_canvas.card_menu" aria-haspopup="menu"
+                      aria-label="More actions" hidden><span data-ui-icon="more-horizontal"></span></button>
               <button data-action-tooltip type="button" class="chat-md-drawer-close" id="video-canvas-close"
                       data-i18n-aria-label="common.close"
                       aria-label="Close">×</button>
             </div>
-            <div class="video-canvas-viewport" id="video-canvas-viewport" tabindex="0" role="region"
-                 data-i18n-aria-label="video_canvas.title" aria-label="Video canvas">
-              <div class="video-canvas-world" id="video-canvas-world">
-                <svg class="video-canvas-lines" id="video-canvas-lines" aria-hidden="true"></svg>
+            <div class="video-canvas-stage" id="video-canvas-stage">
+              <div class="video-canvas-viewport" id="video-canvas-viewport" tabindex="0" role="region"
+                   data-i18n-aria-label="video_canvas.title" aria-label="Video canvas">
+                <div class="video-canvas-world" id="video-canvas-world">
+                  <svg class="video-canvas-lines" id="video-canvas-lines" aria-hidden="true"></svg>
+                  <div class="video-canvas-cuts" id="video-canvas-cuts"></div>
+                </div>
+                <div class="video-canvas-empty" id="video-canvas-empty" hidden></div>
               </div>
-              <div class="video-canvas-empty" id="video-canvas-empty" hidden></div>
-              <div class="video-canvas-board-hint" id="video-canvas-board-hint" data-i18n="video_canvas.board_hint" hidden>Drag empty space to pan · Ctrl / ⌘ + scroll to zoom · Arrow keys to move</div>
-              <div class="video-canvas-zoom" id="video-canvas-zoom" hidden>
-                <button data-action-tooltip type="button" class="video-canvas-icon-btn" id="video-canvas-zoom-out"
-                        data-i18n-aria-label="video_canvas.zoom_out"
-                        aria-label="Zoom out"><span data-ui-icon="minus"></span></button>
-                <span class="video-canvas-zoom-label" id="video-canvas-zoom-label">100%</span>
-                <button data-action-tooltip type="button" class="video-canvas-icon-btn" id="video-canvas-zoom-in"
-                        data-i18n-aria-label="video_canvas.zoom_in"
-                        aria-label="Zoom in"><span data-ui-icon="plus"></span></button>
-                <button data-action-tooltip type="button" class="video-canvas-icon-btn" id="video-canvas-zoom-fit"
-                        data-i18n-aria-label="video_canvas.zoom_fit"
-                        aria-label="Fit to view"><span data-ui-icon="maximize"></span></button>
+              <button data-action-tooltip type="button" class="video-canvas-icon-btn video-canvas-fit" id="video-canvas-zoom-fit"
+                      data-i18n-aria-label="video_canvas.zoom_fit"
+                      aria-label="Show everything" hidden><span data-ui-icon="maximize"></span></button>
+              <section class="video-canvas-note" id="video-canvas-note" role="region" tabindex="-1" hidden></section>
+              <div class="video-canvas-storyboard" id="video-canvas-storyboard" hidden>
+                <div class="video-canvas-storyboard-viewport" id="video-canvas-storyboard-viewport">
+                  <div class="video-canvas-storyboard-world" id="video-canvas-storyboard-world"></div>
+                </div>
               </div>
+              <div class="video-canvas-next" id="video-canvas-next" role="status" hidden></div>
+              <div class="video-canvas-carry" id="video-canvas-carry" aria-hidden="true" hidden></div>
+              <div class="video-canvas-tip" id="video-canvas-tip" aria-hidden="true" hidden></div>
               <input type="file" id="video-canvas-file" hidden accept="image/*,video/*,audio/*">
             </div>
           </aside>
@@ -586,6 +592,13 @@
                     <div class="agents-detail-label" data-i18n="agents.label_runtime_stats">Runtime data</div>
                     <div class="agents-detail-stats" id="agents-detail-stats"></div>
                   </div>
+                  <div class="agents-detail-section" id="agents-detail-model-section" hidden>
+                    <div class="agents-detail-label" data-i18n="agents.execution_model">Execution model</div>
+                    <div class="agents-detail-cli-settings agents-detail-cli-grid agents-detail-model-row">
+                      <div id="agents-detail-model"></div>
+                      <span data-i18n="agents.execution_model_hint">Applies only to this agent. Default uses the global settings.</span>
+                    </div>
+                  </div>
                   <div class="agents-detail-section" id="agents-detail-runtime-section" style="display:none">
                     <div class="agents-detail-label" data-i18n="agents.label_runtime">External agent</div>
                     <div class="agents-detail-runtime" id="agents-detail-runtime"></div>
@@ -764,7 +777,7 @@
                     <div class="chat-attachments" id="project-chat-attachments" style="display:none"></div>
                   </div>
                   <div class="chat-quote-preview" id="project-chat-quote-preview" style="display:none"></div>
-                  <div data-composer="1" id="project-chat-input" data-i18n-placeholder="project.chat.placeholder" placeholder="Type @ to choose agents, skills, connectors, Library files. Agents support parallel execution: @A @B analyze data; sequential execution: @A analyze data @B write a report."></div>
+                  <div data-composer="1" id="project-chat-input" data-i18n-placeholder="chat.input_placeholder" placeholder="Type @ to choose agents, skills, connectors, or Library items. You can select more than one."></div>
                   <!-- Bottom bar: attach | divider | model (JS-injected) | recipient | workspace (JS-injected) | order toggle | skill | send. -->
                   <div class="chat-bottom-bar">
                     <button data-action-tooltip type="button" class="chat-attach-btn" id="project-chat-attach-btn" data-i18n-aria-label="chat.attach_title" aria-label="Attach files">+</button>
@@ -1215,6 +1228,7 @@
             </button>
           </div>
           <div class="agents-grid-scroll" id="apps-content">
+            <div id="apps-list-warning" role="status" hidden></div>
             <div class="apps-grid" id="apps-grid"></div>
             <div class="agents-empty" id="apps-empty" data-i18n="apps.empty">No apps</div>
           </div>
@@ -1290,11 +1304,10 @@
                 </section>
 
                 <section class="settings-section" id="settings-recycle-group">
-                  <div class="settings-section-title">
-                    <div class="settings-section-copy">
-                      <h2 data-i18n="settings.recycle.title">回收站</h2>
-                      <p class="settings-section-sub" data-i18n="settings.recycle.sub">本机删除会保留完整快照，可手动恢复或删除。</p>
-                    </div>
+                  <div class="settings-section-title settings-recycle-heading">
+                    <h2 data-i18n="settings.recycle.title">回收站</h2>
+                    <button id="settings-recycle-clear" class="btn btn-sm btn-danger" type="button" data-recycle-clear data-i18n="settings.recycle.clear" aria-live="polite" aria-atomic="true" disabled>清空</button>
+                    <p class="settings-section-sub" data-i18n="settings.recycle.sub">本机删除会保留完整快照，可手动恢复或删除。</p>
                   </div>
                   <div class="settings-sheet settings-recycle-body" id="settings-recycle-body">
                     <div class="settings-empty" data-i18n="settings.recycle.empty">暂无可恢复数据</div>
@@ -1361,13 +1374,6 @@
                       <span class="settings-task-notification-permission-text" id="settings-task-notification-permission-text" data-i18n="settings.task_notifications.permission_disabled">系统已关闭 Orkas 的通知权限。请前往系统设置开启，否则无法收到任务进度提醒。</span>
                       <button type="button" class="btn btn-sm" id="settings-task-notification-open-settings" data-i18n="settings.task_notifications.open_settings">打开系统设置</button>
                     </div>
-                    <div class="settings-row" id="settings-chat-links-row">
-                      <div class="settings-row-copy">
-                        <div class="settings-row-title" data-i18n="settings.chat_links.title">对话中的链接</div>
-                        <div class="settings-row-desc" data-i18n="settings.chat_links.sub">按住 Shift 点击时始终用默认浏览器打开。</div>
-                      </div>
-                      <div class="ai-select settings-row-select" id="settings-chat-links-select"></div>
-                    </div>
                     <div class="settings-row">
                       <div class="settings-row-copy">
                         <div class="settings-row-title" id="settings-operator-title" data-i18n="quality.operator.title">Custom validation</div>
@@ -1386,6 +1392,13 @@
                     <h2 data-i18n="settings.browser.title">浏览器</h2>
                   </div>
                   <div class="settings-sheet">
+                    <div class="settings-row" id="settings-chat-links-row">
+                      <div class="settings-row-copy">
+                        <div class="settings-row-title" data-i18n="settings.chat_links.title">链接打开方式</div>
+                        <div class="settings-row-desc" data-i18n="settings.chat_links.sub">适用于对话中的网页链接。按住 Shift 点击时始终使用默认浏览器。</div>
+                      </div>
+                      <div class="ai-select settings-row-select" id="settings-chat-links-select"></div>
+                    </div>
                     <div class="settings-row">
                       <div class="settings-row-copy">
                         <div class="settings-row-title" data-i18n="settings.browser.history_title">浏览记录</div>
@@ -1693,10 +1706,8 @@
            CLI's defaults but stay editable. Coding CLIs get a
            project-directory setting on the detail page after creation. -->
       <div class="skill-modal-panel" data-agent-panel="external">
-        <div class="agent-cli-prerequisite" role="note">
-          <span data-i18n="agent_modal.ext_cli_prerequisite_body">Install and set up the CLI before connecting it.</span>
-        </div>
-        <div class="form-row">
+        <p class="agent-cli-prerequisite" role="note" data-i18n="agent_modal.ext_cli_prerequisite_body">Install and set up the CLI before connecting it.</p>
+        <div class="settings-form-row">
           <label>
             <span data-i18n="agent_modal.ext_cli_label">Agent</span>
             <span class="agent-cli-detection-status" id="agent-modal-ext-cli-status" role="status" aria-live="polite" hidden>
@@ -1704,25 +1715,23 @@
               <span data-i18n="agent_modal.ext_cli_updating">Updating…</span>
             </span>
           </label>
-          <div class="agent-cli-select-row">
-            <div class="ai-select" id="agent-modal-ext-cli-select"></div>
-          </div>
+          <div class="ai-select" id="agent-modal-ext-cli-select"></div>
           <div id="agent-modal-ext-cli-upgrades"></div>
-            <span
-              class="agent-cli-selection-warning"
-              id="agent-modal-ext-cli-warning"
-              role="status"
-              aria-live="polite"
-              hidden
-            ></span>
+          <span
+            class="agent-cli-selection-warning"
+            id="agent-modal-ext-cli-warning"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></span>
         </div>
-        <div class="form-row">
-          <label data-i18n="agent_modal.ext_name">Name</label>
-          <input type="text" id="agent-ext-name-input" data-i18n-placeholder="agent_modal.ext_name_placeholder" placeholder="e.g. Claude-Code" />
+        <div class="settings-form-row">
+          <label for="agent-ext-name-input" data-i18n="agent_modal.ext_name">Name</label>
+          <input class="form-input" type="text" id="agent-ext-name-input" data-i18n-placeholder="agent_modal.ext_name_placeholder" placeholder="e.g. Claude-Code" />
         </div>
-        <div class="form-row">
-          <label data-i18n="agent_modal.ext_desc">Summary</label>
-          <textarea id="agent-ext-desc-input" rows="4" data-i18n-placeholder="agent_modal.ext_desc_placeholder" placeholder="(auto-filled when a CLI is picked; can be overridden)"></textarea>
+        <div class="settings-form-row">
+          <label for="agent-ext-desc-input" data-i18n="agent_modal.ext_desc">Summary</label>
+          <textarea class="form-input" id="agent-ext-desc-input" rows="4" data-i18n-placeholder="agent_modal.ext_desc_placeholder" placeholder="(auto-filled when a CLI is picked; can be overridden)"></textarea>
         </div>
       </div>
 
@@ -1993,8 +2002,8 @@
               <div class="chat-attachments" id="auto-task-attachments" style="display:none"></div>
             </div>
             <div data-composer="1" id="auto-task-input"
-                      data-i18n-placeholder="auto.content_placeholder"
-                      placeholder="Type @ to choose agents, skills, connectors, Library files. Agents support parallel execution: @A @B analyze data; sequential execution: @A analyze data @B write a report."></div>
+                      data-i18n-placeholder="chat.input_placeholder"
+                      placeholder="Type @ to choose agents, skills, connectors, or Library items. You can select more than one."></div>
             <div class="chat-bottom-bar">
               <button data-action-tooltip type="button" class="chat-attach-btn" id="auto-attach-btn" data-i18n-aria-label="new_chat.attach_title" aria-label="Attach files">+</button>
               <span class="chat-composer-divider" aria-hidden="true"></span>
@@ -2229,6 +2238,8 @@
   <script src="./modules/context-menu.js"></script>
   <script src="./modules/chat-md-drawer.js"></script>
   <script src="./modules/task-side-panel.js"></script>
+  <script src="./modules/video-canvas-model.js"></script>
+  <script src="./modules/video-canvas-board.js"></script>
   <script src="./modules/video-canvas.js"></script>
   <script src="./modules/strip-structural-blocks.js"></script>
   <script src="./modules/name-limit.js"></script>

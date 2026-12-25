@@ -86,6 +86,15 @@ describe('ipc-shim streams', () => {
 describe('ipc-shim invoke results', () => {
   const idleStream = () => ({ promise: Promise.resolve(), cancel: () => {} });
 
+  it('keeps internal developer routes outside public IPC', async () => {
+    const invoke = vi.fn(async () => ({ ok: true }));
+    const { apiFetch } = loadShim(idleStream, invoke);
+    for (const url of ['/api/devtools/reload', '/api/devtools/android-pairing']) {
+      expect((await apiFetch(url, { method: 'POST' })).ok).toBe(false);
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('resolves task previews through the bounded host reference route', async () => {
     const invoke = vi.fn(async () => ({ ok: true, references: [] }));
     const { apiFetch } = loadShim(idleStream, invoke);

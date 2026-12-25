@@ -1,0 +1,11 @@
+{
+  "name": "orkas-blender-kit",
+  "version": "10",
+  "blender": ">=4.2 <6",
+  "license": "GPL-2.0-or-later",
+  "files": {
+    "orkas_kit.py": "228cd13a4196ed9b8c976f3610f951f4de7cc4185e5d9a46dbba3a5941818c20",
+    "native_assets.py": "ae1ca0593109857b02f959d2247493902e947a577027672419a7a478c4e27ed1",
+    "studio.blend": "55a1d4f46c2f0e1e756df500b524513d08099d03d40cfdd840894e17ce0b3710"
+  }
+}

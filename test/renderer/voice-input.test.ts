@@ -840,6 +840,22 @@ function controllerHarness(voiceOverrides: Record<string, unknown> = {}, globals
 }
 
 describe('voice input controller ticket and composer ownership', () => {
+  it('uses the current UI language for each one-use ticket connection', async () => {
+    let language = 'en';
+    const h = controllerHarness({}, { getLang: () => language });
+    await h.start();
+    expect(new URL(h.sockets[0].url).searchParams.get('ui_lang')).toBe('en');
+    h.ownerChange();
+    language = 'ru';
+    await h.start();
+    const next = new URL(h.sockets[1].url);
+    expect(next.searchParams.get('ui_lang')).toBe('ru');
+    expect(next.searchParams.get('ticket')).toBe('one-use');
+    h.ownerChange();
+    expect(h.button.dataset.voicePhase).toBe('idle');
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
   it('requests an API key without capturing audio or changing the draft', async () => {
     const h = controllerHarness({status:vi.fn(async () => ({ok:true,configured:false}))});
     await h.start();

@@ -25,7 +25,10 @@ function isGroupConversationBusy(cid) { return groupBusyConvs.has(cid); }
 function setGroupConversationBusy(cid, busy) {
   if (!cid) return;
   if (busy) groupBusyConvs.set(cid, ++_groupBusyRevision);
-  else groupBusyConvs.delete(cid);
+  else {
+    groupBusyConvs.delete(cid);
+    globalThis.window?.OpenSourceSupport?.onIdle?.(cid);
+  }
   try { window.VideoCanvas?.notifyBusy?.(cid, !!busy); } catch (_) { /* optional surface */ }
 }
 
@@ -180,6 +183,8 @@ function startPolling(cid) {
         : 0;
       const runtimeTimedOut = runtimeBusy && elapsedSec > 2100;
       if (runtimeBusy && !runtimeTimedOut) return;
+      // A skipped or failed removal keeps the timer for the next tick.
+      if (globalThis.window?.TaskCleanupNavigation?.isRemoving?.(cid)) return;
 
       const historyUrl = typeof _historyRequestUrl === 'function'
         ? _historyRequestUrl(cid)
@@ -506,7 +511,8 @@ function bindStaticHandlers() {
   bindAgentPickers();
   // Esc follows the same entry-page return path as the detail Back button.
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
+    // Let the model picker dismiss its own submenus before leaving details.
+    if (e.key !== 'Escape' || e.defaultPrevented || document.getElementById('composer-model-menu')) return;
     const agentsPanel = document.getElementById('panel-agents');
     if (!agentsPanel || !agentsPanel.classList.contains('active')) return;
     const detail = document.getElementById('agents-detail-view');

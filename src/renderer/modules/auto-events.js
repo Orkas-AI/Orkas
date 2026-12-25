@@ -39,6 +39,12 @@ function _autoEventsOpenSubscription() {
       if (!inner) return;
       const activeUserId = _autoEventsActiveUserId();
       if (!activeUserId || inner.user_id !== activeUserId) return;
+      if (inner.type === 'subscription_ready') {
+        // Reconcile missed Activity changes only. Repainting the task list
+        // when no task changed would close an open row menu.
+        window.dispatchEvent?.(new Event('automation-activity-change'));
+        return;
+      }
       _autoEventsRetryAttempt = 0;
       if (inner.type === 'fire_failed') {
         // Manual feedback belongs to the caller of Run now.
@@ -56,8 +62,16 @@ function _autoEventsOpenSubscription() {
         if (inner.cid && typeof _observeConversationRunFromPlanAction === 'function') {
           _observeConversationRunFromPlanAction(inner.cid, { attachExisting: true, allowWithController: true });
         }
-      } else if (inner.type !== 'fire_failed') {
+      } else if (inner.type !== 'launch_missed') {
         return;
+      }
+      if (inner.type !== 'fire_failed' || (inner.source === 'scheduled' && inner.error_code !== 'mark_ran_failed')) {
+        window.dispatchEvent?.(new Event('automation-activity-change'));
+        if (typeof currentView !== 'undefined' && currentView === 'project'
+            && typeof _projectDetailActiveTab !== 'undefined' && _projectDetailActiveTab === 'auto'
+            && typeof loadProjectAutoList === 'function') {
+          loadProjectAutoList(_projectDetailPid).catch(() => {});
+        }
       }
       if (typeof _autoLoadedOnce !== 'undefined' && _autoLoadedOnce && typeof loadAutoList === 'function') {
         Promise.resolve(loadAutoList(true)).catch(() => {});

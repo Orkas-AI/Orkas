@@ -132,6 +132,7 @@ describe('public composer model selection', () => {
       extractFunction(modelSource, '_composerModelOfficialIncludedBody'),
       extractFunction(modelSource, '_composerModelOfficialDescription'),
       extractFunction(modelSource, '_setComposerModelVersionItemCurrent'),
+      extractFunction(modelSource, '_setComposerModelItemActive'),
       extractFunction(modelSource, '_buildComposerModelMenuItem'),
     ].join('\n'), context);
 
@@ -212,7 +213,7 @@ describe('public composer model selection', () => {
     const replaceChildren = vi.fn();
     const invoke = vi.fn(async () => ({ ok: true }));
     const context: any = {
-      _composerModelBusy: false,
+      _composerModelMutation: null,
       _composerModelEntries: [first, entry],
       _renderComposerModelChips: vi.fn(),
       CustomEvent: class CustomEvent {},
@@ -267,7 +268,7 @@ describe('public composer model selection', () => {
       selectable: true,
     };
     const context: any = {
-      _composerModelBusy: false,
+      _composerModelMutation: null,
       _composerModelEntries: [entry],
       Date,
       Math,
@@ -298,7 +299,7 @@ describe('public composer model selection', () => {
       selectable: true,
     };
     const context: any = {
-      _composerModelBusy: false,
+      _composerModelMutation: null,
       _composerModelEntries: [entry],
       Date,
       Math,
@@ -322,7 +323,7 @@ describe('public composer model selection', () => {
       model: 'fixture-model', selectable: false,
     };
     const context: any = {
-      _composerModelBusy: false,
+      _composerModelMutation: null,
       _composerModelEntries: [],
       window: { orkas: { invoke } },
     };
@@ -330,7 +331,7 @@ describe('public composer model selection', () => {
     vm.runInContext(extractFunction(modelSource, '_selectComposerModel'), context);
     await context._selectComposerModel(entry, 'new-chat');
     expect(invoke).not.toHaveBeenCalled();
-    expect(context._composerModelBusy).toBe(false);
+    expect(context._composerModelMutation).toBeNull();
   });
 
 });

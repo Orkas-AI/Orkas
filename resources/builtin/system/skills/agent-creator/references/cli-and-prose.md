@@ -4,9 +4,9 @@
 
 CLI-backed Agents bring their own prompt, tools, and runtime. They do not use the LLM-managed field contract.
 
-- Editable in a bound CLI edit session: `name`, current-language `description` (or explicit localized descriptions), `inputs`, and `interactive`.
+- Editable in a bound CLI edit session or by Commander: `name`, current-language `description` (or explicit localized descriptions), `inputs`, and `interactive`.
 - Not editable from any LLM surface: `workflow`, `knowhow`, `standards`, `skills`, `tools`, `runtime`, `system`, or `persona`.
-- In Commander, do not emit a container for a CLI-backed Agent; state that these settings are detail-panel-only.
+- In Commander, apply such a change with an edit container carrying only these fields. Never delegate it to an Agent or write a definition file directly. For anything else, say where it lives: the runtime choice in the detail panel; prompt, tools, and skills in the external runtime.
 - Keep the description runtime-agnostic. Never name a CLI, vendor, model family, or model tier; the user can switch runtimes later.
 - Prefer zero/few inputs. Most coding tasks are described in conversation; add a form only for a real structured choice.
 

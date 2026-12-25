@@ -34,11 +34,19 @@ a shop, an event, a trip or a product (卡点, 混剪, 音乐快剪).
 
 ## Frames
 
-- Take each cut's frame from the beat list and make each shot as long as the
-  gap between consecutive cut frames. Never add up a fixed beat length: the
-  rounding builds up and the later cuts drift off the beat.
-- Trim each shot to that many frames (`trim --duration <frames>/<fps>`) and
-  join with `concat`; in the page render, set scene lengths the same way.
+For photos and clips, pass the selected times in seconds, including music
+in and out, at the output fps. For example, after choosing the cuts run
+`analyze_media --op beats --boundaries '[0,1.875,3.75,5.625,7.5]' --fps 30`.
+Use `summary.frames` in order for the holds or trims (here 56, 57, 56, 56).
+Never add up a fixed beat length. For `trim --duration` and page durations
+use each count divided by fps. Keep the track at the same in point and
+check the joined length against `summary.total_frames`.
+
+For motion alone, animate the photos on the existing timeline in
+`index.html` ([timeline.md](@skill/video-studio/references/timeline.md)).
+If using FFmpeg, pass the original cut points including in and out to
+`--boundaries` at the same fps. Use each shot’s own `summary.frames` count
+for `zoompan` duration and `-frames:v`. A fixed count shifts later cuts.
 
 ## Check
 

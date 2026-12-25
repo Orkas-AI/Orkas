@@ -12,16 +12,23 @@ function number(value, min, max) { return typeof value === 'number' && Number.is
 function settings(raw = {}, rendering = true, format) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('E_FORMAT', 'Export settings must be an object.');
   const allowed = ['format', 'sample_rate', 'channels', 'bitrate_kbps', 'bit_depth', 'normalize_loudness', 'target_lufs', 'true_peak_db'];
-  if (Object.keys(raw).some(key => !allowed.includes(key))) fail('E_FORMAT', 'Unknown export setting.');
+  const unknown = Object.keys(raw).find(key => !allowed.includes(key));
+  if (unknown !== undefined) {
+    // Only echo short field identifiers, never arbitrary text or setting values.
+    const field = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(unknown) ? ` "${unknown}"` : '';
+    fail('E_FORMAT', `Unknown export setting${field}. Recognized fields are ${allowed.join(', ')}.`);
+  }
   const out = { ...raw, format: format ?? raw.format ?? (rendering ? 'mp3' : undefined) };
   if (out.format === 'copy') {
     if (rendering || Object.keys(raw).some(key => key !== 'format' && !(key === 'normalize_loudness' && raw[key] === false))) fail('E_FORMAT', 'Copy extraction cannot change encoding or audio settings.');
     return out;
   }
   if (!Object.hasOwn(FORMATS, out.format)) fail('E_FORMAT', 'Choose mp3, wav, flac, m4a, aac, ogg or opus.');
-  if (out.sample_rate !== undefined && (!RATES.includes(out.sample_rate)
-    || out.format === 'mp3' && out.sample_rate > 48000
-    || out.format === 'opus' && ![8000, 12000, 16000, 24000, 48000].includes(out.sample_rate))) fail('E_FORMAT', 'The sample rate is unsupported for this format.');
+  if (out.sample_rate !== undefined) {
+    const rates = out.format === 'opus' ? [8000, 12000, 16000, 24000, 48000]
+      : out.format === 'mp3' ? RATES.filter(rate => rate <= 48000) : RATES;
+    if (!rates.includes(out.sample_rate)) fail('E_FORMAT', `export.sample_rate for ${out.format} must be one of ${rates.join(', ')} Hz.`);
+  }
   if (out.channels !== undefined && ![1, 2].includes(out.channels)) fail('E_FORMAT', 'Choose one or two output channels.');
   if (out.bit_depth !== undefined && (!['wav', 'flac'].includes(out.format) || ![16, 24, ...(out.format === 'wav' ? [32] : [])].includes(out.bit_depth))) fail('E_FORMAT', 'Bit depth applies only to WAV (16/24/32) or FLAC (16/24).');
   if (out.bitrate_kbps !== undefined && (['wav', 'flac'].includes(out.format) || !Number.isInteger(out.bitrate_kbps)
@@ -50,6 +57,27 @@ function encoding(options, rendering = true, sourceBits, sourceCodec) {
   return out;
 }
 const loudness = options => options.normalize_loudness ? `loudnorm=I=${options.target_lufs ?? -16}:TP=${options.true_peak_db ?? -1.5}:LRA=11` : 'anull';
+// Our Ogg Opus encoder records the input rate in the first identification
+// packet. FFprobe reports the decoder's 48 kHz clock even for 8–24 kHz input.
+async function verifyRate(file, options, measured) {
+  if (options.sample_rate === undefined) return;
+  if (options.format !== 'opus') {
+    if (measured !== options.sample_rate) fail('E_EXPORT', 'Output sample rate differs from export.sample_rate.');
+    return;
+  }
+  const handle = await fs.open(file, 'r');
+  try {
+    const head = Buffer.alloc(27 + 255 + 19);
+    const { bytesRead } = await handle.read(head);
+    const packet = 27 + head[26];
+    if (measured !== 48000) fail('E_EXPORT', 'Opus playback rate differs from 48000 Hz.');
+    if (bytesRead < packet + 19 || head.toString('latin1', 0, 4) !== 'OggS'
+      || head[26] === 0 || head[27] < 19 || head.toString('latin1', packet, packet + 8) !== 'OpusHead')
+      fail('E_EXPORT', 'Opus identification header is missing or incomplete.');
+    if (head.readUInt32LE(packet + 12) !== options.sample_rate)
+      fail('E_EXPORT', 'Opus input rate differs from export.sample_rate.');
+  } finally { await handle.close(); }
+}
 function duck(value) {
   if (value === undefined || value === false) return false;
   if (value === true) return { threshold_db: -34, ratio: 10, attack_ms: 20, release_ms: 400 };
@@ -73,7 +101,7 @@ async function transferOwned(root, request, operation, signal, helpers) {
   const tracks = metadata.streams?.filter(stream => stream.codec_type === 'audio') || [];
   if (!tracks.length) fail('E_NO_AUDIO', 'The supplied media has no audio track.');
   const track = request.audio_stream ?? (tracks.length === 1 ? 0 : undefined);
-  if (!Number.isInteger(track) || track < 0 || track >= tracks.length) fail('E_AUDIO_TRACK', 'Select audio_stream using its zero-based audio track index.');
+  if (!Number.isInteger(track) || track < 0 || track >= tracks.length) fail('E_AUDIO_TRACK', `audio_stream must be an integer from 0 to ${tracks.length - 1} for this source.`);
   const selected = tracks[track], duration = Number(selected.duration || metadata.format?.duration);
   if (!Number.isFinite(duration) || duration <= 0 || duration > 14400) fail('E_DURATION', 'Use readable audio up to four hours.');
   if (options.format === 'mp3' && options.bitrate_kbps > 160 && (options.sample_rate ?? Number(selected.sample_rate)) < 32000) fail('E_FORMAT', 'The source sample rate needs a lower MP3 bitrate or an explicit supported output sample rate.');
@@ -92,9 +120,9 @@ async function transferOwned(root, request, operation, signal, helpers) {
     const output = JSON.parse((await run(await binary('ORKAS_BUNDLED_FFPROBE'), ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], signal, 60000)).stdout);
     const stream = output.streams?.[0], seconds = Number(output.format?.duration);
     if (output.streams?.length !== 1 || stream?.codec_type !== 'audio' || !Number.isFinite(seconds) || !(seconds > 0)
-      || options.sample_rate !== undefined && Number(stream.sample_rate) !== options.sample_rate
       || options.channels !== undefined && stream.channels !== options.channels
       || Number(selected.duration) > 0 && Math.abs(seconds - Number(selected.duration)) > .3) fail('E_EXPORT', 'Converted audio does not match the selected source track.');
+    await verifyRate(file, options, Number(stream.sample_rate));
     await run(ffmpeg, ['-v', 'error', '-xerror', '-nostdin', '-i', file, '-f', 'null', '-'], signal);
     if (await digest(source, signal) !== sourceHash) fail('E_INPUT_CHANGED', 'Source media changed during processing; retry from the preserved source.');
     signal?.throwIfAborted();
@@ -121,4 +149,4 @@ async function transfer(root, request, operation, parent, helpers) {
     throw error;
   } finally { clearTimeout(timer); parent?.removeEventListener('abort', abort); }
 }
-module.exports = { settings, encoding, loudness, duck, transfer };
+module.exports = { settings, encoding, verifyRate, loudness, duck, transfer };

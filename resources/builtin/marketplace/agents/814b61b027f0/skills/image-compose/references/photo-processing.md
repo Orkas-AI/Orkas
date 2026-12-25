@@ -19,7 +19,7 @@ Run from the project root with that same file as `--request`:
 "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" image-compose image_asset -- --project . --request asset-capabilities.json
 ```
 
-Read `sharp`, `photo_processing`, and `masked_composite` from the returned JSON.
+Read `sharp`, `photo_processing`, `masked_composite`, `sample`, and `locate_text` from the returned JSON.
 
 ## Source region before placement
 
@@ -47,7 +47,7 @@ array. Replace the example paths and dimensions with the current image's values.
 | --- | --- |
 | `extract` | `left`, `top`: integer pixel offsets from the input's top-left, starting at 0. `width`, `height`: positive integer pixel dimensions. The rectangle must fit inside the input. |
 | `trim` | `background`: edge color to remove, such as `"#ffffff"`; default `"#00000000"`. Trims matching outer background, not semantic subject segmentation or interior background removal. |
-| `resize` | Positive integer `width` and/or `height`; at least one is required. Optional `fit`: `cover` (default), `contain`, `fill`, `inside`, or `outside`. `inside` preserves aspect ratio within the given bounds; `fill` can distort, and `cover` can crop. |
+| `resize` | Positive integer `width` and/or `height`; at least one is required. Optional `fit`: `cover` (default), `contain`, `fill`, `inside`, or `outside`. `inside` preserves aspect ratio within the given bounds; `fill` can distort, and `cover` can crop. Optional `kernel`: `nearest` copies the nearest sample for pixel replication. `cubic`, `mitchell`, `lanczos2`, and `lanczos3` (default) can blend adjacent colors and alpha. |
 
 For example, extract a 320×240 rectangle from a larger source:
 
@@ -79,6 +79,96 @@ Or resize proportionally to fit within 320×240:
   "input_path": "photos/source.png",
   "output_path": "out/resized.png",
   "operations": [{ "type": "resize", "width": 320, "height": 240, "fit": "inside" }]
+}
+```
+
+## Pixel sampling
+
+Use `op:"sample"` to read colours before matching them. Coordinates are stored
+pixel positions, the same as an `extract` crop. `points` takes up to 64
+`[x, y]` pairs; `regions` takes up to 16 rectangles with an optional `id`.
+Omit both to measure only the whole image.
+
+```json
+{
+  "op": "sample",
+  "input_path": "assets/source.png",
+  "points": [[24, 24]],
+  "regions": [{ "id": "background", "left": 300, "top": 200, "width": 40, "height": 40 }]
+}
+```
+
+Each point returns `rgba` and `hex`. Each region and `image` return
+`mean_rgb`, `median_rgb`, `stdev_rgb`, `mean_alpha`, `mean_hex` and `luma`
+(Rec. 709 on 8-bit sRGB values). Use the median of a background region that
+may contain glyph edges. To match brightness and colour across photos, sample
+each whole image, choose one target, derive each photo's `linear` gains from
+its `mean_rgb`, then sample the outputs before delivery. Sampling writes no
+file and accepts images up to 40 megapixels.
+
+## Text location
+
+Use `op:"locate_text"` to find the lines of text in a raster before replacing
+one. It uses no OCR: it marks strokes that contrast with their surroundings
+and groups them into lines, so a result can include a mark that is not text.
+First call it with an `overlay_path` and view that PNG; every line found has a
+numbered box.
+
+```json
+{ "op": "locate_text", "input_path": "assets/source.png", "overlay_path": "work/text-lines.png" }
+```
+
+Each line returns `id`, `box` (`left`, `top`, `width`, `height` in stored
+pixels), `polarity` (`dark_text` or `light_text`), `glyph_height`,
+`baseline_y`, `ink` and `background` (`hex` and `rgb`; the background also
+gives `luma_spread` and `uniform`). `region` limits the search to a rectangle;
+boxes stay in full-image coordinates. Then repeat the request with the same
+`input_path` and `region`, the ids you chose in `select` and a new
+`mask_path`. It writes an opaque black-and-white mask for `masked_composite`,
+white over the chosen boxes widened by `padding` pixels (default a fifth of
+the glyph height):
+
+```json
+{ "op": "locate_text", "input_path": "assets/source.png", "select": [2], "mask_path": "work/old-text-mask.png" }
+```
+
+Images or regions above 4 megapixels are analysed scaled down and their boxes
+mapped back; pass a `region` around small text in a large image. Up to 60
+lines are returned in reading order. The overlay and mask must be new PNG
+paths; nothing is overwritten.
+
+## Place a raster overlay
+
+Place the overlay's top-left corner on the processed base in pixels:
+
+```json
+{"op":"process","input_path":"base.png","output_path":"composed.png","composite_layers":[{"path":"overlay.png","left":7,"top":5}]}
+```
+
+## Mirroring and padding
+
+Use `flop` for a horizontal mirror (left to right) and `flip` for a vertical
+mirror (top to bottom). Neither takes any additional operation fields.
+
+```json
+{
+  "op": "process",
+  "input_path": "photos/a.png",
+  "output_path": "out/mirrored.png",
+  "operations": [{ "type": "flop" }]
+}
+```
+
+Use `extend` to add a border without compositing over the source pixels. Each
+side (`top`, `bottom`, `left`, `right`) is a nonnegative pixel count and defaults
+to zero. The `background` defaults to transparent (`#00000000`).
+
+```json
+{
+  "op": "process",
+  "input_path": "photos/a.png",
+  "output_path": "out/padded.png",
+  "operations": [{ "type": "extend", "top": 1, "bottom": 1, "left": 1, "right": 1 }]
 }
 ```
 
@@ -120,7 +210,9 @@ blue for the third. Change the settings to the user's requested adjustment.
 Batch accepts 1–128 items. Top-level `operations`, `quality`, `raw`, and `color`
 are shared; an item's values override them. Item `operations` replaces the entire shared
 array, so include every desired operation in an override; `[]` applies none.
-`quality` is an integer from 1–100, default 92. Output extensions are PNG,
+`quality` is an integer from 1–100. PNG preserves full color by default.
+Set PNG quality explicitly for palette compression. RAW and ICC conversions
+always keep PNG truecolor. Other formats default to quality 92. Output extensions are PNG,
 JPEG, WebP, AVIF, and TIFF. Batch does not accept `composite_layers` or overwrite
 outputs, and no output or receipt may replace any input or another destination.
 

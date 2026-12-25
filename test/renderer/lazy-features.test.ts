@@ -171,6 +171,7 @@ describe('renderer lazy feature loader', () => {
       './modules/project-recap.js',
       './modules/todos.js',
       './modules/todo-cleanup.js',
+      './shared/auto-attachment-names.js',
       './modules/auto.js',
     ]);
   });
@@ -308,7 +309,8 @@ describe('renderer lazy feature loader', () => {
     expect(settings).toContain('model_override');
     expect(settings).toContain('thinking_level');
     expect(settings).toContain('permission_policy');
-    expect(settings).toContain('updates: { runtime: nextRuntime }');
+    expect(settings).toContain("window.orkas.invoke('agents.update'");
+    expect(settings).toContain('updates: { cli_runtime_patch: { ...patch, cli: runtime.cli } }');
   });
 
 });

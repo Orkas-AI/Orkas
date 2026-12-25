@@ -24,6 +24,7 @@ const ConversationInfo = (() => {
   let _fileSeq = 0;
   const _fileSnapshotReads = new Map();
   let _attachmentSeq = 0;
+  let _attachmentPreviewSeq = 0;
   let _appliedAttachmentSeq = 0;
   let _attachmentInventoryConfirmed = false;
   let _attachmentInventoryIncomplete = false;
@@ -33,6 +34,7 @@ const ConversationInfo = (() => {
   let _loadingSource = '';
   let _loadingSeq = 0;
   let _error = '';
+  let _fileMenuSeq = 0;
   let _fileMenuScrollHost = null;
   let _fileMenuAnchor = null;
   let _attachmentMenuAnchor = null;
@@ -597,7 +599,7 @@ const ConversationInfo = (() => {
   }
 
   function _attachmentMenuButton() {
-    const label = _label('common.more', 'More');
+    const label = t('common.more');
     return `<button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn ci-attachment-menu-btn"
       data-action-tooltip data-ci-attachment-menu aria-label="${escapeHtml(label)}" aria-haspopup="menu"
       aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>`;
@@ -635,8 +637,8 @@ const ConversationInfo = (() => {
 
   function _renderIncompleteInventory(tab) {
     return `<div class="conversation-info-empty is-small is-error ci-file-load-status">
-      <span role="status">${escapeHtml(_label('conversation_info.files_load_incomplete', 'Could not load the full file list.'))}</span>
-      <button class="btn btn-sm" type="button" data-ci-retry-${tab}${_loading ? ' disabled' : ''}>${escapeHtml(_label('common.refresh', 'Refresh'))}</button>
+      <span role="status">${escapeHtml(t('conversation_info.files_load_incomplete'))}</span>
+      <button class="btn btn-sm" type="button" data-ci-retry-${tab}${_loading ? ' disabled' : ''}>${escapeHtml(t('common.refresh'))}</button>
     </div>`;
   }
 
@@ -749,7 +751,10 @@ const ConversationInfo = (() => {
 
   function _setOpen(next) {
     if (next) window.VideoCanvas?.close();
-    else _panelResize?.finish();
+    else {
+      _panelResize?.finish();
+      if (_fileMenuAnchor) _closeFileMenu();
+    }
     _open = !!next;
     _syncChrome('user');
     if (_open && _activeTab !== 'browser') refresh(_cid);
@@ -978,6 +983,7 @@ const ConversationInfo = (() => {
   }
 
   function _closeFileMenu() {
+    _fileMenuSeq++;
     const menu = document.getElementById('conversation-info-file-menu');
     if (!menu || !menu.style) return;
     menu.style.display = 'none';
@@ -1004,22 +1010,38 @@ const ConversationInfo = (() => {
 
   function _onFileMenuOutside(ev) {
     const menu = document.getElementById('conversation-info-file-menu');
-    if (!menu || menu.style.display === 'none') return;
+    if (!menu || !_fileMenuAnchor) return;
     if (menu.contains(ev.target)) return;
     if (ev.target && ev.target.closest && ev.target.closest('.conversation-info-file-menu-btn, .chat-msg-produced-menu-btn')) return;
     _closeFileMenu();
   }
 
   function _onFileMenuKeyDown(ev) {
-    if (ev.key === 'Escape') _closeFileMenu();
+    if (ev.key === 'Escape' && !ev.isComposing && ev.keyCode !== 229) _closeFileMenu();
   }
 
   async function _openFileMenu(anchorBtn, absPath, displayName, kind, options = {}) {
     if (!anchorBtn || !absPath) return;
     const menu = _ensureFileMenu();
-    const sameFile = menu.dataset.filePath === absPath && menu.style.display !== 'none';
-    if (sameFile) { _closeFileMenu(); return; }
+    const sameFile = menu.dataset.filePath === absPath
+      && (_fileMenuAnchor === anchorBtn || menu.style.display !== 'none');
     _closeFileMenu();
+    if (sameFile) return;
+
+    // Own dismissal from the initial click, even before the menu is painted.
+    const seq = _fileMenuSeq;
+    const navigation = typeof _composerNavigationEpoch === 'number' ? _composerNavigationEpoch : 0;
+    const user = typeof currentUserId === 'string' ? currentUserId : '';
+    const ownsMenu = () => seq === _fileMenuSeq && anchorBtn.isConnected !== false
+      && navigation === (typeof _composerNavigationEpoch === 'number' ? _composerNavigationEpoch : 0)
+      && user === (typeof currentUserId === 'string' ? currentUserId : '');
+    _fileMenuAnchor = anchorBtn;
+    menu.dataset.filePath = absPath;
+    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced, .chat-history, .skills-chat-messages, .agents-chat-messages');
+    _fileMenuScrollHost?.addEventListener('scroll', _closeFileMenu, { passive: true });
+    document.addEventListener('mousedown', _onFileMenuOutside, true);
+    document.addEventListener('keydown', _onFileMenuKeyDown, true);
+    window.addEventListener('resize', _closeFileMenu);
 
     const name = displayName || _baseName(absPath);
     const entryKind = kind === 'dir' ? 'dir' : 'file';
@@ -1036,6 +1058,10 @@ const ConversationInfo = (() => {
       saveTarget = inspected?.target;
       canSaveApp = !!(inspected && inspected.ok !== false && (inspected.canSave || inspected.reason === 'app_bundle_root'));
     } catch (_) { canSaveApp = false; }
+    if (!ownsMenu()) {
+      if (seq === _fileMenuSeq) _closeFileMenu();
+      return;
+    }
     const addItem = entryKind === 'file' && _canAddEntryToChat(name || absPath)
       ? `<div class="ctx-row-menu-item" data-action="add-to-chat">${escapeHtml(addLabel)}</div>`
       : '';
@@ -1052,35 +1078,29 @@ const ConversationInfo = (() => {
       ${addItem}
       <div class="ctx-row-menu-item is-danger" data-action="delete">${escapeHtml(deleteLabel)}</div>
     `;
-    menu.dataset.filePath = absPath;
     menu.dataset.fileName = name;
     menu.dataset.entryKind = entryKind;
     const row = anchorBtn.closest('.conversation-info-file, .conversation-info-dir-summary, .chat-msg-produced-item');
     if (row) row.classList.add('is-menu-open');
-    _fileMenuAnchor = anchorBtn;
     if (typeof anchorBtn.setAttribute === 'function') {
       anchorBtn.setAttribute('aria-expanded', 'true');
     }
     _positionFileMenu(menu, anchorBtn);
-    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced, .chat-history, .skills-chat-messages, .agents-chat-messages');
-    if (_fileMenuScrollHost && _fileMenuScrollHost.addEventListener) {
-      _fileMenuScrollHost.addEventListener('scroll', _closeFileMenu, { passive: true });
-    }
 
     menu.querySelectorAll('.ctx-row-menu-item').forEach((item) => {
       item.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (seq !== _fileMenuSeq) return;
+        const active = ownsMenu();
         const action = item.dataset.action || '';
         _closeFileMenu();
+        if (!active) return;
         await _runFileMenuAction(action, absPath, name, entryKind, {
           cid: targetCid,
           onDeleted: typeof options.onDeleted === 'function' ? options.onDeleted : null,
         });
       });
     });
-    document.addEventListener('mousedown', _onFileMenuOutside, true);
-    document.addEventListener('keydown', _onFileMenuKeyDown, true);
-    window.addEventListener('resize', _closeFileMenu);
   }
 
   async function _revealEntry(absPath, cidOverride) {
@@ -1176,6 +1196,7 @@ const ConversationInfo = (() => {
     if (!res || res.ok === false) {
       _logSavedAppSaveFailure(_savedAppSaveFailure(res, 'operation'));
       try {
+        if (window.OrkasAppSave.showValidationError(res, _label)) return;
         const message = res?.error === 'app_bundle_root'
           ? _label('apps.save_root_folder_required', 'Move the HTML and its resources into a separate folder, then save as an app again.')
           : _label('apps.save_failed', 'Could not save the app');
@@ -1214,8 +1235,8 @@ const ConversationInfo = (() => {
       : _label('conversation_info.file_delete_confirm_msg', 'Delete "{name}"?', { name });
     const dangerLabel = _label('common.delete', 'Delete');
     const payload = _fileActionPayload(absPath, options.cid);
-    const showConflict = () => uiAlert(_label('conversation_info.delete_conflict', 'The file or folder changed or is no longer available. Check it before trying to delete it again.'));
-    const showFailure = () => uiAlert(_label('contexts.delete_failed', 'Could not delete. Try again.'));
+    const showConflict = () => uiAlert(t('conversation_info.delete_conflict'));
+    const showFailure = () => uiAlert(t('contexts.delete_failed'));
     try {
       const prepared = await window.orkas.invoke('workspace.prepareDeletePath', payload);
       if (!prepared?.ok) {
@@ -1269,8 +1290,11 @@ const ConversationInfo = (() => {
 
   async function _openAttachment(name, cid = _cid, reveal = false) {
     if (!cid || !name || (!reveal && typeof openChatFileViewer !== 'function')) return;
+    const seq = reveal ? _attachmentPreviewSeq : ++_attachmentPreviewSeq;
+    const isPreviewCurrent = () => reveal || seq === _attachmentPreviewSeq;
     try {
       const res = await window.orkas.invoke('attachments.absPath', { cid, name });
+      if (!isPreviewCurrent()) return;
       if (!res || !res.ok || !res.path) {
         _infoLog.warn('attachment preview resolve failed');
         const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
@@ -1279,8 +1303,9 @@ const ConversationInfo = (() => {
         return;
       }
       if (reveal) return _revealEntry(res.path, cid);
-      openChatFileViewer(res.path, name, { cid });
+      return openChatFileViewer(res.path, name, { cid }, isPreviewCurrent);
     } catch (_) {
+      if (!isPreviewCurrent()) return;
       _infoLog.warn('attachment preview threw');
       const message = _label('chat.file_missing_toast', 'The file no longer exists.', { name });
       if (typeof uiToast === 'function') uiToast(message, { variant: 'warning' });
@@ -1296,8 +1321,8 @@ const ConversationInfo = (() => {
     const rect = anchor.getBoundingClientRect();
     anchor.focus();
     showContextMenu({ clientX: rect.right, clientY: rect.bottom + 4 }, [
-      { label: _label('project.files.open', 'Open'), onClick: () => open(false) },
-      { label: _label('conversation_info.file_reveal_action', 'Open folder'), onClick: () => open(true) },
+      { label: t('project.files.open'), onClick: () => open(false) },
+      { label: t('conversation_info.file_reveal_action'), onClick: () => open(true) },
     ], { scrollAnchor: anchor, onClose: () => {
       anchor.setAttribute('aria-expanded', 'false');
       _attachmentMenuAnchor = null;
@@ -1370,7 +1395,7 @@ const ConversationInfo = (() => {
           void refreshAttachments(_cid).finally(() => { retryAttachments.disabled = false; });
           return;
         }
-        const ciAttach = ev.target.closest('.ci-attach-row[data-attachment-name]');
+        const ciAttach = ev.target.closest('.ci-attach-row-open[data-attachment-name]');
         if (ciAttach) {
           ev.preventDefault();
           _openAttachment(ciAttach.dataset.attachmentName || '');

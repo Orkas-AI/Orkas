@@ -26,7 +26,7 @@ Apply these craft principles while scripting, composing, prompting and editing; 
 
 ## 3. Pacing & timing
 
-- Shot/scene holds by format: explainer **~4–8 s**, short-form social **~1–3 s**, cinematic/contemplative **~10–20 s**. Don't hold the same length three times running — vary it.
+- Shot/scene holds by format: explainer **~4–8 s**, short-form social **~1–3 s**, cinematic/contemplative **~10–20 s**. In a walkthrough these are beats within the task, with cuts only where needed. Don't hold the same length three times running — vary it.
 - Cutting energy: rapid (15–30 cuts/min) = urgency; moderate (8–15) = standard teaching; slow (3–6) = documentary calm.
 - A visual or audio **pattern interrupt** every ~20–30 s (short-form) / ~45–90 s (long-form) to re-grab attention.
 - Completion drops with length (15 s clips finish far more often than 60 s) — keep it as short as the message allows; don't pad.
@@ -44,9 +44,10 @@ Apply these craft principles while scripting, composing, prompting and editing; 
 ## 5. Motion & animation
 
 - **Never linear easing** — it reads robotic. Default ease-in-out for moves, ease-out for entrances (settle in), ease-in for exits (accelerate away). Vary easing; don't repeat one three times.
-- Restraint: **one focal entrance at a time**; stagger multi-element reveals by ~100–200 ms; a slow ambient push or drift may continue underneath. A "static" shot means truly zero motion/zoom — if it moves, name the move.
+- Restraint: **one focal entrance at a time**; stagger multi-element reveals by ~100–200 ms; reserve ambient drift for atmospheric shots. A "static" shot means truly zero motion/zoom — if it moves, name the move.
 - *Weak → strong:* ✗ four cards fly in together, linear, all 0.3 s → ✓ stagger them ~120 ms, ease-out, each settling before the next starts (one focal point at a time).
 - Entrances ~0.3–0.5 s then hold for readable dwell; exits ~0.5–1 s. Optional small overshoot (~10–15%, settle in a few frames) adds life for playful pieces.
+- An entrance only opens a scene. Once its parts have landed, the motion goes to what the scene is about, read off its line: the interface doing the step the voice names, a number changing, a diagram growing, the view moving in on the part named. Looks that read as generated: every part fading and sliding up and then waiting; every scene entering the same way; breathing, floating or pulsing loops standing in for motion; a title that keeps moving after it lands. Do not build a scene from these.
 - Kinetic type: reveal text to a readable dwell (~3 s per ~60 chars); word-by-word reveal synced to narration boosts attention.
 - In footage edits, transitions carry meaning (page-timeline scenes always hard-cut): **hard cut** = same topic/new angle (most invisible, most professional); **crossfade** = gentle topic change; **wipe/slide** = sequential steps; **zoom in/out** = into detail / out to context. Pick a small set and keep them consistent.
 
@@ -77,7 +78,7 @@ Apply these craft principles while scripting, composing, prompting and editing; 
 - Move through shot sizes for flow: **wide (establish) → medium (develop) → close (emotion)**; avoid jumping wide-to-close without an intermediate.
 - Design each shot as a **first frame → last frame**; the motion bridges them. Each frame is a **static snapshot, never an action in progress** ("sitting, leaning forward", not "about to stand up"); the last frame is the logical result of the first frame + the motion. Big composition changes need an explicit camera move; small changes (expression, slight pose) stay in one framing.
 - **Reuse camera positions**; only introduce a new one when size/angle/focus genuinely changes. Keep relative positions stable across cuts (if a subject was left, keep them left); for two people talking, an over-the-shoulder pair plus a wider two-shot keeps geography clear.
-- Keep narrative/teaching shots steady and deliberate; reserve handheld / fast cuts / rapid zoom for action.
+- In generated or filmed shots, keep narrative/teaching shots steady and deliberate; reserve handheld / fast cuts / rapid zoom for action. Moving in on part of an interface or diagram drawn in the page is page motion (§5), not a camera move of this kind.
 
 ## 10. Generation-prompt writing
 
@@ -106,7 +107,7 @@ use the content review in [ecommerce.md](references/ecommerce.md).
 
 ### Then confirm (each line = where a finding hides)
 
-- **Readable** — text within the design system's type scale (native QA flags what is under about 14 px on a phone) and ≥ 4.5:1 contrast; captions synced; nothing covers the face/critical content; readable at phone size.
+- **Readable** — text within the design system's type scale (native QA flags what is under about 14 px on a phone; an interface drawn in the page is read where the view moves in on it) and ≥ 4.5:1 contrast; captions synced; nothing covers the face/critical content; readable at phone size.
 - **Timed** — hook lands in the first seconds; first payoff early; pattern interrupt on cadence; each scene held long enough to read; narration wpm fits the format.
 - **On message** — the core point is actually stated; visuals reinforce (not fight) the narration; no padding/dead time; exact text correct (no hallucinated stats).
 - **Consistent** — one grade, one type system, a small transition set; subject identity preserved across cuts.
@@ -135,7 +136,7 @@ For a montage cut to a music track, of clips or photos (卡点, 混剪), read [m
 
 ## Explainers and tutorials
 
-For a video that teaches, explains a topic or data, or walks through software from a screen recording (讲解, 科普, 教程), read [explainer.md](references/explainer.md).
+For a video that teaches, explains a topic or data, or walks through software on a recorded, captured or page-built screen (讲解, 科普, 教程), read [explainer.md](references/explainer.md).
 
 ## Commentary and recaps
 
@@ -143,7 +144,7 @@ For a narrated recap or commentary cut from a film or drama episodes the user su
 
 ## Product source
 
-For a video that promotes, launches, demos or explains a product, app, service or site with a reachable page or supplied screenshots, read [product-source.md](references/product-source.md) first, including reference-led work.
+For a video that promotes, launches, demos or explains a product, app, service or site with a reachable page, supplied screenshots or source code, read [product-source.md](references/product-source.md) first, including reference-led work.
 
 ## Reference-led reconstruction
 

@@ -42,6 +42,12 @@ function mount(answers: any[]) {
 }
 
 describe("Project What's new", () => {
+  it('shows a missed schedule with an automation destination', () => {
+    const { run } = mount([]);
+    const row = run("_updatesRow({ id: 'at_12345678', kind: 'automation', status: 'failed', title: 'Report', at: Date.now(), launchFailure: 'schedule_failed' }, true)");
+    expect(row).toContain('auto.launch_schedule_failed');
+    expect(row).toContain('updates.view_automation');
+  });
   it('refreshes only the matching project for a scoped automation run end', async () => {
     vi.useFakeTimers();
     try {

@@ -15,13 +15,17 @@ localized version, transcribe first with `video_studio`
   guessed.
 - **Auto-captions:** make the `.srt` with `--op captions` from a transcript of the finished cut, not of
   the source: every cut moves the times after it. Pass misheard names, numbers and product words in
-  `--fixes`, corrected against the script or the product facts (one test heard 户眼 for 护眼 and 无极 for
-  无级). With neither, correct what the sentence around a word makes plain (坑 heard as 康) and keep the
+  `--fixes`, corrected against the script or the product facts (for example 龟背住 heard for 龟背竹).
+  With neither, correct what the sentence around a word makes plain (浇透 heard as 交透) and keep the
   rest as heard; do not stop to ask the user for a script. Then use `burnsubs`.
 - **Localization / dubbing:** keep the picture and its timing unless the user
-  asks for a recut. For a timing repair, use the picture before dubbing and map
-  each original utterance to one separate row of the existing dubbed speech.
-  Supply the source utterance's start and end as that row's picture window.
+  asks for a recut. For a new dub, translate each source utterance into a
+  separate timed row before synthesis. Split long lines at measured phrase
+  boundaries so the speaker stays visible. Use the original start and end
+  of each phrase as its picture window. Keep the rows separate even when
+  sending the whole script for review.
+
+  For a timing repair, map existing takes to those windows on the original picture.
   Run the captioned mix with `--fit-dub` on the existing sound first. It measures
   the lines, can place them in adjoining source pauses, and aligns the last
   line to the source's speech end within its window. On success use the
@@ -34,7 +38,7 @@ localized version, transcribe first with `video_studio`
   For dubbed speech and captions together, use one
   `stage-edit edit_video --op mix` with `--on-existing-audio replace` and
   `--audio-segments`. Each row has `path`, `start` and `end` (the picture
-  window in seconds), and `caption` (the spoken translation). To reuse lines
+  window in seconds), and `caption` (only the words spoken in that line). To reuse lines
   from one recording, use its timed word gaps and add `source_start`
   and `source_end` (the bounds of that line **in the dub audio**). When a
   line is already its own file, pass that file without slice bounds.
@@ -44,9 +48,12 @@ localized version, transcribe first with `video_studio`
   source frame where the old letters are visible (`extract_frame --start` at
   a spoken line). Measure the top and bottom of the old letters from that
   frame's top edge. Divide both by the full frame height and pass them as
-  `--cover <top>,<bottom>`. Check the same timestamp in the candidate. If
-  the cover needs adjustment, run the captioned mix on the original picture
-  with the corrected band. The mix already burns the new captions. Use the
+  `--cover <top>,<bottom>`. Keep this band throughout the picture, independent
+  of the new cue times. On each revision use the original picture and reuse
+  the returned `cover` with `--cover` for the same framing. Check a translated
+  line and a gap between lines where the original still shows text. Adjust
+  the band if old text shows. If the new text obscures the subject, split
+  the cue at a timed word gap and reuse the audio. The mix already burns the new captions. Use the
   measured source picture length as `expect_duration_sec` on each
   fixed-picture delivery.
   Prices, sizes and other figures keep the source's numbers and currency:
@@ -90,6 +97,9 @@ Before the draft, confirm every narration segment matches the observed-frame or 
 evidence in its time window.
 
 ## Fixed-picture synthesis
+
+For new narration adapted from sources, complete the [source check](@skill/video-studio)
+before taking a timing sample.
 
 Reuse any existing takes that fit. When `generate_speech` offers batch timing
 checks, use them for multiple lines that need new speech in the same voice.

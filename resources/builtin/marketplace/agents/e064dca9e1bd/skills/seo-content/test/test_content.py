@@ -182,5 +182,32 @@ class MediumFixTest(unittest.TestCase):
         self.assertIn("title_body_mismatch", {f["id"] for f in audit_content(crawl(page))["findings"]})
 
 
+
+class OpeningNotFoundTest(unittest.TestCase):
+    """2026-12-13 requester decision A: when seo-crawl finds no prose opening
+    outside page chrome, the answer-first check cannot determine anything; it
+    is reported as not assessed, never as a finding."""
+
+    def test_no_prose_opening_is_not_assessed_not_a_finding(self):
+        page = dict(CLEAN, first_paragraph="", opening_found=False, word_count=800)
+        result = audit_content(crawl(page))
+        self.assertNotIn("no_answer_first", {f["id"] for f in result["findings"]})
+        self.assertEqual([(e["dimension"], e["check"]) for e in result["not_assessed"]], [("content", "answer_first")])
+        self.assertTrue(result["not_assessed"][0]["reason"])
+
+    def test_a_found_short_opening_is_still_a_finding(self):
+        page = dict(CLEAN, first_paragraph="Apple is committed to your privacy.", opening_found=True)
+        result = audit_content(crawl(page))
+        self.assertIn("no_answer_first", {f["id"] for f in result["findings"]})
+        self.assertEqual(result["not_assessed"], [])
+
+    def test_short_pages_and_crawls_without_the_field_keep_their_behavior(self):
+        short = audit_content(crawl(dict(CLEAN, first_paragraph="", opening_found=False, word_count=120)))
+        self.assertEqual(short["not_assessed"], [])
+        old = audit_content(crawl(dict(CLEAN, first_paragraph="Intro.", word_count=800)))
+        self.assertIn("no_answer_first", {f["id"] for f in old["findings"]})
+        self.assertEqual(old["not_assessed"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

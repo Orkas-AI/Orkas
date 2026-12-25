@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { createReadStream } = require('node:fs');
 const processing = require('./processing.js');
+const loopSeam = require('./loop-seam.js');
 const transfer = require('./transfer.js');
 const composition = require('./composition.js');
 const wordEdits = require('./word-edits.js');
@@ -110,7 +111,7 @@ function run(executable, args, signal, timeout = 30 * 60 * 1000) {
   });
 }
 async function probe(file, signal, restricted = false) {
-  const result = await run(await binary('ORKAS_BUNDLED_FFPROBE'), ['-v', 'error', ...(restricted ? composition.MEDIA_INPUT : []), '-show_entries', 'format=duration:stream=index,codec_type,codec_name,sample_rate,channels,duration:stream_tags=language', '-of', 'json', file], signal, 60000);
+  const result = await run(await binary('ORKAS_BUNDLED_FFPROBE'), ['-v', 'error', ...(restricted ? composition.MEDIA_INPUT : []), '-show_entries', 'format=duration:stream=index,codec_type,codec_name,sample_rate,channels,bits_per_raw_sample,duration:stream_tags=language', '-of', 'json', file], signal, 60000);
   const data = JSON.parse(result.stdout);
   const audio = data.streams?.find(stream => stream.codec_type === 'audio');
   const duration = Number(data.format?.duration);
@@ -118,10 +119,14 @@ async function probe(file, signal, restricted = false) {
   return { duration_sec: duration, sample_rate: Number(audio.sample_rate), channels: Number(audio.channels),
     audio_streams: data.streams.filter(stream => stream.codec_type === 'audio').map((stream, audio_stream) => ({
       audio_stream, codec: stream.codec_name, sample_rate: Number(stream.sample_rate), channels: Number(stream.channels), ...(stream.tags?.language ? { language: stream.tags.language } : {}),
+      ...(stream.codec_name === 'flac' && Number(stream.bits_per_raw_sample) > 0 ? { bit_depth: Number(stream.bits_per_raw_sample) } : {}),
     })) };
 }
 function validate(plan) {
   if (![1, 2, 3].includes(plan.schema_version) || !Array.isArray(plan.segments) || plan.segments.length > 200) fail('E_PLAN', 'Use schema_version 1, 2 or 3 and at most 200 segments; split longer work into chapters.');
+  if (plan.loop_seam_ms !== undefined && (plan.schema_version !== 3 || !Number.isFinite(plan.loop_seam_ms)
+    || plan.loop_seam_ms <= 0 || plan.loop_seam_ms > 100))
+    fail('E_LOOP', 'Use schema 3 and a positive loop_seam_ms up to 100 ms per edge.');
   if (plan.processing !== undefined) {
     if (plan.schema_version < 2) fail('E_PLAN', 'Processing steps require schema_version 2 or 3; preserve the original project when upgrading.');
     processing.settings(plan.processing);
@@ -219,6 +224,10 @@ function segmentTiming(segments, duration) {
   }
   return segments;
 }
+function requireSingleStream(meta, field) {
+  if (meta.audio_streams.length !== 1) fail('E_AUDIO_TRACK',
+    `${field} contains ${meta.audio_streams.length} audio streams. Exactly one is required.`);
+}
 async function transcribe(root, input, signal) {
   if (input.granularity !== undefined && !['segment', 'word'].includes(input.granularity)) fail('E_INPUT', 'Choose segment or word transcription granularity.');
   const sourceFile = await source(root, input.input_path);
@@ -227,7 +236,7 @@ async function transcribe(root, input, signal) {
     if (!info.isFile() || info.size > 8 * 1024 ** 3) fail('E_SIZE', 'Use a regular recording up to 8 GiB for word transcription.');
   }
   const meta = await probe(sourceFile, signal, input.granularity === 'word');
-  if (input.granularity === 'word' && meta.audio_streams.length !== 1) fail('E_AUDIO_TRACK', 'Extract the desired audio stream before word transcription.');
+  requireSingleStream(meta, 'input_path');
   if (input.granularity === 'word' && meta.duration_sec > 14400) fail('E_DURATION', 'Split word transcription into chapters up to four hours.');
   const sourceHash = await digest(sourceFile, signal);
   const ffmpeg = await binary('ORKAS_BUNDLED_FFMPEG'), whisper = await binary('ORKAS_WHISPER_CPP'), model = await binary('ORKAS_WHISPER_MODEL');
@@ -294,40 +303,59 @@ async function preparePair(indices, prepare, signal) {
 async function render(root, plan, state, input, signal) {
   if (!plan.segments.length) fail('E_PLAN', 'Add at least one segment before rendering.');
   if (input.export !== undefined && (!input.export || typeof input.export !== 'object' || Array.isArray(input.export))) fail('E_FORMAT', 'Export settings must be an object.');
-  const rows = await rowsFor(root, plan, state, signal);
-  if (rows.some(r => r.status !== 'ready')) fail('E_NOT_READY', 'Some speech segments are pending, uncertain or stale. Inspect status and preserve completed recordings.');
-  const settings = { ...plan.export, ...input.export };
-  const [source] = rows;
-  if (settings.channels === undefined && rows.length === 1 && typeof plan.segments[0].path === 'string'
-    && !plan.music && !plan.tracks?.length && source.audio_streams.length === 1 && [1, 2].includes(source.channels)) {
-    settings.channels = source.channels;
+  // Keep older projects inspectable. Only reject misplaced execution controls
+  // at render time, before probing or preparing any clips.
+  for (const [i, segment] of plan.segments.entries()) {
+    if (segment.duration_sec !== undefined) fail('E_PLAN',
+      `segments[${i}].duration_sec is unsupported. Segment bounds are start_sec and end_sec in source seconds.`);
+    if (segment.audio_stream !== undefined) fail('E_AUDIO_TRACK',
+      `segments[${i}].audio_stream is unsupported. Render requires single-stream sources.`);
   }
+  if (plan.music?.audio_stream !== undefined) fail('E_AUDIO_TRACK', 'music.audio_stream is unsupported. Music requires a single audio stream.');
+  const settings = { ...plan.export, ...input.export };
   if (settings.normalize_loudness === undefined && settings.target_lufs === undefined && settings.true_peak_db === undefined) {
     settings.normalize_loudness = plan.segments.every(s => typeof s.text === 'string') && !plan.music && !plan.tracks?.length;
   }
   const options = transfer.settings(settings, true, input.format ?? input.export?.format ?? plan.export?.format);
+  const rows = await rowsFor(root, plan, state, signal);
+  if (rows.some(r => r.status !== 'ready')) fail('E_NOT_READY', 'Some speech segments are pending, uncertain or stale. Inspect status and preserve completed recordings.');
+  rows.forEach((row, i) => requireSingleStream(row, `segments[${i}].path`));
+  const [source] = rows;
+  if (options.channels === undefined && rows.length === 1 && typeof plan.segments[0].path === 'string'
+    && !plan.music && !plan.tracks?.length && [1, 2].includes(source.channels)) {
+    options.channels = source.channels;
+  }
   const format = options.format;
   // Keep one channel layout throughout the render. An implicit mono -> stereo
   // -> mono round trip attenuates the retained samples even at unity gain.
   const channels = options.channels ?? 2;
   const ffmpeg = await binary('ORKAS_BUNDLED_FFMPEG');
   const newMix = composition.enabled(plan);
-  // A plain PCM cut with matching export properties needs no format round trip.
+  // Cuts, concatenation and silence padding need no format round trip.
   // Resampling through 48 kHz or narrowing to 16 bits alters retained samples.
   const sampleRate = options.sample_rate ?? 48000;
-  const pcmCodec = `pcm_s${options.bit_depth ?? 16}le`;
-  const preservePcm = format === 'wav' && !newMix && !plan.music && !plan.processing?.length && !options.normalize_loudness
+  const highPrecisionFlac = format === 'flac' && rows.some(row => {
+    const stream = row.audio_streams[0];
+    return stream.bit_depth > 16 || stream.codec === 'pcm_s24le' || stream.codec === 'pcm_s32le';
+  });
+  const pcmCodec = `pcm_s${options.bit_depth ?? (highPrecisionFlac ? 24 : 16)}le`;
+  const preservePcm = ['wav', 'flac'].includes(format) && !newMix && !plan.music && !plan.processing?.length && !options.normalize_loudness
     && rows.every((row, i) => {
       const segment = plan.segments[i];
-      return typeof segment.path === 'string' && row.audio_streams.length === 1
-        && row.audio_streams[0].codec === pcmCodec && row.sample_rate === sampleRate && row.channels === channels
+      return typeof segment.path === 'string' && ['pcm_s16le', 'pcm_s24le', 'pcm_s32le', 'flac'].includes(row.audio_streams[0].codec)
+        && row.sample_rate === sampleRate && row.channels === channels
         && (segment.speed ?? 1) === 1 && (segment.volume ?? 1) === 1 && !segment.word_edit && !segment.denoise
-        && !segment.fade_in_sec && !segment.fade_out_sec && !segment.gap_after_sec;
+        && !segment.fade_in_sec && !segment.fade_out_sec;
     });
+  const seam = plan.loop_seam_ms !== undefined;
+  if (seam && (!preservePcm || format !== 'wav' || pcmCodec !== 'pcm_s16le' || source.audio_streams[0].codec !== pcmCodec
+    || rows.length !== 1 || plan.segments[0].gap_after_sec
+    || plan.segments[0].start_sec || plan.segments[0].end_sec !== undefined))
+    fail('E_LOOP', 'Loop repair requires one untrimmed PCM16 recording and matching WAV rate and channels without other processing.');
   const clipRate = preservePcm ? sampleRate : 48000;
   const clipCodec = preservePcm ? pcmCodec : 'pcm_s16le';
   const music = plan.music && !newMix ? await local(root, plan.music.path) : undefined;
-  if (music) await probe(music, signal);
+  if (music) requireSingleStream(await probe(music, signal), 'music.path');
   const temp = await fs.mkdtemp(path.join(root, '.voice-render-'));
   const cues = [], generated = [], wordReceipts = []; let cursor = 0;
   try {
@@ -338,7 +366,6 @@ async function render(root, plan, state, input, signal) {
       let start = s.start_sec ?? 0, end = s.end_sec ?? meta.duration_sec;
       if (start >= meta.duration_sec || end > meta.duration_sec + 0.05) fail('E_TRIM', 'A trim lies outside its source audio.');
       if (s.word_edit) {
-        if (meta.audio_streams.length !== 1) fail('E_AUDIO_TRACK', 'Extract the desired audio stream before word editing.');
         cut = await wordEdits.cut(root, temp, i, source, s, meta.duration_sec, current, { local, json, digest, run, binary, channels });
         source = cut.path; start = 0; end = cut.duration;
       }
@@ -374,7 +401,15 @@ async function render(root, plan, state, input, signal) {
     if (processed) cursor = (await probe(processed.path, signal)).duration_sec;
     const mixed = newMix ? await composition.compose(root, temp, processed?.path || path.join(temp, 'joined.wav'), cursor, plan, signal, { local, probe, binary, run, digest, channels }) : undefined;
     if (mixed) { cursor = mixed.duration; generated.push(...mixed.generated); }
-    const args = ['-v', 'error', '-nostdin', '-i', mixed?.path || processed?.path || path.join(temp, 'joined.wav')];
+    const assembled = mixed?.path || processed?.path || path.join(temp, 'joined.wav');
+    const args = ['-v', 'error', '-nostdin'];
+    let loop;
+    const raw = path.join(temp, 'loop.pcm');
+    if (seam) {
+      await run(ffmpeg, [...args, '-i', assembled, '-f', 's16le', raw], signal);
+      loop = await loopSeam.prepare(raw, sampleRate, channels, plan.loop_seam_ms);
+      args.push('-f', 's16le', '-ar', String(sampleRate), '-ac', String(channels), '-i', raw);
+    } else args.push('-i', assembled);
     if (music) {
       // Drain the looping source separately. Mixing a looping mono input with
       // stereo narration can stall FFmpeg's filter graph even with input -t.
@@ -393,8 +428,19 @@ async function render(root, plan, state, input, signal) {
     args.push(path.join(temp, `audio.${format}`));
     await run(ffmpeg, args, signal);
     const meta = await probe(path.join(temp, `audio.${format}`), signal);
+    await transfer.verifyRate(path.join(temp, `audio.${format}`), options, meta.sample_rate);
     if (Math.abs(meta.duration_sec - cursor) > 0.15) fail('E_EXPORT', 'Export duration does not match the assembled segments.');
-    await run(ffmpeg, ['-v', 'error', '-nostdin', '-i', path.join(temp, `audio.${format}`), '-f', 'null', '-'], signal);
+    const decode = ['-v', 'error', '-nostdin', '-i', path.join(temp, `audio.${format}`)];
+    if (loop) {
+      // Bind the entire decoded export, including both neighbourhoods and
+      // all untouched samples, to the exact candidate measured above.
+      const { stdout } = await run(ffmpeg, [...decode, '-c:a', 'pcm_s16le', '-f', 'hash', '-hash', 'sha256', '-'], signal);
+      const expected = await digest(raw, signal);
+      if (meta.channels !== channels || meta.sample_rate !== sampleRate || meta.audio_streams[0].codec !== pcmCodec
+        || stdout.trim() !== 'SHA256=' + expected) fail('E_LOOP', 'Decoded loop does not match the checked samples.');
+      loop.decoded_pcm_sha256 = expected;
+      await fs.rm(raw);
+    } else await run(ffmpeg, [...decode, '-f', 'null', '-'], signal);
     const completeCaptions = !processed?.timingChanged && plan.segments.every(s => s.text && !s.start_sec && s.end_sec === undefined);
     if (cues.length) {
       await fs.writeFile(path.join(temp, 'script.txt'), cues.map(c => c.text).join('\n') + '\n');
@@ -404,6 +450,7 @@ async function render(root, plan, state, input, signal) {
     }
     await atomic(path.join(temp, 'plan-snapshot.json'), plan);
     await atomic(path.join(temp, 'receipt.json'), { schema_version: 1, ...meta, cues, captions_complete: completeCaptions, export: options,
+      ...(loop ? { loop_seam: loop } : {}),
       ...(mixed ? { tracks: mixed.tracks } : {}), ...(wordReceipts.length ? { word_edits: wordReceipts } : {}),
       ...(processed ? { processing: processed.processing } : {}), sha256: await digest(path.join(temp, `audio.${format}`)), verification: 'decoded; segment duration checked; perceptual quality not verified' });
     if (cues.length) await declareAudioText(temp, ['script.txt']);
@@ -461,6 +508,8 @@ async function execute(operation, request, signal) {
     throw error;
   }
   const plan = validate(projectData);
+  if ((operation === 'render' || operation === 'transcribe') && request.audio_stream !== undefined)
+    fail('E_AUDIO_TRACK', `audio_stream is unsupported for ${operation}. This operation requires single-stream sources.`);
   if (operation === 'probe') return { ok: true, ...await probe(await source(root, request.input_path), signal) };
   if (operation === 'transcribe') {
     const result = await (request.granularity === 'word'

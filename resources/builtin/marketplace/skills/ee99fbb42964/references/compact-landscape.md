@@ -25,9 +25,6 @@ omits one:
    merely to continue the next known step.
 5. Persist exact evidence, run `citations --op verify`, assemble and validate
    `RESEARCH-<topic>.md`, then publish it.
-6. Make one final plan-status update after verified assembly. Prefer a batched
-   update when several statuses are already known, but one isolated update stays
-   valid and work never waits merely to form a batch.
 
 ## Discover, freeze, and fetch candidates
 
@@ -113,13 +110,7 @@ changes, but still wastes context, so do not request it again. This is evidence-
 based early stopping for reducing actual calls and returned noise, not a change
 to platform tool or network ceilings.
 
-## Plan and compact evidence rows
-
-For a normal compact run, create exactly three execution-plan milestones:
-gather, verify, deliver. Do not update their intermediate statuses. After clean
-verification and report assembly, make one final plan update: one complete
-`plan` snapshot, because all three final statuses are then known together. Work
-must never wait merely to form a batch.
+## Compact evidence rows
 
 Immediately after each fetch batch, keep only distinct evidence that may support
 a requested comparison field or decision. Write one compact
@@ -136,8 +127,8 @@ alone does not prove privacy handling. Keep each quote at or below 200
 characters, omit repeated source prose, and give every claim a unique stable
 ID. Do this before another fetch batch.
 
-Exception: when the user explicitly requests a fetch-only checkpoint, do not
-call `manage_execution_plan`; write all batch statuses to `fetch_ledger.jsonl`
+Exception: when the user explicitly requests a fetch-only checkpoint, write all
+batch statuses to `fetch_ledger.jsonl`
 together, account only when a real cap applies, then pause without extracting
 evidence rows, running citations, publishing outputs, or drafting
 recommendations. After actual context compaction, read this ledger and any saved

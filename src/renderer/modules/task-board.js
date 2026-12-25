@@ -269,6 +269,7 @@ function _taskBoardOnEvent(cid, evData) {
   }
   const task = evData && evData.task;
   if (!cid || !task || !task.task_id) return;
+  if (typeof window !== 'undefined') window.RegionQuestions?.taskChanged?.(cid, task);
   const m = _taskBoardMapFor(cid);
   const cached = m.get(task.task_id);
   // The primary send stream, observer stream and list resync can overlap.
@@ -320,6 +321,7 @@ async function _taskBoardSync(cid) {
           if (task.planned_recovery && (m.get(task.task_id)?._sync_rev || 0) > (task._sync_rev || 0)) continue;
           m.set(task.task_id, task);
         }
+        if (typeof _reconcileQueueItemEdit === 'function') _reconcileQueueItemEdit(cid, tasksData.recovered);
         // Batch after seed/resync: keep whatever this session already tracks
         // (so a mid-batch resync doesn't drop its finished rows) and add every
         // live disk row; historical terminals stay off the active board view.
@@ -426,7 +428,8 @@ function _taskBoardJoinNames(names) {
 // CLI turns can publish it before the runtime is ready to process it.
 function _taskBoardCanSendNow(cid, task) {
   if (!cid || !task || task.status !== 'queued' || task.created_by !== 'user' || task.message_sent_at) return false;
-  if (_taskBoardDeps(task).length) return false; // dependent starts stay ordered (§4.8)
+  // A producer can have no predecessors but still owe a handoff.
+  if (task.send_now_allowed === false || task.assignment_context || task.retry_of_task_id || _taskBoardDeps(task).length) return false;
   if (typeof _latestActiveTurns === 'undefined') return false;
   const turns = _latestActiveTurns.get(cid);
   return Array.isArray(turns) && turns.some((turn) => (
@@ -504,6 +507,11 @@ function _taskBoardUpdateList(list, cid, html) {
   list.dataset.boardCid = cid;
   list.innerHTML = html;
   return null;
+}
+
+function _taskBoardCanEdit(task) {
+  return task?.created_by === 'user' && !task.assignment_context
+    && (task.status === 'queued' || (task.status === 'recovered' && !task.planned_recovery));
 }
 
 function _taskBoardRender(cid) {
@@ -617,11 +625,18 @@ function _taskBoardRender(cid) {
               && (!task.planned_recovery || !recoveredDependencies.has(completion.id));
           })
           : [];
-        if (waitingOn.length) {
-          const prevs = waitingOn.map((id) => _taskBoardMapFor(cid).get(id));
-          const names = waitingOn.map((id, i) => (prevs[i] ? _taskBoardAssigneeLabel(cid, prevs[i]) : String(id).slice(0, 6)));
+        // A blocked row explains itself only with the reason the host published;
+        // the receipt rule is not re-derived here.
+        const reason = task.status === 'blocked' && task.blocked_reason?.kind === 'missing_handoff'
+          && Array.isArray(task.blocked_reason.task_ids) ? task.blocked_reason.task_ids.filter((id) => typeof id === 'string' && id) : [];
+        const depIds = waitingOn.length ? waitingOn : reason;
+        if (depIds.length) {
+          const prevs = depIds.map((id) => _taskBoardMapFor(cid).get(id));
+          const names = depIds.map((id, i) => (prevs[i] ? _taskBoardAssigneeLabel(cid, prevs[i]) : String(id).slice(0, 6)));
           const previews = prevs.filter(Boolean).map((prev) => String(prev.instruction || '').replace(/\s+/g, ' ').slice(0, 80));
-          depChip = `<span class="chat-queue-skill chat-queue-dep" title="${escapeHtml(previews.join('\n'))}">${escapeHtml(t('chat.task_waiting_on', { name: _taskBoardJoinNames(names) }))}</span>`;
+          const name = _taskBoardJoinNames(names);
+          const label = waitingOn.length ? t('chat.task_waiting_on', { name }) : t('chat.task_blocked_no_handoff', { name });
+          depChip = `<span class="chat-queue-skill chat-queue-dep" title="${escapeHtml(previews.join('\n'))}">${escapeHtml(label)}</span>`;
         }
         // queued → cancel before it runs; running → stop ONLY this execution
         // (per-task abort; the header Stop remains the whole-conversation one);
@@ -640,7 +655,7 @@ function _taskBoardRender(cid) {
         const resendBtn = recovered
           ? `<button class="chat-queue-btn" data-act="task-resend"${sendingNow || editing || waitingOn.length ? ' disabled' : ''}>${escapeHtml(t(sendingNow ? 'chat.queue_sending_now' : 'chat.send_title'))}</button>`
           : '';
-        const editBtn = (task.status === 'queued' || (recovered && !task.planned_recovery)) && task.created_by === 'user'
+        const editBtn = _taskBoardCanEdit(task)
           ? `<button class="chat-queue-btn" data-act="task-edit"${sendingNow || editing || _taskBoardEditing.has(sendNowKey) ? ' disabled' : ''}>${escapeHtml(t('chat.queue_edit'))}</button>`
           : '';
         const cancelBtn = recovered
@@ -946,7 +961,10 @@ async function _taskBoardCancel(cid, taskId) {
       // reconnects.
       const m = _taskBoardMapFor(cid);
       const task = m.get(taskId);
-      if (task) m.set(taskId, { ...task, status: 'cancelled' });
+      if (task) {
+        m.set(taskId, { ...task, status: 'cancelled' });
+        if (typeof window !== 'undefined') window.RegionQuestions?.taskChanged?.(cid, task);
+      }
       _taskBoardRender(cid);
     }
   } catch (_) {
@@ -957,7 +975,7 @@ async function _taskBoardCancel(cid, taskId) {
 async function _taskBoardEdit(cid, taskId) {
   const key = `${cid}:${taskId}`;
   const task = _taskBoardMapFor(cid).get(taskId);
-  if (!task || (task.status !== 'queued' && task.status !== 'recovered') || task.created_by !== 'user'
+  if (!_taskBoardCanEdit(task)
     || _taskBoardSendingNow.has(key) || _taskBoardEditing.has(key)) return;
   _taskBoardEditing.add(key);
   try {

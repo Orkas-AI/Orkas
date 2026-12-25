@@ -36,6 +36,9 @@ _AI_PHRASES = [
     "more than just", "world of", "look no further",
 ]
 
+NO_OPENING_REASON = ("no prose opening found: outside navigation, the page body has no text beyond "
+                     "labels, dates or numbers, and overlays")
+
 _STAT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*%")
 _MONEY_RE = re.compile(r"[$€£¥]\s?\d[\d,]*")
 _BIGNUM_RE = re.compile(r"\b\d[\d,]*\s?(?:million|billion|thousand|k|m|bn)\b", re.I)
@@ -107,7 +110,14 @@ def audit_content(crawl_obj: dict) -> dict:
             "outbound citations added next to claims; citation coverage > 0",
             "recrawl still has claims with no citations", tier="Measured")
 
-    if wc >= 150 and len(first) < 60:
+    # seo-crawl sets opening_found=False when the body has no prose block
+    # outside page chrome (labels, dates, overlays). Whether the opening
+    # answers anything is then unknown: not assessed, never a finding. A crawl
+    # without the field keeps the earlier length-only test.
+    not_assessed: list[dict] = []
+    if wc >= 150 and page.get("opening_found") is False:
+        not_assessed.append({"dimension": "content", "check": "answer_first", "reason": NO_OPENING_REASON})
+    elif wc >= 150 and len(first) < 60:
         add("no_answer_first", "medium", "No direct answer in the opening",
             "first paragraph is {} chars".format(len(first)),
             "Front-load a 1–2 sentence direct answer in the first 30% of the page (GEO answer-first pattern).",
@@ -145,6 +155,7 @@ def audit_content(crawl_obj: dict) -> dict:
     return {
         "content_score": max(0, 100 - penalty),
         "findings": findings,
+        "not_assessed": not_assessed,
         "summary": {"total": len(findings)},
         "meta": {"url": page.get("url"), "claims_detected": claims,
                  "ai_phrase_hits": len(hits), "avg_sentence_words": round(avg, 1),

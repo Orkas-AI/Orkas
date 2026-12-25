@@ -21,7 +21,8 @@ Replace placeholders with capability results; omit `music` when no track was sup
 - At most 200 ordered segments per chapter. Each has a stable unique id and either `text` + `role` or `path`.
 - Speech text: 1–1500 characters. Split at natural sentence/paragraph boundaries, preserve user text unless adaptation was requested, and use smaller segments when the provider imposes a lower limit.
 - Role `speed` changes speech generation. Segment `speed` adjusts an existing recording without a new TTS call (0.5–2). Do not use both to accidentally double-speed speech.
-- Optional segment edits: `start_sec` (default 0), `end_sec` (default source end), `volume` (0–4, default 1), `speed` (default 1), `gap_after_sec` (0–60), `fade_in_sec`, `fade_out_sec` (0–60), `denoise` (boolean, basic noise reduction only).
+- Segment bounds are `start_sec` and `end_sec` in source seconds (default 0 to source end). Only timed tracks accept `duration_sec`. Other edits include `volume` (0–4, default 1), `speed` (default 1), `gap_after_sec` (0–60), `fade_in_sec`, `fade_out_sec` (0–60), and `denoise` (boolean, basic noise reduction only).
+- For explicit seam repair on one recording, schema 3 supports project-level `loop_seam_ms` as documented in [local audio](local-audio.md).
 - Project-level `music` loops to the assembled audio length, including segment gaps. `volume` is linear gain, default 0.15; choose a lower value when it competes with speech. No music is generated or fetched implicitly.
 - Speech identity depends on text, route, voice, language, role speed and explicit `take` (default 0). Ordering, gaps, trimming and mix changes reuse the recording. A deliberately requested retake increments that segment's integer `take`; never increment it automatically to bypass an uncertain request.
 
@@ -39,7 +40,7 @@ Every request JSON contains `project`. Prefer project-relative `input_path` valu
 | `record` | `segment_id`, `key` copied unchanged from that segment's current `status`/`begin` result, optional `output_path` from tool receipt | Verified audio file, digest and measured duration |
 | `probe` | `input_path` inside the request JSON; pass the JSON file, not the media file, to `audio -- probe` | Audio duration and `audio_streams` with zero-based audio indexes, codecs, rates, channels and known language tags |
 | `transcribe` | `input_path`, optional `language`, optional `granularity: segment\|word` (default `segment`) | New TXT/SRT/JSON transcript folder; word mode estimates units for index edits |
-| `render` | optional `format`, optional `export` overrides; project `export` supplies saved defaults | New export folder, measured duration, output files and absolute editable `project_path` used for the render |
+| `render` | Optional `format`. Omit `export` overrides when saved project settings or render defaults suffice. Before setting custom `export` fields in the project or request, check the [export settings table](media-delivery.md). | New export folder, measured duration, output files and absolute editable `project_path` used for the render |
 | `extract` | `input_path`, optional `audio_stream`, `format` (default `copy`), optional `export` | Separate audio track without picture; no project edits or loudness treatment |
 | `convert` | `input_path`, target `format` or `export.format`, optional `audio_stream`, optional `export` | Converted audio with preserved levels and timing |
 

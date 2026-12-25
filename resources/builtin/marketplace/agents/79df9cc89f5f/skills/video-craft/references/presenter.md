@@ -25,9 +25,10 @@ the product's appearance follows
 
 ## The presenter
 
-- Make one key image and reuse it on every clip: head and shoulders at arm's
-  length, looking into the lens, natural light, hands empty. Describe the face
-  feature by feature in the look line rather than with adjectives.
+- For a fictional presenter, make one key image and reuse it on every clip.
+  Frame head and shoulders at arm's length, with the presenter looking into the
+  lens in natural light, hands empty. Keep the concrete look line short and separate from staging.
+  Copy it unchanged from the key image prompt into every talking clip.
 Reuse the exact supplied photo when its framing already works for the shot. Use the configured image service when an edited reference is needed.
 - Plain clothes without text or logos, in a colour that sits well with the
   product. Set the scene where the product is really used, and keep to two or

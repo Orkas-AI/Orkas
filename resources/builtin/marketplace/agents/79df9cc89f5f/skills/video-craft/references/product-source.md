@@ -1,8 +1,12 @@
 # Product source: story and real visuals
 
 Load for any video that promotes, launches, demos or explains a product, app,
-service, store or website with a reachable page or supplied media, including
-reference-led work. Do it first: capture is local and free.
+service, store or website with a reachable page, supplied media or app source code, including
+reference-led work. Start with the supplied material. Use the capture steps below for web pages.
+
+## Software inside a walkthrough
+
+When the user provides source code or screens, inspect the relevant view, styles and assets before planning. For a requested reconstruction reuse the supplied logo and icons where permitted. Match the actual controls, spacing, typography and states, including how input, attachments and results appear. Keep app behavior separate from illustrative data. Recreate only what the task needs in the offline page. Keep the simulation local and free of live account actions. Label illustrative views and disclose any missing reference that limits fidelity.
 
 ## What the page is for
 
@@ -11,7 +15,7 @@ the product's own words and, where the brief leaves it open, which points to
 lead with. A reference video lends style, shot grammar and rhythm, never the
 content.
 
-- Run `video_studio` `op:"product.capture"` with `production_dir` on the page that matches the brief:
+- For a reachable product page run `video_studio` `op:"product.capture"` with `production_dir` on the page that matches the brief:
   the product or feature page for one product or feature, the home page for the
   whole offer. When `page.lang` differs from the deliverable language, capture
   the matching `alternates` link; if there is none, say the visuals stay in the
@@ -55,12 +59,12 @@ content.
   content and is exempt from DOM type floors; the scene's message still needs
   readable type.
 - Where a line says what someone does in a site or app (search, pick, upload,
-  confirm), show it done on that screen with `screen-demo.js`
-  ([timeline](@skill/video-studio/references/timeline.md)): tap or type where
+  confirm), show it done on that screen as the line says it: tap or type where
   the line says, cut to the screen it leads to, and move in on or ring what the
-  line points at.
+  line points at. On screenshots use `screen-demo.js`
+  ([timeline](@skill/video-studio/references/timeline.md)); on an interface
+  built in the page, write that motion in the scene's timeline.
 - Never redraw a captured screen or photo as placeholder bars or a simplified
-  card. Draw an interface only for a capability with no real visual, and mark
-  that one as illustrative.
+  card. Use a labeled reconstruction when requested or for a capability with no real visual.
 - If capture fails or the page blocks it, use any supplied media and continue
   without inventing a visual that looks real. Say so in your final reply.

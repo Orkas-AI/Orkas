@@ -12,7 +12,11 @@
   const user = () => typeof currentUserId === 'string' ? currentUserId : '';
   const body = () => document.getElementById('settings-task-cleanup-body');
   const backButton = () => document.getElementById('chat-cleanup-back');
+  // Removal is serial. A stopped turn can become idle before the main
+  // process returns the deletion receipt, while its history is already gone.
+  let removing = null;
   window.TaskCleanupNavigation = {
+    isRemoving(cid) { return removing?.cid === cid && removing?.owner === user(); },
     beforeNavigate(view, cid, opts = {}) {
       const valid = returnTarget && returnTarget.owner === user();
       const restore = !!(valid && opts.restoreTaskCleanup && view === 'settings'
@@ -204,10 +208,12 @@
           if (!retry && !isSelected(row)) continue;
           if (!retry) knownRows.set(row.cid, row);
           try {
+            removing = { owner: operationOwner, cid: row.cid };
             const response = await invoke('remove', { token, cid: row.cid });
             if (!['deleted', 'skipped'].includes(response.status)) throw new Error('invalid_cleanup_result');
             result[response.status]++;
             if (response.status === 'deleted') {
+              if (operationOwner === user() && typeof stopPolling === 'function') stopPolling(row.cid);
               forgetCompleted(row.cid);
               _removeConversationFromSidebar(row.cid, { deferRender: true });
               if (typeof _chatAttachClear === 'function') await _chatAttachClear(row.cid);
@@ -215,6 +221,7 @@
               if (typeof _forgetUnreadConversation === 'function') _forgetUnreadConversation(row.cid);
             }
           } catch (_) { result.failed++; failed.push(row.cid); }
+          finally { removing = null; }
           result.done++; render();
         }
         next = p.nextOffset;

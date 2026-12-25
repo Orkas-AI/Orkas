@@ -127,7 +127,7 @@ function mountProjectDetail(bindings: Bindings, held: string[] = [], agentDetail
   vm.runInContext(projectDetailSource, context, { filename: 'project-detail.js' });
   vm.runInContext(
     'const _COMMANDER = { kind: "commander", id: "", name: "" }; const _composerAgentScopes = new Map();\n'
-      + ['_normRecipient', '_recipientList', '_recipientSet', 'projectAvailableAgentIds', 'validateRecipientAgainstProject']
+      + ['_normRecipient', '_recipientList', '_recipientSet', 'projectAvailableAgentIds', '_composerProjectId', 'validateRecipientAgainstProject']
         .map((name) => extractFunction(conversationSource, name)).join('\n'),
     context,
     { filename: 'conversation.js#validateRecipientAgainstProject' },
