@@ -33,7 +33,9 @@ async function runCanary(gpu) {
   // disabled-WebGL pass, performance measurements and normal desktop defaults.
   const args = [path.join(here, 'electron-main.mjs')];
   if (gpu && !perf && process.platform === 'linux' && process.env.GITHUB_ACTIONS === 'true') {
-    args.unshift('--use-gl=angle', '--use-angle=swiftshader');
+    // Only the trusted, generated pages in this isolated test child use
+    // software WebGL. Never pass this opt-in to a user browsing session.
+    args.unshift('--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader');
     process.stdout.write('[video-timeline-canary] Linux CI WebGL driver: ANGLE SwiftShader\n');
   }
   const child = spawn(require('electron'), args, {

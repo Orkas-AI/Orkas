@@ -1152,10 +1152,11 @@ export async function withCompositionWindow<T>(
       offscreen: useOffscreenPainting,
     }),
   });
-  // Windows GPU captures can still show the previous picture after both RAFs.
+  // Windows and Linux GPU captures can show the previous picture after both RAFs.
   // Reuse the offscreen paint acknowledgement for hardware-composited frames.
   if (!useOffscreenPainting) framePresentation.set(win, 'onscreen');
   else if ((process.platform === 'darwin' && softwareRendering)
+    || (process.platform === 'linux' && (observedGpuMode === 'hardware' || app.commandLine.hasSwitch('use-angle')))
     || (process.platform === 'win32' && observedGpuMode === 'hardware')) framePresentation.set(win, 'offscreen');
   try {
     // Electron centers new Windows/Linux windows within the display work
