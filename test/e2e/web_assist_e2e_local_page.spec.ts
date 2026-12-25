@@ -14,6 +14,27 @@ const test = base.extend<{ browserOrkas: OrkasTestApp }>({
   },
 });
 
+async function annotateButton(orkas: OrkasTestApp, selector: string) {
+  const page = orkas.page!;
+  await page.locator('.web-assist-shell [data-act="annotate"]').click();
+  await expect.poll(() => orkas.electronApp!.evaluate(({ webContents }) =>
+    webContents.getAllWebContents().find(wc => wc.getURL().startsWith('orkas-page://'))!
+      .executeJavaScript(`document.documentElement.lastElementChild?.style.zIndex === '2147483647'`))).toBe(true);
+  await orkas.electronApp!.evaluate(async ({ BrowserWindow, webContents }, target) => {
+    const contents = webContents.getAllWebContents().find(wc => wc.getURL().startsWith('orkas-page://'))!;
+    contents.focus();
+    const point = await contents.executeJavaScript(`(() => { const r = document.querySelector(${JSON.stringify(target)}).getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, width: innerWidth }; })()`);
+    // The preview window is still open: find the window that holds the page.
+    const view = BrowserWindow.getAllWindows().flatMap(win => win.contentView.children).find(v => (v as any).webContents === contents)!;
+    const scale = view.getBounds().width / point.width;
+    const position = { x: Math.round(point.x * scale), y: Math.round(point.y * scale) };
+    contents.sendInputEvent({ type: 'mouseMove', ...position });
+    contents.sendInputEvent({ type: 'mouseDown', ...position, button: 'left', clickCount: 1 });
+    contents.sendInputEvent({ type: 'mouseUp', ...position, button: 'left', clickCount: 1 });
+  }, selector);
+}
+
 test('a previewed HTML page opens in its task browser with its folder, and nothing else local', async ({ browserOrkas: orkas }, testInfo) => {
   const page = orkas.page!;
   const site = path.join(orkas.userWorkspaceRoot, 'landing draft');
@@ -110,21 +131,7 @@ test('a previewed HTML page opens in its task browser with its folder, and nothi
 
   // An annotation names the element's selector, and the page by its file.
   const composer = () => page.evaluate(() => (window as any).composerText('chat-input'));
-  await page.locator('.web-assist-shell [data-act="annotate"]').click();
-  await expect.poll(() => inPage<boolean>(`document.documentElement.lastElementChild?.style.zIndex === '2147483647'`)).toBe(true);
-  await orkas.electronApp!.evaluate(async ({ BrowserWindow, webContents }) => {
-    const contents = webContents.getAllWebContents().find(wc => wc.getURL().startsWith('orkas-page://'))!;
-    contents.focus();
-    const point = await contents.executeJavaScript(`(() => { const r = document.querySelectorAll('.plans button')[1].getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2, width: innerWidth }; })()`);
-    // The preview window is still open: find the window that holds the page.
-    const view = BrowserWindow.getAllWindows().flatMap(win => win.contentView.children).find(v => (v as any).webContents === contents)!;
-    const scale = view.getBounds().width / point.width;
-    const position = { x: Math.round(point.x * scale), y: Math.round(point.y * scale) };
-    contents.sendInputEvent({ type: 'mouseMove', ...position });
-    contents.sendInputEvent({ type: 'mouseDown', ...position, button: 'left', clickCount: 1 });
-    contents.sendInputEvent({ type: 'mouseUp', ...position, button: 'left', clickCount: 1 });
-  });
+  await annotateButton(orkas, '.plans button:nth-of-type(2)');
   await expect.poll(composer).toBe(`【网页标注 1】Landing draft（${shownIndex}）中的按钮“Compare” \`button.cta:nth-of-type(2)\`：`);
   await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveText(['page-annotation-1.png']);
 
@@ -201,6 +208,72 @@ test('a previewed HTML page opens in its task browser with its folder, and nothi
   await expect(page.locator('.ui-toast').last()).toContainText('请输入网页地址或搜索内容');
   expect(await inPage<string>('location.pathname')).toBe('/pricing.html');
   await page.screenshot({ path: testInfo.outputPath('local-page-pricing.png') });
+});
+
+test('an artifact preview opens its interactive bundle for annotation in the original task', async ({ browserOrkas: orkas }, info) => {
+  const page = orkas.page!;
+  await page.evaluate(() => (window as any).setLang('zh'));
+  const cid = (await orkas.invoke<any>('conversations.create', { title: 'Prototype review' })).conversation.conversation_id;
+  const other = (await orkas.invoke<any>('conversations.create', { title: 'Unrelated task' })).conversation.conversation_id;
+  const title = 'Review the shared task entry '.repeat(6);
+  const artifact: any = await orkas.electronApp!.evaluate(async (_electron, args) =>
+    (process as any).mainModule.require(args.module).createArtifact('account-e2e', args.cid, 'commander', {
+      title: args.title, files: [
+        { path: 'index.html', content: '<!doctype html><title>Team review</title><button id="invite">Loading</button><script src="assets/app.js"></script>' },
+        { path: 'assets/app.js', content: 'document.querySelector("button").textContent="Invite";' },
+      ],
+    }), { module: path.resolve(__dirname, '../../src/main/features/chat_artifacts.ts'), cid, title });
+  expect(artifact.ok).toBe(true);
+  const preview = await orkas.openPreview(() => page.evaluate(async source => {
+    await (window as any).loadConversations();
+    await (window as any).setView('conversation', source.cid);
+    (window as any).openChatArtifactViewer(source);
+  }, { cid, artifactId: artifact.artifactId, title }));
+  await expect(preview.frameLocator('.chat-artifact-viewer-frame').locator('#invite')).toHaveText('Invite');
+  await page.evaluate(id => (window as any).setView('conversation', id), other);
+  const globe = preview.getByRole('button', { name: '在 Orkas 浏览器中打开' });
+  await expect(globe).toBeVisible();
+  await globe.focus();
+  await expect(preview.locator('.action-tooltip')).toHaveText('在 Orkas 浏览器中打开');
+  await preview.screenshot({ path: info.outputPath('artifact-browser.png') });
+  await globe.press('Enter');
+  await expect.poll(() => page.evaluate('currentCid')).toBe(cid);
+  const tabs = async () => (await orkas.invoke<any>('webAssist.state')).state.tabs;
+  await expect.poll(tabs).toMatchObject([{ conversation_id: cid, loading: false, page_title: 'Team review' }]);
+  expect((await tabs())[0].display_url).toBe(`chat-app://cid/${cid}/${artifact.artifactId}/index.html`);
+  await expect(page.locator('.web-assist-tab')).toHaveCount(1);
+  expect(preview.isClosed()).toBe(false);
+  await annotateButton(orkas, '#invite');
+  await expect.poll(() => page.evaluate(() => (window as any).composerText('chat-input'))).toMatch(/Invite.*#invite/);
+  await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveText(['page-annotation-1.png']);
+
+  const win = await orkas.electronApp!.browserWindow(preview);
+  await win.evaluate(w => w.setContentSize(480, 320));
+  await page.evaluate(() => (window as any).setLang('en'));
+  await preview.evaluate(() => (window as any).refreshLangFromMain());
+  const english = preview.getByRole('button', { name: 'Open in Orkas browser' });
+  await english.hover();
+  await expect(preview.locator('.action-tooltip')).toHaveText('Open in Orkas browser');
+  await preview.screenshot({ path: info.outputPath('artifact-browser-narrow.png') });
+  const [first] = await tabs();
+  const source = { module: path.resolve(__dirname, '../../src/main/features/chat_artifacts.ts'), cid, artifactId: artifact.artifactId };
+  const revised = await orkas.electronApp!.evaluate(async (_electron, args) =>
+    (process as any).mainModule.require(args.module).createArtifact('account-e2e', args.cid, 'commander', {
+      artifactId: args.artifactId, files: [{ path: 'index.html', content: '<!doctype html><title>Revised design</title>' }],
+    }), source);
+  expect(revised.ok).toBe(true);
+  await english.click();
+  await expect(english).toBeEnabled();
+  await expect.poll(tabs).toMatchObject([{ tab_id: first.tab_id, conversation_id: cid, loading: false, page_title: 'Revised design' }]);
+  const removed = await orkas.electronApp!.evaluate((_electron, args) =>
+    (process as any).mainModule.require(args.module).discardArtifact('account-e2e', args.cid, args.artifactId), source);
+  expect(removed).toEqual({ ok: true, deleted: true });
+  await english.click();
+  const error = preview.locator('.ui-dialog-overlay:visible');
+  await expect(error).toContainText('Could not open this page in the Orkas browser.');
+  await error.getByRole('button').last().click();
+  await expect(english).toBeEnabled();
+  expect(await tabs()).toMatchObject([{ tab_id: first.tab_id, page_title: 'Revised design' }]);
 });
 
 test('a preview of an HTML file without a task, or of another file type, has no browser button', async ({ browserOrkas: orkas }) => {

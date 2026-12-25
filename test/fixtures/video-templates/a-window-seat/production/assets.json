@@ -1,0 +1,32 @@
+{
+  "assets": [
+    {
+      "id": "shot-s01",
+      "kind": "video",
+      "label": "28mm eye level slow dolly out, straight verticals",
+      "path": "media/shot-s01.mp4",
+      "origin": "edited"
+    },
+    {
+      "id": "ambient",
+      "kind": "audio",
+      "label": "Location sound",
+      "path": "sound/room.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Forget Me Not / Kistol",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "frame-01",
+      "kind": "image",
+      "label": "Reveal the window seat",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    }
+  ]
+}

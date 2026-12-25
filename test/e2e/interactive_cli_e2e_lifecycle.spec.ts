@@ -31,6 +31,83 @@ function interactiveCommand(showStartupProgress: boolean): string {
 }
 
 test.describe('interactive CLI lifecycle', () => {
+  test('keeps input across window hide/show and restores the same live panel after renderer reload', async ({ orkas: app }, info) => {
+    const page = app.page!;
+    const { conversation } = await app.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+      title: 'Interactive panel recovery',
+    });
+    const cid = conversation.conversation_id;
+    await page.evaluate(async () => { await (window as any).loadConversations(); });
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const sessionId = await app.electronApp!.evaluate((_electron, input) => {
+      const sessions = (process as any).mainModule.require(input.module);
+      return sessions.startInteractiveCliSession({ uid: 'account-e2e', cid: input.cid,
+        presentation: 'agent_terminal', purpose: 'Interactive panel recovery', command: process.execPath,
+        args: ['-e', "process.stdout.write('Enter password: '); process.stdin.once('data', value => { process.stdout.write('received-lines:' + value.toString().split(/\\r?\\n/).filter(Boolean).length); process.exit(0); });"],
+        cwd: input.cwd, sandboxEnv: { ELECTRON_RUN_AS_NODE: '1' },
+      }).session_id as string;
+    }, { module: path.resolve(__dirname, '../../src/main/model/core-agent/interactive-cli-sessions.ts'), cid, cwd: app.workspaceRoot });
+    try {
+      const card = page.locator('.interactive-cli-card');
+      const input = card.locator('[data-icl-input]');
+      await expect(card).toBeVisible();
+      await expect(input).toHaveAttribute('type', 'password');
+      await input.fill('unsent-private-draft');
+      await page.evaluate(() => { (window as any).__interactiveDocument = 'original'; });
+      await app.electronApp!.evaluate(({ BrowserWindow }) => {
+        const window = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('/renderer/index.html'))!;
+        window.hide();
+        window.show();
+      });
+      expect(await page.evaluate(() => (window as any).__interactiveDocument)).toBe('original');
+      await expect(input).toHaveValue('unsent-private-draft');
+      // A second snapshot in the same document must not overwrite a live input draft.
+      await page.evaluate(async () => { await (window as any).restoreInteractiveCliPanels(); });
+      await expect(input).toHaveValue('unsent-private-draft');
+      await page.reload();
+      await page.evaluate(async () => { await (window as any).loadConversations(); });
+      await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+      await expect(card).toBeVisible();
+      await expect(input).toBeEditable();
+      await expect(input).toHaveAttribute('type', 'password');
+      // Secrets are not persisted to recover a form. No input or command was replayed.
+      await expect(input).toHaveValue('');
+      const panelState = await app.electronApp!.evaluate((_electron, state) =>
+        (process as any).mainModule.require(state.module).readInteractiveCliPanelState('account-e2e', state.cid, state.id),
+      { module: path.resolve(__dirname, '../../src/main/model/core-agent/interactive-cli-sessions.ts'), cid, id: sessionId });
+      expect(panelState).toBe('available');
+      const { sessions } = await app.invoke<{ sessions: Array<{ session_id: string; status: string }> }>('interactiveCli.list');
+      expect(sessions).toMatchObject([{ session_id: sessionId, status: 'running' }]);
+      await page.screenshot({ path: info.outputPath('restored-interactive-panel.png') });
+      await input.fill('new-private-input');
+      await card.locator('[data-icl-send]').click();
+      await expect(card.locator('[data-icl-output]')).toContainText('received-lines:1');
+      await expect(card.locator('[data-icl-status]')).toHaveAttribute('data-status', 'exited');
+      expect((await app.invoke<{ sessions: unknown[] }>('interactiveCli.list')).sessions).toHaveLength(1);
+      // Read the actual rotating file, not a logger mock or the console collector.
+      const readDiagnostics = () => app.electronApp!.evaluate((_electron, modulePath) => {
+        const fs = (process as any).mainModule.require('node:fs');
+        const path = (process as any).mainModule.require('node:path');
+        const { LOGS_DIR } = (process as any).mainModule.require(modulePath);
+        return fs.readdirSync(LOGS_DIR).filter((name: string) => name.endsWith('.log')).map((name: string) =>
+          fs.readFileSync(path.join(LOGS_DIR, name), 'utf8')).join('\n');
+      }, path.resolve(__dirname, '../../src/main/paths.ts'));
+      await expect.poll(async () => (await readDiagnostics()).includes("phase: 'terminal'")).toBe(true);
+      const retained = await readDiagnostics();
+      const records = retained.match(/interactive CLI diagnostic \{[\s\S]*?\n\}/g) ?? [];
+      expect(records.join('\n')).toContain("phase: 'input_written'");
+      expect(records.join('\n')).toContain('input_attempts: 1');
+      expect(records.join('\n')).toContain('exit_code: 0');
+      expect(records.join('\n')).toContain("panel_state: 'available'");
+      expect(new Set(records.map(record => record.match(/diagnostic_ref: '([^']+)'/)?.[1])).size).toBe(1);
+      for (const privateValue of ['unsent-private-draft', 'new-private-input', sessionId, cid]) {
+        expect(records.join('\n')).not.toContain(privateValue);
+      }
+      await info.attach('retained-cli-diagnostics', { body: records.join('\n'), contentType: 'text/plain' });
+    } finally {
+      await app.invoke('interactiveCli.close', { session_id: sessionId });
+    }
+  });
 
   for (const variant of ['valid', 'rejected', 'stale-selector'] as const) {
     const invalidStartFirst = variant === 'rejected';

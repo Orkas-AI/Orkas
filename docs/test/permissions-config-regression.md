@@ -44,6 +44,7 @@
 | 切换目录后的工作区内命令不再误报 | 审批模式；Windows `cd "<项目>"; ...`、`Set-Location -LiteralPath`；随后删除自产文件、列目录；cd 失败时的原目录 | 两种可能的当前目录都在工作区内时不弹窗；相对路径不再一律记为“执行前无法确定” | Main 集成 |
 | 每种切换目录的写法都纳入路径检查 | `Set-Location/sl/pushd/Push-Location/cd` 切到工作区外后删除相对路径；块内或括号内切换（PowerShell `(Set-Location x)`、POSIX `(cd x && rm y)`）、调用会切目录的脚本（`& x.ps1`、`source x.sh`，含同一命令先写出的脚本）、重定义 cd、provider 路径（`HKCU:`）、popd；POSIX `pushd` | 删除前均确认；拒绝后工作区外与工作区内同名文件内容都不变；不切目录的构建脚本和 venv `activate` 之后的相对路径不弹窗 | Main 集成 + 真实 PowerShell 7 语义核对 |
 | 个人目录读取按文件夹授权 | Desktop/Documents/Downloads 内同一文件夹多次读取；子目录、兄弟目录、前缀相似目录、`.env`/密钥、指向密钥的链接、其他 Agent/会话、任务取消 | 首次读取的主按钮为“允许读取此文件夹”；授权后同文件夹（含子目录）读取不再询问；其余情形仍询问；“允许一次”不授予文件夹 | Main 单元/集成 + Renderer contract |
+| 已有输入和待创建的输出混读 | 同时读取已存在的 entries.csv 和未创建的 totals.csv，分别用相对和绝对输出路径 | 调用前明确读取已有文件。保留输入内容，输出返回 E_NOT_FOUND，查找和索要文件仅适用于必要输入。无写入 | File-tools unit |
 | 文件读取权限拒绝不能伪报为文件不存在 | `read_files` 的首次 `stat` 分别注入 `EACCES`、`EPERM`，并以真实 `ENOENT` 作反例 | 前两者返回 `E_PERMISSION_DENIED` 且保留 `os_code`，不扫描父目录、不输出缺失文件恢复指引；`ENOENT/ENOTDIR` 才返回 `E_NOT_FOUND` | File-tools unit fault injection + signed-package denial canary |
 
 Windows 的 PowerShell 原生命令形态由同一 E2E 使用平台分支执行；发布前仍需在 Windows runner 跑该 case。多显示器遮挡、系统级置顶窗口覆盖等感知问题保留为人工回归，因为 DOM 呈现与窗口 focus 不能证明用户视线实际到达。
@@ -155,7 +156,7 @@ macOS TCC 隐私根目录只有在用户通过原生 picker 显式选择后才�
 21. macOS `open`、Linux `xdg-open`/`gio open`、PowerShell `Start-Process` 打开单个明确的 HTTP(S) 网页时，三档均免确认。同一命令中独立的只读工作目录查询不应使普通网页弹窗。打开外部协议链接、脚本或带提权选项的启动操作仍按原规则确认。SQL 普通数据和注释里的写入关键字不触发确认，实际写入及传给用途不明的 SQL 函数的写入语句仍按原规则确认。
 22. Python/Node 等非 shell heredoc 正文必须按源码处理；普通文件读取中的 `open(...)` 不能被解释成 macOS 外部应用启动，源码中的 shell 关键字文本也不能触发对应 shell 规则。源码包含明确 DB/HTTP/远端写 sink 时仍须在解释器启动前命中 `external_mutation`。
 23. macOS 的 Home、Documents/Desktop/Downloads/Pictures/Movies/Music/Library 及其后代可由用户通过原生 picker 显式选作工作区。`workspace.set` 必须持久化正向 TCC 分类；设置后的 `getWorkspacePath/getWorkspaceInfo/consumePickerFirstOpenDefault/sweepEmptyConvDirs` 以及模块重载后的首次读取都不得对整个敏感根调用 `stat/realpath/readdir/open/read`。自动化 case 必须用真实同步 `stat`、原生 `realpath` 和异步 `stat` 作为负对照，证明探针能捕获回归。符号链接、路径大小写和 `/var`/`/private/var` 别名必须得到同一分类；旧配置迁移后只分类一次。`search_files/grep_files` 和会话文件面板继续跳过递归扫描；其它原生 picker 的默认位置不得进入 TCC 根目录。
-24. `read_files` 对 `ENOENT/ENOTDIR`、`EACCES/EPERM` 和其它 OS 错误必须分类。只有缺失文件才扫描同目录的 uniquified sibling 并返回 `E_NOT_FOUND`；权限拒绝必须返回 `E_PERMISSION_DENIED` 和原始 `os_code`，不得声称已确认为 TCC，也不得通过 sibling 扫描发起第二次目录访问。
+24. `read_files` 对 `ENOENT/ENOTDIR`、`EACCES/EPERM` 和其它 OS 错误必须分类。缺失文件返回 `E_NOT_FOUND`，不自动扫描同目录文件，仅对必要输入提供查找指引；权限拒绝必须返回 `E_PERMISSION_DENIED` 和原始 `os_code`，不得声称已确认为 TCC，也不得通过 sibling 扫描发起第二次目录访问。
 
 25. 切换目录的所有形态（POSIX `cd/pushd`，PowerShell `cd/chdir/sl/Set-Location/pushd/Push-Location`）都必须改变后续相对路径的检查目录，并保留切换失败时的原目录；`popd`/`Pop-Location`、块、括号或关键字之后的切换、被函数/别名重定义的切换、provider 路径，以及在当前 shell 里运行且可能切目录的脚本（PowerShell `& x.ps1`/`. x.ps1`/`iex`，POSIX `source`/`.`/`eval`；脚本不可读、过大或被同一命令另行引用时同样处理）必须视为未知目录；不存在的脚本无法运行，不改变目录。工作区内的 `cd "<项目>"; Remove-Item <自产文件>`、列目录不应弹窗；切到工作区外再删除必须确认，拒绝后两处同名文件均不变。
 26. 仅因个人目录位置而敏感的读取可授予“允许读取此文件夹”：同一用户/任务/Agent 内该文件夹（含子目录）的后续读取与排队读取不再询问；兄弟目录、前缀相似目录、`.env`/密钥等内在敏感文件、解析后离开该文件夹的链接、写入和删除仍按原规则确认；“允许一次”不授予文件夹；取消任务和切换账号撤销授权。

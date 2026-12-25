@@ -1,0 +1,188 @@
+{
+  "subjects": [
+    {
+      "id": "obj1",
+      "kind": "product",
+      "look": "One fictional Japanese home. Honey cedar woodwork, white walls, a low entrance cabinet, straw tatami with dark green borders, a low dark wood table with two cushions and a leafy garden framed by open shoji screens. No people.",
+      "asset": "frame-01"
+    }
+  ],
+  "language": "en",
+  "model": "generic",
+  "output": "video",
+  "scope": "sequence",
+  "production": {
+    "video": "off"
+  },
+  "title": "A Quiet Room at the End of the Hall",
+  "fps": 30,
+  "aspect": "16:9",
+  "look": "main",
+  "looks": [
+    {
+      "id": "main",
+      "name": "Woven straw and cedar",
+      "light": "Filtered daylight through white paper moving toward an open garden view.",
+      "palette": [
+        "#28281F",
+        "#DBB074",
+        "#FBF6E4",
+        "#4F5C40",
+        "#999475"
+      ]
+    }
+  ],
+  "creative": {
+    "goal": "Let a viewer follow a legible continuous path from the entrance to a window seat.",
+    "audience": "English-speaking viewers interested in interior walkthrough.",
+    "concept": "A Quiet Room at the End of the Hall · Interior walkthrough.",
+    "story": "Advance past the low shoe cupboard on the left. Pass the open sliding door. Cross to the woven flooring by the low table. Settle into a quiet view of the greenery beyond.",
+    "art": "Filtered daylight through white paper moving toward an open garden view. One fictional Japanese home. Honey cedar woodwork, white walls, a low entrance cabinet, straw tatami with dark green borders, a low dark wood table with two cushions and a leafy garden framed by open shoji screens. No people.",
+    "voice": "Short English location labels. No speech.",
+    "music": "Sparse, quiet instrumental phrases with very soft footsteps on wood.",
+    "materials": "1 generated video source. Picture, music, sound effects and English text are separate. No speech is required.",
+    "edit": "Keep the entire walkthrough in order with invisible cuts at each threshold. Add four short room labels as the camera moves.",
+    "notes": "This is a fictional interior for a design walkthrough. Keep all four cuts on a single continuous path, with the daylight and door positions consistent. Replace the footage before describing an actual property."
+  },
+  "shots": [
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s01",
+      "frames": 90,
+      "purpose": "The entrance",
+      "start": "At a small recessed entry.",
+      "action": "Advance past the low shoe cupboard on the left.",
+      "end": "The wood floor opens ahead.",
+      "scene": "At a small recessed entry. Advance past the low shoe cupboard on the left. The wood floor opens ahead.",
+      "camera": "Eye-level steady push.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Two soft footsteps.",
+      "line": "",
+      "screen": "The entrance",
+      "need": "edit",
+      "accept": "Keep the interior direction clear.",
+      "retries": 0,
+      "carry": "none",
+      "still": "frame-01",
+      "source": "tour"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s02",
+      "frames": 60,
+      "purpose": "The hallway",
+      "start": "A cedar passage.",
+      "action": "Pass the open sliding door.",
+      "end": "A green-edged mat comes into view.",
+      "scene": "A cedar passage. Pass the open sliding door. A green-edged mat comes into view.",
+      "camera": "Continue at the same height.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Soft wood creak.",
+      "line": "",
+      "screen": "Along the hall",
+      "need": "edit",
+      "accept": "Check the vertical frame.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Match the floorboards exactly.",
+      "still": "frame-02",
+      "source": "tour",
+      "trim": 90
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s03",
+      "frames": 120,
+      "purpose": "The tatami room",
+      "start": "The threshold fills the frame.",
+      "action": "Cross to the woven flooring by the low table.",
+      "end": "Tatami and window appear together.",
+      "scene": "The threshold fills the frame. Cross to the woven flooring by the low table. Tatami and window appear together.",
+      "camera": "Advance toward the low table.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Dampen the footsteps.",
+      "line": "",
+      "screen": "The tatami room",
+      "need": "edit",
+      "accept": "Keep the mat lines straight.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Cross the doorway without jumping.",
+      "still": "frame-03",
+      "source": "tour",
+      "trim": 150
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s04",
+      "frames": 120,
+      "purpose": "Garden view",
+      "start": "A table faces the garden.",
+      "action": "Settle into a quiet view of the greenery beyond.",
+      "end": "The room holds in daylight.",
+      "scene": "A table faces the garden. Settle into a quiet view of the greenery beyond. The room holds in daylight.",
+      "camera": "Slow gently to a stop.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A breeze at the window.",
+      "line": "",
+      "screen": "A seat by the garden",
+      "need": "edit",
+      "accept": "Leave the garden visible.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Keep the same view.",
+      "still": "frame-04",
+      "source": "tour",
+      "trim": 270
+    }
+  ],
+  "mode": "smart",
+  "next": "produce",
+  "handoff": true,
+  "project": "7da00f4c-ccaa-4a86-9afd-0013f3fc185b",
+  "sources": {
+    "tour": {
+      "asset": "tour",
+      "origin": "edited",
+      "sha256": "448a21815679f69e8f514be860a3b37b3098f492ffb05701bb6b04f7f81523a9"
+    }
+  },
+  "affected": [
+    "s01",
+    "s02",
+    "s03",
+    "s04"
+  ],
+  "check_locked": [],
+  "tasks": {
+    "s01": "visual",
+    "s02": "visual",
+    "s03": "visual",
+    "s04": "visual"
+  },
+  "samples": {},
+  "hashes": {
+    "frame-01": "95f3dd361be323c1c7c9e1e147483d28f7c017082efaea67b6411958b24c573c",
+    "frame-02": "4731e39a3e5b2544e136b082da8e6b8cc35fa29dbab924005e2123bebb774f4f",
+    "frame-03": "0377702fc4d6de4f0ea6737ae6fdbf48df28f68dbf3f93d1bd64c06129d5b182",
+    "frame-04": "503f315f38a8999f4ca3af79849abff0ec2ab24ebf0579de9f7b4203ae65b1fc"
+  },
+  "number": 2,
+  "approvedAt": "2026-12-20T17:29:16.840Z",
+  "revision": "b7a46bc904ef14487432a32a43bea4ddc4c83dc864d66188c9e317b797654cbf"
+}

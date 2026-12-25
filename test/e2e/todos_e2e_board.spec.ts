@@ -730,7 +730,7 @@ test('manages the same backlog from global and project boards without a duplicat
   await expect(pendingCardMenu).toHaveCSS('opacity', '1');
   await pendingCardMenu.click();
   const cardMenuItems = page.locator('.context-menu-item');
-  await expect(cardMenuItems).toHaveText(['立即处理', '编辑', '删除']);
+  await expect(cardMenuItems).toHaveText(['立即处理', '编辑', '转发到任务对话', '删除']);
   await expect(page.locator('.context-menu-icon, .context-menu-avatar, .context-menu-trailing-icon')).toHaveCount(0);
   await page.keyboard.press('Escape');
   const assignedChip = pendingCard.locator('.project-todo-assignee');
@@ -1667,4 +1667,35 @@ test('keeps the to-do Agent label clear of the remove action on both boards', as
       expect(tasks.find(item => item.id === task.id)?.owner_agent_id).toBeFalsy();
     }
   }
+});
+
+test('stages a to-do in the chosen conversation and retains it across reopening without sending', async ({ orkas }) => {
+  const page = orkas.page!;
+  await page.evaluate(() => (window as any).setLang('zh'));
+  const { project } = await orkas.invoke<any>('projects.create', { name: '素材核对' });
+  const { task } = await orkas.invoke<any>('projects.tasks.create', {
+    projectId: project.project_id, content: '核对海报尺寸', status: 'todo',
+  });
+  const { conversation } = await orkas.invoke<any>('conversations.create', { title: '交付讨论' });
+  await page.evaluate(async () => {
+    await (window as any).loadProjects(true);
+    await (window as any).loadConversations();
+  });
+  await openSidebarEntry(page, '#todos-btn');
+  const board = page.locator('#todos-content');
+  const card = board.locator(`.project-todo-item[data-tid="${task.id}"]`);
+  await card.hover();
+  await card.locator('[data-action="todo-menu"]').click();
+  await page.getByText('转发到任务对话', { exact: true }).click();
+  const picker = page.locator('#chat-reference-target-overlay');
+  await expect(picker).toBeVisible();
+  await expect(picker.locator('.chat-reference-current-task')).toHaveCount(0);
+  await picker.locator(`[data-target-cid="${conversation.conversation_id}"]`).click();
+  const quote = page.locator('#chat-quote-preview .chat-todo-card');
+  await expect(quote).toContainText('核对海报尺寸');
+  await expect(page.locator('#chat-history .chat-todo-card')).toHaveCount(0);
+  const reopened = await orkas.relaunch();
+  await reopened.evaluate(cid => (window as any).setView('conversation', cid), conversation.conversation_id);
+  await expect(reopened.locator('#chat-quote-preview .chat-todo-card')).toContainText('核对海报尺寸');
+  await expect(reopened.locator('#chat-history .chat-todo-card')).toHaveCount(0);
 });

@@ -1,0 +1,306 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "The Citrus Pour",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01-1",
+          "asset": "open",
+          "in": 0,
+          "dur": 2
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Sunpeel"
+        },
+        "product": {
+          "value": "Citrus Soda"
+        }
+      },
+      "design": {
+        "action": "An adult hand turns the can slightly toward the camera.",
+        "camera": "Table height, three-quarter view.",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "Meet the can",
+        "scene": "The glass of ice stands to the left of the cold can. An adult hand turns the can slightly toward the camera. The citrus emblem faces forward.",
+        "start": "The glass of ice stands to the left of the cold can.",
+        "end": "The citrus emblem faces forward.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Let one clear clink of ice through.",
+        "accept": "Show the can and the empty space in the iced glass.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s02",
+      "clips": [
+        {
+          "id": "v-s02-1",
+          "asset": "open",
+          "in": 2,
+          "dur": 2
+        }
+      ],
+      "design": {
+        "action": "A finger lifts the tab and the seal opens.",
+        "camera": "Tighter view on the top of the can.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Pop the tab",
+        "scene": "The pull tab rests on the silver lid. A finger lifts the tab and the seal opens. Condensation beads on the open can.",
+        "start": "The pull tab rests on the silver lid.",
+        "end": "Condensation beads on the open can.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Bring up the metal pop and short hiss.",
+        "bridge": "Follow the fingers to the tab.",
+        "accept": "See a single tab open.",
+        "screen_summary": "",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-02",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s03",
+      "clips": [
+        {
+          "id": "v-s03-1",
+          "asset": "tilt",
+          "in": 0,
+          "dur": 1.2666666666666666
+        },
+        {
+          "id": "v-s03-2",
+          "asset": "contact",
+          "in": 0,
+          "dur": 1.7333333333333334
+        }
+      ],
+      "design": {
+        "action": "Tilt the can over the glass and cut closer when the stream touches the first cube.",
+        "camera": "Move from a full view of the lifted can to a tight shot of the stream reaching the ice.",
+        "need": "graphics",
+        "carry": "none",
+        "join": "sound",
+        "purpose": "Pour over ice",
+        "scene": "The can rises above the rim. Tilt the can over the glass and cut closer when the stream touches the first cube. Golden soda swirls around the lower ice cubes.",
+        "start": "The can rises above the rim.",
+        "end": "Golden soda swirls around the lower ice cubes.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Carry the hiss four frames into the pour.",
+        "bridge": "Keep the hiss audible over the tilt.",
+        "accept": "The first stream must land inside the glass.",
+        "screen_summary": "",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-03",
+        "framing": {
+          "asset": "frame-s03",
+          "frame": 29,
+          "scene": "videos/main/index.html"
+        },
+        "retries": 0
+      }
+    },
+    {
+      "id": "s04",
+      "clips": [
+        {
+          "id": "v-s04-1",
+          "asset": "fill",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "design": {
+        "action": "Move closer to the glass as the liquid level climbs.",
+        "camera": "Close crop looking straight through the glass.",
+        "need": "edit",
+        "carry": "none",
+        "join": "action",
+        "purpose": "Fill the glass",
+        "scene": "Fizzy golden soda runs between the cubes. Move closer to the glass as the liquid level climbs. The narrowing stream leaves a line of bubbles just below the lip.",
+        "start": "Fizzy golden soda runs between the cubes.",
+        "end": "The narrowing stream leaves a line of bubbles just below the lip.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Clear pour and fizz. Keep music below them.",
+        "bridge": "Cut on the stream, matching its direction.",
+        "accept": "The liquid level rises and the soda stays inside the glass.",
+        "screen_summary": "",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-04",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s05",
+      "clips": [
+        {
+          "id": "v-s05-1",
+          "asset": "bubbles",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Half-speed replay"
+        }
+      },
+      "design": {
+        "action": "Review 1.5 seconds of bubbles over three seconds, with the replay label visible.",
+        "camera": "Crop to the glass and backlit bubbles.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Replay the bubbles",
+        "scene": "Bubbles cling to the inner wall. Review 1.5 seconds of bubbles over three seconds, with the replay label visible. The bubbles reach the surface.",
+        "start": "Bubbles cling to the inner wall.",
+        "end": "The bubbles reach the surface.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A soft tail of fizz.",
+        "bridge": "Go from the full glass to an earlier moment in the pour.",
+        "accept": "Check that the replay label remains readable.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-05",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s06",
+      "clips": [
+        {
+          "id": "v-s06-1",
+          "asset": "serve",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Sunpeel"
+        },
+        "invitation": {
+          "value": "Care for a glass?"
+        }
+      },
+      "design": {
+        "action": "The can comes back to rest to the right of the filled glass. Reveal the invitation above the pair.",
+        "camera": "Ease out to a steady view of both objects.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Offer a glass",
+        "scene": "The last drops reach the ice. The can comes back to rest to the right of the filled glass. Reveal the invitation above the pair. Can and drink hold together below the invitation.",
+        "start": "The last drops reach the ice.",
+        "end": "Can and drink hold together below the invitation.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Land on the can touching down. Let the music resolve.",
+        "bridge": "Return to the same glass at normal speed.",
+        "accept": "Keep the name and invitation clear of the drink.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-06",
+        "use_source": true,
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "sound",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "94ac850c0961d4f7fd257b476bd5db10f93a19a0ccdd48ea82ae1a533058d1a4",
+    "title": "The Citrus Pour",
+    "language": "en",
+    "aspect": "9:16",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "Sunlit citrus",
+        "light": "Low golden light through pale soda. Distinct condensation and dark green shadows behind the yellow peel.",
+        "palette": [
+          "#FF7428",
+          "#FFF4CE",
+          "#153E33",
+          "#F8BC3C"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "obj1",
+        "kind": "product",
+        "look": "A single cold tangerine orange aluminium can with one pale yellow graphic of an orange slice, bare silver top and pull tab. A straight clear tumbler holding three large clear ice cubes to its left.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Let the crack of the tab and the rush of bubbles sell the pour before the final invitation.",
+      "audience": "A shopper scrolling through short product films on a phone.",
+      "concept": "The Citrus Pour · a short drink demonstration for the fictional Sunpeel label.",
+      "story": "Turn the can, open the tab, follow the stream, fill the glass, revisit the bubbles and settle on the pair.",
+      "art": "Tangerine, deep green and cream. A bold English name above the action leaves room below for mobile controls. Keep the emblem facing forward.",
+      "music": "Light instrumental accents either side of the pour. Let the hiss come through on its own.",
+      "voice": "Let the sound of ice, a metal tab and fizz tell the story. English lettering only.",
+      "materials": "The English title and the invitation can be changed. One generated take has been divided into clean shots with a separate fizzy sound mix and music.",
+      "edit": "Cut on the falling stream, keeping its landing point in the glass. Revisit 1.5 seconds of bubbling liquid at half speed with an explicit replay label. Return to the full glass.",
+      "notes": "Sunpeel is a fictional name. The close-up is a half-speed replay made from a 24 fps source, interpolated for 30 fps delivery. Use approved pack artwork when adapting it."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

@@ -401,6 +401,23 @@ packaging, Windows/Linux native paths or perceptual listening accepted.
 
 Chinese estimates use 4.5 Han characters per second. Uncalibrated estimates refuse only beyond 20% of the target; measured per-voice pace uses the existing 5% measured tolerance. Estimates do not guarantee output length. A short line may replace its own file at most twice per turn, only after its result requests a fill; a refused estimate preserves that opening. Fitting/long lines and uncertain dispatched requests do not gain an automatic retry. Verify independent files, changed targets, turn reset and unchanged ledger identity with `generate-speech-tool.test.ts` and `tts_fit.test.ts`. No live synthesis is required by these deterministic cases.
 
+### Stream selection, lossless edits and Opus rates
+
+`voice_studio_e2e_delivery.test.ts` uses real multi-stream media and compares
+the selected audio against an independent decode. Render and transcription
+reject ambiguous inputs and leave the existing project inspectable. Corrected
+source bounds preserve the intended cut. The lossless cases compare decoded
+24-bit WAV and FLAC samples across cuts, inserted silence and joins. The Opus
+cases verify the requested input rate in the identification header and the
+measured 48 kHz playback rate and decoded length. Unknown export keys produce
+a field-level rejection before an output is published. Check that the error
+names the rejected field and lists recognized keys without exposing values or
+unsafe text. Correct the field and verify that the WAV keeps its saved sample
+rate and decoded source samples.
+
+`voice_studio_e2e_channels.test.ts` exercises explicit PCM loop seam repair and
+compares the decoded result with the original samples outside the seam.
+
 ### Untreated same-rate PCM cuts (2026-11-17)
 
 VoiceStudio preserves integer PCM samples when a recorded-only WAV cut
@@ -601,3 +618,16 @@ ImageStudio already diagnoses request-file reads and validates document/media
 file types. VideoStudio uses a different argument and media-file contract,
 with explicit file checks for media; it does not consume VoiceStudio's
 `project` JSON field. No cross-Studio path handling is changed.
+
+### VoiceStudio loop seam repair (2026-12-23)
+
+For an explicit PCM16 loop repair, verify the decoded wrap, both edge
+windows and their joins to the untouched recording on each channel.
+Consecutive damaged samples can inflate the reference slope and cause a
+no-op render. Exercise a burst and a repeated value across the wrap.
+Compare the unaffected samples, a middle knock, the other channel and the
+source file byte for byte. Preserve independent hits one frame away from
+each endpoint across both silence and a smooth nonzero signal, even when
+the other channel needs repair. Reapplying the repair to a clean result must leave it
+intact. These checks live in `voice_studio_e2e_channels.test.ts` alongside
+the single impulse, sustained step and incompatible export cases.

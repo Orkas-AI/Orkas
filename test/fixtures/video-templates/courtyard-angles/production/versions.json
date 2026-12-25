@@ -1,0 +1,23 @@
+{
+  "versions": [
+    {
+      "id": "v1",
+      "video_id": "main",
+      "path": "versions/main-v1.mp4",
+      "sha256": "c1cf62619ad856f7198908d060d7b64ff71b94784d8a21a5bdb8f10dfd3b320a",
+      "duration_sec": 21,
+      "canvas": "1080x1920",
+      "fps": 30,
+      "integrated_lufs": -14,
+      "visual_review": {
+        "status": "not_checked",
+        "scope": "sampled_page",
+        "advisory": true,
+        "findings": []
+      },
+      "shipped_at": "2026-12-20T17:29:42.080Z",
+      "preview_run_ms": 1797787781056,
+      "warnings": []
+    }
+  ]
+}

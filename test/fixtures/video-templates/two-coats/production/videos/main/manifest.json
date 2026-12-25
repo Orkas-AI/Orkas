@@ -1,0 +1,316 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "One Outfit, Two Coats",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01-1",
+          "asset": "jacket",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "After work"
+        }
+      },
+      "design": {
+        "action": "Walk toward the camera in the short jacket.",
+        "camera": "Locked full length.",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "Short jacket",
+        "scene": "A short jacket over a pale top. Walk toward the camera in the short jacket. Keep the jacket and boots in the picture.",
+        "start": "A short jacket over a pale top.",
+        "end": "Keep the jacket and boots in the picture.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Soft heel strikes.",
+        "accept": "Watch the boot line.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s02",
+      "clips": [
+        {
+          "id": "v-s02-1",
+          "asset": "jacket",
+          "in": 3,
+          "dur": 2
+        },
+        {
+          "id": "v-s02-2",
+          "asset": "swatch",
+          "in": 0,
+          "dur": 2,
+          "at": 0
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Change one layer"
+        }
+      },
+      "design": {
+        "action": "Wipe from left to right with a sample of the actual short jacket fabric.",
+        "camera": "Locked camera.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Fabric wipe",
+        "scene": "The short jacket faces front. Wipe from left to right with a sample of the actual short jacket fabric. Cloth covers the whole screen.",
+        "start": "The short jacket faces front.",
+        "end": "Cloth covers the whole screen.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Fabric swish.",
+        "bridge": "Carry the walking position.",
+        "accept": "Cover the cut.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-02",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s03",
+      "clips": [
+        {
+          "id": "v-s03-1",
+          "asset": "reveal",
+          "in": 0,
+          "dur": 3
+        },
+        {
+          "id": "v-s03-2",
+          "asset": "swatch",
+          "in": 0,
+          "dur": 3,
+          "at": 0
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Dinner plans"
+        }
+      },
+      "design": {
+        "action": "Continue the cloth transition to reveal the long camel coat.",
+        "camera": "Same studio angle.",
+        "need": "edit",
+        "carry": "none",
+        "join": "occlusion",
+        "purpose": "Long coat",
+        "scene": "Fabric fills the lens. Continue the cloth transition to reveal the long camel coat. The adult model shifts her weight slightly.",
+        "start": "Fabric fills the lens.",
+        "end": "The adult model shifts her weight slightly.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Fabric slides away.",
+        "bridge": "Continue the left-to-right motion.",
+        "accept": "Keep boots inside the frame.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-03",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s04",
+      "clips": [
+        {
+          "id": "v-s04-1",
+          "asset": "firstlook",
+          "in": 0,
+          "dur": 5
+        },
+        {
+          "id": "v-s04-2",
+          "asset": "secondlook",
+          "in": 0,
+          "dur": 5,
+          "at": 0
+        }
+      ],
+      "text": {
+        "left": {
+          "value": "Short jacket"
+        },
+        "right": {
+          "value": "Long coat"
+        },
+        "caption": {
+          "value": "Watch where each hem falls."
+        }
+      },
+      "narration": {
+        "text": "Watch where each hem falls.",
+        "asset": "voice-s04"
+      },
+      "design": {
+        "action": "Show two similar neutral outfits in motion, side by side. Align the shoes and compare the lengths.",
+        "camera": "Equal-height vertical panels.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Side by side",
+        "scene": "Two portraits stand together. Show two similar neutral outfits in motion, side by side. Align the shoes and compare the lengths. Both looks are still.",
+        "start": "Two portraits stand together.",
+        "end": "Both looks are still.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Ease under the voice.",
+        "bridge": "Repeat the walks in sync.",
+        "accept": "Do not crop the lower legs.",
+        "screen_summary": "Short jacket · Long coat",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-04",
+        "cue_in": 12,
+        "cue_out": 98,
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s05",
+      "clips": [
+        {
+          "id": "v-s05-1",
+          "asset": "cropped",
+          "in": 0,
+          "dur": 4
+        },
+        {
+          "id": "v-s05-2",
+          "asset": "full",
+          "in": 0,
+          "dur": 4,
+          "at": 0
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Compare the hems"
+        },
+        "left": {
+          "value": "At the hip"
+        },
+        "right": {
+          "value": "Mid-calf"
+        }
+      },
+      "design": {
+        "action": "Mark the two hemlines in the final stills. Keep the boots visible for scale.",
+        "camera": "Hold on two stills.",
+        "need": "graphics",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Compare the hems",
+        "scene": "Two quiet full-length portraits. Mark the two hemlines in the final stills. Keep the boots visible for scale. A clear two-way comparison.",
+        "start": "Two quiet full-length portraits.",
+        "end": "A clear two-way comparison.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Two brief musical accents.",
+        "bridge": "Freeze at the end of both steps.",
+        "accept": "Align the shoe line.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-05",
+        "framing": {
+          "asset": "frame-s05",
+          "frame": 34,
+          "scene": "videos/main/index.html"
+        },
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "sound",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "b51adc9ceaa9bd150695374ef86724809814f498db63773138ba26725e2afd1e",
+    "title": "One Outfit, Two Coats",
+    "language": "en",
+    "aspect": "9:16",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "The hemline test",
+        "light": "One wide diffused source from the left in a warm grey studio.",
+        "palette": [
+          "#251E1C",
+          "#A8563B",
+          "#FDFAF2",
+          "#B29C84",
+          "#FBDECE"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "obj1",
+        "kind": "product",
+        "look": "Full length studio fashion photograph animated. A slim adult woman with dark hair in a neat low bun. Ivory fitted fine-knit crew neck top tucked into black straight ankle trousers, black leather ankle boots. Plain warm grey seamless wall and floor. Both boots and legs always visible with plenty of free floor below the feet, no furniture, bag or props.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Compare a cropped jacket and a long coat against a similar neutral base outfit.",
+      "audience": "English-speaking viewers interested in outfit comparison.",
+      "concept": "One Outfit, Two Coats · Outfit comparison.",
+      "story": "Walk toward the camera in the short jacket. Wipe from left to right with a sample of the actual short jacket fabric. Continue the cloth transition to reveal the long camel coat. Show two similar neutral outfits in motion, side by side. Align the shoes and compare the lengths. Mark the two hemlines in the final stills. Keep the boots visible for scale.",
+      "art": "One wide diffused source from the left in a warm grey studio. Full length studio fashion photograph animated. A slim adult woman with dark hair in a neat low bun. Ivory fitted fine-knit crew neck top tucked into black straight ankle trousers, black leather ankle boots. Plain warm grey seamless wall and floor. Both boots and legs always visible with plenty of free floor below the feet, no furniture, bag or props.",
+      "music": "A light steady beat to pair each step. Leave the cloth sound clear.",
+      "voice": "A short English cue for the comparison. No dialogue.",
+      "materials": "2 generated video sources. Picture, music, sound effects and English text are separate. Keep the English captions and recordings in sync.",
+      "edit": "Use a fabric wipe between two full-length portraits. Play the walks side by side for five seconds and hold the two hems for four seconds.",
+      "notes": "Two separately generated fashion takes compare lengths over similar neutral outfits. The people and studio lighting can differ. Match boot height, align the hem markers to the clothes, and update the fabric wipe if the jacket changes."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

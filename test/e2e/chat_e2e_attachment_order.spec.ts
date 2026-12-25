@@ -1,6 +1,9 @@
 import { Jimp } from 'jimp';
+import sharp from 'sharp';
 import { expect, test } from './fixtures/orkas';
 
+
+const imageNames = (turn: number) => [`z-first-${turn}.png`, `a-second-${turn}.webp`, `m-third-${turn}.png`];
 
 test('keeps image selection, bubble, persisted history and model pixels in order for new and existing chats', async ({ modelOrkas }, info) => {
   let page = modelOrkas.page!;
@@ -8,14 +11,17 @@ test('keeps image selection, bubble, persisted history and model pixels in order
   await page.locator('#new-chat-btn').click();
   const colors = [0xDC2020FF, 0x20B040FF, 0x2040DCFF];
   for (const [turn, prefix] of ['new-chat', 'chat'].entries()) {
-    const names = [`z-first-${turn}.png`, `a-second-${turn}.png`, `m-third-${turn}.png`];
+    const names = imageNames(turn);
     const paths = [];
     for (let index = 0; index < names.length; index += 1) {
-      paths.push(modelOrkas.createFixtureFile(names[index], await new Jimp({ width: 32, height: 32, color: colors[index] }).getBuffer('image/png')));
+      const png = await new Jimp({ width: 32, height: 32, color: colors[index] }).getBuffer('image/png');
+      const bytes = names[index].endsWith('.webp') ? await sharp(png).webp({ lossless: true }).toBuffer() : png;
+      paths.push(modelOrkas.createFixtureFile(names[index], bytes));
     }
     await modelOrkas.selectFilesOnNextDialog(paths);
     await page.locator(`#${prefix}-attach-btn`).click();
     await expect(page.locator(`#${prefix}-attachments .chat-attach-label`)).toHaveText(names);
+    expect(modelOrkas.modelRequests).toHaveLength(turn);
     await page.locator(`#${prefix}-input`).fill('Compare the three images in the order I added them.');
     await page.locator(`#${prefix}-send-btn`).click();
     const bubbles = page.locator('#chat-history .chat-message.user');
@@ -55,6 +61,6 @@ test('keeps image selection, bubble, persisted history and model pixels in order
   await page.evaluate(id => (window as any).ConversationTurnNav.open({ cid: id }), cid);
   for (const turn of [0, 1]) {
     await expect(page.locator('#chat-history .chat-message.user').nth(turn).locator('.chat-msg-attach .chat-attach-label'))
-      .toHaveText([`z-first-${turn}.png`, `a-second-${turn}.png`, `m-third-${turn}.png`]);
+      .toHaveText(imageNames(turn));
   }
 });

@@ -6,7 +6,7 @@ Orkas는 오픈소스(MIT) 로컬 우선 멀티 에이전트 데스크톱 앱으
 
 Orkas는 프롬프트 하나에 답하는 데서 그치지 않고 프로젝트를 계속 진행시키도록 만들어졌습니다. **프로젝트**에는 목표, 규칙, 메모리, 파일이 담겨 있어, 새 대화를 시작해도 지난 대화가 끝난 지점부터 이어집니다. **할 일**은 사람과 에이전트가 일을 나누어 맡게 하고, **자동 진행**은 팀이 다음 할 일을 스스로 이어받게 하며, **예약 자동화**는 반복 업무를 매시간, 매일, 매주 또는 매월 실행합니다. 모든 데이터는 내 컴퓨터에 남고, 완성된 결과물은 검토할 수 있도록 다시 돌아옵니다. 그래서 비즈니스에서 꾸준히 이어지는 업무도 Orkas에 믿고 맡길 수 있습니다.
 
-**[⬇ macOS 및 Windows용 Orkas 다운로드](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — 무료이며 내장 Orkas 모델용 500 크레딧이 제공되므로 API 키 없이 시작할 수 있습니다. 자신의 키를 쓰고 싶다면 Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao 또는 로컬 OpenAI 호환 엔드포인트를 사용할 수 있습니다.
+**[⬇ macOS 및 Windows용 Orkas 다운로드](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — 무료이며 내장 Orkas 모델용 시작 크레딧이 제공되므로 API 키 없이 시작할 수 있습니다. 자신의 키를 쓰고 싶다면 Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao 또는 로컬 OpenAI 호환 엔드포인트를 사용할 수 있습니다.
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
@@ -88,7 +88,7 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **공유 프로젝트** *(패키지 버전)* — 팀원이나 가상 비서(VA)를 초대하고, 각 할 일을 사람이나 에이전트에게 맡길 수 있습니다.
 
 > [!NOTE]
-> 공유 프로젝트, 클라우드 동기화, 웹 앱 게시는 패키지 버전에서만 제공되며, 오픈소스 빌드는 아직 지원하지 않습니다. 이 기능을 사용하려면 패키지 버전을 받으세요: **[macOS 및 Windows용 Orkas 다운로드](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (무료, 시작 시 500 크레딧 제공).
+> 공유 프로젝트, 클라우드 동기화, 웹 앱 게시는 패키지 버전에서만 제공되며, 오픈소스 빌드는 아직 지원하지 않습니다. 이 기능을 사용하려면 패키지 버전을 받으세요: **[macOS 및 Windows용 Orkas 다운로드](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (무료, 시작 시 시작 크레딧 제공).
 
 음성 입력은 소스 빌드에서도 사용할 수 있습니다. **설정 → 모델**에서 **Orkas API Key**를 설정한 뒤 입력창 옆의 마이크를 클릭하세요. 권한 요청이 표시되면 마이크 접근을 허용합니다. 음성은 인식을 위해 Orkas로 전송되며, 키 소유자의 Orkas 크레딧이 사용됩니다. 다시 클릭하면 녹음이 멈추니, 텍스트를 확인한 뒤 직접 보내세요. 접근을 거부했다면 시스템 설정에서 마이크를 켜세요.
 
@@ -119,7 +119,7 @@ Orkas는 이미 설치해 둔 CLI 에이전트를 자체 전문 에이전트와 
 | | 패키지 버전 앱(권장) | 소스에서 실행 |
 | --- | --- | --- |
 | 지원 플랫폼 | macOS 12 이상(Apple Silicon 및 Intel 프로세서), Windows 10 이상 | macOS, Windows, glibc 2.34 이상 기반의 Linux x64 또는 arm64 |
-| 계정 | 로그인 — 무료 500 크레딧 | 필요 없음 |
+| 계정 | 로그인 — 무료 시작 크레딧 | 필요 없음 |
 | 모델 | 내장 Orkas 모델 또는 자신의 키 | 자신의 키 또는 로컬 엔드포인트 |
 | 추가 기능 | 프로젝트 협업, 앱 게시, 클라우드 동기화 등 | — |
 | 받기 | **[Orkas 다운로드](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** | [빠른 시작](#빠른-시작) |
@@ -147,7 +147,7 @@ Orkas는 이미 설치해 둔 CLI 에이전트를 자체 전문 에이전트와 
 | --- | --- | --- |
 | **Claude Code** | Anthropic의 에이전트형 코딩 도구로, 터미널, IDE, 데스크톱, 웹에서 사용할 수 있으며 Claude 모델을 기반으로 합니다. | 양자택일이 아닙니다. Orkas는 Claude Code를 자신의 에이전트 중 하나로 실행합니다. 여기에 Orkas는 특정 모델에 얽매이지 않는 팀을 더해 리서치, 콘텐츠, 영상 등 코드 밖의 일까지 맡기고, 프로젝트, 할 일, 자동화로 일이 계속 진행되게 합니다. [Orkas vs Claude Code →](https://orkas.ai/compare/orkas-vs-claude-code/?source=gh-orkas) |
 | **Codex** | OpenAI의 코딩 에이전트로, 터미널, 에디터, 클라우드에서 사용할 수 있습니다. | 양자택일이 아닙니다. Orkas는 Codex를 Claude Code, OpenCode와 나란히 자신의 에이전트 중 하나로 실행합니다. 지휘 에이전트는 코딩은 Codex에게, 리뷰는 다른 에이전트에게 맡긴 뒤, 문서, 출시 게시물, 영상처럼 릴리스에서 코드가 아닌 나머지 절반까지 처리할 수 있습니다. [Orkas vs Codex →](https://orkas.ai/compare/orkas-vs-codex/?source=gh-orkas) |
-| **Claude Cowork** | 일상 업무를 위한 Anthropic의 에이전트로, 현재는 Claude의 일부입니다. 유료 Claude 플랜으로 데스크톱, 웹, 모바일에서 사용할 수 있으며, 기본적으로 Anthropic의 클라우드에서 실행되고 Claude 모델을 사용합니다. | 500 크레딧과 함께 무료로 시작할 수 있는 Claude Cowork의 오픈소스(MIT) 대안입니다. Orkas는 에이전트를 내 컴퓨터에서 실행하고 데이터를 기본적으로 로컬에 보관하며, 내장 Orkas 모델, 자신의 제공업체 키, 로컬 엔드포인트 중 하나를 사용합니다. 지휘 에이전트는 Claude Code, Codex 등 다른 CLI 에이전트도 불러올 수 있습니다. 다만 Orkas는 컴퓨터가 켜져 있어야 하는 반면, Cowork의 클라우드 작업은 컴퓨터 없이도 계속 실행될 수 있습니다. [Claude Cowork 대안 →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
+| **Claude Cowork** | 일상 업무를 위한 Anthropic의 에이전트로, 현재는 Claude의 일부입니다. 유료 Claude 플랜으로 데스크톱, 웹, 모바일에서 사용할 수 있으며, 기본적으로 Anthropic의 클라우드에서 실행되고 Claude 모델을 사용합니다. | 시작 크레딧과 함께 무료로 시작할 수 있는 Claude Cowork의 오픈소스(MIT) 대안입니다. Orkas는 에이전트를 내 컴퓨터에서 실행하고 데이터를 기본적으로 로컬에 보관하며, 내장 Orkas 모델, 자신의 제공업체 키, 로컬 엔드포인트 중 하나를 사용합니다. 지휘 에이전트는 Claude Code, Codex 등 다른 CLI 에이전트도 불러올 수 있습니다. 다만 Orkas는 컴퓨터가 켜져 있어야 하는 반면, Cowork의 클라우드 작업은 컴퓨터 없이도 계속 실행될 수 있습니다. [Claude Cowork 대안 →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
 | **Manus** | 기본적으로 Manus의 클라우드에서 작업을 계획하고 실행하는 AI 에이전트입니다. Manus Studio 데스크톱 앱(macOS 및 Windows)은 사용자가 고른 폴더에서도 작업할 수 있지만, 작업 계획은 여전히 클라우드에서 이루어집니다. | Manus의 오픈소스(MIT) 대안입니다. Orkas는 에이전트를 내 컴퓨터에서 실행하고 데이터를 기본적으로 로컬에 보관하며, 내장 Orkas 모델, 자신의 제공업체 키, 로컬 엔드포인트 중 하나를 사용합니다. 프로젝트, 할 일, 자동화가 일을 계속 진행시킵니다. 다만 Orkas는 컴퓨터가 켜져 있어야 하는 반면, Manus의 클라우드 작업은 컴퓨터 없이도 계속 실행될 수 있습니다. [오픈소스 Manus 대안 →](https://orkas.ai/open-source-manus-alternative/?source=gh-orkas) |
 | **LangChain** | LLM 앱과 에이전트를 만들기 위한 개발자용 프레임워크/라이브러리로, 코드 중심이며 자신의 Python/JS 앱에 내장해 사용합니다. | Orkas는 오케스트레이션 코드를 작성하는 대신 채팅으로 지시하는 데스크톱 앱입니다. 데이터는 기본적으로 로컬에 머뭅니다. |
 | **CrewAI** | 역할 기반 자율 에이전트를 오케스트레이션하기 위한 Python 프레임워크로, 크루와 에이전트를 코드로 정의합니다. | Orkas는 멀티 에이전트 오케스트레이션을 데스크톱 앱에 담았으며, 프로젝트, 할 일, 자동화, 에이전트별 자기 개선 기능을 기본으로 갖추고 있습니다. |
@@ -236,7 +236,7 @@ SQL, sqlite-vec, sharp를 점검한 뒤에 성공으로 마칩니다.
 Orkas는 오픈소스(MIT) 로컬 우선 멀티 에이전트 데스크톱 앱입니다. 지휘 에이전트가 목표를 할 일로 바꾸고, 16개의 기본 제공 전문 에이전트에 더해 Claude Code, Codex, OpenCode, OpenClaw, Hermes-Agent까지 조율해 완성된 파일을 전달합니다. 단일 챗봇도, 코드 프레임워크도, 호스팅형 SaaS도 아닙니다.
 
 **API 키가 필요한가요?**
-아니요. 패키지 버전에는 내장 Orkas 모델용 500 크레딧이 포함되어 있습니다. 크레딧을 다 쓴 뒤에는 크레딧을 구매하거나, 유료 플랜을 선택하거나, 자신의 제공업체 키를 추가하면 됩니다. 제공업체 요금은 별도로 청구됩니다.
+아니요. 패키지 버전에는 내장 Orkas 모델용 시작 크레딧이 포함되어 있습니다. 크레딧을 다 쓴 뒤에는 크레딧을 구매하거나, 유료 플랜을 선택하거나, 자신의 제공업체 키를 추가하면 됩니다. 제공업체 요금은 별도로 청구됩니다.
 
 **Orkas는 로컬 LLM인가요?**
 아니요. Orkas는 내 컴퓨터에서 실행되며, 사용자가 선택한 모델(내장 Orkas 모델, 자신의 API 키, 로컬 모델 엔드포인트)을 호출합니다. 에이전트와 도구를 오케스트레이션할 뿐, 그 자체가 모델은 아닙니다.
@@ -272,7 +272,7 @@ Claude Code와 Codex는 코딩 에이전트입니다. Orkas는 둘 다 팀의 �
 macOS 12+(Apple Silicon 및 Intel)와 Windows 10+용 패키지 설치 프로그램이 있습니다. glibc 2.34+ Linux x64/arm64는 현재 소스에서 실행할 수 있으며, 아직 설치 프로그램은 없습니다. Linux의 로컬 음성 전사는 처음 실행할 때 준비되는 고정 버전 whisper.cpp 런타임으로 지원됩니다. Alpine을 비롯한 musl 기반 배포판은 지원하지 않습니다. 소스 부트스트랩에는 Node 22.12+가 필요하며, Python 3 및 C/C++ 빌드 도구 체인은 네이티브 npm 패키지에 호환되는 사전 빌드 바이너리가 없어 로컬에서 다시 빌드해야 할 때만 필요합니다.
 
 **Orkas는 무료 오픈소스인가요?**
-네. 앱은 MIT 라이선스이며 무료로 사용할 수 있습니다. 패키지 버전에는 내장 Orkas 모델용 500 크레딧이 포함되어 있으며, 월 $11.99부터 시작하는 유료 플랜은 매월 크레딧, 클라우드 동기화, 더 많은 공유 프로젝트, 앱 게시를 추가로 제공합니다. 자신의 키를 사용하면 모델 사용료는 제공업체가 청구하며, Orkas는 별도 마진을 붙이지 않습니다. [요금제 →](https://orkas.ai/pricing/?source=gh-orkas)
+네. 앱은 MIT 라이선스이며 무료로 사용할 수 있습니다. 패키지 버전에는 내장 Orkas 모델용 시작 크레딧이 포함되어 있으며, 월 $11.99부터 시작하는 유료 플랜은 매월 크레딧, 클라우드 동기화, 더 많은 공유 프로젝트, 앱 게시를 추가로 제공합니다. 자신의 키를 사용하면 모델 사용료는 제공업체가 청구하며, Orkas는 별도 마진을 붙이지 않습니다. [요금제 →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

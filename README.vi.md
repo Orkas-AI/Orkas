@@ -6,7 +6,7 @@ Orkas là ứng dụng desktop đa tác tử mã nguồn mở (MIT), ưu tiên c
 
 Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ không chỉ trả lời một câu lệnh. Một **dự án** lưu giữ mục tiêu, quy tắc, bộ nhớ và tệp, nên mỗi cuộc trò chuyện mới đều tiếp tục từ chỗ cuộc trò chuyện trước dừng lại. Danh sách **Cần làm** chia việc giữa con người và tác tử, **Tự động tiến hành** cho phép đội tự nhận việc cần làm tiếp theo, và **tự động hóa theo lịch** lặp lại công việc thường kỳ theo giờ, ngày, tuần hoặc tháng. Mọi dữ liệu của bạn đều nằm trên máy tính của bạn, và công việc hoàn tất sẽ được gửi lại để bạn xem xét — nhờ đó bạn có thể yên tâm giao cho Orkas những công việc thường xuyên của doanh nghiệp mình.
 
-**[⬇ Tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — miễn phí, kèm 500 tín dụng cho mô hình Orkas tích hợp sẵn, nên bạn không cần khóa API để bắt đầu. Muốn dùng khóa của riêng bạn? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, hoặc một endpoint cục bộ tương thích OpenAI.
+**[⬇ Tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — miễn phí, kèm tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn, nên bạn không cần khóa API để bắt đầu. Muốn dùng khóa của riêng bạn? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, hoặc một endpoint cục bộ tương thích OpenAI.
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
 
@@ -88,7 +88,7 @@ Một tác vụ là khởi đầu tốt. Orkas được xây dựng cho những 
 - **Dự án dùng chung** *(bản cài đặt)* — mời đồng đội hoặc trợ lý ảo (VA), và giao từng việc cần làm cho một người hoặc một tác tử.
 
 > [!NOTE]
-> Dự án dùng chung, đồng bộ đám mây và xuất bản ứng dụng web chỉ có trong bản cài đặt — bản mã nguồn mở chưa hỗ trợ các tính năng này. Để sử dụng, hãy **[tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (miễn phí, kèm 500 tín dụng để bắt đầu).
+> Dự án dùng chung, đồng bộ đám mây và xuất bản ứng dụng web chỉ có trong bản cài đặt — bản mã nguồn mở chưa hỗ trợ các tính năng này. Để sử dụng, hãy **[tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (miễn phí, kèm tín dụng khởi đầu để bắt đầu).
 
 Nhập bằng giọng nói cũng hoạt động trong bản chạy từ mã nguồn. Hãy cấu hình **Orkas API Key** trong **Cài đặt → Mô hình**, rồi nhấp vào biểu tượng micrô bên cạnh ô soạn tin. Cho phép truy cập micrô khi được hỏi. Âm thanh được gửi đến Orkas để nhận dạng và dùng tín dụng Orkas của chủ sở hữu khóa. Nhấp lần nữa để dừng, xem lại văn bản rồi tự gửi đi. Nếu bạn đã từ chối quyền truy cập, hãy bật micrô trong phần cài đặt hệ thống.
 
@@ -119,7 +119,7 @@ Orkas chạy các tác tử CLI bạn đã cài đặt dưới dạng phiên c�
 | | Bản cài đặt (khuyên dùng) | Chạy từ mã nguồn |
 | --- | --- | --- |
 | Nền tảng | macOS 12+ (Apple Silicon & Intel), Windows 10+ | macOS, Windows, Linux x64/arm64 với glibc 2.34+ |
-| Tài khoản | Đăng nhập — 500 tín dụng miễn phí | Không cần |
+| Tài khoản | Đăng nhập — tín dụng khởi đầu miễn phí | Không cần |
 | Mô hình | Mô hình Orkas tích hợp sẵn, hoặc khóa của riêng bạn | Khóa của riêng bạn hoặc endpoint cục bộ |
 | Có thêm | Cộng tác dự án, xuất bản ứng dụng, đồng bộ đám mây và nhiều tính năng khác | — |
 | Tải về | **[Tải Orkas](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** | [Bắt đầu nhanh](#bắt-đầu-nhanh) |
@@ -147,7 +147,7 @@ Liên kết tải xuống sẽ nhận diện hệ điều hành của bạn và 
 | --- | --- | --- |
 | **Claude Code** | Công cụ lập trình dạng tác tử của Anthropic — có trên terminal, IDE, desktop và web, xây dựng trên các mô hình Claude. | Không phải chọn một trong hai: Orkas chạy Claude Code như một trong các tác tử của mình. Xung quanh đó, Orkas bổ sung một đội ngũ không phụ thuộc vào mô hình nào cho những việc ngoài mã — nghiên cứu, nội dung, video và nhiều việc khác — cùng dự án, việc cần làm và tự động hóa giúp công việc luôn tiến triển. [Orkas vs Claude Code →](https://orkas.ai/compare/orkas-vs-claude-code/?source=gh-orkas) |
 | **Codex** | Tác tử lập trình của OpenAI — trên terminal, trình soạn thảo của bạn và đám mây. | Không phải chọn một trong hai: Orkas chạy Codex như một trong các tác tử của mình, bên cạnh Claude Code và OpenCode. Commander có thể giao phần viết mã cho Codex và phần review cho một tác tử khác, rồi đảm nhận nửa còn lại của một bản phát hành không liên quan đến mã — tài liệu, bài đăng ra mắt và video. [Orkas vs Codex →](https://orkas.ai/compare/orkas-vs-codex/?source=gh-orkas) |
-| **Claude Cowork** | Tác tử của Anthropic dành cho công việc hằng ngày, nay là một phần của Claude — có trên desktop, web và di động với gói Claude trả phí. Theo mặc định, công cụ này chạy trên đám mây của Anthropic và dùng các mô hình Claude. | Một lựa chọn thay thế mã nguồn mở (MIT) cho Claude Cowork, bắt đầu miễn phí với 500 tín dụng. Orkas chạy các tác tử trên máy tính của bạn và theo mặc định giữ dữ liệu của bạn ở máy cục bộ, với mô hình Orkas tích hợp sẵn, khóa nhà cung cấp của riêng bạn hoặc một endpoint cục bộ. Commander cũng có thể huy động Claude Code, Codex và các tác tử CLI khác. Đánh đổi: Orkas cần máy tính của bạn đang bật và không ở chế độ ngủ, trong khi các tác vụ trên đám mây của Cowork vẫn có thể tiếp tục chạy mà không cần đến máy của bạn. [Các lựa chọn thay thế Claude Cowork →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
+| **Claude Cowork** | Tác tử của Anthropic dành cho công việc hằng ngày, nay là một phần của Claude — có trên desktop, web và di động với gói Claude trả phí. Theo mặc định, công cụ này chạy trên đám mây của Anthropic và dùng các mô hình Claude. | Một lựa chọn thay thế mã nguồn mở (MIT) cho Claude Cowork, bắt đầu miễn phí với tín dụng khởi đầu. Orkas chạy các tác tử trên máy tính của bạn và theo mặc định giữ dữ liệu của bạn ở máy cục bộ, với mô hình Orkas tích hợp sẵn, khóa nhà cung cấp của riêng bạn hoặc một endpoint cục bộ. Commander cũng có thể huy động Claude Code, Codex và các tác tử CLI khác. Đánh đổi: Orkas cần máy tính của bạn đang bật và không ở chế độ ngủ, trong khi các tác vụ trên đám mây của Cowork vẫn có thể tiếp tục chạy mà không cần đến máy của bạn. [Các lựa chọn thay thế Claude Cowork →](https://orkas.ai/compare/claude-cowork-alternatives/?source=gh-orkas) |
 | **Manus** | Một tác tử AI mặc định lập kế hoạch và chạy tác vụ trên đám mây của Manus. Ứng dụng desktop Manus Studio (macOS và Windows) cũng có thể làm việc trong một thư mục bạn chọn, nhưng tác vụ vẫn được lập kế hoạch trên đám mây. | Một lựa chọn thay thế mã nguồn mở (MIT) cho Manus. Orkas chạy các tác tử trên máy tính của bạn và theo mặc định giữ dữ liệu của bạn ở máy cục bộ, với mô hình Orkas tích hợp sẵn, khóa nhà cung cấp của riêng bạn hoặc một endpoint cục bộ. Dự án, việc cần làm và tự động hóa giúp công việc luôn tiến triển. Đánh đổi: Orkas cần máy tính của bạn đang bật và không ở chế độ ngủ, trong khi các tác vụ trên đám mây của Manus vẫn có thể tiếp tục chạy mà không cần đến máy của bạn. [Lựa chọn thay thế Manus mã nguồn mở →](https://orkas.ai/open-source-manus-alternative/?source=gh-orkas) |
 | **LangChain** | Framework/thư viện dành cho nhà phát triển để xây dựng ứng dụng và tác tử LLM — lấy mã làm trọng tâm, nhúng vào ứng dụng Python/JS của chính bạn. | Orkas là ứng dụng desktop mà bạn điều khiển qua trò chuyện, không phải bằng cách viết mã điều phối. Dữ liệu mặc định được giữ cục bộ. |
 | **CrewAI** | Framework Python để điều phối các tác tử tự hành đóng vai — bạn định nghĩa các nhóm (crew) và tác tử bằng mã. | Orkas đưa khả năng điều phối đa tác tử vào một ứng dụng desktop, tích hợp sẵn dự án, việc cần làm, tự động hóa và khả năng tự cải thiện cho từng tác tử. |
@@ -236,7 +236,7 @@ Xem [bộ lập lịch phản tư](./src/main/features/reflection-orchestrator.t
 Orkas là ứng dụng desktop đa tác tử mã nguồn mở (MIT), ưu tiên cục bộ. Commander của Orkas biến mục tiêu của bạn thành các việc cần làm và điều phối 16 tác tử chuyên môn tích hợp sẵn — cùng với Claude Code, Codex, OpenCode, OpenClaw và Hermes-Agent — để bàn giao các tệp hoàn chỉnh. Không phải một chatbot đơn lẻ, không phải framework lập trình, cũng không phải một dịch vụ SaaS lưu trữ trên đám mây.
 
 **Tôi có cần khóa API không?**
-Không. Bản cài đặt đi kèm 500 tín dụng cho mô hình Orkas tích hợp sẵn. Sau đó, bạn có thể mua thêm tín dụng, chọn gói trả phí hoặc thêm khóa nhà cung cấp của riêng bạn; phí của nhà cung cấp được tính riêng.
+Không. Bản cài đặt đi kèm tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn. Sau đó, bạn có thể mua thêm tín dụng, chọn gói trả phí hoặc thêm khóa nhà cung cấp của riêng bạn; phí của nhà cung cấp được tính riêng.
 
 **Orkas có phải là một LLM chạy cục bộ không?**
 Không. Orkas chạy trên máy của bạn và gọi các mô hình bạn chọn — mô hình Orkas tích hợp sẵn, khóa API của riêng bạn hoặc một endpoint mô hình cục bộ. Orkas điều phối tác tử và công cụ; bản thân Orkas không phải là một mô hình.
@@ -272,7 +272,7 @@ Claude Code và Codex là các tác tử lập trình — Orkas chạy cả hai 
 macOS 12+ (Apple Silicon và Intel) và Windows 10+ có trình cài đặt đóng gói sẵn. Linux x64/arm64 với glibc 2.34+ hiện chạy từ mã nguồn, chưa có trình cài đặt. Tính năng chép lời giọng nói cục bộ được hỗ trợ trên Linux thông qua runtime whisper.cpp đã ghim phiên bản, được chuẩn bị trong lần khởi chạy đầu tiên. Alpine và các bản phân phối dựa trên musl khác không được hỗ trợ. Quá trình khởi tạo từ mã nguồn cần Node 22.12+; Python 3 và bộ công cụ build C/C++ chỉ cần khi một gói npm native không có bản dựng sẵn tương thích và phải build lại cục bộ.
 
 **Orkas có miễn phí và mã nguồn mở không?**
-Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn 500 tín dụng cho mô hình Orkas tích hợp sẵn; các gói trả phí từ $11.99/tháng bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
+Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn; các gói trả phí từ $11.99/tháng bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

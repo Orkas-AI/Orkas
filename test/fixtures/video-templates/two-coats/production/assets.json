@@ -1,0 +1,116 @@
+{
+  "assets": [
+    {
+      "id": "jacket",
+      "label": "Short jacket in motion",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/jacket.mp4"
+    },
+    {
+      "id": "reveal",
+      "label": "Long coat revealed",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/reveal.mp4"
+    },
+    {
+      "id": "swatch",
+      "label": "Cloth from the short jacket",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/swatch.jpg"
+    },
+    {
+      "id": "firstlook",
+      "label": "Short jacket walking reference",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/firstlook.mp4"
+    },
+    {
+      "id": "secondlook",
+      "label": "Long coat walking reference",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/secondlook.mp4"
+    },
+    {
+      "id": "cropped",
+      "label": "Jacket hem reference",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/cropped.jpg"
+    },
+    {
+      "id": "full",
+      "label": "Coat hem reference",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/full.jpg"
+    },
+    {
+      "id": "sound",
+      "kind": "audio",
+      "label": "Studio steps and a fabric sweep",
+      "path": "sound/room.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Cozy Puzzle In-Game 2 · MintoDog · CC0 1.0",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "voice-s04",
+      "kind": "audio",
+      "label": "Watch where each hem falls. · English",
+      "origin": "generated",
+      "path": "sound/voice-s04.flac"
+    },
+    {
+      "id": "frame-01",
+      "label": "Short jacket",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    },
+    {
+      "id": "frame-02",
+      "label": "Fabric wipe",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/02.jpg"
+    },
+    {
+      "id": "frame-03",
+      "label": "Long coat",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/03.jpg"
+    },
+    {
+      "id": "frame-04",
+      "label": "Side by side",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/04.jpg"
+    },
+    {
+      "id": "frame-05",
+      "label": "Compare the hems",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/05.jpg"
+    },
+    {
+      "kind": "image",
+      "id": "frame-s05",
+      "origin": "edited",
+      "label": "Compare the hems",
+      "path": "media/frame-s05.png"
+    }
+  ]
+}

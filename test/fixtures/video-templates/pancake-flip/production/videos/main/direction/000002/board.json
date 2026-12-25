@@ -1,0 +1,274 @@
+{
+  "subjects": [
+    {
+      "id": "obj1",
+      "kind": "product",
+      "look": "One round American pancake, 12 cm wide, in the centre of a matte black cast iron griddle. A wide thin stainless steel turner with a dark wooden handle slides in from the right. Ivory ceramic plate on honey oak.",
+      "asset": "frame-01"
+    }
+  ],
+  "language": "en",
+  "model": "generic",
+  "output": "video",
+  "scope": "sequence",
+  "production": {
+    "video": "off"
+  },
+  "title": "One Clean Flip",
+  "fps": 30,
+  "aspect": "9:16",
+  "look": "main",
+  "looks": [
+    {
+      "id": "main",
+      "name": "Butter and cast iron",
+      "light": "Warm window light rakes across air bubbles in the batter. The black griddle frames the cake.",
+      "palette": [
+        "#28231B",
+        "#FFDC8C",
+        "#FFF6DF",
+        "#A94318",
+        "#776644"
+      ]
+    }
+  ],
+  "creative": {
+    "goal": "Make the support under the pancake and the turn of the wrist easy to follow for a home cook.",
+    "audience": "English-speaking viewers interested in recipe technique.",
+    "concept": "One Clean Flip · Recipe technique.",
+    "story": "Preview the lift, flip and landing on the same black griddle. Pour a narrow stream of batter in the middle. Work the broad blade under the centre of the pancake. Turn the wrist once so the cooked side comes up. Play two seconds from the turn again at half speed with the label in view. Lower the last pancake onto the stack.",
+    "art": "Warm window light rakes across air bubbles in the batter. The black griddle frames the cake. One round American pancake, 12 cm wide, in the centre of a matte black cast iron griddle. A wide thin stainless steel turner with a dark wooden handle slides in from the right. Ivory ceramic plate on honey oak.",
+    "voice": "Three English instructions over the pour, the slide and the replay. Leave the flip itself to the sound of the pan.",
+    "music": "Light acoustic rhythm, a brief stop for the pan tap and a quiet landing.",
+    "materials": "1 generated video source. Picture, music, sound effects and English text are separate. Keep the English captions and recordings in sync.",
+    "edit": "Preview the flip, return to the batter and the spatula, then show the turn at normal speed and replay the same take at half speed. Finish on the stack.",
+    "notes": "A cooking demonstration with one generated take. The first shot previews the flip. The replay shows two seconds of the same take over four seconds, with the original motion cadence retained. If the flip changes, update the teaser and replay together."
+  },
+  "shots": [
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s01",
+      "frames": 60,
+      "purpose": "The flip",
+      "start": "The leading edge of a spatula meets the pancake.",
+      "action": "Preview the lift, flip and landing on the same black griddle.",
+      "end": "The pancake lands with the browned side up.",
+      "scene": "The leading edge of a spatula meets the pancake. Preview the lift, flip and landing on the same black griddle. The pancake lands with the browned side up.",
+      "camera": "Close oblique view over the griddle.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Let the initial beat stop.",
+      "line": "",
+      "screen": "One clean flip",
+      "need": "edit",
+      "accept": "Keep the lower edge of the cake visible.",
+      "retries": 0,
+      "carry": "none",
+      "still": "frame-01",
+      "source": "teaser"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s02",
+      "frames": 120,
+      "purpose": "Pour the batter",
+      "start": "The spoon hovers over a dark griddle.",
+      "action": "Pour a narrow stream of batter in the middle.",
+      "end": "A round pool settles on the pan.",
+      "scene": "The spoon hovers over a dark griddle. Pour a narrow stream of batter in the middle. A round pool settles on the pan.",
+      "camera": "High three-quarter food close-up.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Batter meets hot iron.",
+      "line": "Pour the batter into the center.",
+      "screen": "",
+      "need": "edit",
+      "accept": "One round pancake forms.",
+      "retries": 0,
+      "carry": "none",
+      "join": "reset",
+      "bridge": "Cut back to the start of the recipe.",
+      "cue_in": 10,
+      "cue_out": 103,
+      "still": "frame-02",
+      "source": "pour"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s03",
+      "frames": 120,
+      "purpose": "Slide the spatula",
+      "start": "The edges have set.",
+      "action": "Work the broad blade under the centre of the pancake.",
+      "end": "The turner is under the pancake.",
+      "scene": "The edges have set. Work the broad blade under the centre of the pancake. The turner is under the pancake.",
+      "camera": "Stay on the blade and its contact with the pan.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A soft metal scrape.",
+      "line": "Slide the spatula under the middle.",
+      "screen": "",
+      "need": "edit",
+      "accept": "The spatula goes underneath the cake.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Let the cooking interval pass in the cut.",
+      "cue_in": 10,
+      "cue_out": 103,
+      "still": "frame-03",
+      "source": "slide"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s04",
+      "frames": 90,
+      "purpose": "Real time",
+      "start": "The blade supports the pancake.",
+      "action": "Turn the wrist once so the cooked side comes up.",
+      "end": "The pancake lands flat.",
+      "scene": "The blade supports the pancake. Turn the wrist once so the cooked side comes up. The pancake lands flat.",
+      "camera": "Show the lift and landing together.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Leave the tap of the pancake audible.",
+      "line": "",
+      "screen": "Real time",
+      "need": "edit",
+      "accept": "One turn and one landing.",
+      "retries": 0,
+      "carry": "none",
+      "join": "action",
+      "bridge": "Keep the same blade in shot.",
+      "still": "frame-04",
+      "source": "turn"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s05",
+      "frames": 120,
+      "purpose": "Half-speed replay",
+      "start": "The blade slides in again.",
+      "action": "Play two seconds from the turn again at half speed with the label in view.",
+      "end": "The golden surface comes into view again.",
+      "scene": "The blade slides in again. Play two seconds from the turn again at half speed with the label in view. The golden surface comes into view again.",
+      "camera": "Repeat the unobstructed angle on the pan and blade.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Leave space for the line.",
+      "line": "Lift, turn, and let it land.",
+      "screen": "Half-speed replay",
+      "need": "edit",
+      "accept": "Keep the label clear of the turning pancake.",
+      "retries": 0,
+      "carry": "none",
+      "join": "reset",
+      "bridge": "Mark the start of the replay.",
+      "cue_in": 10,
+      "cue_out": 103,
+      "still": "frame-05",
+      "source": "replay"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s06",
+      "frames": 90,
+      "purpose": "Stack and serve",
+      "start": "Two pancakes are on a plate.",
+      "action": "Lower the last pancake onto the stack.",
+      "end": "The edges of the stack are in view.",
+      "scene": "Two pancakes are on a plate. Lower the last pancake onto the stack. The edges of the stack are in view.",
+      "camera": "Settle on the plate.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A light ceramic tap.",
+      "line": "",
+      "screen": "Serve warm",
+      "need": "edit",
+      "accept": "Keep the stack in frame.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Match the golden face to the top of the stack.",
+      "still": "frame-06",
+      "source": "stack"
+    }
+  ],
+  "mode": "smart",
+  "next": "produce",
+  "handoff": true,
+  "project": "db58fc8d-1511-48da-8cbc-31c0cfb121cb",
+  "sources": {
+    "teaser": {
+      "asset": "teaser",
+      "origin": "edited",
+      "sha256": "18c3962121b6733f71acc3b2314fe208d6fbbf899eaaa14bc3366de7a60d040d"
+    },
+    "pour": {
+      "asset": "pour",
+      "origin": "edited",
+      "sha256": "3ac80319acbff32da47e5ae243dedc13cbe435fe04e84d324b2f63ea45ceeb6d"
+    },
+    "slide": {
+      "asset": "slide",
+      "origin": "edited",
+      "sha256": "3adc5ca8da913f5a84a71a21e6dbc1937ca73f017d2c0ebf1ad4c673555fb063"
+    },
+    "turn": {
+      "asset": "turn",
+      "origin": "edited",
+      "sha256": "c1a0b7444c8d9c9b1b7373f90b71632c1ad1cb298ae9254f7474decda8ca82e3"
+    },
+    "replay": {
+      "asset": "replay",
+      "origin": "edited",
+      "sha256": "ca070a667d299acd8925d87a028f01cf4971f994ccdb59ca8b8a4e8780e0c0bc"
+    },
+    "stack": {
+      "asset": "stack",
+      "origin": "edited",
+      "sha256": "fbe053f4a3fc47b9a1dc9d49c3a5e5e095ecd749f9c5b4c7a603c8016cd6f19f"
+    }
+  },
+  "affected": [
+    "s01",
+    "s02",
+    "s03",
+    "s04",
+    "s05",
+    "s06"
+  ],
+  "check_locked": [],
+  "tasks": {
+    "s01": "visual",
+    "s02": "visual",
+    "s03": "visual",
+    "s04": "visual",
+    "s05": "visual",
+    "s06": "visual"
+  },
+  "samples": {},
+  "hashes": {
+    "frame-01": "b692d20be1d2478dfc9e2a4e6725a2ca93699d0cceafb1df511bef20e0367911",
+    "frame-02": "b26b9219fcf0ef28ea89c9fabad6c095eeb6e389185ee0054b608ad5febc2975",
+    "frame-03": "b64d7f3300aae2cb3964f2490791ad6294faf7b4c58562bb171fc03f4d366f02",
+    "frame-04": "f8c10b897ce9b22fbe8e76edb57edd481b31673ffb0189324d5d7126adb876c4",
+    "frame-05": "95777a5391ecfa91ded83ebe8c9bc2be05dde2ec2ec3cba3bb6ec0e7cf317b88",
+    "frame-06": "082551dd4572804bb8d631dc301ca07efb1ea518e84a97464cb3160d898ded09"
+  },
+  "number": 2,
+  "approvedAt": "2026-12-20T17:29:15.330Z",
+  "revision": "38bda23dac464bba69291d649a167621e7583e4d08b13e6dac3c76e6dc0cd82b"
+}

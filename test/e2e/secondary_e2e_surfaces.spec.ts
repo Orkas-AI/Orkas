@@ -154,7 +154,7 @@ test.describe('secondary user surfaces', () => {
     await expect(appPage.locator('#panel-agents')).toHaveClass(/\bactive\b/);
   });
 
-  test('opens the external-only coding-CLI dialog from the AI Team header', async ({ appPage }) => {
+  test('opens the external-only coding-CLI dialog with distinct guidance and editable fields', async ({ appPage }, testInfo) => {
     // The page the sidebar's coding-agent card used to open, now reached from
     // the AI Team header: the CLI panel alone, with no tab bar exposing the
     // in-process create form.
@@ -165,9 +165,35 @@ test.describe('secondary user surfaces', () => {
     await expect(appPage.locator('#agent-modal [data-agent-panel="external"]')).toHaveClass(/\bis-active\b/);
     await expect(appPage.locator('#agent-modal-title')).toHaveText('Connect an agent');
     await expect(appPage.locator('#agent-modal-tabs')).toBeHidden();
-    await expect(appPage.locator('#agent-modal-ext-cli-select')).toBeVisible();
+    const dialog = appPage.getByRole('dialog', { name: 'Connect an agent' });
+    const note = dialog.getByRole('note');
+    const picker = dialog.getByRole('combobox');
+    const name = dialog.getByRole('textbox', { name: 'Name', exact: true });
+    const summary = dialog.getByRole('textbox', { name: 'Summary', exact: true });
+    await expect(picker).toBeVisible();
+    await expect(dialog.locator('#agent-modal-ext-cli-select')).toHaveAttribute('aria-busy', 'false');
+    await expect(note).toHaveCSS('border-top-style', 'none');
+    await expect(name).toHaveCSS('border-top-style', 'solid');
+    await expect(summary).toHaveCSS('border-top-style', 'solid');
+    await dialog.screenshot({ path: testInfo.outputPath('connect-agent-en.png') });
 
-    await appPage.locator('#agent-modal .modal-actions .btn').first().click();
+    await appPage.setViewportSize({ width: 640, height: 520 });
+    await appPage.evaluate(() => (window as any).setLang('zh'));
+    const chineseDialog = appPage.getByRole('dialog', { name: '接入智能体' });
+    const chineseName = chineseDialog.getByRole('textbox', { name: '名称' });
+    const chineseSummary = chineseDialog.getByRole('textbox', { name: '简介' });
+    await chineseDialog.getByText('名称', { exact: true }).filter({ visible: true }).click();
+    await expect(chineseName).toBeFocused();
+    await chineseName.fill('Review-Agent');
+    await appPage.keyboard.press('Tab');
+    await expect(chineseSummary).toBeFocused();
+    await chineseSummary.fill('审查项目改动，指出需要修复的问题，并说明如何复现。');
+    await expect(chineseName).toHaveValue('Review-Agent');
+    await expect(chineseSummary).toHaveValue(/审查项目改动/);
+    const cancel = chineseDialog.getByRole('button', { name: '取消' });
+    await expect(cancel).toBeInViewport();
+    await chineseDialog.screenshot({ path: testInfo.outputPath('connect-agent-narrow-zh.png') });
+    await cancel.click();
     await expect(appPage.locator('#agent-modal')).not.toHaveClass(/\bopen\b/);
   });
 

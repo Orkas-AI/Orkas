@@ -33,7 +33,7 @@ const test = base.extend({
   },
 });
 
-async function expectPublicTicketTransport(app: OrkasTestApp): Promise<void> {
+async function expectPublicTicketTransport(app: OrkasTestApp, recordingLanguage?: string): Promise<void> {
   expect(app.voiceSessionRequests).toEqual([{ method: 'POST', path: '/v1/audio/transcription_sessions',
     authorized: true, body: '{}' }]);
   expect(await app.electronApp!.evaluate(() => (globalThis as any).__e2eVoiceSessionUrls))
@@ -43,7 +43,9 @@ async function expectPublicTicketTransport(app: OrkasTestApp): Promise<void> {
   const socket = new URL(urls[0]);
   expect(socket.origin + socket.pathname).toBe('wss://orkas.ai/api/voice/asr_ws');
   expect(socket.searchParams.get('ticket')).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  expect(Array.from(socket.searchParams.keys()).sort()).toEqual(['encoding', 'ticket']);
+  expect(Array.from(socket.searchParams.keys()).sort()).toEqual(['encoding', 'ticket', 'ui_lang']);
+  const language = recordingLanguage ?? await app.page!.evaluate(() => (window as any).getLang());
+  expect(socket.searchParams.get('ui_lang')).toBe(language);
   expect(await app.page!.locator('#account-login-overlay').count()).toBe(0);
 }
 
@@ -100,6 +102,24 @@ test.describe('voice input', () => {
     writeFileSync(info.outputPath('voice-session-requests.json'), JSON.stringify(voiceOrkas.voiceSessionRequests, null, 2));
   });
 
+  test('Russian dictation keeps recording after a sentence and preserves the unsent draft on stop', async ({ voiceOrkas }) => {
+    const page = voiceOrkas.page!;
+    await voiceOrkas.installVoiceCaptureStub();
+    await page.evaluate(async () => { await (window as any).setLang('ru'); });
+    const input = page.locator('#new-chat-input');
+    const mic = page.locator('#new-chat-mic-btn');
+    await input.fill('Draft');
+    await mic.click();
+    await expectComposerText(input, 'Draft Привет!');
+    await expect(mic).toHaveAttribute('data-voice-phase', 'recording');
+    expect(await page.evaluate(() => (window as any).__e2eVoiceTrackStops)).toBe(0);
+    await mic.click();
+    await expectComposerText(input, 'Draft Привет! Как дела?');
+    await expect(mic).toHaveAttribute('data-voice-phase', 'idle');
+    expect(await page.evaluate(() => (window as any).__e2eVoiceTrackStops)).toBe(1);
+    await expect(page.locator('#chat-history .chat-message.user')).toHaveCount(0);
+  });
+
   test('stopping during socket negotiation never starts a stale recording', async ({ voiceOrkas }, info) => {
     if (!voiceOrkas.page) throw new Error('Orkas renderer is unavailable');
     const page = voiceOrkas.page;
@@ -126,7 +146,7 @@ test.describe('voice input', () => {
     await expectComposerText(input, 'Keep this draft');
     await expect(page.locator('.ui-dialog-overlay:visible')).toHaveCount(0);
     expect(await page.evaluate(() => (window as any).__e2eVoiceTrackStops)).toBe(1);
-    await expectPublicTicketTransport(voiceOrkas);
+    await expectPublicTicketTransport(voiceOrkas, 'en');
   });
 
   test('requires a user API key without entering an account login flow', async ({ voiceOrkas }, info) => {
