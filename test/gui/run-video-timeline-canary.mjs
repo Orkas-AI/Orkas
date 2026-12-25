@@ -28,7 +28,15 @@ async function runCanary(gpu) {
     ORKAS_GUI_TEST_HARDWARE_ACCELERATION: gpu ? '1' : '',
     ORKAS_VIDEO_TIMELINE_DISABLE_WEBGL: gpu ? '' : '1',
   };
-  const child = spawn(require('electron'), [path.join(here, 'electron-main.mjs')], {
+  // Hosted Linux runners have a virtual display and no physical GPU. Use
+  // ANGLE's CPU driver only for these offline WebGL fixtures. Keep the
+  // disabled-WebGL pass, performance measurements and normal desktop defaults.
+  const args = [path.join(here, 'electron-main.mjs')];
+  if (gpu && !perf && process.platform === 'linux' && process.env.GITHUB_ACTIONS === 'true') {
+    args.unshift('--use-gl=angle', '--use-angle=swiftshader');
+    process.stdout.write('[video-timeline-canary] Linux CI WebGL driver: ANGLE SwiftShader\n');
+  }
+  const child = spawn(require('electron'), args, {
     cwd: pcDir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   let stderrBytes = 0;
