@@ -679,9 +679,9 @@ function programmaticToolDescription(
   const bounds = `${limits.maxToolCalls} calls/${limits.maxConcurrentToolCalls} concurrent/${formatLimitDuration(limits.maxWallMs)}/${formatLimitBytes(limits.maxToolResultBytes)} each/${formatLimitBytes(limits.maxAggregateToolResultBytes)} total`;
   const transfer = "Pass tool data without retyping.";
   if (eligibilityMarkers) {
-    return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host results (${bounds}). Call one Host operation directly. Use bash for local files, CLI, Python, Node, native scripts. Tags: [run_program] eligible; [run_program: conditional] needs per-call authorization; unmarked direct-only. tools.<name>(args). ${transfer} tool_load reveals schemas, not permission. No Node/I/O. Emit compact results.`;
+    return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host results (${bounds}). Call one Host operation directly. Use bash for local files, CLI, Python, Node, native scripts. Tags: [run_program] eligible; [run_program: conditional] needs per-call authorization; unmarked direct-only. tools.<name>(args). ${transfer} tool_load reveals schemas, not permission. No console/print. Emit compact results.`;
   }
-  return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host-tool results (${bounds}). Call one Host operation directly. Use bash for local files, shell/CLI, Python, Node, native dependencies/scripts. Eligible: tools.<exact_snake_case_name>(direct args); check {ok,content}. ${transfer} tool_load reveals schemas, not permission; child policy/concurrency apply. No Node/I/O. Emit a compact result.`;
+  return `Bounded QuickJS for in-memory logic or combine/branch/batch/reduce Host-tool results (${bounds}). Call one Host operation directly. Use bash for local files, shell/CLI, Python, Node, native dependencies/scripts. Eligible: tools.<exact_snake_case_name>(direct args); check {ok,content}. ${transfer} tool_load reveals schemas, not permission; child policy/concurrency apply. No console/print. Emit a compact result.`;
 }
 
 function formatLimitDuration(ms: number): string {

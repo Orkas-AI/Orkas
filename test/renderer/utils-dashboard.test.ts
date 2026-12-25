@@ -21,6 +21,7 @@
 // component / new enum value requires extending these fixtures and
 // keeping every prior fixture green.
 
+import sharp from '../helpers/fixture-sharp';
 import { describe, it, expect } from 'vitest';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const utils = require('../../src/renderer/modules/utils.js');
@@ -35,6 +36,15 @@ function fence(spec: unknown): string {
 }
 
 describe('renderDashboard — component coverage (set A)', () => {
+  it('keeps the axis and points finite at both ends of the numeric range', () => {
+    const data = [{ x: 'Low', y: -Number.MAX_VALUE }, { x: 'High', y: Number.MAX_VALUE }];
+    const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
+    expect(html).not.toMatch(/NaN|Infinity/);
+    expect(html.match(/<circle /g)).toHaveLength(2);
+    const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
+    expect(ticks).toEqual([-Number.MAX_VALUE, 0, Number.MAX_VALUE]);
+  });
+
   it('renders the root wrapper with theme data attrs', () => {
     const html = renderDashboard({ schema_version: 1, theme: { color: 'brand', style: 'card' }, root: null });
     expect(html).toMatch(/class="dashboard"/);
@@ -165,7 +175,7 @@ describe('renderDashboard — component coverage (set A)', () => {
   // Double-escaped line breaks (`\\n` in the JSON source → literal `\` `n`
   // after parse). Matching shapes become real breaks; look-alikes stay as is.
   it('Markdown: literal \\n\\n from double-escaped JSON becomes paragraph breaks', () => {
-    const text = '**小范围试点：**进展顺利。\\n\\n**大范围持有：**需要更多时间。';
+    const text = '**小范围试点：**甚至可能偏正面。\\n\\n**大范围持有：**估值也可能承压。';
     const html = renderDashboard({ root: { type: 'Markdown', props: { text } } });
     expect(html).not.toContain('\\n');
     expect((html.match(/<p>/g) || []).length).toBe(2);
@@ -269,10 +279,29 @@ describe('renderDashboard — component coverage (set A)', () => {
     for (const label of ['Negative', 'Zero', 'Positive']) expect(html).toContain(label);
   });
 
-  describe('dashboard series with missing values', () => {
+  describe('desktop dashboard series', () => {
+    const renderer = utils;
+    it.each([[100], [100, 0], [99999, 1], [1, 99999], [1e12, 1], [60, 40]].map(values => ({ values })))(
+      'paints the whole pie and keeps the original legend for $values', async ({ values }) => {
+        const data = values.map((value, i) => ({ label: 'Category ' + i, value }));
+        const html = renderer.renderMarkdown(fence({ root: { type: 'Chart', props: { kind: 'pie', data } } }));
+        const svg = html.match(/<svg\b[^>]*>[\s\S]*?<\/svg>/)[0];
+        const positive = data.filter(d => d.value > 0);
+        expect(html.match(/class="db-chart-slice"/g)).toHaveLength(positive.length);
+        for (const { label, value } of positive) {
+          expect(html).toContain(label + ' <span class="db-chart-val">' + value + '</span>');
+        }
+        // SVG paths can exist with zero painted area. Check the rendered 90%-diameter disk.
+        const alpha: Buffer = await sharp(Buffer.from(svg))
+          .resize(200, 200).ensureAlpha().extractChannel(3).raw().toBuffer();
+        const filled = alpha.filter(pixel => pixel >= 128).length;
+        expect(Math.abs(filled - Math.PI * 90 ** 2)).toBeLessThan(300);
+      },
+    );
+
     function chart(kind: string, values: unknown[]): string {
       const data = values.map((y, i) => ({ x: 'T' + i, y }));
-      return renderMarkdown(fence({ schema_version: 1, root: { type: 'Chart', props: { kind, data } } }));
+      return renderer.renderMarkdown(fence({ schema_version: 1, root: { type: 'Chart', props: { kind, data } } }));
     }
 
     it.each(['line', 'area', 'bar'])('distinguishes missing samples from zero in %s', kind => {
@@ -316,15 +345,6 @@ describe('renderDashboard — component coverage (set A)', () => {
     }
   });
 
-  it('keeps the axis and points finite at both ends of the numeric range', () => {
-    const data = [{ x: 'Low', y: -Number.MAX_VALUE }, { x: 'High', y: Number.MAX_VALUE }];
-    const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
-    expect(html).not.toMatch(/NaN|Infinity/);
-    expect(html.match(/<circle /g)).toHaveLength(2);
-    const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
-    expect(ticks).toEqual([-Number.MAX_VALUE, 0, Number.MAX_VALUE]);
-  });
-
   it('Chart pie: emits one slice per item and a legend', () => {
     const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'pie', data: [
       { label: 'A', value: 1 }, { label: 'B', value: 2 }, { label: 'C', value: 3 },
@@ -332,24 +352,6 @@ describe('renderDashboard — component coverage (set A)', () => {
     expect((html.match(/db-chart-slice/g) || []).length).toBe(3);
     expect(html).toContain('class="db-chart-legend"');
   });
-
-  it.each([[100], [100, 0], [99999, 1], [1, 99999], [1e12, 1], [60, 40]].map(values => ({ values })))(
-    'paints the whole pie and keeps the original legend for $values', async ({ values }) => {
-      const data = values.map((value, i) => ({ label: 'Category ' + i, value }));
-      const html = renderMarkdown(fence({ root: { type: 'Chart', props: { kind: 'pie', data } } }));
-      const svg = html.match(/<svg\b[^>]*>[\s\S]*?<\/svg>/)![0];
-      const positive = data.filter(d => d.value > 0);
-      expect(html.match(/class="db-chart-slice"/g)).toHaveLength(positive.length);
-      for (const { label, value } of positive) {
-        expect(html).toContain(label + ' <span class="db-chart-val">' + value + '</span>');
-      }
-      // SVG paths can exist with zero painted area. Check the rendered 90%-diameter disk.
-      const alpha: Buffer = await require('sharp')(Buffer.from(svg))
-        .resize(200, 200).ensureAlpha().extractChannel(3).raw().toBuffer();
-      const filled = alpha.filter(pixel => pixel >= 128).length;
-      expect(Math.abs(filled - Math.PI * 90 ** 2)).toBeLessThan(300);
-    },
-  );
 
   it('Chart pie: a single category paints a complete disk and retains its legend', () => {
     const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'pie', data: [
@@ -727,15 +729,15 @@ describe('renderMarkdown integration — set B (must not break existing surfaces
     expect(html).toContain('<td>B</td>');
   });
 
-  it('double-escaped \\n in a dashboard Markdown card renders as paragraphs', () => {
+  it('double-escaped \\n in a dashboard Markdown card renders as paragraphs (2026-12-13 case)', () => {
     // Source JSON carries `\\n` (escaped twice), exactly as the model wrote it.
     const md = String.raw`:::dashboard
-{"schema_version":1,"root":{"type":"Stack","props":{"gap":"md"},"children":[{"type":"Card","props":{"title":"项目状态","tone":"neutral"},"children":[{"type":"Markdown","props":{"text":"**小范围试点：**进展顺利。\\n\\n**扩大试点：**需要更多时间。"}}]}]}}
+{"schema_version":1,"root":{"type":"Stack","props":{"gap":"md"},"children":[{"type":"Card","props":{"title":"对股票的含义","tone":"neutral"},"children":[{"type":"Markdown","props":{"text":"**小范围试点：**甚至可能偏正面。\\n\\n**大范围由英伟达出资并持有设备：**估值也可能承压。"}}]}]}}
 :::`;
     const html = renderMarkdown(md);
     expect(html).not.toContain('dashboard-parse-error');
     expect(html).not.toContain('\\n');
-    expect(html).toContain('<strong>扩大试点：</strong>');
+    expect(html).toContain('<strong>大范围由英伟达出资并持有设备：</strong>');
   });
 
   it('unclosed :::dashboard at end of doc → not a dashboard, body kept', () => {

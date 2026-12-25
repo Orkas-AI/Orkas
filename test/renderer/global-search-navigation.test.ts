@@ -47,9 +47,13 @@ describe('resource search navigation', () => {
     const loadRendererFeature = vi.fn(async () => {});
     const focusAutoTaskById = vi.fn(async () => true);
     const focusTodo = vi.fn();
-    const setView = vi.fn();
+    let ready: (() => Promise<void>) | undefined;
+    const setView = vi.fn((view, _cid, opts) => {
+      if (view === 'auto') ready = opts?.onAutoReady;
+    });
     const context: any = {
       _SEARCH_KIND_META: { automation: {}, todo: {} }, _searchActiveIdx: 0,
+      currentUserId: 'owner',
       closeGlobalSearch: vi.fn(), setView, loadRendererFeature, focusTodo,
       window: { loadRendererFeature, focusAutoTaskById },
     };
@@ -57,13 +61,43 @@ describe('resource search navigation', () => {
     vm.runInContext(extractFunction(searchSource, '_gotoSearchResult'), context);
     await context._gotoSearchResult({ kind, id: 'target', project_id: 'owning-project' }, 'keyboard');
     if (kind === 'automation') {
-      expect(loadRendererFeature).toHaveBeenCalledWith('auto');
-      expect(setView).toHaveBeenCalledWith('auto');
+      // The Auto tab loads its own feature before calling onAutoReady. A
+      // separate list read on click used to race the tab's initial refresh.
+      expect(setView).toHaveBeenCalledWith('auto', null, expect.objectContaining({ onAutoReady: expect.any(Function) }));
+      expect(focusAutoTaskById).not.toHaveBeenCalled();
+      await ready!();
       expect(focusAutoTaskById).toHaveBeenCalledWith('target');
+      context.currentUserId = 'other';
+      await ready!();
+      expect(focusAutoTaskById).toHaveBeenCalledTimes(1);
     } else {
       expect(loadRendererFeature).toHaveBeenCalledWith('project');
       expect(focusTodo).toHaveBeenCalledWith('owning-project', 'target', { reportMissing: true });
     }
+  });
+
+  it('reveals a saved automation only when the requested tab is ready and still current', async () => {
+    const focusAutoTaskById = vi.fn(async () => true);
+    const context: any = {
+      currentUserId: 'owner', _composerNavigationEpoch: 1,
+      window: { focusAutoTaskById }, _appNavReportFailure: vi.fn(),
+      setView: vi.fn(() => { context._composerNavigationEpoch++; }),
+    };
+    vm.createContext(context);
+    vm.runInContext(extractFunction(conversationSource, '_bindSavedTaskChipNavigation'), context);
+    const button = { disabled: false, addEventListener: vi.fn() };
+    context._bindSavedTaskChipNavigation(button, { kind: 'automation', task_id: 'saved' });
+    await button.addEventListener.mock.calls[0][1]({ preventDefault() {}, stopPropagation() {} });
+    const [view, , options] = context.setView.mock.calls[0];
+    expect(view).toBe('auto');
+    expect(options.returnToConversation).toBe(true);
+    expect(focusAutoTaskById).not.toHaveBeenCalled();
+    await options.onAutoReady();
+    expect(focusAutoTaskById).toHaveBeenCalledWith('saved');
+    context._composerNavigationEpoch++;
+    await options.onAutoReady();
+    expect(focusAutoTaskById).toHaveBeenCalledTimes(1);
+    expect(context._appNavReportFailure).not.toHaveBeenCalled();
   });
 });
 
@@ -813,12 +847,19 @@ it.each(['input', 'close'])('cancels obsolete module work on %s and ignores late
 
 it('keeps useful module results after a failed branch and reports one partial terminal outcome', async () => {
   const { body, context, streams } = progressiveHarness();
-   
   const pending = context._runSearchNow('marker');
-  streams[0].emit({ results: [{ kind: 'connector', id: 'healthy', name: 'Healthy marker' }], pending_kinds: [], failed_kinds: ['chat'] });
+  streams[0].emit({
+    results: [
+      { kind: 'todo', id: 'healthy', name: 'Healthy to-do marker' },
+      { kind: 'connector', id: 'connector', name: 'Connector marker' },
+    ],
+    pending_kinds: [],
+    failed_kinds: ['todo'],
+  });
   streams[0].resolve(); await pending;
-  expect(body.innerHTML).toContain('Healthy marker'); expect(body.innerHTML).toContain('搜索失败');
-   
+  expect(body.innerHTML).toContain('Healthy to-do marker');
+  expect(body.innerHTML).toContain('Connector marker');
+  expect(body.innerHTML).toContain('搜索失败');
 });
 
 it('retains usable chat matches after summary failure and reports the failure once', async () => {

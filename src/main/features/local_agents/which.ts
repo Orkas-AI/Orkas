@@ -22,7 +22,7 @@ import * as path from 'node:path';
 const isWindows = process.platform === 'win32';
 
 /** Scan PATH and return every absolute path matching `name`, in search order. */
-export async function whichBins(name: string, opts: { extraDirs?: string[] } = {}): Promise<string[]> {
+export async function whichBins(name: string, opts: { extraDirs?: string[]; onlyDirs?: string[]; deadline?: number } = {}): Promise<string[]> {
   if (!name) return [];
 
   // Absolute or relative path with separator → caller already resolved.
@@ -31,28 +31,45 @@ export async function whichBins(name: string, opts: { extraDirs?: string[] } = {
   }
 
   const pathEnv = process.env.PATH ?? '';
-  const dirs = uniqueDirs([
+  const dirs = uniqueDirs(opts.onlyDirs ?? [
     ...pathEnv.split(path.delimiter).filter(Boolean),
     ...(opts.extraDirs ?? []),
   ]);
   if (dirs.length === 0) return [];
 
-  const exts = isWindows ? winExtCandidates() : [''];
   const matches: string[] = [];
-
-  for (const dir of dirs) {
-    for (const ext of exts) {
-      const candidate = path.join(dir, name + ext);
-      if (await isExecutableFile(candidate)) {
-        matches.push(candidate);
-        // A bare Windows command and its PATHEXT variants represent
-        // alternatives in the same directory. Preserve LookPath semantics
-        // within that directory and continue with the next directory.
-        break;
+  const exts = isWindows ? winExtCandidates() : [''];
+  let expired = false;
+  async function scan() {
+    for (const dir of dirs) {
+      for (const ext of exts) {
+        if (expired) return;
+        const candidate = path.join(dir, name + ext);
+        if (await isExecutableFile(candidate)) {
+          // Preserve PATHEXT precedence within a directory.
+          matches.push(candidate);
+          break;
+        }
       }
     }
   }
-  return matches;
+  if (opts.deadline === undefined) {
+    await scan();
+    return matches;
+  }
+  // A slow mount must not hide matches from earlier directories. A pending
+  // stat cannot be cancelled, so stop scheduling work and return a snapshot.
+  const remaining = opts.deadline - performance.now();
+  if (remaining <= 0) return [];
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([scan(), new Promise<void>(resolve => {
+      timer = setTimeout(() => { expired = true; resolve(); }, remaining);
+    })]);
+    return matches.slice();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Scan PATH and return the first absolute path matching `name`, or null. */
@@ -60,7 +77,7 @@ export async function whichBin(name: string, opts: { extraDirs?: string[] } = {}
   return (await whichBins(name, opts))[0] ?? null;
 }
 
-function uniqueDirs(dirs: string[]): string[] {
+export function uniqueDirs(dirs: string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const dir of dirs) {

@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "content_tree_sha256": "e362c94576a4400d21c1366261ab9cd660f632919301ad0936b12a9b454d8d0e",
+  "content_tree_sha256": "708fe14173916beb71200a723b52e9ba5219574f544fb411cb8846fb171116d6",
   "files": [
     {
       "path": "apps/builtin-content-workbench/__orkas-meta.json",
       "bytes": 225,
-      "sha256": "0b8e780f36d08b6ad5289a7c435038a31d49dd4b2ff03b4ca024f2260e75cedd"
+      "sha256": "db946dd824a2421bc54d3cf00f0bbb0a91510775aea79eca8c09ec288a22ae8f"
     },
     {
       "path": "apps/builtin-content-workbench/app.js",
-      "bytes": 70785,
-      "sha256": "46b037c04c8f96e51dea0440f7454aa2e57987e0b13a2dd2dd3ac4c4026ae3ff"
+      "bytes": 70829,
+      "sha256": "3f7b581a2d58176364f3b4933730d9401979f37bbea7aef2590a557567825b44"
     },
     {
       "path": "apps/builtin-content-workbench/controls.css",
@@ -29,8 +29,8 @@
     },
     {
       "path": "apps/builtin-content-workbench/icons.js",
-      "bytes": 22398,
-      "sha256": "946ae5ec061d533d4d71eca3ffb4a4264fa74f00a1266f7c1a86c669eca2cc23"
+      "bytes": 22847,
+      "sha256": "2edc1d4d50a1ece418e5319146a56ccd5d12d3086a69cb91d3564626c2920743"
     },
     {
       "path": "apps/builtin-content-workbench/index.html",
@@ -44,8 +44,8 @@
     },
     {
       "path": "apps/builtin-content-workbench/model.js",
-      "bytes": 18563,
-      "sha256": "95410fd6e028f9ce5ad3934fdf1d83d963ce2aad7c794c6f5190e6f1160148fe"
+      "bytes": 19143,
+      "sha256": "7952d3ecaacd2d844458952257a27d60cba2e150f2788c2bea7531bc52c94879"
     },
     {
       "path": "apps/builtin-content-workbench/orkas-app.json",
@@ -60,7 +60,7 @@
     {
       "path": "apps/builtin-product-listing/__orkas-meta.json",
       "bytes": 261,
-      "sha256": "9ef54c692e68df0110aff30caa13194749931954fa671babce5a872379a0d4f0"
+      "sha256": "a4b405aef2c2b42167591472b00bd72f02fc8e6649385b4a23d2ecb5a7a61441"
     },
     {
       "path": "apps/builtin-product-listing/app.js",
@@ -120,7 +120,7 @@
     {
       "path": "marketplace/agents/1040b336306f/agent.json",
       "bytes": 5327,
-      "sha256": "3ce364286e6b3fd1f3c8108ed0c298a85d250496fb87a29d6b3014a2e6079ef3"
+      "sha256": "50f883d0709a7401c5e306b5685396352c8e85d1f77f62c466576c812a61f8bc"
     },
     {
       "path": "marketplace/agents/1040b336306f/README.md",
@@ -144,8 +144,8 @@
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/scripts/market.py",
-      "bytes": 13604,
-      "sha256": "969ddd7a625cd78004c68aa602e8a5f58d39bed3ed18ec00478f5f14804e38f2"
+      "bytes": 15885,
+      "sha256": "abc14ad7d7775086551111ec17cae573e5d9549d11e43398daf024dd8318c373"
     },
     {
       "path": "marketplace/agents/1040b336306f/skills/market-data/scripts/stock.py",
@@ -194,8 +194,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/agent.json",
-      "bytes": 3686,
-      "sha256": "b943f24236a3a4ca039e1acddc698e7de0bb6ffba1d8dde04af8d62f4d1a086f"
+      "bytes": 3685,
+      "sha256": "bf952229d8a6e81971c7b81484777da3442abf054916410d1dc88247075f46c6"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/audio-processing.md",
@@ -204,13 +204,13 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/local-audio.md",
-      "bytes": 3003,
-      "sha256": "7f533b795b827cd19ac80804af4cc45ff941409bd5cac8665096c994adc5c343"
+      "bytes": 5044,
+      "sha256": "cb9b51bd849fd6a3152b8d4c2518becf669e950aa3d8a327b0291fd754a8756b"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/media-delivery.md",
-      "bytes": 6627,
-      "sha256": "7d8d4514fa31f8784f84f102af91697ed3ffe2db266f3b2bd2263788dda85dc7"
+      "bytes": 6685,
+      "sha256": "4b2ac4138d4194b11cb75be64325bd2559183572a617c578ebffecce78c7d8f0"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/narration.md",
@@ -219,8 +219,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/project-format.md",
-      "bytes": 5553,
-      "sha256": "f0fccc0de2af767e641ff13716dbc0658878a32f81fabe07e1e6f371fc15da1b"
+      "bytes": 5896,
+      "sha256": "8735e469d13aa4325ac1af473bf3a6d06f313c260f96b3002862b801fe5696b0"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/references/timeline-mixing.md",
@@ -234,13 +234,18 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/audio.js",
-      "bytes": 37944,
-      "sha256": "0d3aee0bb44acc47d2a5b8b43380b842ec08c64cc64238e9cb20191893671c8c"
+      "bytes": 41213,
+      "sha256": "1de12320b211455b6905b9b8d4f5c1257430b85c5136cc9a9091b0abf8989359"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/composition.js",
       "bytes": 9867,
       "sha256": "d36292a7d1b5f3112a6a1b96f1d0e2ca02b478e58990b1d210dc5382def73367"
+    },
+    {
+      "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/loop-seam.js",
+      "bytes": 5784,
+      "sha256": "14d4d33f1f3670c8703f520f570d5bc66193d3972f5f6776ae52c2fa0aee28fd"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/processing.js",
@@ -249,8 +254,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/transfer.js",
-      "bytes": 11048,
-      "sha256": "4dc8c8643e914eea85bf58a7e147dc823bdafede0aa9645f6d999ca14427f5bd"
+      "bytes": 12502,
+      "sha256": "3ecc8b9f0c4390bf992673aa830c8e749bde6f278275fbcc9b6ab6cf161e52ff"
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/word-edits.js",
@@ -259,8 +264,8 @@
     },
     {
       "path": "marketplace/agents/5f890bd72ac4/skills/voice-project/SKILL.md",
-      "bytes": 3461,
-      "sha256": "fb3c332331e5ed5ff04f390c2ef8b585e0e465ee1c45c76cbd80539f0ebbd211"
+      "bytes": 3741,
+      "sha256": "43b4d1836f84e5afa098587140b3b51be2b2bc9cabbcf708f0187c4a63bf940e"
     },
     {
       "path": "marketplace/agents/78900d8758bc/_meta.json",
@@ -274,8 +279,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/agent.json",
-      "bytes": 5544,
-      "sha256": "cdd0cd03964ce95f420fca24706165f56c0fa9d44de0b8ccdf1e00a21c28e005"
+      "bytes": 5850,
+      "sha256": "ca17df9a63b8e104c0c78b0553b9f3516abe72d4813cdfa5feac721ebb5bf41d"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/audio_rhythm.ts",
@@ -309,23 +314,23 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/video_decide.ts",
-      "bytes": 39342,
-      "sha256": "ec147a08a292c2e3c3f87422048230a73329adf72aee297e532385a9ed8023b6"
+      "bytes": 39529,
+      "sha256": "e340bfcddb4a1c90f27b5ffb462ecd79d1cdaa5db2cb82a81eee12a851b17223"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/_shared/scripts/src/video_edit.ts",
-      "bytes": 151306,
-      "sha256": "cae2f569d9019bb630535cda0f26a3bfd57bbe8a048cbbe446a631f128571c69"
+      "bytes": 156116,
+      "sha256": "322c8efc229e5636b6252d6f8832469bd638cc8a67ecbceb9147dc5e0f3ed2fe"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/design-system-importer/SKILL.md",
-      "bytes": 4274,
-      "sha256": "1accdf72415c8c33bdd9ba7555232493e5985797f30e49437d39531d69745a24"
+      "bytes": 4257,
+      "sha256": "d72cde9be7fca1b16a5d379f006c813cc8c1bcded815e4aff066fff3819a6142"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/frontend-design/references/design-presets.md",
-      "bytes": 8558,
-      "sha256": "db0c7a6b2d95b75bf3004f171de35b026f6ff6eebd945cc0539f13dd10f9b805"
+      "bytes": 8798,
+      "sha256": "ee876d1a7af5fb5d2c4701de6ef2847b390e4095217f48920550bb857f2c2edf"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/frontend-design/references/design-presets/biennale-yellow.md",
@@ -409,8 +414,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/frontend-design/SKILL.md",
-      "bytes": 1647,
-      "sha256": "905dc7fbb2b02a81e2874cde052c4e73b920fa09aeb98f6f8a8a2803ef0857e4"
+      "bytes": 1652,
+      "sha256": "6174430316545d7446f885b30c15629356d9a44d5c1b93a6a94841b05f36fad9"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-decide/references/clips.md",
@@ -419,18 +424,18 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-decide/SKILL.md",
-      "bytes": 8575,
-      "sha256": "9addb16a2cb33e29b8f58c3453aad4fb4ce5eb268c48856d28ef260ec91a7ad2"
+      "bytes": 9281,
+      "sha256": "f0d87439c5aa0e3936d66c9470ab23eb84ed5570921705d5c76adc9b8ff8d775"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/references/transcript-and-screen-grounded-editing.md",
-      "bytes": 6748,
-      "sha256": "96b6146c8e53003217f0b10d31c086b741cb8a96ec51c6c8c1a8e9a490ee1df0"
+      "bytes": 7318,
+      "sha256": "997ef6b7f29aa309a06456959831617fa59460e28b63c5a2331d561e1a36afb1"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/analyze_media.js",
-      "bytes": 8715,
-      "sha256": "2fc9c8986617c6cd67fa8a36d1b92d9e130e0b867e0c713badf5b1bdb2546d2f"
+      "bytes": 10225,
+      "sha256": "bed8ea9422cf4ec432b11f8b96862b2abb7ddc63693a3f12b9a51d97491db3e5"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/cut_selection.js",
@@ -439,28 +444,28 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/edit_video.js",
-      "bytes": 24615,
-      "sha256": "3f075628fc3b0018f99810b759a30341a3910d9be50ef0887d5ff0e050f448ca"
+      "bytes": 27051,
+      "sha256": "4082ef041ae23874338c1c1d3a322b6ac957a6e6896d75dc18a481c0d377be95"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/lib/video_analyze_core.cjs",
-      "bytes": 57653,
-      "sha256": "ae29aa75b3041852d288f37aaf9de887c49a4a14f45266b08acf529658a5de5e"
+      "bytes": 57671,
+      "sha256": "f0c2e594a3bad644b0b25a259b1d94aeff9bb7a72d6b9c7c91b882a4afe5605c"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/lib/video_edit_core.cjs",
-      "bytes": 109373,
-      "sha256": "9e9fbcc944b947ea413a5923b58f71a5b6aaffdaa200d2213eb690d1e786db5f"
+      "bytes": 112653,
+      "sha256": "8635fd3655afc4b43fb164db0bcfd443a97ee75f5762964a4017935b3bfa9381"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/stage-edit/SKILL.md",
-      "bytes": 9288,
-      "sha256": "90ac17363426436281ffae70e4146dfe08a0665c930a633f0eb04f8bd675b939"
+      "bytes": 10805,
+      "sha256": "48cd2fc6a7dbe5843a7fd9926bc44e04dbd732d037159948237a626cae5d87c3"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/commentary.md",
-      "bytes": 5503,
-      "sha256": "16761ea12b10fef769a2fbdfceabaaa39701a3625d06e04b9ba984f28daf4bce"
+      "bytes": 7042,
+      "sha256": "094e609488bfaf7bd0ebc6e07e207632c0b4d45e444fa2b25788c6635d5b3a98"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/ecommerce.md",
@@ -469,8 +474,8 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/explainer.md",
-      "bytes": 6812,
-      "sha256": "e7a3233e5cf6e4ef683a1bafec20d40819e39229dc0336923eb971aabf3951af"
+      "bytes": 9062,
+      "sha256": "452898ce5f936710122869686721096193c2db08530fe09f4560a9db3aa485f1"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/marketing.md",
@@ -479,33 +484,63 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/music-cut.md",
-      "bytes": 2761,
-      "sha256": "fbd523538f7108f2ff8411d27fa8d06d2ef570b1765b04d2be7af289d1fec8d3"
+      "bytes": 3259,
+      "sha256": "b91a71d4efd05ab718441c0447a091fae65dd5e24b583f21f3b6ab517d735e58"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/presenter.md",
-      "bytes": 3896,
-      "sha256": "8d2cef86aff4d489397b4de86c8345b0989bcb6caf1afedb6821a21fde8ab3a8"
+      "bytes": 3999,
+      "sha256": "2dec1dd58016f8925e848f63b3831f85ce3be25ff8b90be100fc0faf12495213"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/product-source.md",
-      "bytes": 4044,
-      "sha256": "b1a8d0219b458ee591444be97723f38d69c649ccf57ac180c5c6159f53657bdb"
+      "bytes": 4815,
+      "sha256": "230b228a9cd0d3457815b755c10acfcbd5b0f7e64e85d6651737ac5714d0a2c5"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/reference-recreation.md",
-      "bytes": 4874,
-      "sha256": "9129520597824b3df0926757d98b3903cfdb778a51b198c583ec7a99d6016327"
+      "bytes": 6388,
+      "sha256": "1b8ece964f963d9376c20093d86e582601cfee94e55321ba10fdf80d1880e5d6"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/references/short-film.md",
-      "bytes": 6615,
-      "sha256": "8dd2e343f389809105ba2f3195ce7a38f4376c60f1b6eaff1251250d504f54c5"
+      "bytes": 6717,
+      "sha256": "3e5a5346fbee2c478a671b378c1800b8b3ec35d8f85345250deb6df636f3b2e7"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-craft/SKILL.md",
-      "bytes": 13072,
-      "sha256": "887edb7a91dfb1c610c10a51c54fac8dfcab38fe94beb723e1e90d507e4c1936"
+      "bytes": 13892,
+      "sha256": "98830a7f998dc7114bcd5b0dae518bf42c063faeef4f5b3c23dea7c541793bfc"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/build_studio_library.py",
+      "bytes": 2894,
+      "sha256": "d329cb4f3fb6a1013f35b016faa8ef62bb7607a3d0db72c38de620e63e0b99c8"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/kit/kit.json",
+      "bytes": 396,
+      "sha256": "1fbfa12c9363d3d4f3c499376bc53a81583ab95c1a11189a05611aa729070151"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/kit/native_assets.py",
+      "bytes": 9183,
+      "sha256": "ae1ca0593109857b02f959d2247493902e947a577027672419a7a478c4e27ed1"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/kit/orkas_kit.py",
+      "bytes": 53593,
+      "sha256": "228cd13a4196ed9b8c976f3610f951f4de7cc4185e5d9a46dbba3a5941818c20"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/kit/studio.blend",
+      "bytes": 65303,
+      "sha256": "55a1d4f46c2f0e1e756df500b524513d08099d03d40cfdd840894e17ce0b3710"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/blender/scene3d.py",
+      "bytes": 8842,
+      "sha256": "6903127b7cd48f8669f8125a84567899b0a0315b4f59d9c90e4d8b57f0b5e255"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/gsap.min.js",
@@ -518,24 +553,189 @@
       "sha256": "13461d980cd8dafe7e4d9d18fae557fc1dd1e68e5d2bda3e164d9df94dc0c1fb"
     },
     {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/environments/RoomEnvironment.js",
+      "bytes": 4899,
+      "sha256": "c20f0b4677f6128a138d7152b85cbef9091f4f45cdfa05adca04d40c1697c7ae"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/geometries/RoundedBoxGeometry.js",
+      "bytes": 6476,
+      "sha256": "c1b7c9bd2cddff2e3f3a0723f618a3d364a47450e3d25771d21faed88410bec8"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/libs/meshopt_decoder.module.js",
+      "bytes": 24848,
+      "sha256": "784315b6959c85459eab77f51776158cc381d7e7d77b919ff7c4935f088a7c5c"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/loaders/GLTFLoader.js",
+      "bytes": 114883,
+      "sha256": "a2d45c28c56774cc789b99154e914c34db3197f9ea2b89fee27600cc2509b14f"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/loaders/HDRLoader.js",
+      "bytes": 12456,
+      "sha256": "d7053cfc4019f520335ae07e0fe82b4ef5a66b6766e8b253d066616184995e89"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/loaders/SVGLoader.js",
+      "bytes": 72759,
+      "sha256": "92694da0a1b44fd93ffdc0f4a6c80d28cc9e3a53d5cfc0206793a8dcabc7c4c4"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/objects/Sky.js",
+      "bytes": 7251,
+      "sha256": "65262e7f69d866c0f09fea82801374e3aa96759c5ca51f9b725e7f6d1d3e7d98"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/BokehPass.js",
+      "bytes": 5531,
+      "sha256": "5b9b0bc5cee6e24b2417da95f40eb2d178943c2ffbacbc4c2993a89d0597bfb3"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/EffectComposer.js",
+      "bytes": 8477,
+      "sha256": "4b8c855f28eed2570bed898adc0ab89c585a8a281ecb6d905c09d00697f9f50a"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/FXAAPass.js",
+      "bytes": 738,
+      "sha256": "aa4e87a28f57e5508405730ee6bc09775b33acd3e87b3b24ef0d722b71e9d33a"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/MaskPass.js",
+      "bytes": 4694,
+      "sha256": "7cd08eee9d5d6f5578beaddbdcbe9c384f6873810af27f22ab7db3ceeb127aa3"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/OutputPass.js",
+      "bytes": 4029,
+      "sha256": "f5b81c96e76b6b28b4b3ba8c41c4aeb982b1e03f3d82883242d951b2ab082fa2"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/Pass.js",
+      "bytes": 4218,
+      "sha256": "444b409c235ead986893c472e720da1b779a56985c7d10b279c7944b52bd61c5"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/RenderPass.js",
+      "bytes": 4112,
+      "sha256": "fd91229aacc5830e3984b0f2bdefcf566163ea028f4c1f1ab233fa6665a133ac"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/ShaderPass.js",
+      "bytes": 3228,
+      "sha256": "e2500a5913b26bbf5148ceaae644c6edcff06a18b01494ee37bf856353d2ab9d"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/SMAAPass.js",
+      "bytes": 50379,
+      "sha256": "1a96804b8cb33ba76a67f9a8e77f2d5e2bf47b1a5c9a8476901aa75e24acb85c"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/postprocessing/UnrealBloomPass.js",
+      "bytes": 14579,
+      "sha256": "9751d74e06537e298f089e1502c1c4d78e88e39a73e99028b06c9ffdae37511a"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/BokehShader.js",
+      "bytes": 5934,
+      "sha256": "bd8525158e3574a803f2e2ce5d5e263349a80ee41bf789e71446b9caa256aa9a"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/CopyShader.js",
+      "bytes": 729,
+      "sha256": "a33057d5ac91c43304c186ac0e8816e62bb2ed471d3a00ff3018dfd5c0389718"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/FXAAShader.js",
+      "bytes": 6815,
+      "sha256": "b8303d179f9d5d40a052483e8cfb49c29afb6e60396080e472a6950b51700dac"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/LuminosityHighPassShader.js",
+      "bytes": 1291,
+      "sha256": "5044f780b6e6cf863947f64c36fe1587132f7fbe395ada863cd1e5f0388dcf1e"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/OutputShader.js",
+      "bytes": 1876,
+      "sha256": "353479f77a8d7e2629d49ccac9fc2f5dbfdda5442e0adf867b00377a2fcb0cb2"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/shaders/SMAAShader.js",
+      "bytes": 15002,
+      "sha256": "48ce320a6bf5c33806c4fa13ade7e3ab199f7856838d36b05ae82204db8a1c15"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/utils/BufferGeometryUtils.js",
+      "bytes": 35539,
+      "sha256": "fda7e946b8e0b5ab39b779206589e7a1079a22eb24efb89d7223e03fdfb1f751"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/addons/utils/SkeletonUtils.js",
+      "bytes": 11062,
+      "sha256": "0761b1e003917b215d25dd81439d854b36034b5a57ce84c2cfe3b02428d7b253"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/LICENSE",
+      "bytes": 1081,
+      "sha256": "bfe119ea4fd413f5f7ca3fcd63adb0c4a073ed39daa2fe7d3e6b769e21272601"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/orkas-vendor.json",
+      "bytes": 3425,
+      "sha256": "50a07b6b27db6d0a1b82feebdd153f589145cf2280077863e4aaab97b6e6c72e"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/three.core.min.js",
+      "bytes": 380264,
+      "sha256": "295a28f4a9786dd24a2a357a4ce90921eb041127e53a508335b9a0556c1e0875"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/assets/vendor/three/three.module.min.js",
+      "bytes": 355035,
+      "sha256": "979c1ae4b0579c9901eacf797602c0b46df129d87102c6443d14be4a1f790b70"
+    },
+    {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/ads.md",
       "bytes": 933,
       "sha256": "d67151ad115e031bed9cd31e54467a0615112b30988ac03a24cbf1c3ef8b71e7"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/audio.md",
-      "bytes": 5066,
-      "sha256": "673252e52a466bc4bd71d4333f0ec578b08a656821497de1f581cf10533cd4b5"
+      "bytes": 6056,
+      "sha256": "d932d61f1da4d8079e381738503e4380e8a1d61696322f57b0e260d6c82242ef"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/blender.md",
+      "bytes": 16182,
+      "sha256": "5314410fc00c477e3702c08ef5e8b0b41d86e63700900d47dbe3a2726e2d62c9"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/direction.md",
+      "bytes": 29350,
+      "sha256": "884a1d2a58297c85d7f823f4dfe902c66de45b348aff48c6da84de60efce6b61"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/generation.md",
-      "bytes": 3039,
-      "sha256": "71b2044d22d9234bac5453a08924fcd62f87ae3db29accd13ad5248f3929ef9d"
+      "bytes": 3682,
+      "sha256": "7921c88f18fe777f5d11334309bd3855749189a48c1c2e69f62539ea224197d4"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/image-preparation.md",
       "bytes": 3556,
       "sha256": "0170f85325e1c84287fce917371deb840d0fb893f8728b90bc4fe7d5d3eb1f56"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/interface.md",
+      "bytes": 7372,
+      "sha256": "2a148610a48346de9d91ccb40ed61077e11df420fb352ec79647e48c3b2aa89e"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/motion-design.md",
+      "bytes": 2096,
+      "sha256": "dcbbbf9bd8b601b6f1abba749414217569b98bf43ab6ba9f0d1055e79f872e9f"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/product-fidelity.md",
@@ -548,9 +748,24 @@
       "sha256": "f723085fcc1540471d2e6c4f41225aa160169d945927e005ebf3dbb38fbcbb04"
     },
     {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/sculta.md",
+      "bytes": 2449,
+      "sha256": "e7617d526d4e7f54b9d4db1ba2ff8b3502de283678a73848f9962e7287dbad4b"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/three.md",
+      "bytes": 9253,
+      "sha256": "0ef4bef60fe3587747b1ddf0ea65651b9556946b6e70618a57b8901a989aa5eb"
+    },
+    {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/references/timeline.md",
-      "bytes": 11599,
-      "sha256": "2106e03c705d39e61a8c27394769c4800879da03276ac755977f9f45b0f1495a"
+      "bytes": 14496,
+      "sha256": "de694994779efdf7bd93dca6b45640d108615295e6ccb8c754e2d47c944d53b5"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/direction.js",
+      "bytes": 27150,
+      "sha256": "f14b2e2a0947cf144b9473f32227902301cbd8516421b8f1ba8a1ce6da84547c"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/image_asset.js",
@@ -558,9 +773,94 @@
       "sha256": "66ebda7ce0cb4285b8ac5e97c8cf9e6dbf0dfe48ad7585c4b3b214369f14cd4f"
     },
     {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-archive.cjs",
+      "bytes": 6844,
+      "sha256": "da1cf98928054cbe4587f04bac8478adecf3cc2aa47d4a07f5a380bd91364783"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-board.cjs",
+      "bytes": 23883,
+      "sha256": "23ffda929695389642419b91657dae54aa96b5282be67cd367cb6f491f8c0eeb"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-continuity.cjs",
+      "bytes": 10105,
+      "sha256": "eb65672e135f34c3a7c662a7ef2b6fe4465021176351be68d49fc46cbda5081b"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-export.cjs",
+      "bytes": 5325,
+      "sha256": "8b1282dfb06df88b6bc4e934ec53f07e7cad4ecf32b003b63ca74f5d68fb280d"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-handoff.cjs",
+      "bytes": 17164,
+      "sha256": "bedbda3c550b7f19cc087907c6831e61439f08fb8c8e665a98dc1fca5ee44124"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-match.cjs",
+      "bytes": 6505,
+      "sha256": "5daf7767f6b0369581bd87652f6624439bb1ade7edddb34909ae6d3d5f515760"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-page.cjs",
+      "bytes": 74677,
+      "sha256": "dc540dd710a5cae7992ac4e67d88be495530440569636522220b286756bcd0c9"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-plan.cjs",
+      "bytes": 5033,
+      "sha256": "e7c73aeb321b63f31d292e56d1e56e19af8c73168118319fc6e43a0895c94d64"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-player.cjs",
+      "bytes": 21266,
+      "sha256": "6418b353f836e4b54d379d3056e7bfe47b796da94920cc1df103c80024a1ba04"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-render.cjs",
+      "bytes": 17718,
+      "sha256": "3a3073abf88d1b8f0bb0506e8eba17503a83b6514f6647f4821302f0b952fb68"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-scene.cjs",
+      "bytes": 10285,
+      "sha256": "7c28e462e7aaa741bc32cf530c7126f04c9f8bae35c019261ba263b4ab364403"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-style.cjs",
+      "bytes": 15007,
+      "sha256": "a685157e9fdf208f4b1aa525f765352756c29aac752920a9c84149cf22a2522a"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-sync.cjs",
+      "bytes": 8685,
+      "sha256": "b388a9233f763ead72727a172ca21734a44c50e4d5c88490f0ed6ec33427605c"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-timeline.cjs",
+      "bytes": 5123,
+      "sha256": "956a2b6ac1c9a6bfd9be603093acab25dd6250cfb93a9f4f25d0572268e3b5ef"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/direction-view.cjs",
+      "bytes": 4891,
+      "sha256": "5f731e0a6f9a052ea46c250b2072df78c1a3417761dade8270a712bd19b55bee"
+    },
+    {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/narration-timing.cjs",
       "bytes": 5509,
       "sha256": "531176bf95f51f4c0c19522863a75d367e945797dfb5e441e73049de1e9fd392"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/lib/sculta-engine.cjs",
+      "bytes": 6544,
+      "sha256": "b50fdd5b34c3f8f73a6ee3387af8d7dad7a229f4cfebbddf84107d1ad6041c05"
+    },
+    {
+      "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/sculta.js",
+      "bytes": 4864,
+      "sha256": "b5045c4d14504fbc37080cbdebd767cf555766f041823bcb213e6e0154e860a7"
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/scripts/storyboard_timing.js",
@@ -569,28 +869,28 @@
     },
     {
       "path": "marketplace/agents/79df9cc89f5f/skills/video-studio/SKILL.md",
-      "bytes": 17229,
-      "sha256": "882ccde999eb04055f6a0692ee99cefa793ac2f8eb0a083110a26860b8456104"
+      "bytes": 27378,
+      "sha256": "0f4771803f3f53127326ced6fbe96d1c5af69e015bf3c14b7557cb757991262d"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/agent.json",
       "bytes": 3831,
-      "sha256": "7a29e458c2bb09041cf6fb1448f76e4b2a1315f78255416e5eabb8f7ea6fbd9c"
+      "sha256": "774a6524cd5cfd8cd71eaa769e41ee9c2bf6b8b1b0db0f3768d31d7d67562fd4"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-craft/SKILL.md",
-      "bytes": 17590,
-      "sha256": "fbc32a7f05315cec7189d68b547d390759e6b29e261dc8f30787db9004a77386"
+      "bytes": 17898,
+      "sha256": "4d3cada8a148bb54f2696870b875cfa0ed6bf7fdd814cd32958befed7944c0c7"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-planner/SKILL.md",
-      "bytes": 19762,
-      "sha256": "1d68fffa0ca1d5ae3039a96010c3675bb6c9b12eea222fcd4567f5de8dafd043"
+      "bytes": 19835,
+      "sha256": "767b234e2599c7b361020a3592c5b5efb26e98e278c01d9c3c989d7730d3e701"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-review/SKILL.md",
-      "bytes": 14832,
-      "sha256": "35a224e192dc4afbd45d559b51cf65a58fa5c3669b5824ae21369ef5986c906a"
+      "bytes": 15104,
+      "sha256": "b3c5c01702a8b35c02d822a32c9997882e296d7d0cee26234a1ab6352e1878c6"
     },
     {
       "path": "marketplace/agents/7e91cb9ec9e9/skills/ppt-router/SKILL.md",
@@ -599,8 +899,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/agent.json",
-      "bytes": 5218,
-      "sha256": "5a3f7b93f959781ee9f769ebaa0ed212b552f5ce8699f879ae69a4bf6a62ab4b"
+      "bytes": 5219,
+      "sha256": "a40a7cf4a65ae003661106fc4ff8b910355ae63779655097df36cf3ef8fab00a"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-canvas/SKILL.md",
@@ -609,8 +909,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/references/layered-documents.md",
-      "bytes": 8746,
-      "sha256": "5f5a898efe17bec9835768961f0b44a3869fa230adbbaf31d2778afa3e2d0ed4"
+      "bytes": 8629,
+      "sha256": "efae4dffa95a527bbc080855260086b659a9fa543fe519b2f456250240547eba"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/references/multi-image-sets.md",
@@ -624,8 +924,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/references/photo-processing.md",
-      "bytes": 10422,
-      "sha256": "00513504b6d73a6ed304f1e915e43117b9c78b24f833e928b0c51cc7a12f994b"
+      "bytes": 14178,
+      "sha256": "0f0dfd93d7ac4616ba456f893f232f347237f9b330b57855b14cad88a8dea33f"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/references/structured-visuals.md",
@@ -634,8 +934,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/scripts/image_asset.js",
-      "bytes": 31435,
-      "sha256": "6fa6eac9a14aec4b097f7a5adf6b412debb23f98676b3ad5d36ef008fc564196"
+      "bytes": 65552,
+      "sha256": "ee7a79de42b50330bbf5f2ac2a0ebacaa0fbff921d042d8e9b54717e08f72581"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/scripts/layered_document.js",
@@ -654,8 +954,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-compose/SKILL.md",
-      "bytes": 16308,
-      "sha256": "51a6eaad370d05d510e6cf90d3866a04f0a0fb15506e94a53e3b6f88656a55ca"
+      "bytes": 16963,
+      "sha256": "4f3dede8e69b24131d245d00de3e69f4599f647ca723ee1bb2dea1d6d6c4cfb2"
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-craft/references/ecommerce.md",
@@ -679,8 +979,8 @@
     },
     {
       "path": "marketplace/agents/814b61b027f0/skills/image-router/SKILL.md",
-      "bytes": 12859,
-      "sha256": "811b5207e8a4db3228ba42a209523782351c156f2ee169f56d2a150f2455ac16"
+      "bytes": 13679,
+      "sha256": "b08e0922610918517c506af9fe25a12b52400f69627e2bc60c645f8c4581dee1"
     },
     {
       "path": "marketplace/agents/a19101ba698a/_meta.json",
@@ -690,7 +990,7 @@
     {
       "path": "marketplace/agents/a19101ba698a/agent.json",
       "bytes": 4003,
-      "sha256": "67dc94f05d779c5637c3a86416281afaab97b8764a39fe5aef1797c25615e556"
+      "sha256": "240dda8e58860b964b2cec5c6b8e60c8d42f3b878d6b431c84f370bd2bc80606"
     },
     {
       "path": "marketplace/agents/a316881746f9/_meta.json",
@@ -715,7 +1015,7 @@
     {
       "path": "marketplace/agents/bcfcb4921dce/agent.json",
       "bytes": 5856,
-      "sha256": "0765387fa221dcdf362a1939b545b72f1734d395cc2cbe3ff9b129fb60055434"
+      "sha256": "8069f40925a63ee6718c724563ad10b9848ce126588449c05baeeb1924ee41ed"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-artifact-workspace/SKILL.md",
@@ -749,8 +1049,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-executor/SKILL.md",
-      "bytes": 29690,
-      "sha256": "f85d664143a74edad7aff5730c01e91240e0f3ad13e267c43fcb8ed15547ba95"
+      "bytes": 33645,
+      "sha256": "30f97e63949cf16fe075e12f2b8d7e1bc144132b0da028ebec7ba7f407631d13"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-review/SKILL.md",
@@ -800,7 +1100,7 @@
     {
       "path": "marketplace/agents/e064dca9e1bd/agent.json",
       "bytes": 6058,
-      "sha256": "ee46c20169a600f3b18dea918bfeb7de9aad2227f82f29f7e0a692d8f0ff58bb"
+      "sha256": "48de117c30bf315fbecde25a07fbaee2610f54d1c719caee47acaec63f782e6e"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/README.md",
@@ -819,8 +1119,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-score/scripts/geo_score.py",
-      "bytes": 11454,
-      "sha256": "b5a5c60c5a17bf4dc93e5e6834831f4dcf9cbf94a3529ea03f0d3531a91b363c"
+      "bytes": 11854,
+      "sha256": "a26bdc2831c56f10f3c002d3b22693359f2033c6921c6ca715099e0fdaa02fd2"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-score/SKILL.md",
@@ -839,18 +1139,18 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-content/scripts/content.py",
-      "bytes": 8619,
-      "sha256": "4185bcd1e94796892352f9db40e93afb03131c63cda1ad0eede67897077f8966"
+      "bytes": 9309,
+      "sha256": "633ecb6258a4e81c0ab998e9a59532edeaf81efb71ff62ecb837db05a69d0d6b"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-content/SKILL.md",
-      "bytes": 2609,
-      "sha256": "f6bed567968423e5667c6278a81b5ce44e8336c642bc13f6a042edd96a0871f4"
+      "bytes": 2747,
+      "sha256": "3e5a94cfd9dd850bdff8edbe44809b6c30861d633801d8415f4df4becae28b6d"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/crawl.py",
-      "bytes": 38880,
-      "sha256": "14e0e6ea30a7e1caeabd36ba146c90084f8227a31c0f058319176697b2c14951"
+      "bytes": 49242,
+      "sha256": "9880fe62e61c9dc7182b7f3396dd845e3d8ee49373867e4352da67d44a927f6b"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/url_safety.py",
@@ -859,8 +1159,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/SKILL.md",
-      "bytes": 8087,
-      "sha256": "b5fd55894a7254ab1e4cecfcd870facddfb196c78b3aa08051efc1a75df9bdd8"
+      "bytes": 8133,
+      "sha256": "5d4b6fb7bf9ba118bc7f483fdbfb087385f1ceab4da6db8c98fd3e316eb4538b"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-cwv/scripts/cwv.py",
@@ -894,8 +1194,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/scripts/opportunity.py",
-      "bytes": 18281,
-      "sha256": "5c1ab1edd141b03bf01f0bea611077e59b8c026e38b630d1a85a25e8fc27895f"
+      "bytes": 18484,
+      "sha256": "d0442add588b40b5f6ed3f5192cae8b5af19c83fe6c307707bcd34acd7939525"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/SKILL.md",
@@ -904,33 +1204,38 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/scripts/diagnose.py",
-      "bytes": 12058,
-      "sha256": "6d9c7fa105c3bc81c293b22869dc204f66b9313e58813875fa393577e7fb6178"
+      "bytes": 48054,
+      "sha256": "d21413e6351975b3c4ae91292bf403ba6750b3359701adea44b464f9d5e49625"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/scripts/report.py",
-      "bytes": 34264,
-      "sha256": "c3c8f39a68b28399d80435a3f8c065c94e50f78fef1c4ac9fd23d0b6d57fd525"
+      "bytes": 35355,
+      "sha256": "2b5ae03979b89b8ac94140f2b2640eb62884b37accef18072b208ad547b71d42"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/SKILL.md",
-      "bytes": 9395,
-      "sha256": "370783025be947285274c741144c8c04746694706183b8bb5afd2121b60068e4"
+      "bytes": 10474,
+      "sha256": "6b113aab3f81bdc5d2ef915f03c171b61f18040a4f32126b0c2c760483a4fbb1"
+    },
+    {
+      "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/assets/schemaorg-types.json",
+      "bytes": 19300,
+      "sha256": "704338dae85c9249f0b06d0bfbe81c64e12727850b8ebc674849086409493128"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/scripts/schema.py",
-      "bytes": 9207,
-      "sha256": "324b0cd5458e164edc6a946206e91e1f67fb476ddc21aaf98e6bad43e3e3879f"
+      "bytes": 14699,
+      "sha256": "898625167c9e96d92c65a7b7ffd49c6327e3e69dbc8a3d964be30331955f7bd2"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/SKILL.md",
-      "bytes": 2716,
-      "sha256": "87bd34e250462db362944c3c991f2ea0b9ca7450249dd54622fa84ab84467f1a"
+      "bytes": 2838,
+      "sha256": "1627b7e2b92cdd3301bf15a37cf18a1469b58cb442f3abcb2697fec62f775fbe"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/scripts/audit.py",
-      "bytes": 26477,
-      "sha256": "b7bec91ca2571c8063f2d0743edcf81ffc70f6385a57f878439624a5004e3f4a"
+      "bytes": 29332,
+      "sha256": "46c4d7139d4ed271e718b1dff898806ee15274d8cade87c05d73543a91b00ff4"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/SKILL.md",
@@ -944,18 +1249,18 @@
     },
     {
       "path": "marketplace/skills/081c15ffbab4/_meta.json",
-      "bytes": 174,
-      "sha256": "b8a11037005f323640a2dbb9c0f2254632eedbd8a79d140b1cb4f7cbd65e35ad"
+      "bytes": 178,
+      "sha256": "f763c4dc80c70f97f0c95f314c21d74a79fdce5dac2ede6f0751acda566d3929"
     },
     {
       "path": "marketplace/skills/081c15ffbab4/SKILL.md",
-      "bytes": 12107,
-      "sha256": "7b967c8dbe9dfab60e2f1154d375d60781973b21727f4df9addaa3b1f9f72b7d"
+      "bytes": 12168,
+      "sha256": "0bf1800303212ac647fba9719cce85676192a06023fac9c62d140097b726508c"
     },
     {
       "path": "marketplace/skills/08837be6032e/_meta.json",
-      "bytes": 995,
-      "sha256": "aeab5907cc49853d221ae0221a8c7859500708530fef9fe9880980c169b5f11f"
+      "bytes": 996,
+      "sha256": "8e2b690b5025364ceaa2949a9e80cec9f0e14c63b746c5027955ad48238926f7"
     },
     {
       "path": "marketplace/skills/08837be6032e/references/calculations.md",
@@ -1024,8 +1329,8 @@
     },
     {
       "path": "marketplace/skills/08837be6032e/SKILL.md",
-      "bytes": 7445,
-      "sha256": "ee0bb5876d793be855cc381aea62680e41061c9ece09e92d67e45bafa9d472dc"
+      "bytes": 7766,
+      "sha256": "96fa7076f76c4af1d8dcd0a110842921413ff26eea5eb0759cdb387ec8a5976c"
     },
     {
       "path": "marketplace/skills/272355bc883d/_meta.json",
@@ -1064,8 +1369,8 @@
     },
     {
       "path": "marketplace/skills/36bd44ae956c/_meta.json",
-      "bytes": 174,
-      "sha256": "48186feff04278274156128a828d8ebb1a71a349c91f7768e99f2646b66bb878"
+      "bytes": 178,
+      "sha256": "d6c60c29ab8135b806afc3ef537a5fc7d8919cd1601cdf2f1df9304af296542e"
     },
     {
       "path": "marketplace/skills/36bd44ae956c/SKILL.md",
@@ -1260,7 +1565,7 @@
     {
       "path": "marketplace/skills/9dfbd4e00c0d/_meta.json",
       "bytes": 1017,
-      "sha256": "586bbc8e0325d1c3f11f0fe048a023f07a98830fc8203264d5579b96010c3230"
+      "sha256": "aa45427d6416ee50077292d4005a78c54d7d878ae7a65b50cc09d896948606ea"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/audit-and-delivery.md",
@@ -1269,8 +1574,8 @@
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/content-formats.md",
-      "bytes": 13229,
-      "sha256": "ebd0a2c01a927e6c7f78896aa6b74e9a957a34981422d7214a484d8dd85b8a20"
+      "bytes": 14021,
+      "sha256": "dceb9f00f89f330796c7ba6ef771c77cfb74c7800f5dfffcf47629eae60afdee"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/content-programs.md",
@@ -1284,8 +1589,8 @@
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/illustrations.md",
-      "bytes": 3911,
-      "sha256": "4448de2d58902725d83456963229960ef1f1cca1992bc40c5727ab669f62dcc7"
+      "bytes": 3982,
+      "sha256": "ba73883ee65e681355365817b9cafcf87eaba465d77b59956565c4acde15f6ee"
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/references/research-and-evidence.md",
@@ -1304,8 +1609,8 @@
     },
     {
       "path": "marketplace/skills/9dfbd4e00c0d/SKILL.md",
-      "bytes": 15144,
-      "sha256": "52362d81b85259530248d226b65a70ee2976a694487612735295305116ca08ee"
+      "bytes": 15025,
+      "sha256": "032dfc48db299577f8513921d8a69b57997f5b0142a723f947553320c07172c3"
     },
     {
       "path": "marketplace/skills/b1f384166705/_meta.json",
@@ -1375,7 +1680,7 @@
     {
       "path": "marketplace/skills/c72c656eca12/_meta.json",
       "bytes": 178,
-      "sha256": "36e59940898fa5ff3d960a9fa5e7f13505750164073c2b6f79f8bddd76f5034a"
+      "sha256": "7453e858e3cc1e87ca07bcdad50f595f89e53c6842eecd7fef9fd0daae83691b"
     },
     {
       "path": "marketplace/skills/c72c656eca12/SKILL.md",
@@ -1554,8 +1859,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/_meta.json",
-      "bytes": 142,
-      "sha256": "36fea63a29fffb9e2ac1da8c3fa194f1ea5dcc23c4305c3715a630e8365186a8"
+      "bytes": 146,
+      "sha256": "1bf0923e9bf4192985a8dd53d107b2492dadd92625c1d867f444e1ad6aeea2a3"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/citation-style.md",
@@ -1564,8 +1869,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/compact-landscape.md",
-      "bytes": 11904,
-      "sha256": "12d4490e7b52ef13761115bd2a3e8ca023b8a1ad6411b49b512d5eed2bc0b427"
+      "bytes": 11294,
+      "sha256": "659746acc9bc1f1ad218f53355d5900960a4371d293a1cbe2cb79ca416d94edf"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/evidence-standards.md",
@@ -1574,8 +1879,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/operations-and-report.md",
-      "bytes": 11961,
-      "sha256": "2d1158035fe0c67ca9c5a9e59c78c48c05e0d1f846ea6f0d43e5ff084df5591b"
+      "bytes": 11911,
+      "sha256": "c3f9496f88bf0c02f09a52eac732c24a136a3366322665da57223f09d4a69edc"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/report-structure.md",
@@ -1589,8 +1894,8 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/resume-and-ledgers.md",
-      "bytes": 6936,
-      "sha256": "03b685bda69a8f26c51f36e4185aa2c4f41343d6d8b7c40e91044cb5799f475d"
+      "bytes": 5291,
+      "sha256": "72b8f0559c2c5eb358c0b10e7f6446d89c73063d84a1796fd3e51c03d0ae4e6e"
     },
     {
       "path": "marketplace/skills/ee99fbb42964/references/scholarly-evidence.md",
@@ -1624,13 +1929,13 @@
     },
     {
       "path": "marketplace/skills/ee99fbb42964/SKILL.md",
-      "bytes": 10610,
-      "sha256": "5b563d2c67b36dfd92ccc08a70042b134189a35cc23a794e065be52aa755bcb3"
+      "bytes": 10525,
+      "sha256": "3e1472cf32413d23cd8e6c165b9c1649074c200981cf0bf6afe444060f1dde8c"
     },
     {
       "path": "marketplace/skills/f283632103ba/_meta.json",
       "bytes": 178,
-      "sha256": "58edc079cc2eda3611a1449299463292862d5dee0b0aa0fe7ce99c8fc19260f8"
+      "sha256": "37d2e3142a311afddbcf28a74bd6914b3fad91127404daad909de3a0a8ec8b49"
     },
     {
       "path": "marketplace/skills/f283632103ba/SKILL.md",
@@ -1640,7 +1945,7 @@
     {
       "path": "marketplace/skills/f347f715469c/_meta.json",
       "bytes": 177,
-      "sha256": "98b7fe367e83d3efb78fc48f9daadd1a62051e792026b8f570e91cb7ad9bed84"
+      "sha256": "102aeabd67b27ae1d83e2d7c7b0a48b61d34563d70bc066da733987b58c4e38b"
     },
     {
       "path": "marketplace/skills/f347f715469c/references/wps-reference.md",
@@ -1960,52 +2265,52 @@
     {
       "path": "system/skills/_system.json",
       "bytes": 338,
-      "sha256": "a5c0ed0799e471227afa112e79ec6fd5a8ab2d647d2fd0bf151ad317f2c26c17"
+      "sha256": "cf3fa93b5b631ba26d24ca64154b857110ed66c16ee5cd1bf05663791ff18736"
     },
     {
       "path": "system/skills/agent-creator/references/cli-and-prose.md",
-      "bytes": 1850,
-      "sha256": "2682012568ee3144844820cb4cbd0ef9bb58ec89f96bd33f619a91eab7042e2a"
+      "bytes": 2037,
+      "sha256": "98991b0026a24ffa1ac867c8f783d11741490d7004d963575d9ec062bec50335"
     },
     {
       "path": "system/skills/agent-creator/references/llm-agent-fields.md",
-      "bytes": 9959,
-      "sha256": "048d9dc231afe20764a38f78f4f492a59647818639a3279b2d5221e4070c547c"
+      "bytes": 9594,
+      "sha256": "3190525c9338cb90b64aff1880bcbc1b4bce5fdcd7579683df19f22b705bf6aa"
     },
     {
       "path": "system/skills/agent-creator/references/source-and-editing.md",
-      "bytes": 3291,
-      "sha256": "ebeac82549a40efdbaec53df941690742b43f287cd9ac8647c387c1b9fcbd7b3"
+      "bytes": 3227,
+      "sha256": "e3d026b054f6b3594e8f015eefe0d4a1b4dfee2cbf9b63bde5f879e903fbe724"
     },
     {
       "path": "system/skills/agent-creator/SKILL.md",
-      "bytes": 7178,
-      "sha256": "ca60d787b7fa5a4b1a6e56a2c40b96c898ce0319ceb0a1aa99e627984dbe46b4"
+      "bytes": 7147,
+      "sha256": "7ea24d6a0e73bbaf8e88772bd7dd7efbe8f1f1eadbf582271f2eb618d85aabcb"
     },
     {
       "path": "system/skills/orkas-guide/references/agents-skills-and-connectors.md",
-      "bytes": 16959,
-      "sha256": "ebd5a243c71d00182551f8bb81b6d49a375d1a941b35c5fc5423360f4e977283"
+      "bytes": 17890,
+      "sha256": "67d7cd11b9304d31b408cfb061967bb46b136c57b0e9c732c307f1f6e610422e"
     },
     {
       "path": "system/skills/orkas-guide/references/common-recovery.md",
-      "bytes": 4624,
-      "sha256": "f422b221397d9cc16d0a77e1f8e024fb7e74aa6864e95228f265a38a3f7fdbc0"
+      "bytes": 5076,
+      "sha256": "0c61c2c7e9183acb237af6c6f6e207094a7cafbd54d377f1d6e2bd4269b80701"
     },
     {
       "path": "system/skills/orkas-guide/references/editions.md",
-      "bytes": 2328,
-      "sha256": "e55e636abf4797791304c011ed14665aa3d47d11e0c79ea546ad6bd0b4a83080"
+      "bytes": 2375,
+      "sha256": "b8fe5961986975fc6caf753d5d7bbaa0dafe863b974aba92eb1596503661747b"
     },
     {
       "path": "system/skills/orkas-guide/references/file-inputs.md",
-      "bytes": 9830,
-      "sha256": "9fdcf697ed15dab92f7003e2d4127e6eee24e9f58a6b23e0bf8572c6985cce6e"
+      "bytes": 10388,
+      "sha256": "d9c67f12c60b5913fc2eb3ab799e7db7c90d147d2a815c377ce75dcf18f3db84"
     },
     {
       "path": "system/skills/orkas-guide/references/getting-started.md",
-      "bytes": 8911,
-      "sha256": "72638f93385bc3f87e4cccf3cf260ac8156633ff0f3dea1ae1182128e2a4b79e"
+      "bytes": 8905,
+      "sha256": "f29b651959ee74c0ed2a78667df40a37c960dc0269e546f3bbe3842e2d21cbdc"
     },
     {
       "path": "system/skills/orkas-guide/references/library-search-and-apps.md",
@@ -2014,18 +2319,18 @@
     },
     {
       "path": "system/skills/orkas-guide/references/projects-and-automation.md",
-      "bytes": 17487,
-      "sha256": "3cce0c6ff89716bd77d5cb65ba3c782485057e7607184e39a5250920718dd34b"
+      "bytes": 17617,
+      "sha256": "4a053da4933ec117fc2cf3efcd801712b992b463e433fa61279a040d3c8fe960"
     },
     {
       "path": "system/skills/orkas-guide/references/settings-data-and-safety.md",
-      "bytes": 20608,
-      "sha256": "a146605559e66e32c728c86308738abf49d9a0eee23cdd9bd85c0926a830f61c"
+      "bytes": 20948,
+      "sha256": "b06fc7022157b8d81d8cdffc785f5327b22c861ea64797625d9d633a6f28274a"
     },
     {
       "path": "system/skills/orkas-guide/references/tasks-and-conversations.md",
-      "bytes": 14648,
-      "sha256": "e0064352dca0eb2f8178f6f3170601fbef72002c1e66167394748ff1993ab449"
+      "bytes": 15118,
+      "sha256": "4235203aee9ef50d41cbbf59a49b7af824575ca3731cae77282461e2c1ad4ccf"
     },
     {
       "path": "system/skills/orkas-guide/SKILL.md",
@@ -2054,8 +2359,8 @@
     },
     {
       "path": "system/skills/skill-creator/references/metadata.md",
-      "bytes": 4521,
-      "sha256": "09da4b36e410a9d15c0702451983cd1233a8dea31cb7010dacabcd78bb78102c"
+      "bytes": 4519,
+      "sha256": "3e6c88f0a8c221474721365ea8f8885e3a18b3effe044f2f06cf9f912f08782f"
     },
     {
       "path": "system/skills/skill-creator/SKILL.md",
@@ -2084,8 +2389,8 @@
     },
     {
       "path": "system/skills/web-app-sdk/references/api.json",
-      "bytes": 66616,
-      "sha256": "086242497e8b2d761025cbaa9bff072549ad55df33cb830157ced604a5666ccb"
+      "bytes": 66767,
+      "sha256": "f08ea51774c177ee51f7e996597b3f312c37c04b7bc8c475b4d1febde450f078"
     },
     {
       "path": "system/skills/web-app-sdk/references/common.md",
@@ -2109,21 +2414,21 @@
     },
     {
       "path": "system/skills/web-app-sdk/SKILL.md",
-      "bytes": 2339,
-      "sha256": "deb86db6de3633862bafb021f8bec1736a5f282aaca1b12a088c19a865202813"
+      "bytes": 2528,
+      "sha256": "3d9d8e1ee042433bb40b28402f300669a7e96b898952c9e7786e1a578e3b0434"
     }
   ],
   "inventory": {
     "apps": [
       {
         "id": "builtin-content-workbench",
-        "version": "1.19.17",
+        "version": "1.19.19",
         "entry": "index.html",
         "appType": "local"
       },
       {
         "id": "builtin-product-listing",
-        "version": "1.10.8",
+        "version": "1.10.9",
         "entry": "index.html",
         "appType": "local"
       }
@@ -2131,11 +2436,11 @@
     "system_skills": [
       {
         "id": "agent-creator",
-        "update_at": 1796008115188
+        "update_at": 1797251987720
       },
       {
         "id": "orkas-guide",
-        "update_at": 1796908449010
+        "update_at": 1798143672784
       },
       {
         "id": "package-installer",
@@ -2143,21 +2448,21 @@
       },
       {
         "id": "skill-creator",
-        "update_at": 1796445351078
+        "update_at": 1797543639583
       },
       {
         "id": "web-app-sdk",
-        "update_at": 1796168835235
+        "update_at": 1797406731654
       }
     ],
     "marketplace_agents": [
       {
         "id": "1040b336306f",
         "name": "StockAnalyser",
-        "version": "1.1.15",
+        "version": "1.1.17",
         "icon": "chart",
         "color": "mint",
-        "updated_at": "2026-12-08T04:19:46.000Z",
+        "updated_at": "2026-12-23T14:23:17.587Z",
         "skill_list": [
           "investment-report",
           "market-data",
@@ -2207,10 +2512,10 @@
       {
         "id": "5f890bd72ac4",
         "name": "VoiceStudio",
-        "version": "1.0.40",
+        "version": "1.0.48",
         "icon": "music",
         "color": "violet",
-        "updated_at": "2026-12-08T11:57:58Z",
+        "updated_at": "2026-12-23T13:53:27",
         "skill_list": [
           "voice-project"
         ],
@@ -2236,10 +2541,10 @@
       {
         "id": "79df9cc89f5f",
         "name": "VideoStudio",
-        "version": "2.0.137",
+        "version": "2.0.151",
         "icon": "film",
         "color": "violet",
-        "updated_at": "2026-12-09T10:16:13Z",
+        "updated_at": "2026-12-24T20:46:09Z",
         "skill_list": [
           "design-system-importer",
           "frontend-design",
@@ -2260,10 +2565,10 @@
       {
         "id": "7e91cb9ec9e9",
         "name": "PptMaker",
-        "version": "1.2.49",
+        "version": "1.2.52",
         "icon": "presentation",
         "color": "violet",
-        "updated_at": "2026-12-09T05:53:06.000Z",
+        "updated_at": "2026-12-23T14:10:01.003Z",
         "skill_list": [
           "f283632103ba",
           "ppt-craft",
@@ -2281,10 +2586,10 @@
       {
         "id": "814b61b027f0",
         "name": "ImageStudio",
-        "version": "1.3.95",
+        "version": "1.3.111",
         "icon": "image",
         "color": "violet",
-        "updated_at": "2026-12-08T07:31:00Z",
+        "updated_at": "2026-12-21T19:36:58Z",
         "skill_list": [
           "image-canvas",
           "image-compose",
@@ -2305,10 +2610,10 @@
       {
         "id": "a19101ba698a",
         "name": "OfficeWorker",
-        "version": "1.0.18",
+        "version": "1.0.19",
         "icon": "briefcase",
         "color": "sky",
-        "updated_at": "2026-11-10T13:14:07.764Z",
+        "updated_at": "2026-12-23T14:10:01.003Z",
         "skill_list": [
           "081c15ffbab4",
           "36bd44ae956c",
@@ -2364,10 +2669,10 @@
       {
         "id": "bcfcb4921dce",
         "name": "UIDesigner",
-        "version": "1.3.53",
+        "version": "1.3.55",
         "icon": "palette",
         "color": "violet",
-        "updated_at": "2026-12-09T09:58:18Z",
+        "updated_at": "2026-12-21T07:37:50Z",
         "skill_list": [
           "ui-artifact-workspace",
           "ui-color",
@@ -2402,10 +2707,10 @@
       {
         "id": "e064dca9e1bd",
         "name": "SeoGeoAgent",
-        "version": "1.0.70",
+        "version": "1.0.83",
         "icon": "target",
         "color": "gold",
-        "updated_at": "2026-12-09T06:44:27Z",
+        "updated_at": "2026-12-22T02:51:18Z",
         "skill_list": [
           "geo-probe",
           "geo-score",
@@ -2452,14 +2757,14 @@
       {
         "id": "081c15ffbab4",
         "name": "office-excel",
-        "version": "1.0.23",
-        "updated_at": "2026-12-09T06:03:13Z"
+        "version": "1.0.28",
+        "updated_at": "2026-12-23T14:10:01.003Z"
       },
       {
         "id": "08837be6032e",
         "name": "data-analysis",
-        "version": "1.2.8",
-        "updated_at": "2026-12-08T07:27:00.281Z"
+        "version": "1.2.12",
+        "updated_at": "2026-12-23T14:23:17.587Z"
       },
       {
         "id": "272355bc883d",
@@ -2470,8 +2775,8 @@
       {
         "id": "36bd44ae956c",
         "name": "pdf-editing",
-        "version": "1.0.10",
-        "updated_at": "2026-12-09T03:56:13Z"
+        "version": "1.0.11",
+        "updated_at": "2026-12-23T14:10:01.003Z"
       },
       {
         "id": "59d186285161",
@@ -2512,8 +2817,8 @@
       {
         "id": "9dfbd4e00c0d",
         "name": "content-writer",
-        "version": "1.0.62",
-        "updated_at": "2026-12-09T09:04:44.000Z"
+        "version": "1.0.67",
+        "updated_at": "2026-12-23T14:23:17.587Z"
       },
       {
         "id": "b1f384166705",
@@ -2524,8 +2829,8 @@
       {
         "id": "c72c656eca12",
         "name": "office-word",
-        "version": "1.0.11",
-        "updated_at": "2026-12-08T07:53:01.523Z"
+        "version": "1.0.12",
+        "updated_at": "2026-12-23T14:10:01.003Z"
       },
       {
         "id": "c91a84e7b206",
@@ -2566,20 +2871,20 @@
       {
         "id": "ee99fbb42964",
         "name": "deep-research",
-        "version": "1.0.68",
-        "updated_at": "2026-12-08T09:25:20Z"
+        "version": "1.0.71",
+        "updated_at": "2026-12-23T14:23:17.587Z"
       },
       {
         "id": "f283632103ba",
         "name": "office-ppt",
-        "version": "1.0.12",
-        "updated_at": "2026-12-08T11:25:12.469Z"
+        "version": "1.0.13",
+        "updated_at": "2026-12-23T14:10:01.003Z"
       },
       {
         "id": "f347f715469c",
         "name": "wps",
-        "version": "1.0.7",
-        "updated_at": "2026-09-15T09:12:53.592Z"
+        "version": "1.0.8",
+        "updated_at": "2026-12-23T14:10:01.003Z"
       },
       {
         "id": "fb79ebe322c7",

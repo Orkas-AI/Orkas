@@ -271,6 +271,20 @@ class DescriptionRepeatsTitleTest(unittest.TestCase):
         # Too short to judge as a repeat.
         self.assertNotIn("meta_desc_repeats_title", self._ids("Acme", "Acme"))
 
+    def test_description_that_opens_with_the_title_and_says_more_not_flagged(self):
+        # A brand-only title inside a full sentence is the normal homepage shape.
+        for title, desc in [
+            ("Stack Overflow", "Stack Overflow is the largest, most trusted online community for developers to learn and share their knowledge."),
+            ("Northwind Traders", "Fresh coffee beans roasted weekly by Northwind Traders and shipped across Europe in two days."),
+            ("山海咖啡烘焙工作室", "山海咖啡烘焙工作室每周新鲜烘焙单品咖啡豆，全国两日内送达，支持按月订阅。"),
+        ]:
+            self.assertNotIn("meta_desc_repeats_title", self._ids(title, desc), title)
+
+    def test_description_that_only_pads_the_title_flagged(self):
+        self.assertIn("meta_desc_repeats_title", self._ids("Acme Widgets — Home", "Acme Widgets — Home."))
+        self.assertIn("meta_desc_repeats_title", self._ids("Acme Widgets — Home Page", "Acme Widgets — Home Page 2026"))
+        self.assertIn("meta_desc_repeats_title", self._ids("山海咖啡烘焙工作室官方网站", "山海咖啡烘焙工作室官方网站首页"))
+
 
 class HreflangTest(unittest.TestCase):
     def _ids(self, tags, final="https://x.com/jp/"):
@@ -382,6 +396,60 @@ class RobotsTest(unittest.TestCase):
         finding = next(f for f in result["findings"] if f["id"] == "robots_blocks_page")
         self.assertIn("Bingbot", finding["evidence"])
         self.assertNotIn("Googlebot", finding["evidence"])
+
+
+
+class H1TextTest(unittest.TestCase):
+    """2026-12-13 requester decision C. Development evidence: the Zelda and
+    Nintendo Today pages each have one H1 holding only a logo image (no text);
+    linear.app's homepage and /asks repeat the H1 text three times inside one
+    H1 (responsive variants in the served HTML)."""
+
+    def ids(self, h1s, **extra):
+        page = dict(GOOD_PAGE, h1s=h1s, h1_count=len(h1s), **extra)
+        return {f["id"]: f for f in audit(crawl(page))["findings"]}
+
+    def test_an_h1_without_text_is_reported(self):
+        only = self.ids([""])
+        self.assertEqual(only["h1_empty"]["severity"], "high")
+        self.assertIn("1 of 1", only["h1_empty"]["evidence"])
+        self.assertNotIn("h1_missing", only)
+        mixed = self.ids(["Plans for every team", "  "])
+        self.assertEqual(mixed["h1_empty"]["severity"], "medium")
+        self.assertIn("1 of 2", mixed["h1_empty"]["evidence"])
+        for h1s in (["Plans for every team"], []):
+            self.assertNotIn("h1_empty", self.ids(h1s))
+
+    def test_an_image_only_h1_from_real_markup_has_no_text(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "crawl_for_h1", os.path.join(os.path.dirname(__file__), "..", "..", "seo-crawl", "scripts", "crawl.py"))
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "seo-crawl", "scripts"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        page = module.extract_fields('<html><body><h1 class="mv__logo"><img src="logo.webp" alt="Series 40th"></h1>'
+                                     '<p>Body.</p></body></html>', "https://x.com/", status=200)
+        self.assertEqual(page["h1s"], [""])
+        self.assertIn("h1_empty", {f["id"] for f in audit(crawl(dict(GOOD_PAGE, **{
+            k: page[k] for k in ("h1s", "h1_count")})))["findings"]})
+
+    def test_h1_text_repeated_inside_one_h1_or_across_h1s_is_reported(self):
+        linear_like = ("The product development system for teams and agents"
+                       "The product developmentsystem for teams and agents"
+                       "The product development system for teams and agents")
+        finding = self.ids([linear_like])["h1_repeated_text"]
+        self.assertEqual((finding["severity"], finding["dimension"]), ("medium", "structure"))
+        self.assertIn("3 times", finding["evidence"])
+        self.assertIn("2 times", self.ids(["Turn requests into issues Turn requests into issues"])["h1_repeated_text"]["evidence"])
+        self.assertIn("h1_repeated_text", self.ids(["联想知识库产品支持联想知识库产品支持"]))
+        across = self.ids(["Plans for every team", "Plans  for every team"])["h1_repeated_text"]
+        self.assertIn("2 h1 elements", across["evidence"])
+
+    def test_headings_that_merely_repeat_a_word_or_name_are_not_reported(self):
+        for h1s in (["Walla Walla"], ["Bora Bora travel guide"], ["New York, New York"],
+                    ["Tora! Tora! Tora!"], ["Fast builds, fast deploys"], ["产品动态产品动态"],
+                    ["Artificial colleagues.Natural collaboration."], ["Plans", "Pricing"], ["", ""]):
+            self.assertNotIn("h1_repeated_text", self.ids(h1s), h1s)
 
 
 if __name__ == "__main__":

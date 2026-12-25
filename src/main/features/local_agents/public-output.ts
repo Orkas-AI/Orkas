@@ -73,7 +73,7 @@ function trailingLinkDestination(text: string): string | null {
   if (!text.endsWith(')')) return null;
   if (text.endsWith('>)')) {
     const opening = text.lastIndexOf('<', text.length - 3);
-    if (opening > 0 && text[opening - 1] === '(' && /\[[^\]\n]+\]$/u.test(text.slice(0, opening - 1))) {
+    if (opening > 0 && text[opening - 1] === '(' && /\[[^\[\]\n]+\]$/u.test(text.slice(0, opening - 1))) {
       return text.slice(opening, -1);
     }
   }
@@ -83,7 +83,7 @@ function trailingLinkDestination(text: string): string | null {
     if (text[i] !== '(') continue;
     depth--;
     if (depth > 0) continue;
-    if (!/\[[^\]\n]+\]$/u.test(text.slice(0, i))) return null;
+    if (!/\[[^\[\]\n]+\]$/u.test(text.slice(0, i))) return null;
     return text.slice(i + 1, -1);
   }
   return null;

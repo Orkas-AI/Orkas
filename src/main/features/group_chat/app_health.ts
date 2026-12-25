@@ -10,6 +10,7 @@
  */
 
 import * as auth from '../auth';
+import { inspectLocalExecMode, type LocalExecMode } from '../permissions';
 import { getActiveUserId, hasActiveUser } from '../users';
 import type { ConversationRunPhase, RunHealth } from '../local_agents/run_health';
 import * as connectorManager from '../connectors/manager';
@@ -109,6 +110,12 @@ async function localAgentsProbe(uid: string): Promise<Record<string, unknown>> {
   };
 }
 
+const PERMISSION_MODES = {
+  workspace_approval: 'cautious',
+  all_files_approval: 'standard',
+  all_files_auto: 'trusted',
+} as const satisfies Record<LocalExecMode, string>;
+
 export async function collectAppHealth(
   uid: string,
   domains: readonly AppHealthDomain[],
@@ -122,6 +129,7 @@ export async function collectAppHealth(
       else if (domain === 'kb') out.kb = appHealthProbeSucceeded(kbVector.statusSummary(uid));
       else if (domain === 'tasks') out.tasks = appHealthProbeSucceeded(tasksProbe());
       else if (domain === 'local_agents') out.local_agents = appHealthProbeSucceeded(await localAgentsProbe(uid));
+      else if (domain === 'permissions') out.permissions = appHealthProbeSucceeded({ mode: PERMISSION_MODES[inspectLocalExecMode(uid)] });
     } catch {
       out[domain] = appHealthProbeFailed();
     }

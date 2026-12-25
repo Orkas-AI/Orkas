@@ -156,7 +156,7 @@ test('recovers a saved to-do after its create response is lost', async ({ orkas 
 });
 
 for (const language of ['zh', 'en']) {
-  test(`keeps due-day attention visible until completion or rescheduling on the sidebar and boards (${language})`, async ({ orkas }, info) => {
+  test(`keeps due-day attention visible in sidebar and both boards until completion or rescheduling (${language})`, async ({ orkas }, info) => {
     const page = orkas.page!;
     await page.evaluate(lang => (window as any).setLang(lang), language);
     await page.setViewportSize({ width: language === 'zh' ? 1024 : 1440, height: language === 'zh' ? 720 : 900 });
@@ -181,6 +181,8 @@ for (const language of ['zh', 'en']) {
     await openSidebarEntry(page, '#new-chat-btn');
     await expect(page.locator('#todos-due-dot')).toBeVisible();
     await page.screenshot({ path: info.outputPath(`due-home-${language}.png`) });
+    // P15 home feeds show results/attention, not every pending dated to-do.
+    // Deadline attention belongs to the sidebar, scope chip and both boards.
     await openSidebarEntry(page, '#todos-btn');
     const chip = page.locator(`.todo-scope-chip[data-pid="${pid}"]`);
     await expect(chip.locator('.todo-due-dot')).toBeVisible();

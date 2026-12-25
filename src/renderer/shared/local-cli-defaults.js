@@ -43,6 +43,7 @@
     cursor: ['Cursor', 'Cursor'],
     antigravity: ['Antigravity', 'Antigravity'],
     mcode: ['MiniMax-Code', 'MiniMax Code', 'MiniMaxCode'],
+    gemini: ['Gemini-CLI', 'Gemini CLI'],
   };
   for (const [type, [name, label, legacyName]] of Object.entries(codingCliBrands)) {
     defaults[type] = { ...defaults.codex, name, label, legacyName };

@@ -188,6 +188,68 @@ describe('global recycle bin', () => {
     expect(await recycle.listRecycleBatches(UID)).toEqual([]);
     expect(await fsp.readFile(draft, 'utf8')).toBe('Keep the draft');
   });
+  it.each(['delete', 'switch', 'restore'])('rechecks CLI directory cleanup after runtime activity and %s', async action => {
+    const paths = await import('../../../src/main/paths');
+    const recycle = await import('../../../src/main/features/recycle_bin');
+    const users = await import('../../../src/main/features/users');
+    const boot = await import('../../../src/main/util/boot_init');
+    const history = await import('../../../src/main/features/conversation-history-client');
+    const jobs: Array<import('../../../src/main/util/boot_init').BootFn> = [];
+    vi.spyOn(users, 'hasActiveUser').mockReturnValue(true);
+    const account = vi.spyOn(users, 'getActiveUserId').mockReturnValue(UID);
+    const idle = vi.spyOn(boot, 'isBootAdmissionIdle').mockReturnValue(true);
+    vi.spyOn(boot, 'scheduleBootBackground').mockImplementation((_name, fn) => {
+      jobs.push(fn);
+      return { promise: Promise.resolve(), cancel() {} };
+    });
+    try {
+      const cid = 'cli-history';
+      const runId = '123456abcdef';
+      const dir = paths.localAgentRunDir(UID, runId);
+      const chats = paths.userChatsDir(UID);
+      const source = path.join(chats, cid + '.jsonl');
+      const index = path.join(chats, '_index.json');
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.mkdir(chats, { recursive: true });
+      await fsp.writeFile(path.join(dir, 'meta.json'), JSON.stringify({ cid, agentId: 'agent', runId, cli: 'codex',
+        status: 'failed', startedAt: '2026-09-01T12:00:00Z', endedAt: '2026-09-01T12:01:00Z' }));
+      await fsp.writeFile(path.join(dir, 'events.jsonl'), 'interrupted trail');
+      const row = { conversation_id: cid, title: 'CLI task' };
+      await fsp.writeFile(source, '{"id":"sent"}\n');
+      await fsp.writeFile(index, JSON.stringify([row]));
+      const copy = () => recycle.createAppRecycleBatchForConversation(UID, cid);
+      const first = await copy(), second = await copy(), last = await copy();
+      if (!first || !second || !last) throw new Error('Missing recovery copies');
+      await fsp.unlink(source);
+      await fsp.writeFile(index, JSON.stringify([{ ...row, deleted_at: '2026-09-01T12:02:00Z' }]));
+      await recycle.deleteRecycleBatch(UID, first.id);
+      await recycle.deleteRecycleBatch(UID, second.id);
+      expect(jobs).toHaveLength(1);
+      async function drainIdle() {
+        for (let i = 0; jobs.length && i < 10; i++) await jobs.shift()!();
+        expect(jobs).toHaveLength(0);
+      }
+      await drainIdle();
+      expect(await fsp.readFile(path.join(dir, 'events.jsonl'), 'utf8')).toBe('interrupted trail');
+      if (action === 'restore') {
+        await recycle.restoreRecycleBatch(UID, last.id);
+        expect(await fsp.readFile(source, 'utf8')).toBe('{"id":"sent"}\n');
+      }
+      await recycle.deleteRecycleBatch(UID, last.id);
+      idle.mockReturnValue(false);
+      await jobs.shift()!();
+      expect(fs.existsSync(dir)).toBe(true);
+      idle.mockReturnValue(true);
+      if (action === 'switch') account.mockReturnValue('other-user');
+      await drainIdle();
+      if (action === 'delete') expect(fs.existsSync(dir)).toBe(false);
+      else expect(await fsp.readFile(path.join(dir, 'events.jsonl'), 'utf8')).toBe('interrupted trail');
+    } finally {
+      vi.restoreAllMocks();
+      await history.closeConversationHistoryWorker();
+    }
+  });
+
   it('permanently deletes only the selected archive while preserving live data and other accounts', async () => {
     const paths = await import('../../../src/main/paths');
     const recycle = await import('../../../src/main/features/recycle_bin');

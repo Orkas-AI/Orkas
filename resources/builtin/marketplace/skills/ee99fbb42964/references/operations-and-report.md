@@ -223,8 +223,7 @@ and already contains Agent-authored claims, matched source quotes, official link
 source/release dates, access dates, verification status, and limitations. Do not
 append a separate bare source list.
 
-In the response after the usable verifier result, emit the final plan update and
-publication as ordered calls together; include the final account command only
+In the response after the usable verifier result, publish the report; include the final account command only
 when caps apply. Do not spend one model round per file or read the unchanged
 report back for validation or call `read_files` with `metadata_only:true`. If actual
 compaction happens after the write, publish the already-known path and give a

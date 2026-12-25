@@ -332,3 +332,109 @@ describe('search/chat_store', () => {
     expect(reopened.postingsFor(UID, 'staleword')).toHaveLength(0);
   });
 });
+
+it('resumes bounded legacy cleanup and rechecks shared and reused terms after deletes and edits', async () => {
+  const store = await loadStore();
+  store.upsertDoc(UID, doc('keep', 0, 'shared shared'));
+  store.markRebuildComplete(UID, 'proof');
+  const original = store.postingsFor(UID, 'shared');
+  const db = new Database(store.chatStorePath(UID));
+  const count = () => db.prepare('SELECT COUNT(*) FROM chat_terms').pluck().get() as number;
+  const drain = () => {
+    for (let i = 0; i < 50; i++) if (!store.maintainChatStore(UID)) return;
+    throw Error('Maintenance did not converge');
+  };
+  try {
+    db.exec(`DELETE FROM chat_meta WHERE key = 'term_cursor';
+      WITH RECURSIVE nums(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM nums WHERE x<4096)
+      INSERT INTO chat_terms(term) SELECT 'stale' || x FROM nums`);
+    expect(store.maintainChatStore(UID)).toBe(true);
+    expect(count()).toBeGreaterThan(1);
+    expect(count()).toBeLessThan(4097);
+    store.closeChatStore(UID);
+    drain();
+    expect(count()).toBe(1);
+    store.upsertDoc(UID, doc('gone', 0, 'shared orphan rescued'));
+    store.deleteConversation(UID, 'gone');
+    store.upsertDoc(UID, doc('edit', 0, 'rescued changed'));
+    store.upsertDoc(UID, doc('edit', 0, 'rescued'));
+    store.replaceConversation(UID, 'replaced', [doc('replaced', 0, 'obsolete')], { mtime: 1, size: 1, next: 1 });
+    store.replaceConversation(UID, 'replaced', [], { mtime: 2, size: 0, next: 0 });
+    db.exec("CREATE TRIGGER reject_gc BEFORE DELETE ON chat_terms BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    expect(() => store.maintainChatStore(UID)).toThrow('injected');
+    db.exec('DROP TRIGGER reject_gc');
+    store.closeChatStore(UID);
+    drain();
+    expect(count()).toBe(2);
+    expect(store.postingsFor(UID, 'shared')).toEqual(original);
+    expect(store.postingsFor(UID, 'rescued')).toHaveLength(1);
+    expect(store.readSourceStamp(UID)).toBe('proof');
+    expect(store.docCount(UID)).toBe(2);
+  } finally { db.close(); }
+});
+
+it('shrinks only compatible legacy summaries without rewriting documents or rescanning ranking statistics', async () => {
+  const { deflateRawSync } = await import('node:zlib');
+  const { projectEncodedChatSnippet } = await import('../../../../src/main/features/search/chat-projection');
+  const store = await loadStore();
+  const text = '[process 3] needle ' + Array.from({ length: 3000 }, (_, i) => (i * 7919).toString(36)).join(' ');
+  const parts = deflateRawSync(JSON.stringify(['body', text]), { level: 1 });
+  const process = deflateRawSync(JSON.stringify([[3, text]]), { level: 1 });
+  const header = Buffer.from(JSON.stringify({ version: 2, visible: true, msg_id: 'm',
+    parts: [[0, parts.length]], process: [[parts.length, process.length]] }));
+  const size = Buffer.alloc(4); size.writeUInt32LE(header.length);
+  const original = Buffer.concat([size, header, parts, process]);
+  const broken = Buffer.from('broken');
+  store.writeRebuildBatch(UID, 'keep', [
+    { ...doc('keep', 0, 'needle'), projection: original },
+    { ...doc('keep', 1, 'short'), projection: broken },
+  ], { mtime: 1, size: 2, next: 2 }, true, true, 'verified');
+  const { ChatRebuildWorker } = await import('../../../../src/main/features/search/chat-rebuild');
+  const worker = new ChatRebuildWorker(UID);
+  const legacy = new Database(store.chatStorePath(UID));
+  try { legacy.exec("DELETE FROM chat_meta WHERE key = 'projection_cursor'"); }
+  finally { legacy.close(); }
+  const prepare = vi.spyOn(Database.prototype, 'prepare');
+  try {
+    expect(store.avgDocLen(UID)).toBe(5.5);
+    prepare.mockClear();
+    for (let i = 0; i < 10 && await worker.maintain(); i++) { /* small fixture */ }
+    const compact = store.readChatProjection(UID, 'keep', 0, 'verified')!;
+    expect(compact.length).toBeLessThan(original.length);
+    expect(projectEncodedChatSnippet(compact, ['needle'])).toEqual(projectEncodedChatSnippet(original, ['needle']));
+    expect(store.readChatProjection(UID, 'keep', 1, 'verified')).toEqual(broken);
+    expect(store.avgDocLen(UID)).toBe(5.5);
+    expect(prepare.mock.calls.filter(([sql]) => /AVG\(len\)/i.test(sql))).toHaveLength(0);
+    await worker.deleteConversation('keep');
+    expect(store.docCount(UID)).toBe(0);
+  } finally { prepare.mockRestore(); await worker.close(); }
+});
+
+it('yields to a locked writer without consuming work and releases large stores in small increments', async () => {
+  const store = await loadStore();
+  store.upsertDoc(UID, doc('keep', 0, 'liveword'));
+  store.upsertDoc(UID, doc('gone', 0, 'retiredword'));
+  store.deleteConversation(UID, 'gone');
+  const db = new Database(store.chatStorePath(UID));
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    expect(() => store.maintainChatStore(UID)).toThrow(/locked/);
+    db.exec('ROLLBACK');
+    expect(store.postingsFor(UID, 'liveword')).toHaveLength(1);
+    expect(store.maintainChatStore(UID)).toBe(true);
+    expect(db.prepare('SELECT term FROM chat_terms').pluck().all()).toEqual(['liveword']);
+    const writer = new Database(store.chatStorePath(UID));
+    try {
+      db.exec('BEGIN; SELECT * FROM chat_terms');
+      writer.exec('CREATE TABLE spare (body BLOB); INSERT INTO spare VALUES (zeroblob(72000000)); DROP TABLE spare');
+      expect(() => store.maintainChatStore(UID)).toThrow('checkpoint deferred');
+      db.exec('ROLLBACK');
+    } finally { writer.close(); }
+    const free = () => db.pragma('freelist_count', { simple: true }) as number;
+    const before = free();
+    expect(store.maintainChatStore(UID)).toBe(true);
+    expect(before - free()).toBeGreaterThan(0);
+    expect(before - free()).toBeLessThanOrEqual(128);
+    expect(store.postingsFor(UID, 'liveword')).toHaveLength(1);
+  } finally { db.close(); }
+});

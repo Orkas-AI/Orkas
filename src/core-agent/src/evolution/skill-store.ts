@@ -23,9 +23,23 @@ export class SkillStore {
   private readonly skillsDir: string;
   private readonly config: EvolutionConfig;
 
-  constructor(skillsDir: string, config: EvolutionConfig) {
+  constructor(skillsDir: string, config: EvolutionConfig, readonly commander?: {
+    access: "read" | "maintain";
+    active?: () => boolean;
+    disabled?: () => ReadonlySet<string>;
+    changed?: (id: string) => void;
+  }) {
     this.skillsDir = path.resolve(skillsDir);
     this.config = config;
+  }
+
+  private async checkOwner(): Promise<void> {
+    if (!this.commander) return;
+    if (this.commander.active && !this.commander.active()) throw new Error("Skill owner unavailable");
+    for (const dir of [path.dirname(this.skillsDir), this.skillsDir]) {
+      try { await this.rejectSymlink(dir, "skill store"); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    }
   }
 
   /** Ensure the skills directory exists. */
@@ -33,16 +47,26 @@ export class SkillStore {
     await fs.mkdir(this.skillsDir, { recursive: true });
   }
 
+  private async directories() {
+    const entries = await fs.readdir(this.skillsDir, { withFileTypes: true }).catch((err) => {
+      if (err.code === "ENOENT") return [];
+      throw err;
+    });
+    return entries.filter(entry => entry.isDirectory());
+  }
+
   /** List all skills (summary only, no full body). */
   async list(): Promise<SkillSummary[]> {
-    await this.init();
-    const entries = await fs.readdir(this.skillsDir, { withFileTypes: true });
+    await this.checkOwner();
+    if (!this.commander) await this.init();
+    const entries = await this.directories();
+    const disabled = this.commander?.disabled?.();
     const summaries: SkillSummary[] = [];
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (disabled?.has(entry.name)) continue;
       try {
-        const skill = await this.read(entry.name);
+        const skill = await this.readFile(entry.name);
         if (skill) {
           summaries.push({
             id: skill.id,
@@ -65,6 +89,12 @@ export class SkillStore {
 
   /** Read a skill by its id (directory name). Returns null if not found. */
   async read(id: string): Promise<Skill | null> {
+    await this.checkOwner();
+    if (this.commander?.disabled?.().has(id)) throw new Error("Skill disabled");
+    return this.readFile(id);
+  }
+
+  private async readFile(id: string): Promise<Skill | null> {
     const { skillDir, skillPath } = this.resolveSkillPaths(id);
     let raw: string;
     try {
@@ -88,7 +118,7 @@ export class SkillStore {
     body: string;
     tags?: string[];
   }): Promise<Skill> {
-    // Validate
+    if (this.commander?.access === "read") throw new Error("Read-only skill store");
     this.validateId(opts.id);
     this.validateName(opts.name);
     this.validateDescription(opts.description);
@@ -106,15 +136,18 @@ export class SkillStore {
       throw new Error(`Skill already exists: ${opts.id}`);
     }
 
-    // LRU eviction when at capacity
-    const all = await this.list();
-    if (all.length >= this.config.maxSkills) {
-      const evicted = this.pickLruCandidate(all);
-      if (evicted) {
+    if (this.commander) {
+      // Disabled entries also occupy space. Never evict an existing procedure.
+      if ((await this.directories()).length >= this.config.maxSkills) {
+        throw new Error("Maximum skill limit reached. Existing skills retained.");
+      }
+    } else {
+      const all = await this.list();
+      if (all.length >= this.config.maxSkills) {
+        const evicted = this.pickLruCandidate(all);
+        if (!evicted) throw new Error(`Maximum skill limit reached (${this.config.maxSkills}) and no eviction candidate found`);
         log.info(`Evicting least-recently-used skill "${evicted.id}" to make room (${all.length}/${this.config.maxSkills})`);
         await this.delete(evicted.id);
-      } else {
-        throw new Error(`Maximum skill limit reached (${this.config.maxSkills}) and no eviction candidate found`);
       }
     }
 
@@ -132,9 +165,10 @@ export class SkillStore {
     const { skillDir, skillPath } = this.resolveSkillPaths(opts.id);
 
     await fs.mkdir(skillDir, { recursive: true });
-    await fs.writeFile(skillPath, content, "utf-8");
+    await fs.writeFile(skillPath, content, this.commander ? { flag: "wx" } : "utf-8");
 
-    log.info(`Created skill: ${opts.id}`);
+    if (this.commander) this.commander.changed?.(opts.id);
+    else log.info(`Created skill: ${opts.id}`);
     return { id: opts.id, frontmatter, body: opts.body, path: skillPath };
   }
 
@@ -148,6 +182,7 @@ export class SkillStore {
     newString: string,
     replaceAll = false,
   ): Promise<Skill> {
+    if (this.commander?.access === "read") throw new Error("Read-only skill store");
     const skill = await this.read(id);
     if (!skill) {
       throw new Error(`Skill not found: ${id}`);
@@ -188,12 +223,14 @@ export class SkillStore {
     const content = serializeFrontmatter(updatedFrontmatter) + newBody;
     await fs.writeFile(skill.path, content, "utf-8");
 
-    log.info(`Patched skill: ${id} (patch #${updatedFrontmatter.patchCount})`);
+    if (this.commander) this.commander.changed?.(id);
+    else log.info(`Patched skill: ${id} (patch #${updatedFrontmatter.patchCount})`);
     return { id, frontmatter: updatedFrontmatter, body: newBody, path: skill.path };
   }
 
   /** Delete a skill by id. Returns true if deleted, false if not found. */
   async delete(id: string): Promise<boolean> {
+    if (this.commander) throw new Error("Deletion unavailable");
     const { skillDir } = this.resolveSkillPaths(id);
     try {
       await this.rejectSymlink(skillDir, "skill directory");
@@ -208,6 +245,7 @@ export class SkillStore {
 
   /** Update lastUsedAt timestamp for a skill (called on skill_manage read). */
   async touch(id: string): Promise<void> {
+    if (this.commander) return;
     const skill = await this.read(id);
     if (!skill) return;
 
@@ -222,7 +260,10 @@ export class SkillStore {
 
   /** Build a concise skills index string for system prompt injection.
    *  When `allowlist` is provided, only matching skill ids are included. */
-  async buildIndex(allowlist?: string[]): Promise<string> {
+  async buildIndex(allowlist?: string[], onAdvertised?: (id: string) => void): Promise<string> {
+    const advertise = (id: string) => {
+      try { onAdvertised?.(id); } catch { /* best-effort attribution */ }
+    };
     let skills = await this.list();
     if (allowlist !== undefined) {
       const allow = new Set(allowlist);
@@ -230,6 +271,19 @@ export class SkillStore {
     }
     if (skills.length === 0) return "";
 
+    if (this.commander) {
+      const lines = ["## Available Learned Skills", "Use skill_manage to list your private methods or read one by id. Current permissions still apply."];
+      let remaining = 4000;
+      for (const s of skills) {
+        const line = ("- " + s.name + " (" + s.id + "): " + s.description.slice(0, 160)).replace(/\s+/g, " ");
+        if (line.length + 1 > remaining) { lines.push("More available via list."); break; }
+        lines.push(line);
+        advertise(s.id);
+        remaining -= line.length + 1;
+      }
+      return lines.join("\n");
+    }
+    for (const skill of skills) advertise(skill.id);
     const lines = skills.map(
       (s) => `- **${s.name}** (${s.id}): ${s.description}`,
     );

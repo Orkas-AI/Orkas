@@ -96,6 +96,11 @@ describe('named Agent execution ownership', () => {
     expect(ownership).toBeLessThan(prompt.indexOf('## Runtime injection'));
     expect(prompt).toContain('handles operations that tool contracts reserve for Commander');
     expect(prompt).toContain('you own execution of the current task.');
+    const role = prompt.split('## Runtime injection')[0];
+    expect(role).not.toMatch(/current inbound message only/i);
+    expect(role).toMatch(/mid-task messages.*updates/i);
+    expect(role).toMatch(/progress.*questions.*continue.*same turn/i);
+    expect(role).toMatch(/pause.*cancel.*replace/i);
     expect(prompt).toContain('one or two sentences when appropriate');
     expect(prompt).toContain('These updates are not final replies');
     expect(prompt).toContain('Complete the authorized scope');
@@ -183,6 +188,15 @@ describe('dispatch tool-result redaction in the process rail', () => {
       expect(inner.data.result_preview, `${name} output must be removed`).not.toContain('secret worker output');
       expect(inner.data.result_preview).not.toContain('<worker-result>');
       expect(inner.data.result_preview, `${name} keeps a short note`).toBeTruthy();
+    }
+  });
+
+  it.each(['dispatch_to', 'run_worker'])('never labels a failed %s as a handback', name => {
+    for (const failure of [{ isError: true }, { is_error: true }, { success: false }, { status: 'failed' }]) {
+      const data = { name, phase: 'end', ...failure, result_preview: 'private worker text', error_code: 'E_BAD_INPUT' };
+      _redactDispatchToolResult({ stream: 'tool', data });
+      expect(data.result_preview).toBeFalsy();
+      expect(data).toMatchObject({ ...failure, error_code: 'E_BAD_INPUT' });
     }
   });
 

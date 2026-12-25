@@ -65,6 +65,16 @@ let _localCliEntriesInFlight = null;
 let _localCliPresenceEntries = null;
 let _localCliPresenceInFlight = null;
 let _externalCliVisibleEntries = [];
+let _externalCliRefresh = 0;
+const _localCliVersionProbes = new Map();
+
+function _beginExternalCliRefresh() {
+  // A whole list belongs to one discovery snapshot. Only individual probes
+  // with the same executable can be shared across different snapshots.
+  _localCliEntriesInFlight = null;
+  _localCliPresenceEntries = null;
+  return ++_externalCliRefresh;
+}
 
 /** Bounded UI state for the current renderer-side discovery cache.
  * A background refresh never hides a completed cache; `detecting` is reserved
@@ -99,7 +109,6 @@ async function _findInstalledLocalCliEntries() {
         validate: false,
       });
       const entries = Array.isArray(res?.entries) ? res.entries : [];
-      _localCliPresenceEntries = entries;
       return { ok: true, entries };
     } catch (e) {
       _localAgentsLog.warn('localAgents path discovery failed', e);
@@ -124,8 +133,9 @@ async function _loadLocalCliEntriesResult({ force = false } = {}) {
   const request = (async () => {
     try {
       const res = await window.orkas.invoke('localAgents.list', { force });
-      _localCliEntries = Array.isArray(res?.entries) ? res.entries : [];
-      return { ok: true, entries: _localCliEntries };
+      const entries = Array.isArray(res?.entries) ? res.entries : [];
+      if (_localCliEntriesInFlight === request) _localCliEntries = entries;
+      return { ok: true, entries };
     } catch (e) {
       _localAgentsLog.warn('localAgents.list failed', e);
       // Keep an already-rendered result usable when a background refresh
@@ -146,12 +156,29 @@ function _replaceLocalCliEntry(entries, nextEntry) {
   return entries.map(entry => entry?.type === nextEntry?.type ? nextEntry : entry);
 }
 
+async function _probeLocalCliVersion(type, path, refresh) {
+  const active = _localCliVersionProbes.get(type);
+  if (active) {
+    if (active.path === path) return active.request;
+    // Main joins concurrent probes by type, even for a forced detection.
+    // Wait only for this CLI before asking it to resolve a changed path.
+    await active.request.catch(() => {});
+    if (refresh !== _externalCliRefresh) return;
+  }
+  const request = window.orkas.invoke('localAgents.detect', { type });
+  _localCliVersionProbes.set(type, { path, request });
+  try {
+    return await request;
+  } finally {
+    if (_localCliVersionProbes.get(type)?.request === request) _localCliVersionProbes.delete(type);
+  }
+}
+
 /** Validate installed CLI entries concurrently through the single-type IPC.
  * Each successful response is merged into the stable presence-order list and
  * surfaced immediately. The aggregate promise still resolves only after all
  * probes settle so callers can cache one fully validated snapshot. */
-async function _validateInstalledLocalCliEntries(entries, installedTypes, onEntry) {
-  if (_localCliEntriesInFlight) return _localCliEntriesInFlight;
+async function _validateInstalledLocalCliEntries(entries, installed, refresh, onEntry) {
   const initialEntries = Array.isArray(entries)
     ? entries.map(entry => {
       if (entry?.available === true || entry?.validation !== 'pending') return entry;
@@ -159,13 +186,13 @@ async function _validateInstalledLocalCliEntries(entries, installedTypes, onEntr
       return completedEntry;
     })
     : [];
-  const types = Array.isArray(installedTypes) ? installedTypes : [];
   const request = (async () => {
     let nextEntries = initialEntries;
     let failedCount = 0;
-    await Promise.all(types.map(async (type) => {
+    const validate = async ({ type, path }) => {
       try {
-        const res = await window.orkas.invoke('localAgents.detect', { type });
+        const res = await _probeLocalCliVersion(type, path, refresh);
+        if (refresh !== _externalCliRefresh) return;
         const entry = res?.entry;
         if (!entry || entry.type !== type) {
           throw new Error('invalid localAgents.detect response');
@@ -179,9 +206,27 @@ async function _validateInstalledLocalCliEntries(entries, installedTypes, onEntr
         failedCount += 1;
         _localAgentsLog.warn(`localAgents.detect failed for ${type}`, e);
       }
-    }));
+    };
+    const missing = entries.filter(entry => entry?.validation === 'pending' && entry.error === 'not_found').map(entry => entry.type);
+    const supplement = async () => {
+      if (!missing.length) return;
+      try {
+        const result = await window.orkas.invoke('localAgents.list', { validate: false, additional: missing });
+        if (refresh !== _externalCliRefresh) return;
+        const hits = result.entries.filter(entry => entry.available && missing.includes(entry.type));
+        if (!hits.length) return;
+        for (const entry of hits) nextEntries = _replaceLocalCliEntry(nextEntries, entry);
+        _localCliPresenceEntries = nextEntries;
+        onEntry?.(nextEntries);
+        await Promise.all(hits.map(validate));
+      } catch (e) {
+        failedCount += 1;
+        _localAgentsLog.warn('additional CLI discovery failed', e);
+      }
+    };
+    await Promise.all([...installed.map(validate), supplement()]);
     const ok = failedCount === 0;
-    if (ok) _localCliEntries = nextEntries;
+    if (ok && refresh === _externalCliRefresh) _localCliEntries = nextEntries;
     return { ok, entries: nextEntries };
   })();
   _localCliEntriesInFlight = request;
@@ -353,6 +398,8 @@ async function mountExternalCliSelect(onChange) {
   const mount = document.getElementById('agent-modal-ext-cli-select');
   if (!mount) return null;
   const cachedEntries = _localCliEntries;
+  const refresh = _beginExternalCliRefresh();
+
   // Cold entry: put the progress copy in the menu itself and keep the title
   // clean. Cached entry: immediately select its first available CLI and use
   // the title-side live region only for the background update.
@@ -385,22 +432,25 @@ async function mountExternalCliSelect(onChange) {
   // milliseconds and lets the user see/select the first installed CLI before
   // any potentially slow `--version` process is started.
   const presence = await _findInstalledLocalCliEntries();
+  if (refresh !== _externalCliRefresh) return _extCliSelectApi;
   if (presence.ok) {
+    _localCliPresenceEntries = presence.entries;
     const visiblePresenceEntries = _mergePresenceWithCachedVersions(
       presence.entries,
       cachedEntries,
     );
-    _renderExternalCliOptions(visiblePresenceEntries, onChange);
-    if (!presence.entries.some(entry => entry?.available === true)) {
-      // No executable means there is nothing to version-probe. Treat the
-      // path-only result as the completed empty cache and stop immediately.
+    const hasHits = presence.entries.some(entry => entry?.available === true);
+    const pending = presence.entries.some(entry => entry?.validation === 'pending' && entry.error === 'not_found');
+    if (hasHits || !pending) _renderExternalCliOptions(visiblePresenceEntries, onChange);
+    if (!hasHits && !pending) {
+      _localCliEntriesInFlight = null;
       _localCliEntries = presence.entries;
       _localCliPresenceEntries = null;
       _setExternalCliDetectionBusy(false);
       return _extCliSelectApi;
     }
     _setExternalCliDetectionBusy(true, {
-      disableSelect: false,
+      disableSelect: !hasHits && !cachedAvailable,
       showTitleStatus: true,
     });
   }
@@ -411,12 +461,15 @@ async function mountExternalCliSelect(onChange) {
   const validated = presence.ok
     ? await _validateInstalledLocalCliEntries(
       _mergePresenceWithCachedVersions(presence.entries, cachedEntries),
-      presence.entries
-        .filter(entry => entry?.available === true)
-        .map(entry => entry.type),
-      entries => _renderExternalCliOptions(entries, onChange),
+      presence.entries.filter(entry => entry?.available === true),
+      refresh,
+      entries => {
+        _renderExternalCliOptions(entries, onChange);
+        _setExternalCliDetectionBusy(true, { disableSelect: false, showTitleStatus: true });
+      },
     )
     : await _loadLocalCliEntriesResult({ force: true });
+  if (refresh !== _externalCliRefresh) return _extCliSelectApi;
   _renderExternalCliOptions(
     validated.entries.length > 0
       ? validated.entries
@@ -526,8 +579,8 @@ function createLocalCliUpgradeControl(target, { cli = target.type, chip = false,
       if (result?.ok && result.entry?.available) {
         root.dataset.state = result.outcome === 'up_to_date' ? 'up_to_date' : 'success';
         // Discovery refresh is separate from the updater's authoritative result.
-        _localCliEntries = null;
-        window.dispatchEvent(new CustomEvent('local-cli-upgraded', { detail: { type: result.type } }));
+        _externalCliVisibleEntries = _replaceLocalCliEntry(_externalCliVisibleEntries, result.entry);
+        window.dispatchEvent(new CustomEvent('local-cli-upgraded', { detail: { type: result.type, entry: result.entry } }));
       } else {
         root.dataset.state = 'failure';
         root.dataset.upgradeError = result?.error_code || '';
@@ -622,11 +675,25 @@ if (typeof window.addEventListener === 'function') {
       _renderCliUpgradeState(root);
     }
   });
-  window.addEventListener('local-cli-upgraded', () => {
+  window.addEventListener('local-cli-upgraded', event => {
+    const refresh = _beginExternalCliRefresh();
+    const entry = event?.detail?.entry;
+    if (entry?.available === true && entry.type === event.detail.type) {
+      // This receipt has already verified the executable and its new version.
+      _localCliEntries = [...(_localCliEntries || []).filter(row => row.type !== entry.type), entry];
+    } else {
+      _localCliEntries = null;
+    }
+    _localCliPresenceInFlight = null;
+    _localCliVersionProbes.delete(event?.detail?.type);
     const modal = document.getElementById('agent-modal');
     if (modal?.classList.contains('open')) {
+      // Show the verified upgrade immediately, even if other CLIs are slow.
+      _renderExternalCliOptions(_externalCliVisibleEntries, null);
       void loadLocalCliEntries({ force: true }).then(entries => {
-        _renderExternalCliOptions(entries, null);
+        if (refresh !== _externalCliRefresh) return;
+        if (entries.length) _renderExternalCliOptions(entries, null);
+        _setExternalCliDetectionBusy(false);
       }).catch(() => {});
     }
   });

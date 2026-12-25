@@ -115,6 +115,7 @@ parentPort!.on('message', (command) => {
       store.writeSourceStamp(uid, undefined);
     } else if (command.kind === 'delete') store.deleteConversation(uid, command.cid);
     else if (command.kind === 'compact') store.compact(uid);
+    else if (command.kind === 'maintain') value = store.maintainChatStore(uid);
     else if (command.kind === 'complete') store.markRebuildComplete(uid, command.stamp);
     else if (command.kind === 'prune') {
       const seen = new Set<string>(command.seen);

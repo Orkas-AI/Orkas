@@ -17,6 +17,7 @@ import { localAccessAllowsOutsideWorkspace, localAccessRequiresSensitiveApproval
 import { locationOnlyRead, sensitivePathReasons } from '../../features/local_access_policy';
 import { isPathAllowed, resolveSandboxRoot } from '../../util/path-sandbox';
 import { WS_ROOT } from '../../paths';
+import { withApprovalProgress } from './approval-timing';
 import { requestBashDecision } from './bash-permissions';
 
 export interface OutsideReadRequest {
@@ -37,16 +38,6 @@ export interface OutsideReadRequest {
 export type OutsideReadResult =
   | { ok: true }
   | { ok: false; code: 'E_PATH_OUT_OF_SCOPE' | 'E_SENSITIVE_PATH_DENIED'; message: string };
-
-function waitingProgress(ctx: ToolContext | undefined, operation: string): (elapsedMs: number) => void {
-  return (elapsedMs: number) => {
-    ctx?.emitProgress?.({
-      phase: 'permission',
-      message: `Waiting for user approval for ${operation}`,
-      data: { heartbeat: true, userAction: true, elapsedMs, timeoutMs: elapsedMs + 60_000 },
-    });
-  };
-}
 
 /** The setting as it stands; when it cannot be read, the workspace-only answer. */
 function accessSetting(): { outside: boolean; ask: boolean } {
@@ -91,7 +82,7 @@ export async function gateOutsideRead(request: OutsideReadRequest): Promise<Outs
     return { ok: false, code: 'E_SENSITIVE_PATH_DENIED', message: 'Sensitive read requires approval; not checked during input preflight.' };
   }
   const folderRead = locationOnlyRead(subject, policyScope);
-  const decision = await requestBashDecision({
+  const decision = await withApprovalProgress(request.ctx, `Waiting for user approval for ${operation}`, onWaiting => requestBashDecision({
     uid: request.userId,
     cid: request.cid ?? '',
     agentId: request.agentId ?? '',
@@ -102,8 +93,8 @@ export async function gateOutsideRead(request: OutsideReadRequest): Promise<Outs
     taskTarget: resolved,
     reasons,
     ...(folderRead ? { folderRead } : {}),
-    onWaiting: waitingProgress(request.ctx, operation),
-  });
+    onWaiting,
+  }));
   if (decision !== 'deny') return { ok: true };
   return {
     ok: false,

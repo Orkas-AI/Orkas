@@ -40,6 +40,7 @@ import type { LLMProvider } from '#core-agent';
 import type { Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { directDeepSeekThinkingMap, resolveCustomThinkingModel } from '../thinking-levels';
 import { createLogger } from '../../logger';
+import { withChatCacheKey } from './provider-cache-scope';
 import { customModelContextWindow } from './custom-model-window';
 import { isBearerTokenHeaderSafe } from '../../util/http-authorization';
 import {
@@ -339,6 +340,7 @@ export async function buildRuntimeMoonshotModel(modelId: string): Promise<Model<
 }
 
 export interface CreateMoonshotProviderConfig {
+  oneShotCache?: boolean;
   apiKey: string;
   modelId: string;
   userCacheKey?: string;
@@ -364,7 +366,7 @@ export async function createMoonshotProvider(config: CreateMoonshotProviderConfi
     provider: 'moonshot',
     apiKey: config.apiKey,
     userCacheKey: config.userCacheKey,
-    customModel: model,
+    customModel: config.oneShotCache ? withChatCacheKey(model) : model,
     onPayload: repairOpenAICompatiblePayload,
   });
 }
@@ -514,6 +516,7 @@ export function buildDoubaoModel(modelId: string): Model<'openai-completions'> {
 }
 
 export interface CreateDoubaoProviderConfig {
+  oneShotCache?: boolean;
   apiKey: string;
   modelId: string;
   userCacheKey?: string;
@@ -528,7 +531,7 @@ export async function createDoubaoProvider(config: CreateDoubaoProviderConfig): 
     provider: 'doubao',
     apiKey: config.apiKey,
     userCacheKey: config.userCacheKey,
-    customModel: model,
+    customModel: config.oneShotCache ? withChatCacheKey(model) : model,
     onPayload: repairOpenAICompatiblePayload,
   });
 }

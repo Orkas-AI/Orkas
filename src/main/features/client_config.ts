@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import type { Lang } from '../i18n';
 import { getActiveUserId, hasActiveUser } from './users';
 import { userRemoteConfigFile } from '../paths';
+import { ORKAS_API_LLM_MODELS, ORKAS_API_PROVIDER } from './orkas_api';
 import { readJsonSync, writeJsonSync } from '../storage';
 import { createLogger } from '../logger';
 import { logErrorSummary } from '../util/log-redact';
@@ -82,6 +83,8 @@ export interface ClientConfigStartOptions {
 
 export interface RemoteConfigCache {
   version: 1;
+  /** Distinguish a fresh public model withdrawal from a pre-Max desktop cache. */
+  publicChatCatalogVersion?: 1;
   etag?: string;
   config_hash?: string;
   last_request_at_ms?: number;
@@ -131,6 +134,7 @@ function normalizeRemoteConfigCache(raw: unknown): RemoteConfigCache {
   const pending = normalizeRecord(r.pending_restart);
   return {
     version: 1,
+    ...(r.publicChatCatalogVersion === 1 ? { publicChatCatalogVersion: 1 as const } : {}),
     ...(typeof r.etag === 'string' && r.etag ? { etag: r.etag } : {}),
     ...(typeof r.config_hash === 'string' && r.config_hash ? { config_hash: r.config_hash } : {}),
     ...(typeof r.last_request_at_ms === 'number' && r.last_request_at_ms > 0 ? { last_request_at_ms: r.last_request_at_ms } : {}),
@@ -388,6 +392,7 @@ export class ClientConfigManager {
 
     const next = normalizeRemoteConfigCache({
       ...current,
+      publicChatCatalogVersion: 1,
       etag,
       config_hash: configHash || current.config_hash,
       active: {
@@ -1323,9 +1328,26 @@ export function getConfiguredProviderModels(providerId: string): { models: Provi
   if (!id) return null;
   const cfg = loadModelCatalog();
   if (!Object.prototype.hasOwnProperty.call(cfg.providers, id)) return null;
-  return {
-    models: cfg.providers[id].map(cloneProviderModelEntry),
-  };
+  const models = cfg.providers[id];
+  if (id === ORKAS_API_PROVIDER && models.length === 2 && !readRemoteConfigCache().publicChatCatalogVersion) {
+    // Older clients cached the two pre-release tiers. Keep their operational
+    // limits by ID, but use this release's lineup until a new payload arrives.
+    const byId = new Map(models.map(row => [row.id, row]));
+    if (byId.has('orkas-llm-1.5') && byId.has('orkas-llm-1.5-pro')) {
+      return { models: ORKAS_API_LLM_MODELS.map(model => {
+        const remote = byId.get(model.id);
+        return {
+          ...cloneProviderModelEntry(model),
+          ...(remote?.template && { template: remote.template }),
+          ...(remote?.contextWindow && { contextWindow: remote.contextWindow }),
+          ...(remote?.maxTokens && { maxTokens: remote.maxTokens }),
+          ...(remote?.supportsVision !== undefined && { supportsVision: remote.supportsVision }),
+          ...(remote?.maxInputImages !== undefined && { maxInputImages: remote.maxInputImages }),
+        };
+      }) };
+    }
+  }
+  return { models: models.map(cloneProviderModelEntry) };
 }
 
 export function hasServerProviderModelList(providerId: string): boolean {

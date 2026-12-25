@@ -24,12 +24,7 @@ Read this file for every new LLM-managed Agent and whenever one of these fields 
 
 Creating in an unbound session requires `<name>`, `<workflow>`, `<tools>` even when intentionally empty, and a valid `<category>`. Include `<knowhow>` and `<standards>` unless the source gives no basis. Editing is patch-style: emit only changed fields. A present list-like field is full replacement; an empty tag deliberately clears it.
 
-Mutation controls are a closed contract:
-
-- Unbound create: `<operation>create</operation>` with no `<agent_id>`.
-- Unbound edit: `<operation>edit</operation>` with the canonical id of an existing Agent in `<agent_id>`.
-- Bound edit: omit both fields; the host supplies and locks the target.
-- During a host correction, preserve the rejected operation. Never turn edit into create or create into edit. If an edit target is unresolved, ask the user and emit no replacement create.
+Follow `Decide create versus edit` in the root Skill for session binding, operation, target, and host corrections.
 
 Do not emit `<profile>`, structured workflow arrays, runtime counters, seed memory, `tool_list`, or unknown fields.
 

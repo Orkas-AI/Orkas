@@ -15,6 +15,7 @@ import { createAutoTasksTool } from '../../../../src/main/features/auto_tasks_to
 import { createChatHistoryTool } from '../../../../src/main/model/core-agent/chat-history-tools';
 import { createFileTools, createLocalTools } from '../../../../src/main/model/core-agent/local-tools';
 import { createGenerateSpeechTool } from '../../../../src/main/model/core-agent/generate-speech-tool';
+import { createScreenCaptureTool } from '../../../../src/main/model/core-agent/screen-capture-tool';
 import { createImageGenTool } from '../../../../src/main/model/core-agent/image-gen-tool';
 import { createImageStudioTool } from '../../../../src/main/model/core-agent/image-studio-tool';
 import { createLibraryTool } from '../../../../src/main/model/core-agent/kb-tools';
@@ -99,6 +100,7 @@ export function enumerateAllInjectedTools(): AgentTool[] {
   tools.push(...createFileTools({ userId, cid }));
   tools.push(createLibraryTool({ userId }));
   tools.push(createChatHistoryTool({ userId }));
+  tools.push(createScreenCaptureTool({userId, cid, kind: 'gconv', agentId: ''}));
   tools.push(createImageGenTool({ userId, cid }));
   tools.push(createVideoGenTool({ userId, cid }));
   tools.push(createGenerateSpeechTool({ userId, cid }));
@@ -145,6 +147,7 @@ export function enumerateAllInjectedToolNames(): Set<string> {
     'marketplace_request_install',
     'dispatch_to',
     'hand_off_to',
+    'submit_handoff',
     'manage_dispatched_task',
     'run_worker',
     'open_app_view',

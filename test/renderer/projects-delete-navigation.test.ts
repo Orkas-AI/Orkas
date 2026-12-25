@@ -179,6 +179,24 @@ describe('project delete navigation', () => {
     expect(html).toContain('data-project-running-chip="p1" hidden');
   });
 
+  it.each([
+    [{ tasks: [{ id: 'one' }], partial: false }, 'project.delete_confirm_auto_suffix:1'],
+    [{ tasks: [{ id: 'one' }], partial: true }, 'project.delete_confirm_auto_unknown'],
+    [{ tasks: [], partial: true }, 'project.delete_confirm_auto_unknown'],
+    [{ ok: false }, 'project.delete_confirm_auto_unknown'],
+  ] as const)('warns about all project automations without inventing counts for %j', async (response, suffix) => {
+    const context = loadProjectsRenderer({ afterProjects: [], afterConversations: [] });
+    context.__setProjectsCache([{ project_id: 'p_delete', name: 'Reports' }]);
+    context.t = (key: string, values: any) => values?.n ? key + ':' + values.n : key;
+    const calls: string[] = [];
+    context.window.orkas.invoke = async (channel: string) => { calls.push(channel); return response; };
+    let message = '';
+    context.uiConfirmDanger = async (options: any) => { message = options.message; return false; };
+    await context._confirmDeleteProject('p_delete');
+    expect(message).toBe('project.delete_confirm_body_empty ' + suffix);
+    expect(calls).toEqual(['autoTasks.list']);
+  });
+
   it('moves from the deleted detail page to the next project', async () => {
     const context = loadProjectsRenderer({
       afterProjects: [

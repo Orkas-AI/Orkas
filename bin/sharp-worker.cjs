@@ -4,7 +4,7 @@ const { fork, spawnSync } = require('node:child_process');
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const IDLE_TIMEOUT_MS = 30_000;
-const WEBP_PREVIEW_MAX_PIXELS = 100_000_000;
+const IMAGE_PREVIEW_MAX_PIXELS = 100_000_000;
 
 function failure(code, message) {
   return Object.assign(new Error(`${code}: ${message}`), { code });
@@ -86,7 +86,7 @@ function createSharpClient({ nodeExecutable, workerPath = __filename, timeoutMs 
         : item.operation === 'metadata'
         ? result && typeof result.format === 'string' && result.width > 0 && result.height > 0
         : result && Buffer.isBuffer(result.data) && result.data.length > 0 && result.info?.size === result.data.length
-          && (item.operation !== 'webp-preview' || (result.sourceWidth > 0 && result.sourceHeight > 0));
+          && (item.operation !== 'image-preview' || (result.sourceWidth > 0 && result.sourceHeight > 0));
       if (message.ok === true && valid) item.resolve(result);
       else item.reject(failure(message.code === 'E_IMAGE_RUNTIME_ELECTRON' ? message.code : 'E_IMAGE_PROCESS',
         message.code === 'E_IMAGE_RUNTIME_ELECTRON'
@@ -127,13 +127,15 @@ function createSharpClient({ nodeExecutable, workerPath = __filename, timeoutMs 
 async function processImage(operation, buffer, options = {}) {
   if (process.versions.electron) throw failure('E_IMAGE_RUNTIME_ELECTRON', 'Stock Node is required.');
   if (!Buffer.isBuffer(buffer) || !buffer.length) throw failure('E_IMAGE_PROCESS', 'Image bytes are required.');
-  if (!['metadata', 'encode', 'psd-check', 'webp-preview'].includes(operation)) throw failure('E_IMAGE_PROCESS', 'Unknown image operation.');
+  if (!['metadata', 'encode', 'psd-check', 'image-preview'].includes(operation)) throw failure('E_IMAGE_PROCESS', 'Unknown image operation.');
   const sharp = require('sharp');
-  if (operation === 'webp-preview') {
+  if (operation === 'image-preview') {
     const { maxDim, quality } = options;
-    const image = sharp(buffer, { failOn: 'error', limitInputPixels: WEBP_PREVIEW_MAX_PIXELS });
+    const image = sharp(buffer, { failOn: 'error', limitInputPixels: IMAGE_PREVIEW_MAX_PIXELS });
     const metadata = await image.metadata();
-    if (metadata.format !== 'webp') throw failure('E_IMAGE_PROCESS', 'WebP input is required.');
+    if (metadata.format !== 'webp' && !(metadata.format === 'heif' && metadata.compression === 'av1')) {
+      throw failure('E_IMAGE_PROCESS', 'WebP or AVIF input is required.');
+    }
     const { width: sourceWidth, height: sourceHeight } = metadata.autoOrient;
     const { data, info } = await image.autoOrient()
       .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })

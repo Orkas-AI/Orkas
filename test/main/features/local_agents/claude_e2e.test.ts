@@ -179,9 +179,45 @@ if (${version === '2.0.0'} && (args.includes('--include-hook-events') || args.in
       signal: new AbortController().signal, onEvent: event => events.push(event), timeoutMs: 3_000,
     });
     expect(events.filter(event => event.type === 'done')).toEqual([
-      expect.objectContaining({ type: 'done', status: 'failed', error: 'API connection failed' }),
+      expect.objectContaining({ type: 'done', status: 'failed', error: 'API connection failed', failureSource: 'protocol_result' }),
     ]);
+    expect(events.at(-1)).not.toHaveProperty('exitCode');
     expect(events).not.toContainEqual(expect.objectContaining({ type: 'status', status: 'result' }));
+  });
+
+  // Record shapes from Claude Code 2.1.340 against a local fake API (2026-12-14).
+  it.each([
+    {
+      label: 'a gateway 503',
+      assistant: { error: 'server_error', stop: 'stop_sequence',
+        text: 'API Error: 503 service unavailable: no available accounts. This is a server-side issue, usually temporary.' },
+      result: { api_error_status: 503, stop_reason: 'stop_sequence' },
+      expected: { upstreamStatus: 503, upstreamErrorKind: 'server_error' },
+    },
+    {
+      label: 'a safeguards refusal',
+      assistant: { error: 'invalid_request', stop: 'refusal',
+        text: "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)." },
+      result: { api_error_status: null, stop_reason: 'refusal' },
+      expected: { upstreamRefused: true, upstreamErrorKind: 'invalid_request' },
+    },
+  ])('reports the upstream facts of $label on the failed terminal', async ({ assistant, result, expected }) => {
+    const fake = writeNodeExecutable(tmpDir, 'claude', emitAfterPrompt([
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-upstream' }),
+      JSON.stringify({ type: 'assistant', parent_tool_use_id: null, error: assistant.error,
+        message: { id: 'err-1', stop_reason: assistant.stop, content: [{ type: 'text', text: assistant.text }] } }),
+      JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: assistant.text, ...result }),
+    ]) + "process.stdin.on('end', () => process.exit(1));\n");
+    const events: any[] = [];
+    await claudeBackend.run({
+      binPath: fake, prompt: 'Inspect the fixture', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: event => events.push(event), timeoutMs: 3_000,
+    });
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toEqual([expect.objectContaining({ status: 'failed', error: assistant.text, ...expected })]);
+    for (const key of ['upstreamStatus', 'upstreamRefused']) {
+      if (!(key in expected)) expect(done[0]).not.toHaveProperty(key);
+    }
   });
 
   it('keeps forwarded child reports out of the reply across background continuation', async () => {
@@ -481,10 +517,12 @@ process.stdin.once('data', () => {
     });
   });
 
-  it('reports failed status when the CLI exits non-zero', async () => {
+  it.each([0, 7])('reports process exit %s after partial output without a terminal result', async (exitCode) => {
+    const partial = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Partial reply.' }] } });
     const fake = writeNodeExecutable(tmpDir, 'claude', `
-process.stderr.write('boom: model unavailable\\n');
-process.exit(7);
+process.stdin.once('data', () => {
+  process.stdout.write(${JSON.stringify(partial + '\n')}, () => process.exit(${exitCode}));
+});
 `);
     const events: any[] = [];
     await claudeBackend.run({
@@ -494,9 +532,11 @@ process.exit(7);
       onEvent: e => events.push(e),
       timeoutMs: 5000,
     });
-    const done = events[events.length - 1];
-    expect(done.status).toBe('failed');
-    expect(done.error).toMatch(/exited with code 7|reported error/);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'Partial reply.' }));
+    expect(events.filter(event => event.type === 'done')).toEqual([
+      expect.objectContaining({ status: 'failed', failureSource: 'process_exit', exitCode }),
+    ]);
+    expect(events.at(-1).error).toMatch(/exited with code 7|reported error/);
   });
 
   it('reports a spawn failure as one terminal event', async () => {
@@ -516,8 +556,11 @@ process.exit(7);
       status: 'failed',
       error: expect.stringMatching(/ENOENT|not found/i),
       failureKind: 'cli_spawn',
+      failureSource: 'spawn_error',
+      systemCode: 'ENOENT',
       retrySafe: true,
     });
+    expect(events.at(-1)).not.toHaveProperty('exitCode');
     expect(events.filter(event => event.type === 'done')).toHaveLength(1);
   });
 

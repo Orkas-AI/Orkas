@@ -17,7 +17,7 @@ const contract = require('../../../bin/auto-tasks-contract.cjs');
 const EDIT_FIELDS = ['title', 'content', 'schedule', 'enabled', 'end_condition', 'recipient', 'skill', 'connector', 'attachments', 'project_id'];
 
 function taskView(task: autoTasks.AutoTask) {
-  const { device_id: _deviceId, conversation_id: _conversationId, ...view } = task;
+  const { device_id: _deviceId, conversation_id: _conversationId, catch_up_since: _catchUpSince, ...view } = task;
   return view;
 }
 
@@ -61,7 +61,11 @@ export function createAutoTasksTool(opts: {
       const fields = action === 'list' ? ['action', 'project_id', 'offset', 'limit', 'enabled']
         : action === 'create' ? ['action', ...EDIT_FIELDS]
           : action === 'update' ? ['action', 'task_id', ...EDIT_FIELDS] : ['action', 'task_id'];
-      if (Object.keys(data).some((key) => !fields.includes(key))) return fail(`Unrelated fields; allowed for ${action}: ${fields.join(', ')}`);
+      const unrelated = Object.keys(data).filter((key) => !fields.includes(key));
+      if (unrelated.length) {
+        const allowed = fields.filter((key) => key in schema.shape);
+        return fail(`Unrelated fields: ${unrelated.join(', ')}. Allowed for ${action}: ${allowed.join(', ')}`);
+      }
       if (action !== 'list' && action !== 'create' && !taskId) return fail('task_id is required; list automations to find it');
       if (action === 'create' && (!data.content?.trim() || !data.schedule)) return fail('create requires content and schedule');
       if (action === 'update' && !EDIT_FIELDS.some((key) => data[key] !== undefined)) return fail('update requires at least one changed field');
@@ -106,6 +110,7 @@ export function createAutoTasksTool(opts: {
           sourceAttachmentCid: opts.cid, projectId: opts.projectId,
           ...(opts.projectId === undefined && action !== 'create'
             ? { expectedSourceProjectId: current?.project_id ?? null } : {}),
+          // A task created here runs here.
           ...(opts.cid ? { conversationId: opts.cid } : {}),
         });
         if (!result.ok && result.error && !/^[a-z][a-z0-9_]*$/.test(result.error)) return fail('automation operation failed');

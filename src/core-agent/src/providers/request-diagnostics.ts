@@ -1,7 +1,11 @@
+import {
+  CHROMIUM_CERTIFICATE_CODES, CHROMIUM_TLS_PROTOCOL_CODES, NODE_CERTIFICATE_CODES, NODE_TLS_PROTOCOL_CODES,
+} from '../shared/tls-codes.js';
 import { PROVIDER_TOOL_STOP_CONFLICT } from '../shared/errors.js';
 import { responsesRejectedInput, type ResponsesRejectedInput } from './responses-status-diagnostics.js';
 import { toolArgumentsFailure, type ToolArgumentsFailure } from './tool-input-diagnostics.js';
 import { providerErrorFacts } from '../shared/provider-error-facts.js';
+import type { StreamObservation } from './provider-error-capture.js';
 
 /** Metadata only: this observer never changes errors used by retry policy. */
 export interface ProviderRequestFailure {
@@ -12,6 +16,10 @@ export interface ProviderRequestFailure {
   aborted: boolean;
   source: ProviderFailureSource;
   lastEvent: string;
+  /** SDK events observed, not executed tools or validated call/result pairs. */
+  toolStream?: { starts: number; deltas: number; ends: number };
+  responseKind?: 'sse' | 'json' | 'html' | 'other' | 'unknown';
+  streamState?: StreamObservation;
   requestSequence?: number;
   /** Host-local admission round for a capacity skip, before any adapter call. */
   requestRound?: number;
@@ -59,8 +67,7 @@ const DIAGNOSTIC_CODES = new Set([
   'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
   'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
-  'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
-  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+  ...NODE_CERTIFICATE_CODES, ...NODE_TLS_PROTOCOL_CODES,
   'invalid_request_error', 'invalid_function_parameters', 'invalid_json_schema',
   'unsupported_parameter', 'unsupported_value', 'missing_required_parameter',
   'context_length_exceeded', 'model_not_found', 'authentication_error',
@@ -74,11 +81,11 @@ const DIAGNOSTIC_CODES = new Set([
 // structured code. Accept only complete tokens at the fetch rejection boundary;
 // provider bodies, payload hooks and display prose never use this projection.
 const CHROMIUM_TRANSPORT_CODES = new Set([
-  'net::ERR_EMPTY_RESPONSE', 'net::ERR_SSL_PROTOCOL_ERROR', 'net::ERR_CONNECTION_CLOSED',
+  'net::ERR_HTTP2_PROTOCOL_ERROR', 'net::ERR_EMPTY_RESPONSE', 'net::ERR_SSL_PROTOCOL_ERROR', 'net::ERR_CONNECTION_CLOSED',
   'net::ERR_CONNECTION_RESET', 'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_TIMED_OUT',
   'net::ERR_TIMED_OUT', 'net::ERR_NAME_NOT_RESOLVED', 'net::ERR_INTERNET_DISCONNECTED',
   'net::ERR_NETWORK_CHANGED', 'net::ERR_PROXY_CONNECTION_FAILED', 'net::ERR_TUNNEL_CONNECTION_FAILED',
-  'net::ERR_CERT_AUTHORITY_INVALID', 'net::ERR_CERT_DATE_INVALID', 'net::ERR_CERT_COMMON_NAME_INVALID',
+  ...[...CHROMIUM_CERTIFICATE_CODES, ...CHROMIUM_TLS_PROTOCOL_CODES].map(code => 'net::' + code),
 ]);
 
 function safeCode(error: unknown): string {
@@ -121,6 +128,8 @@ export function createRequestDiagnostics(
   if (onFailure && requestSequence !== undefined) requestSequences.set(onFailure, requestSequence);
   let source: ProviderFailureSource = 'unknown';
   let lastEvent = 'none';
+  let starts = 0, deltas = 0, ends = 0;
+  let responseKind: ProviderRequestFailure['responseKind'];
   let phase: ProviderRequestFailure['phase'] = 'unknown';
   let status: number | undefined;
   let code = 'unknown';
@@ -133,13 +142,24 @@ export function createRequestDiagnostics(
   let streamErrorObserved = false;
   let streamErrorCode = 'unknown';
   let rejectedInput: ResponsesRejectedInput | undefined;
-  const onResponse = (response: { status: number }) => {
+  const onResponse = (response: { status: number; headers?: Headers | Record<string, string> }) => {
     phase = 'after_response';
     status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599
       ? response.status : undefined;
+    // Retain only the media class, never parameters or the original header.
+    try {
+      const raw = response.headers instanceof Headers ? response.headers.get('content-type')
+        : response.headers?.['content-type'] ?? response.headers?.['Content-Type'];
+      if (raw) {
+        const mime = raw.slice(0, 128).split(';', 1)[0].trim().toLowerCase();
+        responseKind = mime === 'text/event-stream' ? 'sse' : mime === 'text/html' ? 'html'
+          : mime === 'application/json' || mime.endsWith('+json') ? 'json' : 'other';
+      }
+    } catch { /* Optional diagnostics cannot affect delivery. */ }
   };
   const requestFetch: typeof globalThis.fetch = async (input, init) => {
     phase = 'before_response';
+    responseKind = undefined;
     status = undefined;
     code = 'unknown';
     source = 'unknown';
@@ -196,6 +216,9 @@ export function createRequestDiagnostics(
     requestFetch,
     observeEvent(type: string): void {
       // Retain the event preceding failure, not the generic terminal error.
+      if (type === 'toolcall_start') starts++;
+      else if (type === 'toolcall_delta') deltas++;
+      else if (type === 'toolcall_end') ends++;
       if (type !== 'error') lastEvent = STREAM_EVENTS.has(type) ? type : 'unknown';
     },
     async observePayload<T>(operation: () => T | Promise<T>): Promise<T> {
@@ -210,7 +233,8 @@ export function createRequestDiagnostics(
         throw error;
       }
     },
-    report(error: unknown, aborted = false, boundary: ProviderFailureSource = 'unknown', responsesStatus?: Record<string, unknown>): ProviderRequestFailure | undefined {
+    report(error: unknown, aborted = false, boundary: ProviderFailureSource = 'unknown',
+      responsesStatus?: Record<string, unknown>, streamState?: StreamObservation): ProviderRequestFailure | undefined {
       if (reported) return undefined;
       reported = true;
       const existingCode = code === 'unknown' ? safeCode(error) : code;
@@ -229,6 +253,12 @@ export function createRequestDiagnostics(
       };
       // Only a failed request copies/sanitizes this small metadata record.
       if (!failure.aborted) {
+        if (starts || deltas || ends) failure.toolStream = { starts, deltas, ends };
+        if (phase === 'after_response') {
+          failure.responseKind = responseKind ?? 'unknown';
+          if (streamState) failure.streamState = streamState;
+          else if (streamErrorObserved) failure.streamState = 'error_frame';
+        }
         try { failure.contextBudget = safeContextBudget(contextBudget); } catch { /* Best effort. */ }
       }
       try { if (onFailure) { onFailure({ ...failure }); observed = true; } } catch { /* Best-effort observer. */ }

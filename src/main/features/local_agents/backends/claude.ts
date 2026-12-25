@@ -27,6 +27,7 @@ import {
   type LocalCliPermissionDecision,
   StderrTail,
   spawnCli,
+  cliProcessErrorFacts,
   reapCliAfterProtocolTerminal,
   armKillWatchdog,
   LineSplitter,
@@ -77,6 +78,7 @@ export const claudeBackend: LocalBackend = {
     const completedTurnTexts: string[] = [];
     let resultStatus: 'completed' | 'failed' | undefined;
     let resultError: string | undefined;
+    let assistantErrorKind: string | undefined;
     let resultUsage: Record<string, number | string> | undefined;
     let activeInputOpen = false;
     let finishRun: (
@@ -594,6 +596,9 @@ export const claudeBackend: LocalBackend = {
       // `status:'usage'` event so the rail shows a live token
       // counter (matches the codex / opencode parity — claude only
       // emits one usage record otherwise, at the terminal result).
+      if (obj?.type === 'assistant' && !obj.parent_tool_use_id && typeof obj.error === 'string' && obj.error) {
+        assistantErrorKind = obj.error;
+      }
       if (obj?.type === 'assistant' && obj?.message?.usage) {
         const inc = extractClaudeUsage({ usage: obj.message.usage, message: { model: obj.message.model } });
         if (inc) {
@@ -636,7 +641,15 @@ export const claudeBackend: LocalBackend = {
         resultError = ev.terminal.error;
         resultUsage = ev.terminal.usage as typeof resultUsage;
         const combinedOutput = completedTurnTexts.join('\n\n');
+        const failedUpstream = resultStatus === 'failed' ? {
+          failureSource: 'protocol_result',
+          ...(ev.terminal.upstreamStatus !== undefined ? { upstreamStatus: ev.terminal.upstreamStatus } : {}),
+          ...(ev.terminal.refused ? { upstreamRefused: true } : {}),
+          ...(assistantErrorKind ? { upstreamErrorKind: assistantErrorKind } : {}),
+        } : {};
+        assistantErrorKind = undefined;
         const terminalExtra = {
+          ...failedUpstream,
           output: combinedOutput,
           finalMessageText: resultText,
           ...(resultError ? { error: resultError, stderrTail: tail.toString() } : {}),
@@ -744,6 +757,7 @@ export const claudeBackend: LocalBackend = {
           error: (err as Error).message,
           stderrTail: tail.toString(),
           failureKind: 'cli_spawn',
+          ...cliProcessErrorFacts(err, child.pid !== undefined),
           retrySafe: true,
         });
       });
@@ -777,7 +791,11 @@ export const claudeBackend: LocalBackend = {
         // Non-zero exit OR result subtype indicated error — surface tail.
         const err = resultError
           || (code !== 0 ? `claude exited with code ${code}` : 'claude reported error in result');
-        finish('failed', { error: err, output: combinedOutput, finalMessageText: resultText, stderrTail: tail.toString(), usage: resultUsage });
+        finish('failed', {
+          error: err, output: combinedOutput, finalMessageText: resultText,
+          stderrTail: tail.toString(), usage: resultUsage,
+          failureSource: 'process_exit', ...(code === null ? {} : { exitCode: code }),
+        });
       });
     });
   },
@@ -912,6 +930,13 @@ export type ClaudeParseState = {
   /** Whether text for `lastFullMessageId` has already been emitted (streamed
    *  partials or an earlier full record of the same message). */
   lastFullMessageEmittedText?: boolean;
+  /** Message the main stream opened last. Unlike `messageId`, it survives the
+   *  full record the CLI writes between a text block and the next block. */
+  streamMessageId?: string;
+  /** Last main message whose text was emitted, and last one reported as
+   *  working commentary. */
+  textMessageId?: string;
+  commentaryMessageId?: string;
   /** callId -> tool name, captured from the assistant `tool_use` block so the
    *  `tool_result` branch can tell agent-produced media apart from a file the
    *  agent merely read. Optional: callers that only care about text (and the
@@ -929,6 +954,16 @@ function startClaudeMessage(state: ClaudeParseState, nativeId?: unknown): string
   return state.messageId;
 }
 
+/** A message that calls a tool continues the work, so its text is a working
+ * note rather than the reply. The tool block is the earliest protocol fact that
+ * says so; `stop_reason: "tool_use"` only follows after the whole tool input has
+ * streamed. Reported once per message, and only when it has text. */
+function claudeCommentaryEvent(state: ClaudeParseState, itemId?: string): LocalEvent | undefined {
+  if (!itemId || state.textMessageId !== itemId || state.commentaryMessageId === itemId) return undefined;
+  state.commentaryMessageId = itemId;
+  return { type: 'message-commentary', itemId };
+}
+
 export function mapClaudeEvent(
   obj: any,
   _sessionIdSoFar: string | undefined,
@@ -944,6 +979,8 @@ export function mapClaudeEvent(
         text: string;
         error?: string;
         usage?: Record<string, number | string>;
+        upstreamStatus?: number;
+        refused?: boolean;
       };
     } {
   if (!obj || typeof obj !== 'object') return undefined;
@@ -1143,7 +1180,7 @@ export function mapClaudeEvent(
     if (!inner || typeof inner !== 'object') return undefined;
     const innerType = inner.type;
     if (innerType === 'message_start') {
-      startClaudeMessage(partialState, inner.message?.id);
+      partialState.streamMessageId = startClaudeMessage(partialState, inner.message?.id);
       partialState.sawTextStreamEvent = false;
       return undefined;
     }
@@ -1152,6 +1189,7 @@ export function mapClaudeEvent(
       if (d?.type === 'text_delta' && typeof d.text === 'string' && d.text.length) {
         if (!partialState.messageId) startClaudeMessage(partialState);
         partialState.sawTextStreamEvent = true;
+        partialState.textMessageId = partialState.messageId;
         return { event: { type: 'text-delta', text: d.text, itemId: partialState.messageId } };
       }
       if (d?.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking.length) {
@@ -1173,7 +1211,10 @@ export function mapClaudeEvent(
       // Same reason `input_json_delta` is intentionally not rendered
       // (see the content_block_delta branch above) — we wait for the
       // assistant block to emit one row with the complete input.
-      return undefined;
+      // The block does settle what this message's text is, though.
+      const commentary = inner.content_block?.type === 'tool_use'
+        ? claudeCommentaryEvent(partialState, partialState.streamMessageId) : undefined;
+      return commentary ? { event: commentary } : undefined;
     }
     return undefined;
   }
@@ -1222,6 +1263,7 @@ export function mapClaudeEvent(
                 tool: 'Agent', callId: parentToolUseId, message: part.text,
               }
             : { type: 'text-delta', text: part.text, itemId });
+          partialState.textMessageId = itemId;
         }
         continue;
       }
@@ -1239,6 +1281,10 @@ export function mapClaudeEvent(
         if (useCallId && partialState.toolNamesByCallId) {
           partialState.toolNamesByCallId.set(useCallId, useToolName);
         }
+        // Older CLIs send no partial blocks; the full record is then the first
+        // sign that this message calls a tool.
+        const commentary = parentToolUseId ? undefined : claudeCommentaryEvent(partialState, itemId);
+        if (commentary) events.push(commentary);
         events.push({
             type: 'tool-event',
             tool: useToolName,
@@ -1266,14 +1312,16 @@ export function mapClaudeEvent(
             ? part.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('\n')
             : '';
         const callId = String(part.tool_use_id || '');
+        const isError = part.is_error === true;
         events.push({
-            type: 'tool-event',
-            tool: 'tool_result',
-            callId,
-            phase: 'result',
-            output: out,
+          type: 'tool-event',
+          tool: 'tool_result',
+          callId,
+          phase: 'result',
+          output: out,
+          ...(isError ? { isError: true } : {}),
         });
-        const mediaItems = claudeToolResultImages(part.content);
+        const mediaItems = isError ? [] : claudeToolResultImages(part.content);
         const originTool = callId
           ? partialState.toolNamesByCallId?.get(callId) || ''
           : '';
@@ -1325,7 +1373,12 @@ export function mapClaudeEvent(
         status: ok ? 'result' : 'error',
         ...(usage ? { usage } : {}),
       },
-      terminal: { status: ok ? 'completed' : 'failed', text, error, usage },
+      terminal: {
+        status: ok ? 'completed' : 'failed', text, error, usage,
+        ...(!ok && Number.isInteger(obj.api_error_status) && obj.api_error_status >= 400 && obj.api_error_status <= 599
+          ? { upstreamStatus: obj.api_error_status } : {}),
+        ...(!ok && obj.stop_reason === 'refusal' ? { refused: true } : {}),
+      },
     };
   }
   return undefined;

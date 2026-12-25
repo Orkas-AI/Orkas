@@ -15,6 +15,7 @@
   const _appsLog = (typeof createLogger === 'function') ? createLogger('saved-apps') : { warn: () => {}, error: () => {} };
   let _appsCache = null; // last fetched list (for the i18n-change re-render)
   let _appsLocalCache = null;
+  let _unavailableAppIds = new Set();
   let _appsLoadGeneration = 0;
   let _appsBuiltinCache = [];
   let _editRequest = null;
@@ -364,6 +365,7 @@
     const target = targetId.trim();
     const byId = apps.find(app => app.id === target);
     if (byId) return byId;
+    if (result.unavailableAppIds?.length) return null;
     const matches = apps.filter(app => app.title === target);
     return matches.length === 1 ? matches[0] : null;
   }
@@ -740,6 +742,7 @@
   function _renderApps(apps) {
     const grid = document.getElementById('apps-grid');
     const empty = document.getElementById('apps-empty');
+    const warning = document.getElementById('apps-list-warning');
     const countEl = document.getElementById('apps-page-header-count');
     if (!grid) return;
     const focused = document.activeElement;
@@ -760,8 +763,14 @@
     const platform = validApps.filter(app => app.source === 'builtin');
     // Preserve each owning pool's existing order.
     const list = custom.concat(platform);
-    if (empty) empty.style.display = list.length ? 'none' : '';
-    if (countEl) countEl.textContent = list.length ? String(list.length) : '';
+    const partial = _unavailableAppIds.size > 0;
+    if (warning) {
+      warning.hidden = !partial;
+      const message = partial ? _t('apps.list_partial', 'Some apps could not be loaded.') : '';
+      if (warning.textContent !== message) warning.textContent = message;
+    }
+    if (empty) empty.style.display = list.length || partial ? 'none' : '';
+    if (countEl) countEl.textContent = list.length && !partial ? String(list.length) : '';
     grid.classList.add('is-sectioned');
     const sections = new Map();
     for (const [source, label, rows] of [
@@ -914,7 +923,7 @@
 
   function repaintSavedApps() {
     if (!_appsLocalCache) return;
-    _appsCache = _appsLocalCache.concat(_appsBuiltinCache);
+    _appsCache = _appsLocalCache.concat(_appsBuiltinCache).filter(app => !_unavailableAppIds.has(app.id));
     _renderApps(_appsCache);
   }
 
@@ -927,6 +936,7 @@
       _createDraft = null;
       _appsCache = null;
       _appsLocalCache = null;
+      _unavailableAppIds = new Set();
       _closeRowMenu();
       _renderApps([]);
     }
@@ -942,7 +952,8 @@
       if (!r || r.ok === false || !Array.isArray(r.apps)) throw new Error('saved_app_list_failed');
       _appsLocalCache = r.apps;
       _appsBuiltinCache = Array.isArray(r.builtinApps) ? r.builtinApps : [];
-      _appsCache = r.apps.concat(_appsBuiltinCache);
+      _unavailableAppIds = new Set(Array.isArray(r.unavailableAppIds) ? r.unavailableAppIds : []);
+      return repaintSavedApps();
     } catch (_) {
       if(request!==_appsLoadGeneration)return;
       _appsLog.warn('savedApps.list failed', { error_code: 'saved_app_list_failed' });

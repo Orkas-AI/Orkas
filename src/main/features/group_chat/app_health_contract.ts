@@ -1,14 +1,13 @@
 /** Shared result semantics for the host probe and its evaluation fixture. The
- * default snapshot omits external CLI version probes. */
+ * default snapshot omits external CLI versions and operation permissions. */
 export const APP_HEALTH_DOMAINS = ['model', 'connectors', 'kb', 'tasks'] as const;
-export const APP_HEALTH_QUERY_DOMAINS = [...APP_HEALTH_DOMAINS, 'local_agents'] as const;
+export const APP_HEALTH_QUERY_DOMAINS = [...APP_HEALTH_DOMAINS, 'local_agents', 'permissions'] as const;
 export type AppHealthDomain = typeof APP_HEALTH_QUERY_DOMAINS[number];
-export const APP_HEALTH_DOMAIN_DESCRIPTION = 'Optional single domain; tasks checks running conversations; local_agents checks detected CLI versions, compatibility and saved Agent configuration, not login or execution. Omit for model, connectors, kb and tasks.';
+export const APP_HEALTH_DOMAIN_DESCRIPTION = 'Omit for model, connectors, kb and tasks. tasks checks running conversations. local_agents checks CLI versions, compatibility and saved Agents, not login or execution. permissions reports the current Orkas operation mode, excluding native CLI permissions.';
 
 export const APP_HEALTH_TOOL_DESCRIPTION =
-  'Read-only Orkas health snapshot. Model: saved chat models in priority order (first 50; entries_truncated flags more), availability, credential presence, custom protocol/limits; no live test. '
-  + 'Tasks: other phase counts can overlap; unknown means unobserved work. '
-  + 'ok means collection completed; diagnostic_status succeeded means facts returned, not healthy; failed means actual state unknown. '
+  'Read-only Orkas health. Model: first 50 saved chat models in priority order, availability, credential presence and custom protocol/limits. entries_truncated flags more. No live test. '
+  + 'Task phase counts can overlap. ok means collected. diagnostic_status succeeded means facts, not healthy; failed means unknown. '
   + 'No credentials, paths, provider error text or conversation content.';
 
 export function appHealthProbeSucceeded<T extends object>(facts: T) {

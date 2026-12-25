@@ -7,8 +7,21 @@ vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, copyFile: vi.fn(actual.copyFile) };
 });
-const quote = vi.hoisted(() => ({ available: true, calls: 0 }));
-vi.mock('../../../src/main/features/video_production_services', () => ({ checkVideoProductionServices: async (intents: any[]) => { quote.calls++; return { sufficient: quote.available, external_billing_estimate_available: false, externally_billed_segment_ids: quote.available ? intents.map(i => i.segment_id) : [], unavailable_segment_ids: quote.available ? [] : intents.map(i => i.segment_id), segments: [] }; } }));
+const quote = vi.hoisted(() => ({ available: true, calls: 0, beforeReply: undefined as (() => void) | undefined }));
+vi.mock('../../../src/main/features/video_production_services', () => ({
+  checkVideoProductionServices: async (intents: Array<{ segment_id: string }>) => {
+    quote.calls++;
+    quote.beforeReply?.();
+    const ids = intents.map(intent => intent.segment_id);
+    return {
+      sufficient: quote.available,
+      external_billing_estimate_available: false,
+      externally_billed_segment_ids: quote.available ? ids : [],
+      unavailable_segment_ids: quote.available ? [] : ids,
+      segments: [],
+    };
+  },
+}));
 let beginTimelineGeneration: typeof import('../../../src/main/features/video_production_spend').beginTimelineGeneration;
 let finishTimelineGeneration: typeof import('../../../src/main/features/video_production_spend').finishTimelineGeneration;
 let importProductionFile: typeof import('../../../src/main/features/video_production_spend').importProductionFile;
@@ -22,11 +35,53 @@ const userId = 'video-local-user', scope = 'conversation-1';
 const intent = { segment_id: 'request', kind: 'video' as const, prompt: 'A lamp', duration: 8 };
 function begin(request: Record<string, unknown> = { prompt: 'A lamp' }, extra: Record<string, unknown> = {}) { return beginTimelineGeneration({ userId, scope, productionDirAbs: path.join(root, 'ad'), allowedRoots: [root], kind: 'video', intent, requestedAbs: path.join(root, 'ad', 'shots', 'one.mp4'), request, ...extra }); }
 beforeEach(async () => {  
-root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'video-public-production-'))); previous = process.env.ORKAS_WORKSPACE_ROOT; process.env.ORKAS_WORKSPACE_ROOT = root; quote.available = true; quote.calls = 0; vi.resetModules();
+root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'video-public-production-'))); previous = process.env.ORKAS_WORKSPACE_ROOT; process.env.ORKAS_WORKSPACE_ROOT = root; quote.available = true; quote.calls = 0; quote.beforeReply = undefined; vi.resetModules();
   ({ beginTimelineGeneration, finishTimelineGeneration, importProductionFile, productionRequestFingerprint, importProductionAttachments, recordProductionAsset, releaseProductionSpend } = await import('../../../src/main/features/video_production_spend'));
   ({ productionRequestHold } = await import('../../../src/main/features/video_production_budget'));
 });
 afterEach(() => { if (previous === undefined) delete process.env.ORKAS_WORKSPACE_ROOT; else process.env.ORKAS_WORKSPACE_ROOT = previous; fs.rmSync(root, { recursive: true, force: true }); });
+
+describe('canvas generation policy', () => {
+  async function verifiedCut(limits: Record<string, unknown> = {}) {
+    const production = path.join(root, 'ad');
+    const { adoptTimeline } = await import('../../../src/main/features/video_shot_plan');
+    const folder = path.join(production, 'videos', 'main');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(production, 'assets.json'), '{"assets":[]}');
+    const manifest = {
+      schema_version: 4 as const, id: 'main', label: 'Lamp',
+      canvas: { width: 640, height: 360, fps: 24 },
+      scenes: [{ id: 'one', duration: 5, design: { need: 'motion' as const, action: 'Lamp moves' } }],
+    };
+    const save = () => fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify(manifest));
+    expect(await adoptTimeline(userId, production, null, manifest, limits, async () => { save(); })).toBe(true);
+    return { manifest, save };
+  }
+
+  it.each([
+    [{ video: 'off' }, 'E_VIDEO_DISABLED'],
+    [{ shots: [{ id: 'one', locked: true }] }, 'E_SHOT_PLAN'],
+  ] as const)('refuses a blocked canvas cut before invoking the configured service (%j)', async (limits, errorCode) => {
+    await verifiedCut(limits);
+    const result = await begin({ prompt: 'A lamp' }, { canvas: true, shot: 'one' });
+    expect(result).toHaveProperty('refusal.isError', true);
+    if ('refusal' in result) expect(JSON.parse(result.refusal.content)).toMatchObject({ errorCode });
+    expect(quote.calls).toBe(0);
+  });
+
+  it('revalidates a canvas cut that changed during service preflight', async () => {
+    const { manifest, save } = await verifiedCut();
+    quote.beforeReply = () => {
+      manifest.scenes[0].design.action = 'The lamp stands still';
+      save();
+    };
+    const result = await begin({ prompt: 'A lamp' }, { canvas: true, shot: 'one' });
+    expect(result).toHaveProperty('refusal.isError', true);
+    if ('refusal' in result) expect(JSON.parse(result.refusal.content)).toMatchObject({ errorCode: 'E_SHOT_PLAN' });
+    expect(quote.calls).toBe(1);
+  });
+});
+
 describe('productionRequestFingerprint', () => {
   it('is stable for the same request and differs when it changes', () => {
     expect(productionRequestFingerprint({ a: 1 })).toBe(productionRequestFingerprint({ a: 1 }));

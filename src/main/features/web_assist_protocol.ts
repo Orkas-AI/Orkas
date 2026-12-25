@@ -174,6 +174,15 @@ export async function refreshWebAssistFileChoosers(contents: WebContents): Promi
   }
 }
 
+/** Drop the host's CDP session before a page's renderer is ended on purpose.
+ *  Commands sent to a renderer that is gone wait until their timeout, and
+ *  child-frame sessions do not survive it. The `detach` event clears all
+ *  protocol state; the next inventory attaches to the reloaded document. */
+export function releaseWebAssistDebugger(contents: WebContents): void {
+  if (!states.has(contents) || contents.isDestroyed() || !contents.debugger.isAttached()) return;
+  contents.debugger.detach();
+}
+
 export function ownsWebAssistDebugger(contents: WebContents): boolean {
   return states.has(contents);
 }

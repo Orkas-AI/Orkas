@@ -232,6 +232,7 @@ test.describe('library and global search', () => {
   });
 
   test.describe('project Library search recovery', () => {
+
     test('keeps search open when a project Library hit is renamed and opens the refreshed file', async ({ orkas }, info) => {
       await installProjectLibraryEmbeddingFixture(orkas);
       const page = orkas.page!;

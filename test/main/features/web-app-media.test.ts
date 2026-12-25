@@ -36,3 +36,17 @@ it('reports an oversized configuration instead of silently dropping selectable s
  const api=await import('../../../src/main/features/web_apps/media-services');state.images=Array.from({length:101},(_,i)=>({entry:{entryId:'image-'+i,provider:'openai'},capability:{model:'gpt-image'}}));
  await expect(api.listAppMediaServices('image')).rejects.toMatchObject({code:'E_LIMIT'});
 });
+
+it('resolves a user-configured Seedance 2.6 service without creating a managed route', async () => {
+  const api = await import('../../../src/main/features/web_apps/media-services');
+  const model = 'doubao-seedance-2-6-261215';
+  state.videos = [
+    { entry: { id: 'public-video', provider: 'orkas-api', model: 'orkas-video-1', label: 'Orkas' } },
+    { entry: { id: 'personal-video', provider: 'doubao', model, label: 'Mine' } },
+  ];
+  const { services } = await api.listAppMediaServices('video');
+  const selected = services.find(service => service.model === model);
+  expect(selected).toMatchObject({ provider: 'doubao', managed: false, available: true });
+  expect(await api.resolveAppMediaService('owner', { kind: 'video', serviceId: selected!.id }))
+    .toMatchObject({ routeRef: 'personal-video' });
+});

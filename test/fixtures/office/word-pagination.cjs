@@ -25,6 +25,7 @@ zip.updateFile('word/document.xml', Buffer.from(xml
   .replace(/<w:body>[\s\S]*?<w:sectPr>/, '<w:body>' + content + '<w:sectPr>')
   .replace('w:w="11906" w:h="16838"', 'w:w="8000" w:h="7000"').replaceAll('1440', '720')));
 const file = path.join(root, 'handover.docx');
+const longFile = path.join(root, 'full-report.docx');
 fs.writeFileSync(file, zip.toBuffer());
 const hash = () => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const before = hash();
@@ -69,14 +70,46 @@ app.whenReady().then(async () => {
       current.sourcePreserved = hash() === before && fs.statSync(file, { bigint: true }).mtimeNs === beforeMtime;
       rows.push(current);
     }
-    fs.writeFileSync(output, JSON.stringify({ rows, remainingWindows: BrowserWindow.getAllWindows().length }));
+    const { createOfficeTools } = require(path.join(pc, 'src/main/model/core-agent/office-tools.ts'));
+    const review = createOfficeTools({ userId: 'word-test', extraRoots: [root] }).find(tool => tool.name === 'office_review');
+    const short = await review.execute({ action: 'count_pages', path: 'handover.docx' }, { workingDir: root });
+    // Explicit breaks give an independent long-document oracle without relying
+    // on estimates or any extended-properties page count in the DOCX.
+    const sections = Array.from({ length: 53 }, (_, i) => '<w:p>'
+      + (i === 0 ? '' : '<w:pPr><w:pageBreakBefore/></w:pPr>')
+      + `<w:r><w:t>Report page ${i + 1}</w:t></w:r></w:p>`).join('');
+    fs.copyFileSync(file, longFile);
+    const opened = await runOfficeCli(['open', longFile], { cwd: root, timeoutMs: 10_000 });
+    if (opened.code !== 0 || opened.stderr) throw new Error('Could not start the stale-render control');
+    zip.updateFile('word/document.xml', Buffer.from(xml.replace(/<w:body>[\s\S]*?<w:sectPr>/, '<w:body>' + sections + '<w:sectPr>')));
+    const longBytes = zip.toBuffer();
+    if (process.platform === 'win32') {
+      // The resident permits writes but holds the open DOCX against replacement.
+      fs.writeFileSync(longFile, longBytes);
+    } else {
+      fs.writeFileSync(`${longFile}.replacement`, longBytes);
+      fs.renameSync(`${longFile}.replacement`, longFile);
+    }
+    const longBeforeMtime = fs.statSync(longFile, { bigint: true }).mtimeNs;
+    const long = await review.execute({ action: 'count_pages', path: 'full-report.docx' }, { workingDir: root });
+    const longHash = crypto.createHash('sha256').update(longBytes).digest('hex');
+    const resident = await runOfficeCli(['view', longFile, 'text'], { cwd: root, timeoutMs: 10_000 });
+    if (resident.code !== 0 || resident.stderr) throw new Error('Could not inspect the stale-render control');
+    fs.writeFileSync(output, JSON.stringify({ rows, short, long, longHash,
+      residentStillOpen: resident.stdout.includes(lines[0]),
+      longSourcePreserved: fs.readFileSync(longFile).equals(longBytes) && fs.statSync(longFile, { bigint: true }).mtimeNs === longBeforeMtime,
+      sourcePreserved: hash() === before && fs.statSync(file, { bigint: true }).mtimeNs === beforeMtime,
+      remainingWindows: BrowserWindow.getAllWindows().length }));
   } catch (error) { console.error(error); process.exitCode = 1; }
   finally {
     // The direct renderer's caller owns the per-file resident, just as the
     // production Office tool does. Close it before the parent removes cwd.
     try {
-      const closed = await runOfficeCli(['close', file], { cwd: root, timeoutMs: 10_000 });
-      if (closed.code !== 0 || closed.stderr) throw new Error('Office fixture resident did not close');
+      for (const source of [file, longFile]) {
+        if (!fs.existsSync(source)) continue;
+        const closed = await runOfficeCli(['close', source], { cwd: root, timeoutMs: 10_000 });
+        if (closed.code !== 0 || closed.stderr) throw new Error('Office fixture resident did not close');
+      }
     } catch (error) { console.error(error); process.exitCode = 1; }
     app.exit(process.exitCode || 0);
   }

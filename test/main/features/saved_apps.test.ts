@@ -77,6 +77,31 @@ async function makeArtifact(title: string, extra: Array<{ path: string; content:
 }
 
 describe('saved_apps › saveFromArtifact', () => {
+  it('retains the saved non-index entry when updating from a chat artifact', async () => {
+    const { savedApps, chatArtifacts } = await mods();
+    const folder = path.join(tmpDir, 'app-source'); fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'quote.html'), '<h1>Original quote</h1>');
+    const saved = await savedApps.saveFromPath(UID, folder, { sourceCid: CID });
+    if (!saved.ok) throw new Error(saved.error);
+    const edit = await savedApps.openForEditing(UID, saved.id);
+    if (!edit.ok) throw new Error(edit.error);
+    const cid = (edit.conversation as { conversation_id: string }).conversation_id;
+    const index = { path: 'index.html', content: '<h1>Artifact preview</h1>' };
+    const withoutEntry = await chatArtifacts.createArtifact(UID, cid, 'helper', { files: [index] });
+    if (!withoutEntry.ok) throw new Error(withoutEntry.error);
+    expect(await savedApps.saveFromArtifact(UID, cid, withoutEntry.artifactId, 'update'))
+      .toEqual({ ok: false, error: 'app_edit_entry_missing' });
+    expect(fs.readFileSync(path.join(APPS_ROOT(), saved.id, 'quote.html'), 'utf8')).toBe('<h1>Original quote</h1>');
+    const withEntry = await chatArtifacts.createArtifact(UID, cid, 'helper', {
+      files: [index, { path: 'quote.html', content: '<h1>Updated quote</h1>' }],
+    });
+    if (!withEntry.ok) throw new Error(withEntry.error);
+    expect(await savedApps.saveFromArtifact(UID, cid, withEntry.artifactId, 'update')).toMatchObject({ ok: true, id: saved.id });
+    expect(savedApps.resolveSavedAppIndex(UID, saved.id))
+      .toMatchObject({ ok: true, absPath: path.join(APPS_ROOT(), saved.id, 'quote.html') });
+    expect(fs.readFileSync(path.join(APPS_ROOT(), saved.id, 'quote.html'), 'utf8')).toBe('<h1>Updated quote</h1>');
+  });
+
   it('rejects a guarded stale update without replacing code or creating a copy', async () => {
     const { savedApps } = await mods();
     const artifact = await makeArtifact('Original');
@@ -2827,15 +2852,15 @@ describe('workspace alias binding compatibility', () => {
     expect(await save(root)).toMatchObject({ok:true,id:chosen.id});
     expect(await save(alias)).toMatchObject({ok:true,id:chosen.id});
   });
-  it('keeps the saved entry when missing and permits an explicit replacement HTML',async()=>{
+  it('rejects a missing or different entry on update and permits a new entry for a copy',async()=>{
     const {savedApps,root}=await fixture();
     fs.writeFileSync(path.join(root,'game.html'),'<title>Game</title>');fs.writeFileSync(path.join(root,'app.js'),'// code');
     const options={mode:'auto' as const,fenceRoots:[path.dirname(root)]};
     const app=await savedApps.saveFromPath(UID,path.join(root,'game.html'),options);if(!app.ok)throw new Error(app.error);
     fs.unlinkSync(path.join(root,'game.html'));
-    expect(await savedApps.saveFromPath(UID,path.join(root,'app.js'),options)).toMatchObject({ok:false});
+    expect(await savedApps.saveFromPath(UID,path.join(root,'app.js'),options)).toEqual({ok:false,error:'app_edit_entry_missing'});
     expect(savedApps.resolveSavedAppIndex(UID,app.id)).toMatchObject({ok:true,absPath:path.join(APPS_ROOT(),app.id,'game.html')});
-    expect(await savedApps.saveFromPath(UID,path.join(root,'index.html'),options)).toMatchObject({ok:true,id:app.id,entry:'index.html'});
+    expect(await savedApps.saveFromPath(UID,path.join(root,'index.html'),options)).toEqual({ok:false,error:'app_edit_entry_mismatch'});
     const copy=await savedApps.saveFromPath(UID,root,{...options,mode:'new'});if(!copy.ok)throw new Error(copy.error);
     expect(copy.id).not.toBe(app.id);expect(copy.entry).toBe('index.html');
   });

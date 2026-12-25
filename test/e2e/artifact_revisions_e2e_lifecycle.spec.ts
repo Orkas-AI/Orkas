@@ -127,6 +127,40 @@ test('a program reads an edit source and delivers one working application that s
   await apps.screenshot({ path: info.outputPath('program-application-reopened.png') });
 });
 
+test('a saved app retains its chosen palette after closing settings and restarting Orkas', async ({ orkas }) => {
+  const entry = orkas.createWorkspaceFile('palette/index.html', `<!doctype html>
+    <button id="open">Appearance</button><section hidden>
+    <button id="choose">Blue</button><button id="close">Close</button></section>
+    <script>
+      const panel = document.querySelector('section');
+      document.body.style.backgroundColor = localStorage.getItem('theme') || 'white';
+      document.querySelector('#open').onclick = () => { panel.hidden = false; };
+      document.querySelector('#choose').onclick = () => { document.body.style.backgroundColor = 'blue'; };
+      document.querySelector('#close').onclick = () => {
+        localStorage.setItem('theme', document.body.style.backgroundColor);
+        panel.hidden = true;
+      };
+    </script>`);
+  const saved = await orkas.invoke<any>('savedApps.saveFromPath', { path: entry, title: 'Palette' });
+  expect(saved.ok).toBe(true);
+  const open = async () => {
+    await openSidebarEntry(orkas.page, '#apps-btn');
+    return orkas.openPreview(() => orkas.page.locator(`.app-card[data-app-id="${saved.id}"]`).click());
+  };
+  const preview = await open();
+  const frame = preview.frameLocator('.saved-app-viewer-frame');
+  await expect(frame.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await frame.getByRole('button', { name: 'Appearance' }).click();
+  await frame.getByRole('button', { name: 'Blue' }).click();
+  await frame.getByRole('button', { name: 'Close' }).click();
+  await expect(frame.locator('section')).toBeHidden();
+  await expect(frame.locator('body')).toHaveCSS('background-color', 'rgb(0, 0, 255)');
+  await orkas.closePreview(preview);
+  await orkas.relaunch();
+  const reopened = await open();
+  await expect(reopened.frameLocator('.saved-app-viewer-frame').locator('body')).toHaveCSS('background-color', 'rgb(0, 0, 255)');
+});
+
 test('a corrected application keeps one card and its SDK data through reload and explicit save', async ({ orkas }, info) => {
   const page = orkas.page!;
   const state = await orkas.electronApp!.evaluate(async (_electron, input) => {
@@ -135,17 +169,19 @@ test('a corrected application keeps one card and its SDK data through reload and
     const task = await req(input.chats).createConversation(uid, { title: 'Correct an application' });
     const cid = task.conversation_id;
     const events: any[] = [];
-    const tool = req(input.tools).createLocalTools({ userId: uid, cid, agentId: 'commander',
+    const tools = req(input.tools).createLocalTools({ userId: uid, cid, agentId: 'commander',
       onArtifactCreated: (artifact: any) => events.push({ ...artifact, agent_id: 'commander' }),
       artifactInteractionSmoke: async () => ({ ok: events.length > 0, blockers: events.length ? [] : ['fixture runtime issue'] }),
-    }).find((candidate: any) => candidate.name === 'create_artifact');
+    });
+    const tool = tools.find((candidate: any) => candidate.name === 'create_artifact');
+    const preview = tools.find((candidate: any) => candidate.name === 'html_preview');
     const files = (title: string) => [
       { path: 'index.html', content: `<!doctype html><html><head><script src="/__orkas/sdk.js"></script></head><body><h1>${title}</h1><button onclick="this.textContent='Working'">Try</button></body></html>` },
       { path: 'orkas-app.json', content: JSON.stringify({ sdkVersion: 1, capabilities: ['storage'] }) },
     ];
     const result = await tool.execute({ title: 'Chat', files: files('Draft') }, { state: {} });
     if (result.isError) throw new Error(result.content);
-    (globalThis as any).__artifactRevisionFixture = { tool, events, files, uid, cid };
+    (globalThis as any).__artifactRevisionFixture = { tool, preview, events, files, uid, cid };
     return { cid, artifact: events[0] };
   }, { users: path.resolve('src/main/features/users.ts'), chats: path.resolve('src/main/features/chats.ts'),
     tools: path.resolve('src/main/model/core-agent/local-tools.ts') });
@@ -169,6 +205,14 @@ test('a corrected application keeps one card and its SDK data through reload and
     return fixture.events;
   });
   expect(corrected.map((item: any) => item.id)).toEqual([state.artifact.id, state.artifact.id]);
+  const receipt = await orkas.electronApp!.evaluate(async () => {
+    const fixture = (globalThis as any).__artifactRevisionFixture;
+    const result = await fixture.preview.execute({ artifact_id: fixture.events[0].id }, { state: {} });
+    if (result.isError) throw new Error(result.content);
+    return JSON.parse(result.content);
+  });
+  expect(receipt).toMatchObject({ artifact_id: state.artifact.id, artifact_revision: 2 });
+  expect(receipt.artifact_revision).toBe(corrected[1].revision);
   await mount(corrected);
   await expect(page.locator('#revision-app .chat-artifact-card')).toHaveCount(1);
   await expect(frame.locator('h1')).toHaveText('Corrected');

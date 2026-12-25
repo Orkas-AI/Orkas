@@ -1,8 +1,10 @@
 import * as fs from 'node:fs';
+import mutableFs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { PDFDocument, StandardFonts, degrees } from 'pdf-lib';
+import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The access setting reads files outside the workspace by; null cannot be read, which keeps
@@ -45,6 +47,16 @@ async function makePdf(file: string, widths: number[] = [300]): Promise<void> {
     page.drawText(`page-${index + 1}`, { x: 20, y: 100, size: 18, font });
   });
   fs.writeFileSync(file, await document.save());
+}
+
+async function raster(file: string, page: number) {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+  const result = await tool('pdf_render').execute({ path: file, page, scale: 1 }, context());
+  expect(result.isError, result.content).toBeFalsy();
+  const image = await loadImage(Buffer.from(result.images![0].data, 'base64'));
+  const ctx = createCanvas(image.width, image.height).getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  return ctx;
 }
 
 beforeEach(() => {
@@ -100,6 +112,91 @@ describe('PDF built-in tools', () => {
     }
     expect(written).toEqual([]);
   });
+
+  it.each(['before the call', 'during rendering'] as const)('returns promptly when cancelled %s and renders the same source again', async (phase) => {
+    // A page large enough that rendering takes a while in the engine process.
+    const source = path.join(root, 'source.pdf');
+    const document = await PDFDocument.create();
+    document.addPage([10_000, 10_000]);
+    fs.writeFileSync(source, await document.save());
+    const original = fs.readFileSync(source);
+    const controller = new AbortController();
+    if (phase === 'before the call') controller.abort();
+    else setTimeout(() => controller.abort(), 5);
+    const render = tool('pdf_render');
+    const request = { path: 'source.pdf', page: 1, scale: 3 };
+    const cancelled = await render.execute(request, { ...context(), signal: controller.signal });
+    expect(cancelled.isError).toBe(true);
+    expect(cancelled.images?.length ?? 0).toBe(0);
+    expect(cancelled.content.startsWith('E_TOOL_CALL_CANCELLED:')).toBe(true);
+
+    const retry = await render.execute(request, context());
+    expect(retry.isError).toBeFalsy();
+    expect(JSON.parse(retry.content)).toMatchObject({ page: 1, page_count: 1 });
+    expect(retry.images?.[0]?.mediaType).toBe('image/png');
+    expect(fs.readFileSync(source)).toEqual(original);
+  });
+  it.each(['before the call', 'while the engine edits', 'after the engine returns'] as const)('publishes no PDF when stopped %s and edits the same source again', async (phase) => {
+    const source = path.join(root, 'source.pdf');
+    await makePdf(source, [300, 400]);
+    const original = fs.readFileSync(source);
+    const runtime = await import('../../../../src/main/util/pdf-runtime');
+    const engine = runtime.editPdfBytes;
+    const controller = new AbortController();
+    if (phase === 'before the call') controller.abort();
+    const edit = vi.spyOn(runtime, 'editPdfBytes').mockImplementation(async (request, signal) => {
+      if (phase === 'while the engine edits') {
+        const pending = engine(request, signal);
+        controller.abort();
+        return pending;
+      }
+      const result = await engine(request, signal);
+      controller.abort();
+      return result;
+    });
+    const request = { action: 'extract_pages', input_path: 'source.pdf', output_path: 'final.pdf', pages: [2] };
+    try {
+      const cancelled = await tool('edit_pdf').execute(request, { ...context(), signal: controller.signal });
+      expect(cancelled.isError).toBe(true);
+      expect(cancelled.content.startsWith('E_TOOL_CALL_CANCELLED:')).toBe(true);
+      expect(edit.mock.calls.map(([, signal]) => signal)).toEqual(phase === 'before the call' ? [] : [controller.signal]);
+      expect(fs.readdirSync(root)).toEqual(['source.pdf']);
+      expect(written).toEqual([]);
+    } finally {
+      edit.mockRestore();
+    }
+
+    const retry = await tool('edit_pdf').execute(request, context());
+    expect(retry.isError).toBeFalsy();
+    expect(written).toEqual([path.join(root, 'final.pdf')]);
+    expect(fs.readFileSync(source)).toEqual(original);
+  });
+
+  it('gives concurrent edits to one output name separate files and frees the name afterwards', async () => {
+    await makePdf(path.join(root, 'source.pdf'), [300, 400]);
+    const extract = (page: number) => tool('edit_pdf').execute({
+      action: 'extract_pages', input_path: 'source.pdf', output_path: 'final.pdf', pages: [page],
+    }, context());
+    const results = await Promise.all([extract(1), extract(2)]);
+    expect(results.map(result => result.isError)).toEqual([undefined, undefined]);
+    const outputs = results.map(result => JSON.parse(result.content.split('\n\n<file-renamed>')[0]).path as string);
+    expect(new Set(outputs).size).toBe(2);
+    expect(outputs.map(file => path.basename(file)).sort()).toEqual(['final-2.pdf', 'final.pdf']);
+    for (const [index, file] of outputs.entries()) {
+      const pdf = await PDFDocument.load(fs.readFileSync(file));
+      expect(pdf.getPages().map(page => page.getWidth())).toEqual([[300], [400]][index]);
+    }
+
+    // Neither a finished nor a failed edit keeps the name reserved.
+    expect((await tool('edit_pdf').execute({
+      action: 'extract_pages', input_path: 'source.pdf', output_path: 'failed.pdf', pages: [9],
+    }, context())).isError).toBe(true);
+    for (const output_path of ['final.pdf', 'failed.pdf']) {
+      const again = await tool('edit_pdf').execute({ action: 'extract_pages', input_path: 'source.pdf', output_path, pages: [1] }, context());
+      expect(JSON.parse(again.content).path).toBe(path.join(root, output_path));
+    }
+  });
+
   // 2026-11-23: a PDF the user names elsewhere on the computer follows the access setting the
   // file tools follow; what an edit writes stays inside.
   it('reads a PDF elsewhere on the computer by the access setting, and writes only inside', async () => {
@@ -174,6 +271,33 @@ describe('PDF built-in tools', () => {
     expect(rejected.content).toContain('edit_pdf(overlay_text) does not accept: input_paths');
   });
 
+  it('explains rasterized text and rejects font selection before writing', async () => {
+    const edit = tool('edit_pdf');
+    for (const action of ['watermark', 'overlay_text']) {
+      const result = await edit.execute({
+        action, input_path: 'source.pdf', output_path: 'output.pdf', text: 'Note', font_family: 'Example',
+      }, context());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('does not accept: font_family');
+    }
+    expect(written).toEqual([]);
+    const schema = edit.inputSchema as any;
+    expect(schema.properties.text.description).toContain('PNG');
+    expect(schema.properties.font_size.description).toContain('6–240');
+    expect(schema.properties.font_size).not.toHaveProperty('minimum');
+    expect(schema.properties.font_size).not.toHaveProperty('maximum');
+    await makePdf(path.join(root, 'source.pdf'));
+    for (const size of [5, 241]) {
+      const result = await edit.execute({
+        action: 'overlay_text', input_path: 'source.pdf', output_path: 'output.pdf', text: 'Note', font_size: size,
+      }, context());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('font_size must be between 6 and 240');
+    }
+    expect(written).toEqual([]);
+    expect(schema.properties.font_size.description).toContain('fixed system font stack');
+  });
+
   it('advertises required PDF page selections and the overlay text limit', async () => {
     const edit = tool('edit_pdf');
     const schema = edit.inputSchema as any;
@@ -196,22 +320,21 @@ describe('PDF built-in tools', () => {
     const before = fs.readFileSync(source);
     const result = await tool('edit_pdf').execute({ action, input_path: 'source.pdf', output_path: 'output.pdf' }, context());
     expect(result.isError).toBe(true);
-    expect(result.content).toBe('E_BAD_INPUT: action must be one of: merge, extract_pages, delete_pages, reorder_pages, rotate_pages, watermark, overlay_text, overlay_image, fill_form');
+    expect(result.content).toBe('E_BAD_INPUT: action must be one of: merge, extract_pages, delete_pages, reorder_pages, rotate_pages, watermark, overlay_text, overlay_image, fill_form, impose_pages');
     expect(written).toEqual([]);
     expect(fs.existsSync(path.join(root, 'output.pdf'))).toBe(false);
     expect(fs.readFileSync(source)).toEqual(before);
   });
 
-  it('keeps heavyweight PDF and canvas runtimes behind execution-time imports', () => {
+  it('parses and renders documents only in the PDF engine process', () => {
+    // The tools reach pdf-lib, pdfjs and the native canvas only through util/pdf-runtime.ts, whose
+    // engine runs in another process (the cloud Worker's isolated service in the cloud).
     const source = fs.readFileSync(
       path.resolve(__dirname, '../../../../src/main/model/core-agent/pdf-tools.ts'),
       'utf8',
     );
-    expect(source).toContain("import type { PDFDocument as PdfDocument } from 'pdf-lib';");
-    expect(source).toContain("pdfLibPromise = import('pdf-lib')");
-    expect(source).toContain("canvasPromise = import('@napi-rs/canvas')");
-    expect(source).not.toMatch(/^import\s+\{[^;]+\}\s+from ['"]pdf-lib['"];?$/m);
-    expect(source).not.toMatch(/^import\s+\{[^;]+\}\s+from ['"]@napi-rs\/canvas['"];?$/m);
+    expect(source).not.toMatch(/['"](pdf-lib|pdfjs-dist[^'"]*|@napi-rs\/canvas)['"]/);
+    expect(source).toContain("from '../../util/pdf-runtime'");
   });
 
   it('merges PDFs in the requested order and reports the produced file', async () => {
@@ -230,6 +353,109 @@ describe('PDF built-in tools', () => {
     expect(written).toEqual([path.join(root, 'merged.pdf')]);
     const merged = await PDFDocument.load(fs.readFileSync(path.join(root, 'merged.pdf')));
     expect(merged.getPages().map((page) => page.getWidth())).toEqual([301, 401, 402]);
+  });
+
+  it('imposes booklet sides with selectable text and the original colour on each half', async () => {
+    const document = await PDFDocument.create();
+    const source = path.join(root, 'source.pdf');
+    for (let n = 1; n <= 8; n++) {
+      const page = document.addPage([100, 140]);
+      page.drawRectangle({ x: 0, y: 120, width: 100, height: 20, color: rgb(n / 10, 0, 0) });
+      page.drawText('Act' + n, { x: 10, y: 30, size: 12 });
+    }
+    const original = Buffer.from(await document.save());
+    fs.writeFileSync(source, original);
+    const result = await tool('edit_pdf').execute({
+      action: 'impose_pages', input_path: source, output_path: 'print.pdf', page_order: [8, 1, 2, 7, 6, 3, 4, 5],
+    }, context());
+    expect(result.isError, result.content).toBeFalsy();
+    expect(JSON.parse(result.content)).toMatchObject({ page_count: 4, changed_pages: [1, 2, 3, 4] });
+    expect(written).toEqual([path.join(root, 'print.pdf')]);
+    const { pdfBufferToPages } = await import('../../../../src/main/util/extract-pdf');
+    const text = await pdfBufferToPages(fs.readFileSync(written[0]));
+    expect(text.map(s => s.match(/Act\d/g))).toEqual([
+      ['Act8', 'Act1'], ['Act2', 'Act7'], ['Act6', 'Act3'], ['Act4', 'Act5'],
+    ]);
+    for (const [i, reds] of [[204, 26], [51, 179], [153, 77], [102, 128]].entries()) {
+      const image = await raster('print.pdf', i + 1);
+      expect([image.canvas.width, image.canvas.height]).toEqual([200, 140]);
+      for (const [half, red] of reds.entries()) {
+        const pixel = image.getImageData(half * 100 + 50, 10, 1, 1).data;
+        expect(Math.abs(pixel[0] - red)).toBeLessThanOrEqual(1);
+        expect(pixel[1]).toBe(0);
+      }
+    }
+    expect(fs.readFileSync(source)).toEqual(original);
+  });
+
+  it('preserves cropped, rotated views in a grid, including padding and an empty original page', async () => {
+    const document = await PDFDocument.create();
+    for (const angle of [0, 90, 180, 270]) {
+      const page = document.addPage([120, 120]);
+      page.setCropBox(10, 15, 80, 80);
+      page.setRotation(degrees(angle));
+      page.drawRectangle({ x: 0, y: 15, width: 40, height: 20, color: rgb(0, 0, 1) });
+    }
+    document.addPage([80, 80]);
+    fs.writeFileSync(path.join(root, 'source.pdf'), await document.save());
+    const result = await tool('edit_pdf').execute({
+      action: 'impose_pages', input_path: 'source.pdf', output_path: 'grid.pdf',
+      columns: 3, rows: 2, page_order: [1, 2, 0, 3, 5, 4],
+    }, context());
+    expect(result.isError, result.content).toBeFalsy();
+    const sheet = await raster('grid.pdf', 1);
+    expect([sheet.canvas.width, sheet.canvas.height]).toEqual([240, 160]);
+    for (const [index, n] of [1, 2, 5, 3, 5, 4].entries()) {
+      const page = await raster('source.pdf', n);
+      const actual = sheet.getImageData(index % 3 * 80, index < 3 ? 0 : 80, 80, 80).data;
+      expect(Buffer.from(actual).equals(Buffer.from(page.getImageData(0, 0, 80, 80).data))).toBe(true);
+    }
+  });
+
+  it('fits mixed sizes proportionally on a fixed sheet through run_program, leaving unused cells blank', async () => {
+    const document = await PDFDocument.create();
+    for (const [w, h] of [[50, 100], [80, 40]]) {
+      document.addPage([w, h]).drawRectangle({ x: 0, y: 0, width: w, height: h, color: rgb(0, 0, 0) });
+    }
+    fs.writeFileSync(path.join(root, 'source.pdf'), await document.save());
+    const result = await runProgramWithTools([tool('edit_pdf')], `
+      const r = await tools.edit_pdf({ action: 'impose_pages', input_path: 'source.pdf',
+        output_path: 'out.pdf', columns: 3, width: 300, height: 100, page_order: [2, 1] });
+      if (!r.ok) throw Error(r.content);
+      json(r.artifacts);
+    `, root);
+    expect(result.isError, result.content).toBeFalsy();
+    const sheet = await raster('out.pdf', 1);
+    expect([sheet.canvas.width, sheet.canvas.height]).toEqual([300, 100]);
+    const red = (x: number, y: number) => sheet.getImageData(x, y, 1, 1).data[0];
+    expect([red(10, 10), red(10, 50), red(150, 10), red(110, 50), red(250, 50)]).toEqual([255, 0, 0, 255, 255]);
+  });
+
+  it('rejects ambiguous layouts, source overwrite and non-page content without publishing', async () => {
+    const source = path.join(root, 'source.pdf');
+    await makePdf(source, [100, 100]);
+    const original = fs.readFileSync(source);
+    const edit = (args: Record<string, unknown>) => tool('edit_pdf').execute({
+      action: 'impose_pages', input_path: 'source.pdf', output_path: 'out.pdf', page_order: [1, 2], ...args,
+    }, context());
+    for (const page_order of [undefined, [1], [1, 1], [1, 3], [1, -1, 2], [true, 2], [1, 2.5], Array(2001).fill(0)]) {
+      expect((await edit({ page_order })).content).toContain('page_order');
+    }
+    for (const args of [{ rows: 0 }, { columns: 17 }, { rows: 1.5 }, { width: 50 }, { height: 100 },
+      { width: 0, height: 10 }, { width: 14401, height: 40 }, { pages: [1] }]) {
+      const rejected = await edit(args);
+      expect(rejected.isError).toBe(true);
+      expect(rejected.content).toMatch(/rows|columns|width|height|pages/);
+    }
+    expect((await edit({ output_path: 'source.pdf' })).content).toContain('E_SOURCE_OVERWRITE');
+    expect(fs.readFileSync(source)).toEqual(original);
+    expect(fs.readdirSync(root)).toEqual(['source.pdf']);
+    const form = await PDFDocument.create();
+    form.getForm().createCheckBox('sign').addToPage(form.addPage());
+    fs.writeFileSync(source, await form.save());
+    expect((await edit({ page_order: [1] })).content).toMatch(/annotation/i);
+    expect(fs.readdirSync(root)).toEqual(['source.pdf']);
+    expect(written).toEqual([]);
   });
 
   it('extracts, deletes, reorders, and rotates with 1-based page numbers', async () => {
@@ -354,10 +580,50 @@ describe('PDF built-in tools', () => {
     expect(original.getPageCount()).toBe(2);
   });
 
+  it('checks the combined 200 MiB PDF limit before reading any input, including repeated paths', async () => {
+    const source = path.join(root, 'repeated.pdf');
+    await makePdf(source);
+    const stat = fs.statSync;
+    let size = 100 * 1024 ** 2;
+    // Change only the reported length so the accepted case runs a real merge of small PDFs.
+    const probe = vi.spyOn(mutableFs, 'statSync').mockImplementation(((file: string, options?: any) => {
+      const result = stat(file, options);
+      return file === source ? Object.assign(result!, { size }) : result;
+    }) as typeof fs.statSync);
+    const read = vi.spyOn(mutableFs, 'readFileSync');
+    const readAsync = vi.spyOn(mutableFs.promises, 'readFile');
+    syncBuiltinESMExports();
+    try {
+      const merge = (output_path: string) => tool('edit_pdf').execute({
+        action: 'merge', input_paths: [source, source], output_path,
+      }, context());
+      expect((await merge('exact.pdf')).isError).toBeFalsy();
+      expect(written).toEqual([path.join(root, 'exact.pdf')]);
+      read.mockClear();
+      readAsync.mockClear();
+      size++;
+      const over = await merge('over.pdf');
+      expect(over.content).toContain('E_PDF_LIMIT');
+      expect(over.content).toContain('200 MB');
+      expect(read.mock.calls.some(([file]) => file === source)).toBe(false);
+      expect(readAsync.mock.calls.some(([file]) => file === source)).toBe(false);
+      expect(fs.existsSync(path.join(root, 'over.pdf'))).toBe(false);
+      size = 200 * 1024 ** 2;
+      expect((await tool('pdf_render').execute({ path: source, page: 1 }, context())).isError).toBeFalsy();
+      size++;
+      expect((await tool('pdf_render').execute({ path: source, page: 1 }, context())).content).toContain('E_PDF_LIMIT');
+    } finally {
+      probe.mockRestore();
+      read.mockRestore();
+      readAsync.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it('rejects oversized and excessive-page PDFs before producing an output', async () => {
     const oversized = path.join(root, 'oversized.pdf');
     fs.writeFileSync(oversized, '%PDF-1.7\n');
-    fs.truncateSync(oversized, 128 * 1024 * 1024 + 1);
+    fs.truncateSync(oversized, 200 * 1024 * 1024 + 1);
 
     const oversizedResult = await tool('edit_pdf').execute({
       action: 'rotate_pages',

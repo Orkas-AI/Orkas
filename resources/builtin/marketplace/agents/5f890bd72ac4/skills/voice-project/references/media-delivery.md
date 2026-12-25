@@ -30,7 +30,7 @@ Use the actual source and delivered specifications, not this example's values. B
 | Field | Values and defaults |
 | --- | --- |
 | `format` | `mp3`, `wav`, `flac`, `m4a`, `aac`, `ogg`, `opus`. Render defaults to MP3; convert requires a target. `copy` is extraction only. |
-| `sample_rate` | 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz. MP3 stops at 48000; Opus accepts 8000/12000/16000/24000/48000. Render defaults to 48000; pure conversion retains a compatible source rate. |
+| `sample_rate` | 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz. MP3 stops at 48000. Opus accepts 8000/12000/16000/24000/48000 as encoder input rates. Its measured playback rate is 48000 Hz. Render defaults to 48000. Conversion retains a compatible source rate. |
 | `channels` | 1 or 2. A render of one file-backed segment with a single mono or stereo stream and no music or timed tracks defaults to the source channels. Other renders default to 2. Pure conversion retains compatible source channels. |
 | `bit_depth` | WAV: 16/24/32; FLAC: 16/24. Omit for lossy formats. Render WAV defaults to 16; pure WAV conversion retains compatible source integer precision. |
 | `bitrate_kbps` | Lossy target bitrate: MP3 supports MPEG rates from 32–320 (at most 160 below 32 kHz); M4A/AAC/OGG 32–512; Opus 6–512. Defaults: Opus 128, other lossy formats 192. |

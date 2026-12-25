@@ -26,7 +26,7 @@ describe('public model catalog', () => {
   });
 
   it('offers GPT tiers newest first while retaining the GPT-5.6 selections', () => {
-    const expected = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra',
+    const expected = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra',
       'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'];
     expect(PUBLIC_PROVIDER_MODELS.openai?.map((model) => model.id)).toEqual(expected);
     expect(PUBLIC_PROVIDER_MODELS['openai-codex']?.map((model) => model.id)).toEqual(expected);
@@ -34,16 +34,18 @@ describe('public model catalog', () => {
     expect(PUBLIC_PROVIDER_MODELS['openai-codex']?.every((model) => model.maxInputImages === 20)).toBe(true);
   });
 
-  it('tracks recent Anthropic models', () => {
+  it('orders Claude by descending version across tiers', () => {
     expect(PUBLIC_PROVIDER_MODELS.anthropic?.map((model) => model.id)).toEqual([
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
       'claude-opus-5-5',
-      'claude-opus-5',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
       'claude-fable-5-2',
       'claude-fable-5-1',
+      'claude-opus-5',
       'claude-fable-5',
-      'claude-sonnet-5-5',
       'claude-sonnet-5',
-      'claude-haiku-5-5',
     ]);
   });
 
@@ -138,16 +140,19 @@ describe('public model catalog', () => {
     ]);
   });
 
-  it('keeps the explicitly curated OpenRouter shortcut set', () => {
+  it('groups bundled OpenRouter shortcuts by vendor and orders each group by version', () => {
     expect(PUBLIC_PROVIDER_MODELS.openrouter?.map((model) => model.id)).toEqual([
+      'anthropic/claude-opus-5.6',
+      'anthropic/claude-sonnet-5.6',
       'anthropic/claude-opus-5.5',
-      'anthropic/claude-opus-5',
+      'anthropic/claude-sonnet-5.5',
+      'anthropic/claude-haiku-5.5',
       'anthropic/claude-fable-5.2',
       'anthropic/claude-fable-5.1',
+      'anthropic/claude-opus-5',
       'anthropic/claude-fable-5',
-      'anthropic/claude-sonnet-5.5',
       'anthropic/claude-sonnet-5',
-      'anthropic/claude-haiku-5.5',
+      'openai/gpt-6.3-astra',
       'openai/gpt-6.2-astra',
       'openai/gpt-6.2-sol',
       'openai/gpt-6.1-sol',
@@ -169,14 +174,19 @@ describe('public model catalog', () => {
       'deepseek/deepseek-v4.1-flash',
       'deepseek/deepseek-v4-pro',
       'deepseek/deepseek-v4-flash-0731',
+      'moonshotai/kimi-k3.1-pro',
       'moonshotai/kimi-k3',
       'moonshotai/kimi-k2.7-code',
+      'qwen/qwen4-max',
+      'qwen/qwen4-35b-a3b',
       'qwen/qwen3.8-max-0902',
       'qwen/qwen3.8-flash',
       'qwen/qwen3.7-plus',
       'qwen/qwen3-coder-next',
+      'z-ai/glm-5.4',
       'z-ai/glm-5.2',
       'z-ai/glm-5.1',
+      'minimax/minimax-m4',
       'minimax/minimax-m3',
       'minimax/minimax-m2.7',
       'xiaomi/mimo-v2.5-pro',

@@ -18,6 +18,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as path from 'node:path';
 import { createLogger } from '../../../logger.js';
+import type { AgentTimeoutKind } from '../../../util/agent-execution-budget.js';
 import { buildCliSpawnEnv, resolveCliCommand } from '../spawn-command.js';
 import type { LocalCliPermissionPolicy } from '../registry.js';
 
@@ -34,6 +35,7 @@ export type LocalEventType =
   | 'process-info'
   | 'text-delta'
   | 'commentary-finalized'
+  | 'message-commentary'
   | 'async-message'
   | 'thinking'
   | 'tool-event'
@@ -91,6 +93,7 @@ export interface LocalEvent {
    *    process-info:       { pid, cwd, cmd, args, sessionId? }
    *    text-delta:         { text, phase?: 'pending'|'commentary'|'final_answer', itemId? }
    *    commentary-finalized: { text } // prior pending text moved to the process rail
+   *    message-commentary: { itemId } // this native message also calls a tool, so its text is a working note
    *    async-message:      { text, itemId, questions: LocalCliAsyncQuestion[] }
    *    thinking:           { text?, summary? } backend-side;
    *                        { chars, summary?, itemId?, heartbeat?, synthetic? } after the
@@ -122,12 +125,29 @@ export interface LocalEvent {
    *                                  'missing_cli', error?, durationMs?, sessionId?, usage?,
    *                                  nativeError?: string (adapter-only protocol detail, consumed by runner),
    *                                  exitCode?, protocolRecordCount?, protocolErrorSeen?,
+ *                                  outputPhase?: 'final_answer'|'commentary' (Codex terminal body),
    *                                  finalMessageText?: string (Claude's last native result),
    *                                  timeoutPhase?: 'foreground'|'background',
+   *                                  timeoutKind?: CliTimeoutKind,
    *                                  failureKind?: 'cli_spawn'|'cli_protocol', retrySafe?: boolean,
    *                                  bootstrapTimeout?: boolean (Codex control-call deadline) }
    */
   [key: string]: unknown;
+}
+
+const CLI_SYSTEM_CODES = new Set([
+  'ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EINVAL', 'ENOEXEC', 'E2BIG', 'ENAMETOOLONG',
+  'EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN', 'EBUSY', 'ETXTBSY', 'EIO', 'EPIPE', 'ESRCH',
+]);
+
+// ChildProcess can emit an error after a successful spawn, e.g. on kill.
+// Never copy the syscall (it can contain the executable) or error message.
+export function cliProcessErrorFacts(error: NodeJS.ErrnoException, hasPid: boolean) {
+  const code = error.code;
+  return {
+    failureSource: hasPid ? 'process_error' : 'spawn_error',
+    ...(typeof code === 'string' && CLI_SYSTEM_CODES.has(code) ? { systemCode: code } : {}),
+  };
 }
 
 export function rpcErrorMessage(error: unknown): string | undefined {
@@ -640,6 +660,47 @@ export function levelOrInfo(raw: unknown): 'debug' | 'info' | 'warn' | 'error' {
   if (s === 'warn' || s === 'warning') return 'warn';
   if (s === 'error' || s === 'err' || s === 'fatal') return 'error';
   return 'info';
+}
+
+export type CliTimeoutKind = AgentTimeoutKind | 'session_start' | 'request_ack';
+const CLI_STARTUP_TIMEOUT_MS = 60_000;
+
+/** One bounded, content-free snapshot of the control calls preceding a task. */
+export function createCliStartupTrace<Stage extends string>(initialStage: Stage) {
+  let stage = initialStage;
+  let stageStarted = performance.now();
+  const elapsedMs: Partial<Record<Stage, number>> = {};
+  return {
+    enter(nextStage: Stage) {
+      const now = performance.now();
+      if (nextStage !== stage) elapsedMs[stage] = Math.round(now - stageStarted);
+      stage = nextStage;
+      stageStarted = now;
+    },
+    snapshot() {
+      return {
+        startupStage: stage,
+        startupElapsedMs: { ...elapsedMs, [stage]: Math.round(performance.now() - stageStarted) },
+      };
+    },
+  };
+}
+
+/** Give protocol startup one short budget, without preempting a tighter task deadline. */
+export function armCliStartupTimeout(
+  opts: Pick<BackendRunOptions, 'timeoutMs' | 'deadlineAt'>,
+  expire: () => void,
+  overrideMs?: number,
+): ReturnType<typeof setTimeout> | undefined {
+  const timeoutMs = overrideMs && Number.isFinite(overrideMs) && overrideMs > 0 ? overrideMs : CLI_STARTUP_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = Math.min(opts.deadlineAt ?? Infinity, startedAt + opts.timeoutMs);
+  if (startedAt + timeoutMs >= deadline) return undefined;
+  const timer = setTimeout(() => {
+    if (Date.now() < deadline) expire();
+  }, timeoutMs);
+  timer.unref?.();
+  return timer;
 }
 
 /**

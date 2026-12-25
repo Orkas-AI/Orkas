@@ -850,13 +850,22 @@ async function _gotoSearchResult(r) {
     setView('connectors');
     if (typeof loadConnectors === 'function') await loadConnectors();
     if (typeof window.focusConnectorById === 'function') await window.focusConnectorById(r.id);
-  } else if (r.kind === 'automation' || r.kind === 'todo') {
+  } else if (r.kind === 'automation') {
+    const user = currentUserId;
+    setView('auto', null, {
+      async onAutoReady() {
+        if (user !== currentUserId) return;
+        try {
+          await window.focusAutoTaskById?.(r.id);
+        } catch {
+          _searchLog.warn('automation search navigation failed');
+        }
+      },
+    });
+  } else if (r.kind === 'todo') {
     const loader = typeof loadRendererFeature === 'function' ? loadRendererFeature : window.loadRendererFeature;
-    if (typeof loader === 'function') await loader(r.kind === 'automation' ? 'auto' : 'project');
-    if (r.kind === 'automation') {
-      setView('auto');
-      if (typeof window.focusAutoTaskById === 'function') await window.focusAutoTaskById(r.id);
-    } else if (typeof focusTodo === 'function') {
+    if (typeof loader === 'function') await loader('project');
+    if (typeof focusTodo === 'function') {
       focusTodo(r.project_id || '', r.id, { reportMissing: true });
     }
   } else if (r.kind === 'agent') {

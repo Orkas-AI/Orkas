@@ -724,8 +724,12 @@ const _PROCESS_BROWSER_HISTORY = new Map([
   ['forward', 'web_assist.forward'],
   ['reload', 'web_assist.reload'],
 ]);
-// todo_tasks / auto_tasks actions that only read; any other action changes them.
+// Only structured record actions identify a read or change.
 const _PROCESS_RECORD_READ_ACTIONS = new Set(['list', 'get', 'list_members', 'list_projects']);
+const _PROCESS_RECORD_WRITE_ACTIONS = {
+  todo_tasks: new Set(['create', 'update', 'complete', 'add_attachment', 'delete']),
+  auto_tasks: new Set(['create', 'update', 'delete', 'enable', 'disable']),
+};
 
 /** Task browser steps by user-visible action. Typed text, selected values,
  *  file paths, page ids and element refs are never shown. */
@@ -894,6 +898,9 @@ function _processToolPresentation(name, data, input) {
   if (key === 'todo_tasks' || key === 'auto_tasks') {
     const action = String(_processFirstText(input, ['action']) || '').trim().toLowerCase();
     const reads = _PROCESS_RECORD_READ_ACTIONS.has(action);
+    if (!reads && !_PROCESS_RECORD_WRITE_ACTIONS[key].has(action)) {
+      return { actionKey: 'chat.process.action_execute', target: '', awaitingActionArguments: true };
+    }
     const actionKey = key === 'todo_tasks'
       ? (reads ? 'chat.process.action_view_todos' : 'chat.process.action_update_todos')
       // An automation's own title names it; to-do content is user text and
@@ -918,9 +925,13 @@ function _processToolPresentation(name, data, input) {
   }
   if (key === 'cross_session_memory') {
     const action = String(_processFirstText(input, ['action']) || '').trim().toLowerCase();
+    const reads = action === 'list' || action === 'read' || action === 'search';
+    if (!reads && !['add', 'replace', 'remove', 'batch'].includes(action)) {
+      return { actionKey: 'chat.process.action_execute', target: '', awaitingActionArguments: true };
+    }
     const scope = _processBoundedDetail(_processFirstText(input, ['target']), 40);
     return {
-      actionKey: action === 'list'
+      actionKey: reads
         ? 'chat.process.action_view_memory'
         : 'chat.process.action_update_memory',
       // Memory contents are durable user data. Show only the selected store;
@@ -952,7 +963,7 @@ function _processToolPresentation(name, data, input) {
   }
   if (key === 'generate_speech') {
     if (data?.execution_state === 'proposed' || !input || typeof input !== 'object' || Array.isArray(input)) {
-      return { actionKey: 'chat.process.action_execute', target: '', awaitingSpeechArguments: true };
+      return { actionKey: 'chat.process.action_execute', target: '', awaitingActionArguments: true };
     }
     if (Object.hasOwn(input, 'action') && input.action === 'preflight') {
       return { actionKey: 'chat.process.action_check_narration_timing', target: '' };
@@ -968,6 +979,10 @@ function _processToolPresentation(name, data, input) {
   if (key === 'orkas_handoff_to_commander') {
     return { actionKey: 'chat.process.action_handoff_commander', target: '' };
   }
+  if (key === 'submit_handoff') {
+    // The handoff details belong to the result, outside the process rail.
+    return { actionKey: 'chat.process.action_execute', target: '' };
+  }
   if (key === 'list_connector_tools' || key === 'orkas_list_connector_tools') {
     const connectorName = _processConnectorName(name, input, data);
     return { actionKey: 'chat.process.action_view_connector', target: connectorName };
@@ -975,6 +990,12 @@ function _processToolPresentation(name, data, input) {
   if (key === 'add_custom_connector') {
     const connectorName = _processConnectorName(name, input);
     return { actionKey: 'chat.process.action_add_connector', target: connectorName };
+  }
+  // ACP uses free-form titles as well as structured connector identifiers.
+  const dotted = String(name || '').trim();
+  if (dotted.includes('.') && !_isOrkasBridgeToolName(name) && !key.startsWith('mcp__')
+      && !/^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+$/u.test(dotted)) {
+    return { actionKey: 'chat.process.action_execute', target: '' };
   }
   if (key === 'call_connector_tool' || key === 'orkas_call_connector_tool'
       || key.startsWith('mcp__')
@@ -1275,6 +1296,16 @@ function _processToolResultFailed(data) {
     || ['error', 'failed'].includes(String(data?.status || '').toLowerCase());
 }
 
+function _formatToolElapsed(data, totalMs) {
+  const total = _formatToolDuration(totalMs);
+  const timing = data?.tool_timing;
+  const wait = timing?.approval_ms;
+  // Keep sub-second decisions quiet. Legacy rows have no per-call evidence.
+  return timing?.total_ms === totalMs && Number.isSafeInteger(wait) && wait >= 1000 && wait <= totalMs
+    ? t('chat.stream.duration_with_approval', { total, wait: _formatToolDuration(wait) })
+    : total;
+}
+
 function _formatKnownToolProcessLine(name, data, input, phase, displayContext, scope = 'tool') {
   const callId = String(data?.callId || data?.call_id || data?.id || '').trim();
   const displayId = callId ? `${scope}:${callId}` : '';
@@ -1313,7 +1344,7 @@ function _formatKnownToolProcessLine(name, data, input, phase, displayContext, s
   }
 
   if ((phase === 'result' || phase === 'end') && displayId && displayContext?.tools) {
-    presentation = cached?.awaitingSpeechArguments
+    presentation = cached?.awaitingActionArguments
       ? _processBestToolPresentation(cached, presentation)
       : cached || presentation;
   } else if (phase === 'progress' && displayId && displayContext?.tools) {
@@ -1330,7 +1361,7 @@ function _formatKnownToolProcessLine(name, data, input, phase, displayContext, s
     }
     if (presentation) displayContext.tools.set(displayId, presentation);
   } else if ((phase === 'use' || phase === 'start') && displayId && presentation && displayContext?.tools) {
-    if (presentation.awaitingSpeechArguments) {
+    if (presentation.awaitingActionArguments) {
       presentation = cached || presentation;
     }
     displayContext.tools.set(displayId, presentation);
@@ -1365,7 +1396,7 @@ function _formatKnownToolProcessLine(name, data, input, phase, displayContext, s
   const durationMs = explicitDurationValue != null && Number.isFinite(explicitDurationMs)
     ? Math.max(0, explicitDurationMs)
     : (Number.isFinite(cachedDurationMs) && cachedDurationMs >= 0 ? cachedDurationMs : null);
-  const duration = terminal && durationMs != null ? _formatToolDuration(durationMs) : '';
+  const duration = terminal && durationMs != null ? _formatToolElapsed(data, durationMs) : '';
   // Process delivery is at-least-once across the primary stream, observer,
   // reconnect, and persisted-history replay. Keep the best known presentation
   // after completion so a repeated terminal event cannot fall back to an
@@ -2078,9 +2109,16 @@ function projectAvailableAgentIds(res) {
   return (res && res.bindings && res.bindings.agents) || [];
 }
 
+function _composerProjectId(target) {
+  if (target === 'project') return typeof _projectDetailPid === 'string' ? _projectDetailPid : '';
+  return target === 'conversation' && typeof currentCid !== 'undefined' ? _projectIdForConversation(currentCid) : '';
+}
+
 async function validateRecipientAgainstProject(target, pid, boundAgentIds) {
   if (!pid) { _composerAgentScopes.delete(target); return; }
-  const pendingScope = { pid, ids: new Set() };
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
+  const cid = target === 'conversation' ? currentCid : '';
+  const pendingScope = { pid, account, ids: new Set() };
   _composerAgentScopes.set(target, pendingScope);
   try {
     let bound = boundAgentIds ? new Set(boundAgentIds) : null;
@@ -2089,7 +2127,10 @@ async function validateRecipientAgainstProject(target, pid, boundAgentIds) {
       if (!res || !res.ok) return;
       bound = new Set(projectAvailableAgentIds(res));
     }
-    if (_composerAgentScopes.get(target) !== pendingScope) return;
+    if (_composerAgentScopes.get(target) !== pendingScope
+      || account !== (typeof currentUserId === 'string' ? currentUserId : '')
+      || (target === 'conversation' && currentCid !== cid)
+      || _composerProjectId(target) !== pid) return;
     pendingScope.ids = bound;
     _renderRecipientChip(target);
     const input = _composerRecipientInput(target);
@@ -2196,15 +2237,6 @@ function _quotedLineRanges(body) {
   return ranges;
 }
 
-// D9 serial default (user adjudication 2026-08-23) + D22 (2026-08-27):
-// count the SEGMENTS the bus would dispatch — adjacent resolved mentions
-// (whitespace-only gap) form one group, commander mentions open groups like
-// any agent (mixed sends segment instead of broadcasting). Text before the
-// first mention belongs to the current default recipient. ≥2 groups
-// means the send carries cross-group ordering (backend chains tasks serially
-// by default) and the composer shows the order toggle. Blockquote-line
-// mentions are quoted context, not dispatch — skipped, same rule as the
-// router. Pure function — renderer tests extract it.
 // Share resolved recipient identities between the routing preview and model
 // control. Unknown tokens and quoted lines do not replace the default target.
 function _resolvedMentionSpans(text, agents, target = 'conversation', exactNames = []) {
@@ -2213,14 +2245,12 @@ function _resolvedMentionSpans(text, agents, target = 'conversation', exactNames
   const known = new Map();
   let available = agents || (typeof _agentsCache !== 'undefined' && Array.isArray(_agentsCache) ? _agentsCache : []);
   if (!agents) {
-    const pid = target === 'project'
-      ? (typeof _projectDetailPid !== 'undefined' ? _projectDetailPid : '')
-      : target === 'new-chat' ? ''
-        : (typeof currentCid !== 'undefined' && typeof conversations !== 'undefined' && Array.isArray(conversations)
-          ? conversations.find((conv) => conv.conversation_id === currentCid)?.project_id : '');
+    const pid = _composerProjectId(target);
     if (pid) {
+      const account = typeof currentUserId === 'string' ? currentUserId : '';
       const scope = _composerAgentScopes.get(target);
-      available = available.filter((agent) => scope?.pid === pid && scope.ids.has(agent.agent_id));
+      available = scope?.pid === pid && scope.account === account
+        ? available.filter((agent) => scope.ids.has(agent.agent_id)) : [];
     }
   }
   if (Array.isArray(available)) {
@@ -2283,10 +2313,8 @@ function _resolvedMentionRecipients(text, target = 'conversation') {
   return _explicitMentionRecipients(text, target);
 }
 
-// D29: inline mentions name the actors a send involves. A message that starts
-// with its only mentioned actor goes to it; any other mention shape is split
-// by the main-process dispatch planner among the mentioned actors (and
-// Commander), so no default owner is added for prose around the mentions.
+// Inline mentions name the actors a send involves. One actor receives the
+// complete request. With multiple actors, the main process plans their parts.
 function _composerMessageRecipients(target, text) {
   const explicit = _explicitMentionRecipients(text, target);
   const active = _activeRecipient(target);
@@ -2315,16 +2343,11 @@ function _composerSendIsEmpty(text, target = 'conversation', quotes = [], attach
 function _composerSendIsPlanned(text, target = 'conversation') {
   const body = String(text || '');
   const spans = _resolvedMentionSpans(body, undefined, target);
-  if (!spans.length) return false;
-  const hasProse = (chunk) => chunk.split('\n').some((line) => line.trim() && !/^\s*>/.test(line));
-  let rest = body;
-  for (const span of [...spans].reverse()) rest = rest.slice(0, span.start) + rest.slice(span.end);
+  const actors = new Set(spans.map(({ recipient }) => `${recipient.kind}:${recipient.id}`));
+  if (actors.size < 2) return false;
   const cid = target === 'new-chat' ? DRAFT_CID
     : target === 'project' ? _referenceNewTaskDraftCid(typeof _projectDetailPid === 'undefined' ? '' : _projectDetailPid) : currentCid;
-  if (!hasProse(rest) && _composerSendIsEmpty(body, target, _getQuotes(cid), _chatAttachList(cid))) return false;
-  const actors = new Set(spans.map(({ recipient }) => `${recipient.kind}:${recipient.id}`));
-  if (actors.size > 1) return true;
-  return spans[0].recipient.kind !== 'commander' && hasProse(body.slice(0, spans[0].start));
+  return !_composerSendIsEmpty(body, target, _getQuotes(cid), _chatAttachList(cid), spans);
 }
 
 function _composerSelectedRecipients(target) {
@@ -3131,6 +3154,7 @@ function onEnterConversationView() {
 function _forgetCidRecipient(cid) {
   if (!cid) return;
   _forgetConversationRuntime(cid);
+  window.VideoCanvas?.forget?.(cid);
   const taskSurfaceOwner = _taskSurfaceAbortRefreshOwners.get(cid);
   if (taskSurfaceOwner && taskSurfaceOwner.timer != null) clearTimeout(taskSurfaceOwner.timer);
   _taskSurfaceAbortRefreshOwners.delete(cid);
@@ -3247,6 +3271,7 @@ function _isReplayableOffViewGroupProcessEvent(ev) {
   }
   return processData?.type === 'event'
     || processData?.type === 'progress'
+    || processData?.type === 'native-message-commentary'
     || processData?.type === 'native-message-finalized'
     || processData?.type === 'commentary-finalized';
 }
@@ -3300,6 +3325,26 @@ function _clearOffViewGroupProcessEvents(cid) {
 const _failedConvs = new Set(); // cid set
 const _settledConvTurns = new Map(); // cid → { status, source, runId, finishedAtMs }
 
+// Both the stream and the busy queue can take time to admit a retry. Show
+// pending immediately, but let a newer reply or terminal win over a late rejection.
+function _beginConvRetry(cid, messageId) {
+  const previous = _settledConvTurns.get(cid);
+  if (previous?.source === 'retry') return;
+  const wasFailed = _failedConvs.delete(cid);
+  const pending = {
+    status: 'pending', source: 'retry', retryMessageId: messageId,
+    finishedAtMs: previous?.finishedAtMs || 0,
+    runId: previous?.source === 'task_terminal' ? previous.runId : '',
+  };
+  _settledConvTurns.set(cid, pending);
+  return () => {
+    if (_settledConvTurns.get(cid) !== pending) return;
+    if (previous) _settledConvTurns.set(cid, previous);
+    else _settledConvTurns.delete(cid);
+    if (wasFailed) _failedConvs.add(cid);
+  };
+}
+
 function _setConvTurnSettlement(cid, status, opts = {}) {
   const id = String(cid || '');
   if (!id || !['completed', 'stopped', 'failed', 'waiting_input', 'cancelled', 'pending'].includes(status)) return false;
@@ -3310,6 +3355,11 @@ function _setConvTurnSettlement(cid, status, opts = {}) {
     ? Math.round(rawFinishedAtMs)
     : 0;
   const previous = _settledConvTurns.get(id);
+  // Recovery can replay the original failed bubble while its retry runs.
+  if (previous?.source === 'retry' && status === 'failed' && (
+    (opts.messageId && opts.messageId === previous.retryMessageId)
+    || (source === 'task_terminal' && runId && runId === previous.runId)
+  )) return false;
   const replacesTransportFallback = previous?.source === 'transport' && source !== 'transport';
   // Live replies, history hydration, and task-terminal replay are independent
   // delivery paths. Compare their canonical timestamps whenever both sides
@@ -4273,6 +4323,7 @@ function _groupMsgToLegacy(gm) {
     ...(Array.isArray(gm.produced) && gm.produced.length ? { produced: gm.produced } : {}),
     ...(gm.run_facts && typeof gm.run_facts === 'object' ? { run_facts: gm.run_facts } : {}),
     ...(Array.isArray(gm.references) && gm.references.length ? { references: gm.references } : {}),
+    ...(role === 'user' && Array.isArray(gm.todo_cards) && gm.todo_cards.length ? { todo_cards: gm.todo_cards } : {}),
     ...(gm.form ? { form: gm.form } : {}),
     ...(gm.cli_question ? { cli_question: gm.cli_question } : {}),
     ...(gm.cli_answer ? { cli_answer: gm.cli_answer } : {}),
@@ -4303,6 +4354,21 @@ function _syncRenderedGroupMessageIdentity(el, message) {
   if (msgId && !el.dataset.msgId) el.dataset.msgId = String(msgId);
   const from = message.from || message._from;
   if (from && !el.dataset.fromActor) el.dataset.fromActor = String(from);
+  if (from === 'user' && window.ChatTodoQuote && (el.dataset.todoCards || message.todo_cards?.length)) {
+    const cards = Array.isArray(message.todo_cards) ? message.todo_cards.slice(0, 10) : [];
+    const stamp = cards.length ? JSON.stringify(cards) : '';
+    if (stamp !== (el.dataset.todoCards || '')) {
+      const bubble = el.querySelector('.chat-bubble');
+      if (bubble) {
+        bubble.querySelector('.chat-todo-card-list')?.remove();
+        if (stamp) {
+          bubble.insertAdjacentHTML('afterbegin', window.ChatTodoQuote.cardsHtml(cards));
+          el.dataset.todoCards = stamp;
+          window.ChatTodoQuote.hydrate(el);
+        } else delete el.dataset.todoCards;
+      }
+    }
+  }
   const turnId = message.turn_id || message.turnId || message._turn_id;
   if (turnId && !el.dataset.turnId) el.dataset.turnId = String(turnId);
   _stampTurnEndRow(el, { turn_id: turnId }, _isTerminalGroupHistoryRecord(message));
@@ -4391,6 +4457,7 @@ const CHAT_ATTACH_ACCEPT = [
   '.sql', '.graphql', '.gql',
   '.pdf', '.docx', '.docm', '.xlsx', '.xlsm', '.xls', '.pptx', '.pptm',
   '.zip',
+  '.blend', '.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.usd', '.usda', '.usdc', '.usdz',
   '.png', '.jpg', '.jpeg', '.webp', '.gif',
   '.mp4', '.webm', '.mov', '.m4v', '.ogv',
   '.mp3', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.flac',
@@ -4420,6 +4487,7 @@ function _chatAttachKindFromExt(ext) {
   if (ext === '.xlsx' || ext === '.xlsm' || ext === '.xls') return 'spreadsheet';
   if (ext === '.pptx' || ext === '.pptm') return 'presentation';
   if (ext === '.zip') return 'archive';
+  if (['.blend', '.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.usd', '.usda', '.usdc', '.usdz'].includes(ext)) return 'model';
   return 'text';
 }
 
@@ -4466,7 +4534,14 @@ async function _chatAttachPrepareUploadFiles(cid, fileList) {
     const ext = _chatAttachExtOf(file.name);
     if (!CHAT_ATTACH_ACCEPT.includes(ext)) {
       rejected.push(t('chat.attach_unsupported', { name: file.name }));
+      continue;
+    }
 
+    // Path imports bypass this route and keep the larger native video allowance.
+    const maxMB = 200;
+    if (file.size > maxMB * 1024 ** 2) {
+      const reason = t('chat.attach_too_large', { size: maxMB + ' MB' });
+      rejected.push(t('chat.attach_upload_fail', { name: file.name, reason }));
       continue;
     }
 
@@ -4508,6 +4583,13 @@ function _chatAttachRevision(cid) {
 
 function _chatAttachMarkMutation(cid) {
   _chatAttachmentRevisions.set(cid, _chatAttachRevision(cid) + 1);
+}
+
+// Pending files in the displaced composer must not be reused by this editor.
+function _queueAttachmentOptions(cid) {
+  if (typeof _queueComposerEditFor !== 'function') return {};
+  const previous = _queueComposerEditFor(cid)?.previous?.attachments;
+  return previous?.length ? { displacedNames: previous.map(item => item.name) } : {};
 }
 
 function _chatAttachBeginOperation(cid) {
@@ -4602,14 +4684,24 @@ function _chatAttachOrderKey(cid) {
   return uid && cid ? `attachment_order:${JSON.stringify([uid, cid])}` : '';
 }
 
-function _chatAttachPreferredNames(cid) {
-  const local = _chatAttachList(cid);
-  if (local.length) return local.map((item) => item.name);
+function _chatAttachSavedOrder(cid) {
   try {
     const key = _chatAttachOrderKey(cid);
     const saved = key ? JSON.parse(localStorage.getItem(key) || '[]') : [];
-    return Array.isArray(saved) ? saved.filter((name) => typeof name === 'string').slice(0, 20) : [];
-  } catch (_) { return []; }
+    // Legacy arrays carry order only. They never authorize restoring history.
+    const order = Array.isArray(saved) ? saved : saved?.names;
+    if (Array.isArray(order)) {
+      const names = order.filter(name => typeof name === 'string' && name).slice(0, 20);
+      const reused = Array.isArray(saved.reused) ? saved.reused.slice(0, 20).filter(name => names.includes(name)) : [];
+      return { names, reused };
+    }
+  } catch (_) {}
+  return { names: [], reused: [] };
+}
+
+function _chatAttachPreferredNames(cid) {
+  const local = _chatAttachList(cid);
+  return local.length ? local.map(item => item.name) : _chatAttachSavedOrder(cid).names;
 }
 
 async function _chatAttachSnapshotForSend(cid, opts = {}) {
@@ -4620,24 +4712,29 @@ async function _chatAttachSnapshotForSend(cid, opts = {}) {
   if (!selectedNames.size) return { ok: true, items: [], names: [] };
   const revision = _chatAttachRevision(cid);
   try {
-    const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments`);
-    const data = await res.json();
-    if (!data || data.ok === false || data.readIncomplete || !Array.isArray(data.items)) {
-      _convLog.warn('attachment send snapshot rejected', { failure_stage: 'list' });
-      return { ok: false, reason: 'attachment_sync_failed' };
+    // A stopped or queued message can refer to files absent from the
+    // pending list. Only those explicit references may use the full pool.
+    const reused = new Set(localSelection.filter(item => !opts.requireServerMatch && item.reused)
+      .map(item => item.name));
+    const server = [];
+    for (const all of [false, true]) {
+      if (all ? !reused.size : reused.size === selectedNames.size) continue;
+      const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments${all ? '?scope=all' : ''}`);
+      const data = await res.json();
+      if (!data || data.ok === false || data.readIncomplete || !Array.isArray(data.items)) {
+        _convLog.warn('attachment send snapshot rejected', { failure_stage: 'list' });
+        return { ok: false, reason: 'attachment_sync_failed' };
+      }
+      if (_chatAttachRevision(cid) !== revision || _chatAttachHasPendingWork(cid)) {
+        return { ok: false, reason: 'busy' };
+      }
+      for (const item of data.items) {
+        if (selectedNames.has(item?.name) && reused.has(item.name) === all) server.push(item);
+      }
     }
-    if (_chatAttachRevision(cid) !== revision || _chatAttachHasPendingWork(cid)) {
-      return { ok: false, reason: 'busy' };
-    }
-
-    // Preflight validates the displayed selection. Server recovery belongs to
-    // composer refresh; it must never silently expand the message being sent.
-    const serverItems = _chatAttachItemsFromServer(cid, data.items.filter((item) => selectedNames.has(item?.name)));
-    const serverNames = new Set(serverItems.map((item) => String(item.name)));
-    const localReady = _chatAttachList(cid).filter((item) => item && item.status === 'ready' && item.name);
-    const missing = localReady.filter((item) => (
-      !serverNames.has(String(item.name)) && (opts.requireServerMatch || !item.reused)
-    ));
+    const items = _chatAttachItemsFromServer(cid, server);
+    const serverNames = new Set(items.map(item => item.name));
+    const missing = localSelection.filter(item => (item.status === 'ready' || item.reused) && !serverNames.has(item.name));
     if (missing.length) {
       _convLog.warn('attachment send snapshot mismatch', {
         missing_count: missing.length,
@@ -4645,20 +4742,11 @@ async function _chatAttachSnapshotForSend(cid, opts = {}) {
       return { ok: false, reason: 'attachment_sync_mismatch' };
     }
 
-    // Existing conversations may intentionally re-attach a file already
-    // committed by an earlier message; listPendingAttachments omits it. Keep
-    // only those explicitly server-confirmed reused entries in addition to
-    // the authoritative pending list.
-    const reusable = opts.requireServerMatch
-      ? []
-      : localReady.filter((item) => item.reused && !serverNames.has(String(item.name)));
-    const items = _chatAttachOrderItems(serverItems.concat(reusable), _chatAttachPreferredNames(cid));
-    const localNames = new Set(_chatAttachList(cid).filter((item) => item && item.name).map((item) => String(item.name)));
     _convLog.info('attachment send snapshot ready', {
-      local_count: localNames.size,
-      server_pending_count: serverItems.length,
-      recovered_count: serverItems.filter((item) => !localNames.has(String(item.name))).length,
-      reused_count: reusable.length,
+      local_count: localSelection.length,
+      server_pending_count: items.length - reused.size,
+      recovered_count: localSelection.length ? 0 : items.length,
+      reused_count: reused.size,
     });
     _chatAttachSet(cid, items);
     return { ok: true, items, names: items.map((item) => item.name) };
@@ -4680,13 +4768,22 @@ function _chatAttachSet(cid, items) {
   try {
     const key = _chatAttachOrderKey(cid);
     if (key) {
-      if (items.length) localStorage.setItem(key, JSON.stringify(items.map((item) => item.name).slice(0, 20)));
+      const names = items.map(item => item.name).slice(0, 20);
+      // Queue edits have their own marker. Only an explicit ready selection
+      // may bring a history file back into an ordinary draft after relaunch.
+      const editing = typeof _isQueueItemEditing === 'function' && _isQueueItemEditing(cid);
+      const reused = editing ? [] : items.filter(item => item.reused && item.status === 'ready').map(item => item.name);
+      if (reused.length) {
+        const ready = items.filter(item => item.status === 'ready').map(item => item.name).slice(0, 20);
+        localStorage.setItem(key, JSON.stringify({ names: ready, reused: reused.slice(0, 20) }));
+      } else if (names.length) localStorage.setItem(key, JSON.stringify(names));
       else localStorage.removeItem(key);
     }
   } catch (_) { /* Storage may be unavailable; in-memory order still applies. */ }
-  if (typeof _persistQueueComposerEditState === 'function') _persistQueueComposerEditState(cid);
+  if (typeof _persistQueueComposerEditState === 'function') _persistQueueComposerEditState(cid, { attachments: items });
   _chatAttachMarkMutation(cid);
   _chatAttachRenderChips(cid);
+  window.VideoCanvas?.attachmentsChanged?.(cid);
   if (cid && cid === currentCid && window.ConversationInfo) {
     window.ConversationInfo.refreshAttachments(cid, { items });
   }
@@ -4694,7 +4791,7 @@ function _chatAttachSet(cid, items) {
 
 async function _chatAttachDeleteItemFile(cid, item) {
   if (!item || item.status === 'uploading') return false;
-  if (item.reused) return true;
+  if (item.reused || _queueAttachmentOptions(cid).displacedNames?.includes(item.name)) return true;
   try {
     const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments?name=${encodeURIComponent(item.name)}`, {
       method: 'DELETE',
@@ -4964,7 +5061,7 @@ function _chatAttachStartLocalImport(cid, files, selection) {
   let promise = null;
   try {
     promise = window.orkas.importLocalFiles('conversation', files, {
-      cid,
+      cid, ..._queueAttachmentOptions(cid),
       onResolved: (indexes) => {
         const current = _chatAttachList(cid).slice();
         for (const index of Array.isArray(indexes) ? indexes : []) {
@@ -5087,6 +5184,7 @@ async function _chatAttachUploadBytes(cid, files, rejected, selection) {
           'Content-Type': 'application/octet-stream',
           'X-Filename': encodeURIComponent(ph.file.name),
         },
+        ..._queueAttachmentOptions(cid),
         body: ph.buf,
       });
       const data = await res.json();
@@ -5141,7 +5239,7 @@ async function _chatAttachPickAndUploadCore(cid, source) {
   const selectionBatch = ++_chatAttachmentSelectionSequence;
   let data;
   try {
-    data = await window.orkas.invoke('conversations.attachments.pickAndUpload', { cid });
+    data = await window.orkas.invoke('conversations.attachments.pickAndUpload', { cid, ..._queueAttachmentOptions(cid) });
   } catch (err) {
     _convLog.warn('native attachment picker failed', {
       error_type: err && typeof err === 'object' ? 'Error' : typeof err,
@@ -5269,7 +5367,7 @@ async function _chatAttachImportPathsCore(cid, files, source) {
       const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments/import`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: ph.path, name: ph.name }),
+        body: JSON.stringify({ path: ph.path, name: ph.name, ..._queueAttachmentOptions(cid) }),
       });
       const data = await res.json();
       if (!data.ok) {
@@ -5350,7 +5448,7 @@ window.attachKbFileToDraft = async function attachKbFileToDraft(channel, payload
   try {
     if (!finishOperation) throw new Error(t('chat.attach_send_in_progress'));
     stage = 'ipc_request';
-    const data = await window.orkas.invoke(channel, { ...(payload || {}), cid: draftCid });
+    const data = await window.orkas.invoke(channel, { ...(payload || {}), cid: draftCid, ..._queueAttachmentOptions(draftCid) });
     if (!data || !data.ok) {
       const error = new Error((data && data.error) || 'failed');
       error.failure_stage = data && data.failure_stage;
@@ -5395,9 +5493,22 @@ async function _chatAttachRefreshFromServer(cid) {
     return { ok: true, items: _chatAttachList(cid) };
   }
   const startedAt = performance.now();
+  // Restore the exact draft before the first await. An immediate edit or
+  // send must see the same selection, even if the inventory is slow.
+  if (!_chatAttachList(cid).length) {
+    const saved = _chatAttachSavedOrder(cid);
+    if (saved.reused.length) {
+      _chatAttachSet(cid, saved.names.map(name => ({
+        name, reused: saved.reused.includes(name), status: 'ready',
+      })));
+    }
+  }
   const revision = _chatAttachRevision(cid);
+  const local = _chatAttachList(cid);
+  const selected = local.some(item => item.reused)
+    ? new Set(local.map(item => item.name)) : null;
   try {
-    const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments`);
+    const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments${selected ? '?scope=all' : ''}`);
     const data = await res.json();
     if (!data.ok || data.readIncomplete || !Array.isArray(data.items)) {
       _convLog.warn('refresh attachments rejected', { failure_stage: 'list' });
@@ -5406,7 +5517,11 @@ async function _chatAttachRefreshFromServer(cid) {
     if (_chatAttachRevision(cid) !== revision || _chatAttachHasPendingWork(cid)) {
       return { ok: true, stale: true };
     }
-    const items = _chatAttachItemsFromServer(cid, data.items);
+    const items = _chatAttachItemsFromServer(cid,
+      selected ? data.items.filter(item => selected.has(item?.name)) : data.items);
+    // Keep missing selections removable and let send recheck them. Dropping
+    // a chip here would turn a failed restore into a text-only submission.
+    if (selected && items.length !== selected.size) return { ok: false, error: 'attachment_sync_failed' };
     _chatAttachSet(cid, items);
     _convLog.info('conversation detail attachments ready', {
       ms: Math.round(performance.now() - startedAt),
@@ -5514,6 +5629,44 @@ function _renderProducedMediaHtml(absPaths, alreadyShown) {
   return blocks.length ? `<div class="chat-msg-produced-media">${blocks.join('')}</div>` : '';
 }
 
+const _PRODUCED_PACKAGE_MANIFEST = 'artifact.json';
+const _PRODUCED_PACKAGE_META_NAMES = [_PRODUCED_PACKAGE_MANIFEST, 'orkas-app.json'];
+const _PRODUCED_PACKAGE_PAGE_EXTS = ['.html', '.htm'];
+const _PRODUCED_PACKAGE_READABLE_EXTS = ['.md', '.pdf', '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx'];
+const _PRODUCED_PACKAGE_RUNTIME_EXTS = ['.css', '.js', '.mjs', '.map', '.woff', '.woff2', '.ttf', '.otf'];
+
+function _producedSupportingFlags(paths) {
+  const rows = paths.map((raw) => {
+    const full = String(raw || '').replace(/\\/g, '/');
+    const cut = full.lastIndexOf('/');
+    const name = full.slice(cut + 1).toLowerCase();
+    return { listed: !!name, dir: cut < 0 ? '' : full.slice(0, cut), name, ext: _chatAttachExtOf(name) };
+  });
+  // A package root is a listed manifest with a page listed right beside it.
+  const roots = rows
+    .filter(row => row.name === _PRODUCED_PACKAGE_MANIFEST
+      && rows.some(other => other.dir === row.dir && _PRODUCED_PACKAGE_PAGE_EXTS.includes(other.ext)))
+    .map(row => row.dir);
+  if (!roots.length) return rows.map(() => false);
+  const flags = rows.map((row) => {
+    if (!row.listed) return false;
+    // Innermost root wins, so a nested package keeps its own top level. An
+    // empty root is a package at the top of a member's relative layout.
+    const root = roots
+      .filter(dir => !dir || row.dir === dir || row.dir.startsWith(dir + '/'))
+      .sort((a, b) => b.length - a.length)[0];
+    if (root === undefined) return false;
+    if (_PRODUCED_PACKAGE_PAGE_EXTS.includes(row.ext) || _PRODUCED_PACKAGE_READABLE_EXTS.includes(row.ext)) return false;
+    if (_PRODUCED_PACKAGE_RUNTIME_EXTS.includes(row.ext)) return true;
+    // Media and data beside the page stay prominent (an exported image can be
+    // the deliverable); inside a subfolder they are what the page loads.
+    return row.dir === root ? _PRODUCED_PACKAGE_META_NAMES.includes(row.name) : true;
+  });
+  // A lone supporting file is the manifest itself. Folding it would trade one
+  // row for one row and add a click, so that reply is left exactly as it was.
+  return flags.filter(Boolean).length > 1 ? flags : rows.map(() => false);
+}
+
 function _renderMessageProducedHtml(absPaths) {
   // Chip shows just the filename. The full absolute path lives only in
   // `data-produced-path` for the click handler; tooltip is a static
@@ -5527,19 +5680,31 @@ function _renderMessageProducedHtml(absPaths) {
   // then unreachable from chat entirely.
   const hint = t('chat.produced_preview_title');
   const moreHint = t('common.more');
-  const items = absPaths.filter(Boolean).map((raw) => {
+  const flags = _producedSupportingFlags(absPaths);
+  const items = [];
+  const supporting = [];
+  absPaths.forEach((raw, index) => {
+    if (!raw) return;
     const p = String(raw);
     const base = _producedBaseName(p);
     const icon = _iconForProduced(base);
-    return `<div class="chat-msg-produced-item" data-produced-path="${escapeHtml(p)}">
+    const chip = `<div class="chat-msg-produced-item" data-produced-path="${escapeHtml(p)}">
       <button type="button" class="chat-msg-produced-main" title="${escapeHtml(hint)}">
         <span class="chat-msg-produced-icon">${icon}</span>
         <span class="chat-msg-produced-label">${escapeHtml(base)}</span>
       </button>
       <button data-action-tooltip type="button" class="chat-msg-produced-menu-btn" aria-label="${escapeHtml(moreHint)}" aria-haspopup="menu" aria-expanded="false">${_uiIconHtml('more-horizontal', 'ctx-row-menu-icon')}</button>
     </div>`;
+    (flags[index] ? supporting : items).push(chip);
   });
-  return `<div class="chat-msg-produced">${items.join('')}</div>`;
+  const group = supporting.length ? `<details class="chat-msg-produced-supporting">
+    <summary class="chat-msg-produced-supporting-summary">
+      <span class="chat-msg-produced-icon">${_uiIconHtml('folder', 'ui-icon')}</span>
+      <span class="chat-msg-produced-label" data-produced-supporting-label>${escapeHtml(t('chat.produced_supporting_files', { count: supporting.length }))}</span>
+      <span class="chat-msg-produced-supporting-caret" aria-hidden="true">${_uiIconHtml('chevron-right', 'ui-icon')}</span>
+    </summary>${supporting.join('')}
+  </details>` : '';
+  return `<div class="chat-msg-produced">${items.join('')}${group}</div>`;
 }
 
 // A long turn's closing summary is written from a bounded view of its own
@@ -5554,7 +5719,8 @@ function _renderMessageRunFactsHtml(facts) {
   const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.floor(Number(v)) : 0);
   const calls = num(facts.tool_calls);
   const compactions = num(facts.compactions);
-  if (!calls && !compactions) return '';
+  const model = typeof facts.selected_model === 'string' ? facts.selected_model.trim() : '';
+  if (!calls && !compactions && !model) return '';
   const parts = [];
   if (calls) parts.push(t('chat.run_facts.calls', { count: calls }));
   for (const [key, label] of [['reads', 'chat.run_facts.reads'], ['writes', 'chat.run_facts.writes'], ['commands', 'chat.run_facts.commands']]) {
@@ -5562,9 +5728,13 @@ function _renderMessageRunFactsHtml(facts) {
     if (n) parts.push(t(label, { count: n }));
   }
   if (compactions) parts.push(t('chat.run_facts.compactions', { count: compactions }));
-  if (!parts.length) return '';
-  const text = `${t('chat.run_facts.prefix')} ${parts.join(t('chat.run_facts.sep'))}`;
-  return `<div class="chat-msg-run-facts" title="${escapeHtml(t('chat.run_facts.hint'))}">${escapeHtml(text)}</div>`;
+  const counts = parts.length ? `${t('chat.run_facts.prefix')} ${parts.join(t('chat.run_facts.sep'))}` : '';
+  const level = facts.selected_thinking_level;
+  const label = model && typeof level === 'string' && Object.hasOwn(_MODEL_THINKING_LABELS, level)
+    ? _modelLabelWithThinking(model, level) : model;
+  const text = [counts, label].filter(Boolean).join(t('chat.run_facts.sep'));
+  const hint = counts ? ` title="${escapeHtml(t('chat.run_facts.hint'))}"` : '';
+  return `<div class="chat-msg-run-facts"${hint}>${escapeHtml(text)}</div>`;
 }
 
 function _mountMessageRunFactsFooter(msgDiv, facts) {
@@ -5634,7 +5804,8 @@ function _mountMessageProducedFooter(msgDiv, absPaths) {
   const mountMedia = (resolved) => {
     // A streaming replacement can detach the old footer while IPC is pending.
     if (node.parentNode !== bubble || msgDiv.querySelector('.chat-bubble') !== bubble) return;
-    const mediaHtml = _renderProducedMediaHtml(absPaths, resolved);
+    const flags = _producedSupportingFlags(absPaths);
+    const mediaHtml = _renderProducedMediaHtml(absPaths.filter((_, index) => !flags[index]), resolved);
     if (mediaHtml) {
       const mediaWrap = document.createElement('div');
       mediaWrap.innerHTML = mediaHtml;
@@ -5752,15 +5923,23 @@ function _bindSavedTaskChipNavigation(button, task) {
     const stillHere = () => user === currentUserId && navigation === _composerNavigationEpoch;
     try {
       if (automation) {
-        setView('auto', null, viewOptions);
+        setView('auto', null, {
+          ...viewOptions,
+          async onAutoReady() {
+            if (!stillHere()) return;
+            try {
+              if (await window.focusAutoTaskById?.(task.task_id)) return;
+              throw new Error('Saved automation unavailable');
+            } catch (error) {
+              if (stillHere()) _appNavReportFailure('auto', 'open', error);
+            }
+          },
+        });
         navigation = _composerNavigationEpoch;
+        return;
       }
-      await _appNavLoadFeature(automation ? 'auto' : 'project', async () => {
+      await _appNavLoadFeature('project', async () => {
         if (!stillHere()) return;
-        if (automation) {
-          const focused = await window.focusAutoTaskById?.(task.task_id);
-          return !stillHere() || focused === true;
-        }
         if (typeof focusTodo !== 'function') return false;
         focusTodo(task.project_id || '', task.task_id, viewOptions);
         return true;
@@ -5860,7 +6039,14 @@ function _hydrateMessageProducedChips(msgDiv) {
         window.ConversationInfo.openFileMenu(menuBtn, p, base, {
           cid: currentCid || '',
           onDeleted: () => {
+            const group = row.closest('.chat-msg-produced-supporting');
             row.remove();
+            if (group) {
+              const left = group.querySelectorAll('.chat-msg-produced-item').length;
+              const label = group.querySelector('[data-produced-supporting-label]');
+              if (!left) group.remove();
+              else if (label) label.textContent = t('chat.produced_supporting_files', { count: left });
+            }
             const footer = msgDiv.querySelector('.chat-msg-produced');
             if (footer && !footer.querySelector('.chat-msg-produced-item')) footer.remove();
             try {
@@ -6330,7 +6516,7 @@ function _compareConversationsForSidebar(a, b) {
     const pinCmp = bp.localeCompare(ap);
     if (pinCmp) return pinCmp;
   }
-  return _conversationActivityIso(b).localeCompare(_conversationActivityIso(a));
+  return _conversationActivityIso(b).localeCompare(_conversationActivityIso(a)) || String(a?.conversation_id || '').localeCompare(String(b?.conversation_id || ''));
 }
 
 function _sortConversationCacheForSidebar() {
@@ -6467,7 +6653,7 @@ function _isRetiredNonFailureCode(value) {
 // do NOT sniff the rendered text or `var(--danger)` styling: a normal, healthy
 // reply that merely discusses errors ("模型调用失败", danger colors — e.g. a chat
 // about this very feature) would otherwise false-flag the whole conversation.
-// Reply actions and conversation status share this rule for saved replies.
+// Per-bubble actions and conversation status share this rule for saved replies.
 function _isStructuredFailure(m) {
   if (m && _isRetiredNonFailureCode(m.failure_code || m._failure_code)) return false;
   return !!(m && (m.failure_kind || m.failed === true || m.error === true));
@@ -6495,6 +6681,7 @@ function _syncFailedFromHistory(cid, history) {
     fromUser ? 'pending' : (_isFailedHistoryReply(latest) ? 'failed' : 'completed'),
     {
       source: 'history',
+      messageId: latest?.id || latest?._msg_id,
       finishedAtMs: Number.isFinite(parsedAtMs) ? parsedAtMs : 0,
     },
   );
@@ -6674,6 +6861,7 @@ async function _saveConversationTitle(cid, raw, opts = {}) {
     }
     const idx = conversations.findIndex((c) => c && c.conversation_id === cid);
     if (idx >= 0) conversations[idx] = { ...conversations[idx], ...data.conversation };
+    if (typeof _autoUpdateCachedConversation === 'function') _autoUpdateCachedConversation(data.conversation);
     _clearConversationInlineRenameState(cid);
     if (_conversationHeaderRenameCid === cid) _conversationHeaderRenameCid = null;
     renderConversationList();
@@ -6838,6 +7026,7 @@ async function _deleteConversationWithConfirm(cid, opts = {}) {
     await uiAlert(t('chat.message_delete_failed', { reason: t('chat.unknown_error') }));
     return false;
   }
+  if (currentUserId !== account) return true;
   _removeConversationFromSidebar(cid);
   _forgetConvLocal(cid);
   if (currentCid === cid) setView('new-chat');
@@ -9516,6 +9705,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   const referencesHtml = (role === 'user' && Array.isArray(message.references) && message.references.length)
     ? _renderMessageReferencesHtml(message.references, messageCid)
     : '';
+  const todoCardsHtml = role === 'user' ? (window.ChatTodoQuote?.cardsHtml(message.todo_cards) || '') : '';
   const failedAssistant = role === 'assistant' && _isStructuredFailure(message);
   const interruptedAssistant = role === 'assistant' && _isInterruptedAssistantMessage(message);
   const createdAgentsList = role === 'assistant' ? _normalizeCreatedAgents(message) : null;
@@ -9553,7 +9743,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   // remains dedicated to message actions.
   msgDiv.innerHTML = `
     ${headerHtml}
-    <div class="chat-bubble">${planAnnHtml}${referencesHtml}${contentHtml}${attachmentsHtml}${createdAgentHtml}${createdSkillHtml}</div>
+    <div class="chat-bubble">${planAnnHtml}${referencesHtml}${todoCardsHtml}${contentHtml}${attachmentsHtml}${createdAgentHtml}${createdSkillHtml}</div>
     <div class="chat-msg-actions" data-role="msg-actions"></div>
   `;
   if (typeof opts.msgIndex === 'number') msgDiv.dataset.msgIndex = String(opts.msgIndex);
@@ -9606,6 +9796,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     msgDiv.dataset.referenceCount = String(message.references.length);
     msgDiv.dataset.references = JSON.stringify(message.references.slice(0, 20));
   }
+  if (todoCardsHtml) msgDiv.dataset.todoCards = JSON.stringify(message.todo_cards.slice(0, 10));
   if (historyHydration) container.appendChild(msgDiv);
   else _insertByTimestamp(container, msgDiv);
   if (role === 'user') _moveUserBeforeOrphanLivePlaceholder(container, msgDiv);
@@ -9621,6 +9812,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     _hydrateMessageReferenceFiles(msgDiv, message.references);
     _hydrateMessageReferenceLocators(msgDiv);
   }
+  if (todoCardsHtml) window.ChatTodoQuote.hydrate(msgDiv);
   _hydrateActorHeaderLinks(msgDiv);
   if (createdAgentHtml) _hydrateMessageCreatedAgentChip(msgDiv);
   if (createdSkillHtml) _hydrateMessageCreatedSkillChip(msgDiv);
@@ -9733,10 +9925,10 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
 const _agentFormMounts = new Map();
 
 // Pure decision for one form mount against the agent's current registry
-// entry. `next`: { formId, ts, submitted }. Returns how this mount renders
+// entry. `next`: { formId, ts, submitted, closed }. Returns how this mount renders
 // and whether the previously registered mount must flip to stale.
 function _resolveAgentFormMount(existing, next) {
-  if (next.submitted) return { stale: false, becomesActive: false, flipPrevious: false };
+  if (next.submitted || next.closed) return { stale: false, becomesActive: false, flipPrevious: false };
   if (existing && existing.formId !== next.formId && existing.ts > next.ts) {
     // An older unsubmitted form arriving after a newer one (history
     // pagination) mounts already-stale and never steals the live slot.
@@ -9770,6 +9962,7 @@ function _mountChatInputForm(host, msgDiv, message, opts) {
     formId: form.form_id || '',
     ts: mountTs,
     submitted: !!form.submitted,
+    closed: !!form.closed_by_reply,
   });
   if (decision.flipPrevious && existingMount && existingMount.el && existingMount.el.isConnected) {
     existingMount.el.innerHTML = '';
@@ -9783,8 +9976,8 @@ function _mountChatInputForm(host, msgDiv, message, opts) {
       _agentFormMounts.set(agentKey, {
         el: host, message, formId: form.form_id || '', ts: mountTs,
       });
-    } else if (form.submitted && existingMount && existingMount.formId === form.form_id) {
-      // The live form just re-rendered as submitted — nothing is pending.
+    } else if ((form.submitted || form.closed_by_reply) && existingMount && existingMount.formId === form.form_id) {
+      // The live form just re-rendered as inactive — nothing is pending.
       _agentFormMounts.delete(agentKey);
     }
   }
@@ -10529,6 +10722,9 @@ function _bindPersistedProcessPages(msgDiv, details, body, parts) {
 
 function _quoteIdentity(payload) {
   if (!payload) return '';
+  if (payload.kind === 'todo' && payload.todo?.task_id) {
+    return `todo:${payload.todo.project_id || ''}:${payload.todo.task_id}`;
+  }
   const msgId = String(payload.msgId || '');
   const sourceCid = String(payload.sourceCid || '');
   if (msgId) return `id:${sourceCid}:${msgId}`;
@@ -10681,7 +10877,17 @@ async function _locateReferencedMessage(ref) {
 
 function _addQuote(cid, payload) {
   if (!cid || !payload) return false;
+  if (typeof _loadDraftQuotes === 'function') _loadDraftQuotes(cid);
   const quotes = _quotesByCid.get(cid) || [];
+  if (_isTodoQuote(payload)) {
+    const identity = _quoteIdentity(payload);
+    if (quotes.some((quote) => _quoteIdentity(quote) === identity)) return false;
+    if (quotes.filter(_isTodoQuote).length >= _CHAT_TODO_CARD_LIMIT) return false;
+    _quotesByCid.set(cid, quotes.concat({ kind: 'todo', todo: { ...payload.todo } }));
+    if (typeof _persistQuoteDraft === 'function') _persistQuoteDraft(cid);
+    _renderQuotePreview(cid);
+    return true;
+  }
   const sourceCid = payload.sourceCid || currentCid || '';
   const identity = _quoteIdentity({ ...payload, sourceCid });
   if (quotes.some((quote) => _quoteIdentity(quote) === identity)) return false;
@@ -10715,10 +10921,17 @@ function _removeQuoteAt(cid, index) {
 }
 function _getQuotes(cid) { return cid ? _quotesByCid.get(cid) || [] : []; }
 function _consumeSubmittedQuotes(cid, submitted) {
-  const sent = new Set(submitted.map(_quoteIdentity));
-  const remaining = _getQuotes(cid).filter(quote => !sent.has(_quoteIdentity(quote)));
+  const sent = new Set(submitted);
+  const remaining = _getQuotes(cid).filter(quote => !sent.has(quote));
   if (remaining.length) _quotesByCid.set(cid, remaining);
   else _quotesByCid.delete(cid);
+  if (typeof _persistQuoteDraft === 'function') _persistQuoteDraft(cid);
+  _renderQuotePreview(cid);
+}
+function _carryQuotesToTask(cid, quotes) {
+  if (!cid || !quotes?.length) return;
+  if (typeof _loadDraftQuotes === 'function') _loadDraftQuotes(cid);
+  _quotesByCid.set(cid, _getQuotes(cid).concat(quotes));
   if (typeof _persistQuoteDraft === 'function') _persistQuoteDraft(cid);
   _renderQuotePreview(cid);
 }
@@ -10751,6 +10964,10 @@ function _renderQuotePreview(cid = currentCid) {
     return;
   }
   wrap.innerHTML = quotes.map((q, index) => {
+    if (q.kind === 'todo' && q.todo?.task_id && window.ChatTodoQuote) {
+      return `<div class="chat-quote-item is-todo">${window.ChatTodoQuote.cardsHtml([q.todo], true)}
+        <button data-action-tooltip type="button" class="chat-quote-close" data-quote-index="${index}" aria-label="${escapeHtml(t('chat.todo_card_remove'))}">×</button></div>`;
+    }
     // Resolve attribution at render time so agent renames flow through;
     // retain the click-time snapshot if the actor was deleted after capture.
     const attribution = _quotePreviewAttribution(q, target.cid);
@@ -10780,47 +10997,38 @@ function _renderQuotePreview(cid = currentCid) {
   });
 }
 
-// Prepend active quotes as markdown blockquotes so the receiving agent sees
-// them in the inbound message body (no special parsing needed). File paths
-// land as absolute paths — same shape `produced[]` already stores; the agent
-// can `read_file('<abs>')` directly without any cwd assumptions.
-//
-// **No `Quoted from @<sender>` attribution line in the persisted text.**
-// Earlier versions prefixed the block with `> **Quoted from @<name>:**` for
-// context, but `bus.ts::resolveRecipients` scans the message body for
-// `@<token>` mentions (including aliases `@指挥官` / `@user`) and
-// union-routes to every match — so the attribution `@<sender>` was being
-// parsed as a second recipient, re-triggering the original agent / commander
-// on every quote-forward. The sender's name is still shown in the input-area
-// preview (renderer-only, never serialised), which is enough context for the
-// user pressing send.
-function applyQuotePrefix(raw, target) {
-  if (target !== 'conversation') return raw;
-  const quotes = _getQuotes(currentCid);
-  if (!quotes.length) return raw;
-  const blocks = quotes.map((q) => {
-    const bodyLines = String(q.text || '').split('\n').map((l) => `> ${l}`).join('\n');
-    if (!Array.isArray(q.produced) || !q.produced.length) return bodyLines;
-    const filesHead = t('chat.quote_files_label');
-    const fileLines = q.produced.map((p) => `> - \`${p}\``).join('\n');
-    return `${bodyLines}\n>\n> ${filesHead}\n${fileLines}`;
-  });
-  const block = blocks.join('\n\n');
-  return raw ? `${block}\n\n${raw}` : block;
+function _referenceSnapshotsForQuotes(quotes) {
+  return _quoteSendSelection(quotes).references;
 }
 
-function _referenceSnapshotsForQuotes(quotes) {
-  const out = [];
+// One send carries at most 20 references. Top-level quotes come first, in
+// composer order; the nested references of the included quotes then fill what
+// is left, each right after its quote. Quotes past the budget are not sent and
+// stay in the task's composer (a new task receives them from the new-task
+// composer). Forwarded to-dos travel as `todo_cards` outside it.
+function _quoteSendSelection(quotes) {
+  const limit = 20;
   const seen = new Set();
-  const push = (ref) => {
-    if (!ref?.source_cid || !ref?.source_msg_id || out.length >= 20) return;
+  const take = (ref) => {
+    if (!ref?.source_cid || !ref?.source_msg_id) return false;
     const identity = `${ref.source_cid}:${ref.source_msg_id}`;
-    if (seen.has(identity)) return;
+    if (seen.has(identity)) return false;
     seen.add(identity);
-    out.push(ref);
+    return true;
   };
+  const included = [];
+  const sent = [];
+  let todos = 0;
+  const unsent = [];
   for (const quote of Array.isArray(quotes) ? quotes : []) {
-    push({
+    const todo = quote?.kind === 'todo' && !!quote.todo?.task_id;
+    if (todo ? todos >= 10 : included.length >= limit) {
+      unsent.push(quote);
+      continue;
+    }
+    sent.push(quote);
+    if (todo) { todos += 1; continue; }
+    const ref = {
       source_cid: quote.sourceCid || '',
       source_title: quote.sourceTitle || _conversationTitleForCid(quote.sourceCid || ''),
       source_msg_id: quote.msgId || '',
@@ -10830,11 +11038,198 @@ function _referenceSnapshotsForQuotes(quotes) {
       text: quote.text || '',
       ...(quote.attachments?.length ? { attachments: quote.attachments.slice() } : {}),
       ...(quote.produced?.length ? { produced: quote.produced.slice() } : {}),
-    });
-    for (const nested of quote.references || []) push(nested);
+    };
+    if (take(ref)) included.push({ ref, quote, nested: [] });
   }
-  return out;
+  let budget = limit - included.length;
+  for (const entry of included) {
+    for (const nested of entry.quote.references || []) {
+      if (budget > 0 && take(nested)) {
+        entry.nested.push(nested);
+        budget -= 1;
+      }
+    }
+  }
+  return { references: included.flatMap(entry => [entry.ref, ...entry.nested]), sent, unsent };
 }
+
+// After an accepted send, say how many quotes stayed in the composer.
+function _showUnsentQuotesNotice(selection) {
+  if (!selection?.unsent?.length) return;
+  uiToast(t('chat.quotes_partly_sent', {
+    sent: selection.sent.length, count: selection.unsent.length,
+  }));
+}
+
+const _CHAT_TODO_CARD_LIMIT = 10;
+const _CHAT_TODO_STATUSES = new Set(['todo', 'progress', 'review', 'done']);
+
+function _isTodoQuote(quote) {
+  return quote?.kind === 'todo' && !!quote.todo && typeof quote.todo.task_id === 'string' && !!quote.todo.task_id;
+}
+
+function _todoCardsForQuotes(quotes) {
+  const cards = [];
+  const seen = new Set();
+  for (const quote of Array.isArray(quotes) ? quotes : []) {
+    if (!_isTodoQuote(quote) || cards.length >= _CHAT_TODO_CARD_LIMIT) continue;
+    const card = { ...quote.todo, project_id: String(quote.todo.project_id || '') };
+    const key = `${card.project_id}\n${card.task_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cards.push(card);
+  }
+  return cards;
+}
+
+// Text sent when the composer holds only quotes. A to-do-only send asks about
+// the to-do rather than "these messages".
+function _quotesDefaultPrompt(quotes) {
+  const list = Array.isArray(quotes) ? quotes : [];
+  return list.length && list.every(_isTodoQuote)
+    ? t('chat.todo_card_default_prompt') : t('chat.reference_default_prompt');
+}
+
+// Month and day in the UI locale; the year only outside the current year.
+// Accepts a calendar day (`YYYY-MM-DD`) or a stored local timestamp.
+function _todoCardDateLabel(value) {
+  const text = String(value || '');
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  const date = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(text);
+  if (!text || Number.isNaN(date.getTime())) return '';
+  try {
+    const locale = typeof getLocaleMeta === 'function' && typeof getLang === 'function'
+      ? getLocaleMeta(getLang()).intlLocale : undefined;
+    const sameYear = date.getFullYear() === new Date().getFullYear();
+    return new Intl.DateTimeFormat(locale, {
+      month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }),
+    }).format(date);
+  } catch (_) {
+    return '';
+  }
+}
+
+// Same split and bounded plain-text preview as the board card
+// (project-detail.js `_todoReadingParts` / `_todoPlainPreview`), which loads
+// only with the project feature.
+function _chatTodoCardParts(content) {
+  const text = String(content || '').trim();
+  const newline = text.indexOf('\n');
+  const first = newline < 0 ? text : text.slice(0, newline);
+  const description = newline < 0 ? '' : text.slice(newline + 1).trim();
+  let summary = '';
+  if (description) {
+    const bounded = description.slice(0, 1200);
+    if (typeof renderMarkdown === 'function' && typeof _splitMarkdownProseCode === 'function') {
+      const escaped = _splitMarkdownProseCode(bounded).map(segment => segment.kind === 'code' ? segment.text
+        : segment.text.replace(/<(?=\/?[A-Za-z][\w:-]*(?:\s[^<>]*?)?\/?>)/g, '&lt;')
+          .replace(/(?<!\]\()<(?=[A-Za-z][\w-]*\.[\w.-]+>)/g, '&lt;')).join('');
+      const preview = document.createElement('template');
+      preview.innerHTML = renderMarkdown(escaped);
+      for (const node of preview.content.querySelectorAll('p,li,h1,h2,h3,h4,pre,tr')) node.appendChild(document.createTextNode(' '));
+      summary = preview.content.textContent;
+    } else {
+      summary = bounded;
+    }
+  }
+  return {
+    title: first.replace(/^#{1,6}\s+/, '').replace(/\*\*|__/g, ''),
+    summary: summary.replace(/\s+/g, ' ').trim(),
+  };
+}
+
+// Same naming as the board: the Commander in the UI language, otherwise the
+// current Agent name, falling back to the name stored on the to-do.
+function _chatTodoAgentName(card) {
+  const id = String(card?.owner_agent_id || '');
+  if (id === 'commander') return t('chat.recipient_commander');
+  const cached = id && typeof _agentsCache !== 'undefined' && Array.isArray(_agentsCache)
+    ? _agentsCache.find((agent) => agent && agent.agent_id === id) : null;
+  return String(cached?.name || card?.owner_agent || '');
+}
+
+function _chatTodoCardHtml(card, draft = false) {
+  if (!card || typeof card.task_id !== 'string') return '';
+  const status = _CHAT_TODO_STATUSES.has(card.status) ? card.status : 'todo';
+  const statusLabel = t(`project.todo.status_${status}`);
+  const parts = _chatTodoCardParts(card.content);
+  const due = _todoCardDateLabel(card.due_at);
+  let dueHtml = '';
+  if (due && /^\d{4}-\d{2}-\d{2}$/.test(card.due_at || '')) {
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const overdue = status !== 'done' && card.due_at < today;
+    const label = t(overdue ? 'project.todo.due_overdue' : 'project.todo.due_on', { date: due });
+    dueHtml = `<span class="project-todo-due${overdue ? ' is-overdue' : ''}${status !== 'done' && card.due_at === today ? ' is-today' : ''}" title="${escapeHtml(label)}">${_uiIconHtml('calendar', 'project-todo-due-icon')}<span>${escapeHtml(label)}</span></span>`;
+  }
+  const agentName = _chatTodoAgentName(card);
+  const agentLabel = agentName || t('todo.unassigned');
+  const created = _todoCardDateLabel(card.created_at);
+  const createdLabel = created ? t('project.todo.created_on', { date: created }) : '';
+  const attachments = Number.isSafeInteger(card.attachment_count) && card.attachment_count > 0 ? card.attachment_count : 0;
+  const openLabel = t('chat.app_nav_open', { name: t('project.todo.title') });
+  const openProjectId = String(card.project_id || '');
+  const titleHtml = draft
+    ? `<span class="project-todo-title is-static" title="${escapeHtml(parts.title)}">${escapeHtml(parts.title)}</span>`
+    : `<button type="button" class="project-todo-title" data-chat-todo-open title="${escapeHtml(`${openLabel} · ${parts.title}`)}">${escapeHtml(parts.title)}</button>`;
+  return `<div class="project-todo-item chat-todo-card${status === 'done' ? ' is-done' : ''}" data-todo-task-id="${escapeHtml(card.task_id)}" data-todo-project-id="${escapeHtml(openProjectId || '')}" data-status="${status}">
+    <div class="todo-card-top">
+      <span class="project-todo-status-select is-${status}" title="${escapeHtml(`${t('todo.status')} · ${statusLabel}`)}"><span class="project-todo-status-dot" aria-hidden="true"></span><span class="project-todo-status-label">${escapeHtml(statusLabel)}</span></span>
+      ${dueHtml}
+    </div>
+    ${titleHtml}
+    ${parts.summary ? `<p class="todo-card-summary">${escapeHtml(parts.summary)}</p>` : ''}
+    ${card.project_name ? `<span class="todo-card-project" title="${escapeHtml(card.project_name)}">${_uiIconHtml('folder', 'todo-card-project-icon')}<span class="todo-card-project-name">${escapeHtml(card.project_name)}</span></span>` : ''}
+    <div class="todo-card-meta">
+      <span class="project-todo-assign${agentName ? ' is-assigned' : ' is-empty'}" title="${escapeHtml(agentLabel)}"><span class="project-todo-agent-icon">${_uiIconHtml('users', 'project-todo-assign-icon')}</span><span class="project-todo-assign-name">${escapeHtml(agentLabel)}</span></span>
+      ${createdLabel ? `<span class="todo-card-created" title="${escapeHtml(createdLabel)}">${escapeHtml(createdLabel)}</span>` : ''}
+    </div>
+    ${attachments ? `<div class="todo-card-actions"><span class="project-todo-attach-badge">${_uiIconHtml('paperclip', 'project-todo-attach-badge-icon')}<span>${escapeHtml(t('conversation_info.tab_attachments'))} ${attachments}</span></span></div>` : ''}
+  </div>`;
+}
+
+function _renderMessageTodoCardsHtml(cards, draft = false) {
+  const list = Array.isArray(cards) ? cards.slice(0, _CHAT_TODO_CARD_LIMIT) : [];
+  const html = list.map(card => _chatTodoCardHtml(card, draft)).join('');
+  return html ? `<div class="chat-todo-card-list">${html}</div>` : '';
+}
+
+function _hydrateMessageTodoCards(msgDiv) {
+  msgDiv.querySelectorAll('.chat-todo-card [data-chat-todo-open]').forEach((button) => {
+    if (button.dataset.bound === '1') return;
+    button.dataset.bound = '1';
+    const card = button.closest('.chat-todo-card');
+    _bindSavedTaskChipNavigation(button, {
+      kind: 'todo', task_id: card.dataset.todoTaskId || '', project_id: card.dataset.todoProjectId || '',
+    });
+  });
+}
+
+// Entry from a to-do card's menu: choose a task, then the card waits in that
+// task's composer. Nothing is sent until the user sends.
+function _renderedTodoQuoteText(row) {
+  try {
+    const cards = JSON.parse(row.dataset.todoCards || '[]');
+    if (!Array.isArray(cards)) return '';
+    return cards.slice(0, _CHAT_TODO_CARD_LIMIT).map(card => String(card?.content || '')).filter(Boolean).join('\n\n');
+  } catch (_) { return ''; }
+}
+
+function openTodoForwardPicker(card) {
+  if (!card || typeof card.task_id !== 'string' || !card.task_id) return;
+  return _openReferenceTargetPicker([{ kind: 'todo', todo: { ...card } }], {
+    title: t('chat.todo_forward_title'), markCurrentTask: false,
+  });
+}
+window.ChatTodoQuote = {
+  cards: _todoCardsForQuotes,
+  defaultPrompt: _quotesDefaultPrompt,
+  cardsHtml: _renderMessageTodoCardsHtml,
+  hydrate: _hydrateMessageTodoCards,
+  quotedText: _renderedTodoQuoteText,
+};
+window.openTodoForwardPicker = openTodoForwardPicker;
+
 
 function _messageTextForActions(msgDiv, fallback = '') {
   const text = String(fallback || '');
@@ -11042,7 +11437,7 @@ function _messageReferencePayload(msgDiv) {
   const msgId = msgDiv.dataset.msgId || '';
   const text = _textFromBubbleWithout(
     msgDiv,
-    '.chat-reference-bundle, .chat-msg-produced, .chat-msg-produced-media, .chat-msg-attachments, .stream-process, .chat-input-form, .chat-artifacts, iframe',
+    '.chat-reference-bundle, .chat-todo-card-list, .chat-msg-produced, .chat-msg-produced-media, .chat-msg-attachments, .stream-process, .chat-input-form, .region-question-links, .chat-artifacts, iframe',
   );
   if (!msgId || !text) return null;
   const fromActor = msgDiv.dataset.fromActor || msgDiv.dataset.from || (msgDiv.classList.contains('user') ? 'user' : '');
@@ -11070,12 +11465,24 @@ function _messageReferencePayload(msgDiv) {
     fromActor,
     fromName: _quotedMessageAuthor(msgDiv, fromActor),
     ts: msgDiv.dataset.ts || '',
-    text,
+    text: [text, window.ChatTodoQuote?.quotedText(msgDiv)].filter(Boolean).join('\n\n'),
     attachments,
     references,
     referenceCount: references.length,
     produced,
   };
+}
+
+function _stageRegionQuestionReply(row, message, cid) {
+  if (cid !== currentCid || !row.isConnected || !message.id) return;
+  const quote = _messageReferencePayload(row) || {
+    sourceCid: cid, msgId: message.id, fromActor: message.from, text: t('chat.task_status_waiting_input'),
+  };
+  const quotes = _getQuotes(cid).map(({ regionReplyTo, ...reference }) => reference)
+    .filter(reference => _quoteIdentity(reference) !== _quoteIdentity(quote));
+  _quotesByCid.set(cid, quotes);
+  _addQuote(cid, { ...quote, regionReplyTo: message.id });
+  document.getElementById('chat-input')?.focus();
 }
 
 function _closeReferenceTargetPicker() {
@@ -11159,7 +11566,7 @@ async function _loadReferenceTargetConversations() {
   }
 }
 
-async function _openReferenceTargetPicker(payloads) {
+async function _openReferenceTargetPicker(payloads, options = {}) {
   if (!Array.isArray(payloads) || !payloads.length) return;
   const loads = [_loadReferenceTargetConversations()];
   if (typeof loadProjects === 'function') loads.push(loadProjects());
@@ -11186,7 +11593,7 @@ async function _openReferenceTargetPicker(payloads) {
   overlay.className = 'modal-overlay open chat-reference-target-overlay';
   overlay.innerHTML = `<div class="modal-standard chat-reference-target-modal" role="dialog" aria-modal="true" aria-labelledby="chat-reference-target-title" aria-describedby="chat-reference-target-footer">
     <div class="modal-header chat-reference-target-header">
-      <h2 class="modal-title" id="chat-reference-target-title">${escapeHtml(t('chat.reference_target_title', { count: payloads.length }))}</h2>
+      <h2 class="modal-title" id="chat-reference-target-title">${escapeHtml(options.title || t('chat.reference_target_title', { count: payloads.length }))}</h2>
       <button data-action-tooltip type="button" class="modal-close-btn chat-reference-target-close" aria-label="${escapeHtml(t('common.close'))}">${_uiIconHtml('x', 'modal-close-icon') || '×'}</button>
     </div>
     <div class="modal-body chat-reference-target-body">
@@ -11259,7 +11666,7 @@ async function _openReferenceTargetPicker(payloads) {
       `data-target-cid="${escapeHtml(conv.conversation_id)}"`,
       conv.title || t('chat.untitled'),
       _referenceTargetSubtitle(conv),
-      conv.conversation_id === currentCid ? `<span class="chat-reference-current-task">${escapeHtml(t('chat.reference_current_task'))}</span>` : '',
+      options.markCurrentTask !== false && conv.conversation_id === currentCid ? `<span class="chat-reference-current-task">${escapeHtml(t('chat.reference_current_task'))}</span>` : '',
     )).join('')}
       ${shown.length ? '' : `<div class="chat-reference-target-empty"><strong>${escapeHtml(t(needle ? 'chat.reference_no_match' : 'chat.reference_scope_empty'))}</strong>${escapeHtml(t(needle ? 'chat.reference_no_match_hint' : 'chat.reference_scope_empty_hint'))}</div>`}
       ${remaining > 0 ? `<button type="button" class="chat-reference-load-more" data-reference-load-more>${escapeHtml(t('chat.reference_load_more', { count: remaining }))}</button>` : ''}`;
@@ -11575,7 +11982,7 @@ function _attachBubbleActions(msgDiv, getContent, opts = {}) {
       fromName,
       msgId,
       ts: msgDiv.dataset.ts || '',
-      text,
+      text: [text, window.ChatTodoQuote?.quotedText(msgDiv)].filter(Boolean).join('\n\n'),
       attachments,
       references,
       referenceCount: references.length,
@@ -11618,9 +12025,8 @@ function _attachBubbleActions(msgDiv, getContent, opts = {}) {
     e.stopPropagation();
     const text = typeof getContent === 'function' ? (getContent() || '') : '';
     if (!text.trim() || btn.disabled) return;
-    // Open the KB picker with a default filename derived from the first
-    // ~20 visible chars; user confirms directory + filename before any
-    // network call happens.
+    const archiveCid = currentCid;
+    const archiveUserId = currentUserId;
     if (typeof pickKbLocation !== 'function' || typeof deriveKbArchiveName !== 'function') {
       const loader = typeof loadRendererFeature === 'function'
         ? loadRendererFeature
@@ -11633,50 +12039,75 @@ function _attachBubbleActions(msgDiv, getContent, opts = {}) {
         return;
       }
     }
-    const projectId = _projectIdForConversation(currentCid);
+    const projectId = _projectIdForConversation(archiveCid);
     const targetScope = projectId ? { type: 'project', projectId } : { type: 'global' };
     const pick = await pickKbLocation({
       defaultName: deriveKbArchiveName(text),
       scope: targetScope,
     });
-    if (!pick) return;
+    if (!pick || archiveUserId !== currentUserId) return;
     btn.disabled = true;
+    const payload = {
+      cid: archiveCid,
+      expectedUserId: archiveUserId,
+      targetScope,
+      targetPath: pick.path,
+      content: text,
+    };
+    let showResult = false;
     try {
-      const data = await window.orkas.invoke('library.writeText', {
-        cid: currentCid,
-        targetScope,
-        targetPath: pick.path,
-        content: text,
-      });
-      if (data.ok) {
-        btn.dataset.i18n = 'chat.archive_done';
-        btn.textContent = t('chat.archive_done');
-        if (typeof uiToast === 'function') uiToast(t('chat.archive_done'), { variant: 'success' });
-        if (data.scope === 'global' && currentView === 'contexts' && typeof loadContexts === 'function') {
-          loadContexts();
-        }
-        if (data.scope === 'project' && data.projectId && currentView === 'project' && typeof loadProjectDetail === 'function') {
-          loadProjectDetail(data.projectId).catch(() => {});
-        }
-      } else {
-        btn.dataset.i18n = 'chat.archive_failed';
-        btn.textContent = t('chat.archive_failed');
-        const message = t('chat.archive_failed_with_reason', { reason: data.error || t('chat.unknown_error') });
-        if (typeof uiToast === 'function') uiToast(message, { variant: 'error' });
-        else await uiAlert(message);
+      let data = await window.orkas.invoke('library.writeText', payload);
+      if (archiveUserId !== currentUserId) return;
+      if (data.collision) {
+        const { editRevision } = data.collision;
+        const choices = [{ id: 'keep_both', label: t('chat.archive_keep_both') }];
+        if (editRevision) choices.unshift({ id: 'replace', label: t('chat.archive_replace'), style: 'danger' });
+        const chosen = await uiChoice({
+          message: t('chat.archive_name_exists', { name: pick.path.split('/').pop() }),
+          choices,
+          errorMessage: t('chat.archive_failed'),
+          onChoice: async (archiveAction) => {
+            if (archiveUserId !== currentUserId) return t('chat.archive_failed');
+            data = await window.orkas.invoke('library.writeText', { ...payload, archiveAction, editRevision });
+            if (data.ok) return;
+            return t(data.error === 'file_edit_conflict' ? 'contexts.save_conflict' : 'chat.archive_failed');
+          },
+        });
+        if (!chosen || archiveUserId !== currentUserId) return;
       }
-    } catch (err) {
+
+      if (!data.ok) throw new Error('Library archive failed');
+      showResult = true;
+      btn.dataset.i18n = 'chat.archive_done';
+      btn.textContent = t('chat.archive_done');
+      if (typeof uiToast === 'function') {
+        uiToast(t('chat.archive_saved_named', { name: data.path.split('/').pop() }), { variant: 'success' });
+      }
+      if (data.scope === 'global' && currentView === 'contexts' && typeof loadContexts === 'function') {
+        loadContexts();
+      }
+      if (data.scope === 'project' && data.projectId && currentView === 'project' && typeof loadProjectDetail === 'function') {
+        loadProjectDetail(data.projectId).catch(() => {});
+      }
+    } catch {
+      if (archiveUserId !== currentUserId) return;
+      showResult = true;
       btn.dataset.i18n = 'chat.archive_failed';
       btn.textContent = t('chat.archive_failed');
-      const message = t('chat.archive_failed_with_reason', { reason: err.message || err });
+      const message = t('chat.archive_failed');
       if (typeof uiToast === 'function') uiToast(message, { variant: 'error' });
       else await uiAlert(message);
+    } finally {
+      if (showResult) {
+        setTimeout(() => {
+          btn.dataset.i18n = 'chat.archive_btn';
+          btn.textContent = t('chat.archive_btn');
+          btn.disabled = false;
+        }, 2000);
+      } else {
+        btn.disabled = false;
+      }
     }
-    setTimeout(() => {
-      btn.dataset.i18n = 'chat.archive_btn';
-      btn.textContent = t('chat.archive_btn');
-      btn.disabled = false;
-    }, 2000);
   });
   actionsRow.appendChild(actions);
   _syncBubbleReferenceActionState(msgDiv);
@@ -11768,7 +12199,7 @@ async function handleNewChatSubmit() {
   const raw = submittedDraft.text().trim();
   const quotes = _getQuotes(DRAFT_CID).slice();
   if (_composerSendIsEmpty(raw, 'new-chat', quotes, _chatAttachList(DRAFT_CID))) return;
-  const requestText = raw || t('chat.reference_default_prompt');
+  const requestText = raw || (window.ChatTodoQuote?.defaultPrompt(quotes) || t('chat.reference_default_prompt'));
   let draftItems = _chatAttachList(DRAFT_CID);
   const pendingUseSelections = (typeof getChatUseSelections === 'function')
     ? getChatUseSelections('new-chat')
@@ -11799,7 +12230,9 @@ async function handleNewChatSubmit() {
     }
     draftItems = attachmentSnapshot.items;
 
-    const references = _referenceSnapshotsForQuotes(quotes);
+    const quoteSelection = _quoteSendSelection(quotes);
+    const references = quoteSelection.references;
+    const todoCards = window.ChatTodoQuote?.cards(quoteSelection.sent) || [];
     // Keep resource selections in the composer until attachment adoption has
     // completed. A failed preflight must leave the whole request retryable.
     const useSelections = pendingUseSelections;
@@ -11923,6 +12356,7 @@ async function handleNewChatSubmit() {
     _chatAttachClear(convId);
     releaseAttachmentSend();
     _consumeSubmittedQuotes(DRAFT_CID, quotes);
+    if (quoteSelection.unsent.length) _carryQuotesToTask(convId, quoteSelection.unsent);
 
     const ownsDraft = submittedDraft.matches();
     const openCreated = ownsDraft && navigationEpoch === _composerNavigationEpoch;
@@ -11948,6 +12382,7 @@ async function handleNewChatSubmit() {
       ...(attachments.length ? { attachments } : {}),
       ...(useSelections.length ? { use_selections: useSelections } : {}),
       ...(references.length ? { references } : {}),
+      ...(todoCards.length ? { todo_cards: todoCards } : {}),
     };
     // Attachments were adopted into the new conversation, so the snapshot carries
     // the adopted names — the draft-cid originals no longer exist.
@@ -11955,13 +12390,15 @@ async function handleNewChatSubmit() {
       _rememberSentComposerSnapshot(convId, {
         text: requestText,
         recipient: recipientSnapshot,
-        references: quotes,
+        references: quoteSelection.sent,
+        unsent: quoteSelection.unsent,
         attachments: attachments.map((name) => ({ name })),
       });
     }
     // Finish composer preparation in finally before waiting for the model reply.
     return sendInConversation(convId, content, Object.keys(extra).length ? extra : undefined, {
       restoreComposerOnFailure: true,
+      ...(quoteSelection.unsent.length ? { onAccepted: () => _showUnsentQuotesNotice(quoteSelection) } : {}),
       source_view: 'new_chat',
       content_length: requestText.length,
     });
@@ -12008,7 +12445,10 @@ async function handleChatSubmit() {
   const queuedSubmissionKey = _queuedComposerSendKey(cid);
   const recipientChoice = _queuedComposerRecipientChoices.get(queuedSubmissionKey);
   const quotes = _getQuotes(cid).slice();
-  const requestText = raw || t('chat.reference_default_prompt');
+  const regionReply = quotes.find(quote => quote.sourceCid === cid && quote.regionReplyTo === quote.msgId);
+  if (regionReply && !raw) { input.focus(); return; }
+  const regionReplyOptions = regionReply ? { region_reply_to: regionReply.msgId } : {};
+  const requestText = raw || (window.ChatTodoQuote?.defaultPrompt(quotes) || t('chat.reference_default_prompt'));
   const useSelections = (typeof getChatUseSelections === 'function')
     ? getChatUseSelections('conversation')
     : [];
@@ -12033,13 +12473,18 @@ async function handleChatSubmit() {
     // Resolve its routing context while it still belongs to this submission.
     const recipientSnapshot = _recipientSnapshotForSend('conversation');
     const commanderDisplay = _commanderMentionDisplayForSend(requestText, recipientSnapshot);
-    const content = transformWithChatUse(_applyRecipientPrefixWithSnapshot(requestText, recipientSnapshot));
+    const shotSubject = window.VideoCanvas?.subjectOf(cid);
+    const addressed = _applyRecipientPrefixWithSnapshot(requestText, recipientSnapshot);
+    const content = transformWithChatUse([addressed, shotSubject].filter(Boolean).join('\n'));
+    const clearShotSelection = () => {
+      if (shotSubject && window.VideoCanvas?.subjectOf(cid) === shotSubject) window.VideoCanvas.clearSubject(cid);
+    };
     const runRecipient = recipientSnapshot.defaultRecipient || recipientSnapshot;
     const agentRunOptions = runRecipient.kind === 'agent' && runRecipient.id
       ? { agent_id: runRecipient.id } : {};
 
     const clearSubmittedComposer = () => {
-      const ownsVisibleDraft = currentCid === cid && submittedDraft.matches();
+      const ownsVisibleDraft = currentCid === cid && submittedDraft.matches({ allowRestored: true });
       if (ownsVisibleDraft) {
         composerSetText(input, '');
         _draftHadRecipient.delete('conversation');
@@ -12061,7 +12506,9 @@ async function handleChatSubmit() {
     attachList = attachmentSnapshot.items;
     attachments = attachmentSnapshot.names;
 
-    const references = _referenceSnapshotsForQuotes(quotes);
+    const quoteSelection = _quoteSendSelection(quotes);
+    const references = quoteSelection.references;
+    const todoCards = window.ChatTodoQuote?.cards(quoteSelection.sent) || [];
     const editContext = _appEditSendContext(cid, content, attachments);
     _convLog.info('chat submit', { cid, length: raw.length, use: useSelections.map((sel) => sel.kind), attachments: attachments.length });
 
@@ -12080,11 +12527,13 @@ async function handleChatSubmit() {
     _takeRecipientSnapshotForSend('conversation', recipientSnapshot, cid);
     const queuedPayload = {
       content,
+      ...regionReplyOptions,
       ...commanderDisplay,
       ...editContext,
       ...(attachments.length ? { attachments } : {}),
       ...(useSelections.length ? { use_selections: useSelections } : {}),
       ...(references.length ? { references } : {}),
+      ...(todoCards.length ? { todo_cards: todoCards } : {}),
     };
     const unconfirmed = _unconfirmedQueuedComposerSends.get(queuedSubmissionKey);
     const busy = isConvPending(cid);
@@ -12094,12 +12543,16 @@ async function handleChatSubmit() {
     const retry = unconfirmed?.draft === draft && unconfirmed.recipientChoice === recipientChoice ? unconfirmed : null;
     if (unconfirmed && !retry) _unconfirmedQueuedComposerSends.delete(queuedSubmissionKey);
     if (busy || retry) {
+      if (!retry && useSelections.length && typeof chatUseMessagePartsFromText === 'function') {
+        const parts = chatUseMessagePartsFromText(requestText);
+        if (parts) queuedPayload.queue_parts = parts;
+      }
       // Admission is independent of the live turn and the board's Send now action.
       const submission = retry || { draft, recipientChoice, payload: queuedPayload, clientMsgId: _newClientMsgId(), startedAt: Date.now() };
       const restoreSource = { client_msg_id: submission.clientMsgId };
       if (!retry && typeof _rememberComposerStopSource === 'function') {
         _rememberComposerStopSource(cid, restoreSource, {
-          text: requestText, recipient: recipientSnapshot, references: quotes,
+          text: requestText, recipient: recipientSnapshot, references: quoteSelection.sent, unsent: quoteSelection.unsent,
           attachments: attachList.filter(attachment => attachment.status !== 'error'),
         });
       }
@@ -12138,10 +12591,12 @@ async function handleChatSubmit() {
       } catch (_) {
         _convLog.warn('post-send visibility repair failed', { failure_stage: 'visibility_repair' });
       }
+      clearShotSelection();
       clearSubmittedComposer();
-      _consumeSubmittedQuotes(cid, quotes);
+      _consumeSubmittedQuotes(cid, quoteSelection.sent);
       if (attachments.length) _chatAttachClear(cid);
       releaseAttachmentSend();
+      _showUnsentQuotesNotice(quoteSelection);
       return;
     }
 
@@ -12151,14 +12606,15 @@ async function handleChatSubmit() {
       _rememberSentComposerSnapshot(cid, {
         text: requestText,
         recipient: recipientSnapshot,
-        references: quotes,
+        references: quoteSelection.sent,
+        unsent: quoteSelection.unsent,
         attachments: attachList.filter((attachment) => attachment.status !== 'error'),
       });
     }
     clearSubmittedComposer();
     // Persist remaining references after clearing the accepted text, so a quote
     // added during preflight also survives reload.
-    _consumeSubmittedQuotes(cid, quotes);
+    _consumeSubmittedQuotes(cid, quoteSelection.sent);
     // Clear chip area immediately — the server will return with the final
     // attachment state tied to the user message record. If the send fails or
     // is aborted, the files remain on disk but the user can re-attach via the
@@ -12166,14 +12622,20 @@ async function handleChatSubmit() {
     if (attachments.length) _chatAttachClear(cid);
     releaseAttachmentSend();
     const extra = {
+      ...regionReplyOptions,
       ...(attachments.length ? { attachments } : {}),
       ...(useSelections.length ? { use_selections: useSelections } : {}),
       ...(references.length ? { references } : {}),
+      ...(todoCards.length ? { todo_cards: todoCards } : {}),
       ...commanderDisplay,
       ...editContext,
     };
     const send = sendInConversation(cid, content, Object.keys(extra).length ? extra : undefined, {
       restoreComposerOnFailure: true,
+      ...(shotSubject || quoteSelection.unsent.length ? { onAccepted: () => {
+        clearShotSelection();
+        _showUnsentQuotesNotice(quoteSelection);
+      } } : {}),
       source_view: 'conversation',
       background: cid !== currentCid,
       ...agentRunOptions,
@@ -12219,7 +12681,9 @@ async function _admitQueuedComposerSend(cid, submission, isRetry) {
     });
     const result = await response.json();
     if (result?.ok === true) return { status: 'accepted', message: result.msg };
-    if (result?.admission_rejected === true) return { status: 'rejected', error: result.error };
+    if (result?.admission_rejected === true) {
+      return { status: 'rejected', error: result.error, rejection_code: result.rejection_code };
+    }
     if (result?.send_receipt === 'unconfirmed') return { status: 'unconfirmed' };
   } catch (_) {
     // Losing the response says nothing about whether the scheduler accepted it.
@@ -12248,7 +12712,7 @@ async function _confirmConversationSend(cid, clientMsgId) {
         if (!data?.ok) break;
         const message = data.history?.find((item) => item?.from === 'user' && item.client_msg_id === clientMsgId);
         if (message || data.send_receipt === 'accepted') return { status: 'accepted', message };
-        if (data.send_receipt === 'rejected') return { status: 'rejected' };
+        if (data.send_receipt === 'rejected') return { status: 'rejected', rejection_code: data.rejection_code };
       } catch (_) { break; }
       if (attempt === 0 && !expired) await new Promise((resolve) => setTimeout(resolve, 350));
     }
@@ -12323,7 +12787,7 @@ function _makeConvChatController(cid, options = {}) {
   // — see onDone for why.
   let self = null;
   let activePairId = '';
-  let previousSettlement;
+  let restoreRetryStatus;
   // A queued turn can start after its owner tab has been left. Keep the
   // controller and stream lifecycle fully alive, but render its optimistic
   // nodes off-screen. If the user opens the conversation while it is running,
@@ -12402,11 +12866,7 @@ function _makeConvChatController(cid, options = {}) {
         const state = pendingConvs.get(cid);
         if (state && state.controller === self && _convChatCtrls.get(cid) === self) {
           if (typeof event.run_id === 'string') state.acceptedRunId = event.run_id;
-          if (options.failedTurnRetry && _settledConvTurns.get(cid) === previousSettlement) {
-            _failedConvs.delete(cid);
-            _settledConvTurns.delete(cid);
-            _updateConvSidebarBadge(cid, true);
-          }
+          restoreRetryStatus = null;
         }
         if (typeof options.onAccepted === 'function') options.onAccepted();
       },
@@ -12420,9 +12880,7 @@ function _makeConvChatController(cid, options = {}) {
       },
       onAssistantStart(msgEl, id) {
         window.WebAssist?.beginTaskTurn?.(id);
-        // A retry of an older message may be rejected without starting work.
-        // Hold the current settlement until the host accepts the retry.
-        if (options.failedTurnRetry) previousSettlement = _settledConvTurns.get(id);
+        if (options.retryMessageId) restoreRetryStatus = _beginConvRetry(id, options.retryMessageId);
         else {
           _failedConvs.delete(id);
           _settledConvTurns.delete(id);
@@ -12485,6 +12943,7 @@ function _makeConvChatController(cid, options = {}) {
         // same conversation. Reuse the existing controller identity instead
         // of introducing another run token.
         if (_convChatCtrls.get(id) === self) {
+          restoreRetryStatus?.();
           if (
             result
             && result.errored
@@ -12540,6 +12999,9 @@ async function sendInConversation(cid, content, extra, options = {}) {
     // is retired. No controller: queued input starts a new execution stream
     // after the current one ends, so it must keep an independent lifecycle.
     const isRetry = !!extra?.retry_message_id;
+    const restoreRetryStatus = isRetry && !_hasAuthoritativeCleanSettlement(cid)
+      ? _beginConvRetry(cid, extra.retry_message_id) : null;
+    if (restoreRetryStatus) _updateConvSidebarBadge(cid, true);
     let retryRejection;
     try {
       const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/send`, {
@@ -12583,6 +13045,10 @@ async function sendInConversation(cid, content, extra, options = {}) {
       }
       return { started: true, aborted: false, errored: false, result: 'success' };
     } catch (_) {
+      if (restoreRetryStatus) {
+        restoreRetryStatus();
+        _updateConvSidebarBadge(cid, false);
+      }
       _convLog.warn('busy direct send failed', { failure_stage: 'request' });
       if (sendOptions.restoreComposerOnFailure && typeof _restoreSentComposerSnapshot === 'function') _restoreSentComposerSnapshot(cid);
       return { started: false, aborted: false, errored: true, result: 'failure',
@@ -12600,7 +13066,7 @@ async function sendInConversation(cid, content, extra, options = {}) {
 
   const ctrl = _makeConvChatController(cid, {
     background: sendOptions.background === true,
-    failedTurnRetry: !!extra?.retry_message_id,
+    retryMessageId: extra?.retry_message_id,
     onAccepted: notifyAccepted,
     onRequestDispatched(clientMsgId) {
       requestDispatched = true;
@@ -14405,6 +14871,8 @@ function _streamingFinalizeCommentary(msg, text) {
   // is only for older producers that emit the boundary without live deltas.
   if (msg.dataset.commentaryStreamed !== '1'
       && commentary
+      && !(msg._narration || []).some((item) => item.seg === _rowSegmentIndex(msg)
+        && item.text === commentary.trim())
       && !_isRepeatedPriorTurnCommentary(msg, commentary)) {
     _streamingAppendCommentaryDelta(msg, commentary);
   }
@@ -14420,6 +14888,28 @@ function _streamingFinalizeCommentary(msg, text) {
   if (finalEl) {
     finalEl.innerHTML = '';
     finalEl.style.display = 'none';
+  }
+}
+
+// Retries replace only the failed invocation's body suffix. Replayed reset
+// events are harmless; process rows, earlier body text and message identity stay.
+function _streamingDiscardDraft(msg, text, keepChars) {
+  const draft = typeof text === 'string' ? text : '';
+  const current = msg?.dataset?.streamBuf || '';
+  if (!draft || !Number.isSafeInteger(keepChars) || keepChars < 0
+      || current.length !== keepChars + draft.length || !current.endsWith(draft)) return;
+  _cancelPendingStreamRaf(msg);
+  const remaining = current.slice(0, -draft.length);
+  msg.dataset.streamBuf = remaining;
+  msg.dataset.finalText = remaining;
+  delete msg.dataset.streamDisplay;
+  delete msg.dataset.streamPaintedDisplay;
+  delete msg.dataset.streamPhase;
+  const finalEl = msg.querySelector('[data-role="final"]');
+  if (finalEl) {
+    _releaseStreamingMarkdown(finalEl);
+    _paintStreamingFinalMarkdown(msg, finalEl, _streamingDisplayText(remaining));
+    finalEl.style.display = remaining ? '' : 'none';
   }
 }
 
@@ -15455,6 +15945,8 @@ function _handleStreamEvent(cid, msg, ev, { archive = false } = {}) {
     }
     _advanceStreamingMessageActivityPosition(msg);
     _renderAgentEvent(msg, ev.event);
+  } else if (ev.type === 'draft-discard') {
+    _streamingDiscardDraft(msg, ev.text, ev.keepChars);
   } else if (ev.type === 'commentary-finalized') {
     _advanceStreamingMessageActivityPosition(msg);
     _streamingFinalizeCommentary(msg, ev.text);
@@ -15710,8 +16202,10 @@ function _paintNarrationBlock(row, index, text, { before = null } = {}) {
   if (container) container.style.display = '';
 }
 
-/** The body streamed so far belongs to the segment that just ended: move it
- * into process information and clear the live body for the next segment. */
+/** The body streamed so far is process information: move it there and clear
+ * the live body. Runs when the segment ends, and once before that when its
+ * message starts a tool call; the later run keeps the note where it is and
+ * places the next segment after those tools. */
 function _demoteBodyToNarration(row, seg, classifiedText = null) {
   if (!row || !row.dataset) return;
   const finalEl = typeof row.querySelector === 'function' ? row.querySelector('[data-role="final"]') : null;
@@ -15721,7 +16215,8 @@ function _demoteBodyToNarration(row, seg, classifiedText = null) {
   try { _cancelPendingStreamRaf(row); } catch (_) { /* minimal DOM shims */ }
   const process = row.querySelector?.('[data-role="process"]');
   let boundary = row._nativeProcessBoundary;
-  if (process && typeof process.insertBefore === 'function') {
+  const moved = Array.isArray(row._narration) && row._narration.some((item) => item.seg === Number(seg));
+  if (!moved && process && typeof process.insertBefore === 'function') {
     if (!boundary || boundary.parentElement !== process) {
       boundary = document.createElement('span');
       process.insertBefore(boundary, process.firstChild);
@@ -15730,7 +16225,7 @@ function _demoteBodyToNarration(row, seg, classifiedText = null) {
     boundary.className = 'stream-process-commentary';
     boundary.dataset.nativeSeg = String(seg);
   }
-  _appendNarrationBlock(row, seg, text, { before: boundary });
+  _appendNarrationBlock(row, seg, text, { canonical: moved && !!text, before: boundary });
   // A hidden element separates operation groups until the next native
   // message boundary tells us where that message's prose belongs.
   if (process && typeof process.appendChild === 'function') {
@@ -16561,6 +17056,18 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
   if (evData.type === 'message') {
     window.CliAsyncInput?.observe(cid, evData.msg);
     _rememberHistoryLoadMessage(cid, evData.msg, !!evData.turn_end);
+    if (evData.msg?.form?.closed_by_reply) {
+      const key = `${cid}::${evData.msg.form.agent_id}`;
+      const mount = _agentFormMounts.get(key);
+      if (mount?.formId === evData.msg.form.form_id) {
+        if (mount.el?.isConnected) {
+          mount.el.innerHTML = '';
+          window.renderChatInputForm(mount.el, evData.msg, { cid });
+        }
+        _agentFormMounts.delete(key);
+      }
+      return;
+    }
   }
   if (evData.type === 'state_changed') {
     window.CliAsyncInput?.setActiveTurns(cid, Array.isArray(evData.active_turns)
@@ -16862,7 +17369,12 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
       }
     }
     try {
-      if (data.type === 'native-message-finalized' && data.phase === 'commentary' && typeof data.text === 'string') {
+      if (data.type === 'native-message-commentary' && typeof data.text === 'string') {
+        // The message is calling a tool. Its segment stays open for the tools.
+        if (Number(evData.seg) === _rowSegmentIndex(target)) {
+          _demoteBodyToNarration(target, Number(evData.seg), data.text);
+        }
+      } else if (data.type === 'native-message-finalized' && data.phase === 'commentary' && typeof data.text === 'string') {
         if (Number(evData.seg) === _rowSegmentIndex(target)) {
           _demoteBodyToNarration(target, Number(evData.seg), data.text);
         } else {
@@ -16875,6 +17387,8 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
         } else {
           _paintSettledAnswer(target, Number(evData.seg), data.text);
         }
+      } else if (data.type === 'draft-discard') {
+        _streamingDiscardDraft(target, data.text, data.keepChars);
       } else if (data.type === 'commentary-finalized') {
         _advanceStreamingMessageActivityPosition(target);
         _streamingFinalizeCommentary(target, data.text);
@@ -17567,7 +18081,7 @@ function _formatEventLine(evt, displayContext) {
       ?? data?.duration_ms
       ?? data?.durationMs;
     const duration = phase === 'end' && Number.isFinite(Number(fallbackDurationValue))
-      ? _formatToolDuration(fallbackDurationValue)
+      ? _formatToolElapsed(data, Number(fallbackDurationValue))
       : '';
     const displayName = typeof data?.display_name === 'string' && data.display_name.trim()
       ? data.display_name.trim().slice(0, 128)
@@ -18729,8 +19243,9 @@ async function readConversationPreviewImages(cid, before) {
     const attachments = message.role === 'user' && Array.isArray(message.attachments)
       ? _renderMessageAttachmentsHtml(message.attachments, message.attachment_cid || message.attachments_cid || cid) : '';
     row.innerHTML = _messageDisplayProjection(message).contentHtml + attachments;
+    const supporting = _producedSupportingFlags(Array.isArray(message.produced) ? message.produced : []);
     const produced = message.role === 'assistant' && Array.isArray(message.produced)
-      ? _renderProducedMediaHtml(message.produced, _bubbleRenderedMediaPaths(row.content)) : '';
+      ? _renderProducedMediaHtml(message.produced.filter((_, index) => !supporting[index]), _bubbleRenderedMediaPaths(row.content)) : '';
     const key = message._render_key || message._msg_id || gm.id || '';
     rows.push(`<div class="chat-message" data-render-key="${escapeHtml(key)}">${row.innerHTML}${produced}</div>`);
   }
@@ -18758,6 +19273,14 @@ try {
   if (window.orkas && typeof window.orkas.onPushEvent === 'function') {
     window.orkas.onPushEvent('conversation:media_materialized', _conversationMediaHandleMaterialized);
     window.orkas.onPushEvent('conversation:task_terminal', _taskTerminalHandlePresentation);
+    // A panel save can outlive the model stream. The persisted message is
+    // independent of any live turn and may already be present after reload.
+    window.orkas.onPushEvent('conversations:recording-saved', (payload) => {
+      if (!payload?.cid || !payload.msg?.id || payload.userId !== currentUserId) return;
+      const { cid, msg } = payload;
+      if (cid === currentCid && _findRenderedGroupMessage(document.getElementById('chat-history'), msg)) return;
+      _handleGroupBusEvent(cid, null, { type: 'message', cid, msg });
+    });
     window.orkas.onPushEvent('conversations:automation_run_ended', _onConversationAutomationRunEnded);
     window.orkas.onPushEvent('projects:tasks-changed', _scheduleConversationTaskLinksRefresh);
   }

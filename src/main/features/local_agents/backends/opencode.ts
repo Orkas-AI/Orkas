@@ -352,8 +352,8 @@ export function mapOpencodeEvent(obj: any):
           ...(isError ? { isError: true } : {}),
         };
         const mediaItems = isError ? [] : opencodeImageAttachments(state.attachments);
-        // File reads and browser screenshots are inspected inputs.
-        // Only attach results from tools that produced media.
+        // Same guard as the claude backend: a file-read or browser tool's
+        // attachments are what the agent looked at, not media it produced.
         if (mediaItems.length && !isInspectionToolName(part.tool)) {
           out!.event = toolEvent;
           out!.events = [toolEvent, {

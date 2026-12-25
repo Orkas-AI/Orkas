@@ -173,6 +173,18 @@ async function callRunnerBridge(
 }
 
 describe('local_agents/runner', () => {
+  it('rejects Gemini CLI argument overrides before probing or starting a session', async () => {
+    const runner = await loadRunner();
+    const result = await runner.run({
+      uid: TEST_UID, cid: 'gemini-override', agentId: 'agent-x', currentMessageId: 'turn', cli: 'gemini',
+      customArgs: ['--yolo'], prompt: 'Inspect the project', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: () => {},
+    });
+    expect(result).toMatchObject({ status: 'failed', cliError: 'parameter_unsupported', executionNotStarted: true });
+    expect(result.error).toContain('Gemini CLI');
+    expect(mockDetect).not.toHaveBeenCalled();
+  });
+
   it.each(['claude', 'codex'] as const)('runs %s without an Orkas-owned canvas companion', async cli => {
       mockDetect.mockResolvedValue({ type: cli, available: true, path: '/fake/' + cli, version: '2.1.296' });
       const backend = async (opts: any) => {
@@ -572,7 +584,7 @@ describe('local_agents/runner', () => {
       attempts.push(opts);
       if (attempts.length === 1 || recoveryStatus === 'failed') {
         opts.onEvent({ type: 'done', status: 'failed', failureKind: 'cli_protocol',
-          bootstrapTimeout: true, retrySafe: true, error: 'fixture bootstrap timeout' });
+          bootstrapTimeout: true, timeoutKind: 'session_start', retrySafe: true, error: 'fixture bootstrap timeout' });
       } else {
         opts.onEvent({ type: 'done', status: 'completed', output: 'task delivered', sessionId: 'replacement-thread' });
       }
@@ -591,9 +603,11 @@ describe('local_agents/runner', () => {
       expect(attempts).toHaveLength(2);
       expect(attempts[1]).toMatchObject({ binPath: bin, deadlineAt, systemPrompt: 'durable instructions',
         permissionPolicy: 'ask', modelOverride: 'chosen-model', thinkingLevel: 'high',
-        prompt: resumed ? 'bounded history and task' : 'context and task', reuseSessionInstructions: false });
-      expect(attempts[1].resumeSessionId).toBeUndefined();
+        prompt: resumed ? 'current delta' : 'context and task' });
+      expect(attempts[1].reuseSessionInstructions === true).toBe(resumed);
+      expect(attempts[1].resumeSessionId).toBe(resumed ? 'old-thread' : undefined);
       expect(mockCliFallback).not.toHaveBeenCalled();
+      expect(mockCliFailure).not.toHaveBeenCalled();
       expect(events.filter(event => event.type === 'done')).toEqual([
         expect.objectContaining({ status: recoveryStatus }),
       ]);
@@ -604,7 +618,6 @@ describe('local_agents/runner', () => {
         expect(result).toMatchObject({ output: 'task delivered' });
         expect(events.find(event => event.type === 'done').sessionId).toBe('replacement-thread');
         expect(meta.sessionId).toBe('replacement-thread');
-        expect(mockCliFailure).not.toHaveBeenCalled();
       }
     } finally {
       if (previous === undefined) delete process.env.ORKAS_BRIDGE_DISABLED;
@@ -634,7 +647,8 @@ describe('local_agents/runner', () => {
       if (boundary === 'cancelled') controller.abort();
       if (boundary === 'deadline') now = deadlineAt;
       opts.onEvent({ type: 'done', status: 'failed', failureKind: 'cli_protocol',
-        bootstrapTimeout: !['non-timeout', 'checkpoint-protocol-error'].includes(boundary), retrySafe: boundary !== 'submitted' });
+        bootstrapTimeout: !['non-timeout', 'checkpoint-protocol-error'].includes(boundary), retrySafe: boundary !== 'submitted',
+        ...(boundary === 'submitted' ? { timeoutKind: 'request_ack' } : {}) });
     });
     mockCodexBackendImpl = backend;
     mockBackendImpl = backend;
@@ -647,6 +661,11 @@ describe('local_agents/runner', () => {
       expect(backend).toHaveBeenCalledOnce();
       if (requireResumeSession) expect(backend).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: 'old-thread', requireResumeSession: true }));
       expect(result.status).toBe('failed');
+      if (boundary === 'submitted') {
+        expect(result.timeoutKind).toBe('request_ack');
+        expect(result.executionNotStarted).toBeUndefined();
+        expect(mockCliFailure).not.toHaveBeenCalled();
+      }
     } finally {
       clock.mockRestore();
       if (previous === undefined) delete process.env.ORKAS_BRIDGE_DISABLED;
@@ -1544,6 +1563,26 @@ describe('local_agents/runner', () => {
     }
   });
 
+  it.each([true, false])('forwards only this execution’s submission capability to its CLI bridge (%s)', async enabled => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
+    const input = { summary: 'Report ready', files: ['report.csv'] };
+    const submit = vi.fn(async () => 'Staged');
+    mockBackendImpl = async ({ bridge, onEvent }) => {
+      const reply = await callRunnerBridge(bridge, 'submit_handoff', input);
+      expect(reply).toMatchObject(enabled ? { ok: true, result: 'Staged' } : { ok: false });
+      onEvent({ type: 'done', status: 'completed', output: 'Done.' });
+    };
+    const runner = await loadRunner();
+    const result = await runner.run({
+      uid: TEST_UID, cid: 'c-submission', agentId: 'agent-x', currentMessageId: 'message-x',
+      cli: 'claude', prompt: 'Prepare a report', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: () => {},
+      ...(enabled ? { onSubmitHandoff: submit } : {}),
+    });
+    expect(result.status).toBe('completed');
+    expect(submit.mock.calls).toEqual(enabled ? [[input]] : []);
+  });
+
   it('returns a structured Commander handoff recorded through the live run bridge', async () => {
     mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
     mockBackendImpl = async ({ bridge, onEvent }) => {
@@ -1825,6 +1864,88 @@ describe('local_agents/runner', () => {
     expect(result.failureCategory).toBe('cli_failed_after_output');
   });
 
+  it.each([
+    { error: 'Service unavailable', upstreamStatus: 503, stderrTail: 'credit balance is too low',
+      expected: 'upstream_unavailable' },
+    { error: 'API Error: 503 Service unavailable', stderrTail: 'safeguards flagged this message',
+      expected: 'upstream_unavailable' },
+    { error: 'Request failed', upstreamErrorKind: 'rate_limit', stderrTail: 'HTTP 401',
+      expected: 'rate_limited' },
+    { error: 'claude exited with code 1', stderrTail: 'safeguards flagged this message',
+      expected: 'content_refused' },
+  ])('classifies the terminal error $error before the stderr fallback $stderrTail', async ({ expected, ...failure }) => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.1.340' });
+    mockBackendImpl = async ({ onEvent }) => onEvent({ type: 'done', status: 'failed', ...failure });
+    const result = await (await loadRunner()).run({ uid: TEST_UID, cid: 'terminal-facts', agentId: 'agent-x',
+      cli: 'claude', prompt: 'run', cwd: tmpDir, signal: new AbortController().signal, onEvent: () => {} });
+    expect(result.error).toBe(failure.error);
+    expect(result.upstreamError).toBe(expected);
+    expect(result.resetSessionAfterRefusal).toBeFalsy();
+  });
+
+  it.each([0, 180])('classifies the OpenCode stderr error after %i ordinary lines', async lines => {
+    mockDetect.mockResolvedValue({ type: 'opencode', available: true, path: '/fake/opencode', version: '1.0.0' });
+    const noise = Array.from({ length: lines }, (_, index) => `debug: step ${index} finished\n`).join('');
+    mockOpencodeBackendImpl = async ({ onEvent }) => onEvent({
+      type: 'done',
+      status: 'failed',
+      error: 'opencode exited with code 1',
+      stderrTail: noise + 'ProviderError: upstream server is overloaded, please retry (status 503)',
+    });
+    const result = await (await loadRunner()).run({ uid: TEST_UID, cid: 'opencode-stderr', agentId: 'agent-x',
+      cli: 'opencode', prompt: 'task', cwd: tmpDir, signal: new AbortController().signal, onEvent: () => {} });
+    expect(result).toMatchObject({ status: 'failed', upstreamError: 'upstream_unavailable' });
+  });
+
+  it.each(['content_refused', 'auth_failed', 'quota_exhausted', 'rate_limited', 'upstream_unavailable', 'request_rejected'])('keeps Codex %s diagnostic-only', async kind => {
+    mockDetect.mockResolvedValue({ type: 'codex', available: true, path: '/fake/codex', version: '0.177.3' });
+    mockCodexBackendImpl = async ({ onEvent }) => {
+      onEvent({ type: 'done', status: 'failed', error: 'Native detail.', upstreamErrorKind: kind,
+        stderrTail: 'HTTP 503 safeguards flagged this message' });
+    };
+    const runner = await loadRunner();
+    const result = await runner.run({ uid: TEST_UID, cid: 'codex-failure', agentId: 'agent-x',
+      cli: 'codex', prompt: 'run', cwd: tmpDir, signal: new AbortController().signal, onEvent: () => {} });
+    expect(result).toMatchObject({ status: 'failed', error: 'Native detail.', failureCategory: 'cli_failed_before_output',
+      upstreamError: kind });
+  });
+
+  it('marks only an explicit terminal provider refusal for native session disposal', async () => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.1.340' });
+    const error = "API Error: Opus 5.5's safeguards flagged this message.";
+    const run = async (status: 'failed' | 'timeout') => {
+      mockBackendImpl = async ({ onEvent }) => {
+        onEvent({ type: 'done', status, error, upstreamRefused: true, upstreamErrorKind: 'invalid_request' });
+      };
+      return (await loadRunner()).run({ uid: TEST_UID, cid: 'cli-refusal-terminal', agentId: 'agent-x',
+        cli: 'claude', prompt: 'run', cwd: tmpDir, signal: new AbortController().signal, onEvent: () => {} });
+    };
+    expect(await run('failed')).toMatchObject({ upstreamError: 'content_refused', resetSessionAfterRefusal: true });
+    expect(await run('timeout')).not.toHaveProperty('resetSessionAfterRefusal');
+  });
+
+  it('keeps unknown upstream fields out of both forwarded and saved terminal events', async () => {
+    const { redactPrivateLocalAgentEvent } = await loadRunner();
+    const canary = 'raw-provider-kind ABC123';
+    expect(redactPrivateLocalAgentEvent({
+      type: 'done', status: 'failed', upstreamErrorKind: canary, upstreamStatus: 999, upstreamRefused: canary,
+    })).toEqual({ type: 'done', status: 'failed' });
+    expect(redactPrivateLocalAgentEvent({
+      type: 'done', status: 'failed', upstreamErrorKind: 'server_error', upstreamStatus: 503,
+    })).toMatchObject({ upstreamErrorKind: 'server_error', upstreamStatus: 503 });
+  });
+
+  it('does not reclassify a host timeout as an upstream failure', async () => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
+    mockBackendImpl = async ({ onEvent }) => {
+      onEvent({ type: 'done', status: 'timeout', error: 'API Error: 503 service unavailable', upstreamStatus: 503 });
+    };
+    const result = await (await loadRunner()).run({ uid: TEST_UID, cid: 'terminal-timeout', agentId: 'agent-x',
+      cli: 'claude', prompt: 'run', cwd: tmpDir, signal: new AbortController().signal, onEvent: () => {} });
+    expect(result.status).toBe('timeout');
+    expect(result).not.toHaveProperty('upstreamError');
+  });
+
   it('reports no failure stage or stderr for a completed run', async () => {
     mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
     mockBackendImpl = async ({ onEvent }) => {
@@ -1990,6 +2111,24 @@ describe('local_agents/runner', () => {
     expect(untrusted.nativeLog).toBeUndefined();
   });
 
+  it('keeps exact project paths and never promotes a shortened display label to a write target', async () => {
+    const runner = await loadRunner();
+    const event = runner.redactPrivateLocalAgentEvent({
+      type: 'tool-event', tool: 'edit', phase: 'use',
+      input: { files: ['notes  v2.txt', { filePath: 'C:\\project\\a  b.md' },
+        'other.md\nprivate', 'x'.repeat(513), 'token=privatevalue123456'] },
+    }, 'C:\\project');
+    expect(event.input).toEqual({ files: [
+      'notes  v2.txt', { filePath: 'a  b.md' }, { displayPath: 'other.md' },
+      { displayPath: 'x'.repeat(512) }, { displayPath: expect.any(String) },
+    ] });
+    expect(JSON.stringify(event)).not.toContain('private');
+    const posix = runner.redactPrivateLocalAgentEvent({
+      type: 'tool-event', tool: 'write', phase: 'use', input: { path: 'folder\\name.txt' },
+    }, '/project');
+    expect(posix.input).toEqual({ displayPath: 'folder/name.txt' });
+  });
+
   it('marks nested Windows traversal as display-only metadata', async () => {
     const runner = await loadRunner();
     const event = runner.redactPrivateLocalAgentEvent({
@@ -2080,6 +2219,30 @@ describe('local_agents/runner', () => {
     expect(result.status).toBe('failed');
     const done = events.find(e => e.type === 'done');
     expect(done?.error).toMatch(/spawn went sideways/);
+  });
+
+  it('does not switch CLI installations after a backend throws before output', async () => {
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
+    mockBackendImpl = async () => {
+      throw Object.assign(new Error('Unsupported launch request'), { syscall: 'spawn', code: 'EINVAL' });
+    };
+    const runner = await loadRunner();
+    const result = await runner.run({
+      uid: TEST_UID, cid: 'sync-spawn', agentId: 'a', cli: 'claude', prompt: 'p', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: () => {},
+    });
+    expect(result).toMatchObject({ status: 'failed', failureCategory: 'cli_failed_before_output' });
+    expect(mockCliFallback).not.toHaveBeenCalled();
+  });
+
+  it('redacts a credential even when a command quote did not close', async () => {
+    const runner = await loadRunner();
+    const secret = 'opaque-incomplete-header-secret';
+    const safe = runner.redactPrivateLocalAgentEvent({
+      type: 'tool-event', tool: 'bash', callId: 'incomplete-quote', phase: 'start',
+      input: { command: `curl -H "Authorization: Bearer ${secret}` },
+    } as any, tmpDir);
+    expect(JSON.stringify(safe)).not.toContain(secret);
   });
 
   it('forwards a native terminal error safely without treating its text as a resume rejection', async () => {
@@ -2349,7 +2512,7 @@ describe('local_agents/runner', () => {
     mockCodexBackendImpl = async opts => {
       const now = vi.spyOn(Date, 'now');
       try {
-        const start = Date.now();
+        const start = 10_000;
         now.mockReturnValue(start);
         opts.onEvent({ type: 'status', status: 'running' });
         for (const type of ['stderr-line', 'raw-line', 'log']) {
@@ -2705,6 +2868,25 @@ describe('local_agents/runner', () => {
     expect(toolEvent.outputRef).toBeUndefined();
   });
 
+  it('does not publish or persist inline PNG bytes from failed Codex generation', async () => {
+    mockDetect.mockResolvedValue({ type: 'codex', available: true, path: '/fake/codex', version: '1.2.3' });
+    mockCodexBackendImpl = async ({ onEvent }) => {
+      onEvent({ type: 'tool-event', tool: 'image_generation', callId: 'failed', phase: 'result',
+        isError: true, output: PNG_1X1_BASE64 });
+      onEvent({ type: 'done', status: 'completed', output: 'done' });
+    };
+    const runner = await loadRunner();
+    const events: any[] = [];
+    const result = await runner.run({
+      uid: TEST_UID, cid: 'c-image-error', agentId: 'a', cli: 'codex', prompt: 'image', cwd: tmpDir,
+      signal: new AbortController().signal, onEvent: e => events.push(e),
+    });
+    expect(events.find(e => e.type === 'tool-event')).toMatchObject({ isError: true, phase: 'result' });
+    expect(events.some(e => e.type === 'file-change')).toBe(false);
+    const log = path.join(tmpDir, TEST_UID, 'local', 'file_cache', 'local-agent-runs', result.runId, 'events.jsonl');
+    expect(fs.readFileSync(log, 'utf8')).not.toContain(PNG_1X1_BASE64);
+  });
+
   it('materializes a real Codex Base64 image result before generic tool-result spill', async () => {
     mockDetect.mockResolvedValue({ type: 'codex', available: true, path: '/fake/codex', version: '1.2.3' });
     mockCodexBackendImpl = async ({ onEvent }) => {
@@ -2797,6 +2979,28 @@ describe('local_agents/runner', () => {
     const attachments = await import('../../../../src/main/features/chat_attachments');
     expect(attachments.listAttachments(TEST_UID, cid)).toEqual([]);
     expect(attachments.listPendingAttachments(TEST_UID, cid)).toEqual([]);
+  });
+
+  it('keeps distinct same-size PNGs with matching headers and suppresses only exact replays', async () => {
+    // Two 2x2 PNGs (red and green), identical header and encoded length.
+    const red = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/Af8AAP8AAAAAAgAAAAAAAAAAHxcCApxjUPQAAAAASUVORK5CYII=';
+    const green = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AQD/AP8AAAAAAgAAAAAAAAAAHhgCAqFEc9EAAAAASUVORK5CYII=';
+    mockDetect.mockResolvedValue({ type: 'claude', available: true, path: '/fake/claude', version: '2.0.0' });
+    mockBackendImpl = async ({ onEvent }) => {
+      for (const batch of [[red, green], [red]]) {
+        onEvent({ type: 'media-output', source: 'claude', callId: 'batch',
+          items: batch.map(data => ({ data, mediaType: 'image/png', name: 'result.png' })) });
+      }
+      onEvent({ type: 'done', status: 'completed', output: 'done' });
+    };
+    const runner = await loadRunner();
+    const files: string[] = [];
+    await runner.run({
+      uid: TEST_UID, cid: 'c-images', agentId: 'a', cli: 'claude', prompt: 'images', cwd: tmpDir,
+      signal: new AbortController().signal,
+      onEvent: e => { if (e.type === 'file-change' && Array.isArray(e.paths)) files.push(...e.paths); },
+    });
+    expect(files.map(file => fs.readFileSync(file, 'base64'))).toEqual([red, green]);
   });
 
   it('distinguishes Windows drive-rooted media from unsupported URI schemes', async () => {

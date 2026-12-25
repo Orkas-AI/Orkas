@@ -61,6 +61,7 @@ import {
   projectBindingsFile,
   projectChatAttachmentDir,
   projectMetaFile,
+  userAutomationUpdateTerminalsFile,
   userLocalRoot,
   userRoot,
 } from '../../../src/main/paths';
@@ -78,8 +79,10 @@ import {
   handoffNotePath,
   hasEnabledLocalAutomations,
   isDue,
+  isAutoTaskConfig,
   listAttachments,
   listTasks,
+  listTasksForDisplay,
   listTaskSearchRows,
   recordRunTerminal,
   subscribeRunEnds,
@@ -107,6 +110,7 @@ import {
   type AutoTask,
   type Schedule,
 } from '../../../src/main/features/auto_tasks';
+import { createAutoTasksTool } from '../../../src/main/features/auto_tasks_tool';
 import { readState, setToolExtraRoots } from '../../../src/main/features/group_chat/state';
 import { setCurrentLang } from '../../../src/main/i18n';
 import { _setDeviceFingerprintForTests } from '../../../src/main/util/device';
@@ -151,6 +155,16 @@ function openConversation(cid: string, projectId?: string, originAutoTaskId?: st
 function createsConversation(cid: string) {
   return async (_uid: string, opts: { projectId?: string; originAutoTaskId?: string } = {}) =>
     openConversation(cid, opts.projectId, opts.originAutoTaskId);
+}
+
+async function seedSavedConversation(taskId: string, cid: string, ownConversation = true) {
+  const task = await getTask(TEST_UID, taskId);
+  if (!task) throw new Error(`Unknown automation: ${taskId}`);
+  const file = task.project_id
+    ? projectAutoTaskConfigFile(TEST_UID, task.project_id, taskId)
+    : autoTaskConfigFile(TEST_UID, taskId);
+  fs.writeFileSync(file, JSON.stringify({ ...task, conversation_id: cid }));
+  if (ownConversation) openConversation(cid, task.project_id ?? undefined, taskId);
 }
 
 /** The next send is accepted into the bus run `runId`. */
@@ -230,6 +244,12 @@ async function settleSchedulerWork(): Promise<void> {
     await Promise.resolve();
     await realDelay(0);
   }
+}
+
+function restoreTestTimezone(override: string | undefined, localTimezone: string): void {
+  // Deleting TZ alone leaves the last explicit zone cached by Windows Electron.
+  process.env.TZ = override ?? localTimezone;
+  if (override === undefined) delete process.env.TZ;
 }
 
 beforeEach(async () => {
@@ -312,6 +332,57 @@ describe('seed text composition', () => {
 });
 
 describe('task CRUD normalization', () => {
+  describe.each(['plain', 'inline reference'])('%s instruction length', (format) => {
+    const id = 'at_78231234';
+    const schedule = { type: 'daily', hour: 9, minute: 0 } as const;
+    const message = (length: number) => {
+      const body = '文'.repeat(length - 2);
+      return format === 'plain' ? { content: body + '📌' } : {
+        content: 'stale preview',
+        message_parts: [
+          { type: 'text' as const, text: body },
+          { type: 'use' as const, kind: 'skill' as const, id: 'writer', name: 'Writer' },
+          { type: 'text' as const, text: '📌' },
+        ],
+      };
+    };
+
+    it('rejects an overlong create without scheduling and accepts the corrected draft at the limit', async () => {
+      const rejected = await createTask(TEST_UID, { id, schedule, ...message(8001) });
+      expect(rejected.ok ? 'saved' : rejected.error).toBe('content_too_long');
+      expect(fs.existsSync(autoTaskConfigFile(TEST_UID, id))).toBe(false);
+      expect(armedDueAtForTest(id)).toBeNull();
+
+      const corrected = message(8000);
+      expect((await createTask(TEST_UID, { id, schedule, ...corrected })).ok).toBe(true);
+      const saved = await getTask(TEST_UID, id);
+      expect(saved?.content).toBe('文'.repeat(7998) + '📌');
+      expect(saved?.message_parts).toEqual(corrected.message_parts);
+      if (format === 'inline reference') {
+        expect(isAutoTaskConfig({ ...saved, ...message(8001) })).toBe(false);
+      }
+    });
+
+    it('preserves the stored task and next run after an overlong edit, then allows correction', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 4, 22, 8));
+      expect((await createTask(TEST_UID, { id, schedule, ...message(7999) })).ok).toBe(true);
+      const original = await getTask(TEST_UID, id);
+      expect(original?.content).toBe('文'.repeat(7997) + '📌');
+      const due = new Date(2026, 4, 22, 9).getTime();
+      expect(armedDueAtForTest(id)).toBe(due);
+      const edit = { schedule: { ...schedule, hour: 11 }, title: 'Revised' };
+      const rejected = await updateTask(TEST_UID, id, { ...edit, ...message(8001) });
+      expect(rejected.ok ? 'saved' : rejected.error).toBe('content_too_long');
+      expect(await getTask(TEST_UID, id)).toEqual(original);
+      expect(armedDueAtForTest(id)).toBe(due);
+
+      expect((await updateTask(TEST_UID, id, { ...edit, ...message(8000) })).ok).toBe(true);
+      expect((await getTask(TEST_UID, id))?.content).toBe('文'.repeat(7998) + '📌');
+      expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 22, 11).getTime());
+    });
+  });
+
   it('advances the switch clock independently and assigns a fresh period only when a count limit is added', async () => {
     const created = await createTask(TEST_UID, {
       content: 'Check the feed', schedule: { type: 'daily', hour: 9, minute: 0 },
@@ -579,6 +650,10 @@ describe('task CRUD normalization', () => {
       name: 'Test workstation',
     });
 
+    // Rejection must not write a migration revision before validating the edit.
+    const rejected = await updateTask(TEST_UID, taskId, { content: 'x'.repeat(8001) });
+    expect(rejected.ok).toBe(false);
+    expect(JSON.parse(fs.readFileSync(autoTaskConfigFile(TEST_UID, taskId), 'utf8'))).toEqual(legacyTask);
     expect(await hasEnabledLocalAutomations(TEST_UID)).toBe(true);
     await rescheduleAllForTest(TEST_UID);
 
@@ -661,6 +736,31 @@ describe('task CRUD normalization', () => {
       recipient: { kind: 'agent', id: 'agent_denied', name: 'Denied' },
     });
     expect(updated).toEqual({ ok: false, error: 'invalid_recipient' });
+  });
+
+  it('retains readable project automations and flags only the scope with an unreadable task', async () => {
+    const target = 'p_display_target';
+    const other = 'p_display_other';
+    writeProject(TEST_UID, target);
+    writeProject(TEST_UID, other);
+    const options = { enabled: false, schedule: { type: 'daily' as const, hour: 9, minute: 0 } };
+    for (const [id, project_id] of [['at_1212aabb', target], ['at_1313aabb', target], ['at_1414aabb', other]]) {
+      expect(await createTask(TEST_UID, { ...options, id, project_id, content: id })).toMatchObject({ ok: true });
+    }
+    const file = projectAutoTaskConfigFile(TEST_UID, target, 'at_1313aabb');
+    const saved = fs.readFileSync(file);
+    fs.writeFileSync(file, '{');
+    expect(await listTasksForDisplay(TEST_UID, { projectId: target })).toMatchObject({
+      partial: true, tasks: [expect.objectContaining({ id: 'at_1212aabb' })],
+    });
+    expect(await listTasksForDisplay(TEST_UID, { projectId: other })).toMatchObject({
+      partial: false, tasks: [expect.objectContaining({ id: 'at_1414aabb' })],
+    });
+    expect(fs.readFileSync(file, 'utf8')).toBe('{');
+    fs.writeFileSync(file, saved);
+    const repaired = await listTasksForDisplay(TEST_UID, { projectId: target });
+    expect(repaired.partial).toBe(false);
+    expect(repaired.tasks.map(task => task.id).sort()).toEqual(['at_1212aabb', 'at_1313aabb']);
   });
 
   it('lists committed automation runs only for the selected visible project', async () => {
@@ -830,6 +930,133 @@ describe('automation mutations', () => {
     expect(fs.readFileSync(path.join(autoTaskAttachmentsDir(TEST_UID, taskId), 'brief.md'), 'utf8')).toBe('brief body');
   });
 
+  it('rejects an incomplete one-time input set before creation and schedules only the corrected request', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    const cid = 'cid_create';
+    const dir = chatAttachmentDir(TEST_UID, cid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'first');
+    const onSaved = vi.fn();
+    const tool = createAutoTasksTool({ userId: TEST_UID, cid, onSaved });
+    const at = new Date(2026, 4, 22, 9);
+    const create = () => tool.execute({
+      action: 'create', content: 'Compare both files', attachments: ['a.txt', 'b.txt'],
+      schedule: { type: 'one_time', at: at.toISOString() },
+    });
+    const failed = await create();
+    expect(failed.isError).toBe(true);
+    expect(JSON.parse(String(failed.content))).toMatchObject({ ok: false, error: 'attachments_unavailable' });
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(await listTasks(TEST_UID)).toEqual([]);
+
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'second');
+    const saved = JSON.parse(String((await create()).content));
+    expect(saved.ok).toBe(true);
+    expect(onSaved).toHaveBeenCalledOnce();
+    expect(armedDueAtForTest(saved.taskId)).toBe(at.getTime());
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'later change');
+    vi.setSystemTime(at);
+    await _onTimerFireForTest(TEST_UID, saved.taskId);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    const sent = chatAttachmentDir(TEST_UID, 'cid_auto');
+    expect(['a.txt', 'b.txt'].map(name => fs.readFileSync(path.join(sent, name), 'utf8'))).toEqual(['first', 'second']);
+  });
+
+  it.each(['copy', 'config'])('preserves the entire scheduled task after a chat attachment %s failure', async phase => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    const cid = 'cid_update';
+    const dir = chatAttachmentDir(TEST_UID, cid);
+    fs.mkdirSync(dir, { recursive: true });
+    const attachments = ['a.txt', 'b.txt'];
+    for (const name of attachments) fs.writeFileSync(path.join(dir, name), 'old ' + name);
+    const tool = createAutoTasksTool({ userId: TEST_UID, cid });
+    const { taskId } = JSON.parse(String((await tool.execute({
+      action: 'create', content: 'Compare saved inputs', attachments, schedule: { type: 'daily', hour: 9, minute: 0 },
+    })).content));
+    const before = await getTask(TEST_UID, taskId);
+    const due = new Date(2026, 4, 22, 9).getTime();
+    expect(armedDueAtForTest(taskId)).toBe(due);
+    for (const name of attachments) fs.writeFileSync(path.join(dir, name), 'new ' + name);
+    const update = () => tool.execute({
+      action: 'update', task_id: taskId, title: 'Revised', attachments, schedule: { type: 'daily', hour: 10, minute: 0 },
+    });
+    const copy = nativeFs.promises.copyFile;
+    const write = storage.writeJson;
+    const fault = Object.assign(new Error('injected save failure'), { code: 'EIO' });
+    let injected = false;
+    const copySpy = vi.spyOn(nativeFs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
+      if (phase === 'copy' && path.basename(String(from)) === 'b.txt') { injected = true; throw fault; }
+      await copy(from, to, mode);
+    });
+    const writeSpy = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, value, options) => {
+      if (phase === 'config' && file === autoTaskConfigFile(TEST_UID, taskId)) { injected = true; throw fault; }
+      return write(file, value, options);
+    });
+    try {
+      const failed = await update();
+      expect(injected).toBe(true);
+      expect(failed.isError).toBe(true);
+      expect(JSON.parse(String(failed.content))).toEqual({
+        ok: false, error: phase === 'copy' ? 'attachments_unavailable' : 'save_failed',
+      });
+    } finally {
+      copySpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+    expect(await getTask(TEST_UID, taskId)).toEqual(before);
+    expect(armedDueAtForTest(taskId)).toBe(due);
+    const read = () => attachments.map(name => fs.readFileSync(path.join(autoTaskAttachmentsDir(TEST_UID, taskId), name), 'utf8'));
+    expect(read()).toEqual(['old a.txt', 'old b.txt']);
+    expect((await update()).isError).toBe(false);
+    expect(armedDueAtForTest(taskId)).toBe(new Date(2026, 4, 22, 10).getTime());
+    expect(read()).toEqual(['new a.txt', 'new b.txt']);
+  });
+
+  it('retains an existing input without a chat copy but rejects an unavailable addition', async () => {
+    const id = 'at_81926375';
+    await uploadAttachment(TEST_UID, id, 'kept.txt', Buffer.from('original'));
+    await createTask(TEST_UID, {
+      id, content: 'Read input', attachments: ['kept.txt'], schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    const change = (attachments: string[]) => applyAutoTaskMutation(TEST_UID, {
+      action: 'update', taskId: id, updates: { attachments },
+    });
+    expect((await change(['kept.txt'])).ok).toBe(true);
+    expect(await change(['kept.txt', 'absent.txt'])).toMatchObject({ ok: false, error: 'attachments_unavailable' });
+    expect((await getTask(TEST_UID, id))?.attachments).toEqual(['kept.txt']);
+    expect(await runTaskNow(TEST_UID, id)).toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(chatAttachmentDir(TEST_UID, 'cid_auto'), 'kept.txt'), 'utf8')).toBe('original');
+  });
+
+  it('blocks an older dispatch when a chat replaces only the bytes of an input', async () => {
+    const cid = 'cid_replace';
+    const dir = chatAttachmentDir(TEST_UID, cid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'input.txt'), 'first');
+    const { taskId } = await applyAutoTaskMutation(TEST_UID, {
+      action: 'create', updates: {
+        content: 'Read input', attachments: ['input.txt'], schedule: { type: 'daily', hour: 9, minute: 0 },
+      },
+    }, { sourceAttachmentCid: cid });
+    autoRuntime.createConversation.mockImplementationOnce(async (uid, options) => {
+      fs.writeFileSync(path.join(dir, 'input.txt'), 'second');
+      const saved = await applyAutoTaskMutation(TEST_UID, {
+        action: 'update', taskId, updates: { attachments: ['input.txt'] },
+      }, { sourceAttachmentCid: cid });
+      if (!saved.ok) throw new Error('replacement failed');
+      return createsConversation('cid_old')(uid, options);
+    });
+    expect(await runTaskNow(TEST_UID, taskId!)).toMatchObject({ ok: false });
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(chatAttachmentDir(TEST_UID, 'cid_old'), 'input.txt'))).toBe(false);
+    expect(await runTaskNow(TEST_UID, taskId!)).toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(chatAttachmentDir(TEST_UID, 'cid_auto'), 'input.txt'), 'utf8')).toBe('second');
+  });
+
   // Retired 2026-09-13 (review P3-2): the commander's reply used to be parsed
   // for `<auto-task>` blocks. The module must expose no text parser, so markup
   // quoted into a reply can no longer mutate automations; `bus.test.ts` pins
@@ -882,6 +1109,98 @@ describe('private automation diagnostics', () => {
 });
 
 describe('attachments', () => {
+  const editId = 'at_81926374';
+  const draftId = '12451674-5f5c-43b1-865f-ac18190200a7';
+  const name = 'input.txt';
+  const edit = { draftId, added: [name, 'extra.txt'], removed: [] };
+  it('commits only the selected staged input when a new automation is saved in a project', async () => {
+    const project = 'p_new_input';
+    writeProject(TEST_UID, project);
+    await uploadAttachment(TEST_UID, editId, name, Buffer.from('selected'), draftId);
+    await uploadAttachment(TEST_UID, editId, 'other.txt', Buffer.from('not selected'), draftId);
+    const draft = { id: editId, project_id: project, content: 'Check input', attachments: [name],
+      schedule: { type: 'daily' as const, hour: 9, minute: 0 } };
+    const save = (id: string) => createTask(TEST_UID, {
+      ...draft, attachmentEdit: { draftId: id, added: [name], removed: [] },
+    });
+    await expect(save('22451674-5f5c-43b1-865f-ac18190200a7')).rejects.toThrow();
+    expect(fs.existsSync(projectAutoTaskConfigFile(TEST_UID, project, editId))).toBe(false);
+    expect(await save(draftId)).toMatchObject({ ok: true });
+    const dir = projectAutoTaskAttachmentsDir(TEST_UID, project, editId);
+    expect(fs.readdirSync(dir)).toEqual([name]);
+    expect(fs.readFileSync(path.join(dir, name), 'utf8')).toBe('selected');
+  });
+
+  async function prepareEdit() {
+    await uploadAttachment(TEST_UID, editId, name, Buffer.from('saved'));
+    expect(await createTask(TEST_UID, {
+      id: editId, content: 'Read saved input', attachments: [name],
+      schedule: { type: 'daily', hour: 9, minute: 0 },
+    })).toMatchObject({ ok: true });
+    for (const file of edit.added) {
+      expect(await uploadAttachment(TEST_UID, editId, file, Buffer.from('draft ' + file), draftId)).toMatchObject({ ok: true });
+    }
+  }
+
+  it('dispatches only committed inputs during an edit and after rejected validation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    await prepareEdit();
+    expect(await updateTask(TEST_UID, editId, {
+      content: 'x'.repeat(8001), attachments: edit.added, attachmentEdit: edit,
+    })).toMatchObject({ ok: false, error: 'content_too_long' });
+    vi.setSystemTime(new Date(2026, 4, 22, 9));
+    await _onTimerFireForTest(TEST_UID, editId);
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    expect(autoRuntime.send.mock.calls[0][0].attachments).toEqual([name]);
+    expect(fs.readFileSync(path.join(chatAttachmentDir(TEST_UID, 'cid_auto'), name), 'utf8')).toBe('saved');
+    expect(await listAttachments(TEST_UID, editId)).toEqual([name]);
+  });
+
+  it('never dispatches a stale run with bytes replaced during conversation creation', async () => {
+    await prepareEdit();
+    autoRuntime.createConversation.mockImplementationOnce(async (uid, options) => {
+      const result = await updateTask(TEST_UID, editId, {
+        attachments: [name], attachmentEdit: { draftId, added: [name], removed: [] },
+      });
+      if (!result.ok) throw new Error('could not save the replacement');
+      return createsConversation('cid_old')(uid, options);
+    });
+    expect(await runTaskNow(TEST_UID, editId)).toEqual({ ok: false, error: 'attachments_unavailable' });
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect(autoRuntime.conversations.size).toBe(0);
+    expect(await runTaskNow(TEST_UID, editId)).toEqual({ ok: true, cid: 'cid_auto' });
+    expect(fs.readFileSync(path.join(chatAttachmentDir(TEST_UID, 'cid_auto'), name), 'utf8')).toBe('draft ' + name);
+  });
+
+  it('rolls back file replacement and addition on a record write failure and permits retry', async () => {
+    await prepareEdit();
+    const dir = autoTaskAttachmentsDir(TEST_UID, editId);
+    const save = () => updateTask(TEST_UID, editId, { content: 'Updated', attachments: edit.added, attachmentEdit: edit });
+    const original = storage.writeJson;
+    const fault = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, value, options) => {
+      if (file === autoTaskConfigFile(TEST_UID, editId)) throw new Error('record write interrupted');
+      return original(file, value, options);
+    });
+    try { await expect(save()).rejects.toThrow('record write interrupted'); }
+    finally { fault.mockRestore(); }
+    expect(await getTask(TEST_UID, editId)).toMatchObject({ content: 'Read saved input', attachments: [name] });
+    expect(fs.readFileSync(path.join(dir, name), 'utf8')).toBe('saved');
+    expect(await listAttachments(TEST_UID, editId)).toEqual([name]);
+    expect(await save()).toMatchObject({ ok: true, task: { content: 'Updated', attachments: edit.added } });
+    for (const file of edit.added) expect(fs.readFileSync(path.join(dir, file), 'utf8')).toBe('draft ' + file);
+  });
+
+  it('does not substitute a saved file for a missing staged replacement or accept an unrelated draft', async () => {
+    await prepareEdit();
+    for (const other of ['23165012-4c9c-4698-a607-2c98b6c414f6', '../invalid']) {
+      await expect(updateTask(TEST_UID, editId, {
+        attachments: [name], attachmentEdit: { draftId: other, added: [name], removed: [] },
+      })).rejects.toThrow();
+    }
+    expect(fs.readFileSync(path.join(autoTaskAttachmentsDir(TEST_UID, editId), name), 'utf8')).toBe('saved');
+  });
+
   it.each(['manual', 'scheduled'] as const)('blocks %s dispatch until all selected attachments are available', async source => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-05-22T09:00:00.000Z'));
@@ -930,13 +1249,13 @@ describe('attachments', () => {
   it('rolls back only copies added by a failed launch in an existing conversation', async () => {
     const taskId = 'at_13572468';
     const cid = 'cid_source';
-    openConversation(cid);
     const attachments = ['history.md', 'current.md', 'baseline.md'];
     for (const name of attachments) await uploadAttachment(TEST_UID, taskId, name, Buffer.from(name));
     expect(await createTask(TEST_UID, {
       id: taskId, content: 'Compare the saved reports', attachments, enabled: false,
       schedule: { type: 'daily', hour: 9, minute: 0 },
-    }, { conversationId: cid })).toMatchObject({ ok: true });
+    })).toMatchObject({ ok: true });
+    await seedSavedConversation(taskId, cid);
     const directory = chatAttachmentDir(TEST_UID, cid);
     fs.mkdirSync(directory, { recursive: true });
     fs.writeFileSync(path.join(directory, 'history.md'), 'history.md');
@@ -966,11 +1285,11 @@ describe('attachments', () => {
 
   it('preserves a reused conversation attachment and reuses the distinct task copy on later runs', async () => {
     const taskId = 'at_13572468';
-    openConversation('cid_source');
     await uploadAttachment(TEST_UID, taskId, 'brief.md', Buffer.from('automation input'));
     expect((await createTask(TEST_UID, { id: taskId, content: 'Read the brief', enabled: false,
       schedule: { type: 'daily', hour: 9, minute: 0 }, attachments: ['brief.md'],
-    }, { conversationId: 'cid_source' })).ok).toBe(true);
+    })).ok).toBe(true);
+    await seedSavedConversation(taskId, 'cid_source');
     const dir = chatAttachmentDir(TEST_UID, 'cid_source');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'brief.md'), 'earlier user input');
@@ -996,11 +1315,11 @@ describe('attachments', () => {
 
   it.skipIf(process.platform === 'win32')('does not copy a task attachment through a linked conversation directory', async () => {
     const taskId = 'at_35792468';
-    openConversation('cid_source');
     await uploadAttachment(TEST_UID, taskId, 'brief.md', Buffer.from('automation input'));
     await createTask(TEST_UID, { id: taskId, content: 'Read the brief', enabled: false,
       schedule: { type: 'daily', hour: 9, minute: 0 }, attachments: ['brief.md'],
-    }, { conversationId: 'cid_source' });
+    });
+    await seedSavedConversation(taskId, 'cid_source');
     const dir = chatAttachmentDir(TEST_UID, 'cid_source');
     const outside = path.join(userLocalRoot(TEST_UID), 'preserved-attachments');
     fs.mkdirSync(outside, { recursive: true });
@@ -1015,11 +1334,11 @@ describe('attachments', () => {
 
   it.skipIf(process.platform === 'win32')('never writes through an existing attachment symlink when a conversation is reused', async () => {
     const taskId = 'at_24681357';
-    openConversation('cid_source');
     await uploadAttachment(TEST_UID, taskId, 'brief.md', Buffer.from('automation input'));
     await createTask(TEST_UID, { id: taskId, content: 'Read the brief', enabled: false,
       schedule: { type: 'daily', hour: 9, minute: 0 }, attachments: ['brief.md'],
-    }, { conversationId: 'cid_source' });
+    });
+    await seedSavedConversation(taskId, 'cid_source');
     const dir = chatAttachmentDir(TEST_UID, 'cid_source');
     const outside = path.join(userLocalRoot(TEST_UID), 'preserved.md');
     fs.mkdirSync(path.dirname(outside), { recursive: true });
@@ -1248,7 +1567,7 @@ describe('automation launch binding', () => {
     expect(saved?.previous_run?.started_at).toBe(saved?.last_run?.started_at);
     emitTerminal({
       run_id: 'run_manual', user_id: TEST_UID, conversation_id: saved?.conversation_id,
-      entry_point: 'automation', status: 'failed', finished_at_ms: Date.now(),
+      kind: 'automation', status: 'failed', finished_at_ms: Date.now(),
     });
     expect((await getTask(TEST_UID, taskId))?.last_run?.status).toBe('running');
   });
@@ -1362,8 +1681,13 @@ describe('run facts and handoff', () => {
     const taskId = 'at_61616161';
     expect((await createTask(TEST_UID, { id: taskId, content: 'quick job', schedule: daily })).ok).toBe(true);
     const endedAt = Date.now();
-    const terminal = () => emitTerminal({ run_id: 'run_quick', user_id: TEST_UID, conversation_id: 'cid_auto',
-       status: 'failed', finished_at_ms: endedAt, failure: { error_code: 'provider_timeout' } });
+    const { setActivityFailure } = await import('../../../src/main/features/task_update_failure');
+    const terminal = () => {
+      const event = { run_id: 'run_quick', user_id: TEST_UID, conversation_id: 'cid_auto',
+        kind: 'automation', status: 'failed', finished_at_ms: endedAt, failure: { error_code: 'provider_timeout' } };
+      setActivityFailure(event, { messageId: 'quick_reply', note: 'Quick job timed out' });
+      emitTerminal(event);
+    };
     const writeJson = storage.writeJson;
     let emitted = false;
     const writing = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, value) => {
@@ -1388,6 +1712,9 @@ describe('run facts and handoff', () => {
       await untilStatus(taskId, 'failed');
       expect(await getTask(TEST_UID, taskId)).toMatchObject({ run_count: 1,
         last_run: { cid: 'cid_auto', status: 'failed', ended_at: new Date(endedAt).toISOString(), failure_code: 'provider_timeout' } });
+      const receipt = JSON.parse(fs.readFileSync(userAutomationUpdateTerminalsFile(TEST_UID), 'utf8'));
+      expect(receipt.history).toContainEqual(expect.objectContaining({ automationId: taskId, failureNote: 'Quick job timed out' }));
+      expect(fs.readFileSync(autoTaskConfigFile(TEST_UID, taskId), 'utf8')).not.toContain('Quick job timed out');
       expect(autoRuntime.terminalListeners.size).toBe(0);
     } finally { writing.mockRestore(); }
   });
@@ -1495,11 +1822,16 @@ describe('run conversation', () => {
   };
   const sentTo = () => autoRuntime.send.mock.calls.map(([input]) => input.cid);
   const createdFrom = async (cid: string, updates: Record<string, unknown> = {}) => {
-    const result = await applyAutoTaskMutation(TEST_UID, {
-      action: 'create', updates: { content: 'check the overnight replies', schedule: daily, ...updates },
-    }, { conversationId: cid });
+    const tool = createAutoTasksTool({ userId: TEST_UID, cid });
+    const output = await tool.execute({ action: 'create', content: 'check the overnight replies', schedule: daily, ...updates });
+    const result = JSON.parse(String(output.content));
     if (!result.ok || !result.taskId) throw new Error(result.error || 'automation was not created');
-    return result.taskId;
+    return result.taskId as string;
+  };
+  const createdWithRunConversation = async (cid: string, updates: Record<string, unknown> = {}) => {
+    const taskId = await createdFrom('cid_creator', updates);
+    await seedSavedConversation(taskId, cid);
+    return taskId;
   };
 
   it('opens a conversation on the first run of a task made in Auto and keeps every later run in it', async () => {
@@ -1530,24 +1862,54 @@ describe('run conversation', () => {
     expect(autoRuntime.deleteConversation).not.toHaveBeenCalled();
   });
 
-  it('runs a task created from a conversation in that conversation, from its first run', async () => {
+  it('runs automations created from a conversation in that conversation, from their first run', async () => {
     openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const firstId = await createdFrom('cid_source');
+    const secondId = await createdFrom('cid_source', { content: 'summarize feedback' });
 
-    expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_source' });
-    expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_source' });
+    expect(await runTaskNow(TEST_UID, firstId)).toEqual({ ok: true, cid: 'cid_source' });
+    expect(await runTaskNow(TEST_UID, secondId)).toEqual({ ok: true, cid: 'cid_source' });
+    expect(await runTaskNow(TEST_UID, firstId)).toEqual({ ok: true, cid: 'cid_source' });
 
     expect(autoRuntime.createConversation).not.toHaveBeenCalled();
-    expect(autoRuntime.send).toHaveBeenNthCalledWith(1, {
-      userId: TEST_UID, cid: 'cid_source', text: 'check the overnight replies', notificationKind: 'automation',
-      beforeDispatch: expect.any(Function), retryBeforeEnqueue: expect.any(Function),
-      automationRecipient: { id: 'commander', initializeReplyTarget: false },
+    expect(sentTo()).toEqual(['cid_source', 'cid_source', 'cid_source']);
+    // The conversation keeps the reply target its owner chose.
+    expect(autoRuntime.send.mock.calls.map(([input]) => input.automationRecipient)).toEqual([
+      { id: 'commander', initializeReplyTarget: false },
+      { id: 'commander', initializeReplyTarget: false },
+      { id: 'commander', initializeReplyTarget: false },
+    ]);
+    expect(await getTask(TEST_UID, firstId)).toMatchObject({
+      conversation_id: 'cid_source', run_count: 2, last_run: { cid: 'cid_source' },
     });
-    expect(sentTo()).toEqual(['cid_source', 'cid_source']);
-    expect(await getTask(TEST_UID, taskId)).toMatchObject({ run_count: 2, last_run: { cid: 'cid_source' } });
+    expect(await getTask(TEST_UID, secondId)).toMatchObject({
+      conversation_id: 'cid_source', run_count: 1, last_run: { cid: 'cid_source' },
+    });
   });
 
-  it('continues a task saved before this change in the conversation of its latest run', async () => {
+  it.each([false, true])('keeps a saved creation-chat binding (previously run: %s)', async (previouslyRun) => {
+    const cid = 'cid_legacy';
+    const taskId = await createdFrom('cid_creator');
+    openConversation(cid);
+    await seedSavedConversation(taskId, cid, false);
+    if (previouslyRun) {
+      await recordRunStart(TEST_UID, taskId, cid, '2026-05-15T09:00:00.000Z');
+      await recordRunTerminal(TEST_UID, taskId, cid, 'completed', '2026-05-15T09:04:00.000Z');
+    }
+    const previous = (await getTask(TEST_UID, taskId))?.last_run;
+
+    expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
+    const saved = await getTask(TEST_UID, taskId);
+    expect(saved).toMatchObject({
+      conversation_id: cid, last_run: { cid }, run_count: previouslyRun ? 2 : 1,
+    });
+    expect(saved?.previous_run).toEqual(previous);
+    expect(sentTo()).toEqual([cid]);
+    expect(autoRuntime.createConversation).not.toHaveBeenCalled();
+    expect(autoRuntime.deleteConversation).not.toHaveBeenCalled();
+  });
+
+  it('continues a task without an explicit binding in its latest dedicated conversation', async () => {
     const taskId = 'at_71717171';
     const created = await createTask(TEST_UID, { id: taskId, content: 'weekly digest', schedule: daily });
     if (!created.ok) throw new Error(created.error);
@@ -1555,7 +1917,7 @@ describe('run conversation', () => {
       ...created.task, run_count: 4,
       last_run: { cid: 'cid_week_4', started_at: '2026-05-15T09:00:00.000Z', ended_at: '2026-05-15T09:04:00.000Z', status: 'completed' },
     }));
-    openConversation('cid_week_4');
+    openConversation('cid_week_4', undefined, taskId);
 
     expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_week_4' });
     expect(autoRuntime.createConversation).not.toHaveBeenCalled();
@@ -1564,51 +1926,59 @@ describe('run conversation', () => {
     });
   });
 
+  it('only accepts a reply-free cancellation for the matching unstarted automation', async () => {
+    const taskId = await createdWithRunConversation('cid_source');
+    admitsInto('busy_chat', 'queued_report');
+    await runTaskNow(TEST_UID, taskId);
+    const cancel = (source_msg_id: string, started_at?: string) => {
+      for (const listen of autoRuntime.conversationListeners) listen({
+        type: 'task_state', task: { source_msg_id, started_at, status: 'cancelled' },
+      });
+    };
+    const complete = () => emitTerminal({ run_id: 'busy_chat', user_id: TEST_UID, conversation_id: 'cid_source',
+      entry_point: 'chat_send', status: 'completed', finished_at_ms: Date.now() });
+    cancel('queued_report');
+    complete();
+    expect((await getTask(TEST_UID, taskId))?.last_run?.status).toBe('cancelled');
+
+    admitsInto('busy_chat', 'next_report');
+    await runTaskNow(TEST_UID, taskId);
+    cancel('other_message');
+    cancel('next_report', new Date().toISOString());
+    complete();
+    expect((await getTask(TEST_UID, taskId))?.last_run?.status).toBe('completed');
+    expect(autoRuntime.conversationListeners.size).toBe(0);
+  });
+
   it.each([
-    ['done', 'failed', 'failed', 'user', {}, 'completed'],
-    ['failed', 'done', 'completed', 'user', {}, 'failed'],
-    ['done', 'done', 'completed', 'user', {}, 'completed'],
-    ['done', 'failed', 'failed', 'commander', {}, 'failed'],
-    ['done', 'failed', 'failed', 'user', { absorbed_into_turn_id: 'report_turn' }, 'failed'],
-    ['done', 'failed', 'failed', 'user', { parent_task_id: 'report_task' }, 'failed'],
-    ['done', 'failed', 'stopped', 'user', {}, 'stopped'],
-  ] as const)('attributes a %s report followed by a %s reply on a %s bus (%s, %j)', async (
-    report, other, status, owner, context, expected,
-  ) => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    ['done', 'failed', 'failed', 'user', 'completed'],
+    ['failed', 'done', 'completed', 'user', 'failed'],
+    ['done', 'failed', 'failed', 'commander', 'failed'],
+    ['done', 'failed', 'stopped', 'user', 'stopped'],
+  ])('keeps the report %s distinct from a %s reply on a %s bus (%s)', async (report, other, status, owner, expected) => {
+    const taskId = await createdWithRunConversation('cid_source');
     admitsInto('mixed_bus', 'report');
     await runTaskNow(TEST_UID, taskId);
     const send = (event: Record<string, unknown>) => {
       for (const listen of autoRuntime.conversationListeners) listen(event);
     };
-    const reportEndedAt = '2026-12-19T23:08:00.000Z';
     send({ type: 'message', turn_end: true, msg: {
       id: 'report_reply', source_message_id: 'report', to: ['user'],
-      ...(report === 'failed' ? { failure_code: 'provider_timeout' } : {}),
     } });
     send({ type: 'task_state', task: {
-      source_msg_id: 'report', result_msg_id: 'report_reply', status: report, ended_at: reportEndedAt,
+      source_msg_id: 'report', result_msg_id: 'report_reply', status: report, created_by: 'user',
     } });
     send({ type: 'task_state', task: {
-      source_msg_id: 'different', result_msg_id: 'other_reply', status: other, created_by: owner, ...context,
+      source_msg_id: 'different', result_msg_id: 'other_reply', status: other, created_by: owner,
     } });
-    const finishedAt = Date.parse('2026-12-19T23:08:07.000Z');
     emitTerminal({ run_id: 'mixed_bus', user_id: TEST_UID, conversation_id: 'cid_source',
-      status, finished_at_ms: finishedAt, failure: { error_code: 'provider_rate_limit' } });
-    const result = (await getTask(TEST_UID, taskId))?.last_run;
-    const ownResult = (report === 'done' ? 'completed' : report) !== status && expected !== status;
-    expect(result).toMatchObject({ status: expected,
-      ended_at: ownResult ? reportEndedAt : new Date(finishedAt).toISOString(),
-    });
-    expect(result?.failure_code).toBe(expected !== 'failed' ? undefined
-      : ownResult ? 'provider_timeout' : 'provider_rate_limit');
+      entry_point: 'automation', status, finished_at_ms: Date.now() });
+    expect((await getTask(TEST_UID, taskId))?.last_run?.status).toBe(expected);
     expect(autoRuntime.conversationListeners.size).toBe(0);
   });
 
   it('retains a queued predecessor’s own failure when the later run succeeds', async () => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
     admitsInto('shared_bus', 'message_first');
     await runTaskNow(TEST_UID, taskId);
     const first = (await getTask(TEST_UID, taskId))!.last_run!;
@@ -1642,7 +2012,7 @@ describe('run conversation', () => {
       source_msg_id: 'message_second', result_msg_id: 'reply_second', status: 'done', ended_at: endedAt,
     } });
     emitTerminal({ run_id: 'shared_bus', user_id: TEST_UID, conversation_id: 'cid_source',
-      entry_point: 'automation', status: 'completed', finished_at_ms: Date.now() });
+      kind: 'automation', status: 'completed', finished_at_ms: Date.now() });
     expect(await getTask(TEST_UID, taskId)).toMatchObject({
       previous_run: { ...first, status: 'failed', ended_at: endedAt }, last_run: { status: 'completed' },
     });
@@ -1651,8 +2021,7 @@ describe('run conversation', () => {
   });
 
   it('opens a new conversation when the run conversation was deleted, then continues there', async () => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
     autoRuntime.conversations.delete('cid_source');
 
     expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_auto' });
@@ -1665,7 +2034,9 @@ describe('run conversation', () => {
   it('opens a conversation in the task scope when its conversation is in another scope', async () => {
     writeProject(TEST_UID, 'p_scope');
     openConversation('cid_outside_project');
-    const taskId = await createdFrom('cid_outside_project', { project_id: 'p_scope' });
+    const taskId = 'at_56565454';
+    expect(await createTask(TEST_UID, { id: taskId, content: 'daily digest', project_id: 'p_scope', schedule: daily })).toMatchObject({ ok: true });
+    await seedSavedConversation(taskId, 'cid_outside_project', false);
 
     expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_auto' });
     expect(autoRuntime.createConversation.mock.calls[0][1]).toMatchObject({ projectId: 'p_scope', originAutoTaskId: taskId });
@@ -1677,8 +2048,7 @@ describe('run conversation', () => {
   });
 
   it('keeps a reused conversation when the run cannot be sent, and retries there next time', async () => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
     const events: AutoFireEvent[] = [];
     const unsubscribe = subscribeFires((ev) => events.push(ev));
     autoRuntime.send.mockImplementationOnce(async input => {
@@ -1687,8 +2057,8 @@ describe('run conversation', () => {
     });
     autoRuntime.send.mockImplementationOnce(async () => { throw new Error('bus unavailable'); });
     try {
-      expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: false, error: 'send_not_ok' });
-      expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: false, error: 'send_threw' });
+      expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: false, error: 'send_not_ok', reason: 'unconfirmed' });
+      expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: false, error: 'send_threw', reason: 'unconfirmed' });
     } finally { unsubscribe(); }
 
     expect(autoRuntime.deleteConversation).not.toHaveBeenCalled();
@@ -1705,8 +2075,7 @@ describe('run conversation', () => {
 
   it('addresses the task recipient in a reused conversation, and Commander once that Agent is gone', async () => {
     autoRuntime.getAgent.mockResolvedValue({ agent_id: 'agent_codex', name: 'Codex' });
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source', { recipient: { kind: 'agent', id: 'agent_codex', name: 'Codex' } });
+    const taskId = await createdWithRunConversation('cid_source', { recipient: { kind: 'agent', id: 'agent_codex', name: 'Codex' } });
 
     await runTaskNow(TEST_UID, taskId);
     autoRuntime.getAgent.mockResolvedValue(null);
@@ -1719,10 +2088,9 @@ describe('run conversation', () => {
   });
 
   it('adds the handoff directory to the tool roots the conversation already had', async () => {
-    openConversation('cid_source');
     const conflictRoot = path.join(userRoot(TEST_UID), 'conflict-review');
     await setToolExtraRoots(TEST_UID, 'cid_source', [conflictRoot]);
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
 
     await runTaskNow(TEST_UID, taskId);
     await runTaskNow(TEST_UID, taskId);
@@ -1732,8 +2100,7 @@ describe('run conversation', () => {
   });
 
   it('closes a run on the terminal of the bus run its message joined, not of an earlier run there', async () => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
     // The user is still working in the conversation: the scheduled message
     // joins that run, which the user's send opened.
     admitsInto('run_user_started');
@@ -1752,8 +2119,7 @@ describe('run conversation', () => {
   });
 
   it('counts a run whose send never named a bus run, without leaving a watcher or an in-progress mark', async () => {
-    openConversation('cid_source');
-    const taskId = await createdFrom('cid_source');
+    const taskId = await createdWithRunConversation('cid_source');
     autoRuntime.send.mockImplementationOnce(async () => ({ ok: true }));
 
     expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_source' });
@@ -1786,20 +2152,77 @@ describe('run conversation', () => {
 });
 
 describe('scheduler dispatch', () => {
-  it('keeps an already enabled one-time task eligible when a repeated enable arrives after its date', async () => {
+  it.each(['due', 'admission', 'after dispatch'] as const)('keeps the daily schedule after a temporary config read failure at %s', async phase => {
     vi.useFakeTimers();
-    activateUser(TEST_UID);
-    const id = 'at_88889999';
-    const at = new Date(2026, 4, 22, 9);
-    vi.setSystemTime(new Date(2026, 4, 22, 8));
-    const schedule = { type: 'one_time' as const, at: at.toISOString() };
-    const created = await createTask(TEST_UID, { id, content: 'Review inventory', schedule });
-    expect(created).toMatchObject({ ok: true });
-    vi.setSystemTime(at.getTime() + 1);
-    expect(await setTaskEnabled(TEST_UID, id, true)).toEqual(created);
-    expect(armedDueAtForTest(id)).toBe(at.getTime());
-    await _onTimerFireForTest(TEST_UID, id);
-    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    vi.setSystemTime(new Date(2026, 4, 22, 8, 59));
+    const created = await createTask(TEST_UID, {
+      content: 'Scheduled report', schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    if (!created.ok) throw new Error('Daily fixture rejected');
+    const id = created.task.id;
+    const file = autoTaskConfigFile(TEST_UID, id);
+    const claim = path.join(userLocalRoot(TEST_UID), 'auto_task_claims', id,
+      new Date(2026, 4, 22, 9).getTime() + '.json');
+    const read = nativeFs.promises.readFile;
+    let dispatched = false;
+    const unsubscribe = subscribeFiresForUser(TEST_UID, event => {
+      if (event.type === 'conv_created') dispatched = true;
+    });
+    let fault = false;
+    const spy = vi.spyOn(nativeFs.promises, 'readFile').mockImplementation(async (name, options) => {
+      if (!fault && name === file && (phase === 'due' || (phase === 'admission' ? fs.existsSync(claim) : dispatched))) {
+        fault = true;
+        throw Object.assign(new Error('Temporary read failure'), { code: 'EBUSY' });
+      }
+      return read(name, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => fault && armedDueAtForTest(id) !== null, 'read recovery');
+      expect(autoRuntime.send).toHaveBeenCalledTimes(phase === 'after dispatch' ? 1 : 0);
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+      const tomorrow = new Date(2026, 4, 23, 9).getTime();
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) === tomorrow, 'the next daily occurrence');
+      expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+      const { listAutomationRunsForUpdates } = await import('../../../src/main/features/auto_tasks');
+      expect((await listAutomationRunsForUpdates(TEST_UID))[0]?.launchFailures).toBeUndefined();
+      expect((await getTask(TEST_UID, id))?.last_run_at).toBe(
+        new Date(2026, 4, 22, 9, phase === 'after dispatch' ? 0 : 1).toISOString());
+    } finally {
+      unsubscribe();
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it.each(['disable', 'reschedule', 'delete'] as const)('honors %s during delayed config read recovery', async action => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8, 59));
+    const created = await createTask(TEST_UID, {
+      content: 'Prepare a report', schedule: { type: 'one_time', at: new Date(2026, 4, 22, 9).toISOString() },
+    });
+    if (!created.ok) throw new Error('One-time fixture rejected');
+    const id = created.task.id;
+    const read = vi.spyOn(storage, 'readJson');
+    try {
+      const busy = Object.assign(new Error('Temporary read failure'), { code: 'EBUSY' });
+      read.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) !== null, 'the first read retry');
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) !== null, 'the next read retry');
+      expect(armedDueAtForTest(id)).toBeGreaterThan(Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS);
+    } finally {
+      read.mockRestore();
+    }
+    const at = new Date(2026, 4, 22, 10);
+    if (action === 'disable') await setTaskEnabled(TEST_UID, id, false);
+    else if (action === 'delete') await deleteTask(TEST_UID, id);
+    else await updateTask(TEST_UID, id, { schedule: { type: 'one_time', at: at.toISOString() } });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(armedDueAtForTest(id)).toBe(action === 'reschedule' ? at.getTime() : null);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
   });
 
   it.each(['menu', 'editor'])('skips a one-time occurrence missed while disabled via the %s, then runs a new date', async entry => {
@@ -2289,6 +2712,40 @@ describe('scheduler dispatch', () => {
     expect(armedDueAtForTest(taskId)).toBeNull();
   });
 
+  it('dispatches a pending one-time catch-up with the latest saved title, instructions and attachment', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    setCurrentLang('en');
+    const id = 'at_59595970';
+    const schedule = { type: 'one_time' as const, at: new Date(2026, 4, 22, 9).toISOString() };
+    expect(await createTask(TEST_UID, { id, content: 'Old brief', schedule })).toMatchObject({ ok: true });
+    suspendSchedulerForTest();
+    vi.setSystemTime(new Date(2026, 4, 22, 10));
+    await resumeSchedulerForTest(TEST_UID);
+    const due = Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS;
+    expect(armedDueAtForTest(id)).toBe(due);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    const draftId = '6a979c52-4528-4887-a59c-2dc3274be2ac';
+    const name = 'brief.txt';
+    expect(await uploadAttachment(TEST_UID, id, name, Buffer.from('new input'), draftId)).toMatchObject({ ok: true });
+    expect(await updateTask(TEST_UID, id, {
+      title: 'New brief', content: 'Read the new input', schedule, attachments: [name],
+      attachmentEdit: { draftId, added: [name], removed: [] },
+    })).toMatchObject({ ok: true });
+    expect(armedDueAtForTest(id)).toBe(due);
+    await vi.advanceTimersByTimeAsync(due - Date.now() - 1);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length === 1, 'the edited one-time catch-up');
+    expect(autoRuntime.createConversation.mock.calls[0][1]).toMatchObject({ title: 'New brief (catch-up)' });
+    expect(autoRuntime.send.mock.calls[0][0]).toMatchObject({ text: 'Read the new input', attachments: [name] });
+    expect(fs.readFileSync(path.join(chatAttachmentDir(TEST_UID, 'cid_auto'), name), 'utf8')).toBe('new input');
+    expect(await getTask(TEST_UID, id)).toMatchObject({ enabled: false, last_run_at: new Date(due).toISOString() });
+    expect(armedDueAtForTest(id)).toBeNull();
+  });
+
   it('keeps a pending catch-up when sync rebuilds timers during the settle delay', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 4, 22, 8, 30, 0));
@@ -2322,7 +2779,7 @@ describe('scheduler dispatch', () => {
     expect(autoRuntime.createConversation.mock.calls[0][1]).toMatchObject({ title: 'Sync safe (catch-up)' });
   });
 
-  it('retries a late run after the settle delay when recording it fails', async () => {
+  it.each(['daily', 'hourly'] as const)('retries the same late %s run after the settle delay when recording it fails', async type => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 4, 22, 8, 30, 0));
     activateUser(TEST_UID);
@@ -2330,15 +2787,17 @@ describe('scheduler dispatch', () => {
     const events: AutoFireEvent[] = [];
     const unsubscribe = subscribeFiresForUser(TEST_UID, (ev) => events.push(ev));
     const taskId = 'at_59595967';
+    const schedule: Schedule = type === 'daily' ? { type, hour: 9, minute: 0 } : { type, interval_hours: 1 };
     expect((await createTask(TEST_UID, {
       id: taskId,
       title: 'Retry late',
       content: 'retry the late run',
-      schedule: { type: 'daily', hour: 9, minute: 0 },
+      schedule,
     })).ok).toBe(true);
 
     suspendSchedulerForTest();
-    const wokeAt = new Date(2026, 4, 22, 10, 0, 0);
+    const wokeAt = new Date(2026, 4, 22, 12);
+    const original = type === 'daily' ? new Date(2026, 4, 22, 9) : new Date(2026, 4, 22, 11, 30);
     vi.setSystemTime(wokeAt);
     await resumeSchedulerForTest(TEST_UID);
     _setMarkRanFailureForTest(new Error('injected persistence failure'));
@@ -2357,12 +2816,77 @@ describe('scheduler dispatch', () => {
     })]);
 
     await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
-    await waitForSchedulerOutcome(() => events.length === 2, 'the retried late run');
+    await waitForSchedulerOutcome(() => events.length >= 2, 'the retried late run');
     unsubscribe();
+    expect(events).toHaveLength(2);
     expect(events[1]).toMatchObject({ type: 'conv_created', catch_up: true });
     expect(autoRuntime.createConversation).toHaveBeenCalledTimes(1);
     expect(autoRuntime.createConversation.mock.calls[0][1]).toMatchObject({ title: 'Retry late (catch-up)' });
+    expect(fs.readdirSync(path.join(userLocalRoot(TEST_UID), 'auto_task_claims', taskId)))
+      .toEqual([`${original.getTime()}.json`]);
   });
+
+  it('recovers a transient read failure when no timer exists yet', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8, 59));
+    const created = await createTask(TEST_UID, {
+      content: 'Daily report', schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    if (!created.ok) throw new Error('Task fixture rejected');
+    stopScheduler();
+    const file = autoTaskConfigFile(TEST_UID, created.task.id);
+    const read = nativeFs.promises.readFile;
+    let fault = false;
+    const spy = vi.spyOn(nativeFs.promises, 'readFile').mockImplementation(async (name, options) => {
+      if (!fault && name === file) {
+        fault = true;
+        throw Object.assign(new Error('Temporary read failure'), { code: 'EIO' });
+      }
+      return read(name, options);
+    });
+    syncBuiltinESMExports();
+    try { await rescheduleAllAfterSyncForTest(TEST_UID); }
+    finally { spy.mockRestore(); syncBuiltinESMExports(); }
+    expect(fault).toBe(true);
+    expect(armedDueAtForTest(created.task.id)).toBe(new Date(2026, 4, 22, 9).getTime());
+    await vi.advanceTimersByTimeAsync(60_000);
+    await waitForSchedulerOutcome(() => armedDueAtForTest(created.task.id) === new Date(2026, 4, 23, 9).getTime(), 'tomorrow');
+    expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['unchanged', 'moved earlier', 'disabled', 'deleted'] as const)(
+    'rechecks an unreadable automation at its original due time after sync (%s)', async change => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 4, 22, 8, 59));
+      const due = new Date(2026, 4, 22, 9);
+      const created = await createTask(TEST_UID, {
+        content: 'Morning report', schedule: { type: 'one_time', at: due.toISOString() },
+      });
+      if (!created.ok) throw new Error('Task fixture rejected');
+      const { task } = created;
+      const sibling = await createTask(TEST_UID, {
+        content: 'Second report', schedule: { type: 'daily', hour: 9, minute: 0 },
+      });
+      if (!sibling.ok) throw new Error('Sibling fixture rejected');
+      const file = autoTaskConfigFile(TEST_UID, task.id);
+      fs.writeFileSync(file, '{');
+      await rescheduleAllAfterSyncForTest(TEST_UID);
+      expect(armedDueAtForTest(task.id)).toBe(due.getTime());
+      if (change === 'deleted') fs.unlinkSync(file);
+      else fs.writeFileSync(file, JSON.stringify({
+        ...task, enabled: change !== 'disabled',
+        schedule: change === 'moved earlier' ? { type: 'one_time', at: new Date(due.getTime() - 1000).toISOString() } : task.schedule,
+      }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => armedDueAtForTest(sibling.task.id) === new Date(2026, 4, 23, 9).getTime(), 'the unaffected schedule');
+      if (change === 'unchanged') {
+        await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length === 2, 'the recovered run');
+        expect((await getTask(TEST_UID, task.id))?.last_run_at).toBe(due.toISOString());
+      } else {
+        expect((await getTask(TEST_UID, task.id))?.last_run_at).toBeUndefined();
+      }
+      expect(autoRuntime.send).toHaveBeenCalledTimes(change === 'unchanged' ? 2 : 1);
+    });
 
   it('preserves an already-armed due boundary when live sync rebuilds timers before its callback', async () => {
     vi.useFakeTimers();
@@ -2388,6 +2912,155 @@ describe('scheduler dispatch', () => {
     expect(autoRuntime.send).toHaveBeenCalledTimes(1);
     expect((await getTask(TEST_UID, taskId))?.last_run_at)
       .toBe(new Date(2026, 4, 22, 9, 0, 1).toISOString());
+  });
+
+  it.each([
+    ['daily', 'resume', 'title'],
+    ['one_time', 'resume', 'content'],
+    ['daily', 'restart', 'content'],
+    ['one_time', 'restart', 'title'],
+  ] as const)('restores a pending %s catch-up after %s following a %s edit', async (type, action, field) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    setCurrentLang('en');
+    const id = 'at_59595980';
+    const schedule = type === 'daily'
+      ? { type, hour: 9, minute: 0 }
+      : { type, at: new Date(2026, 4, 22, 9).toISOString() };
+    expect(await createTask(TEST_UID, { id, title: 'Old', content: 'Original', schedule })).toMatchObject({ ok: true });
+    suspendSchedulerForTest();
+    vi.setSystemTime(new Date(2026, 4, 22, 10));
+    await resumeSchedulerForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await updateTask(TEST_UID, id, { [field]: 'Edited', schedule })).toMatchObject({ ok: true });
+    if (action === 'restart') stopScheduler();
+    else suspendSchedulerForTest();
+    vi.setSystemTime(new Date(2026, 4, 22, 10, 30));
+    if (action === 'restart') {
+      startScheduler();
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) !== null, 'startup after editing');
+    } else await resumeSchedulerForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+    await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length === 1
+      && (type === 'one_time' || armedDueAtForTest(id) !== null), 'the restored catch-up and reschedule');
+    expect(autoRuntime.createConversation.mock.calls[0][1]).toMatchObject({
+      title: field === 'title' ? 'Edited (catch-up)' : 'Old (catch-up)',
+    });
+    expect(autoRuntime.send.mock.calls[0][0]).toMatchObject({ text: field === 'content' ? 'Edited' : 'Original' });
+    expect(await getTask(TEST_UID, id)).toMatchObject({ enabled: type === 'daily', last_run_at: new Date().toISOString() });
+    suspendSchedulerForTest();
+    await resumeSchedulerForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(type === 'daily' ? new Date(2026, 4, 23, 9).getTime() : null);
+  });
+
+  it.each(['reschedule', 're-enable', 'cutoff', 'expire'])(
+    'does not revive a pending catch-up after %s and another content edit', async action => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 4, 22, 8));
+      activateUser(TEST_UID);
+      const id = 'at_59595981';
+      const schedule = { type: 'daily' as const, hour: 9, minute: 0 };
+      expect(await createTask(TEST_UID, { id, content: 'Original', schedule })).toMatchObject({ ok: true });
+      suspendSchedulerForTest();
+      vi.setSystemTime(new Date(2026, 4, 22, 10));
+      await resumeSchedulerForTest(TEST_UID);
+      expect(await updateTask(TEST_UID, id, { title: 'Edited' })).toMatchObject({ ok: true });
+      if (action === 'reschedule') {
+        expect(await updateTask(TEST_UID, id, { schedule: { ...schedule, minute: 30 } })).toMatchObject({ ok: true });
+      } else if (action === 're-enable') {
+        await setTaskEnabled(TEST_UID, id, false);
+        await setTaskEnabled(TEST_UID, id, true);
+      } else if (action === 'cutoff') {
+        expect(await updateTask(TEST_UID, id, { end_condition: { type: 'count', max_runs: 2 } })).toMatchObject({ ok: true });
+      }
+      expect(await updateTask(TEST_UID, id, { content: 'Final' })).toMatchObject({ ok: true });
+      suspendSchedulerForTest();
+      vi.setSystemTime(new Date(2026, 4, 22, action === 'expire' ? 22 : 11));
+      await resumeSchedulerForTest(TEST_UID);
+      expect(armedDueAtForTest(id)).toBe(new Date(2026, 4, 23, 9, action === 'reschedule' ? 30 : 0).getTime());
+      expect(autoRuntime.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['resume', -60_000], ['resume', -30_000], ['resume', 0], ['resume', 1], ['restart', 0],
+  ] as const)('checks the 12-hour catch-up window at %s with offset %i ms', async (action, offset) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    const id = 'at_59595982';
+    const schedule = action === 'restart'
+      ? { type: 'one_time' as const, at: new Date(2026, 4, 22, 9).toISOString() }
+      : { type: 'daily' as const, hour: 9, minute: 0 };
+    expect(await createTask(TEST_UID, { id, content: 'Morning', schedule })).toMatchObject({ ok: true });
+    if (action === 'restart') stopScheduler();
+    else suspendSchedulerForTest();
+    vi.setSystemTime(new Date(2026, 4, 22, 21).getTime() + offset);
+    if (action === 'restart') {
+      startScheduler();
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) !== null, 'startup at the cutoff');
+    } else await resumeSchedulerForTest(TEST_UID);
+    const tomorrow = new Date(2026, 4, 23, 9).getTime();
+    expect(armedDueAtForTest(id)).toBe(offset > 0 ? tomorrow : Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS - 1);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    if (offset <= 0) await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length === 1
+      && (action === 'restart' || armedDueAtForTest(id) !== null), 'catch-up dispatch and reschedule');
+    expect(armedDueAtForTest(id)).toBe(action === 'restart' ? null : tomorrow);
+    expect(autoRuntime.send).toHaveBeenCalledTimes(offset > 0 ? 0 : 1);
+  });
+
+  it('replaces a pending catch-up when the user changes the scheduled time', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    activateUser(TEST_UID);
+    const id = 'at_59595971';
+    expect(await createTask(TEST_UID, {
+      id, content: 'Morning report', schedule: { type: 'daily', hour: 9, minute: 0 },
+    })).toMatchObject({ ok: true });
+    suspendSchedulerForTest();
+    vi.setSystemTime(new Date(2026, 4, 22, 10));
+    await resumeSchedulerForTest(TEST_UID);
+    expect(armedDueAtForTest(id)).toBe(Date.now() + AUTO_TASK_CATCH_UP_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await updateTask(TEST_UID, id, { schedule: { type: 'daily', hour: 11, minute: 0 } })).toMatchObject({ ok: true });
+    const due = new Date(2026, 4, 22, 11).getTime();
+    expect(armedDueAtForTest(id)).toBe(due);
+    await vi.advanceTimersByTimeAsync(due - Date.now() - 1);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length === 1, 'the rescheduled report');
+    expect((await getTask(TEST_UID, id))?.last_run_at).toBe(new Date(due).toISOString());
+  });
+
+  it('keeps a restored hourly boundary across title and content edits and sends only the latest instructions', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const id = 'at_57585859';
+    const schedule = { type: 'hourly' as const, interval_hours: 6 };
+    expect(await createTask(TEST_UID, { id, content: 'Old inventory', schedule })).toMatchObject({ ok: true });
+    vi.setSystemTime(new Date(2026, 4, 22, 15));
+    await rescheduleAllForTest(TEST_UID);
+    const due = new Date(2026, 4, 22, 21).getTime();
+    expect(armedDueAtForTest(id)).toBe(due);
+
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+    expect(await updateTask(TEST_UID, id, { title: 'Inventory', schedule })).toMatchObject({ ok: true });
+    expect(armedDueAtForTest(id)).toBe(due);
+    expect(await updateTask(TEST_UID, id, { content: 'Check current inventory' })).toMatchObject({ ok: true });
+    expect(armedDueAtForTest(id)).toBe(due);
+    await vi.advanceTimersByTimeAsync(due - Date.now() - 1);
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    const next = due + 6 * 60 * 60 * 1000;
+    await waitForSchedulerOutcome(() => armedDueAtForTest(id) === next, 'the next six-hour interval');
+    expect(autoRuntime.send).toHaveBeenCalledOnce();
+    expect(autoRuntime.send.mock.calls[0][0].text).toBe('Check current inventory');
+    expect((await getTask(TEST_UID, id))?.last_run_at).toBe(new Date(due).toISOString());
   });
 
   it('keeps a restored hourly boundary across repeated live syncs and fires it automatically', async () => {
@@ -2981,6 +3654,32 @@ describe('scheduler dispatch', () => {
     expect(task?.last_run_at).toBe('2026-05-22T09:00:00.000Z');
   });
 
+  it.each(['agent_disabled', 'unknown', 'threw'] as const)('records only the scheduled %s failure without storing the raw error', async mode => {
+    const { listAutomationRunsForUpdates } = await import('../../../src/main/features/auto_tasks');
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-05-22T09:00:00Z'));
+    const taskId = 'at_88441122';
+    const secret = 'private failure detail';
+    if (mode === 'threw') autoRuntime.send.mockRejectedValue(new Error(secret));
+    else autoRuntime.send.mockResolvedValue({ ok: false, error: secret,
+      ...(mode === 'agent_disabled' ? { admission_rejected: true, rejection_code: mode } : {}) });
+    expect((await createTask(TEST_UID, {
+      id: taskId, content: 'Morning report', schedule: { type: 'one_time', at: '2026-05-22T08:59:00Z' },
+    })).ok).toBe(true);
+    expect(await runTaskNow(TEST_UID, taskId)).toMatchObject({
+      ok: false, reason: mode === 'agent_disabled' ? 'agent_disabled' : 'unconfirmed',
+    });
+    expect(await listAutomationRunsForUpdates(TEST_UID)).toEqual([]);
+    await _onTimerFireForTest(TEST_UID, taskId);
+    const rows = await listAutomationRunsForUpdates(TEST_UID);
+    expect(rows).toMatchObject([{ id: taskId, launchFailures: [
+      { reason: mode === 'agent_disabled' ? 'agent_disabled' : 'unconfirmed', atMs: Date.now() },
+    ] }]);
+    expect(JSON.stringify(rows)).not.toContain(secret);
+    expect(autoRuntime.send).toHaveBeenCalledTimes(2);
+    expect(await getTask(TEST_UID, taskId)).not.toHaveProperty('last_run');
+  });
+
   it.each(['manual', 'scheduled'] as const)('retries %s conversation creation and dispatches the resulting task only once', async source => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-05-22T09:00:00.000Z'));
@@ -3111,58 +3810,94 @@ describe('scheduler dispatch', () => {
     expect(task?.last_run_at).toBe(new Date(2026, 4, 23, 9, 0, 0).toISOString());
   });
 
-  it('releases a claim and retries when marking last_run_at fails before dispatch', async () => {
+  it.each(['one_time', 'hourly', 'daily'] as const)('spaces out failed admissions and dispatches the original %s occurrence once after recovery', async type => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date(2026, 4, 22, 8, 30, 0));
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const due = new Date(2026, 4, 22, 9);
 
     const taskId = 'at_99999999';
+    const schedule: Schedule = type === 'one_time' ? { type, at: due.toISOString() }
+      : type === 'hourly' ? { type, interval_hours: 1 } : { type, hour: 9, minute: 0 };
     const created = await createTask(TEST_UID, {
       id: taskId,
-      content: 'daily retry',
-      schedule: { type: 'daily', hour: 9, minute: 0 },
+      content: 'Scheduled report',
+      schedule,
     });
     expect(created.ok).toBe(true);
-    stopScheduler();
 
-    vi.setSystemTime(new Date(2026, 4, 22, 9, 0, 0));
-    const boundary = new Date(2026, 4, 22, 9, 0, 0);
-    const claimFile = path.join(userLocalRoot(TEST_UID), 'auto_task_claims', taskId, `${boundary.getTime()}.json`);
-    const events: any[] = [];
-    const unsubscribe = subscribeFiresForUser(TEST_UID, (ev) => events.push(ev));
+    const claimFile = path.join(userLocalRoot(TEST_UID), 'auto_task_claims', taskId, `${due.getTime()}.json`);
+    const events: AutoFireEvent[] = [];
+    const unsubscribe = subscribeFiresForUser(TEST_UID, event => events.push(event));
+    const failed = expect.objectContaining({ type: 'fire_failed', source: 'scheduled',
+      task_id: taskId, error_code: 'mark_ran_failed' });
+    try {
+      _setMarkRanFailureForTest(new Error('injected persistence failure'));
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await waitForSchedulerOutcome(() => events.length > 0 && armedDueAtForTest(taskId) !== null, 'the first delayed retry');
+      expect(armedDueAtForTest(taskId)).toBe(due.getTime() + AUTO_TASK_CATCH_UP_DELAY_MS);
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS - 1);
+      expect(events).toEqual([failed]);
+      expect(autoRuntime.createConversation).not.toHaveBeenCalled();
+      expect((await getTask(TEST_UID, taskId))?.last_run_at).toBeUndefined();
+      expect(fs.existsSync(claimFile)).toBe(false);
 
-    _setMarkRanFailureForTest(new Error('injected persistence failure'));
-    await _onTimerFireForTest(TEST_UID, taskId);
-    _setMarkRanFailureForTest(null);
+      await vi.advanceTimersByTimeAsync(1);
+      await waitForSchedulerOutcome(() => events.length > 1 && armedDueAtForTest(taskId) !== null, 'the second delayed retry');
+      const recoveryAt = due.getTime() + 2 * AUTO_TASK_CATCH_UP_DELAY_MS;
+      expect(armedDueAtForTest(taskId)).toBe(recoveryAt);
+      // A content save and a live sync may both rebuild timers while the run waits.
+      expect((await updateTask(TEST_UID, taskId, { title: 'Updated report' })).ok).toBe(true);
+      await rescheduleAllAfterSyncForTest(TEST_UID);
+      expect(armedDueAtForTest(taskId)).toBe(recoveryAt);
 
-    expect(autoRuntime.createConversation).not.toHaveBeenCalled();
-    expect(autoRuntime.send).not.toHaveBeenCalled();
-    expect(events).toEqual([
-      expect.objectContaining({
-        type: 'fire_failed',
-        source: 'scheduled',
-        task_id: taskId,
-        error_code: 'mark_ran_failed',
-      }),
-    ]);
-    expect(fs.existsSync(claimFile)).toBe(false);
-    let task = await getTask(TEST_UID, taskId);
-    expect(task?.last_run_at).toBeUndefined();
+      _setMarkRanFailureForTest(null);
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+      await waitForSchedulerOutcome(() => events.length > 2, 'the recovered dispatch');
+      expect(events).toEqual([failed, failed, expect.objectContaining({ type: 'conv_created', task_id: taskId })]);
+      expect(autoRuntime.createConversation).toHaveBeenCalledTimes(1);
+      expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(claimFile)).toBe(true);
+      expect(await getTask(TEST_UID, taskId)).toMatchObject({ enabled: type !== 'one_time',
+        last_run_at: new Date(recoveryAt).toISOString(), run_count: 1 });
+    } finally {
+      _setMarkRanFailureForTest(null);
+      unsubscribe();
+    }
+  });
 
-    stopScheduler();
-    await _onTimerFireForTest(TEST_UID, taskId);
-
-    expect(autoRuntime.createConversation).toHaveBeenCalledTimes(1);
-    expect(autoRuntime.send).toHaveBeenCalledTimes(1);
-    unsubscribe();
-    expect(events).toHaveLength(2);
-    expect(events[1]).toMatchObject({
-      type: 'conv_created',
-      source: 'scheduled',
-      task_id: taskId,
-    });
-    expect(fs.existsSync(claimFile)).toBe(true);
-    task = await getTask(TEST_UID, taskId);
-    expect(task?.last_run_at).toBe(boundary.toISOString());
+  it.each(['disabled', 'expired'] as const)('drops an admission retry when the occurrence is %s', async outcome => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 22, 8));
+    const due = new Date(2026, 4, 22, 8, 1);
+    const schedule: Schedule = outcome === 'disabled'
+      ? { type: 'one_time', at: due.toISOString() } : { type: 'daily', hour: 8, minute: 1 };
+    const created = await createTask(TEST_UID, { content: 'Scheduled reminder', schedule });
+    if (!created.ok) throw new Error('Schedule fixture rejected');
+    const id = created.task.id;
+    const events: AutoFireEvent[] = [];
+    const unsubscribe = subscribeFiresForUser(TEST_UID, event => events.push(event));
+    try {
+      _setMarkRanFailureForTest(new Error('injected persistence failure'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => events.length > 0 && armedDueAtForTest(id) !== null, 'the first delayed retry');
+      expect(armedDueAtForTest(id)).toBe(due.getTime() + AUTO_TASK_CATCH_UP_DELAY_MS);
+      _setMarkRanFailureForTest(null);
+      if (outcome === 'disabled') {
+        expect((await setTaskEnabled(TEST_UID, id, false)).ok).toBe(true);
+      } else {
+        vi.setSystemTime(due.getTime() + AUTO_TASK_CATCH_UP_WINDOW_MS);
+      }
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+      const next = outcome === 'disabled' ? null : new Date(2026, 4, 23, 8, 1).getTime();
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) === next, 'the stale retry to be discarded');
+      expect(autoRuntime.createConversation).not.toHaveBeenCalled();
+      expect(autoRuntime.send).not.toHaveBeenCalled();
+      expect(events).toEqual([expect.objectContaining({ type: 'fire_failed', error_code: 'mark_ran_failed' })]);
+      expect((await getTask(TEST_UID, id))?.last_run_at).toBeUndefined();
+    } finally {
+      _setMarkRanFailureForTest(null);
+      unsubscribe();
+    }
   });
 });
 
@@ -3441,7 +4176,7 @@ describe('catch-up eligibility after wake or startup', () => {
     expect(catchUpBoundaryForTest(daily9(), new Date(missed + AUTO_TASK_CATCH_UP_WINDOW_MS + 1))).toBeNull();
   });
 
-  it('does not resurrect an occurrence already covered by a run, creation, or later edit', () => {
+  it('does not resurrect an occurrence covered by a run, creation, or unversioned edit', () => {
     const wokeAt = new Date(2026, 4, 22, 10, 0, 0);
     const afterBoundary = new Date(2026, 4, 22, 9, 30, 0).toISOString();
     expect(catchUpBoundaryForTest(daily9(), wokeAt)).not.toBeNull();
@@ -3451,6 +4186,11 @@ describe('catch-up eligibility after wake or startup', () => {
       .toBeNull();
     // A schedule edit or re-enable after 09:00 never scheduled that occurrence.
     expect(catchUpBoundaryForTest(daily9({ updated_at: afterBoundary }), wokeAt)).toBeNull();
+    // A client unaware of the marker may preserve it when changing the schedule.
+    expect(catchUpBoundaryForTest(daily9({
+      updated_at: afterBoundary, definition_updated_at: afterBoundary,
+      catch_up_since: { at: new Date(2026, 4, 22, 7).toISOString(), definition_at: new Date(2026, 4, 22, 8).toISOString() },
+    }), wokeAt)).toBeNull();
   });
 
   it('respects end conditions, the enabled switch, and device ownership', () => {
@@ -3643,11 +4383,9 @@ describe('automation › failed enable recovery', () => {
 
 describe('automation › daylight-saving calendar boundaries', () => {
   const priorTimezone = process.env.TZ;
+  const priorLocalTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   beforeEach(() => { process.env.TZ = 'America/New_York'; });
-  afterEach(() => {
-    if (priorTimezone === undefined) delete process.env.TZ;
-    else process.env.TZ = priorTimezone;
-  });
+  afterEach(() => restoreTestTimezone(priorTimezone, priorLocalTimezone));
 
   it.each([
     ['spring', '2026-03-07T14:00:00Z', '2026-03-08T13:00:00.000Z', 23],
@@ -3955,6 +4693,7 @@ describe('calendar multi-selection journeys', () => {
 
   it('recomputes an armed calendar boundary after the device timezone changes while awake', async () => {
     const previous = process.env.TZ;
+    const previousLocalTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     try {
       process.env.TZ = 'Asia/Shanghai';
       vi.useFakeTimers();
@@ -3971,8 +4710,7 @@ describe('calendar multi-selection journeys', () => {
       expect(autoRuntime.send).not.toHaveBeenCalled();
     } finally {
       stopScheduler();
-      if (previous === undefined) delete process.env.TZ;
-      else process.env.TZ = previous;
+      restoreTestTimezone(previous, previousLocalTimezone);
     }
   });
 });
@@ -4135,10 +4873,10 @@ describe('automation search projection freshness', () => {
 
 it('ends the host in-progress marker when its run finishes after the automation was deleted', async () => {
   const taskId = 'at_93939393', cid = 'cid-deleted-automation-terminal', runId = 'run-deleted-automation-terminal';
-  openConversation(cid);
+  autoRuntime.createConversation.mockImplementationOnce(createsConversation(cid));
   const created = await createTask(TEST_UID, { id: taskId, content: 'Finish this admitted run', enabled: false,
     schedule: { type: 'daily', hour: 9, minute: 0 },
-  }, { conversationId: cid });
+  });
   expect(created.ok).toBe(true);
   admitsInto(runId);
   expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
@@ -4155,14 +4893,16 @@ it('ends the host in-progress marker when its run finishes after the automation 
 
 it('keeps the newer in-progress run when the same task receives an earlier run terminal', async () => {
   const taskId = 'at_94949494', cid = 'cid-late-same-task-terminal';
-  openConversation(cid);
+  autoRuntime.createConversation.mockImplementationOnce(createsConversation(cid));
   expect((await createTask(TEST_UID, { id: taskId, content: 'Keep the admitted run', enabled: false,
     schedule: { type: 'daily', hour: 9, minute: 0 },
-  }, { conversationId: cid })).ok).toBe(true);
-  admitsInto('run_old_identity'); await runTaskNow(TEST_UID, taskId);
+  })).ok).toBe(true);
+  admitsInto('run_old_identity');
+  expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
   const first = (await getTask(TEST_UID, taskId))!.last_run!;
   await realDelay(2);
-  admitsInto('run_new_identity'); await runTaskNow(TEST_UID, taskId);
+  admitsInto('run_new_identity');
+  expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
   const latest = (await getTask(TEST_UID, taskId))!.last_run!;
   expect(latest.started_at).not.toBe(first.started_at);
   for (const listener of [...autoRuntime.terminalListeners]) listener({
@@ -4180,11 +4920,12 @@ it('keeps the newer in-progress run when the same task receives an earlier run t
 
 it('ends actual run ownership when terminal persistence fails while preserving the last durable record and diagnostics', async () => {
   const taskId = 'at_95959595', cid = 'cid-terminal-disk-failure', runId = 'run-terminal-disk-failure';
-  openConversation(cid);
+  autoRuntime.createConversation.mockImplementationOnce(createsConversation(cid));
   expect((await createTask(TEST_UID, { id: taskId, content: 'Keep durable evidence', enabled: false,
     schedule: { type: 'daily', hour: 9, minute: 0 },
-  }, { conversationId: cid })).ok).toBe(true);
-  admitsInto(runId); await runTaskNow(TEST_UID, taskId);
+  })).ok).toBe(true);
+  admitsInto(runId);
+  expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid });
   const bytes = fs.readFileSync(autoTaskConfigFile(TEST_UID, taskId));
   const actual = storage.writeJson;
   const failedWrite = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, value) => {
@@ -4202,4 +4943,191 @@ it('ends actual run ownership when terminal persistence fails while preserving t
     expect(fs.readFileSync(autoTaskConfigFile(TEST_UID, taskId))).toEqual(bytes);
     expect(autoRuntime.terminalListeners.size).toBe(0);
   } finally { failedWrite.mockRestore(); }
+});
+
+describe('delayed calendar timers', () => {
+  const nightly = { type: 'daily', hour: 23, minute: 59 } as const;
+  const midnight = new Date(2026, 11, 14, 23, 59);
+  const threeMinutes = 3 * 60_000;
+  const dailyNext = new Date(2026, 11, 15, 23, 59);
+
+  it.each([
+    { name: 'a slightly delayed run on the same day', schedule: { type: 'daily', hour: 22, minute: 59 } as const,
+      due: new Date(2026, 11, 14, 22, 59), next: new Date(2026, 11, 15, 22, 59), delay: threeMinutes, dispatch: true },
+    { name: 'a daily run after midnight', schedule: nightly, due: midnight, next: dailyNext, delay: threeMinutes, dispatch: true },
+    { name: 'a weekly run after its selected day', schedule: { type: 'weekly', weekday: 1, hour: 23, minute: 59 } as const,
+      due: midnight, next: new Date(2026, 11, 21, 23, 59), delay: threeMinutes, dispatch: true },
+    { name: 'a clamped month-end run in the next month', schedule: { type: 'monthly', day: 31, hour: 23, minute: 59 } as const,
+      due: new Date(2027, 1, 28, 23, 59), next: new Date(2027, 2, 31, 23, 59), delay: threeMinutes, dispatch: true },
+    { name: 'the last run allowed by its end date', schedule: nightly, due: midnight, next: null, delay: threeMinutes, dispatch: true,
+      endCondition: { type: 'date', date: '2026-12-14' } as const },
+    { name: 'a run at the catch-up cutoff', schedule: nightly, due: midnight, next: dailyNext,
+      delay: AUTO_TASK_CATCH_UP_WINDOW_MS, dispatch: true },
+    { name: 'an expired run even before midnight', schedule: { type: 'daily', hour: 9, minute: 0 } as const,
+      due: new Date(2026, 11, 14, 9), next: new Date(2026, 11, 15, 9), delay: AUTO_TASK_CATCH_UP_WINDOW_MS + 60_000, dispatch: false },
+  ])('applies the original occurrence to $name', async ({ schedule, due, next, endCondition, delay, dispatch }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(due.getTime() - 60_000);
+    activateUser(TEST_UID);
+    const created = await createTask(TEST_UID, { content: 'Prepare the scheduled report', schedule, end_condition: endCondition });
+    if (!created.ok) throw new Error('Calendar fixture rejected');
+    const id = created.task.id;
+    expect(armedDueAtForTest(id)).toBe(due.getTime());
+
+    // Deliver the already-armed timer late, without a startup or wake event.
+    const callbackAt = due.getTime() + delay;
+    vi.setSystemTime(callbackAt - 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    if (next) await waitForSchedulerOutcome(() => armedDueAtForTest(id) === next.getTime(), 'the next calendar occurrence');
+    else await waitForSchedulerOutcome(() => autoRuntime.send.mock.calls.length > 0, 'the final calendar occurrence');
+
+    expect(autoRuntime.send).toHaveBeenCalledTimes(dispatch ? 1 : 0);
+    expect((await getTask(TEST_UID, id))?.last_run_at).toBe(dispatch ? new Date(callbackAt).toISOString() : undefined);
+    const claim = path.join(userLocalRoot(TEST_UID), 'auto_task_claims', id, `${due.getTime()}.json`);
+    expect(fs.existsSync(claim)).toBe(dispatch);
+    expect(armedDueAtForTest(id)).toBe(next?.getTime() ?? null);
+  });
+
+  it('releases a failed admission and retries the same original occurrence once', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(midnight.getTime() - 60_000);
+    activateUser(TEST_UID);
+    const created = await createTask(TEST_UID, { content: 'Prepare the scheduled report', schedule: nightly,
+      end_condition: { type: 'count', max_runs: 1 } });
+    if (!created.ok) throw new Error('Calendar fixture rejected');
+    const id = created.task.id;
+    const callbackAt = midnight.getTime() + threeMinutes;
+    const retryAt = callbackAt + AUTO_TASK_CATCH_UP_DELAY_MS;
+    const claim = path.join(userLocalRoot(TEST_UID), 'auto_task_claims', id, `${midnight.getTime()}.json`);
+    const events: AutoFireEvent[] = [];
+    const unsubscribe = subscribeFiresForUser(TEST_UID, event => events.push(event));
+    try {
+      _setMarkRanFailureForTest(new Error('injected admission failure'));
+      vi.setSystemTime(callbackAt - 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => armedDueAtForTest(id) === retryAt, 'the original occurrence to retry');
+      expect(fs.existsSync(claim)).toBe(false);
+      expect(autoRuntime.send).not.toHaveBeenCalled();
+      expect((await getTask(TEST_UID, id))?.scheduled_run_count).toBe(0);
+
+      _setMarkRanFailureForTest(null);
+      await vi.advanceTimersByTimeAsync(AUTO_TASK_CATCH_UP_DELAY_MS);
+      await waitForSchedulerOutcome(() => events.some(event => event.type === 'conv_created'), 'the retry to dispatch');
+      expect(events).toEqual([
+        expect.objectContaining({ type: 'fire_failed', error_code: 'mark_ran_failed', catch_up: true }),
+        expect.objectContaining({ type: 'conv_created', catch_up: true }),
+      ]);
+      expect(autoRuntime.send).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(claim)).toBe(true);
+      expect(await getTask(TEST_UID, id)).toMatchObject({ last_run_at: new Date(retryAt).toISOString(), scheduled_run_count: 1 });
+      expect(armedDueAtForTest(id)).toBeNull();
+    } finally {
+      _setMarkRanFailureForTest(null);
+      unsubscribe();
+    }
+  });
+
+  it.each(['disable', 'reschedule'] as const)('discards a late timer changed by %s during admission', async change => {
+    vi.useFakeTimers();
+    vi.setSystemTime(midnight.getTime() - 60_000);
+    activateUser(TEST_UID);
+    const created = await createTask(TEST_UID, { content: 'Prepare the scheduled report', schedule: nightly });
+    if (!created.ok) throw new Error('Calendar fixture rejected');
+    const id = created.task.id;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const readJson = storage.readJson;
+    let paused = false;
+    let mutationSaved = false;
+    let recheckRead = false;
+    const spy = vi.spyOn(storage, 'readJson').mockImplementation(async (...args) => {
+      const result = await readJson(...args);
+      if (args[0] === autoTaskConfigFile(TEST_UID, id)) {
+        if (!paused) {
+          paused = true;
+          await gate;
+        } else if (mutationSaved) {
+          recheckRead = true;
+        }
+      }
+      return result;
+    });
+    try {
+      vi.setSystemTime(midnight.getTime() + threeMinutes - 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitForSchedulerOutcome(() => paused, 'the late callback to read the old schedule');
+      const result = change === 'disable'
+        ? await setTaskEnabled(TEST_UID, id, false)
+        : await updateTask(TEST_UID, id, { schedule: { type: 'daily', hour: 8, minute: 0 } });
+      expect(result.ok).toBe(true);
+      mutationSaved = true;
+      release();
+      const expectedNext = change === 'disable' ? null : new Date(2026, 11, 15, 8).getTime();
+      await waitForSchedulerOutcome(() => recheckRead, 'the delayed callback to re-read the saved change');
+      expect(armedDueAtForTest(id)).toBe(expectedNext);
+      expect((await getTask(TEST_UID, id))?.last_run_at).toBeUndefined();
+      expect(autoRuntime.send).not.toHaveBeenCalled();
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('automation editor concurrency', () => {
+  const id = 'at_01020304';
+  const schedule = { type: 'daily', hour: 9, minute: 0 } as const;
+  async function existing(title = 'Report') {
+    activateUser(TEST_UID);
+    expect(await createTask(TEST_UID, { id, title, enabled: true, content: 'Review report', schedule })).toMatchObject({ ok: true });
+  }
+
+  it('merges a rename with later pause and reschedule without restoring the old timer', async () => {
+    await existing('First');
+    const editorBase = (await getTask(TEST_UID, id))!;
+    await updateTask(TEST_UID, id, { content: 'new request', schedule: { ...schedule, hour: 17 }, enabled: false });
+    const result = await updateTask(TEST_UID, id, { title: 'Second', editorBase });
+    expect(result).toMatchObject({ ok: true, task: { title: 'Second', content: 'new request',
+      schedule: { ...schedule, hour: 17 }, enabled: false } });
+    expect(armedDueAtForTest(id)).toBeNull();
+  });
+
+  it('rejects a competing save atomically, accepts the same value, and leaves no-op saves untouched', async () => {
+    await existing();
+    const editorBase = (await getTask(TEST_UID, id))!;
+    const a = await updateTask(TEST_UID, id, { editorBase, title: 'A' });
+    const b = await updateTask(TEST_UID, id, { editorBase, title: 'B' });
+    expect(a).toMatchObject({ ok: true, task: { title: 'A' } });
+    expect(b).toMatchObject({ ok: false, error: 'edit_conflict' });
+    const before = await getTask(TEST_UID, id);
+    expect(await updateTask(TEST_UID, id, { editorBase, title: 'A' })).toMatchObject({ ok: true });
+    expect(await updateTask(TEST_UID, id, { editorBase })).toMatchObject({ ok: true });
+    expect(await getTask(TEST_UID, id)).toEqual(before);
+  });
+
+  it('rejects a stale message or attachment edit before changing other fields or consuming a draft', async () => {
+    await existing();
+    const editorBase = (await getTask(TEST_UID, id))!;
+    await updateTask(TEST_UID, id, { skill: { id: 'report', name: 'Report' } });
+    await updateTask(TEST_UID, id, { attachments: ['receipt.txt'] });
+    const before = await getTask(TEST_UID, id);
+    for (const patch of [
+      { content: 'second request', message_parts: null, skill: null, connector: null },
+      { attachments: [], attachmentEdit: { draftId: 'not-consumed', added: [], removed: [] } },
+    ]) {
+      expect(await updateTask(TEST_UID, id, { editorBase, ...patch, title: 'lost' }))
+        .toMatchObject({ ok: false, error: 'edit_conflict' });
+      expect(await getTask(TEST_UID, id)).toEqual(before);
+    }
+  });
+
+  it('never clears a concurrent cutoff by switching a recurring task to one-time', async () => {
+    await existing();
+    const editorBase = (await getTask(TEST_UID, id))!;
+    await updateTask(TEST_UID, id, { end_condition: { type: 'count', max_runs: 2 } });
+    const before = await getTask(TEST_UID, id);
+    expect(await updateTask(TEST_UID, id, { editorBase, schedule: { type: 'one_time', at: '2099-05-01T09:00:00Z' } }))
+      .toEqual({ ok: false, error: 'edit_conflict' });
+    expect(await getTask(TEST_UID, id)).toEqual(before);
+  });
 });

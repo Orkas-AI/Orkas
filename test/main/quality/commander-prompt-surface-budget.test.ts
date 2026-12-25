@@ -35,7 +35,15 @@ const HISTORICAL_COMBINED_STATIC_CHARS = 23_720;
 // Review alarm, not a semantic limit: raise deliberately when a proven
 // resident decision is added. The ceiling must not force system-level routing
 // or recovery rules into a Skill, tool schema, or lower-priority runtime data.
-const ROUTING_SECTION_CEILING = 6_500;
+// Raised from 6,500 on 2026-12-15 for the confirmed routing-note clause: a
+// named Agent gets its part and missing context, never a rewording of the
+// user's requirements (a 2026-12-14 brief turned "same format as before" into
+// a format the user never asked for).
+// Raised to 6,750 on 2026-12-17 for the confirmed async-dispatch clause
+// (+180): while an async task runs Commander reports only its own part, and a
+// later result adds only what it changes (one request had ended with two
+// Commander replies that recommended different next steps).
+const ROUTING_SECTION_CEILING = 6_750;
 
 function readSurfaces(): { whole: string; routing: string } {
   const template = fs.readFileSync(COMMANDER_PROMPT, 'utf8');
@@ -66,9 +74,9 @@ describe('Commander resident prompt surface', () => {
       combined_delta: combined.length - HISTORICAL_COMBINED_STATIC_CHARS,
     });
     const decision = routing.slice(routing.indexOf('Otherwise Commander owns the outcome'), routing.indexOf('### Delegate'));
-    expect(decision).toMatch(/Commander-owned action requests[\s\S]*available execution capabilities[\s\S]*complete the supported work/i);
+    expect(decision).toMatch(/Commander-owned action requests, use tools to finish authorized work/i);
     expect(decision).toMatch(/preserving required confirmation and protected input/i);
-    expect(decision).toMatch(/Provide instructions when requested or when no available execution workflow can advance the remaining work/i);
+    expect(decision).toMatch(/Give instructions on request or if no workflow can advance the work/i);
     expect(decision).toMatch(/remaining step needs the user in a supported app view[\s\S]*pair concise instructions with its entry card/i);
     expect(decision).not.toContain('instructions or a manual entry');
     const guide = fs.readFileSync(path.join(PROMPTS_DIR, '../../../resources/builtin/system/skills/orkas-guide/SKILL.md'), 'utf8');
@@ -80,10 +88,10 @@ describe('Commander resident prompt surface', () => {
   it('distinguishes callable connections from support without imposing setup discovery on ordinary use', () => {
     const { whole } = readSurfaces();
     const connectorRule = whole.split('### Connectors (third-party services)')[1].split('### Attachments and files')[0];
-    expect(connectorRule).toContain('currently callable connections, not every supported service');
-    expect(connectorRule).toContain('meta-tool schemas own discovery and invocation');
-    expect(connectorRule).toContain('Do not fake unavailable connector actions');
-    expect(connectorRule).toContain('explicitly requested custom configuration');
+    expect(connectorRule).toContain('callable connections, not all supported services');
+    expect(connectorRule).not.toMatch(/list_connector_tools|call_connector_tool/);
+    expect(connectorRule).toContain('Never fake missing actions via web or shell');
+    expect(connectorRule).toContain('Install custom MCP only for explicitly requested configurations');
     expect(connectorRule).not.toMatch(/connector_setup|inspect|search|guide|browser/i);
   });
 
@@ -104,7 +112,7 @@ describe('Commander resident prompt surface', () => {
     // ownership, execution, and recovery. Scoping these assertions to this
     // section catches clauses being moved to a lazy or lower-priority surface.
     expect(routing).toMatch(/resolve the current intent[\s\S]{0,100}before choosing an owner/i);
-    expect(routing).toMatch(/Complete a \*\*light outcome\*\* directly: one low-stakes deliverable/i);
+    expect(routing).toMatch(/light outcome\*\* with Commander: one low-stakes deliverable/i);
     expect(routing).toMatch(/Prefer a high-confidence enabled Agent match/i);
     expect(routing).toMatch(/Do not read a regular Skill for Agent-owned work/i);
     expect(routing).toMatch(/single Agent-owned direct delivery/i);
@@ -126,7 +134,7 @@ describe('Commander resident prompt surface', () => {
       '### Choose the owner',
       'Resolve the current intent',
       'Honor an explicit agent / skill / connector pick',
-      'Complete a **light outcome** directly',
+      '**light outcome**',
       'Prefer a high-confidence enabled Agent match',
       'Otherwise Commander owns the outcome',
       '### Delegate',

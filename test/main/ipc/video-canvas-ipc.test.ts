@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -60,6 +61,8 @@ async function videoStudioSpokeIn(cid: string): Promise<void> {
 
 /** The video went out once, so an Update has something to compare with. */
 function wentOut(production: string): void {
+  fs.mkdirSync(path.join(production, 'versions'), { recursive: true });
+  fs.writeFileSync(path.join(production, 'versions', 'v1.mp4'), 'bytes');
   fs.writeFileSync(path.join(production, 'versions.json'), JSON.stringify({ versions: [{ id: 'v1', video_id: 'main', path: 'versions/v1.mp4', sha256: 'x' }] }));
 }
 
@@ -93,6 +96,32 @@ afterEach(async () => {
 });
 
 describe('videoCanvas.read', () => {
+  it('renders local inputs while keeping a pending board reviewable and rejecting stale submissions', async () => {
+    const cid = await conversation();
+    const { getConversationWorkspacePath } = await import('../../../src/main/features/group_chat/conv_workspace');
+    await videoStudioSpokeIn(cid);
+    const workspace = await getConversationWorkspacePath(TEST_UID, cid);
+    seedProduction(workspace);
+    const dir = path.join(workspace, 'ad/videos/main/direction/000001');
+    fs.mkdirSync(dir, { recursive: true });
+    const data = { number: 1, title: 'Demo', next: 'review', output: 'video', fps: 10, aspect: '16:9',
+      look: 'gold', looks: [{ id: 'gold', light: 'warm', palette: ['#012345','#abcdef'] }],
+      subjects: [], shots: [{ id: 'one', action: 'start', frames: 10, subjects: [] }] };
+    const revision = createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    fs.writeFileSync(path.join(dir,'board.json'), JSON.stringify({ ...data, revision }));
+    const args = { cid, dir: 'ad', video: 'main', revision };
+    expect((await invoke('videoCanvas.read', { cid })).productions[0].videos[0].board.next).toBe('review');
+    expect(await invoke('videoCanvas.board', args)).toMatchObject({ ok: true, details: { revision } });
+    expect(await invoke('videoCanvas.stageBoard', { ...args, revision: 'f'.repeat(64), patch: '{}' })).toMatchObject({ ok: false });
+    expect(await invoke('videoCanvas.packageBoard', { ...args, version: 'v2' })).toMatchObject({ ok: false, code: 'changed' });
+    expect(await invoke('videoCanvas.packageBoard', { ...args, version: '../v2' })).toMatchObject({ ok: false, code: 'invalid' });
+    expect(await invoke('videoCanvas.packageBoard', { ...args, video: '../main', version: 'v2' })).toMatchObject({ ok: false });
+    expect(fs.readdirSync(path.dirname(dir))).toEqual(['000001']);
+    expect(await invoke('videoCanvas.render', args)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(renders.signals).toHaveLength(1));
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8')).next).toBe('review');
+  });
+
   it('shows nothing in a conversation VideoStudio never joined, and takes no folder name', async () => {
     const cid = await conversation();
 
@@ -311,6 +340,21 @@ describe('a change to a video', () => {
     expect(renders.signals).toHaveLength(0);
   });
 
+  // Decided 2026-12-22: the canvas says what is left to do, so a read says whether the last version
+  // still shows the timeline.
+  it('says whether the last version shows the video as it is now', async () => {
+    const { cid } = await seeded();
+    const shown = async () => (await invoke('videoCanvas.read', { cid })).productions[0].videos[0].current;
+
+    expect(await shown()).toBe(true);
+    await setWords(cid, 'Light your desk');
+    expect(await shown()).toBe(false);
+    await setWords(cid, 'A bright idea');
+    expect(await shown()).toBe(true);
+    const never = await seeded(false);
+    expect((await invoke('videoCanvas.read', { cid: never.cid })).productions[0].videos[0]).not.toHaveProperty('current');
+  });
+
   it('updates after delivering the old cut and skips a second update after the new version ships', async () => {
     const { cid, video } = await seeded(false);
     const production = path.resolve(video, '../..');
@@ -385,5 +429,21 @@ describe('a change to a video', () => {
     expect(read.jobs).toEqual([]);
     expect(await update(cid)).toEqual({ ok: true });
     await vi.waitFor(() => expect(renders.signals).toHaveLength(2));
+  });
+
+  it('stops an update when asked, with nothing changed, and only for a valid conversation', async () => {
+    const { cid } = await seeded();
+    expect(await setWords(cid, 'Light your desk')).toMatchObject({ ok: true });
+    expect(await update(cid)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(renders.signals).toHaveLength(1));
+
+    expect(await invoke('videoCanvas.stopRender', { cid: '../nope', dir: 'ad', video: 'main' })).toMatchObject({ ok: false });
+    expect(renders.signals[0].aborted).toBe(false);
+    expect(await invoke('videoCanvas.stopRender', { cid, dir: 'ad', video: 'main' })).toEqual({ ok: true });
+
+    expect(renders.signals[0].aborted).toBe(true);
+    const read = await invoke('videoCanvas.read', { cid });
+    expect(read.jobs).toEqual([]);
+    expect(read.productions[0].videos[0]).toMatchObject({ current: false, scenes: [{ texts: [{ value: 'Light your desk' }] }] });
   });
 });

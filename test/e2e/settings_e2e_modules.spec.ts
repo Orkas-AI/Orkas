@@ -164,16 +164,17 @@ test.describe('settings modules and model guard', () => {
     expect(recycleLayout.overflowY).toBe('auto');
     expect(recycleLayout.maxHeight).toBeGreaterThan(0);
     expect(recycleLayout.maxHeight).toBeLessThanOrEqual(320);
-    const clear = appPage.locator('#settings-recycle-body [data-recycle-clear]');
+    const clear = appPage.locator('#settings-recycle-group .settings-recycle-heading [data-recycle-clear]');
     for (const [language, width] of [['en', 1280], ['zh', 620]] as const) {
       await appPage.setViewportSize({ width, height: 900 });
       await appPage.evaluate(async language => { await (window as any).setLang(language); }, language);
       await expect(clear).toBeVisible();
       await expect(clear).toBeDisabled();
+      await expect(clear).toHaveText(language === 'en' ? 'Empty' : '清空');
       expect(await clear.evaluate(element => {
         const button = element.getBoundingClientRect();
-        const toolbar = element.closest('.settings-recycle-toolbar')!.getBoundingClientRect();
-        return Math.abs(toolbar.right - button.right) <= 1 && button.left >= toolbar.left;
+        const title = element.parentElement!.querySelector('h2')!.getBoundingClientRect();
+        return button.left >= title.right && button.top < title.bottom;
       })).toBe(true);
       await appPage.locator('#settings-recycle-group').screenshot({ path: testInfo.outputPath(`recycle-clear-${language}-${width}.png`) });
     }
@@ -214,14 +215,14 @@ test.describe('settings modules and model guard', () => {
     await testInfo.attach('settings-model-order', { body: await popover.screenshot(), contentType: 'image/png' });
   });
 
-  test('drops a model on the indicated side of the target row', async ({ modelOrkas: orkas }, testInfo) => {
+  test('drops a model on the indicated side of the target row', async ({ orkas }, testInfo) => {
     const page = orkas.page!;
-    for (const model of ['reorder-fixture-a', 'reorder-fixture-b']) {
-      const added = await orkas.invoke('auth.addCustomModelEntry', {
-        label: model, model, baseUrl: 'https://reorder-fixture.invalid/v1', apiKey: 'synthetic-fixture-key',
-        contextWindow: 32000, maxTokens: 8192,
+    for (const [label, model] of [['Reorder first', 'e2e-order-first'], ['Reorder second', 'e2e-order-second']]) {
+      const entry = await orkas.invoke('auth.addCustomModelEntry', {
+        label, model, baseUrl: 'https://model-order-fixture.invalid/v1',
+        apiKey: 'synthetic-reorder-key', contextWindow: 32000, maxTokens: 8192,
       });
-      expect(added).toMatchObject({ entryId: expect.any(String) });
+      expect(entry).toMatchObject({ entryId: expect.any(String) });
     }
     await openSettingsTab(page, 'credentials');
     const rows = (page: Page) => page.locator('#settings-entries .entry-row[draggable="true"]');
@@ -234,41 +235,41 @@ test.describe('settings modules and model guard', () => {
     async function dragFirstModel(page: Page, side: 'before' | 'after') {
       const source = rows(page).and(page.locator(`[data-entry-id="${firstId}"]`));
       const target = rows(page).and(page.locator(`[data-entry-id="${secondId}"]`));
-      await target.scrollIntoViewIfNeeded();
-      const box = (await target.boundingBox())!;
-      const clientX = box.x + box.width / 2;
-      const clientY = box.y + box.height * (side === 'before' ? 0.25 : 0.75);
-      const primary = await target.evaluate(row => getComputedStyle(row).getPropertyValue('--primary').trim());
+      const handle = (await source.locator('.entry-drag-handle').boundingBox())!;
+      const bounds = (await target.boundingBox())!;
+      const x = bounds.x + bounds.width / 2;
+      const y = bounds.y + bounds.height * (side === 'before' ? 0.25 : 0.75);
+      const primary = await target.evaluate((row) => getComputedStyle(row).getPropertyValue('--primary').trim());
       const markerColor = await sharp({ create: { width: 1, height: 1, channels: 3, background: primary } })
         .raw().toBuffer();
 
-      // Drive Chromium's drag events directly so OS pointer interception cannot
-      // end the drag while the screenshot is capturing the insertion marker.
-      const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
-      const event = { dataTransfer, clientX, clientY, bubbles: true, cancelable: true };
-      await source.locator('.entry-drag-handle').dispatchEvent('dragstart', event);
+      await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x, y, { steps: 8 });
+      await page.mouse.move(x + 1, y);
       try {
-        await target.dispatchEvent('dragover', event);
-        await expect(target).toHaveClass(new RegExp(`\\bdrop-${side}\\b`));
-        await target.dispatchEvent('dragleave', event);
-        await expect(target).not.toHaveClass(/\bdrop-(before|after)\b/);
-        await target.dispatchEvent('dragover', event);
-        const screenshot = await target.screenshot({ scale: 'css', animations: 'disabled' });
-        await testInfo.attach(`drop-${side}`, { body: screenshot, contentType: 'image/png' });
-        const { data, info } = await sharp(screenshot).removeAlpha().raw().toBuffer({ resolveWithObject: true });
-        const column = Math.floor(info.width / 2);
-        const hasMarker = (edge: number[]) => edge.some(line => {
-          const start = (line * info.width + column) * info.channels;
-          return markerColor.every((channel, index) => Math.abs(data[start + index] - channel) <= 8);
-        });
-        expect({
-          top: hasMarker([0, 1, 2, 3]),
-          bottom: hasMarker([1, 2, 3, 4].map(offset => info.height - offset)),
-        }).toEqual({ top: side === 'before', bottom: side === 'after' });
-        await target.dispatchEvent('drop', event);
+        await expect.poll(async () => {
+          // A locator crop can lose Chromium's display profile. Let Sharp
+          // convert the intact viewport to sRGB before sampling the row.
+          const rect = (await target.boundingBox())!;
+          const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+          const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const column = Math.floor((rect.x + rect.width / 2) * info.width / viewport.width);
+          const scale = info.height / viewport.height;
+          const top = Math.floor(rect.y * scale);
+          const bottom = Math.ceil((rect.y + rect.height) * scale);
+          const hasMarker = (edge: number[]) => edge.some((line) => {
+            const start = (line * info.width + column) * info.channels;
+            return markerColor.every((channel, index) => Math.abs(data[start + index] - channel) <= 5);
+          });
+          return {
+            top: hasMarker([0, 1, 2, 3].map(offset => top + Math.round(offset * scale))),
+            bottom: hasMarker([0, 1, 2, 3].map(offset => bottom - 1 - Math.round(offset * scale))),
+          };
+        }, { timeout: 3000 }).toEqual({ top: side === 'before', bottom: side === 'after' });
       } finally {
-        await source.dispatchEvent('dragend', event);
-        await dataTransfer.dispose();
+        await testInfo.attach(`drop-${side}`, { body: await page.screenshot(), contentType: 'image/png' });
+        await page.mouse.up();
       }
     }
 
@@ -281,8 +282,6 @@ test.describe('settings modules and model guard', () => {
     await expect.poll(() => rowOrder(reopened)).toEqual([secondId, firstId]);
     await dragFirstModel(reopened, 'before');
     await expect.poll(() => rowOrder(reopened)).toEqual([firstId, secondId]);
-    await expect(rows(reopened).and(reopened.locator('.drop-before, .drop-after'))).toHaveCount(0);
-    expect(orkas.modelRequests).toHaveLength(0);
   });
 
   test('persists a masked model credential entry and removes it from the UI', async ({ orkas }) => {

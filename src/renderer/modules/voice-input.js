@@ -137,6 +137,8 @@
       try {
         const u = new URL(this._url);
         u.searchParams.set('encoding', this._useGzip ? 'gzip' : 'raw');
+        // Resolve the current UI language per recording, including after an in-app switch.
+        if (typeof getLang === 'function') u.searchParams.set('ui_lang', getLang());
         return u.toString();
       } catch {
         return this._url + (this._url.includes('?') ? '&' : '?') + 'encoding=' + (this._useGzip ? 'gzip' : 'raw');

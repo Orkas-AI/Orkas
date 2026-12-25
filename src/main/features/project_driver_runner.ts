@@ -28,6 +28,7 @@ import { isPathAllowed } from '../util/path-sandbox';
 import { getActiveUserId, hasActiveUser } from './users';
 import * as chats from './chats';
 import * as groupChat from './group_chat';
+import { readState } from './group_chat/state';
 import { busIsQuiescent } from './group_chat';
 import * as projects from './projects';
 import * as agents from './agents';
@@ -51,21 +52,23 @@ const _dispatchingTasks = new Set<string>();
 // through enqueue so a second start cannot change the first one's recipient.
 const _preparingTodoConversations = new Set<string>();
 
-async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid: string, reused = false,
-  automatic = false): Promise<boolean | 'commander_fallback'> {
+type TaskOwner = { agentId: string | null; fallback: boolean };
+
+async function _resolveTaskOwner(uid: string, pid: string, task: ProjectTask, reused = false,
+  automatic = false): Promise<TaskOwner | false> {
   const ownerName = String(task.owner_agent || '').trim();
   try {
     if (!task.owner_agent_id && !ownerName) {
       // A new conversation defaults to Commander. An existing conversation
       // may still target the Agent that executed the to-do before it was edited.
-      if (!reused) return true;
+      if (!reused) return { agentId: null, fallback: false };
       if (getActiveUserId() !== uid) return false;
-      return (await groupChat.setFloor(uid, cid, 'commander')).ok;
+      return { agentId: 'commander', fallback: false };
     }
     if (getActiveUserId() !== uid) return false;
     if (isCommanderTaskOwner(task)) {
       if (getActiveUserId() !== uid) return false;
-      return (await groupChat.setFloor(uid, cid, 'commander')).ok;
+      return { agentId: 'commander', fallback: false };
     }
     const available = pid ? new Set(await projects.availableProjectAgentIds(uid, pid)) : null;
     const summaries = await agents.listAgentSummaries();
@@ -79,10 +82,10 @@ async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid
     const agent = candidates.length === 1 ? candidates[0] : undefined;
     if (getActiveUserId() !== uid) return false;
     if (automatic && candidates.length === 0 && scoped.length === 1 && scoped[0].enabled === false) {
-      return (await groupChat.setFloor(uid, cid, 'commander')).ok ? 'commander_fallback' : false;
+      return { agentId: 'commander', fallback: true };
     }
     if (!agent) return false;
-    return (await groupChat.setFloor(uid, cid, agent.agent_id)).ok;
+    return { agentId: agent.agent_id, fallback: false };
   } catch {
     // Selection precedes the status write. A lookup failure must not roll back
     // a status transition made by another caller while this lookup was pending.
@@ -91,9 +94,25 @@ async function _selectTaskOwner(uid: string, pid: string, task: ProjectTask, cid
   }
 }
 
+async function _applyTaskOwner(uid: string, cid: string, owner: TaskOwner): Promise<boolean | 'commander_fallback'> {
+  if (!owner.agentId) return true;
+  try {
+    if (getActiveUserId() !== uid || !(await groupChat.setFloor(uid, cid, owner.agentId)).ok) return false;
+    return owner.fallback ? 'commander_fallback' : true;
+  } catch {
+    log.warn('task owner selection failed');
+    return false;
+  }
+}
+
+function _dependenciesReady(uid: string, pid: string, task: ProjectTask): Promise<boolean> {
+  return projectTasks.createTaskDependencyCheck(uid, pid, [])(task);
+}
+
 async function _prepareRunStatus(
   uid: string, pid: string, task: ProjectTask, expectedRun: TaskRunExpectation,
-): Promise<boolean> {
+): Promise<'prepared' | 'dependencies_open' | 'status_update_failed'> {
+  if (task.depends_on?.length && !await _dependenciesReady(uid, pid, task)) return 'dependencies_open';
   // Claim the prepared start only if the selected owner and inputs are current.
   const updated = await projectTasks.updateTask(uid, pid, task.id,
     // Review work remains at its current stage until the executor starts work
@@ -103,7 +122,13 @@ async function _prepareRunStatus(
       expectedOwner: { owner_agent_id: task.owner_agent_id, owner_agent: task.owner_agent },
       expectedRun,
     });
-  return updated.ok;
+  if (!updated.ok) return 'status_update_failed';
+  // A prerequisite may reopen while the status write holds or waits for its lock.
+  if (task.depends_on?.length && !await _dependenciesReady(uid, pid, task)) {
+    await _restoreUnsentStatus(uid, pid, task.id, task.status);
+    return 'dependencies_open';
+  }
+  return 'prepared';
 }
 
 async function _restoreUnsentStatus(
@@ -129,14 +154,9 @@ async function _associateTaskConversation(uid: string, pid: string, tid: string,
       const { associateBacklogTask } = await import('./group_chat/task_board');
       await associateBacklogTask(uid, cid, pid, tid, { sourceMessageId: messageId });
     }
-    const linked = await projectTasks.updateTask(uid, pid, tid, { origin_cid: cid });
-    if (!linked.ok) {
-      log.error('task conversation association rejected', { uid: maskId(uid), pid: maskId(pid), tid: maskId(tid) });
-    }
   } catch (err) {
     // The run was already enqueued successfully, so never report a false start
-    // failure or delete its live conversation. The task-change path can still
-    // associate this same cid when it writes the next status.
+    // failure or delete its live conversation.
     log.error('task conversation association failed', { uid: maskId(uid), pid: maskId(pid), tid: maskId(tid), error: logErrorSummary(err) });
   }
   await projectTasks.recordTaskExecution(uid, pid, tid, cid);
@@ -262,7 +282,7 @@ async function _copyTaskAttachments(uid: string, pid: string, task: ProjectTask,
   return { copied, unavailable };
 }
 
-type AdvanceResult = { ok: boolean; cid?: string; conversation?: unknown; error?: 'attachments_unavailable' };
+type AdvanceResult = { ok: boolean; cid?: string; conversation?: unknown; error?: 'attachments_unavailable' | 'dependencies_open' };
 
 /** Fire one advance: a fresh project conversation seeded to advance a single
  *  backlog task. Mirrors auto_tasks `_fireTask` (createConversation → send;
@@ -271,6 +291,14 @@ type AdvanceResult = { ok: boolean; cid?: string; conversation?: unknown; error?
 export async function advance(uid: string, pid: string, task: ProjectTask): Promise<AdvanceResult> {
   if (!driver.runsOnCurrentDevice(await driver.readConfig(uid, pid))) return { ok: false };
   if (!await _hasLocalTaskAttachments(uid, pid, task)) return { ok: false, error: 'attachments_unavailable' };
+  const expectedRun = await _captureRunExpectation(uid, pid, task).catch(err => {
+    log.warn('automatic to-do attachment state unavailable', { error: logErrorSummary(err) });
+    return null;
+  });
+  if (!expectedRun) return { ok: false, error: 'attachments_unavailable' };
+  // Resolve the owner before leaving a new conversation behind.
+  const owner = await _resolveTaskOwner(uid, pid, task, false, true);
+  if (!owner) return { ok: false };
   const dispatchKey = `${uid}\u0000${pid}\u0000${task.id}`;
   const ownsDispatch = !_dispatchingTasks.has(dispatchKey);
   if (ownsDispatch) _dispatchingTasks.add(dispatchKey);
@@ -299,8 +327,7 @@ export async function advance(uid: string, pid: string, task: ProjectTask): Prom
   }
   let prepared = false;
   try {
-    const expectedRun = await _captureRunExpectation(uid, pid, task);
-    const selection = await _selectTaskOwner(uid, pid, task, cid, false, true);
+    const selection = await _applyTaskOwner(uid, cid, owner);
     if (!selection) {
       await rollback();
       return { ok: false };
@@ -310,12 +337,14 @@ export async function advance(uid: string, pid: string, task: ProjectTask): Prom
         chatAttachmentDirForConversation(uid, cid, pid || null), userCloudRoot(uid), task.attachments)
       : [];
     await _bindTaskBrowserWindow(uid, cid, task.id, 'advance');
-    prepared = await _prepareRunStatus(uid, pid, task, expectedRun);
-    if (!prepared) {
-      log.warn(`advance status update rejected uid=${maskId(uid)} pid=${maskId(pid)} task=${maskId(task.id)}`);
+    const start = await _prepareRunStatus(uid, pid, task, expectedRun);
+    if (start !== 'prepared') {
       await rollback();
+      if (start === 'dependencies_open') return { ok: false, error: start };
+      log.warn(`advance status update rejected uid=${maskId(uid)} pid=${maskId(pid)} task=${maskId(task.id)}`);
       return { ok: false };
     }
+    prepared = true;
     // Preparation and the status write yield. A synced disable or device
     // change during those awaits must stop this unsent automatic run.
     if (!driver.runsOnCurrentDevice(await driver.readConfig(uid, pid))) {
@@ -406,8 +435,7 @@ export async function runTaskNow(
   }
   // Requester decision 2026-11-30: like auto-advance, Process now waits until
   // the to-dos this one depends on are done.
-  if (task.depends_on?.length
-      && !await projectTasks.createTaskDependencyCheck(uid, pid, await projectTasks.listTasks(uid, pid))(task)) {
+  if (task.depends_on?.length && !await _dependenciesReady(uid, pid, task)) {
     return { ok: false, error: 'dependencies_open' };
   }
 
@@ -476,7 +504,23 @@ export async function runTaskNow(
   let prepared = false;
   try {
     const expectedRun = await _captureRunExpectation(uid, pid, task);
-    if (!(await _selectTaskOwner(uid, pid, task, cid, reused))) {
+    const floor = reused ? await readState(uid, cid, pid || null) : null;
+    const owner = await _resolveTaskOwner(uid, pid, task, reused);
+    let todoReplyTarget: groupChat.SendInput['todoReplyTarget'];
+    let selection: boolean | 'commander_fallback' = false;
+    if (owner && floor && owner.agentId) {
+      if ((await groupChat.validateFloor(uid, cid, owner.agentId)).ok) {
+        selection = true;
+        todoReplyTarget = {
+          id: owner.agentId,
+          revision: floor.active_recipient_revision || 0,
+          choiceRevision: floor.active_recipient_choice_revision || 0,
+        };
+      }
+    } else if (owner) {
+      selection = await _applyTaskOwner(uid, cid, owner);
+    }
+    if (!selection) {
       await rollback();
       return { ok: false, error: 'owner_not_bound' };
     }
@@ -487,12 +531,15 @@ export async function runTaskNow(
       ? `\n\nTo-do attachments unavailable at the start of this run (filenames): ${JSON.stringify(unavailable).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}`
       : '';
     await _bindTaskBrowserWindow(uid, cid, tid, 'runTaskNow');
-    prepared = await _prepareRunStatus(uid, pid, task, expectedRun);
-    if (!prepared) {
-      log.warn(`runTaskNow status update rejected uid=${maskId(uid)} pid=${maskId(pid)} tid=${maskId(tid)}`);
+    const start = await _prepareRunStatus(uid, pid, task, expectedRun);
+    if (start !== 'prepared') {
+      if (start === 'status_update_failed') {
+        log.warn(`runTaskNow status update rejected uid=${maskId(uid)} pid=${maskId(pid)} tid=${maskId(tid)}`);
+      }
       await rollback();
-      return { ok: false, error: 'status_update_failed' };
+      return { ok: false, error: start };
     }
+    prepared = true;
     // The selected owner holds the conversation floor. Keep the complete task
     // visible while carrying its execution/status contract in model_text.
     const res = await groupChat.send({
@@ -503,6 +550,7 @@ export async function runTaskNow(
       model_text: _runSeedText(task, pid) + attachmentFact + '\n\n' + buildHostTurnLanguageDirective(resolveLanguageForUser(uid)),
       ...(attachments.length ? { attachments } : {}),
       host_todo_run: true,
+      ...(todoReplyTarget ? { todoReplyTarget } : {}),
       ...(!task.origin_cid ? { confirm_todo_admission: true } : {}),
     });
     if (!res.ok) {
@@ -545,14 +593,14 @@ function _emitAdvance(e: AdvanceEvent): void {
  *  real run. Production uses the real clock / backlog / bus / fire. */
 export interface RunnerDeps {
   now: () => number;
-  listTasks: (uid: string, pid: string) => Promise<ProjectTask[]>;
+  readBacklog: typeof projectTasks.listTaskSnapshot;
   isQuiescent: (uid: string, cid: string) => boolean;
   advance: (uid: string, pid: string, task: ProjectTask) => Promise<AdvanceResult>;
 }
 
 const defaultDeps: RunnerDeps = {
   now: () => Date.now(),
-  listTasks: (uid, pid) => projectTasks.listTasks(uid, pid),
+  readBacklog: projectTasks.listTaskSnapshot,
   isQuiescent: busIsQuiescent,
   advance,
 };
@@ -586,7 +634,7 @@ async function _advanceProjectIfDueLocked(
   if (!cfg.enabled) return 'disabled'; // cheapest gate: skip before reading state/backlog
   if (!driver.runsOnCurrentDevice(cfg)) return 'other_device';
   const state = await driver.readState(uid, pid);
-  const tasks = await deps.listTasks(uid, pid);
+  const { tasks, unavailable } = await deps.readBacklog(uid, pid);
   // The lease blocks the next advance only while its task is still pending. Once
   // the advanced task has left `todo` (advance() flips it to progress), the
   // advance took effect, so don't keep waiting on the conversation to finish —
@@ -595,7 +643,8 @@ async function _advanceProjectIfDueLocked(
   if (state.lease_cid) {
     const convBusy = !deps.isQuiescent(uid, state.lease_cid);
     const leasedTask = state.lease_task_id ? tasks.find((tk) => tk.id === state.lease_task_id) : undefined;
-    const leasedTaskPending = state.lease_task_id ? (leasedTask ? leasedTask.status === 'todo' : false) : true;
+    const leasedTaskPending = leasedTask ? leasedTask.status === 'todo'
+      : !state.lease_task_id || unavailable.has(state.lease_task_id);
     leaseRunning = convBusy && leasedTaskPending;
   }
   const now = deps.now();
@@ -621,7 +670,7 @@ async function _advanceProjectIfDueLocked(
     if (!driver.runsOnCurrentDevice(current)) return 'other_device';
     const res = await deps.advance(uid, pid, task);
     if (!res.ok) {
-      if (res.error !== 'attachments_unavailable') failedFire = true;
+      if (res.error !== 'attachments_unavailable' && res.error !== 'dependencies_open') failedFire = true;
       continue;
     }
     await driver.writeState(uid, pid, res.cid

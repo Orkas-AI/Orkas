@@ -48,7 +48,7 @@ const _convLog = createLogger('preview-host');
     merge(gallery, response.items, before != null);
     if (before != null) gallery.nextCursor = response.nextCursor;
   }
-  /** Ask the main window to show this HTML file in its task's browser. */
+  /** Main identifies the HTML file or artifact bound to this preview. */
   async function openInBrowser() {
     try {
       const result = await window.orkas.invoke('previewWindows.requestOwner', { kind: 'open-browser' });

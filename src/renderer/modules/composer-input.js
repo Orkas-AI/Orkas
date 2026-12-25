@@ -182,8 +182,12 @@ function composerSnapshot(input) {
   const api = _composerApi(input);
   if (!api) { const text = composerText(input); return { stamp: text, text: () => text, matches: () => composerText(input) === text }; }
   const doc = api.view.state.doc, revision = api.revision, owner = api.owner, epoch = api.epoch;
-  return { stamp: api.stamp, text: () => _composerDocumentText(doc), matches: () =>
-    !api.view.composing && api.revision === revision && api.owner === owner && api.epoch === epoch };
+  const stamp = api.stamp;
+  return { stamp, text: () => _composerDocumentText(doc), matches: ({ allowRestored = false } = {}) =>
+    !api.view.composing && api.owner === owner && (
+      (api.revision === revision && api.epoch === epoch)
+      || (allowRestored && api.stamp === stamp && _composerDocumentText(api.view.state.doc) === _composerDocumentText(doc))
+    ) };
 }
 
 function _newTaskDraftStorageId(inputId, account, owner) {
@@ -198,6 +202,7 @@ function _saveNewTaskDraft(api) {
   const home = editor.id === 'new-chat-input';
   const id = _newTaskDraftStorageId(editor.id, draftAccount, home ? 'new-chat' : owner);
   if (!id) return;
+  const cid = _referenceNewTaskDraftCid(home ? '' : owner);
   const snapshot = composerSnapshot(editor);
   _scheduleDraftSave(id, () => {
     const text = snapshot.text();
@@ -208,7 +213,7 @@ function _saveNewTaskDraft(api) {
         if (marker && text.includes(marker)) markers[key] = marker;
       }
     }
-    _writeDraftData(id, text, [], Object.keys(markers).length ? markers : undefined);
+    _writeDraftData(id, text, _getQuotes(cid), Object.keys(markers).length ? markers : undefined);
   });
 }
 
@@ -218,12 +223,17 @@ function composerRestoreNewChatDraft(account) {
   // The static shell accepts typing before startup finishes. Keep those edits
   // when the account's saved draft becomes available.
   const editedDuringStartup = !api.draftAccount && api.revision > 0;
+  if (api.draftAccount) {
+    _flushDraftSave(_newTaskDraftStorageId(api.editor.id, api.draftAccount, 'new-chat'));
+    _quotesByCid.delete(DRAFT_CID);
+  }
   api.draftAccount = account;
   if (editedDuringStartup) {
     _saveNewTaskDraft(api);
     return;
   }
   const draft = _readDraftData(_newTaskDraftStorageId(api.editor.id, account, 'new-chat'));
+  _loadDraftQuotes(DRAFT_CID, draft);
   api.resetHistoryOnSet = true;
   api.setText(typeof draft.text === 'string' ? draft.text : '');
   for (const key of _newTaskTemplateMarkers) {
@@ -246,8 +256,12 @@ function composerBindOwner(input, owner) {
     api.draftAccount = account;
     // Swap documents before deferred project loading. Keep the session cache
     // for undo isolation, send ownership and unavailable local storage.
-    if (accountChanged) api.projectDrafts = new Map();
-    else if (api.owner) {
+    if (accountChanged) {
+      api.projectDrafts = new Map();
+      for (const cid of _quotesByCid.keys()) {
+        if (cid.startsWith('projchat-')) _quotesByCid.delete(cid);
+      }
+    } else if (api.owner) {
       if (doc.content.size > 2) api.projectDrafts.set(api.owner, { doc, stamp: api.stamp });
       else api.projectDrafts.delete(api.owner);
     }
@@ -255,6 +269,7 @@ function composerBindOwner(input, owner) {
     api.projectDrafts.delete(owner);
     if (!doc) {
       const draft = _readDraftData(_newTaskDraftStorageId(api.editor.id, account, owner));
+      if (owner) _loadDraftQuotes(_referenceNewTaskDraftCid(owner), draft);
       doc = _composerDocument(typeof draft.text === 'string' ? draft.text : '', api.editor.id);
     }
   } else if (api.owner === owner) return;
@@ -282,7 +297,11 @@ function composerDiscardStoredDraft(input, owner, snapshot) {
   const cached = api.projectDrafts?.get(owner);
   if (cached?.stamp === snapshot.stamp) api.projectDrafts.delete(owner);
   else if (!snapshot.matches()) return;
-  _clearDraft(_newTaskDraftStorageId(api.editor.id, api.draftAccount, owner));
+  const id = _newTaskDraftStorageId(api.editor.id, api.draftAccount, owner);
+  _clearDraft(id);
+  const cid = _referenceNewTaskDraftCid(api.editor.id === 'new-chat-input' ? '' : owner);
+  const remaining = _getQuotes(cid);
+  if (remaining.length) _writeDraftData(id, '', remaining);
 }
 function composerSetDisabled(input, disabled) {
   const el = _composerElement(input), api = _composerApi(el);

@@ -95,7 +95,9 @@ Use raster images for photographic or illustrative content, not for text, labels
 
 Use native charts for supplied or approved numeric data. Choose the chart for the communication job—bar/column for comparison, line/area for an ordered series, scatter for relationship, waterfall for a supplied contribution breakdown—and remove unnecessary chart furniture. Keep categories, units, period labels, data labels, legend, and source legible. Preserve the provided category/series mapping and status labels; never invent a value to make a chart look complete. Use one value-label system: do not place manual value labels over chart-native data labels. A current render with duplicated labels, label-to-point misalignment, or label collisions is a repair defect, not decoration to accept. If a simple labeled-shape diagram communicates better than a chart, use the simpler visual.
 
-The current creation contract supports native text, shapes, pictures, charts, tables, backgrounds, and transitions, plus the optional canvas/theme and native-diagram fields advertised by the current tool schema. It does not establish SmartArt, animation sequences, speaker notes, or master/layout authoring. Disclose those limits instead of flattening or fabricating support.
+The current creation contract supports native text, shapes, pictures, charts, tables, backgrounds, and transitions, plus the optional canvas/theme and native-diagram fields advertised by the current tool schema. It does not establish SmartArt, animation sequences, or master/layout authoring. Disclose those limits instead of flattening or fabricating support.
+
+When the user requests speaker notes for a new deck, add them in one `edit_office` batch after creation. Use `office_read` on the edit receipt's path to read each target slide and its notes together before review. Keep notes-only text off visible slides. Disclose any unverified notes before handing back a partial draft.
 
 ## Existing or authorized template PPTX
 

@@ -74,6 +74,46 @@ describe('command admission: literal POSIX data', () => {
   });
 });
 
+describe('command admission: checked POSIX file operands', () => {
+  const target = '/workspace/shutdown-notes.csv';
+  const file = '"$ORKAS_OUTPUT_DIR/shutdown-notes.csv"';
+  const variables = { ORKAS_OUTPUT_DIR: '/workspace' };
+  const verified = { variables, allows: (candidate: string, _access: 'read' | 'write') => candidate === target };
+
+  it.each([
+    `printf '%s' ready > ${file}`,
+    `printf '%s' ready >> ${file}`,
+    `cat ${file}`,
+    `cat < ${file}`,
+    `printf '%s' ready > ${file} && cat "\${ORKAS_OUTPUT_DIR}/shutdown-notes.csv"`,
+    `cat > ${file} <<'CSV'\nname,status\nshutdown,closed\nCSV`,
+  ])('admits a checked file as data: %s', command => {
+    expect(blockedCommand(command, [], true, verified)).toBeNull();
+  });
+
+  it('requires the exact file and access for every expanded target', () => {
+    const writeOnly = { variables, allows: (candidate: string, access: 'read' | 'write') => candidate === target && access === 'write' };
+    expect(blockedCommand(`printf ready > ${file}`, [], true, writeOnly)).toBeNull();
+    expect(blockedCommand(`printf ready > ${file}; cat ${file}`, [], true, writeOnly)).not.toBeNull();
+    expect(blockedCommand(`printf ready > ${file}; cat "$ORKAS_OUTPUT_DIR/shutdown-other.csv"`, [], true, verified)).not.toBeNull();
+    expect(blockedCommand(`printf ready > ${file}`, ['notes.csv'], true, verified)).toBe('notes.csv');
+    expect(blockedCommand(`printf ready > ${file}`, [], false, verified)).not.toBeNull();
+    for (const command of [`cat cache*.csv > ${file}`, `printf * > ${file}`, `cat folder/../source.csv > ${file}`]) {
+      expect(blockedCommand(command, [], true, { ...verified, allows: () => true })).not.toBeNull();
+    }
+  });
+
+  it('keeps the existing policy for execution positions and opaque syntax', () => {
+    // These are admission-only assertions; no command in this case is launched.
+    for (const command of [
+      `${file}`, `printf ready > ${file}; shutdown`, `printf ready > ${file}; cat "$UNKNOWN/shutdown-notes.csv"`,
+      `printf ready > ${file}; printf '%s' "$(shutdown)"`, `printf -v name ready > ${file}`,
+      `printf '%n' counter > ${file}`,
+      `cat -- "$ORKAS_OUTPUT_DIR/../shutdown-notes.csv"`,
+    ]) expect(blockedCommand(command, [], true, verified)).not.toBeNull();
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('literal file writes: native POSIX execution', () => {
   it.each([false, true])('writes exact Dockerfile bytes with a comment (background=%s)', async background => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orkas-command-literal-'));

@@ -16,8 +16,9 @@ import { probeMedia, runVideoProcessForTest } from './video_studio';
 import { localFileIdentity } from './generation_reference_assets';
 import { appTaskMediaRoute } from './app_media_route';
 import { appConversationOwner } from '../paths';
-import { productionRequestHold, reserveProductionRequest, settleProductionRequest, releaseProductionRequest, type ProductionRequestKind } from './video_production_budget';
-import { checkVideoProductionServices, type VideoParameterProblem, type VideoProductionServiceAvailability, type VideoProductionGenerationIntent } from './video_production_services';
+import { productionRequestHold, reserveProductionRequest, settleProductionRequest, releaseProductionRequest, configuredQuoteForGeneration, reserveConfiguredGeneration, type ProductionRequestKind } from './video_production_budget';
+import { invalidShot, readShotGuard } from './video_shot_plan';
+import { checkVideoProductionServices, configuredProductionRoute, type VideoParameterProblem, type VideoProductionServiceAvailability, type VideoProductionGenerationIntent } from './video_production_services';
 import { VideoAssetLedgerSchema, type VideoAssetRecord } from './video_timeline';
 const log = createLogger('video-production-spend');
 const CLIP_PREVIEW_TIMEOUT_MS = 60000;
@@ -278,20 +279,26 @@ export function videoParametersRefusal(error: unknown): string | null {
 export function isExternallyBilled(quote: VideoProductionServiceAvailability): boolean { return quote.sufficient && quote.externally_billed_segment_ids.length > 0; }
 export const settleProductionSpend = settleProductionRequest;
 export const releaseProductionSpend = releaseProductionRequest;
-export type TimelineSpend = { scope: string; productionDirAbs: string; fingerprint: string; heldNow: boolean; videoRoute?: string };
+export type TimelineSpend = { scope: string; productionDirAbs: string; fingerprint: string; heldNow: boolean; videoRoute?: string; imageRoute?: string };
 export type TimelineGenerationStart = { spend: TimelineSpend; reusedPath?: string } | { refusal: { content: string; isError: true } };
 function generationRefusal(errorCode: string, message: string): TimelineGenerationStart { return { refusal: { content: JSON.stringify({ ok: false, errorCode, message }), isError: true } }; }
 /** Admission is shared by both image and video tools, outside the writable production. */
 export async function beginTimelineGeneration(input: {
   userId: string; scope: string; productionDirAbs: string; allowedRoots: readonly string[]; kind: ProductionRequestKind;
   intent: VideoProductionGenerationIntent; requestedAbs: string; request: Record<string, unknown>; shot?: string; referenceFiles?: readonly string[]; videoProfileId?: string; signal?: AbortSignal;
+  canvas?: boolean;
+  reviewTurnId?: string;
+  requireReview?: boolean;
 }): Promise<TimelineGenerationStart> {
   if (!isPathAllowed(input.productionDirAbs, input.allowedRoots) || !isPathAllowed(input.requestedAbs, input.allowedRoots)) return generationRefusal('E_PATH_OUT_OF_SCOPE', 'The generation paths are outside the task workspace.');
   throwIfAborted(input.signal);
   const fingerprint = productionRequestFingerprint({ ...input.request, output: input.requestedAbs, reference_files: (input.referenceFiles ?? []).map(file => [file, localFileIdentity(file)]) });
   const key = { userId: input.userId, scope: input.scope, fingerprint };
   const held = await productionRequestHold(key);
-  const spend = (heldNow: boolean, videoRoute?: string): TimelineSpend => ({ scope: input.scope, productionDirAbs: input.productionDirAbs, fingerprint, heldNow, ...(videoRoute ? { videoRoute } : {}) });
+  const spend = (heldNow: boolean, route?: string): TimelineSpend => ({
+    scope: input.scope, productionDirAbs: input.productionDirAbs, fingerprint, heldNow,
+    ...(route ? input.kind === 'video' ? { videoRoute: route } : { imageRoute: route } : {}),
+  });
   const pending = () => generationRefusal('E_GENERATION_PENDING', 'The same generation request is still pending. No new request was sent.');
   if (held?.state === 'reserved') return pending();
   if (held?.state === 'settled') {
@@ -299,17 +306,64 @@ export async function beginTimelineGeneration(input: {
     if (!isPathAllowed(saved, input.allowedRoots)) return generationRefusal('E_PATH_OUT_OF_SCOPE', 'The earlier generation result is outside the task workspace.');
     if (await fs.stat(saved).then(stat => stat.isFile(), () => false)) return { spend: spend(false, held.video_route), reusedPath: saved };
   }
-  const route = input.videoProfileId ?? held?.video_route;
+  const notCovered = () => generationRefusal('E_BUDGET_REQUIRED', 'Confirm a current configured-service offer covering this shot before generating. Nothing was sent.');
+  const quoted = input.requireReview && input.reviewTurnId
+    ? await configuredQuoteForGeneration({ ...key, root: input.productionDirAbs, turnId: input.reviewTurnId })
+    : undefined;
+  if (input.requireReview && !quoted) return notCovered();
+  const shotName = quoted && input.shot?.startsWith(quoted.video + '/')
+    ? input.shot.slice(quoted.video.length + 1) : input.shot;
+  const readGuard = () => input.canvas || quoted
+    ? readShotGuard(input.userId, input.productionDirAbs, input.kind, { ...input.request, shot: shotName },
+      quoted ? { video: quoted.video } : 'canvas')
+    : undefined;
+  const guardRefusal = (result: ReturnType<typeof invalidShot>): TimelineGenerationStart =>
+    ({ refusal: { content: JSON.stringify(result), isError: true } });
+  const guard = await readGuard();
+  if (guard && 'ok' in guard) return guardRefusal(guard);
+  const revision = guard && 'revision' in guard ? guard.revision : undefined;
+  let route = held?.video_route ?? input.videoProfileId;
+  let parameters: string | undefined;
   try {
-    const quote = await quoteProductionIntents([input.intent], input.signal, { userId: input.userId, cid: input.scope }, route);
+    if (quoted) {
+      if (!guard || !('cut' in guard) || guard.cut?.revision !== quoted.revision) return notCovered();
+      const matches = quoted.items.filter(item => item.kind === input.kind && item.shot === guard.shot);
+      const slot = matches.find(item => {
+        const configured = configuredProductionRoute(input.intent, item.route);
+        return configured?.parameters === item.parameters;
+      });
+      if (!slot) return notCovered();
+      route = slot.route;
+      parameters = slot.parameters;
+    } else if (input.kind === 'video' && !held?.video_route && !appConversationOwner(input.scope)) {
+      const { configuredReviewRoute } = await import('./video_production_budget');
+      route = await configuredReviewRoute({ ...key, root: input.productionDirAbs, shot: input.shot }) ?? route;
+    }
+    const quote = quoted && input.kind === 'image'
+      ? await checkVideoProductionServices([input.intent], input.signal, undefined, route)
+      : await quoteProductionIntents([input.intent], input.signal, { userId: input.userId, cid: input.scope }, route);
     if (!quote.sufficient) return generationRefusal('E_UNAVAILABLE', 'No configured service can make this request. Nothing was sent.');
   } catch (error) {
     if (input.signal?.aborted) throw error;
     const reason = videoParametersRefusal(error);
     return generationRefusal(reason ? 'E_VIDEO_PARAMETERS_INVALID' : 'E_UNAVAILABLE', reason ?? 'The configured generation service could not be checked. Nothing was sent.');
   }
+  const current = await readGuard();
+  if (current && 'ok' in current) return guardRefusal(current);
+  const currentRevision = current && 'revision' in current ? current.revision : undefined;
+  if (currentRevision !== revision) return guardRefusal(invalidShot());
   throwIfAborted(input.signal);
-  const reserved = await reserveProductionRequest({ ...key, kind: input.kind, ...(held?.state === 'settled' ? { sendAgain: true } : {}), ...(route ? { videoRoute: route } : {}), ...(input.shot ? { production: { dir: input.productionDirAbs, shot: input.shot } } : {}) });
+  const request = {
+    ...key, kind: input.kind, ...(held?.state === 'settled' ? { sendAgain: true } : {}),
+    ...(input.kind === 'video' && route ? { videoRoute: route } : {}),
+    ...(input.shot ? { production: { dir: input.productionDirAbs, shot: input.shot } } : {}),
+  };
+  const reserved = quoted && input.reviewTurnId && current && 'cut' in current && current.cut && route && parameters
+    ? await reserveConfiguredGeneration({
+      ...request, root: input.productionDirAbs, turnId: input.reviewTurnId, quoteId: quoted.id,
+      revision: current.cut.revision, shot: current.shot, route, parameters,
+    }) : input.requireReview ? { status: 'uncovered' } as const : await reserveProductionRequest(request);
+  if (reserved.status === 'uncovered') return notCovered();
   if (reserved.status === 'already_reserved') return pending();
   if (reserved.status === 'already_settled') {
     const current = await productionRequestHold(key), saved = current?.output ?? input.requestedAbs;

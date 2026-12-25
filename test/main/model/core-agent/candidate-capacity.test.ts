@@ -5,6 +5,7 @@ import path from 'node:path';
 import { AgentRunner, createConfig, createPiProvider, defineTool, estimateCompletionRequestInputTokens, ProviderRegistry, Session, PersistentSession,
   type CompletionParams, type CompletionResult, type LLMProvider, type StreamEvent } from '#core-agent';
 import { createRotatingProvider, type RotatingCandidate } from '../../../../src/main/model/core-agent/rotating-provider';
+import { clearCooldownEntry, getCooldown, modelCooldownId } from '../../../../src/main/model/core-agent/profile-cooldown';
 import { mapCoreAgentEvents } from '../../../../src/main/model/core-agent/event-mapper';
 import { withTaskBudget } from '../../../../src/main/model/core-agent/task-budget-provider';
 
@@ -431,13 +432,16 @@ describe('candidate request capacity', () => {
     } finally { if (directory) fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
-  it.each(['recovered', 'all-skipped', 'summary-too-large', 'actual-too-large', 'incomplete', 'empty-summary', 'cancelled'] as const)(
+  it.each(['recovered', 'all-skipped', 'summary-too-large', 'actual-too-large', 'incomplete', 'empty-summary',
+    'revised', 'unfinished-revision', 'cancelled', 'wait-before-text', 'wait-event', 'wait-throw'] as const)(
     'resumes a long turn across candidate windows without replay or extra summaries (%s)', async outcome => {
+      const retryAfterSummary = outcome === 'recovered';
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'candidate-checkpoint-'));
       const sessionFile = path.join(directory, 'task.jsonl');
       const session = new PersistentSession({ sessionFile });
       const selectCheckpoint = vi.spyOn(session, 'selectPendingActiveCheckpoint');
       const cancel = new AbortController();
+      const waitId = modelCooldownId('compact', 'fixture', 'compact');
       try {
         const instruction = 'Finish comparing the files. ' + 'constraint '.repeat(outcome === 'summary-too-large' ? 4000 : 8000);
         const oldReceipt = 'OLD_EVIDENCE ' + 'record '.repeat(15000);
@@ -455,10 +459,25 @@ describe('candidate request capacity', () => {
         };
         const calls: CompletionParams[] = [];
         const fallback = success(calls);
-        const summaryText = 'Earlier file evidence reviewed. Continue from the latest receipt.';
+        const revision = [
+          'Important observations and decisions:', '- Reviewed file',
+          'Exact facts and identifiers required for continuation/final output (cumulative):', '- file.id=final',
+          'External source/result takeaways still needed:', '- none',
+          'Open issues and next actions:', '- compare',
+          'Exact data that must be re-read before editing/quoting:', '- none',
+        ].join('\n');
+        const summaryText = outcome === 'revised' ? revision : 'Earlier file evidence reviewed. Continue from the latest receipt.';
         fallback.stream = async function* (params) {
           calls.push(params);
           if (params.requestMetadata?.outputLimitSource === 'provider_default') {
+            if (outcome.startsWith('wait-')) {
+              const error = Object.assign(new Error('Throttled'), { status: 429, headers: { 'retry-after': '60' } });
+              if (outcome === 'wait-before-text') throw error;
+              yield { type: 'text_delta', text: 'Incomplete checkpoint' };
+              if (outcome === 'wait-throw') throw error;
+              yield { type: 'error', error };
+              return;
+            }
             if (outcome === 'cancelled') {
               cancel.abort();
               return;
@@ -467,10 +486,14 @@ describe('candidate request capacity', () => {
               yield { type: 'message_end', ...result, content: [] };
               return;
             }
-            const text = outcome === 'actual-too-large' ? summaryText + ' details'.repeat(6000) : summaryText;
+            let text = outcome === 'actual-too-large' ? summaryText + ' details'.repeat(6000) : summaryText;
+            if (outcome === 'revised' || outcome === 'unfinished-revision') {
+              text = revision.replace('file.id=final', 'file.id=stale') + '\n'
+                + (outcome === 'revised' ? revision : revision.split('Open issues')[0]);
+            }
             yield { type: 'message_end', ...result, content: [{ type: 'text', text }],
               stopReason: outcome === 'incomplete' ? 'max_tokens' : 'end_turn' };
-          } else if (params.model === 'compact' && outcome === 'recovered') {
+          } else if (params.model === 'compact' && retryAfterSummary) {
             throw Object.assign(new Error('Service unavailable'), { status: 503 });
           } else {
             yield { type: 'message_end', ...result };
@@ -497,6 +520,7 @@ describe('candidate request capacity', () => {
           agent: { defaultProvider: 'fixture', defaultModel: 'wide', maxRetries: 0 }, evolution: { enabled: false },
           models: { catalog: { wide: { provider: 'fixture', model: 'wide', contextWindow: 1_000_000, maxOutputTokens: 1024 } } },
         }) });
+        const started = Date.now();
         const events = await collect(runner.runStream({ message: instruction, resumeActiveTurn: true, signal: cancel.signal }));
         expect(primaryCalls).toHaveLength(outcome === 'all-skipped' ? 0 : 1);
         expect(selectCheckpoint.mock.calls.filter(([, , , allowClippedGroup]) => allowClippedGroup === false)).toHaveLength(1);
@@ -518,18 +542,20 @@ describe('candidate request capacity', () => {
           expect(summaries.map(params => params.model), JSON.stringify(checkpoints)).toEqual(['compact']);
           expect(JSON.stringify(summaries[0].messages)).toContain(oldReceipt);
           expect(JSON.stringify(summaries[0].messages)).not.toContain(latestReceipt);
-          if (outcome === 'recovered' || outcome === 'actual-too-large' || outcome === 'all-skipped') {
-            const models = outcome === 'recovered' ? ['compact', 'next']
+          if (retryAfterSummary || outcome === 'actual-too-large' || outcome === 'all-skipped' || outcome === 'revised') {
+            const models = retryAfterSummary ? ['compact', 'next']
               : outcome === 'actual-too-large' ? ['next'] : ['compact'];
             expect(main.map(params => params.model)).toEqual(models);
             for (const params of main) {
               const messages = JSON.stringify(params.messages);
-              expect(messages).toContain(summaryText);
+              expect(messages).toContain(JSON.stringify(summaryText).slice(1, -1));
+              expect(messages).not.toContain('file.id=stale');
               expect(messages).toContain(latestReceipt);
               expect(messages).toContain(instruction);
               expect(messages).not.toContain(oldReceipt);
             }
             expect(events.filter(event => event.type === 'compaction')).toHaveLength(1);
+            if (outcome === 'revised') expect(events.find(event => event.type === 'compaction')?.summary).toBe(revision);
             const visible = await collect(mapCoreAgentEvents((async function* () { yield* events; })(), { failureTrackingScope: {} }));
             const phases = visible.flatMap(event => event.type === 'event' && event.event.stream === 'context' ? [event.event.data.phase] : []);
             expect(phases).toEqual(['active_process_compaction_start', 'active_process_compaction_done']);
@@ -540,13 +566,23 @@ describe('candidate request capacity', () => {
             expect(main).toEqual([]);
             expect(events.some(event => event.type === 'compaction')).toBe(false);
             expect(terminal?.meta.error?.code).toBe(outcome === 'cancelled' ? 'ABORT_ERR' : 'PROVIDER_NETWORK_EXHAUSTED');
-            if (outcome === 'empty-summary') expect(terminal?.meta.usage?.totalTokens).toBe(usage.totalTokens);
+            if (outcome === 'empty-summary' || outcome === 'unfinished-revision') {
+              expect(terminal?.meta.usage?.totalTokens).toBe(usage.totalTokens);
+            }
             const reopened = new PersistentSession({ sessionFile });
             expect(JSON.stringify(reopened.getMessagesForModel())).toContain(oldReceipt);
             expect(JSON.stringify(reopened.getMessagesForModel())).toContain(latestReceipt);
+            if (outcome.startsWith('wait-')) {
+              const wait = getCooldown(waitId);
+              expect(wait).toMatchObject({ providerWait: true, httpStatus: 429 });
+              expect(wait!.cooledUntil).toBeGreaterThanOrEqual(started + 60_000);
+              expect(wait!.cooledUntil).toBeLessThanOrEqual(Date.now() + 60_000);
+              expect(getCooldown('compact')).toBeUndefined();
+            } else expect(getCooldown(waitId)).toBeUndefined();
           }
         }
       } finally {
+        clearCooldownEntry(waitId);
         fs.rmSync(directory, { recursive: true, force: true });
       }
     });
@@ -686,7 +722,7 @@ describe('candidate request capacity', () => {
   });
 });
 
-// Managed errors and errors without a provider HTTP response use localized copy.
+// Public terminal overflow uses the recovery copy even for configured endpoints.
 describe('terminal context overflow copy', () => {
   async function visibleText(error: Record<string, unknown>, provider = 'custom') {
     const { t } = await import('../../../../src/main/i18n');
@@ -699,12 +735,15 @@ describe('terminal context overflow copy', () => {
     return { failure, t };
   }
 
-  it('shows the HTTP status and upstream detail for a custom endpoint after a recovery fold', async () => {
+  it('shows recovery guidance without the custom endpoint body after a recovery fold', async () => {
     const detail = 'Prompt is too long: 32916 tokens > 32768 maximum context length';
-    const { failure } = await visibleText({ kind: 'context_overflow', code: 'CONTEXT_OVERFLOW',
+    const { failure, t } = await visibleText({ kind: 'context_overflow', code: 'CONTEXT_OVERFLOW',
       statusCode: 400, message: `custom context overflow: 400: ${JSON.stringify({ message: detail })} (a recovery pass already folded this request's droppable context)` });
-    expect(failure).toMatchObject({ text: 'Custom · HTTP 400', detail: expect.stringContaining(detail),
-      providerResponse: true, failureKind: 'model', failureCode: 'context_overflow' });
+    expect(failure).toMatchObject({ text: t('errors.model_context_window_too_small'),
+      failureKind: 'model', failureCode: 'context_overflow' });
+    expect(failure).not.toHaveProperty('detail');
+    expect(failure).not.toHaveProperty('providerResponse');
+    expect(JSON.stringify(failure)).not.toContain(detail);
   });
 
   it.each(['custom', 'openai'])('names the model window when %s has no upstream HTTP status', async provider => {

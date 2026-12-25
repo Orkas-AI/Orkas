@@ -895,7 +895,7 @@ export const createWebFetchTool = (
       return parameterError("Error: url is required", ['url'], 'required');
     }
     if (!/^https?:\/\//i.test(url)) {
-      return parameterError("Error: only http:// and https:// URLs are supported", ['url'], 'invalid_value');
+      return parameterError("Error: only http:// and https:// URLs are supported. Set url to the address itself without surrounding quotes or extra JSON encoding.", ['url'], 'invalid_value');
     }
     const offset = parseOffset(input.offset);
     if (typeof offset === "string") return parameterError(offset, ['offset'], 'invalid_value');

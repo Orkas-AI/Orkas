@@ -7,9 +7,11 @@ test('refuses a foreign encrypted store through IPC and recovers only the select
     await require(`${app.getAppPath()}/test/e2e/fixtures/oauth-owner-main.cjs`)(app.getAppPath());
   });
   try {
-    // Fixture account activation can queue a renderer model refresh. Settle it
-    // against the valid store before injecting the fault for listProviders.
-    await app.page!.evaluate(async () => { await (window as any).refreshModelGuard(); });
+    const page = app.page!;
+    // Deferred boot starts a model refresh before registering this subscription.
+    // Let it start and finish a refresh against the valid store before testing listProviders.
+    await page.waitForFunction('typeof _convFiledWatchStarted !== "undefined" && _convFiledWatchStarted');
+    await page.evaluate(async () => { await (window as any).refreshModelGuard(); });
     await app.electronApp!.evaluate(({ app }) => {
       const require = (process as any).mainModule.require;
       const paths = require(`${app.getAppPath()}/src/main/paths`);

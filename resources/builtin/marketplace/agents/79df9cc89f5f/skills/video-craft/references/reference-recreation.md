@@ -7,9 +7,11 @@ Before proposing reference-derived visuals, obtain source frames through
 `video_studio` `reference.inspect` and inspect its attached color sheet. Retain
 the returned source identity and sample times with observations. Binary file
 text, probe metadata, and rejected extraction commands are not visual evidence.
-If inspection fails, keep source-dependent design decisions unknown, recover
-access through supported tools, and continue only independent product work;
-report a remaining access blocker instead of inventing a reference analysis.
+If inspection fails, try any other supported way to open the source. If none works,
+ask before planning, as the `video-studio` brief says.
+Name the observed blocker, such as a sign-in prompt, and say what you could not see.
+Suggest signing in only if the user controls that page. Otherwise request a file.
+Use an original alternative only with permission.
 If the frames are omitted because the current model cannot receive images, the
 reference's look is unknown: work from the measured rhythm (cuts, BPM, moving
 shots) and the product page's words, do not describe the reference's look, and
@@ -36,9 +38,9 @@ stills (build-up, typing, camera pull-back, zoom wipe). Note each in
   offer an original generated replacement with its cost, or a graphic stand-in.
 - `drop`: only what the user excluded or what contradicts the request.
 
-"Reference the style" means these elements, not only the layout grid, so a guide
-reference keeps them too. Name the elements and their treatment in one line of
-your reply; say why for any `drop`.
+For a style guide, treat features the user names to keep or change as
+instructions and separate them from your assumptions. Name what you kept
+or changed in one line of your reply and explain any omissions.
 
 Understand the dimensions that actually constrain this job:
 
@@ -64,11 +66,27 @@ times/frame evidence, unknowns, preserve/change decisions and intended target
 scenes. Cover applicable dimensions, marking absent ones
 as absent; do not manufacture dialogue, product facts or motion from one frame.
 
-Realize those observations in the timeline and page: scene words, layout, motion,
-clips and tracks. A separate analysis without corresponding authored behavior is
-incomplete. Reference timing is evidence, not an instruction to copy
-seconds blindly: when target wording/language changes, use its actual narration
-timing and reading time, then align the corresponding visual beats.
+## Edit
+
+For style alone, keep the target's own sequence and pacing. For a remake
+or rhythm match, use the measured reference timing unless the user specifies
+another duration. Fit the beats to that duration before placing captions.
+Find the source frames that show each intended action or result. In the
+same notes map each retained beat to its output interval, the target clip's
+measured in and out points or a drawn action, and the visible change.
+
+Separate source time from output time. For example, if a result appears
+at 9s in the recording and belongs at 4s in the edit, start that selection
+at 9s and place it at 4s. Joining adjacent ranges in order restores the
+original take. Keep a continuous take when it already shows the progression.
+Otherwise trim and join the selections or set their starts and durations
+in the timeline. Combine beats for limited footage, speech or reading time.
+Changing a label can carry a title beat but cannot show a missing action.
+
+Use direct edit for cuts and ordinary subtitles. Use page render for a
+designed composition such as split screen, moving labels or a graphic end
+card. Place the selected footage in that layout and keep its text legible.
+Time the overlays and sound to the resulting cut.
 
 Keep exact user assets and product facts where fidelity matters; generate only
 the missing visual work. Reuse accessible references and completed media. A single
@@ -77,3 +95,13 @@ do not each require a paid generation. Preserve prior outputs on revision and
 change only affected copy, tracks, scenes or inputs. Text embedded by a video
 model is not an editable HTML/subtitle layer; disclose that distinction before
 promising a cheap local text replacement.
+
+## Review
+
+Use the existing export review and delivery comparison. Check the actual
+picture changes, timing and layout against what the user asked to match.
+If only the captions change where the picture should change, recut that
+section. Restore missing design elements in the composition. A confirmed
+miss of a requested feature takes priority over polish. Repair within the
+remaining allowance and verify the changed export. A motion score alone
+does not justify changing a deliberate hold or a style-only edit.

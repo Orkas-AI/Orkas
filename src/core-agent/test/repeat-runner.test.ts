@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AgentRunner } from "../src/agent/runner.js";
+import { LoopGuards } from "../src/agent/loop-guards.js";
+import { renderCommandResult } from "../src/tools/builtin.js";
 import { createConfig } from "../src/config/loader.js";
 import { ProviderRegistry } from "../src/providers/registry.js";
 import type { CompletionParams, LLMProvider } from "../src/providers/base.js";
@@ -48,10 +50,163 @@ function fixture(rounds: Call[][], tool: AgentTool, summary: "success" | "empty"
 function work(execute: AgentTool["execute"], executionMode: AgentTool["executionMode"] = "sequential"): AgentTool {
   return { name: "work", description: "Perform fixture work", inputSchema: { type: "object" }, executionMode, execute };
 }
-const repeatControl = (p: CompletionParams) => JSON.stringify(p.messages.filter(m => m.role === "developer"))
-  .includes("consecutive completed rounds");
+const advice = (p: CompletionParams) => JSON.stringify(p.messages.filter(m => m.role === "developer"));
+const repeatControl = (p: CompletionParams) => advice(p).includes("consecutive completed rounds");
+
+describe("identical tool error advice", () => {
+  it.each(["sequential", "parallel"] as const)("counts changed inputs in declared %s order and allows recovery", async mode => {
+    let attempts = 0;
+    let release!: () => void;
+    const seventhStarted = new Promise<void>(resolve => { release = resolve; });
+    const batch = (...ids: number[]) => ids.map(id => ({ name: "work", input: { id } }));
+    const f = fixture([
+      batch(1), batch(2), batch(3), batch(4, 5), batch(6, 7, 8, 9), batch(10, 11, 12, 13), batch(14),
+    ], work(async ({ id }) => {
+      attempts++;
+      if (id === 6 && mode === "parallel") await seventhStarted;
+      if (id === 7) release();
+      if (id === 6 || id === 14) return { content: "ok" };
+      return { content: "private diagnostic", isError: true };
+    }, mode));
+    const result = await f.runner.run({ message: "Process all inputs" });
+    expect(f.requests.map(p => advice(p).includes("work returned identical error output 3 times in a row")))
+      .toEqual([false, false, false, true, false, true, false, false]);
+    expect(advice(f.requests[3])).not.toContain("private diagnostic");
+    expect(JSON.stringify(f.runner.getSession().getMessages())).not.toContain("identical error output");
+    expect(JSON.stringify(f.requests[3].messages)).toContain("private diagnostic");
+    expect(attempts).toBe(14);
+    expect(result.meta.termination).toBeUndefined();
+    expect(f.summaries).toHaveLength(0);
+  });
+
+  it("sends one fact in 97 varied failures and rearms on success", () => {
+    const guards = new LoopGuards();
+    const advised: number[] = [];
+    for (let id = 1; id <= 101; id++) {
+      guards.observeCallForAdvice({ name: "lookup", input: { id } }, undefined,
+        id === 98 ? { content: "found" } : { content: "missing", isError: true });
+      const nudge = guards.takePendingRepeatNudge();
+      if (nudge) {
+        expect(nudge).toBe("lookup returned identical error output 3 times in a row.");
+        advised.push(id);
+      }
+    }
+    expect(advised).toEqual([3, 101]);
+  });
+
+  it("matches complete command receipts across durations, never exit code or stderr alone", () => {
+    const guards = new LoopGuards();
+    let serial = 0;
+    function observe(exitCode: number, stdout: string, stderr: string, truncated = false) {
+      const meta = { exitCode, durationMs: ++serial, timedOut: false, outputLimitExceeded: false };
+      guards.observeCallForAdvice({ name: "bash", input: { command: String(serial) } }, undefined, {
+        isError: true, content: renderCommandResult({ ...meta, stdout, stderr,
+          stdoutBytes: stdout.length, stderrBytes: stderr.length }, "failed"),
+        observations: { execution: { ...meta, status: "failed", stdout: { bytes: stdout.length, truncated },
+          stderr: { bytes: stderr.length, truncated: false } } },
+      });
+      return guards.takePendingRepeatNudge();
+    }
+    for (let i = 0; i < 3; i++) {
+      expect(observe(2, "", "")).toBeNull();
+    }
+    for (let i = 0; i < 3; i++) expect(observe(2, "a", "failed", true)).toBeNull();
+    expect(observe(2, "a", "failed")).toBeNull();
+    expect(observe(2, "a", "failed")).toBeNull();
+    expect(observe(2, "b", "failed")).toBeNull();
+    expect(observe(2, "b", "other")).toBeNull();
+    expect(observe(2, "b", "other")).toBeNull();
+    expect(observe(1, "b", "other")).toBeNull();
+    expect(observe(1, "b", "other")).toBeNull();
+    expect(observe(1, "b", "other")).toContain("exit code 1");
+  });
+
+  it("drops stale batch advice and breaks the run on tool changes, waits, resets or incomplete results", () => {
+    const guards = new LoopGuards();
+    const failure = { isError: true, content: "private" };
+    let id = 0;
+    const next = (name = "work") => ({ name, input: { id: ++id } });
+    const fail = () => guards.observeCallForAdvice(next(), undefined, failure);
+    for (const interrupt of [
+      () => guards.observeCallForAdvice(next(), undefined, { content: "ok" }),
+      () => guards.observeCallForAdvice(next("other"), undefined, failure),
+      () => guards.observeCallForAdvice(next(), { waiting: true, version: "v" }, failure),
+      () => guards.observeCallForAdvice(next(), undefined, { ...failure, content: "other" }),
+      () => guards.observeCallForAdvice(next()),
+      () => guards.observeCallForAdvice(next(), undefined, { ...failure, persistedOutput: { ref: "x", path: "x", size: 100 } }),
+      () => guards.resetCallAdvice(),
+    ]) {
+      fail(); fail(); fail();
+      interrupt();
+      expect(guards.takePendingRepeatNudge()).toBeNull();
+      fail(); fail();
+      expect(guards.takePendingRepeatNudge()).toBeNull();
+      fail(); fail();
+      expect(guards.takePendingRepeatNudge()).toContain("identical error output");
+      guards.resetCallAdvice();
+    }
+  });
+
+  it("does not compare blank, oversized or partial output", () => {
+    for (const result of [
+      { content: " " }, { content: "x".repeat(32 * 1024 + 1) },
+      { content: "preview", streamedOutput: { path: "fixture", size: 100 } },
+    ]) {
+      const guards = new LoopGuards();
+      for (let id = 1; id <= 3; id++) {
+        guards.observeCallForAdvice({ name: "work", input: { id } }, undefined, { ...result, isError: true });
+      }
+      expect(guards.takePendingRepeatNudge()).toBeNull();
+    }
+  });
+});
 
 describe("completed-evidence repeat protection", () => {
+  it("warns once after three repeated failures and still allows recovery", async () => {
+    let attempts = 0;
+    const f = fixture(Array.from({ length: 8 }, () => [call()]), work(async () => {
+      attempts++;
+      return attempts === 8 ? { content: "ok" } : { content: "failed", isError: true };
+    }));
+    const result = await f.runner.run({ message: "Process the request" });
+    expect(f.requests.map(p => JSON.stringify(p.messages).includes("effectively the same arguments")))
+      .toEqual([false, false, false, true, false, false, false, false, false]);
+    expect(JSON.stringify(f.requests)).not.toContain("identical error output");
+    expect(attempts).toBe(8);
+    expect(result.meta.termination).toBeUndefined();
+    expect(f.summaries).toHaveLength(0);
+  });
+
+  it.each(["sequential", "parallel"] as const)("advises on repeated %s validation failures despite message edits", async mode => {
+    const batch = (target: string, n: number) => Array.from({ length: n }, (_, i) => ({
+      name: "work", input: { target, message: "revised request " + i },
+    }));
+    const rounds = [
+      batch("a", 2), ...batch("b", 3).map(c => [c]), batch("b", 4), batch("valid", 1), batch("b", 3),
+    ];
+    const f = fixture(rounds, work(async input => {
+      if (input.target === "valid") return { content: "ok" };
+      return { isError: true, content: "Check the requested item.", observations: {
+        inputRejection: { code: "missing_item", target: String(input.target) },
+      } };
+    }, mode));
+    const result = await f.runner.run({ message: "Deliver the work" });
+    const advised = f.requests.map(p => JSON.stringify(p.messages).includes("same validation failure"));
+    expect(advised).toEqual([false, false, false, false, true, false, false, true]);
+    expect(JSON.stringify(f.requests)).not.toContain("missing_item");
+    expect(JSON.stringify(f.requests)).not.toContain("identical error output");
+    expect(JSON.stringify(f.runner.getSession().getMessages())).not.toContain("same validation failure");
+    expect(result.meta.termination).toBeUndefined();
+    expect(f.summaries).toHaveLength(0);
+  });
+
+  it("sends one reminder when identical arguments and verified unchanged effects coincide", async () => {
+    const f = fixture([[call()], [call()], [call()]], work(async () => unchanged()));
+    await f.runner.run({ message: "Check progress" });
+    expect(repeatControl(f.requests[3])).toBe(true);
+    expect(JSON.stringify(f.requests[3])).not.toContain("effectively the same arguments");
+  });
+
   it("a failed feedback request is retried with the same control without replaying tools", async () => {
     let executed = 0;
     const f = fixture(Array.from({ length: 8 }, () => [call()]), work(async () => { executed++; return unchanged(); }));

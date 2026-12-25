@@ -267,6 +267,50 @@ describe('search › searchAll', () => {
       .toEqual([expect.objectContaining({ id: globalAuto.task.id, enabled: false })]);
   });
 
+  it('keeps healthy to-dos searchable beside an unreadable local record and restores it', async () => {
+    const projects = await import('../../../../src/main/features/projects');
+    const todos = await import('../../../../src/main/features/project_tasks');
+    const autos = await import('../../../../src/main/features/auto_tasks');
+    const { projectTaskFile } = await import('../../../../src/main/paths');
+    const project = await projects.createProject(TEST_UID, 'Local project');
+    if (!project.ok) throw new Error('Project fixture failed');
+    const pid = project.project.project_id;
+    const global = await todos.createTask(TEST_UID, '', { content: 'Quarterclose personal checklist', created_by: 'user' });
+    const local = await todos.createTask(TEST_UID, pid, { content: 'Quarterclose project checklist', created_by: 'user' });
+    const automation = await autos.createTask(TEST_UID, { title: 'Quarterclose automation', content: 'Prepare report',
+      enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 } });
+    if (!global.ok || !local.ok || !automation.ok) throw new Error('Task fixture failed');
+    const search = await loadSearch();
+    const query = 'quarterclose';
+    const snapshot = () => search.searchAll(TEST_UID, query, { scope: 'todo' });
+    const ids = [global.task.id, local.task.id].sort();
+    expect((await snapshot()).results.map(row => row.id).sort()).toEqual(ids);
+
+    const file = projectTaskFile(TEST_UID, pid, local.task.id);
+    const original = fs.readFileSync(file);
+    const malformed = '{"version":1,';
+    fs.writeFileSync(file, malformed);
+
+    const partial = await snapshot();
+    expect(partial.results.map(row => row.id)).toEqual([global.task.id]);
+    expect(partial.degradation_code).toBe('todo_scope_unavailable');
+    const pages = [];
+    for await (const page of search.streamSearch(TEST_UID, query, { scope: 'all', chatSnippetRefs: [] })) pages.push(page);
+    expect(pages.at(-1)).toMatchObject({ failed_kinds: ['todo'], pending_kinds: [] });
+    expect(pages.at(-1)?.results.filter(row => row.kind === 'todo').map(row => row.id)).toEqual([global.task.id]);
+    expect(pages.at(-1)?.results.filter(row => row.kind === 'automation').map(row => row.id)).toEqual([automation.task.id]);
+    expect(fs.readFileSync(file, 'utf8')).toBe(malformed);
+
+    fs.writeFileSync(file, original);
+    const recovered = await snapshot();
+    expect(recovered.results.map(row => row.id).sort()).toEqual(ids);
+    expect(recovered.degradation_code).toBeUndefined();
+    const recoveredPages = [];
+    for await (const page of search.streamSearch(TEST_UID, query, { scope: 'todo' })) recoveredPages.push(page);
+    expect(recoveredPages.at(-1)?.failed_kinds).toEqual([]);
+    expect(recoveredPages.at(-1)?.results.map(row => row.id).sort()).toEqual(ids);
+  });
+
   it('returns empty for blank query', async () => {
     const provider = libraryProvider();
     const s = await loadSearch(provider);

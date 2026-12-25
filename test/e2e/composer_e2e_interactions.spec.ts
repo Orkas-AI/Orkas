@@ -1,5 +1,5 @@
 import { composerText, expectComposerText } from './fixtures/composer';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, truncateSync } from 'node:fs';
 import path from 'node:path';
 
 import { expect, test } from './fixtures/orkas';
@@ -58,7 +58,7 @@ test.describe('@ picker keyboard guidance', () => {
 });
 
 test.describe('new chat composer', () => {
-  test('groups both public Orkas API-key models as official models', async ({ appPage, orkas }, testInfo) => {
+  test('groups all three public Orkas API-key models as official models', async ({ appPage, orkas }, testInfo) => {
     const configured = await orkas.invoke<{ ok: boolean; configured: boolean }>(
       'orkasApi.configureAll',
       { apiKey: 'orkas-e2e-public-key-xxxxxxxx' },
@@ -73,15 +73,17 @@ test.describe('new chat composer', () => {
     await expect(officialGroup.locator('.composer-model-menu-group-label'))
       .toHaveText('Orkas built-in models');
     const officialRows = officialGroup.locator('.composer-model-menu-item');
-    await expect(officialRows).toHaveCount(2);
+    await expect(officialRows).toHaveCount(3);
     await expect(officialRows.locator('.composer-model-menu-title-name'))
-      .toHaveText(['Orkas-1.5', 'Orkas-1.5 Pro']);
+      .toHaveText(['Orkas-1.5', 'Orkas-1.5 Pro', 'Orkas-1.5 Max']);
     await expect(officialRows.nth(0).locator('.composer-model-menu-recommended'))
       .toHaveText('Recommended · up to 50% less');
     await expect(officialRows.nth(0).locator('.composer-model-menu-description'))
-      .toContainText('DeepSeek V4.1 Flash · GPT-6 Luna · Claude-Sonnet-5 · Gemini-3.8 Flash');
+      .toContainText('DeepSeek V4.1 Flash · GPT-6 Luna · Claude Haiku 5.5 · Gemini Helium');
     await expect(officialRows.nth(1).locator('.composer-model-menu-description'))
-      .toContainText('GPT-6.1 Sol · Claude Opus 5.5 · Kimi K3');
+      .toContainText('GPT-6.2 Sol · Claude Sonnet 5.6 · Gemini 4 Neon');
+    await expect(officialRows.nth(2).locator('.composer-model-menu-description'))
+      .toContainText('GPT-6.3 Astra · Claude Opus 5.6 · Gemini 4 Carbon');
     const customGroup = appPage.locator(
       '.composer-model-menu-group[data-model-group="custom"]',
     );
@@ -111,15 +113,17 @@ test.describe('new chat composer', () => {
     const settingsOfficialRows = appPage.locator('#settings-entries .entry-row').filter({
       has: appPage.locator('.entry-provider', { hasText: /^Orkas$/ }),
     });
-    await expect(settingsOfficialRows).toHaveCount(2);
-    await expect(settingsOfficialRows.locator('.entry-model-static-name'))
-      .toHaveText(['Orkas-1.5', 'Orkas-1.5 Pro']);
+    await expect(settingsOfficialRows).toHaveCount(3);
+    await expect(settingsOfficialRows.locator('.entry-model-select .ai-select-trigger .ai-select-label'))
+      .toHaveText([/^Orkas-1\.5(?: · \w+)?$/, /^Orkas-1\.5 Pro(?: · \w+)?$/, /^Orkas-1\.5 Max(?: · \w+)?$/]);
     await expect(settingsOfficialRows.nth(0).locator('.entry-model-recommended'))
       .toHaveText('Recommended · up to 50% less');
     await expect(settingsOfficialRows.nth(0).locator('.entry-included-models'))
-      .toContainText('DeepSeek V4.1 Flash · GPT-6 Luna · Claude-Sonnet-5 · Gemini-3.8 Flash');
+      .toContainText('DeepSeek V4.1 Flash · GPT-6 Luna · Claude Haiku 5.5 · Gemini Helium');
     await expect(settingsOfficialRows.nth(1).locator('.entry-included-models'))
-      .toContainText('GPT-6.1 Sol · Claude Opus 5.5 · Kimi K3');
+      .toContainText('GPT-6.2 Sol · Claude Sonnet 5.6 · Gemini 4 Neon');
+    await expect(settingsOfficialRows.nth(2).locator('.entry-included-models'))
+      .toContainText('GPT-6.3 Astra · Claude Opus 5.6 · Gemini 4 Carbon');
     await appPage.locator('#settings-entries').screenshot({ path: testInfo.outputPath('configured-models-en.png') });
   });
 
@@ -403,7 +407,7 @@ test.describe('new chat composer', () => {
     const parentHeightAfter = await parentMenu.evaluate((element) => element.getBoundingClientRect().height);
     expect(Math.abs(parentHeightAfter - parentHeightBefore)).toBeLessThan(1);
     await expect(versionList.locator('.composer-model-menu-version-label'))
-      .toHaveText(['GPT-6.2 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Sol', 'GPT-6.1 Terra',
+      .toHaveText(['GPT-6.3 Astra', 'GPT-6.2 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Sol', 'GPT-6.1 Terra',
         'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6 Luna', 'GPT-5.6 Sol', 'GPT-5.6 Terra', 'GPT-5.6 Luna']);
     await expect(versionList.locator('.composer-model-menu-version-current-dot')).toHaveCount(1);
     await expect(versionList.locator('.composer-model-menu-version-check')).toHaveCount(0);
@@ -1185,10 +1189,8 @@ test.describe('new chat composer', () => {
 
   test('rejects an oversized attachment without leaving a draft chip', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
-    const oversized = orkas.createFixtureFile(
-      'E2E oversized.png',
-      Buffer.alloc(20 * 1024 * 1024 + 1, 0x61),
-    );
+    const oversized = orkas.createFixtureFile('E2E oversized.png', '');
+    truncateSync(oversized, 200 * 1024 * 1024 + 1);
     await orkas.selectFilesOnNextDialog([oversized]);
     await orkas.page.locator('#new-chat-attach-btn').click();
 
@@ -1230,10 +1232,8 @@ test.describe('new chat composer', () => {
   test('partially accepts a mixed valid, oversized, and unsupported attachment batch', async ({ orkas }) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const valid = orkas.createFixtureFile('E2E mixed valid.md', '# accepted\n');
-    const oversized = orkas.createFixtureFile(
-      'E2E mixed oversized.png',
-      Buffer.alloc(20 * 1024 * 1024 + 1, 0x61),
-    );
+    const oversized = orkas.createFixtureFile('E2E mixed oversized.png', '');
+    truncateSync(oversized, 200 * 1024 * 1024 + 1);
     const unsupported = orkas.createFixtureFile('E2E mixed rejected.exe', Buffer.from('not executable'));
     await orkas.selectFilesOnNextDialog([valid, oversized, unsupported]);
     await orkas.page.locator('#new-chat-attach-btn').click();

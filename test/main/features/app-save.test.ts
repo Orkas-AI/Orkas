@@ -103,6 +103,54 @@ describe('Commander application save contract', () => {
     expect(fs.readFileSync(path.join(appDir(created.app.id), 'style.css'), 'utf8')).toBe('h1{color:blue}');
   });
 
+  it('keeps the saved entry for folder updates and rejects an explicitly different entry before saving', async () => {
+    const { call, inspect, saved } = await setup();
+    const folder = path.join(workspace, 'quote'); fs.mkdirSync(folder);
+    const original = path.join(folder, 'quote.html');
+    const alternate = { path: 'quote/index.html' };
+    fs.writeFileSync(original, '<h1>Original quote</h1>');
+    const created = await call({ path: 'quote' });
+    const appId = created.app.id;
+    const revision = await inspect({ path: 'quote' });
+    fs.writeFileSync(path.join(folder, 'index.html'), '<h1>New page</h1>');
+    fs.writeFileSync(original, '<h1>Updated quote</h1>');
+
+    expect(await call({ ...alternate, action: 'inspect' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(await call({ ...alternate, mode: 'update', ...revision })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(await call({ ...alternate, ...revision })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Original quote</h1>');
+    expect(await call({ path: 'quote', mode: 'update', ...revision })).toMatchObject({ action: 'updated', app: { id: appId } });
+    expect(saved.resolveSavedAppIndex(uid, appId)).toMatchObject({ ok: true, absPath: path.join(appDir(appId), 'quote.html') });
+    expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Updated quote</h1>');
+
+    const copy = await call({ ...alternate, mode: 'new' });
+    expect(copy).toMatchObject({ status: 'saved', action: 'created' });
+    expect(copy.app.id).not.toBe(appId);
+    expect(saved.resolveSavedAppIndex(uid, copy.app.id)).toMatchObject({ ok: true, absPath: path.join(appDir(copy.app.id), 'index.html') });
+  });
+
+  it('reports a missing saved entry during inspection and save even when the folder has no other HTML', async () => {
+    const { call, inspect, saved } = await setup();
+    const folder = path.join(workspace, 'quote'); fs.mkdirSync(folder);
+    const html = path.join(folder, 'quote.html');
+    const source = { path: 'quote' };
+    fs.writeFileSync(html, '<h1>Original quote</h1>');
+    const appId = (await call(source)).app.id;
+    const revision = await inspect(source);
+    const other = path.join(folder, 'about.html');
+    fs.renameSync(html, other);
+
+    for (const hasOtherHtml of [true, false]) {
+      if (!hasOtherHtml) fs.unlinkSync(other);
+      expect.soft(await call({ ...source, action: 'inspect' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_missing' });
+      expect.soft(await call({ ...source, ...revision, mode: 'update' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_missing' });
+      expect.soft(await saved.saveFromPath(uid, folder, { sourceCid: cid, mode: 'auto', fenceRoots: [workspace] }))
+        .toEqual({ ok: false, error: 'app_edit_entry_missing' });
+      expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Original quote</h1>');
+      expect(saved.listSavedApps(uid).map(app => app.id)).toEqual([appId]);
+    }
+  });
+
   it('rejects invalid declared SDK manifests before saving either source, then accepts the corrected bundle', async () => {
     const { artifacts, call, saved, tool } = await setup();
     const folder = path.join(workspace, 'equipment'); fs.mkdirSync(folder);

@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { runInNewContext } from 'node:vm';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -54,7 +55,7 @@ describe('the VideoStudio package', () => {
     const reference = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/timeline.md'), 'utf8');
     const blocks = [...reference.matchAll(/```(json|html)\n([\s\S]*?)\n```/g)];
     const examples = blocks.filter((block) => block[1] === 'json').map((block) => JSON.parse(block[2]));
-    const manifest = parseVideoManifest(examples.find((value) => value.schema_version === 3)).manifest!;
+    const manifest = parseVideoManifest(examples.find((value) => value.schema_version === 4)).manifest!;
     const assets = examples.find((value) => Array.isArray(value.assets)).assets;
     const product = examples.find((value) => Array.isArray(value.facts));
     const html = blocks.find((block) => block[1] === 'html')![2];
@@ -113,7 +114,16 @@ describe('the VideoStudio package', () => {
     // 2026-12-06: four of six talk-to-camera runs lost on captions each run wrote by script
     // (words rewritten, a sentence at once, a line off the frame). Spoken words go through `captions`.
     expect(edit).toContain('Other ops: `captions`, `burnsubs`');
-    expect(edit).toContain('To caption what someone says in the video, transcribe the finished cut with `speech.transcribe` (`timestamps: "word"`) and run `--op captions --input render/cut.mp4 --transcript <that transcript> --output subs/captions.srt`, then `burnsubs` that file. It writes the words as heard, one short phrase at a time in step with the speech, each line fitting the frame. `--emphasis 三个坑,20%` highlights those words or numbers wherever they are said; `--fixes \'{"户眼":"护眼"}\'` corrects words the transcript misheard; the result names any it did not find.');
+    expect(edit).toContain('To caption what someone says in the video, transcribe the finished cut with `speech.transcribe` (`timestamps: "word"`) and run `--op captions --input render/cut.mp4 --transcript <that transcript> --output subs/captions.srt`, then `burnsubs` that file. It writes the words as heard, one short phrase at a time in step with the speech, each line fitting the frame. `--emphasis 浇透,9天` highlights those words or numbers wherever they are said; `--fixes \'{"交透":"浇透"}\'` corrects words the transcript misheard; the result names any it did not find. `--headings \'{"再说换盆":"换盆：只大一圈"}\'` shows each heading');
+    // Review 2026-12-11 VIDEO-1: the examples were the talking-head case's own topic, number and first
+    // heading and a lamp fixture's mishearing; a run copied "20%" into a talk that says 两成. They must
+    // not come back in the Skill, its reference or the tool's error examples.
+    const captionSources = [
+      edit,
+      fs.readFileSync(path.join(packageDir, 'skills/stage-edit/references/transcript-and-screen-grounded-editing.md'), 'utf8'),
+      fs.readFileSync(path.join(packageDir, 'skills/stage-edit/scripts/edit_video.js'), 'utf8'),
+    ];
+    for (const source of captionSources) expect(source).not.toMatch(/三个坑|规则太复杂|户眼|无极|"康"|heard as 康|20%/);
     expect(edit).toContain('For other caption text, put the intended caption characters directly in a UTF-8 subtitle file with `write_file`');
     const grounded = fs.readFileSync(path.join(packageDir, 'skills/stage-edit/references/transcript-and-screen-grounded-editing.md'), 'utf8').replace(/\s+/g, ' ');
     expect(grounded).toContain('**Auto-captions:** make the `.srt` with `--op captions` from a transcript of the finished cut, not of the source: every cut moves the times after it. Pass misheard names, numbers and product words in `--fixes`');
@@ -234,6 +244,8 @@ describe('the VideoStudio package', () => {
     const stops = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8').split('## When to stop and ask')[1].split('## Changing a video')[0];
     expect(stops).toMatch(/paid image or video.*authorization/i);
     expect(modelText.some(row => /host shows.*price|available credits|credits_per_second|music_capabilities|separation_capabilities|music_status|separation_status/.test(row.text))).toBe(false);
+    expect(spend).toMatch(/configured model may incur separate costs/);
+    expect(spend).toMatch(/never describe the work as free/);
   });
 
   it('routes presenter videos and selling formats to their on-demand guidance', () => {
@@ -581,18 +593,31 @@ describe('the VideoStudio package', () => {
     expect(fallback).toMatch(/Static-image zooms cannot silently replace required product motion/);
   });
 
+  it('keeps production modes, storyboard review and external billing authorization separate', () => {
+    const entry = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    expect(entry).toMatch(/Quick[^.]*check only[^.]*operation/i);
+    expect(entry).toMatch(/Smart[^.]*review[^.]*once[^.]*before[^.]*production/i);
+    expect(entry).toMatch(/Director[^.]*each stage[^.]*whole[^.]*before[^.]*board/i);
+    expect(entry).toMatch(/up to 60 seconds and 15 shots, or a change to a video already approved or delivered, needs no confirmation/i);
+    expect(entry).toContain('user_review:true');
+    expect(entry).toContain('confirmed_in_chat:true');
+    expect(entry).toContain('A paid image or video attempt lacks');
+    expect(entry).not.toContain('Do not present a plan, a preview or a draft for approval on the way');
+    expect(agent.workflow).not.toContain('Do not present a plan or preview for approval unless the user asked');
+  });
+
   // 2026-11-18: an eight-minute edit was made whole without a check, rejected, and its rework ran out
   // of credits; the opening "work straight through" sentence outweighed the 2-minute exception later on.
   it('ships a representative part first for a video over about 2 minutes, made or edited, and keeps short ones straight through', () => {
     const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
     const finished = skill.split('## Finished video')[1]?.split('## Production routes')[0] ?? '';
-    expect(finished).toContain('Do not present a plan, a preview or a draft for approval on the way: the user reacts to the finished video, and changing a short one is cheap. A finished video over about 2 minutes is the exception, whether you make it or edit the user\'s footage: first finish one representative part of 30 to 60 seconds with everything the whole will have (look, captions, music, inserted pictures, pace), ship it, say in one line how the rest follows, and make the whole once the user agrees. If it must follow a script you write word for word, show that script first instead. A script the user gave is theirs: make it as written, without showing it back.');
+    expect(finished).toContain('A local edit to a long video does not repeat sample review. A finished video over about 2 minutes is the exception, whether you make it or edit the user\'s footage: first finish one representative part of 30 to 60 seconds with everything the whole will have (look, captions, music, inserted pictures, pace), ship it, say in one line how the rest follows, and make the whole once the user agrees. If it must follow a script you write word for word, show that script first instead. A script the user gave is theirs: make it as written, without showing it back.');
     const stop = skill.split('## When to stop and ask')[1]?.split('## Changing a video')[0] ?? '';
     expect(stop).toContain('- A finished video would run over about 2 minutes: ship its representative part first, or the script you wrote for it when it must follow that script word for word (Finished video above). Never stop to show the user a script they gave.');
     // 2026-11-24: a talk to camera with a few misheard words stopped three turns asking for the script.
     expect(stop).toContain('- You need something only the user has. The words spoken in a recording are not that: caption them from the transcript, which is not inventing them, and name in your reply any you were unsure of.');
     expect(fs.readFileSync(path.join(packageDir, 'skills/stage-edit/references/transcript-and-screen-grounded-editing.md'), 'utf8').replace(/\s+/g, ' '))
-      .toContain('With neither, correct what the sentence around a word makes plain (坑 heard as 康) and keep the rest as heard; do not stop to ask the user for a script.');
+      .toContain('With neither, correct what the sentence around a word makes plain (浇透 heard as 交透) and keep the rest as heard; do not stop to ask the user for a script.');
     expect(stop).not.toContain('Rework would be expensive');
     const workflow = JSON.parse(fs.readFileSync(path.join(packageDir, 'agent.json'), 'utf8')).workflow;
     expect(workflow).toContain('A finished video over about 2 minutes first ships a representative 30 to 60 second part for the user to approve, as `video-studio` describes, or the script you wrote for it when it must follow that script word for word; a script the user gave is made as written, not shown back.');
@@ -712,10 +737,10 @@ describe('the VideoStudio package', () => {
 
   it('ships the screen demo helper with every step its reference shows', () => {
     const helper = fs.readFileSync(path.join(packageDir, 'skills', 'video-studio', 'assets', 'vendor', 'screen-demo.js'), 'utf8');
-    const timeline = fs.readFileSync(path.join(packageDir, 'skills', 'video-studio', 'references', 'timeline.md'), 'utf8');
-    expect(timeline).toContain('./assets/vendor/screen-demo.js');
-    const start = timeline.indexOf("ScreenDemo('[data-scene-id");
-    const example = timeline.slice(start, timeline.indexOf('```', start));
+    const interfaceGuide = fs.readFileSync(path.join(packageDir, 'skills', 'video-studio', 'references', 'interface.md'), 'utf8');
+    expect(interfaceGuide).toContain('./assets/vendor/screen-demo.js');
+    const start = interfaceGuide.indexOf("ScreenDemo('[data-scene-id");
+    const example = interfaceGuide.slice(start, interfaceGuide.indexOf('```', start));
     const steps = [...example.matchAll(/^\s*\.([a-z]+)\(/gm)].map((match) => match[1]);
     expect(steps.length).toBeGreaterThan(3);
     for (const step of steps) expect(helper).toContain(`Demo.prototype.${step} = function`);
@@ -723,6 +748,223 @@ describe('the VideoStudio package', () => {
     expect(helper).not.toMatch(/\bfetch\(|XMLHttpRequest|https?:\/\/(?!www\.w3\.org)|setTimeout|setInterval|Date\.now|requestAnimationFrame/);
     const productSource = fs.readFileSync(path.join(packageDir, 'skills', 'video-craft', 'references', 'product-source.md'), 'utf8');
     expect(productSource).toContain('`screen-demo.js`');
+  });
+
+  it('routes realistic 3D materials before scripting, with local-only fallback and a final pixel review', () => {
+    const read = (file: string) => fs.readFileSync(path.join(packageDir, 'skills/video-studio', file), 'utf8');
+    const skill = read('SKILL.md');
+    const materials = skill.split('## 2. Material')[1].split('## 3. Make')[0];
+    expect(materials).toContain('](references/blender.md)');
+    expect(materials).toContain('3D model');
+    const guide = read('references/blender.md');
+    const plan = guide.split('## Steps')[0];
+    expect(plan).toMatch(/stock\.search[^#]*hdri[^#]*texture/i);
+    expect(plan).toMatch(/offline/i);
+    expect(plan).toMatch(/procedural/i);
+    expect(guide).toContain('kit.contact(');
+    expect(guide).toContain('review.png');
+    expect(skill.split('## 5. Deliver')[1]).toMatch(/3D[^.]*contact[^.]*background/i);
+  });
+
+  it('draws an open request by default, and says in one place what is generated instead', () => {
+    const read = (file: string) => fs.readFileSync(path.join(packageDir, 'skills/video-studio', file), 'utf8');
+    const materials = read('SKILL.md').split('## 2. Material')[1].split('## Material fallback')[0].replace(/\s+/g, ' ');
+    const rule = materials.split('Draw by default.')[1].split('Stock never stands in')[0];
+    expect(rule).toContain('need:"graphics"');
+    for (const generated of [/user asks for them/, /picks a video model/, /lifelike or filmed/, /acting out a story/, /real product in use/]) expect(rule).toMatch(generated);
+    expect(read('references/direction.md')).toContain('`motion` only where [Material](../SKILL.md#2-material)');
+  });
+
+  it('limits Blender preview and render repairs for a shot to a first check plus two repairs, as delivery is', () => {
+    const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/blender.md'), 'utf8');
+    const steps = guide.split('## Steps')[1].split('## Visual review')[0];
+    expect(steps).toMatch(/repairs for a shot[^.]*first\s+check\s+plus\s+at\s+most\s+two\s+repairs[^.]*still\s+fails[^.]*kept/i);
+    // An open-ended "until it is right" loop would contradict the limit.
+    expect(steps).not.toMatch(/\buntil the framing/i);
+  });
+
+  it('guides 3D scenes with the three.js release it ships, mapped the way the page check resolves it', async () => {
+    const { extractModuleScriptRefs, parseHtmlStructure } = await import('../../../src/main/features/video_studio_html_check');
+    const kit = path.join(packageDir, 'skills/video-studio/assets/vendor/three');
+    const record = JSON.parse(fs.readFileSync(path.join(kit, 'orkas-vendor.json'), 'utf8'));
+    const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/three.md'), 'utf8');
+    const skill = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    expect(skill.split('## 3. Make')[1].split('## 4.')[0]).toContain('](references/three.md)');
+    // The model writes code for the release the guide names, so it must be the one shipped.
+    expect(guide).toContain(`three.js r${record.revision} (${record.version})`);
+    const html = /```html\n([\s\S]*?)\n```/.exec(guide)![1];
+    const structure = parseHtmlStructure(html);
+    const importmap = structure.tags.find((tag) => tag.tagName === 'script' && tag.attrs.type === 'importmap');
+    expect(JSON.parse(importmap!.rawText!).imports).toEqual(record.importmap);
+    const modules = extractModuleScriptRefs(structure);
+    expect(modules.unresolved).toEqual([]);
+    expect(modules.importmapErrors).toEqual([]);
+    for (const { ref } of modules.refs) {
+      expect(fs.existsSync(path.join(kit, ref.replace('./assets/vendor/three/', ''))), ref).toBe(true);
+    }
+    // Every addon the guide lists is in the kit.
+    const addons = guide.split('Addons under `three/addons/`:')[1].split('Nothing else')[0];
+    const named = [...addons.matchAll(/`([\w/.]+\.js)`/g)].map((match) => match[1]);
+    const passes = [...addons.split('`postprocessing/`')[1].matchAll(/`(\w+)`/g)].map((match) => `postprocessing/${match[1]}.js`);
+    expect(named.length + passes.length).toBeGreaterThan(10);
+    for (const file of [...named, ...passes]) expect(record.files[`addons/${file}`], file).toBeTruthy();
+    const manifest = parseVideoManifest({
+      schema_version: 3,
+      id: 'main',
+      label: 'Turn',
+      canvas: { width: 1080, height: 1920, fps: 30 },
+      scenes: [{ id: 'turn', duration: 3, text: { headline: { value: 'Made to last' } } }],
+    }).manifest!;
+    expect(compileVideoPage({ html, manifest, product: null, baseHref: 'file:///example/videos/main/' }).issues).toEqual([]);
+  });
+
+  it('teaches a page where restyling one scene leaves every other scene as rendered', () => {
+    const reference = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/timeline.md'), 'utf8');
+    const blocks = [...reference.matchAll(/```(json|html)\n([\s\S]*?)\n```/g)];
+    const examples = blocks.filter((block) => block[1] === 'json').map((block) => JSON.parse(block[2]));
+    const manifest = parseVideoManifest(examples.find((value) => value.schema_version === 4)).manifest!;
+    const product = examples.find((value) => Array.isArray(value.facts));
+    const page = blocks.find((block) => block[1] === 'html')![2];
+    const compile = (html: string) => {
+      const compiled = compileVideoPage({ html, manifest, product, baseHref: 'file:///example/videos/main/' });
+      expect(compiled.issues).toEqual([]);
+      return compiled;
+    };
+    const before = compile(page);
+    // One edit per scene, to the size of words only that scene shows.
+    const edits = { hook: ['font-size: 72px', 'font-size: 80px'], price: ['font-size: 120px', 'font-size: 96px'] };
+    expect(Object.keys(edits)).toEqual(manifest.scenes.map((scene) => scene.id));
+    for (const [id, [from, to]] of Object.entries(edits)) {
+      expect(page.split(from)).toHaveLength(2);
+      const after = compile(page.replace(from, to));
+      expect(after.shared).toBe(before.shared);
+      const changed = Object.keys(before.scenes)
+        .filter((scene) => JSON.stringify(after.scenes[scene]) !== JSON.stringify(before.scenes[scene]));
+      expect(changed).toEqual([id]);
+      // A style element reaches the whole page, so one inside a scene must name that scene:
+      // otherwise it also restyles scenes whose finished pictures are kept.
+      const own = [...before.scenes[id].subtree.matchAll(/<style>([\s\S]*?)<\/style>/g)].map((match) => match[1]).join('');
+      let depth = 0;
+      let outer = '';
+      for (const char of own) {
+        if (char === '}') depth -= 1;
+        if (depth === 0) outer += char;
+        if (char === '{') depth += 1;
+      }
+      const selectors = outer.split(/[{}]+/).map((selector) => selector.trim()).filter(Boolean);
+      expect(selectors.length).toBeGreaterThan(0);
+      for (const selector of selectors.flatMap((list) => list.split(','))) {
+        expect(selector.trim().startsWith(`[data-scene-id="${id}"]`), selector).toBe(true);
+      }
+    }
+  });
+
+  it('ends source discovery when the supplied files resolve and searches only for gaps', () => {
+    const start = agent.workflow.split('### 2. Brief')[0];
+    expect(start).toMatch(/probe user references[^.]*then exact [^.]*paths/i);
+    expect(start).toMatch(/(?:do not|never) list (?:folders|directories)[^.]*all inputs resolve/i);
+    expect(start).toMatch(/(?:gaps|missing inputs)[^.]*`assets\.json` before targeted search/i);
+    expect(start).toMatch(/`video\.status` only if [^.]*production [^.]*unclear/i);
+  });
+
+  it('keeps unrelated saved changes when the user chooses the current canvas for a local edit', () => {
+    const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/SKILL.md'), 'utf8');
+    const edit = guide.split(/\n\s*\n/).find(p => /explicit[^.]*local edit[^.]*current canvas/i.test(p)) ?? '';
+    expect(edit).toMatch(/(?:keep|preserve)[^.]*else[^.]*saved/i);
+    expect(edit).toMatch(/(?:do not|don't) ask[^.]*confirm[^.]*just because[^.]*earlier chat/i);
+    expect(edit).toMatch(/standing requirements[^.]*locks[^.]*approvals/i);
+  });
+
+  it('takes original page motion from an internal design through to frame review without another stop', () => {
+    const guide = (file: string) => fs.readFileSync(path.join(packageDir, 'skills', file), 'utf8').replace(/\s+/g, ' ');
+    const root = guide('video-studio/SKILL.md');
+    const make = root.split('## 3. Make')[1].split('## 4. Check')[0];
+    const check = root.split('## 4. Check')[1].split('## 5. Deliver')[0];
+    // Read the file linked from Make, not a design guide that the author never encounters.
+    const link = make.match(/\]\((references\/motion-design\.md)\)/);
+    expect(link, 'page authoring must reach the motion brief').toBeTruthy();
+    const design = guide('video-studio/' + link![1]);
+    // The production tree and format guide were both leading with the manifest and HTML.
+    expect(root).toMatch(/videos\/main\/SPEC\.md.*?videos\/main\/manifest\.json.*?videos\/main\/index\.html/);
+    const format = guide('video-studio/references/timeline.md').split('## manifest.json')[0];
+    expect(format).toMatch(/original .*?motion.*?SPEC\.md.*?manifest\.json.*?index\.html/i);
+    expect(make).toMatch(/after .*?(?:approval|review|confirmation).*?before .*?page.*?SPEC\.md/i);
+    expect(make).toMatch(/(?:original|custom).*?motion/i);
+    expect(make).toMatch(/(?:skip|omit|no .*?needed).*?(?:trim|caption|cut)/i);
+    expect(design).toMatch(/(?:internal|private).*?(?:no|without).*?(?:approval|confirmation)/i);
+    expect(design).toMatch(/(?:size|dimensions).*?scale.*?(?:duration|timing).*?easing/i);
+    expect(design).toMatch(/(?:phrase|word).*?(?:contact|trigger).*?response/i);
+    expect(design).toMatch(/(?:revise|update).*?affected.*?lock/i);
+    expect(check).toMatch(/SPEC\.md.*?(?:frames|times)/i);
+    expect(check).toMatch(/Direct cuts.*?video\.ship/);
+    expect(check).toContain('SRT or VTT');
+    expect(check).toContain('12 `times`');
+    expect(check).toMatch(/`source_path`.*`reference\.inspect`.*original reference.*replacement footage/i);
+    expect(check).toMatch(/checks before `video\.render` and `video\.ship`/i);
+    expect(root).toMatch(/a generated shot is still wrong after 2 retries/i);
+    expect(root).toMatch(/existing rework limit/i);
+    expect(check).toMatch(/advisory/i);
+    for (const source of [root, guide('frontend-design/SKILL.md'), guide('design-system-importer/SKILL.md')]) {
+      expect(source).not.toMatch(/do not write a design document|straight into .*?CSS/i);
+    }
+    expect(agent.workflow).not.toContain('SPEC.md');
+  });
+
+  it('demonstrates distinct motion and check times within one spoken line before page authoring', () => {
+    const read = (file: string) => fs.readFileSync(path.join(packageDir, 'skills/video-studio', file), 'utf8');
+    const make = read('SKILL.md').split('## 3. Make')[1].split('## 4. Check')[0];
+    expect(make).toMatch(/SPEC\.md[^\n]*scale[^\n]*easing[^\n]*(?:phrase|word|beat)/i);
+    // A walkthrough author may open the interface guide directly, skipping the general brief.
+    expect(make).toContain('references/interface.md');
+    const design = read('references/interface.md').split('### Seekable interface actions')[0];
+    expect(design).toMatch(/SPEC\.md[\s\S]*?one line per (?:visible )?(?:change|action)/i);
+    // The example teaches by timing visible states. It must not supply an animation implementation.
+    const example = design.match(/```text\n([\s\S]+?)\n```/)?.[1] ?? '';
+    const times = [...example.matchAll(/^(\d+\.\d+)s\s+(.+)$/gm)];
+    const at = (action: RegExp) => Number(times.find(([, , text]) => action.test(text))?.[1]);
+    expect(at(/move|travel/i)).toBeLessThan(at(/contact/i));
+    expect(at(/contact/i)).toBeLessThan(at(/open|expand/i));
+    expect(at(/open|expand/i)).toBeLessThan(at(/highlight/i));
+    expect(example).not.toMatch(/function |=>|gsap\./);
+  });
+
+  it('replays the installed pointer and typing example at arbitrary preview times', () => {
+    const guide = fs.readFileSync(path.join(packageDir, 'skills/video-studio/references/interface.md'), 'utf8');
+    const code = guide.split('### Seekable interface actions')[1]?.split('```js')[1]?.split('```')[0];
+    expect(code).toBeTruthy();
+    // Use the actual snippet. A contact frame must also work before any earlier frame has played.
+    const sample = runInNewContext(code + '\n({pointerAt, typedAt})', {}, { timeout: 500 });
+    const pointer = (t: number) => sample.pointerAt(t, 1, 2, [10, 30], [70, 50]);
+    expect(pointer(2)).toMatchObject({ x: 70, y: 50, pressed: true, reached: true });
+    expect(pointer(1.5)).toMatchObject({ x: 40, y: 40, pressed: false, reached: false });
+    expect(pointer(0)).toMatchObject({ x: 10, y: 30, reached: false });
+    expect(pointer(3)).toMatchObject({ x: 70, y: 50, pressed: false, reached: true });
+    const typed = (t: number) => sample.typedAt(t, 2, 4, '查找📁表');
+    expect([4, 2, 3.5, 1, 3].map(typed)).toEqual(['查找📁表', '', '查找📁', '', '查找']);
+  });
+
+  it('connects a page-built walkthrough from the brief to the spoken cues and final-file review', () => {
+    const guide = (file: string) => fs.readFileSync(path.join(packageDir, 'skills', file), 'utf8').replace(/\s+/g, ' ');
+    const studio = guide('video-studio/SKILL.md');
+    const direction = guide('video-studio/references/direction.md').split('### Interface walkthroughs')[1]?.split('## Framing')[0] ?? '';
+    const interfaceGuide = guide('video-studio/references/interface.md');
+    const plan = guide('video-craft/references/explainer.md').split('## Plan')[1].split('## Show it')[0];
+    const source = guide('video-craft/references/product-source.md').split('## What the page is for')[0];
+    expect(studio.split('## 3. Make')[0]).toContain('references/direction.md#interface-walkthroughs');
+    expect(direction).toMatch(/group[^.]*task[^.]*narration/i);
+    expect(direction).toMatch(/(?:revision|edit).*affected cues.*joins/i);
+    expect(direction).toMatch(/`start`.*`action`.*`end`.*`accept`/);
+    expect(plan).toMatch(/same (?:screen|interface).*spoken cue/i);
+    expect(source).toMatch(/source code.*(?:icons|logo).*controls/i);
+    expect(interfaceGuide).toMatch(/manifest\.json.*(?:shot|scene) ID.*(?:cue|timing)/i);
+    expect(interfaceGuide).toMatch(/(?:previous|prior|preceding).*state.*(?:scroll|selection)/i);
+    expect(interfaceGuide).toMatch(/(?:pointer|cursor).*target.*same coordinate/i);
+    expect(interfaceGuide).toMatch(/result on its spoken cue.*comparison when named/i);
+    expect(interfaceGuide).toMatch(/(?:source|recording) already shows both.*without altering/i);
+    const check = studio.split('## 4. Check')[1].split('## 5. Deliver')[0];
+    expect(check).toMatch(/video\.sheet.*`times`.*(?:press|contact).*response/i);
+    expect(check).toMatch(/(?:early|premature).*phone size/i);
+    expect(studio.split('## 5. Deliver')[1]).toMatch(/(?:walkthrough|interface).*export.*(?:cue|moment)/i);
   });
 
   it('names only operations the tool has', () => {

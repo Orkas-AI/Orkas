@@ -213,9 +213,15 @@ describe('Web Assist renderer wiring', () => {
     // The failure log names the outcome, never the user's file.
     expect(JSON.stringify(warn.mock.calls)).not.toContain('/work/site');
     expect(await context.openLocalPage('')).toBe(false);
+    expect(await context.openLocalPage({ artifactId: '', path: '/unrelated.html' })).toBe(false);
+    invoke.mockResolvedValueOnce({ ok: true, tab_id: 'tab-design', state: { active_tab_id: 'tab-design' } });
+    expect(await context.openLocalPage({ artifactId: 'draft', conversationId: 'other', path: '/unrelated.html' })).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith('webAssist.openLocalPage', { artifactId: 'draft', conversationId: 'a' });
+    expect(context.activeTabByCid.get('a')).toBe('tab-design');
     context.activeView = 'settings';
     expect(await context.openLocalPage('/work/site/index.html')).toBe(false);
-    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(await context.openLocalPage({ artifactId: 'draft' })).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(4);
   });
 
   function activityContext(invoke: ReturnType<typeof vi.fn>) {
@@ -793,6 +799,67 @@ describe('Web Assist renderer wiring', () => {
     }
     expect(context.stripState({ assistant_controlled: true })).toMatchObject({ text: 'AI can operate this page' });
     expect(context.stripState({})).toBeNull();
+  });
+
+  function taskPanelContext() {
+    const { context } = browserVisibilityContext();
+    context.window.orkas = {};
+    Object.assign(context, {
+      panelCid: '', contextEpoch: 0, activationInFlight: null, windowPresented: true,
+      activityListEl: null, setActivityOpen() {}, setExpanded() {}, ensureShell() {},
+      ensureDefaultTab() {}, cancelAnnotation() {}, closeFind() {}, revealCurrentTask() {},
+      log: { warn: vi.fn() },
+    });
+    vm.runInContext(webAssistSource.slice(webAssistSource.indexOf('  function updateContext('),
+      webAssistSource.indexOf('  function setResizing()')), context);
+    vm.runInContext(webAssistSource.slice(webAssistSource.indexOf('  function ensureMainActiveTab('),
+      webAssistSource.indexOf('  function modalIsOpen()')), context);
+    return context;
+  }
+
+  it.each(['closed', 'files', 'attachments', 'browser'])('waits for the destination panel (%s) before waking a task page', async destination => {
+    const context = taskPanelContext();
+    const calls: string[] = [];
+    Object.assign(context, {
+      selectedTab: () => context.activeCid === 'b' ? { tab_id: 'sleeping', suspended: true } : null,
+      renderState() { context.ensureMainActiveTab(); context.syncVisibility(); },
+    });
+    context.window.orkas.invoke = vi.fn((method: string) => {
+      if (method === 'webAssist.activateTab') calls.push(context.activeCid);
+      return new Promise(() => {});
+    });
+    context.setPanelState(true, 'browser', 'a', 'user');
+    // boot.setView publishes the new task before ConversationInfo.bind restores its drawer.
+    context.setContext('conversation', 'b');
+    expect(calls).toEqual([]);
+    context.setPanelState(destination !== 'closed', destination, 'b', 'resume');
+    expect(calls).toEqual(destination === 'browser' ? ['b'] : []);
+  });
+
+  it('ignores a late tab activation after a rapid switch away and back', async () => {
+    const context = taskPanelContext();
+    const pending: Array<(result: unknown) => void> = [];
+    const render = vi.fn();
+    Object.assign(context, {
+      selectedTab: () => ({ tab_id: 'same', suspended: true }), renderState: render });
+    context.window.orkas.invoke = (method: string) => new Promise(resolve => {
+      if (method === 'webAssist.activateTab') pending.push(resolve);
+    });
+    context.setPanelState(true, 'browser', 'a', 'resume');
+    context.ensureMainActiveTab();
+    context.setContext('conversation', 'b');
+    context.setPanelState(false, 'files', 'b', 'resume');
+    context.setContext('conversation', 'a');
+    context.setPanelState(true, 'browser', 'a', 'resume');
+    context.ensureMainActiveTab();
+    render.mockClear();
+    pending[0]({ ok: true, state: { old: true } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(render).not.toHaveBeenCalled();
+    expect(pending).toHaveLength(2);
+    pending[1]({ ok: true, state: { latest: true } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(render).toHaveBeenCalledExactlyOnceWith({ latest: true });
   });
 
   it('wakes an inactive selection only when the user actually shows the task browser', async () => {
@@ -1586,6 +1653,8 @@ describe('bringing the browser page into the chat input', () => {
       uiToast: vi.fn(), log: { warn: vi.fn() }, renderState: vi.fn(),
       activeCid: 'task-a', activeView: 'conversation', currentState: null, annotating: null,
       addToChatBtn: { disabled: false },
+      _chatAttachBeginOperation: () => () => {},
+      _queueAttachmentOptions: () => ({}),
       selectedTab: () => ({ tab_id: 'tab-1', display_url: 'https://shop.example.com/orders' }),
       window: {
         orkas: { invoke },
@@ -1649,6 +1718,21 @@ describe('bringing the browser page into the chat input', () => {
     h.context.appendToChatInput('LINE');
     expect(h.text()).toBe('First\nLINE');
     expect(h.context.composerNotify).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['toggleAnnotate', 'addPageToChat'])('guards %s like a file import until capture settles', async action => {
+    const h = harness();
+    const release = vi.fn();
+    h.context._chatAttachBeginOperation = vi.fn().mockReturnValueOnce(null).mockReturnValue(release);
+    h.context._queueAttachmentOptions = () => ({ displacedNames: ['other.png'] });
+    await h.context[action]();
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.context.uiToast).toHaveBeenCalled();
+    h.invoke.mockResolvedValueOnce({ ok: false, code: 'capture_failed' });
+    await h.context[action]();
+    expect(h.invoke.mock.calls[0][1]).toMatchObject({ conversationId: 'task-a', displacedNames: ['other.png'] });
+    expect(release).toHaveBeenCalledOnce();
+    expect(h.context.window.addChatDraftAttachment).not.toHaveBeenCalled();
   });
 
   it('adds a picked element as a chip and a line, and nothing when the pick is cancelled', async () => {

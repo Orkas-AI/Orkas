@@ -224,6 +224,7 @@ describe('CLI installation ownership', () => {
     ['kimi', '@moonshot-ai/kimi-code', 'kimi'],
     ['copilot', '@github/copilot', 'copilot'],
     ['mcode', '@minimax-ai/code', 'mcode'],
+    ['gemini', '@google/gemini-cli', 'gemini'],
   ] as const)('updates the owning npm prefix for %s', async (type, pkg, alias) => {
     const packageRoot = path.join(root, 'lib', 'node_modules', pkg);
     const entry = executable(path.join(packageRoot, 'bin', alias), '');
@@ -388,17 +389,20 @@ describe('CLI installation ownership', () => {
     } finally { Object.defineProperty(process, 'platform', descriptor); }
   });
 
-  it.skipIf(process.platform === 'win32')('keeps Homebrew ownership when its formula wraps a global npm layout', async () => {
-    const prefix = path.join(root, 'Cellar', 'opencode', '1.2.27', 'libexec');
-    const packageRoot = path.join(prefix, 'lib', 'node_modules', 'opencode-ai');
-    const entry = executable(path.join(packageRoot, 'bin', 'opencode'), '');
-    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: 'opencode-ai' }));
+  it.skipIf(process.platform === 'win32').each([
+    ['opencode', 'opencode', 'opencode-ai'],
+    ['gemini', 'gemini-cli', '@google/gemini-cli'],
+  ] as const)('keeps Homebrew ownership when the %s formula wraps a global npm layout', async (cli, formula, pkg) => {
+    const prefix = path.join(root, 'Cellar', formula, '1.2.27', 'libexec');
+    const packageRoot = path.join(prefix, 'lib', 'node_modules', pkg);
+    const entry = executable(path.join(packageRoot, 'bin', cli), '');
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: pkg }));
     executable(path.join(prefix, 'bin', 'npm'), '');
     const brew = executable(path.join(root, 'bin', 'brew'), '');
-    const bin = path.join(root, 'bin', 'opencode'); fs.symlinkSync(entry, bin);
-    expect(await planCliUpgrade('opencode', bin)).toEqual({ method: 'brew', command: fs.realpathSync(brew), args: ['upgrade', 'opencode'] });
+    const bin = path.join(root, 'bin', cli); fs.symlinkSync(entry, bin);
+    expect(await planCliUpgrade(cli, bin)).toEqual({ method: 'brew', command: fs.realpathSync(brew), args: ['upgrade', formula] });
     fs.unlinkSync(brew);
-    expect(await planCliUpgrade('opencode', bin)).toMatchObject({ method: 'unavailable' });
+    expect(await planCliUpgrade(cli, bin)).toMatchObject({ method: 'unavailable' });
   });
 
   it('does not modify source or bundled application binaries', async () => {

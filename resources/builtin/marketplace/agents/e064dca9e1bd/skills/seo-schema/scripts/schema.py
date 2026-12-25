@@ -1,9 +1,10 @@
 """seo-schema — lint existing JSON-LD and generate templates.
 
 stdlib only. Two ops:
-  validate  — consume seo-crawl JSON, lint each JSON-LD node (missing @type /
-              required fields, deprecated rich-result types) and recommend
-              types the page should add. Emits findings (dimension "schema").
+  validate  — consume seo-crawl JSON, lint each JSON-LD node (missing @type,
+              @type names schema.org does not define, required fields,
+              deprecated rich-result types) and recommend types the page
+              should add. Emits findings (dimension "schema").
   generate  — emit a JSON-LD template for a type, filled from --json or with
               placeholders (used in the apply/content flow).
 
@@ -14,8 +15,10 @@ home/docs/task schema rules. Recommendations are heuristic (Estimated).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 _WEIGHT = {"critical": 25, "high": 12, "medium": 6, "low": 2}
@@ -34,6 +37,14 @@ _REQUIRED = {
 }
 # Types Google restricted/deprecated for rich results (still valid markup).
 _DEPRECATED_RICHRESULT = {"FAQPage", "HowTo"}
+
+# The schema.org type names of one release, vendored with its source, date
+# and hash (never fetched at run time). Refresh by regenerating the file from
+# the release's schemaorg-current-https-types.csv.
+_TYPES_PATH = Path(__file__).resolve().parents[1] / "assets" / "schemaorg-types.json"
+# Bounds for the @type walk and its evidence.
+_MAX_TYPE_NODES = 5000
+_MAX_UNKNOWN_SHOWN = 5
 
 _TEMPLATES = {
     "Organization": {"@context": "https://schema.org", "@type": "Organization",
@@ -92,11 +103,83 @@ def _types_of(node: dict) -> list[str]:
     return [str(t)] if t else []
 
 
+@functools.lru_cache(maxsize=1)
+def _schema_org_types() -> dict | None:
+    """The vendored type list as {"types": set, "folded": {casefold: name},
+    "release", "source"}, or None when it cannot be read."""
+    try:
+        with _TYPES_PATH.open(encoding="utf-8") as handle:
+            doc = json.load(handle)
+        types = {str(name) for name in doc["types"]}
+        return {"types": types, "folded": {name.casefold(): name for name in types},
+                "release": str(doc["release"]), "source": str(doc["source"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _names_schema_org(context) -> bool:
+    """Whether a JSON-LD @context (string, list or object) brings in the
+    schema.org vocabulary."""
+    if isinstance(context, str):
+        return (urlsplit(context.strip()).hostname or "").lower() in ("schema.org", "www.schema.org")
+    if isinstance(context, list):
+        return any(_names_schema_org(item) for item in context)
+    if isinstance(context, dict):
+        return _names_schema_org(context.get("@vocab"))
+    return False
+
+
+def _schema_org_type_values(structured_data: list) -> list[str]:
+    """Every @type value of every JSON-LD node, nested nodes included, that is
+    meant as a schema.org term: the node is under a schema.org @context, and
+    the value is a bare name or a schema.org IRI/`schema:` name (returned as
+    the bare name). Other vocabularies' terms and nodes without a context
+    name no schema.org type, so they are not returned."""
+    values: list[str] = []
+    budget = [_MAX_TYPE_NODES]
+
+    def walk(item, in_schema_org: bool) -> None:
+        if budget[0] <= 0:
+            return
+        if isinstance(item, list):
+            for child in item:
+                walk(child, in_schema_org)
+            return
+        if not isinstance(item, dict):
+            return
+        budget[0] -= 1
+        if "@context" in item:
+            context = item["@context"]
+            in_schema_org = False if context is None else (in_schema_org or _names_schema_org(context))
+        if in_schema_org and "@type" in item:
+            raw = item["@type"]
+            for value in raw if isinstance(raw, list) else [raw]:
+                text = " ".join(str(value).split())
+                if not text:
+                    continue  # schema_no_type's case
+                lowered = text.lower()
+                for prefix in ("https://schema.org/", "http://schema.org/", "schema:"):
+                    if lowered.startswith(prefix):
+                        text = text[len(prefix):]
+                        break
+                else:
+                    if ":" in text or "/" in text:
+                        continue  # another vocabulary's term or IRI
+                values.append(text)
+        for key, child in item.items():
+            if key != "@context":
+                walk(child, in_schema_org)
+
+    walk(list(structured_data or []), False)
+    return values
+
+
 def validate(crawl_obj: dict) -> dict:
     page, _ = _data_page(crawl_obj)
     nodes = _nodes(page.get("structured_data") or [])
     present = sorted({t for n in nodes for t in _types_of(n)})
     findings: list[dict] = []
+    not_assessed: list[dict] = []
 
     def add(fid, sev, title_, evidence, rec, lead, fail, tier="Measured"):
         findings.append({"id": fid, "dimension": "schema", "severity": sev, "title": title_,
@@ -130,6 +213,35 @@ def validate(crawl_obj: dict) -> dict:
                     "Keep the markup if the visible content matches, but don't expect a {} rich result (Google restricted it).".format(ty),
                     "no reliance on a deprecated rich result", "n/a", tier="Estimated")
 
+    # @type names: schema.org names are case-sensitive, and a node whose type
+    # it does not define is ignored, nested SearchAction and all.
+    vocabulary = _schema_org_types()
+    type_values = _schema_org_type_values(page.get("structured_data") or [])
+    if vocabulary is None:
+        if type_values:
+            not_assessed.append({"dimension": "schema", "check": "schema_type_names",
+                                 "reason": "the schema.org type list could not be read"})
+    else:
+        unknown = list(dict.fromkeys(value for value in type_values if value not in vocabulary["types"]))
+        if unknown:
+            def described(value):
+                fixed = vocabulary["folded"].get(value.casefold())
+                return ('"{}" (the schema.org type is "{}"; names are case-sensitive)'.format(value, fixed)
+                        if fixed else '"{}"'.format(value))
+            shown = "; ".join(described(value[:80]) for value in unknown[:_MAX_UNKNOWN_SHOWN])
+            if len(unknown) > _MAX_UNKNOWN_SHOWN:
+                shown += "; +{} more".format(len(unknown) - _MAX_UNKNOWN_SHOWN)
+            renames = ["\"{}\" to \"{}\"".format(value[:80], vocabulary["folded"][value.casefold()])
+                       for value in unknown[:_MAX_UNKNOWN_SHOWN] if value.casefold() in vocabulary["folded"]]
+            add("schema_unknown_type", "low", "JSON-LD @type is not a schema.org type",
+                "{} @type value{} not in the schema.org {} type list: {}".format(
+                    len(unknown), " is" if len(unknown) == 1 else "s are", vocabulary["release"], shown),
+                ("Change {}. ".format(", ".join(renames)) if renames else "")
+                + "Use the exact schema.org type name for each node; search engines and validators ignore a node "
+                  "whose @type they do not recognise.",
+                "every recrawled JSON-LD @type is a schema.org type",
+                "recrawl still has a @type schema.org does not define")
+
     # Recommend types by page role (heuristic).
     path = (urlsplit(page.get("url") or "").path or "/").rstrip("/") or "/"
     recommend = []
@@ -149,7 +261,7 @@ def validate(crawl_obj: dict) -> dict:
 
     penalty = sum(_WEIGHT[f["severity"]] for f in findings)
     return {"schema_score": max(0, 100 - penalty), "present_types": present,
-            "recommended_types": recommend, "findings": findings,
+            "recommended_types": recommend, "findings": findings, "not_assessed": not_assessed,
             "summary": {"total": len(findings)}, "meta": {"url": page.get("url")}}
 
 

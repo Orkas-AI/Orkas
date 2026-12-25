@@ -30,6 +30,10 @@ capability the app uses and, for data, its definition: a local app without it ge
 no SDK, and a web app without it gets no data access. Read generated schemas for exact arguments and supported methods;
 model tools are not application APIs. Do not invent unavailable interfaces.
 
+For data that must survive reopening, prefer the matching SDK. Use `data` for
+records and desktop `storage` for simple key-value state. Browser-only UI
+preferences may use `localStorage`.
+
 Verify visible actions, empty/error states, cancellation, close/reopen and isolation.
 Previews use temporary data and cannot prove formal or online persistence.
 Preserve the existing save-new/update-original workflow. Publishing requires an

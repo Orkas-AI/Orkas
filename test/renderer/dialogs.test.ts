@@ -434,6 +434,54 @@ describe('shared renderer dialogs', () => {
     expect(ctx._document.activeElement).toBe(background);
   });
 
+  // The shared task join notice offers Got it beside View task (requester, 2026-12-14).
+  it('runs a header dialog\'s second footer action with the shared busy state and reports which action finished', async () => {
+    const ctx = loadDialogs();
+    ctx.uiIconHtml = () => '';
+    let settle!: (value: boolean) => void;
+    const acknowledge = vi.fn(() => new Promise<boolean>(resolve => { settle = resolve; }));
+    const viewed = ctx.uiConfirm({ headerTitle: 'Joined task', message: 'Lin added you to the task "Quotes" in Launch',
+      okLabel: 'View task', secondaryLabel: 'Got it', onSecondary: acknowledge });
+    let overlay = overlays(ctx)[0];
+    // Header Close, then the secondary action before the primary one; no footer Cancel.
+    expect(overlay.querySelectorAll('button').map(button => [button.dataset.act, button.className]))
+      .toEqual([['cancel', 'modal-close-btn'], ['secondary', 'btn'], ['ok', 'btn btn-primary']]);
+    expect(overlay.innerHTML).toMatch(/data-act="secondary">Got it<\/button>\s*<button class="btn btn-primary" data-act="ok">View task</);
+    expect(ctx._document.activeElement).toBe(overlay.querySelector('[data-act="cancel"]'));
+    const ok = overlay.querySelector('[data-act="ok"]')!;
+    ok.click();
+    await expect(viewed).resolves.toBe(true);
+    expect(acknowledge).not.toHaveBeenCalled();
+
+    const acknowledged = ctx.uiConfirm({ headerTitle: 'Joined task', message: 'Lin added you',
+      okLabel: 'View task', secondaryLabel: 'Got it', onSecondary: acknowledge });
+    overlay = overlays(ctx)[0];
+    const secondary = overlay.querySelector('[data-act="secondary"]')!;
+    const close = overlay.querySelector('[data-act="cancel"]')!;
+    secondary.click(); secondary.click();
+    ctx._document.dispatchKey({ key: 'Escape' });
+    expect(acknowledge).toHaveBeenCalledOnce();
+    expect(overlay.querySelectorAll('button').every(button => button.disabled)).toBe(true);
+    expect(secondary.classList.contains('is-loading')).toBe(true);
+    expect(overlay.querySelector('[data-act="ok"]')!.classList.contains('is-loading')).toBe(false);
+    // A failed acknowledgement keeps the notice open for another try.
+    settle(false); await new Promise<void>(resolve => setImmediate(resolve));
+    expect(ctx._document.contains(overlay)).toBe(true);
+    expect(overlay.querySelectorAll('button').some(button => button.disabled)).toBe(false);
+    expect(secondary.classList.contains('is-loading')).toBe(false);
+    expect(ctx._document.activeElement).toBe(secondary);
+    secondary.click(); settle(true);
+    await expect(acknowledged).resolves.toBe('secondary');
+    expect(overlays(ctx)).toHaveLength(0);
+    expect(close.disabled).toBe(false);
+
+    const closed = ctx.uiConfirm({ headerTitle: 'Joined task', message: 'Lin added you',
+      okLabel: 'View task', secondaryLabel: 'Got it', onSecondary: acknowledge });
+    overlays(ctx)[0].querySelector('[data-act="cancel"]')!.click();
+    await expect(closed).resolves.toBe(false);
+    expect(acknowledge).toHaveBeenCalledTimes(2);
+  });
+
   it('announces alerts as named alert dialogs and settles from the only action', async () => {
     const ctx = loadDialogs();
     const result = ctx.uiAlert('Could not save the file');

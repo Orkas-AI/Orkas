@@ -22,14 +22,13 @@
  * our own threadId to avoid surfacing unrelated chatter.
  *
  * Resume: when `opts.resumeSessionId` is set, we attempt
- * `thread/resume` first; on any failure we fall back to a fresh
- * `thread/start` so the user's task still runs (matching multica).
+ * `thread/resume` first; when the server confirms the thread is gone,
+ * a fresh `thread/start` uses the bounded recovery context.
  */
 
 import { t } from '../../../i18n.js';
-import { CODEX_NATIVE_MODEL_MINIMUMS, codexNativeModelMinimum, compatibleCodexDefault } from '../compatibility.js';
-import { cliVersionAtLeast } from '../version.js';
 import { createLogger } from '../../../logger.js';
+import { upstreamStatus, type CliUpstreamError } from '../diagnostics.js';
 import { logErrorSummary } from '../../../util/log-redact.js';
 import { CliInputCancellation, CliInputNotSentError } from '../cli_input_cancel.js';
 import {
@@ -42,6 +41,8 @@ import {
   StderrTail,
   spawnCli,
   reapCliAfterProtocolTerminal,
+  armCliStartupTimeout,
+  createCliStartupTrace,
   armKillWatchdog,
   LineSplitter,
   stripAnsi,
@@ -55,6 +56,26 @@ import {
   isCodexComputerUseItem,
   notifyCodexComputerUseTurnEnded,
 } from './codex-computer-use.js';
+
+class CodexRpcError extends Error {
+  private readonly rpcMessage: string;
+  private readonly rpcCode?: number;
+
+  constructor(method: string, error: { message?: unknown; code?: unknown }) {
+    const message = typeof error.message === 'string' ? error.message.trim() : 'rpc error';
+    const code = typeof error.code === 'number' ? error.code : undefined;
+    super(`${method}: ${message} (code=${code ?? 0})`);
+    this.rpcMessage = message;
+    this.rpcCode = code;
+  }
+
+  isMissingThread(threadId: string): boolean {
+    if (this.rpcCode === -32001 && this.rpcMessage === 'thread expired') return true;
+    if (this.rpcCode !== -32600 && this.rpcCode !== -32602) return false;
+    return this.rpcMessage === `thread not found: ${threadId}`
+      || this.rpcMessage === `no rollout found for thread id ${threadId}`;
+  }
+}
 
 /** codex notifications that are pure metadata noise — we keep them
  *  visible only at level=debug. Everything outside this list AND
@@ -186,7 +207,9 @@ export class CodexAgentMessageAccumulator {
     if (!text) return null;
     const itemId = typeof params.itemId === 'string' ? params.itemId : '';
     if (this.asyncItems.has(itemId)) return null;
-    return this.append(text, itemId, normalizeLocalTextPhase(params.phase) || this.phases.get(itemId));
+    const phase = normalizeLocalTextPhase(params.phase);
+    if (itemId && phase) this.phases.set(itemId, phase);
+    return this.append(text, itemId, phase || this.phases.get(itemId));
   }
 
   appendCompletedFallback(raw: unknown): { text: string; itemId?: string; phase?: LocalTextPhase } | null {
@@ -209,9 +232,26 @@ export class CodexAgentMessageAccumulator {
   }
 
   output(): string {
-    const chunks = this.chunks.filter(chunk => !this.asyncItems.has(chunk.itemId));
-    return chunks.filter(chunk => chunk.phase === 'final_answer').map(chunk => chunk.text).join('')
-      || chunks.map(chunk => chunk.text).join('');
+    return this.terminalOutput().output;
+  }
+
+  terminalOutput(): { output: string; outputPhase?: LocalTextPhase } {
+    // A phase can first arrive with the final delta or item/completed, even
+    // when there is no suffix to emit. Resolve it without replaying deltas.
+    const answer: string[] = [];
+    const fallback: string[] = [];
+    let commentary = false;
+    for (const chunk of this.chunks) {
+      if (this.asyncItems.has(chunk.itemId)) continue;
+      const phase = this.phases.get(chunk.itemId) ?? chunk.phase;
+      if (phase === 'final_answer') answer.push(chunk.text);
+      else {
+        fallback.push(chunk.text);
+        if (phase === 'commentary') commentary = true;
+      }
+    }
+    if (answer.length) return { output: answer.join(''), outputPhase: 'final_answer' };
+    return { output: fallback.join(''), ...(commentary ? { outputPhase: 'commentary' } : {}) };
   }
 
   hasText(): boolean {
@@ -301,6 +341,17 @@ function canonicalJson(value: unknown): string {
   catch { return ''; }
 }
 
+// A completed protocol item may describe a failed tool. Only explicit
+// receipt fields qualify, never the contents of command output.
+function codexToolFailure(item: Record<string, any>): { isError?: true } {
+  const exitCode = item.exitCode ?? item.exit_code;
+  const failed = item.status === 'failed' || item.status === 'declined' || item.status === 'error'
+    || item.success === false || !!item.error
+    || (typeof exitCode === 'number' && exitCode !== 0)
+    || (item.type === 'mcpToolCall' && item.result?.isError === true);
+  return failed ? { isError: true } : {};
+}
+
 /** Translate Codex item variants that represent observable work into the
  * common tool lifecycle. Agent text/reasoning and command/file items retain
  * their dedicated handlers; this covers MCP, dynamic tools, collaboration,
@@ -374,16 +425,63 @@ export function mapCodexItemToolEvent(
     tool,
     callId,
     phase,
-    ...(phase === 'use' ? { input } : { output }),
+    ...(phase === 'use' ? { input } : { output, ...codexToolFailure(item) }),
   };
 }
 
-/** Control-call boundary for the app-server bootstrap (initialize, thread
- *  start/resume, turn/start). Tests shorten it through the environment. */
-const CODEX_BOOTSTRAP_TIMEOUT_MS = 60_000;
-function codexBootstrapTimeoutMs(): number {
-  const override = Number(process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS);
-  return Number.isFinite(override) && override > 0 ? override : CODEX_BOOTSTRAP_TIMEOUT_MS;
+// Only fixed v2 CodexErrorInfo tags are safe as a missing-message fallback.
+// A null entry has no equivalent upstream category (e.g. a local budget).
+const CODEX_TURN_ERRORS = new Map<string, CliUpstreamError | null>([
+  ['cyberPolicy', 'content_refused'],
+  ['bioPolicy', 'content_refused'],
+  ['misalignmentPolicyViolation', 'content_refused'],
+  ['unauthorized', 'auth_failed'],
+  ['usageLimitExceeded', 'quota_exhausted'],
+  ['apiKeySpendLimitExceeded', 'quota_exhausted'],
+  ['projectSpendLimitExceeded', 'quota_exhausted'],
+  ['organizationSpendLimitExceeded', 'quota_exhausted'],
+  ['rateLimitExceeded', 'rate_limited'],
+  ['serverOverloaded', 'upstream_unavailable'],
+  ['internalServerError', 'upstream_unavailable'],
+  ['badRequest', 'request_rejected'],
+  ['contextWindowExceeded', null],
+  ['sessionBudgetExceeded', null],
+  ['modelNotFound', null],
+  ['flexUnavailable', null],
+  ['policyCapacityUnavailable', null],
+  ['inferenceHookDenied', null],
+  ['tooManyDenials', null],
+  ['threadRollbackFailed', null],
+  ['sandboxError', null],
+]);
+
+function codexTurnHttpStatus(info: unknown): number | undefined {
+  if (!info || typeof info !== 'object') return;
+  for (const key of ['httpConnectionFailed', 'responseStreamConnectionFailed',
+    'responseStreamDisconnected', 'responseTooManyFailedAttempts']) {
+    const value = (info as Record<string, unknown>)[key];
+    if (value && typeof value === 'object' && 'httpStatusCode' in value) {
+      return upstreamStatus(value.httpStatusCode);
+    }
+  }
+}
+
+function codexTurnFailure(message: string, info: unknown) {
+  const tag = typeof info === 'string' && CODEX_TURN_ERRORS.has(info) ? info : undefined;
+  let kind = tag ? CODEX_TURN_ERRORS.get(tag) : undefined;
+  if (info == null || info === 'other') {
+    if (message.startsWith('This content was flagged for possible cybersecurity risk.')) kind = 'content_refused';
+    if (message === 'Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.') {
+      kind = 'auth_failed';
+    }
+  }
+  const status = codexTurnHttpStatus(info);
+  const error = message || (status ? `HTTP ${status}` : tag);
+  return {
+    ...(error ? { error } : {}),
+    ...(kind ? { upstreamErrorKind: kind } : {}),
+    ...(status ? { upstreamStatus: status } : {}),
+  };
 }
 
 export const codexBackend: LocalBackend = {
@@ -400,7 +498,7 @@ export const codexBackend: LocalBackend = {
     let exited = false;
     let cancellationRequested = false;
     let interruptCleanup: ReturnType<typeof setTimeout> | undefined;
-    let bootstrapTimer: NodeJS.Timeout | null = null;
+    let bootstrapTimer: NodeJS.Timeout | undefined;
     let resolveOuter!: () => void;
     const outerPromise = new Promise<void>(resolve => { resolveOuter = resolve; });
 
@@ -423,6 +521,8 @@ export const codexBackend: LocalBackend = {
     // ─── JSON-RPC client state ────────────────────────────────────────
     let nextRpcId = 1;
     const pending = new Map<number, { method: string; resolve: (r: any) => void; reject: (e: Error) => void }>();
+    type StartupStage = 'initialize' | 'thread/resume' | 'thread/start' | 'turn/start';
+    const startupTrace = createCliStartupTrace<StartupStage>('initialize');
     const userInputRequests = new Map<string | number, AbortController>();
     const inputCancellations = new Map<string | number, CliInputCancellation>();
     // `allow_run` is host-owned and must not become a durable CLI grant, so an
@@ -442,7 +542,7 @@ export const codexBackend: LocalBackend = {
     };
     let turnAborted = false;
     let turnCompleted = false;
-    let turnFailed = false;
+    let turnFailure: ReturnType<typeof codexTurnFailure> | undefined;
     let retryAttempt = 0;
     const seenTurnIds = new Set<string>();
     // Turns that called Computer Use; each gets a turn-ended notification when
@@ -451,9 +551,7 @@ export const codexBackend: LocalBackend = {
     const agentMessages = new CodexAgentMessageAccumulator();
     const activity = new CodexActivityHeartbeat();
     const reasoningByItem = new Map<string, CodexReasoningState>();
-    let turnError: string | undefined;
-    let systemErrorTimer: ReturnType<typeof setTimeout> | null = null;
-    let systemErrorPending = false;
+    let threadFallback: { status: 'idle' | 'systemError'; timer: ReturnType<typeof setTimeout> } | undefined;
     // Latest usage snapshot from `thread/tokenUsage/updated` —
     // each notification is a cumulative state (not an increment),
     // so we just overwrite. Threaded into the done event below.
@@ -477,6 +575,11 @@ export const codexBackend: LocalBackend = {
         pending.set(id, { method, resolve, reject });
         sendLine({ jsonrpc: '2.0', id, method, params });
       });
+
+    const startupRpc = (method: StartupStage, params: Record<string, unknown>) => {
+      startupTrace.enter(method);
+      return rpc(method, params);
+    };
 
     function reapAfterInterrupt() {
       if (interruptCleanup) clearTimeout(interruptCleanup);
@@ -759,7 +862,7 @@ export const codexBackend: LocalBackend = {
         const p = pending.get(env.id)!;
         pending.delete(env.id);
         if (env.error) {
-          p.reject(new Error(`${p.method}: ${env.error.message || 'rpc error'} (code=${env.error.code ?? 0})`));
+          p.reject(new CodexRpcError(p.method, env.error));
         } else {
           if (p.method === 'turn/start' && 'result' in env) reportStartedSession();
           p.resolve(env.result);
@@ -988,9 +1091,7 @@ export const codexBackend: LocalBackend = {
         if (turnId && seenTurnIds.has(turnId)) return;
         if (turnId) seenTurnIds.add(turnId);
         if (status === 'failed') {
-          turnFailed = true;
-          const message = turn?.error?.message && String(turn.error.message).trim();
-          if (message) turnError = message;
+          turnFailure = codexTurnFailure(String(turn.error?.message || '').trim(), turn.error?.codexErrorInfo);
         }
         const aborted = status === 'cancelled' || status === 'canceled'
                      || status === 'aborted' || status === 'interrupted';
@@ -1058,6 +1159,7 @@ export const codexBackend: LocalBackend = {
             callId: itemId,
             phase: 'result',
             output: typeof item.output === 'string' ? item.output : (item.aggregatedOutput ?? ''),
+            ...codexToolFailure(item),
           });
         } else if (item.type === 'fileChange' || item.type === 'patchApply') {
           opts.onEvent({
@@ -1065,6 +1167,7 @@ export const codexBackend: LocalBackend = {
             tool: 'patch_apply',
             callId: String(item.id || ''),
             phase: 'result',
+            ...codexToolFailure(item),
           });
         } else if (item.type === 'agentMessage') {
           const asyncMessage = agentMessages.completedAsyncMessage(item);
@@ -1085,7 +1188,7 @@ export const codexBackend: LocalBackend = {
         const errMsg = ((params.error?.message && String(params.error.message))
                     || (typeof params.message === 'string' ? params.message : '')).trim();
         if (willRetry) {
-          clearSystemErrorFallback();
+          clearThreadFallback();
           retryAttempt += 1;
           opts.onEvent({
             type: 'status',
@@ -1095,8 +1198,7 @@ export const codexBackend: LocalBackend = {
           });
           return;
         }
-        turnFailed = true;
-        if (errMsg) turnError = errMsg;
+        turnFailure = codexTurnFailure(errMsg, params.error?.codexErrorInfo);
         finishTurn(false);
         return;
       }
@@ -1104,12 +1206,10 @@ export const codexBackend: LocalBackend = {
       // ── Idle fallback when turn/completed never arrives ─────────
       if (method === 'thread/status/changed') {
         const statusType = params?.status?.type;
-        if (statusType === 'idle' && turnStarted && !systemErrorPending) {
-          finishTurn(false);
-        } else if (statusType === 'systemError') {
-          scheduleSystemErrorFallback();
+        if ((statusType === 'idle' && turnStarted) || statusType === 'systemError') {
+          scheduleThreadFallback(statusType);
         } else if (statusType === 'active') {
-          clearSystemErrorFallback();
+          clearThreadFallback();
           const flags = Array.isArray(params?.status?.activeFlags)
             ? params.status.activeFlags
             : [];
@@ -1193,7 +1293,7 @@ export const codexBackend: LocalBackend = {
       }
 
       if (method === 'thread/closed') {
-        if (turnStarted) finishTurn(false);
+        if (turnStarted && !threadFallback) finishTurn(false);
         return;
       }
 
@@ -1218,7 +1318,7 @@ export const codexBackend: LocalBackend = {
         opts.onEvent({
           type: 'log',
           level: 'debug',
-          message: `turn/diff/updated: ${files.join(', ') || 'diff updated'}`,
+          message: `turn/diff/updated: ${files.length} files`,
           source: 'codex',
         });
         return;
@@ -1277,13 +1377,18 @@ export const codexBackend: LocalBackend = {
             type: 'tool-event', tool: 'exec_command',
             callId: String(ev.call_id || ev.callId || ''),
             phase: 'result', output: typeof ev.output === 'string' ? ev.output : '',
+            ...codexToolFailure(ev),
           });
           return;
         case 'patch_apply_begin':
           opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'use' });
           return;
         case 'patch_apply_end':
-          opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'result' });
+          opts.onEvent({
+            type: 'tool-event', tool: 'patch_apply',
+            callId: String(ev.call_id || ev.callId || ''),
+            phase: 'result', ...codexToolFailure(ev),
+          });
           return;
         case 'task_complete':
           finishTurn(false);
@@ -1300,19 +1405,19 @@ export const codexBackend: LocalBackend = {
       turnCompleted = true;
       publishActiveIngress(null);
       if (aborted) turnAborted = true;
-      const output = agentMessages.output();
+      const body = agentMessages.terminalOutput();
       if (watchdog.fired() && !opts.signal.aborted) {
-        finish('timeout', { timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`, output, stderrTail: tail.toString() });
+        finish('timeout', { timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`, ...body, stderrTail: tail.toString() });
       } else if (turnAborted || opts.signal.aborted) {
-        finish('cancelled', { output });
-      } else if (turnFailed) {
+        finish('cancelled', body);
+      } else if (turnFailure) {
         finish('failed', {
-          ...(turnError ? { error: turnError } : {}),
-          output,
+          ...turnFailure,
+          ...body,
           stderrTail: tail.toString(),
         });
       } else {
-        finish('completed', { output });
+        finish('completed', body);
       }
       // Resolve the run from the authoritative protocol terminal event.
       // Process reaping is deliberately asynchronous so an inherited pipe or
@@ -1320,27 +1425,24 @@ export const codexBackend: LocalBackend = {
       reapAfterInterrupt();
     }
 
-    function clearSystemErrorFallback() {
-      systemErrorPending = false;
-      if (systemErrorTimer) clearTimeout(systemErrorTimer);
-      systemErrorTimer = null;
+    function clearThreadFallback() {
+      if (threadFallback) clearTimeout(threadFallback.timer);
+      threadFallback = undefined;
     }
 
-    function scheduleSystemErrorFallback() {
-      if (systemErrorPending || exited) return;
-      systemErrorPending = true;
-      // Codex may publish systemError immediately before the authoritative
-      // turn/completed payload that carries the real CLI error. Give that
-      // terminal event one short ordering window; if it never arrives, report
-      // failure without inventing a more specific explanation.
-      systemErrorTimer = setTimeout(() => {
-        systemErrorTimer = null;
-        if (exited || !systemErrorPending) return;
-        systemErrorPending = false;
-        finish('failed', { output: agentMessages.output(), stderrTail: tail.toString() });
+    function scheduleThreadFallback(status: 'idle' | 'systemError') {
+      // Thread status can precede turn/completed. Keep one bounded window
+      // for the real terminal, and never downgrade a pending error to idle.
+      if (threadFallback && (status === 'idle' || threadFallback.status === 'systemError')) return;
+      clearThreadFallback();
+      const timer = setTimeout(() => {
+        if (exited) return;
+        if (status === 'idle') return finishTurn(false);
+        finish('failed', { ...agentMessages.terminalOutput(), stderrTail: tail.toString() });
         reapCliAfterProtocolTerminal(child);
       }, 250);
-      if (typeof systemErrorTimer.unref === 'function') systemErrorTimer.unref();
+      timer.unref?.();
+      threadFallback = { status, timer };
     }
 
     function finish(status: 'completed' | 'failed' | 'cancelled' | 'timeout', extra: Record<string, unknown> = {}) {
@@ -1349,7 +1451,7 @@ export const codexBackend: LocalBackend = {
       exited = true;
       stderrLines.flush(stderrLine);
       if (bootstrapTimer) clearTimeout(bootstrapTimer);
-      clearSystemErrorFallback();
+      clearThreadFallback();
       clearInterval(activityTimer);
       watchdog.disarm();
       detachAbort();
@@ -1373,7 +1475,7 @@ export const codexBackend: LocalBackend = {
       resolveOuter();
     }
 
-    function failProtocol(error: string, bootstrapTimeout = false) {
+    function failProtocol(error: string, bootstrapTimeout = false, resumeUnavailable = false) {
       // A JSON-RPC setup failure resolves before the normal close-driven
       // lifecycle. Explicitly terminate the detached process group so a CLI
       // that keeps its event loop alive cannot outlive the failed dispatch.
@@ -1381,12 +1483,21 @@ export const codexBackend: LocalBackend = {
       // until taskkill has traversed the live parent. POSIX retains the short
       // escalation. Submission, not a missing acknowledgement, decides replay safety.
       reapCliAfterProtocolTerminal(child, 250);
+      const startupTiming = bootstrapTimeout ? startupTrace.snapshot() : undefined;
+      if (startupTiming) log.warn('codex startup deadline reached', {
+        ...startupTiming, pid: child.pid, request_submitted: turnStartSent,
+      });
       finish('failed', {
         error,
         stderrTail: tail.toString(),
-        failureKind: 'cli_protocol',
-        retrySafe: !opts.requireResumeSession && !turnStartSent && !turnStarted,
-        ...(bootstrapTimeout ? { bootstrapTimeout: true } : {}),
+        ...(!resumeUnavailable ? { failureKind: 'cli_protocol' } : { executionNotStarted: true }),
+        retrySafe: !resumeUnavailable && !opts.requireResumeSession && !turnStartSent && !turnStarted,
+        ...(bootstrapTimeout ? {
+          ...startupTiming,
+          bootstrapTimeout: true,
+          timeoutKind: turnStartSent ? 'request_ack' : 'session_start',
+          ...(!turnStartSent ? { executionNotStarted: true } : {}),
+        } : {}),
       });
     }
 
@@ -1400,26 +1511,29 @@ export const codexBackend: LocalBackend = {
       });
     });
     child.on('close', code => {
-      const output = agentMessages.output();
-      if (opts.signal.aborted) return finish('cancelled', { output });
-if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`, output, stderrTail: tail.toString() });
-      if (turnAborted) return finish('cancelled', { output });
-      if (turnFailed) {
+      if (exited) return;
+      const body = agentMessages.terminalOutput();
+      if (opts.signal.aborted) return finish('cancelled', body);
+      if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`, ...body, stderrTail: tail.toString() });
+      if (turnAborted) return finish('cancelled', body);
+      if (turnFailure) {
         return finish('failed', {
-          ...(turnError ? { error: turnError } : {}),
-          output,
+          ...turnFailure,
+          ...body,
           stderrTail: tail.toString(),
         });
       }
-      if (systemErrorPending) return finish('failed', { output, stderrTail: tail.toString() });
-      if (code === 0 && (turnCompleted || agentMessages.hasText())) {
-        return finish('completed', { output });
+      if (threadFallback?.status === 'systemError') return finish('failed', { ...body, stderrTail: tail.toString() });
+      if (code === 0 && (turnCompleted || threadFallback?.status === 'idle' || agentMessages.hasText())) {
+        return finish('completed', body);
       }
       finish('failed', {
         error: `codex exited with code ${code}` + (turnCompleted ? '' : ' (turn never completed)'),
-        output,
+        ...body,
         stderrTail: tail.toString(),
-        ...(!turnStarted ? { failureKind: 'cli_spawn', retrySafe: !turnStartSent } : {}),
+        ...(!turnStarted ? {
+          failureKind: 'cli_spawn', retrySafe: !turnStartSent,
+        } : {}),
       });
     });
 
@@ -1431,14 +1545,14 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
     // that never answers must fail fast and retry-safe (cli_protocol) instead
     // of burning the 30-minute idle watchdog with a non-retryable timeout
     // that the candidate-fallback loop never sees.
-    bootstrapTimer = setTimeout(() => {
+    bootstrapTimer = armCliStartupTimeout(opts, () => {
       if (exited || turnStarted) return;
-      failProtocol('codex bootstrap timed out before turn/start', true);
-    }, codexBootstrapTimeoutMs());
-    if (typeof bootstrapTimer.unref === 'function') bootstrapTimer.unref();
+      failProtocol(turnStartSent ? 'codex bootstrap timed out waiting for turn/start acknowledgement'
+        : 'codex bootstrap timed out before turn/start', true);
+    }, Number(process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS));
     (async () => {
       try {
-        await rpc('initialize', {
+        await startupRpc('initialize', {
           clientInfo: { name: 'orkas', title: 'Orkas', version: '0.1.0' },
           // Named permission profiles (`thread/start.permissions` and the
           // corresponding resume/turn fields) are capability-gated even
@@ -1448,49 +1562,10 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
           capabilities: { experimentalApi: true },
         });
         notify('initialized');
-        const runtimeOptions = { ...opts };
 
-        // Mandatory protocol support does not imply optional catalog support.
-        // Read effective configuration (including custom -c/profile arguments)
-        // before any thread/session/task side effects. API/custom-provider model
-        // ids are owned by that provider and must not be treated as native ids.
-        if (opts.cliVersion && (opts.thinkingLevel || Object.values(CODEX_NATIVE_MODEL_MINIMUMS)
-          .some(minimum => !cliVersionAtLeast(opts.cliVersion, minimum)))) {
-          const configResult = await rpc('config/read', { cwd: opts.cwd, includeLayers: false });
-          const config = configResult?.config || {};
-          const model = opts.modelOverride || config.model;
-          const minimum = codexNativeModelMinimum(model, opts.cliVersion);
-          if ((minimum || opts.thinkingLevel) && (!config.model_provider || config.model_provider === 'openai')) {
-            const accountResult = await rpc('account/read', { refreshToken: false });
-            if (accountResult?.account?.type === 'chatgpt') {
-              const catalog = await rpc('model/list', {});
-              const rows = Array.isArray(catalog?.data) ? catalog.data : [];
-              if (minimum) {
-                const fallback = !opts.modelOverride && compatibleCodexDefault(rows, opts.cliVersion);
-                if (!fallback) {
-                  finish('failed', { failureKind: 'cli_compatibility', retrySafe: false,
-                    cliError: 'model_unsupported', error: t('cli_agent.model_unsupported', { cli: 'Codex', model }) });
-                  reapCliAfterProtocolTerminal(child);
-                  return;
-                }
-                // Inherit an available default for this invocation only. Explicit
-                // model choices and the external CLI's saved config are preserved.
-                runtimeOptions.modelOverride = fallback.model || fallback.id;
-              }
-              const effectiveModel = runtimeOptions.modelOverride || model;
-              const selected = Array.isArray(catalog?.data)
-                ? catalog.data.find((entry: any) => entry?.model === effectiveModel || entry?.id === effectiveModel) : null;
-              const efforts = selected?.supportedReasoningEfforts;
-              if (opts.thinkingLevel && Array.isArray(efforts)
-                && !efforts.some((entry: any) => entry?.reasoningEffort === opts.thinkingLevel)) {
-                runtimeOptions.thinkingLevel = efforts.some((entry: any) => entry?.reasoningEffort === selected.defaultReasoningEffort)
-                  ? selected.defaultReasoningEffort : undefined;
-              }
-            }
-          }
-        }
-
-        const prepared = await startOrResumeThread(runtimeOptions);
+        // Runtime settings discover available choices. Dispatch the user's
+        // overrides unchanged and let Codex resolve any inherited defaults.
+        const prepared = await startOrResumeThread(opts);
         threadId = prepared.threadId;
         if (!threadId) {
           failProtocol('codex thread/start returned no thread id');
@@ -1499,16 +1574,16 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
 
         // Once submitted, a lost response cannot prove the task did not run.
         turnStartSent = true;
-        await rpc('turn/start', {
+        await startupRpc('turn/start', {
           threadId,
           input: [{
             type: 'text',
             text: selectCodexTurnPrompt(opts, prepared.resumed),
           }],
-          ...buildCodexTurnRuntimeOverrides(runtimeOptions),
+          ...buildCodexTurnRuntimeOverrides(opts),
           ...buildCodexTurnPermissionOverrides(opts.cwd, opts.permissionPolicy || 'inherit'),
         });
-        if (bootstrapTimer) { clearTimeout(bootstrapTimer); bootstrapTimer = null; }
+        clearTimeout(bootstrapTimer);
         // After turn/start succeeds we wait passively — turn end is
         // driven by `turn/completed` / `task_complete` notifications.
         // Their protocol terminal immediately resolves outerPromise;
@@ -1520,7 +1595,7 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
         // protocol failure after the authoritative done event was emitted.
         if (exited) return;
         log.warn('codex protocol error', { error: logErrorSummary(err) });
-        failProtocol(msg);
+        failProtocol(msg, false, startupTrace.snapshot().startupStage === 'thread/resume');
       }
     })();
 
@@ -1529,7 +1604,7 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
     ): Promise<{ threadId?: string; resumed: boolean }> {
       if (o.resumeSessionId) {
         try {
-          const r = await rpc('thread/resume', {
+          const r = await startupRpc('thread/resume', {
             threadId: o.resumeSessionId,
             // Supported by the 0.145.0 floor with experimentalApi enabled.
             // Native context stays in Codex; Orkas only needs the thread id.
@@ -1541,16 +1616,17 @@ if (watchdog.fired()) return finish('timeout', { timeoutKind: watchdog.fired(), 
             ...codexThreadDeveloperInstructionParams(o, true),
           });
           const tid = extractThreadId(r);
-          if (tid && (!o.requireResumeSession || tid === o.resumeSessionId)) return { threadId: tid, resumed: true };
-          if (!o.requireResumeSession) log.warn('codex thread/resume returned no thread id; falling back to thread/start');
+          if (tid !== o.resumeSessionId) throw new Error(t('errors.task_restore_unavailable'));
+          return { threadId: tid, resumed: true };
         } catch (err) {
           if (exited) throw err;
           if (o.requireResumeSession) throw new Error(t('errors.task_restore_unavailable'));
-          log.warn('codex thread/resume failed; falling back to thread/start', { error: logErrorSummary(err) });
+          if (!o.resumeFallbackPrompt || !(err instanceof CodexRpcError && err.isMissingThread(o.resumeSessionId))) throw err;
+          log.info('codex native thread is unavailable; restoring bounded context in a new thread');
         }
       }
       if (o.requireResumeSession) throw new Error(t('errors.task_restore_unavailable'));
-      const r = await rpc('thread/start', {
+      const r = await startupRpc('thread/start', {
         ...(o.modelOverride ? { model: o.modelOverride } : {}),
         modelProvider: null,
         profile: null,
@@ -1755,6 +1831,7 @@ export function extractCodexDiffFiles(diff: string): string[] {
   const out = new Set<string>();
   let current = '';
   let deleted = false;
+  let inHunk = false;
   const flush = () => {
     if (current && !deleted) out.add(current);
     current = '';
@@ -1762,33 +1839,61 @@ export function extractCodexDiffFiles(diff: string): string[] {
   };
   for (const raw of diff.split(/\r?\n/)) {
     const line = raw.trimEnd();
-    const git = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (git) {
+    if (line.startsWith('diff --git ')) {
       flush();
-      current = normalizeDiffPath(git[2] || git[1]);
+      inHunk = false;
+      // Binary and rename-only diffs can omit the +++ header. Git quotes
+      // the two paths independently, and unquoted paths can contain spaces.
+      const git = /^diff --git (?:"a\/(?:[^"\\]|\\.)*"|a\/.+?) ("?b\/.+)$/.exec(line);
+      if (git) current = gitDestination(git[1]);
       continue;
     }
+    // An added line beginning with "++ " looks like a destination header.
+    if (line.startsWith('@@ ')) inHunk = true;
+    if (inHunk) continue;
     if (/^deleted file mode\b/.test(line) || line === '+++ /dev/null') {
       deleted = true;
       continue;
     }
-    const plus = /^\+\+\+ b\/(.+)$/.exec(line);
-    if (plus) {
-      const p = normalizeDiffPath(plus[1]);
-      if (p) current = p;
-    }
+    if (line.startsWith('+++ ')) current = gitDestination(line.slice(4));
   }
   flush();
   return Array.from(out);
 }
 
-function normalizeDiffPath(raw: string): string {
-  let p = String(raw || '').trim();
-  if (!p || p === '/dev/null') return '';
-  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
-    p = p.slice(1, -1);
+function gitDestination(raw: string): string {
+  if (raw.startsWith('b/')) return raw.slice(2).trim();
+  if (!raw.startsWith('"b/') || !raw.endsWith('"')) return '';
+
+  // Git C-quotes individual bytes. Decode UTF-8 only after reassembling
+  // octal escapes so a malformed path cannot alias a replacement character.
+  const bytes = Buffer.from(raw.slice(3, -1));
+  const escapes: Record<string, number> = {
+    a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92,
+  };
+  let length = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i];
+    if (byte === 34 || byte === 0) return '';
+    if (byte !== 92) {
+      bytes[length++] = byte;
+      continue;
+    }
+    const escape = String.fromCharCode(bytes[++i]);
+    if (escapes[escape] !== undefined) {
+      bytes[length++] = escapes[escape];
+      continue;
+    }
+    const octal = bytes.toString('latin1', i, i + 3);
+    if (!/^[0-3][0-7]{2}$/.test(octal) || octal === '000') return '';
+    bytes[length++] = parseInt(octal, 8);
+    i += 2;
   }
-  return p;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+  } catch {
+    return '';
+  }
 }
 
 /** Pull the `threadId` out of a `thread/start` or `thread/resume`
@@ -1803,8 +1908,8 @@ export function extractThreadId(result: any): string | undefined {
 
 /** Extract token usage from a `thread/tokenUsage/updated` notification's
  *  params block. Codex flips between snake_case and camelCase across
- *  versions and wraps the counters under `usage` / `info.totalTokenUsage`
- *  / `info.lastTokenUsage`; we accept all observed shapes and produce
+ *  versions. Prefer the v2 thread total to its last request; never add
+ *  the two snapshots. Accept legacy wrappers as well and produce
  *  the normalized `{input, output, cacheRead, cacheCreate, model}`
  *  payload the rest of the system speaks. Returns undefined when no
  *  recognizable numeric field is present.
@@ -1813,6 +1918,8 @@ export function extractThreadId(result: any): string | undefined {
 export function extractCodexUsage(params: any): undefined | Record<string, number | string> {
   if (!params || typeof params !== 'object') return undefined;
   const candidates: any[] = [];
+  if (params.tokenUsage?.total) candidates.push(params.tokenUsage.total);
+  if (params.tokenUsage?.last) candidates.push(params.tokenUsage.last);
   if (params.usage) candidates.push(params.usage);
   if (params.info?.totalTokenUsage) candidates.push(params.info.totalTokenUsage);
   if (params.info?.lastTokenUsage) candidates.push(params.info.lastTokenUsage);
@@ -1826,7 +1933,7 @@ export function extractCodexUsage(params: any): undefined | Record<string, numbe
     const input = pickNum(c, ['input_tokens', 'inputTokens']);
     const output = pickNum(c, ['output_tokens', 'outputTokens']);
     const cacheRead = pickNum(c, ['cache_read_input_tokens', 'cacheReadInputTokens', 'cached_input_tokens', 'cachedInputTokens']);
-    const cacheCreate = pickNum(c, ['cache_creation_input_tokens', 'cacheCreationInputTokens']);
+    const cacheCreate = pickNum(c, ['cache_creation_input_tokens', 'cacheCreationInputTokens', 'cacheWriteInputTokens']);
     if (input === undefined && output === undefined && cacheRead === undefined && cacheCreate === undefined) continue;
     const out: Record<string, number | string> = {};
     if (input !== undefined) out.input = input;

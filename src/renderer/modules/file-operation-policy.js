@@ -16,9 +16,13 @@
   const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv']);
   const audioExts = new Set(['.mp3', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.flac']);
   const officeExts = new Set(['.docx', '.docm', '.xlsx', '.xlsm', '.xls', '.pptx', '.pptm']);
+  // 3D model files the main process accepts as chat attachments (chat_attachments.ts MODEL_EXTS).
+  const modelExts = new Set([
+    '.blend', '.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.usd', '.usda', '.usdc', '.usdz',
+  ]);
   const libraryExts = new Set([...textExts, ...imageExts, ...officeExts, '.pdf']);
   const chatExts = new Set([
-    ...chatTextExts, ...imageExts, ...videoExts, ...audioExts, ...officeExts, '.pdf', '.zip',
+    ...chatTextExts, ...imageExts, ...videoExts, ...audioExts, ...officeExts, ...modelExts, '.pdf', '.zip',
   ]);
 
   function extensionOf(name) {

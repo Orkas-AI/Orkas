@@ -171,6 +171,7 @@ function loadHarness(opts: {
   };
   const code = [
     'let _chatAttachmentSelectionSequence = 0;',
+    extractFunction('_queueAttachmentOptions'),
     extractFunction('_chatAttachSet'),
     extractConst('CHAT_ATTACH_ACCEPT'),
     extractConst('CHAT_IMAGE_EXTS'),
@@ -299,6 +300,17 @@ describe('composer attachment routing: OS files by path, clipboard data by bytes
     ]);
   });
 
+  it('routes a dropped Blender model by path without reading binary data in the renderer', async () => {
+    const h = loadHarness();
+    const model = fakeFile('Vase.BLEND', { localPath: '/tmp/Vase.BLEND' });
+    const done = h.upload(CID, [model], 'drop');
+    expect(h.chips.get(CID)).toMatchObject([{ kind: 'model', status: 'uploading' }]);
+    h.releaseImport();
+    await done;
+    expect(model.arrayBufferReads).toBe(0);
+    expect(h.chips.get(CID)).toMatchObject([{ name: model.name, status: 'ready' }]);
+  });
+
   it('keeps separate additions in user order when the first file read finishes last', async () => {
     const h = loadHarness();
     const first = fakeFile('z-first.png');
@@ -311,6 +323,19 @@ describe('composer attachment routing: OS files by path, clipboard data by bytes
     release();
     await pending;
     expect(h.chips.get(CID)!.map((item) => item.name)).toEqual(['z-first.png', 'a-second.png']);
+  });
+
+  it('rejects oversized path-less files before reading bytes without blocking large local videos', async () => {
+    const h = loadHarness();
+    const image = fakeFile('large.png');
+    const clip = fakeFile('clip.mp4', { localPath: '/tmp/clip.mp4' });
+    image.size = clip.size = 200 * 1024 ** 2 + 1;
+    const pending = h.upload(CID, [image, clip], 'drop');
+    h.releaseImport();
+    await pending;
+    expect(image.arrayBufferReads).toBe(0);
+    expect(h.chips.get(CID)!.map(item => item.name)).toEqual(['clip.mp4']);
+    expect(h.alerts[0]).toMatch(/chat\.attach_too_large.*200 MB/);
   });
 
   it('shows the same rejection outcome whether main refuses the file on the path route or the byte route', async () => {

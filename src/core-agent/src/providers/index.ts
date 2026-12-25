@@ -13,6 +13,7 @@ export {
   createOpenAIProvider,
   listPiProviders,
   listPiModels,
+  selectFinalAssistantText,
   selectAssistantDisplayText,
 } from "./pi-provider.js";
 export { getBuiltinModel as getPiModel } from "@earendil-works/pi-ai/providers/all";

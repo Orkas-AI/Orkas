@@ -1,14 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { t } from '../../../i18n.js';
+import { createLogger } from '../../../logger.js';
 import { createPendingCliText } from '../text-phase.js';
 import {
-  armKillWatchdog, LineSplitter, StderrTail, reapCliAfterProtocolTerminal, rpcErrorMessage, spawnCli, type LocalBackend,
+  armCliStartupTimeout, armKillWatchdog, createCliStartupTrace, LineSplitter, StderrTail, reapCliAfterProtocolTerminal, rpcErrorMessage, spawnCli,
+  type CliTimeoutKind, type LocalBackend,
 } from './base.js';
 
 const CLI_NAME = 'ZCode';
 const ARGV = ['app-server', '--stdio'];
+const log = createLogger('local-agents:zcode');
 
-type Terminal = { status: 'completed' | 'failed' | 'cancelled' | 'timeout'; error?: string; nativeError?: string; exitCode?: number };
+type Terminal = { status: 'completed' | 'failed' | 'cancelled' | 'timeout'; error?: string; nativeError?: string; exitCode?: number;
+  timeoutKind?: CliTimeoutKind };
 
 /** The ZCode legacy stdio protocol settles on a session event, independently
  * of the request that accepted the prompt and of the app-server lifetime. */
@@ -47,9 +51,11 @@ export const zcodeBackend: LocalBackend = {
       let lastSeq = -1;
       const pendingText = createPendingCliText(opts.onEvent);
       let terminalText: string | undefined;
-      let final: Terminal | undefined;
       let stopping: ReturnType<typeof setTimeout> | undefined;
       const tools = new Map<string, string>();
+      const startupTrace = createCliStartupTrace<'session/create' | 'session/resume' | 'session/subscribe' | 'session/send'>(
+        requestedSession ? 'session/resume' : 'session/create',
+      );
 
       const send = (value: object) => {
         if (!settled && child.stdin.writable) child.stdin.write(JSON.stringify(value) + '\n');
@@ -69,6 +75,7 @@ export const zcodeBackend: LocalBackend = {
         opts.onEvent({
           type: 'done', ...result, output: result.status === 'completed' ? (terminalText ?? pendingText.output()) : '',
           sessionId, durationMs: Date.now() - started,
+          ...(result.status === 'timeout' && !submitted ? { executionNotStarted: true } : {}),
           ...(stderrTail ? { stderrTail } : {}),
           ...(watchdog.fired() && !opts.signal.aborted ? { timeoutKind: watchdog.fired() } : {}),
         });
@@ -87,11 +94,13 @@ export const zcodeBackend: LocalBackend = {
         timeoutMs: opts.timeoutMs, deadlineAt: opts.deadlineAt, idleKillMs: opts.idleKillMs,
         lastEventAt: opts.lastEventAt, terminate: stop,
       });
-      const bootstrapTimer = setTimeout(() => {
-        if (submitted) stop();
-        else finish(failed('cli_agent.session_start_failed'));
-      }, 15_000);
-      bootstrapTimer.unref?.();
+      const bootstrapTimer = armCliStartupTimeout(opts, () => {
+        const startupTiming = startupTrace.snapshot();
+        log.warn('zcode startup deadline reached', {
+          ...startupTiming, pid: child.pid, request_submitted: submitted,
+        });
+        finish({ status: 'timeout', timeoutKind: submitted ? 'request_ack' : 'session_start', ...startupTiming });
+      });
       opts.signal.addEventListener('abort', stop, { once: true });
 
       const readLine = (line: string) => {
@@ -137,6 +146,7 @@ export const zcodeBackend: LocalBackend = {
           }
           sessionId = current;
           opts.onEvent({ type: 'status', status: 'session_ready', sessionId });
+          startupTrace.enter('session/subscribe');
           send({ id: 2, method: 'session/subscribe', params: { sessionId, deliveryKind: 'desktop-continuous' } });
           return;
         }
@@ -148,6 +158,7 @@ export const zcodeBackend: LocalBackend = {
           lastSeq = result.eventSeq;
           submitted = true;
           opts.onEvent({ type: 'status', status: 'running', sessionId });
+          startupTrace.enter('session/send');
           send({ id: 3, method: 'session/send', params: { sessionId, inputId, content: opts.prompt } });
           return;
         }
@@ -158,14 +169,16 @@ export const zcodeBackend: LocalBackend = {
           }
           accepted = true;
           clearTimeout(bootstrapTimer);
-          if (final) finish(final);
           return;
         }
         if (method !== 'session/event' || !submitted || params?.sessionId !== sessionId
-          || !Number.isSafeInteger(params.seq) || params.seq <= lastSeq || final) return;
+          || !Number.isSafeInteger(params.seq) || params.seq <= lastSeq) return;
         lastSeq = params.seq;
         if (params.type === 'turn.started' && !turnId && params.payload?.inputId === inputId
-          && typeof params.turnId === 'string') turnId = params.turnId;
+          && typeof params.turnId === 'string') {
+          turnId = params.turnId;
+          clearTimeout(bootstrapTimer);
+        }
         if (!turnId || params.turnId !== turnId) return;
         const item = params.payload;
         if (params.type === 'model.streaming' && typeof item?.delta === 'string') {
@@ -182,17 +195,18 @@ export const zcodeBackend: LocalBackend = {
           } else if ((item.kind === 'result' || item.kind === 'error') && tools.has(callId)) {
             opts.onEvent({
               type: 'tool-event', phase: 'result', tool: tools.get(callId)!, callId,
+              ...(item.kind === 'error' ? { isError: true } : {}),
               output: typeof item.result?.content === 'string' ? item.result.content : '',
             });
             tools.delete(callId);
           }
         } else if (params.type === 'turn.completed' || params.type === 'turn.failed') {
-          if (stopping || item?.resultType === 'cancelled') final = { status: opts.signal.aborted ? 'cancelled' : watchdog.fired() ? 'timeout' : 'cancelled' };
+          // A terminal event for the turn bound to this input already proves receipt.
+          if (stopping || item?.resultType === 'cancelled') finish({ status: opts.signal.aborted ? 'cancelled' : watchdog.fired() ? 'timeout' : 'cancelled' });
           else if (params.type === 'turn.completed' && item?.resultType === 'success') {
             if (typeof item.response === 'string') terminalText = item.response;
-            final = { status: 'completed' };
-          } else final = failed('cli_agent.turn_failed', rpcErrorMessage(item?.error));
-          if (accepted) finish(final);
+            finish({ status: 'completed' });
+          } else finish(failed('cli_agent.turn_failed', rpcErrorMessage(item?.error)));
         }
       };
       const lines = new LineSplitter();

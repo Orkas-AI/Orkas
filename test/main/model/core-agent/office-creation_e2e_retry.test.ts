@@ -49,6 +49,23 @@ describe.skipIf(!['darwin', 'win32'].includes(process.platform))('Workbook creat
   const input = (sheet: string) => ({ path: 'monthly.xlsx', preview: false, sheets: [{ name: 'Summary', rows,
     charts: [{ type: 'line', title: 'Sales', dataRange: `${sheet}!B1:B4`, categories: `${sheet}!A2:A4` }] }] });
 
+  it('keeps a competing workbook created while the first native batch runs', async () => {
+    const target = path.join(workspace, 'monthly.xlsx');
+    const native = vi.mocked(engine.runOfficeCli).getMockImplementation()!;
+    vi.mocked(engine.runOfficeCli).mockImplementation(async (args, opts) => {
+      const result = await native(args, opts);
+      if (args[0] === 'batch' && result.code === 0) fs.writeFileSync(target, 'independent');
+      return result;
+    });
+    const result = await createXlsx().execute(input('Summary'), { workingDir: workspace, state: {} });
+    expect(result.isError).toBeUndefined();
+    expect(fs.readFileSync(target, 'utf8')).toBe('independent');
+    const saved = path.join(workspace, 'monthly-2.xlsx');
+    expect(written).toEqual([saved]);
+    expect(fs.readFileSync(saved).subarray(0, 2).toString()).toBe('PK');
+    expect(fs.readdirSync(workspace).sort()).toEqual(['.creation-state', 'monthly-2.xlsx', 'monthly.xlsx']);
+  }, 90_000);
+
   it('allows one corrected attempt and publishes only the corrected workbook', async () => {
     const target = path.join(workspace, 'monthly.xlsx');
     const failed = await createXlsx().execute(input('Trend'), { workingDir: workspace, state: {} });

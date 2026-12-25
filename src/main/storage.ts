@@ -372,13 +372,13 @@ export function writeTextAtomicSync(
   filePath: string,
   text: string,
   encoding: BufferEncoding = 'utf8',
-  opts?: { mode?: number; replacementMode?: number },
+  opts?: { replacementMode?: number; mode?: number },
 ): void {
   writeFileAtomicSync(filePath, text, encoding, opts);
 }
 
 /** Publish binary bytes with the same bounded rename and cleanup as text. */
-export function writeBytesAtomicSync(filePath: string, bytes: Uint8Array, opts?: { mode?: number; replacementMode?: number }): void {
+export function writeBytesAtomicSync(filePath: string, bytes: Uint8Array, opts?: { replacementMode?: number; mode?: number; exclusive?: boolean }): void {
   writeFileAtomicSync(filePath, bytes, 'utf8', opts);
 }
 
@@ -386,7 +386,7 @@ function writeFileAtomicSync(
   filePath: string,
   data: string | Uint8Array,
   encoding: BufferEncoding,
-  opts?: { mode?: number; replacementMode?: number },
+  opts?: { replacementMode?: number; mode?: number; exclusive?: boolean },
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = atomicTmpPath(filePath);
@@ -396,10 +396,14 @@ function writeFileAtomicSync(
     // A failed (e.g. disk-full) write must not leave a partial sibling behind.
     if (opts?.replacementMode !== undefined) stageReplacement(tmp, data, encoding, opts.replacementMode);
     else fs.writeFileSync(tmp, data, { encoding, ...(opts && opts.mode !== undefined ? { mode: opts.mode } : {}) });
-    renameWithRetrySync(tmp, filePath);
+    if (opts?.exclusive) renameWithRetrySyncUsing(tmp, filePath, fs.linkSync);
+    else renameWithRetrySync(tmp, filePath);
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch {}
     throw err;
+  }
+  if (opts?.exclusive) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
   }
 }
 
@@ -684,7 +688,9 @@ export async function readJsonlPage<T = Record<string, any>>(
 
 /** Offset-preserving variant used by sparse derived page caches.
  * `skipInvalidRecords` keeps `strict` for I/O only, for readers that must tell an
- * unavailable source from an empty one yet still get past a partial crash-time row. */
+ * unavailable source from an empty one yet still get past a partial crash-time row.
+ * `from` is a record-start offset: the page never reads earlier bytes, and its
+ * null `nextCursor` then means that offset was reached. */
 export async function readJsonlPageWithOffsets<T = Record<string, any>>(
   filePath: string,
   limit = 200,
@@ -693,6 +699,7 @@ export async function readJsonlPageWithOffsets<T = Record<string, any>>(
     strict?: boolean;
     skipInvalidRecords?: boolean;
     project?: { fields: ReadonlySet<string>; record: (value: unknown) => T | undefined };
+    from?: number;
   },
 ): Promise<JsonlPageWithOffsets<T>> {
   const wanted = Math.max(1, Math.floor(Number(limit) || 1));
@@ -732,6 +739,7 @@ export async function readJsonlPageWithOffsets<T = Record<string, any>>(
     let position = Number.isSafeInteger(requestedEnd)
       ? Math.max(0, Math.min(requestedEnd, size))
       : size;
+    const floor = Number.isSafeInteger(opts?.from) ? Math.max(0, Math.min(opts!.from!, position)) : 0;
     // Keep chunk slices until a newline completes the record. Re-concatenating
     // an ever-growing carry buffer on every 64 KiB read makes a multi-megabyte
     // JSONL row quadratic (and made a 24 MiB tail take seconds to open).
@@ -743,8 +751,8 @@ export async function readJsonlPageWithOffsets<T = Record<string, any>>(
     const newestFirst: JsonlRecordWithOffset<T>[] = [];
     let oldestRecordStart = -1;
 
-    while (position > 0 && newestFirst.length < wanted) {
-      const bytes = Math.min(projectedBlock?.length ?? JSONL_TAIL_CHUNK_BYTES, position);
+    while (position > floor && newestFirst.length < wanted) {
+      const bytes = Math.min(projectedBlock?.length ?? JSONL_TAIL_CHUNK_BYTES, position - floor);
       position -= bytes;
       const block = projectedBlock ?? Buffer.allocUnsafe(bytes);
       const { bytesRead } = await handle.read(block, 0, bytes, position);
@@ -783,17 +791,17 @@ export async function readJsonlPageWithOffsets<T = Record<string, any>>(
 
     if (newestFirst.length < wanted && (suffixSegments.length || projectedLineEnd >= 0)) {
       const record = parseRange && projectedLineEnd >= 0
-        ? await parseRange(handle, 0, projectedLineEnd)
+        ? await parseRange(handle, floor, projectedLineEnd)
         : parseRecord(_concatJsonlSegments(suffixSegments.reverse()));
       if (record !== undefined) {
-        newestFirst.push({ record, start: 0 });
-        oldestRecordStart = 0;
+        newestFirst.push({ record, start: floor });
+        oldestRecordStart = floor;
       }
     }
 
     return {
       entries: newestFirst.reverse(),
-      nextCursor: oldestRecordStart > 0 ? oldestRecordStart : null,
+      nextCursor: oldestRecordStart > floor ? oldestRecordStart : null,
     };
   } finally {
     await handle.close();

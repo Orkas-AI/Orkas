@@ -16,16 +16,18 @@ const { _autoGroupTasks: groupTasks } = require('../../src/renderer/modules/auto
 function loadAutoTab(options: { projects: Project[] | null; view: string }) {
   let scopes: any[] = [];
   let selectedGroup: any = null;
+  let status: any = null;
   const rows = () => selectedGroup?.children.find((child: any) => child.className === 'auto-scope-cards')?.children || [];
   const list: any = {
     clears: 0,
     querySelectorAll: (selector: string) => rows().filter((row: any) => !selector.includes('.is-highlighted') || row.classList.contains('is-highlighted')),
     appendChild(child: any) {
+      if (child.attributes?.role === 'status') status = child;
       if (child.className.includes('auto-scope-switcher')) scopes = child.children;
       if (child.className === 'auto-scope-group') selectedGroup = child;
     },
   };
-  Object.defineProperty(list, 'innerHTML', { set() { list.clears += 1; scopes = []; selectedGroup = null; }, get() { return ''; } });
+  Object.defineProperty(list, 'innerHTML', { set() { list.clears += 1; scopes = []; selectedGroup = null; status = null; }, get() { return ''; } });
   const elements: Record<string, any> = {
     'auto-add-btn': {
       dataset: {}, click() {},
@@ -92,6 +94,7 @@ function loadAutoTab(options: { projects: Project[] | null; view: string }) {
     rows,
     create: () => elements['auto-add-btn'].click(),
     sidebarLoads,
+    status: () => status,
     scopeNames: () => scopes.map((scope) => /todo-scope-chip-name">([^<]*)</.exec(scope.innerHTML)?.[1] || ''),
     scopeIcons: () => scopes.map((scope) => /\bis-(folder|globe)\b/.exec(scope.innerHTML)?.[1]),
     activeScope: () => selectedGroup?.dataset.projectId,
@@ -110,6 +113,46 @@ function deferredList() {
 
 describe('automation tab and the sidebar project cache', () => {
   afterEach(() => vi.useRealTimers());
+
+  it('offers retry on first failure, shows partial data and only shows empty after a complete read', async () => {
+    const tab = loadAutoTab({ projects: [], view: 'auto' });
+    const { context } = tab;
+    const empty = context.document.getElementById('auto-empty');
+    const retry = () => tab.status()?.children.find((node: any) => node.textContent === 'chat.retry_btn');
+    context.window.orkas.invoke = vi.fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true, partial: true, tasks: [{ id: 'readable' }] })
+      .mockResolvedValueOnce({ ok: true, tasks: [] });
+    await context.loadAutoList(true);
+    expect(empty.style.display).toBe('none');
+    const firstRetry = retry();
+    expect(firstRetry).toBeTruthy();
+    await firstRetry.click();
+    await vi.waitFor(() => expect(tab.rows().map((row: any) => row.task.id)).toEqual(['readable']));
+    const partialRetry = retry();
+    expect(partialRetry).toBeTruthy();
+    await partialRetry.click();
+    await vi.waitFor(() => expect(empty.style.display).toBe(''));
+    expect(tab.rows()).toEqual([]);
+    expect(tab.status()).toBeNull();
+  });
+
+  it('never offers cached tasks from another account or opens a stale editor after a failed lookup', async () => {
+    const tab = loadAutoTab({ projects: [], view: 'auto' });
+    const { context } = tab;
+    context.currentUserId = 'first';
+    await context.loadAutoList(true);
+    expect(tab.rows()).toHaveLength(1);
+    context.openAutoTaskDialog = vi.fn();
+    context.window.orkas.invoke = async () => ({ ok: false });
+    expect(await context.window.openAutoTaskById('t2')).toBe(false);
+    expect(context.openAutoTaskDialog).not.toHaveBeenCalled();
+    expect(tab.rows()).toHaveLength(1);
+    context.currentUserId = 'second';
+    await context.loadAutoList(true);
+    expect(tab.rows()).toEqual([]);
+    expect(tab.status()).toBeTruthy();
+  });
 
   it('keeps the newer saved automation selected when the earlier lookup finishes last', async () => {
     vi.useFakeTimers();

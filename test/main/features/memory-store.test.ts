@@ -129,11 +129,11 @@ describe('memory-store › search', () => {
       { id: 'aaaaaaaaaa', text: 'Comparison pages earned clicks; glossary pages did not', updatedAt: 2 },
       { id: 'bbbbbbbbbb', text: 'Glossary drafts live in contexts/', updatedAt: 1 },
     ];
-    expect(store.searchEntries(entries, 'GLOSSARY clicks').map((h) => h.id)).toEqual(['aaaaaaaaaa', 'bbbbbbbbbb']);
-    expect(store.searchEntries(entries, 'glossary').map((h) => h.id)).toEqual(['aaaaaaaaaa', 'bbbbbbbbbb']);
-    expect(store.searchEntries(entries, 'pricing')).toEqual([]);
-    expect(store.searchEntries(entries, '   ')).toEqual([]);
-    const hit = store.searchEntries([{ id: 'cccccccccc', text: `${'a'.repeat(200)} needle ${'b'.repeat(200)}`, updatedAt: 1 }], 'needle')[0];
+    expect(store.searchEntries(entries, 'GLOSSARY clicks').hits.map((h) => h.id)).toEqual(['aaaaaaaaaa', 'bbbbbbbbbb']);
+    expect(store.searchEntries(entries, 'glossary').hits.map((h) => h.id)).toEqual(['aaaaaaaaaa', 'bbbbbbbbbb']);
+    expect(store.searchEntries(entries, 'pricing')).toEqual({ hits: [], totalMatched: 0 });
+    expect(store.searchEntries(entries, '   ')).toEqual({ hits: [], totalMatched: 0 });
+    const hit = store.searchEntries([{ id: 'cccccccccc', text: `${'a'.repeat(200)} needle ${'b'.repeat(200)}`, updatedAt: 1 }], 'needle').hits[0];
     expect(hit.snippet.startsWith('…')).toBe(true);
     expect(hit.snippet.endsWith('…')).toBe(true);
     expect(hit.snippet.length).toBeLessThan(140);
@@ -160,7 +160,7 @@ describe('memory-store › search with the keywords models write', () => {
     '词汇页',
   ])('puts the only entry holding the rare word first: %s', async (query) => {
     const store = await load();
-    const hits = store.searchEntries(entries, query);
+    const { hits } = store.searchEntries(entries, query);
     expect(hits[0]?.id).toBe('aaaaaaaaaa');
     expect(hits.length).toBeLessThanOrEqual(10);
     expect(hits[0].snippet).toContain('词汇');
@@ -179,7 +179,7 @@ describe('memory-store › search with the keywords models write', () => {
     '(词汇页) | 注册',
   ])('separates keywords written with list punctuation or quotes: %s', async (query) => {
     const store = await load();
-    expect(store.searchEntries(entries, query)[0]?.id).toBe('aaaaaaaaaa');
+    expect(store.searchEntries(entries, query).hits[0]?.id).toBe('aaaaaaaaaa');
   });
 
   it('keeps punctuation inside a keyword and finds nothing for punctuation alone', async () => {
@@ -190,21 +190,21 @@ describe('memory-store › search with the keywords models write', () => {
       { id: 'pricing0001', text: 'The pricing page lists three plans.', updatedAt: 1 },
     ];
     // Split at the dots or hyphens, these would also match the second entry.
-    expect(store.searchEntries(versions, 'v2.8.0').map((h) => h.id)).toEqual(['release0001']);
-    expect(store.searchEntries(versions, '2026-11-24').map((h) => h.id)).toEqual(['release0001']);
-    expect(store.searchEntries(versions, 'pricing, landing page').map((h) => h.id)).toEqual(['pricing0001']);
-    expect(store.searchEntries(versions, '"pricing" (plans)').map((h) => h.id)).toEqual(['pricing0001']);
+    expect(store.searchEntries(versions, 'v2.8.0').hits.map((h) => h.id)).toEqual(['release0001']);
+    expect(store.searchEntries(versions, '2026-11-24').hits.map((h) => h.id)).toEqual(['release0001']);
+    expect(store.searchEntries(versions, 'pricing, landing page').hits.map((h) => h.id)).toEqual(['pricing0001']);
+    expect(store.searchEntries(versions, '"pricing" (plans)').hits.map((h) => h.id)).toEqual(['pricing0001']);
     // An apostrophe inside a word does not turn its letters into keywords.
-    expect(store.searchEntries(versions, "doesn't")).toEqual([]);
-    expect(store.searchEntries(versions, '、，；|/ “” ？')).toEqual([]);
+    expect(store.searchEntries(versions, "doesn't").hits).toEqual([]);
+    expect(store.searchEntries(versions, '、，；|/ “” ？').hits).toEqual([]);
     // Missing structured literals must not degrade to their numeric fragments.
-    expect(store.searchEntries(versions, 'v9.8.7')).toEqual([]);
-    expect(store.searchEntries(versions, '2026-12-31')).toEqual([]);
+    expect(store.searchEntries(versions, 'v9.8.7').hits).toEqual([]);
+    expect(store.searchEntries(versions, '2026-12-31').hits).toEqual([]);
   });
 
   it('finds the folded decision from an unspaced Chinese question', async () => {
     const store = await load();
-    const hits = store.searchEntries(entries, '为什么不做词汇页');
+    const { hits } = store.searchEntries(entries, '为什么不做词汇页');
     expect(hits[0]?.id).toBe('aaaaaaaaaa');
     expect(hits[0]?.snippet).toContain('词汇页不再做');
   });
@@ -218,36 +218,37 @@ describe('memory-store › search with the keywords models write', () => {
       { id: 'bbbbbbbbbb', text: distractor, updatedAt: 2 },
       { id: 'aaaaaaaaaa', text: factText, updatedAt: 1 },
     ];
-    expect(store.searchEntries(multilingual, query).map(hit => hit.id)).toEqual(['aaaaaaaaaa']);
+    expect(store.searchEntries(multilingual, query).hits.map(hit => hit.id)).toEqual(['aaaaaaaaaa']);
   });
 
   it('keeps exact results exclusive even when segmentation could add matches', async () => {
     const store = await load();
     const query = '为什么不做词汇页';
     const existing = [{ id: 'exact00001', text: query, updatedAt: 0 }, ...entries];
-    expect(store.searchEntries(existing, query).map(hit => hit.id)).toEqual(['exact00001']);
-    expect(store.searchEntries(existing, query, 0)).toEqual([]);
+    expect(store.searchEntries(existing, query).hits.map(hit => hit.id)).toEqual(['exact00001']);
+    expect(store.searchEntries(existing, query, 0)).toEqual({ hits: [], totalMatched: 1 });
   });
 
   it('does not match arbitrary single characters or segment an oversized fallback query', async () => {
     const store = await load();
     const distractors = [{ id: 'bbbbbbbbbb', text: '丙项目', updatedAt: 1 }];
-    expect(store.searchEntries(distractors, '甲乙丙')).toEqual([]);
-    expect(store.searchEntries(distractors, '丙').map(hit => hit.id)).toEqual(['bbbbbbbbbb']);
+    expect(store.searchEntries(distractors, '甲乙丙').hits).toEqual([]);
+    expect(store.searchEntries(distractors, '丙').hits.map(hit => hit.id)).toEqual(['bbbbbbbbbb']);
     const prefix = '为什么不做词汇页 ';
     const boundary = prefix + 'x'.repeat(1024 - prefix.length);
-    expect(store.searchEntries(entries, boundary)[0]?.id).toBe('aaaaaaaaaa');
-    expect(store.searchEntries(entries, boundary + 'x')).toEqual([]);
+    expect(store.searchEntries(entries, boundary).hits[0]?.id).toBe('aaaaaaaaaa');
+    expect(store.searchEntries(entries, boundary + 'x').hits).toEqual([]);
     const literal = 'x'.repeat(1025);
-    expect(store.searchEntries([{ id: 'literal001', text: literal, updatedAt: 1 }], literal)[0]?.id).toBe('literal001');
+    expect(store.searchEntries([{ id: 'literal001', text: literal, updatedAt: 1 }], literal).hits[0]?.id).toBe('literal001');
   });
 
   it('keeps common-word matches below, newest first, and finds nothing for absent words', async () => {
     const store = await load();
-    const common = store.searchEntries(entries, '落地页 截图');
+    const { hits: common, totalMatched } = store.searchEntries(entries, '落地页 截图');
     expect(common.map((h) => h.id)).toEqual(entries.slice(0, 10).map((e) => e.id));
-    expect(store.searchEntries(entries, '决定 原因')).toEqual([]);
-    expect(store.searchEntries(entries, '词汇页 词汇页').map((h) => h.id)).toEqual(['aaaaaaaaaa']);
+    expect(totalMatched).toBe(60);
+    expect(store.searchEntries(entries, '决定 原因').hits).toEqual([]);
+    expect(store.searchEntries(entries, '词汇页 词汇页').hits.map((h) => h.id)).toEqual(['aaaaaaaaaa']);
   });
 });
 
@@ -329,7 +330,7 @@ describe('memory-store › current entry provenance', () => {
     ].map((record) => JSON.stringify(record)).join('\n'));
 
     const entries = store.readStore(UID, user, T0 + 2);
-    expect(store.withLegacyEntryAuthors(UID, entries, T0 + 2)).toEqual([
+    expect(store.withLegacyEntryAuthors(UID, { kind: 'user' }, entries, T0 + 2)).toEqual([
       { id: 'bbbbbbbbbb', updatedAt: T0 + 1, text: 'Changed on another device' },
       { id: 'aaaaaaaaaa', updatedAt: T0, text: 'Original preference', author: 'reflection' },
     ]);

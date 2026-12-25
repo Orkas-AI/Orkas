@@ -10,7 +10,8 @@
  *   docx   — .docx / .docm
  *   spreadsheet  — .xlsx / .xlsm / .xls
  *   presentation — .pptx / .pptm
- *   archive — .zip (opaque path-only input for host-native import tools)
+ *   model — 3D files (opaque paths for local import)
+ *   archive — .zip (path-only input for selective reads or import)
  *   image  — .png / .jpg / .jpeg / .webp / .gif
  *   video  — .mp4 / .webm / .mov / .m4v / .ogv (display-only, not sent to
  *            the model; bytes streamed to the renderer via the
@@ -31,9 +32,8 @@
  *                        chats.deleteConversation)
  *   buildAttachmentManifest — produce (manifest XML + images) tuple for the
  *                              model; images are compressed in real time on
- *                              every turn (no cached preview sibling); video
- *                              entries are skipped entirely (model can't see
- *                              them — display-only).
+ *                              every turn (no cached preview sibling). Video,
+ *                              audio, 3D models and ZIPs are path-only inputs.
  *   resolveAttachmentAbsPath — pure helper used by the `chat-media://`
  *                              protocol handler; validates inputs and
  *                              enforces "abs path stays inside <cid>/"
@@ -43,9 +43,11 @@
 
 import { fileFailureKind, type FileFailureKind } from '../util/app-error';
 import * as fs from 'node:fs';
-import { MAX_TEXT_FILE_BYTES } from '../util/file-size-limits';
+import { MAX_STANDARD_FILE_BYTES, MAX_TEXT_FILE_BYTES } from '../util/file-size-limits';
+import { MAX_ZIP_BYTES as MAX_BYTES_ARCHIVE } from '../util/zip-reader';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileSnapshotSignature } from '../util/file-snapshot';
 import * as crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isFolderTooBroadToShare, isPathAllowed } from '../util/path-sandbox';
@@ -95,38 +97,35 @@ const PDF_EXT = '.pdf';
 const DOCX_EXTS: ReadonlySet<string> = new Set(['.docx', '.docm']);
 const SPREADSHEET_EXTS: ReadonlySet<string> = new Set(['.xlsx', '.xlsm', '.xls']);
 const PRESENTATION_EXTS: ReadonlySet<string> = new Set(['.pptx', '.pptm']);
+const MODEL_EXTS: ReadonlySet<string> = new Set([
+  '.blend', '.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.usd', '.usda', '.usdc', '.usdz',
+]);
 const ARCHIVE_EXTS: ReadonlySet<string> = new Set(['.zip']);
 export const ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set([
   ...TEXT_EXTS,
   PDF_EXT, ...DOCX_EXTS, ...SPREADSHEET_EXTS, ...PRESENTATION_EXTS,
-  ...IMAGE_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS, ...ARCHIVE_EXTS,
+  ...IMAGE_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS, ...ARCHIVE_EXTS, ...MODEL_EXTS,
 ]);
 
 // Text attachments are path-addressed and read by the model in bounded slices,
 // so their composer cap does not need to mirror a prompt/body upload limit.
 // Share storage admission with Project Library; indexing has a separate work limit.
 export const MAX_TEXT_ATTACHMENT_BYTES = MAX_TEXT_FILE_BYTES;
-const MAX_BYTES_TEXT = MAX_TEXT_ATTACHMENT_BYTES;
-const MAX_BYTES_DOCX  = 20  * 1024 * 1024;
-const MAX_BYTES_OFFICE = 50 * 1024 * 1024;
+// Whole-image preview, generated media and automatic vision input have a
+// separate memory budget. Larger imports remain available by path.
 export const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const MAX_BYTES_IMAGE = MAX_IMAGE_ATTACHMENT_BYTES;
-const MAX_BYTES_PDF   = 100 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = MAX_IMAGE_ATTACHMENT_BYTES;
 // A video imported from a path is copied in the main process and never read
 // into memory or by the model, so this cap only bounds the second copy on disk.
 // Footage for an edit is often several hundred MiB: on 2026-11-21 an 800 MB
 // clip could not be attached at the old 200 MiB.
 export const MAX_VIDEO_ATTACHMENT_BYTES = 2 * 1024 * 1024 * 1024;
-const MAX_BYTES_VIDEO = MAX_VIDEO_ATTACHMENT_BYTES;
 // Bytes from a path-less File (paste, browser drag) are read whole into the
 // renderer and sent over IPC, and generated media is already a Buffer; both
 // keep the old cap.
-const MAX_BYTES_VIDEO_IN_MEMORY = 200 * 1024 * 1024;
-const MAX_BYTES_AUDIO = 50  * 1024 * 1024;
-// Keep the composer boundary aligned with the authoritative native Skill ZIP
-// importer. The importer still re-checks compressed/uncompressed size, entry
-// count, and traversal safety before extraction.
-const MAX_BYTES_ARCHIVE = 8 * 1024 * 1024;
+const MAX_BYTES_VIDEO_IN_MEMORY = MAX_STANDARD_FILE_BYTES;
+// The composer and selective reader share the existing Skill ZIP limit.
+// A 3D file or model bundle can be stored without extracting it.
 
 const MAX_FILENAME_LEN = 200;
 const MAX_CONVERSATION_ATTACHMENT_INDEX_FILES = 40;
@@ -146,6 +145,7 @@ export type AttachmentKind =
   | 'spreadsheet'
   | 'presentation'
   | 'archive'
+  | 'model'
   | 'image'
   | 'video'
   | 'audio';
@@ -211,6 +211,7 @@ function kindOf(ext: string): AttachmentKind {
   if (DOCX_EXTS.has(e)) return 'docx';
   if (SPREADSHEET_EXTS.has(e)) return 'spreadsheet';
   if (PRESENTATION_EXTS.has(e)) return 'presentation';
+  if (MODEL_EXTS.has(e)) return 'model';
   if (ARCHIVE_EXTS.has(e)) return 'archive';
   if (IMAGE_EXTS.has(e)) return 'image';
   if (VIDEO_EXTS.has(e)) return 'video';
@@ -219,15 +220,64 @@ function kindOf(ext: string): AttachmentKind {
 }
 
 function maxBytesFor(ext: string): number {
-  const e = ext.toLowerCase();
-  if (e === PDF_EXT) return MAX_BYTES_PDF;
-  if (DOCX_EXTS.has(e)) return MAX_BYTES_DOCX;
-  if (SPREADSHEET_EXTS.has(e) || PRESENTATION_EXTS.has(e)) return MAX_BYTES_OFFICE;
-  if (IMAGE_EXTS.has(e)) return MAX_BYTES_IMAGE;
-  if (VIDEO_EXTS.has(e)) return MAX_BYTES_VIDEO;
-  if (AUDIO_EXTS.has(e)) return MAX_BYTES_AUDIO;
-  if (ARCHIVE_EXTS.has(e)) return MAX_BYTES_ARCHIVE;
-  return MAX_BYTES_TEXT;
+  return VIDEO_EXTS.has(ext.toLowerCase()) ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_STANDARD_FILE_BYTES;
+}
+
+// Classify only ZIPs above the ordinary cap. Read bounded ZIP32 directory
+// metadata even on the file route, never inflate or allocate the whole file.
+// This is an admission hint, not a substitute for validation at extraction.
+async function isModelBundle(source: Buffer | string, bytes: number): Promise<boolean> {
+  const file = typeof source === 'string' ? await fs.promises.open(source, 'r') : null;
+  async function read(start: number, count: number): Promise<Buffer> {
+    if (Buffer.isBuffer(source)) return source.subarray(start, start + count);
+    const block = Buffer.alloc(count);
+    const result = await file!.read(block, 0, count, start);
+    return block.subarray(0, result.bytesRead);
+  }
+  try {
+    const start = Math.max(0, bytes - 22 - 0xffff);
+    const tail = await read(start, bytes - start);
+    let end = tail.length - 22;
+    while (end >= 0 && (tail.readUInt32LE(end) !== 0x06054b50
+      || end + 22 + tail.readUInt16LE(end + 20) !== tail.length)) end--;
+    if (end < 0 || tail.length !== bytes - start || tail.readUInt32LE(end + 4) !== 0) return false;
+    const count = tail.readUInt16LE(end + 10);
+    const length = tail.readUInt32LE(end + 12);
+    const offset = tail.readUInt32LE(end + 16);
+    if (count !== tail.readUInt16LE(end + 8) || count > 4096 || length > 4 * 1024 * 1024
+      || offset + length !== start + end) return false;
+
+    const directory = await read(offset, length);
+    if (directory.length !== length) return false;
+    let pos = 0;
+    let model = false;
+    let expanded = 0;
+    for (let i = 0; i < count; i++) {
+      if (pos + 46 > directory.length || directory.readUInt32LE(pos) !== 0x02014b50) return false;
+      const nameEnd = pos + 46 + directory.readUInt16LE(pos + 28);
+      const next = nameEnd + directory.readUInt16LE(pos + 30) + directory.readUInt16LE(pos + 32);
+      const size = directory.readUInt32LE(pos + 24);
+      expanded += size;
+      if (next > directory.length || expanded > 1024 * 1024 * 1024
+        || (directory.readUInt16LE(pos + 8) & 1) || directory.readUInt32LE(pos + 42) >= offset
+        || (directory.readUInt16LE(pos + 40) & 0xf000) === 0xa000) return false;
+      const name = directory.toString('utf8', pos + 46, nameEnd).replace(/\\/g, '/');
+      if (/^(\/|[a-z]:)/i.test(name) || name.includes('\0') || name.split('/').includes('..')) return false;
+      if (size && !name.endsWith('/') && !name.startsWith('__MACOSX/')
+        && MODEL_EXTS.has(path.posix.extname(name).toLowerCase())) model = true;
+      pos = next;
+    }
+    return model && pos === length;
+  } finally {
+    await file?.close();
+  }
+}
+
+async function attachmentLimit(ext: string, bytes: number, source: Buffer | string): Promise<number> {
+  const cap = maxBytesFor(ext);
+  if (ARCHIVE_EXTS.has(ext) && bytes > MAX_BYTES_ARCHIVE && bytes <= cap
+    && !await isModelBundle(source, bytes)) return MAX_BYTES_ARCHIVE;
+  return cap;
 }
 
 function _moveFileBestEffort(from: string, to: string): void {
@@ -363,6 +413,19 @@ function saveSelectedAttachmentNames(userId: string, cid: string, names: Set<str
   } else if (fs.existsSync(file)) {
     fs.unlinkSync(file);
   }
+}
+
+/** Drop composer ownership only. A queued or historical message can still
+ * need the bytes. Serialize the receipt change with concurrent imports. */
+export async function releaseAttachmentSelections(userId: string, cid: string, names: readonly string[]): Promise<void> {
+  if (!names.length) return;
+  const id = safeCid(cid);
+  await withAttachmentWriteLock(userId, id, () => {
+    const selected = selectedAttachmentNames(userId, id);
+    const before = selected.size;
+    for (const name of names) selected.delete(name);
+    if (selected.size !== before) saveSelectedAttachmentNames(userId, id, selected);
+  });
 }
 
 function rollbackSelectedAttachment(target: string | undefined): void {
@@ -525,7 +588,7 @@ function saveGeneratedMediaBytes(
   }
   const ext = path.extname(safeName).toLowerCase();
   const allowed = kind === 'image' ? IMAGE_EXTS : VIDEO_EXTS;
-  const cap = kind === 'image' ? MAX_BYTES_IMAGE : MAX_BYTES_VIDEO_IN_MEMORY;
+  const cap = kind === 'image' ? MAX_INLINE_IMAGE_BYTES : MAX_BYTES_VIDEO_IN_MEMORY;
   if (!allowed.has(ext)) return { ok: false, error: `generated output must use a supported ${kind} extension` };
   if (!Buffer.isBuffer(buffer) || !buffer.length) return { ok: false, error: `generated ${kind} is empty` };
   if (buffer.length > cap) return { ok: false, error: `generated ${kind} exceeds the attachment size limit` };
@@ -623,7 +686,7 @@ export async function saveGeneratedMediaCacheAttachment(
   }
   const ext = path.extname(safeName).toLowerCase();
   const allowed = kind === 'image' ? IMAGE_EXTS : VIDEO_EXTS;
-  const cap = kind === 'image' ? MAX_BYTES_IMAGE : MAX_BYTES_VIDEO_IN_MEMORY;
+  const cap = kind === 'image' ? MAX_INLINE_IMAGE_BYTES : MAX_BYTES_VIDEO_IN_MEMORY;
   if (!allowed.has(ext)) return { ok: false, error: `generated output must use a supported ${kind} extension` };
   if (!Buffer.isBuffer(buffer) || !buffer.length) return { ok: false, error: `generated ${kind} is empty` };
   if (buffer.length > cap) return { ok: false, error: `generated ${kind} exceeds the attachment size limit` };
@@ -717,6 +780,7 @@ export async function uploadAttachment(
   cid: string,
   name: string,
   raw: Buffer | Uint8Array | null | undefined,
+  displacedNames?: unknown,
 ): Promise<Result<{ info: AttachmentInfo; reused?: boolean }>> {
   let safeName: string;
   let safeConvId: string;
@@ -727,7 +791,7 @@ export async function uploadAttachment(
 
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || []);
   const ext = path.extname(safeName).toLowerCase();
-  const cap = VIDEO_EXTS.has(ext) ? MAX_BYTES_VIDEO_IN_MEMORY : maxBytesFor(ext);
+  const cap = VIDEO_EXTS.has(ext) ? MAX_BYTES_VIDEO_IN_MEMORY : await attachmentLimit(ext, buf.length, buf);
   if (buf.length > cap) {
     return { ok: false, error: t('errors.file_too_large_mb', { mb: Math.round(cap / 1024 / 1024) }), error_code: 'file_too_large' };
   }
@@ -738,7 +802,7 @@ export async function uploadAttachment(
     // Reuse only files that are still pending. Reusing a file already
     // referenced by history would make this new selection indistinguishable
     // from the old send, so listPendingAttachments would drop it on restart.
-    const publication = await readAttachmentPublicationState(userId, safeConvId);
+    const publication = await readAttachmentPublicationState(userId, safeConvId, displacedNames);
     if (publication.ok === false) return publication;
     const { pending, reserved } = publication;
     const pendingNames = new Set(pending.map((item) => item.name));
@@ -812,6 +876,7 @@ export async function importAttachmentFromPath(
   cid: string,
   sourcePath: string,
   name?: string,
+  displacedNames?: unknown,
 ): Promise<Result<{ info: AttachmentInfo; reused?: boolean; sha256: string }>> {
   let safeName: string;
   let safeConvId: string;
@@ -840,7 +905,7 @@ export async function importAttachmentFromPath(
 
     // Match uploadAttachment: a historical file needs a new pool entry so
     // the newly-selected pending item can be reconstructed after restart.
-    const publication = await readAttachmentPublicationState(userId, safeConvId);
+    const publication = await readAttachmentPublicationState(userId, safeConvId, displacedNames);
     if (publication.ok === false) return publication;
     const { pending, reserved } = publication;
     const pendingNames = new Set(pending.map((item) => item.name));
@@ -867,9 +932,10 @@ export async function importAttachmentFromPath(
       target = await publishSelectedAttachment(dir, safeName, reserved, async temp => {
         await fs.promises.copyFile(absSource, temp, fs.constants.COPYFILE_EXCL);
         const copied = await fs.promises.stat(temp);
-        if (copied.size > cap) {
+        const stagedCap = await attachmentLimit(ext, copied.size, temp);
+        if (copied.size > stagedCap) {
           throw new StagedAttachmentAdmissionError('file_too_large',
-            t('errors.file_too_large_mb', { mb: Math.round(cap / 1024 / 1024) }));
+            t('errors.file_too_large_mb', { mb: Math.round(stagedCap / 1024 / 1024) }));
         }
         // The source may have changed after initial validation/hash. Bind
         // admission and the dedupe receipt to the private completed snapshot.
@@ -1008,7 +1074,7 @@ export async function readComposerAttachmentInventory(userId: string, cid: strin
   return { items: inventory.items.filter(({ name }) => !owned.has(name)) };
 }
 
-async function readAttachmentPublicationState(userId: string, cid: string): Promise<Result<{
+async function readAttachmentPublicationState(userId: string, cid: string, displacedNames?: unknown): Promise<Result<{
   pending: AttachmentInfo[]; reserved: ReadonlySet<string>;
 }>> {
   try {
@@ -1016,6 +1082,14 @@ async function readAttachmentPublicationState(userId: string, cid: string): Prom
     const inventory = readPendingAttachmentInventory(userId, cid, committed);
     if (inventory.readIncomplete) return { ok: false, error: 'Could not read attachments', error_code: 'read_failed' };
     const owned = await readQueuedAttachmentNames(userId, cid);
+    // A queued edit and its displaced composer share the pool, not the
+    // per-message limit or deduplication domain. This hint can only exclude
+    // existing names, never select, release or authorize access to a file.
+    if (Array.isArray(displacedNames) && !isDraftAttachmentCid(cid)) {
+      for (const name of displacedNames.slice(0, MAX_PENDING_ATTACHMENTS_PER_MESSAGE)) {
+        if (typeof name === 'string') owned.add(name);
+      }
+    }
     const reserved = new Set([...committed, ...activeUserAttachmentNames(userId, cid), ...owned].map(attachmentNameKey));
     return { ok: true, pending: inventory.items.filter(item => !owned.has(item.name)), reserved };
   } catch (error) {
@@ -1067,24 +1141,34 @@ function collectCommittedAttachmentNames(
   }
 }
 
-async function readHistoricalAttachmentNames(userId: string, cid: string): Promise<Set<string>> {
-  const committed = new Set<string>();
+async function readHistoricalAttachmentNames(
+  userId: string, cid: string,
+  range?: { from: number; before: number },
+  committed = new Set<string>(),
+): Promise<Set<string>> {
   if (isDraftAttachmentCid(cid)) return committed;
   const root = path.resolve(attachmentDirForCid(userId, cid));
   const file = conversationMessageReadFile(userId, cid);
-  const fields = new Set(['attachments', 'produced', 'text', 'references']);
-  let cursor: number | null | undefined;
+  // Publication reserves a wider set of paths, including generated outputs.
+  // Only structured, sent attachments and same-conversation quotes establish
+  // membership in the historical attachment list shown on a later turn.
+  const fields = range ? new Set(['attachments', 'references'])
+    : new Set(['attachments', 'produced', 'text', 'references']);
+  let cursor: number | null | undefined = range?.before;
+  let first = true;
   do {
     const page = await readJsonlPageWithOffsets<AttachmentHistoryRecord>(file, 256, cursor, {
       strict: true, skipInvalidRecords: true,
+      ...(range ? { from: range.from } : {}),
       project: {
         fields,
         record: value => value && typeof value === 'object' ? value as AttachmentHistoryRecord : undefined,
       },
     }).catch(error => {
-      if (cursor === undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      if (first && (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     });
+    first = false;
     if (!page) return committed;
     for (const { record } of page.entries) {
       collectCommittedAttachmentNames(record, cid, root, committed);
@@ -1102,6 +1186,66 @@ async function readHistoricalAttachmentNames(userId: string, cid: string): Promi
     cursor = page.nextCursor;
   } while (cursor !== null);
   return committed;
+}
+
+// Every Agent turn lists earlier attachments. Keep the names sent in one
+// message-log revision; an append extends them from the previous end, and any
+// other change (rewrite, edit, deletion, sync replacement) reads the log again.
+type SentAttachmentNames = { file: string; stat: fs.Stats; tail: string; names: ReadonlySet<string> };
+const sentAttachmentNames = new Map<string, SentAttachmentNames>();
+const SENT_ATTACHMENT_NAMES_MAX = 64;
+const SENT_ATTACHMENT_TAIL_BYTES = 4 * 1024;
+
+/** Fingerprint the bytes before `end`; empty unless they end a complete record. */
+async function messageLogTail(file: string, end: number): Promise<string> {
+  if (end <= 0) return '';
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const start = Math.max(0, end - SENT_ATTACHMENT_TAIL_BYTES);
+    const tail = Buffer.alloc(end - start);
+    const { bytesRead } = await handle.read(tail, 0, tail.length, start);
+    return bytesRead === tail.length && tail[bytesRead - 1] === 0x0a
+      ? crypto.createHash('sha256').update(tail).digest('hex') : '';
+  } finally { await handle.close(); }
+}
+
+async function readSentAttachmentNames(userId: string, cid: string): Promise<ReadonlySet<string>> {
+  if (isDraftAttachmentCid(cid)) return new Set();
+  const key = `${userId}\0${cid}`;
+  const file = conversationMessageReadFile(userId, cid);
+  const remember = (entry: SentAttachmentNames) => {
+    sentAttachmentNames.delete(key);
+    if (sentAttachmentNames.size >= SENT_ATTACHMENT_NAMES_MAX) {
+      sentAttachmentNames.delete(sentAttachmentNames.keys().next().value!);
+    }
+    sentAttachmentNames.set(key, entry);
+  };
+  const before = await fs.promises.stat(file).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!before) {
+    sentAttachmentNames.delete(key);
+    return new Set();
+  }
+  const stamp = fileSnapshotSignature(before);
+  const cached = sentAttachmentNames.get(key);
+  const same = cached?.file === file ? cached : undefined;
+  if (same && fileSnapshotSignature(same.stat) === stamp) {
+    remember(same);
+    return same.names;
+  }
+  // Same inode and a larger size normally mean an append. The unchanged old
+  // tail rules out an in-place rewrite that happened to grow the file.
+  const base = same && before.ino > 0 && same.stat.dev === before.dev && same.stat.ino === before.ino
+    && before.size > same.stat.size && await messageLogTail(file, same.stat.size) === same.tail ? same : undefined;
+  const names = await readHistoricalAttachmentNames(userId, cid,
+    { from: base?.stat.size ?? 0, before: before.size }, new Set(base?.names));
+  const tail = await messageLogTail(file, before.size);
+  const after = await fs.promises.stat(file).catch(() => null);
+  // Never publish names under a revision that changed during the read.
+  if (tail && after && fileSnapshotSignature(after) === stamp) remember({ file, stat: before, tail, names });
+  return names;
 }
 
 /** Bounded, asynchronous maintenance check. Unknown histories stay protected. */
@@ -1177,7 +1321,7 @@ function mediaFileFailureCode(error: unknown): MediaFileDiagnostic {
  * The old video cap left a 275 MB VideoStudio render blank in chat and on the
  * canvas on 2026-11-21. */
 function localDisplayCap(ext: string): number | undefined {
-  return LOCAL_DISPLAY_IMAGE_EXTS.has(ext) ? MAX_BYTES_IMAGE : undefined;
+  return LOCAL_DISPLAY_IMAGE_EXTS.has(ext) ? MAX_INLINE_IMAGE_BYTES : undefined;
 }
 
 /** Diagnostic only: one async stat, no read, SVG materialization or mutation.
@@ -1405,7 +1549,7 @@ export function materializeLocalDisplaySvg(
         inlineError = { code: 'not_found', error: 'SVG image reference is not a file', diagnosticCode: 'not_file' };
         return full;
       }
-      if (stat.size > MAX_BYTES_IMAGE) {
+      if (stat.size > MAX_INLINE_IMAGE_BYTES) {
         inlineError = { code: 'too_large', error: 'SVG image reference exceeds image size cap' };
         return full;
       }
@@ -1415,7 +1559,7 @@ export function materializeLocalDisplaySvg(
   );
 
   if (inlineError) return { ok: false, ...inlineError };
-  if (Buffer.byteLength(body, 'utf8') > MAX_BYTES_IMAGE) {
+  if (Buffer.byteLength(body, 'utf8') > MAX_INLINE_IMAGE_BYTES) {
     return { ok: false, code: 'too_large', error: 'materialized SVG exceeds image size cap' };
   }
   return { ok: true, body };
@@ -1819,6 +1963,17 @@ export interface BuildConversationAttachmentIndexOpts {
   /** Earlier peer attachments resolved and verified for this shared task by the host. */
 }
 
+// Keep current, earlier and forwarded attachments on the same read path.
+export const ZIP_ATTACHMENT_GUIDANCE =
+  'For ZIP source material, use read_files on the exact ZIP path to list files, then pass archive_entry alongside path to read a listed file. ' +
+  'Use the Skill importer only for explicit Skill imports and a local 3D importer for model bundles.';
+
+function archiveNote(entries: readonly string[]): string {
+  return entries.some((entry) => entry.includes('kind="archive"') && !entry.includes('model_readable="false"'))
+    ? `\n<!-- ${ZIP_ATTACHMENT_GUIDANCE} -->`
+    : '';
+}
+
 /**
  * Produce the model-facing view of the attachments for one turn:
  *   - text            → listed with `total_chars` (cheap: one fs.readFileSync
@@ -1835,8 +1990,8 @@ export interface BuildConversationAttachmentIndexOpts {
  *                       toCompressedJpeg on the raw source → images[]
  *                       for pi-ai vision.
  *   - video/audio     → listed by path for media tools, without inline bytes.
- *   - archive         → listed by path only for a task-specific host tool;
- *                       archive bytes are never parsed into model context.
+ *   - archive         → listed by path for on-demand reads or import.
+ *   - model           → exact path for on-demand local import.
  */
 export async function buildAttachmentManifest(
   userId: string,
@@ -1883,11 +2038,11 @@ export async function buildAttachmentManifest(
     if (!fs.existsSync(abs)) { skipped.push({ name: nm, reason: t('attachments.skipped.missing') }); continue; }
 
     if (kind === 'image') {
-      if (images.length >= maxImages) {
-        entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="image" attached="deferred"/>`);
-        continue;
-      }
       try {
+        if (images.length >= maxImages || fs.statSync(abs).size > MAX_INLINE_IMAGE_BYTES) {
+          entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="image" attached="deferred"/>`);
+          continue;
+        }
         const buf = fs.readFileSync(abs);
         // Preserve reference colors on first delivery, just as read_files does.
         const compressed = await toCompressedJpeg(buf, { maxDim: 1024, quality: 70 });
@@ -1904,18 +2059,22 @@ export async function buildAttachmentManifest(
       continue;
     }
 
-    if (kind === 'video' || kind === 'audio') {
+    if (kind === 'archive') {
+      let size: number;
+      try { size = fs.statSync(abs).size; }
+      catch { skipped.push({ name: nm, reason: t('attachments.skipped.missing') }); continue; }
+      const opaque = size > MAX_BYTES_ARCHIVE ? ' model_readable="false"' : '';
+      entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="archive" inline="false"${opaque}/>`);
+      continue;
+    }
+
+    if (kind === 'video' || kind === 'audio' || kind === 'model') {
       // Not vision/inline-text input, but the FILE is available at its path.
       // Surface it in the manifest (do NOT skip it) with model_readable="false"
       // so an agent can probe / transcribe / extract frames with media tools.
       // The earlier "display only, not read by the model" skip made agents give
       // up on a clip the user explicitly handed them (VideoStudio [474]).
       entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="${kind}" model_readable="false"/>`);
-      continue;
-    }
-
-    if (kind === 'archive') {
-      entries.push(`<file name="${escapeAttr(nm)}" path="${escapeAttr(abs)}" kind="archive" model_readable="false"/>`);
       continue;
     }
 
@@ -1952,9 +2111,9 @@ export async function buildAttachmentManifest(
   const mediaNote = hasMedia
     ? '\n<!-- video/audio are not vision input; read their content with media tools (probe / transcribe / extract frames) via the path — do not treat them as unreadable -->'
     : '';
-  const hasArchives = entries.some((e) => e.includes('kind="archive"'));
-  const archiveNote = hasArchives
-    ? '\n<!-- ZIP archives are opaque inputs. Do not call read_files on them; use a task-specific host import tool with the exact path when the user requested that import. -->'
+  const modelNote = seenTypes.has('model') || entries.some(entry =>
+    entry.includes('kind="archive"') && entry.includes('model_readable="false"'))
+    ? '\n<!-- Use the exact path for a 3D model or large model bundle with a local importer. Do not use read_files for these bytes. -->'
     : '';
   const hasImages = entries.some((e) => e.includes('kind="image"'));
   const imageNote = hasImages
@@ -1964,7 +2123,7 @@ export async function buildAttachmentManifest(
     ? '\n<!-- These host-validated paths are authoritative and readable. For file contents, call read_files with the exact path directly; do not search for an attached file first. -->'
     : '';
   const manifest = entries.length
-    ? `<attachments>${accessNote}${mediaNote}${archiveNote}${imageNote}\n${entries.join('\n')}\n</attachments>`
+    ? `<attachments>${accessNote}${mediaNote}${archiveNote(entries)}${modelNote}${imageNote}\n${entries.join('\n')}\n</attachments>`
     : '';
   return { manifest, images, skipped, metadata: metadata() };
 }
@@ -1972,7 +2131,7 @@ export async function buildAttachmentManifest(
 /**
  * Build a cheap, conversation-wide attachment directory listing. Unlike the
  * current-turn manifest above, this is meant to survive session history trims:
- * it lists already-uploaded files by name/path/kind, without inlining image
+ * it lists files from sent messages by name/path/kind, without inlining image
  * bytes or file contents.
  */
 export async function buildConversationAttachmentIndex(
@@ -1987,7 +2146,7 @@ export async function buildConversationAttachmentIndex(
   const dir = attachmentDirForCid(userId, safeConvId);
   let dirents: fs.Dirent[] = [];
   try { dirents = fs.readdirSync(dir, { withFileTypes: true }); }
-  catch { /* a shared task can have peer attachments but no local uploads */ }
+  catch { /* conversation may have no uploads */ }
 
   const excluded = new Set<string>();
   for (const rawName of opts.excludeNames || []) {
@@ -1996,10 +2155,17 @@ export async function buildConversationAttachmentIndex(
   }
 
   const maxFiles = Math.max(1, Math.min(200, opts.maxFiles ?? MAX_CONVERSATION_ATTACHMENT_INDEX_FILES));
-  const files = [...new Set([
-    ...dirents.filter((d) => d.isFile() && !excluded.has(d.name)).map(d => path.join(dir, d.name)),
-  ])].filter(file => !path.basename(file).startsWith('.'))
-    .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true }));
+  const candidates = new Set(dirents.filter(d => d.isFile() && !d.name.startsWith('.') && !excluded.has(d.name))
+    .map(d => d.name));
+  if (!candidates.size) return '';
+  // The pool also holds unsent drafts and abandoned uploads. Only verified
+  // sent references qualify, even when local history cannot be read.
+  const sent = await readSentAttachmentNames(userId, safeConvId).catch(error => {
+    log.warn('attachment index history unavailable', { error: logErrorSummary(error) });
+    return new Set<string>();
+  });
+  const files = [...sent].filter(name => candidates.has(name)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(name => path.join(dir, name));
 
   if (!files.length) return '';
 
@@ -2027,13 +2193,13 @@ export async function buildConversationAttachmentIndex(
       } catch (err) {
         log.warn('attachment index text metadata failed', { file: logPathRef(nm), error: logErrorSummary(err) });
       }
-    } else {
+    } else if (kind !== 'model' && kind !== 'archive') {
       const cached = getCachedMeta(userId, abs);
       if (cached?.totalChars !== undefined) attrs.push(`total_chars="${cached.totalChars}"`);
     }
 
-    if (kind === 'image') attrs.push('inline="false"');
-    if (kind === 'video' || kind === 'audio' || kind === 'archive') attrs.push('model_readable="false"');
+    if (kind === 'image' || kind === 'archive') attrs.push('inline="false"');
+    if (kind === 'video' || kind === 'audio' || kind === 'model' || (kind === 'archive' && st.size > MAX_BYTES_ARCHIVE)) attrs.push('model_readable="false"');
     entries.push(`<file ${attrs.join(' ')}/>`);
   }
 
@@ -2043,7 +2209,8 @@ export async function buildConversationAttachmentIndex(
     : '';
   return (
     `<conversation-attachments cid="${escapeAttr(safeConvId)}">\n` +
-    '<!-- Files uploaded earlier in this conversation. Use read_files for readable files and task-specific host tools for opaque archives; images/videos/archives are not inline. -->\n' +
+    '<!-- Files uploaded earlier in this conversation. For readable files, use read_files with the exact path attribute. The name is only a label. Use a local importer for 3D models. Images, media, archives and models are not inline. -->' +
+    archiveNote(entries) + '\n' +
     entries.join('\n') +
     omitted +
     '\n</conversation-attachments>'

@@ -369,7 +369,7 @@ export function createImageStudioTool(opts: ImageStudioToolOpts): AgentTool {
         },
         project_dir: { type: 'string', description: 'Absolute or workspace-relative folder containing image-manifest.json. Paths inside the manifest are relative to this folder.' },
         page_id: { type: 'string', description: 'Version 2 documents only: stable page id for inspect, snapshot, review or export. Omit for whole-document status/inspection or PDF export. Single-page projects omit this.' },
-        input_path: { type: 'string', description: 'Absolute or workspace-relative file inside project_dir. For raster inspection, omit to use the project raster binding or current evidence, or pass a raster image. HTML inspection uses the manifest entry. For PSD export, pass the verified PSD candidate.' },
+        input_path: { type: 'string', description: 'Project-local absolute or workspace-relative file (e.g. art/photo.png for project_dir art). Raster: pass an image or omit for binding/current evidence. HTML uses the manifest entry. PSD export needs the verified candidate.' },
         output_path: { type: 'string', description: 'Absolute or workspace-relative snapshot or export path.' },
         format: { type: 'string', enum: ['png', 'jpeg', 'psd', 'pdf'], description: 'Defaults from output_path, otherwise PNG. PSD preserves its candidate bytes after current native PNG export. PDF prints the manifest HTML entry at canvas size; wrap standalone SVG in local HTML. Photos/effects may stay raster. Scored review is only for non-generation evidence.' },
         evidence_path: { type: 'string', description: 'Required for project.submit_design_review: exact current evidence path returned by project.inspect or project.snapshot.' },
@@ -426,13 +426,17 @@ export function createImageStudioTool(opts: ImageStudioToolOpts): AgentTool {
       }
       const dirError = await ensureDirectory(projectDirAbs);
       if (dirError) return { content: dirError, isError: true } as ToolResult;
-      const pageId = typeof input.page_id === 'string' ? input.page_id : undefined;
+      // Some models fill every optional field; a blank or null selector selects
+      // nothing, so it reads as omitted rather than as a malformed page id.
+      const pageIdSupplied = input.page_id !== undefined && input.page_id !== null
+        && !(typeof input.page_id === 'string' && !input.page_id.trim());
+      const pageId = pageIdSupplied && typeof input.page_id === 'string' ? input.page_id : undefined;
       const stateAbsPath = imageStudioStatePath(opts, projectDirAbs, pageId);
       let document: Awaited<ReturnType<typeof readImageStudioDocument>>;
       const generationStateAbsPath = imageGenerationControlStatePath(opts.userId, projectDirAbs);
 
       try {
-        if (input.page_id !== undefined && (!pageId || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(pageId)))
+        if (pageIdSupplied && (!pageId || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(pageId)))
           throw new Error('E_IMAGE_DOCUMENT_PAGE_ID: page_id must be a stable document page identifier.');
         document = await readImageStudioDocument(projectDirAbs);
         if (pageId !== undefined) {

@@ -1,0 +1,109 @@
+{
+  "assets": [
+    {
+      "id": "arrival",
+      "label": "Courtyard from the entrance",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/arrival.mp4"
+    },
+    {
+      "id": "frame",
+      "label": "An arch frames an orange tree",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/frame.mp4"
+    },
+    {
+      "id": "lines",
+      "label": "The column walk",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/lines.mp4"
+    },
+    {
+      "id": "pool",
+      "label": "A ripple in the pool",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/pool.mp4"
+    },
+    {
+      "id": "archstill",
+      "label": "Arch reference",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/archstill.jpg"
+    },
+    {
+      "id": "hallstill",
+      "label": "Colonnade reference",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/hallstill.jpg"
+    },
+    {
+      "id": "poolstill",
+      "label": "Reflection reference",
+      "kind": "image",
+      "origin": "edited",
+      "path": "media/poolstill.jpg"
+    },
+    {
+      "id": "sound",
+      "kind": "audio",
+      "label": "Birds, a quiet fountain and footsteps",
+      "path": "sound/room.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Forget Me Not · Kistol · CC0 1.0",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "frame-01",
+      "label": "Courtyard view",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    },
+    {
+      "id": "frame-02",
+      "label": "Through the arch",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/02.jpg"
+    },
+    {
+      "id": "frame-03",
+      "label": "Leading lines",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/03.jpg"
+    },
+    {
+      "id": "frame-04",
+      "label": "Pool reflection",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/04.jpg"
+    },
+    {
+      "id": "frame-05",
+      "label": "Save the three views",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/05.jpg"
+    },
+    {
+      "kind": "image",
+      "id": "frame-s05",
+      "origin": "edited",
+      "label": "Save the three views",
+      "path": "media/frame-s05.png"
+    }
+  ]
+}

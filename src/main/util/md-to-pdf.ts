@@ -74,6 +74,7 @@ function renderInline(text: string): string {
 
 export interface MarkdownToHtmlOpts {
   title?: string;
+  customSize?: { widthPt: number; heightPt: number };
 }
 
 /**
@@ -89,7 +90,7 @@ export function markdownToHtml(md: string, opts: MarkdownToHtmlOpts = {}): strin
     '<head>',
     '<meta charset="utf-8">',
     `<title>${title}</title>`,
-    `<style>${PRINT_CSS}</style>`,
+    `<style>${printCss(opts.customSize)}</style>`,
     '</head>',
     `<body>${body}</body>`,
     '</html>',
@@ -203,8 +204,8 @@ function renderBody(md: string): string {
   return out.join('\n');
 }
 
-const PRINT_CSS = `
-  @page { size: A4; margin: 2cm; }
+const printCss = (size?: MarkdownToHtmlOpts['customSize']) => `
+  @page { size: ${size ? Number(size.widthPt) + 'pt ' + Number(size.heightPt) + 'pt' : 'A4'}; margin: 2cm; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
     line-height: 1.55;
@@ -242,6 +243,7 @@ const PDF_PRINT_COLOR_CSS = `
 
 export interface HtmlToPdfOpts {
   pageSize?: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Tabloid';
+  customSize?: MarkdownToHtmlOpts['customSize'];
   landscape?: boolean;
   footerText?: string;
 }
@@ -270,25 +272,42 @@ export async function htmlToPdf(
   try {
     const printableHtml = opts.footerText ? injectPrintFooter(html, opts.footerText) : html;
     const dataUrl = `data:text/html;charset=utf-8;base64,${Buffer.from(printableHtml, 'utf8').toString('base64')}`;
-    const loaded = new Promise<void>((resolve, reject) => {
-      win.webContents.once('did-finish-load', () => resolve());
-      win.webContents.once('did-fail-load', (_e: unknown, _code: number, desc: string) =>
-        reject(new Error(`did-fail-load: ${desc}`)),
-      );
-    });
-    await win.loadURL(dataUrl);
-    await loaded;
+    // loadURL already waits for the main frame. Its error can include the full
+    // document URL, and a second event promise could reject unobserved.
+    try { await win.loadURL(dataUrl); }
+    catch { throw new Error('Could not load the PDF source document.'); }
     await win.webContents.insertCSS(PDF_PRINT_COLOR_CSS, { cssOrigin: 'user' });
 
+    const size = opts.customSize;
     const pdfBuffer: Buffer = await win.webContents.printToPDF({
-      pageSize: opts.pageSize ?? 'A4',
-      landscape: opts.landscape === true,
+      pageSize: size ? { width: size.widthPt / 72, height: size.heightPt / 72 } : opts.pageSize ?? 'A4',
+      landscape: !size && opts.landscape === true,
       printBackground: true,
     });
 
+    // Only inspect bytes generated here by Chromium. Check every page before
+    // touching an existing file, including the later render with a footer.
+    let output: Uint8Array = pdfBuffer;
+    if (size) {
+      const { PDFDocument } = await import('pdf-lib');
+      const doc = await PDFDocument.load(pdfBuffer, { updateMetadata: false });
+      if (!doc.getPageCount()) throw new Error('No PDF pages were rendered.');
+      let adjusted = false;
+      for (const [i, page] of doc.getPages().entries()) {
+        const { width, height } = page.getSize();
+        if (Math.abs(width - size.widthPt) >= 1 || Math.abs(height - size.heightPt) >= 1)
+          throw new Error(`PDF page ${i + 1} is ${width} × ${height} pt. Check CSS page size and orientation against customSize.`);
+        // Chromium quantizes paper dimensions. Correct only sub-point drift.
+        if (width !== size.widthPt || height !== size.heightPt) {
+          page.setSize(size.widthPt, size.heightPt);
+          adjusted = true;
+        }
+      }
+      if (adjusted) output = await doc.save();
+    }
     const absOut = path.resolve(outputPath);
     await fs.mkdir(path.dirname(absOut), { recursive: true });
-    await fs.writeFile(absOut, pdfBuffer);
+    await fs.writeFile(absOut, output);
     return absOut;
   } finally {
     try { win.destroy(); } catch { /* best effort */ }
@@ -301,7 +320,7 @@ export async function markdownToPdf(
   outputPath: string,
   opts: HtmlToPdfOpts & MarkdownToHtmlOpts = {},
 ): Promise<string> {
-  const html = markdownToHtml(md, { ...(opts.title ? { title: opts.title } : {}) });
+  const html = markdownToHtml(md, { title: opts.title, customSize: opts.customSize });
   return htmlToPdf(html, outputPath, opts);
 }
 

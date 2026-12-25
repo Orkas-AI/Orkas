@@ -15,9 +15,10 @@
  *     have been quiet for `CONVERSATION_IDLE_MS`, oldest first, in up to
  *     `MAX_BATCHES_PER_AGENT` budget-filled batches, so nothing selected is
  *     dropped and a conversation is read again only after new messages.
- *   - Per-agent gating: 4h min cooldown plus the dirty gate (signals.jsonl or
- *     session jsonl newer than the last examination). Activity is the only
- *     reason to reflect: the former 7-day max-gap fallback forced a cycle for
+ *   - Per-agent gating: 6h min cooldown plus enough unread, settled
+ *     dialogue or a pending exchange old enough to review. Recheck unread
+ *     dialogue between batches unless finishing a split conversation.
+ *     The former 7-day max-gap fallback forced a cycle for
  *     idle agents whose transcript is empty by construction, and because a
  *     failure never advanced the timestamp those agents re-occupied the cap
  *     every cycle forever — 21 consecutive cycles produced 0 reflections on
@@ -26,15 +27,15 @@
  *   - Per-cycle cap: at most `MAX_AGENTS_PER_CYCLE`; eligible-but-deferred
  *     agents wait for the next cycle (no agents lost).
  *   - Sequential execution, bounded per batch (`PER_AGENT_TIMEOUT_MS`) and
- *     yielding immediately when foreground tasks arrive. An interrupted
- *     agent is neither a failure nor an attempt; the next check resumes it. A transient failure
+ *     yielding to foreground work before each batch. An admitted batch
+ *     finishes and keeps its progress and cooldown. A transient failure
  *     (provider, unreadable sources) does not advance the
  *     timestamp, so the next cycle retries — but it does stamp the attempt:
- *     cooldown and cap ordering key off the last attempt, and the cooldown
- *     doubles per consecutive failure, so a failing agent cannot hold the
+ *     cooldown and cap ordering key off the last attempt. Failure backoff
+ *     starts at 8h and doubles up to 64h, so a failing agent cannot hold the
  *     head of the queue every cycle. After `MAX_FAILURE_STREAK` failures in
- *     a row the window is given up (baseline advanced) instead of replaying
- *     the same input forever. An examined window does advance the baseline
+ *     a row, park the selected ranges for a later admitted batch with room.
+ *     An examined window does advance the baseline
  *     — whether it produced an update, nothing worth saving, or held no
  *     activity — because re-reading the same span can only reach the same
  *     conclusion while starving agents that do have new activity.
@@ -49,10 +50,15 @@
  */
 
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import type { ToolResult } from '#core-agent';
-import { beginReflection, isReflectionYield } from './reflection-coordination';
-import { userReflectionStateFile, userLocalConfigDir } from '../paths';
-import { writeJsonSync } from '../storage';
+import { beginReflection } from './reflection-coordination';
+import { COMPRESSION_TIMEOUT_MS } from './reflection-compression';
+import { isDeepStrictEqual } from 'node:util';
+import { MAX_CHECKPOINTS, mergeCheckpoint, mergeReflectionProgress, validProgress,
+  REFLECTION_LOOKBACK_MS, type ReflectionProgress } from './reflection-progress';
+import { userReflectionProgressFile, userReflectionStateFile, userLocalConfigDir } from '../paths';
+import { readJsonSync, writeJsonSync } from '../storage';
 import { createLogger } from '../logger';
 import { logErrorSummary, maskId } from '../util/log-redact';
 import { listAgents } from './agents';
@@ -60,7 +66,8 @@ import { listConversations, type Conversation } from './chats';
 import * as metacognition from './metacognition';
 import {
   buildTranscript, conversationBelongsToAgent, isUnreadSettledConversation, listAgentGmemberFiles,
-  type TranscriptCursor,
+  meetsReflectionThreshold, reflectionWindowsCurrent,
+  MAX_CONVS, type TranscriptCursor, type MessageProgress, type ReflectionWindow, type DeferredReview,
 } from './reflection-transcript';
 import { buildRunner } from '../model/core-agent/runner';
 import { resolveLanguageForUser } from './config';
@@ -69,12 +76,9 @@ import { scheduleBootBackground, isBootAdmissionIdle, type ScheduledBootBackgrou
 import { registerUserSwitchHook } from './user-switch-hooks';
 import { getActiveUserId } from './users';
 import { allConfiguredModelsCooledDown } from './auth';
-import { CONSERVATIVE_CJK_WEIGHT, estimateBudgetTokens } from '../util/token-estimate';
-import { ENTRY_CHAR_LIMIT } from './memory-store';
-import { reflectionMemoryEvidence } from './memory';
-
 type ReflectionErrorCode =
   | 'transcript_unavailable'
+  | 'write_failed'
   | 'empty_response'
   | 'cancelled'
   | 'timeout'
@@ -85,6 +89,9 @@ type ReflectionErrorCode =
   | 'llm_error'
   | 'context_overflow'
   | 'unknown';
+import { CONSERVATIVE_CJK_WEIGHT, estimateBudgetTokens } from '../util/token-estimate';
+import { ENTRY_CHAR_LIMIT } from './memory-store';
+import { reflectionMemoryEvidence } from './memory';
 
 const log = createLogger('reflection-orchestrator');
 
@@ -98,24 +105,22 @@ export const USER_IDLE_MS = 10 * 60 * 1000;
 /** A conversation is read only once it has been quiet this long, so the
  *  reflection sees a settled task rather than one still in progress. */
 export const CONVERSATION_IDLE_MS = 60 * 60 * 1000;
-/** Budget-filled batches (one model call each) per agent per cycle; the rest
- *  of a backlog waits for the agent's next cycle. */
+/** Maximum batches per agent per cycle. Unread work waits for a later cycle. */
 export const MAX_BATCHES_PER_AGENT = 3;
 /** Minimum gap between reflections for the same agent (anti-thrash). */
-export const MIN_COOLDOWN_MS = 4 * 3600 * 1000;
-/** Default initial lookback window for never-reflected agents. */
-export const DEFAULT_LOOKBACK_MS = 48 * 3600 * 1000;
+export const MIN_COOLDOWN_MS = 6 * 3600 * 1000;
+/** Lookback at first admission. Retries retain that lower bound. */
+export const DEFAULT_LOOKBACK_MS = REFLECTION_LOOKBACK_MS;
 /** Per-cycle agent cap — defer overflow to next cycle. */
 export const MAX_AGENTS_PER_CYCLE = 5;
 /** Ceiling for one batch of an agent's reflection. A real one (read both meta
  *  files, write an update) measured ~25s; the pathological bound is five
  *  model calls. Exceeding it fails that agent alone — the cycle continues. */
 export const PER_AGENT_TIMEOUT_MS = 300 * 1000;
-/** Consecutive failures after which an agent's current window is given up
- *  (baseline advanced) rather than retried again forever. */
-export const MAX_FAILURE_STREAK = 3;
-/** Upper bound on the failure backoff exponent: 4h × 2^n, so 64h at most. */
-const MAX_BACKOFF_EXPONENT = 4;
+/** One retry per selected batch. Deferred material cannot start another run. */
+export const MAX_FAILURE_STREAK = 2;
+/** Keep retry timing independent of the normal reflection interval. */
+const FAILURE_COOLDOWNS_MS = [8, 16, 32, 64].map(hours => hours * 3600 * 1000);
 /** Sentinel agent id covering all `normal` (no-agent-bound) conversations. */
 export const DEFAULT_AGENT_ID = '_default';
 /** Room the reflection's own tools need after the evidence. The note is
@@ -141,6 +146,14 @@ const PROJECT_SCHEMA_TOKENS_PER_ID = 12;
 // ── State IO (kept compatible with old reflection-state.json) ────────────
 
 export interface ReflectionState {
+  /** Local lower bound for a pending first review. Never counts as progress or cooldown. */
+  initialSinceMs?: Record<string, number>;
+  /** Verified canonical prefixes, per actor and conversation. */
+  messageProgress?: Record<string, MessageProgress>;
+  /** Device-only continuation after a successful suffix beyond a skipped range. */
+  localResume?: Record<string, MessageProgress>;
+  /** An exhausted page is a continuation hint, never a successful checkpoint. */
+  skippedPage?: Record<string, MessageProgress[string] & { cid: string }>;
   /** ISO timestamp per agent id (or `_default`): when this agent's activity
    *  window was last examined. It is the baseline for the next transcript and
    *  for the cooldown, so it also advances when the examination found nothing
@@ -159,10 +172,11 @@ export interface ReflectionState {
    *  files written before this field existed. */
   lastAttemptAt?: Record<string, string>;
   /** Consecutive failed attempts per agent id. Cleared on success and when
-   *  the window is given up after `MAX_FAILURE_STREAK`. */
+   *  the window is parked after `MAX_FAILURE_STREAK`. */
   failureStreak?: Record<string, number>;
   /** Only consecutive failures with the same selected end may consume a batch. */
-  failedBatch?: Record<string, { through: TranscriptCursor; count: number }>;
+  failedBatch?: Record<string, { through: TranscriptCursor; count: number; digest?: string }>;
+  deferred?: Record<string, Array<DeferredReview & { exhausted?: true }>>;
 }
 
 function cleanIsoMap(raw: unknown): Record<string, string> | undefined {
@@ -174,7 +188,7 @@ function cleanIsoMap(raw: unknown): Record<string, string> | undefined {
   return Object.keys(clean).length ? clean : undefined;
 }
 
-function cleanCountMap(raw: unknown): Record<string, number> | undefined {
+function cleanPositiveIntegerMap(raw: unknown): Record<string, number> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const clean: Record<string, number> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -183,7 +197,7 @@ function cleanCountMap(raw: unknown): Record<string, number> | undefined {
   return Object.keys(clean).length ? clean : undefined;
 }
 
-export function readReflectionState(uid: string): ReflectionState {
+function readLocalState(uid: string): ReflectionState {
   const file = userReflectionStateFile(uid);
   if (!fs.existsSync(file)) return { lastReflectedAt: {} };
   try {
@@ -195,21 +209,63 @@ export function readReflectionState(uid: string): ReflectionState {
       });
       return { lastReflectedAt: {} };
     }
+    const readProgress = (raw: Record<string, MessageProgress>) => {
+      const result: Record<string, MessageProgress> = Object.create(null);
+      for (const [actor, rows] of Object.entries(raw ?? {})) {
+        if (!rows || typeof rows !== 'object') continue;
+        const valid = Object.entries(rows).filter(([, row]) => validProgress(row));
+        if (valid.length) result[actor] = Object.fromEntries(valid.slice(-MAX_CHECKPOINTS));
+      }
+      return result;
+    };
+    const messageProgress = readProgress(data.messageProgress);
+    const localResume = readProgress(data.localResume);
+    const deferred: NonNullable<ReflectionState['deferred']> = Object.create(null);
+    for (const [actor, rows] of Object.entries(data.deferred ?? {})) {
+      if (!Array.isArray(rows)) continue;
+      const valid: typeof deferred[string] = [];
+      for (const row of rows.slice(-MAX_CHECKPOINTS)) {
+        if (!row || typeof row.cid !== 'string' || !row.cid || !Number.isSafeInteger(row.before)
+          || row.before < 0 || (row.projectId !== undefined && typeof row.projectId !== 'string')) continue;
+        const scope = { cid: row.cid, projectId: row.projectId, before: row.before };
+        if (validProgress(row.end) && row.end.count > row.before) {
+          valid.push({ ...scope, end: { count: row.end.count, digest: row.end.digest },
+            ...(row.exhausted === true ? { exhausted: true } : {}) });
+        } else if (row.end === undefined && Number.isSafeInteger(row.legacyThroughMs)) {
+          valid.push({ ...scope, legacyThroughMs: row.legacyThroughMs });
+        }
+      }
+      if (valid.length) deferred[actor] = valid;
+    }
+    const skippedPage: NonNullable<ReflectionState['skippedPage']> = Object.create(null);
+    for (const [actor, value] of Object.entries(data.skippedPage ?? {})) {
+      const row = value as NonNullable<ReflectionState['skippedPage']>[string];
+      if (validProgress(row) && typeof row.cid === 'string' && row.cid) {
+        skippedPage[actor] = { cid: row.cid, count: row.count, digest: row.digest };
+      }
+    }
     const clean = cleanIsoMap(data.lastReflectedAt) ?? {};
     const lastReflectedCid = cleanIsoMap(data.lastReflectedCid);
     const lastAttemptAt = cleanIsoMap(data.lastAttemptAt);
-    const failureStreak = cleanCountMap(data.failureStreak);
+    const initialSinceMs = cleanPositiveIntegerMap(data.initialSinceMs);
+    const failureStreak = cleanPositiveIntegerMap(data.failureStreak);
     const failedBatch: NonNullable<ReflectionState['failedBatch']> = {};
     for (const [id, value] of Object.entries(data.failedBatch ?? {})) {
       const entry = value as NonNullable<ReflectionState['failedBatch']>[string] | null;
       if (entry && Number.isSafeInteger(entry.count) && entry.count > 0 && Number.isFinite(entry.through?.ms)
         && (entry.through.cid === undefined || typeof entry.through.cid === 'string')) {
-        failedBatch[id] = { through: entry.through, count: entry.count };
+        failedBatch[id] = { through: entry.through, count: entry.count,
+          ...(typeof entry.digest === 'string' && /^[a-f0-9]{64}$/.test(entry.digest) ? { digest: entry.digest } : {}) };
       }
     }
     return {
+      ...(Object.keys(deferred).length ? { deferred } : {}),
       ...(Object.keys(failedBatch).length ? { failedBatch } : {}),
       lastReflectedAt: clean,
+      ...(initialSinceMs ? { initialSinceMs } : {}),
+      ...(Object.keys(messageProgress).length ? { messageProgress } : {}),
+      ...(Object.keys(localResume).length ? { localResume } : {}),
+      ...(Object.keys(skippedPage).length ? { skippedPage } : {}),
       ...(lastReflectedCid ? { lastReflectedCid } : {}),
       ...(lastAttemptAt ? { lastAttemptAt } : {}),
       ...(failureStreak ? { failureStreak } : {}),
@@ -223,17 +279,119 @@ export function readReflectionState(uid: string): ReflectionState {
   }
 }
 
+export function readReflectionState(uid: string): ReflectionState {
+  const local = readLocalState(uid);
+  const shared = readJsonSync(userReflectionProgressFile(uid));
+  const { messageProgress } = mergeReflectionProgress(shared, local);
+  if (!Object.keys(messageProgress).length) return local;
+  const state = { ...local, messageProgress };
+  // Upgrade existing installations even when all their conversations are quiet.
+  // Commit the shared file before removing the old checkpoints from local state.
+  if (local.messageProgress) writeReflectionState(uid, state);
+  return state;
+}
+
 export function writeReflectionState(uid: string, state: ReflectionState): void {
-  writeJsonSync(userReflectionStateFile(uid), state);
+  const { messageProgress, ...local } = state;
+  if (messageProgress) {
+    const file = userReflectionProgressFile(uid);
+    const current = readJsonSync(file);
+    const merged = mergeReflectionProgress(current, { messageProgress });
+    if (!isDeepStrictEqual(current, merged)) {
+      writeJsonSync(file, merged);
+    }
+  }
+  writeJsonSync(userReflectionStateFile(uid), local);
 }
 
 function parseIsoMs(iso: string | undefined): number {
   return iso ? Date.parse(iso) : NaN;
 }
 
+function resumeProgress(state: ReflectionState, agentId: string): MessageProgress {
+  const progress = { ...state.messageProgress?.[agentId] };
+  // Parked rows are excluded from the admission thresholds, never recorded
+  // as successful reviews. Later appends must qualify on their own.
+  const advanceLocal = (cid: string, end?: MessageProgress[string]) => {
+    const prior = progress[cid];
+    if (end && end.count > (prior?.count ?? 0)) {
+      progress[cid] = prior?.seen ? { ...end, seen: prior.seen } : end;
+    }
+  };
+  for (const [cid, row] of Object.entries(state.localResume?.[agentId] ?? {})) advanceLocal(cid, row);
+  for (const { cid, end } of state.deferred?.[agentId] ?? []) advanceLocal(cid, end);
+  const skipped = state.skippedPage?.[agentId];
+  if (skipped) advanceLocal(skipped.cid, { count: skipped.count, digest: skipped.digest });
+  return progress;
+}
+
+function commitProgress(state: ReflectionState, agentId: string, progress?: MessageProgress, reviewedAtMs?: number,
+  ranges?: DeferredReview[]): MessageProgress {
+  const recent = new Map(Object.entries(state.messageProgress?.[agentId] ?? {}));
+  if (!progress || !Object.keys(progress).length) return resumeProgress(state, agentId);
+  const skipped = state.skippedPage?.[agentId];
+  if (skipped && progress[skipped.cid]) delete state.skippedPage![agentId];
+  for (const [cid, row] of Object.entries(progress)) {
+    const merged = mergeCheckpoint(recent.get(cid), row.seen && reviewedAtMs ? { ...row, reviewedAtMs } : row);
+    recent.delete(cid);
+    recent.set(cid, merged);
+  }
+  const merged = Object.fromEntries([...recent].slice(-MAX_CHECKPOINTS));
+  state.messageProgress = { ...state.messageProgress, [agentId]: merged };
+  // Individual cloud receipts are bounded. A long suffix must still resume at
+  // its exact end here, even after the originating skipped page is retired.
+  const local = new Map(Object.entries(state.localResume?.[agentId] ?? {}));
+  for (const { cid, end } of ranges ?? []) {
+    if (!end) continue;
+    local.delete(cid);
+    if (end.count > (progress[cid]?.count ?? 0)) local.set(cid, end);
+  }
+  if (local.size) {
+    state.localResume = { ...state.localResume, [agentId]: Object.fromEntries([...local].slice(-MAX_CHECKPOINTS)) };
+  } else if (state.localResume) {
+    delete state.localResume[agentId];
+    if (!Object.keys(state.localResume).length) delete state.localResume;
+  }
+  return resumeProgress(state, agentId);
+}
+
+// Remove only the ranges actually included, even if the combined attempt
+// failed. The next standalone retry then contains just the new selection.
+function settleDeferred(state: ReflectionState, actor: string, selection?: ReflectSelection, failureCount = 0): void {
+  const queue = state.deferred?.[actor] ?? [];
+  const additions = failureCount >= MAX_FAILURE_STREAK ? selection?.ranges ?? [] : [];
+  if (!queue.length && !additions.length) return;
+  const key = (row: DeferredReview) => JSON.stringify([row.cid, row.projectId, row.before, row.end?.digest, row.legacyThroughMs]);
+  const included = new Set(selection?.includedDeferred?.map(key));
+  const rest = queue.filter(row => !included.has(key(row))
+    && !(row.exhausted && !failureCount && selection?.progress?.[row.cid]));
+  // Rotate past stale or too-large candidates so they cannot starve later ones.
+  if (rest.length > MAX_CONVS) rest.push(...rest.splice(0, MAX_CONVS - included.size));
+  // Keep the verified boundary after a failed combined attempt, otherwise
+  // the fresh retry would replay the entire conversation from row zero.
+  const reviewed: MessageProgress = Object.create(null);
+  for (const row of selection?.includedDeferred ?? []) {
+    if (!row.end || row.end.count <= (state.messageProgress?.[actor]?.[row.cid]?.count ?? 0)) continue;
+    if (failureCount) rest.push({ ...row, exhausted: true });
+    else if (!selection?.progress?.[row.cid]) reviewed[row.cid] = row.end;
+  }
+  if (Object.keys(reviewed).length) commitProgress(state, actor, reviewed);
+  if (rest.length + additions.length > MAX_CHECKPOINTS) log.warn('Deferred reflection reference limit reached');
+  const rows = [...rest, ...additions].slice(-MAX_CHECKPOINTS);
+  if (rows.length) state.deferred = { ...state.deferred, [actor]: rows };
+  else if (state.deferred) {
+    delete state.deferred[actor];
+    if (!Object.keys(state.deferred).length) delete state.deferred;
+  }
+}
+
 /** Move an agent's reading position on `state` in place. */
 function setCursor(state: ReflectionState, agentId: string, cursor: TranscriptCursor): void {
   state.lastReflectedAt[agentId] = new Date(cursor.ms).toISOString();
+  if (state.initialSinceMs) {
+    delete state.initialSinceMs[agentId];
+    if (!Object.keys(state.initialSinceMs).length) delete state.initialSinceMs;
+  }
   if (cursor.cid !== undefined) {
     state.lastReflectedCid = { ...(state.lastReflectedCid ?? {}), [agentId]: cursor.cid };
   } else if (state.lastReflectedCid) {
@@ -254,12 +412,16 @@ function lastTouchedMs(state: ReflectionState, agentId: string): number {
   );
 }
 
-/** Cooldown for an agent given its consecutive-failure streak: the base
- *  4h, doubling per failure so a broken model or transcript is not retried
- *  on every cycle. */
+function sharedCooldown(state: ReflectionState, actor: string, now: number): boolean {
+  return Object.values(state.messageProgress?.[actor] ?? {}).some(row =>
+    !!row.reviewedAtMs && row.reviewedAtMs <= now && now - row.reviewedAtMs < MIN_COOLDOWN_MS);
+}
+
+/** Apply the normal cooldown after success and cap retries at the last delay. */
 export function cooldownForStreak(streak: number): number {
-  const exponent = Math.min(Math.max(0, Math.floor(streak)), MAX_BACKOFF_EXPONENT);
-  return MIN_COOLDOWN_MS * (2 ** exponent);
+  const failures = Math.floor(streak);
+  if (failures < 1) return MIN_COOLDOWN_MS;
+  return FAILURE_COOLDOWNS_MS[Math.min(failures, FAILURE_COOLDOWNS_MS.length) - 1];
 }
 
 function clearFailedBatch(state: ReflectionState, agentId: string): void {
@@ -317,11 +479,14 @@ export async function pickAgentsForCycle(
     // Cooldown counts from the last attempt, not the last success, and grows
     // with the failure streak: a failing agent that kept its old baseline
     // used to pass this gate on every cycle and sort to the front below.
+    if (sharedCooldown(state, id, now)) continue;
     const touchedMs = lastTouchedMs(state, id);
     const streak = state.failureStreak?.[id] ?? 0;
     if (touchedMs > -Infinity && now - touchedMs < cooldownForStreak(streak)) continue;
 
-    const sinceMs = hasLast ? lastMs : now - DEFAULT_LOOKBACK_MS;
+    const pending = state.initialSinceMs?.[id];
+    const initialStart = pending !== undefined && pending < now ? pending : now - DEFAULT_LOOKBACK_MS;
+    const sinceMs = hasLast ? lastMs : initialStart;
     const sinceCid = hasLast ? state.lastReflectedCid?.[id] : undefined;
     if (await isDirty(uid, id, sinceMs, sinceCid)) {
       out.push({ agentId: id, sinceMs, ...(sinceCid !== undefined ? { sinceCid } : {}), reason: hasLast ? 'dirty' : 'never_reflected' });
@@ -346,16 +511,24 @@ export async function pickAgentsForCycle(
   return out;
 }
 
-/** Dirty check from conversation metadata alone (no message files): the agent
- *  has a conversation with activity after its cursor that has been quiet for
- *  `CONVERSATION_IDLE_MS` and is not running. The conversation list is cached,
- *  so checking every agent costs one listing. The transcript repeats the same
- *  rule against exact message times before any model call. */
-export async function isAgentDirty(uid: string, agentId: string, sinceMs: number, now = Date.now(), sinceCid?: string): Promise<boolean> {
+/** Narrow by cached metadata, then accumulate this actor's pending dialogue
+ * until one of the admission thresholds is met. */
+export async function isAgentDirty(uid: string, agentId: string, sinceMs: number, now = Date.now(),
+  sinceCid?: string, progress?: MessageProgress): Promise<boolean> {
   let convs: Conversation[];
   const memberSessionCids = new Set<string>();
+  const idleBeforeMs = now - CONVERSATION_IDLE_MS;
+  const cursor = { ms: sinceMs, cid: sinceCid };
   try {
-    convs = await listConversations(uid);
+    // Limit out-of-order reconciliation to the normal history horizon.
+    const recent = now - DEFAULT_LOOKBACK_MS < sinceMs ? { ms: now - DEFAULT_LOOKBACK_MS } : cursor;
+    convs = (await listConversations(uid)).filter(c =>
+      isUnreadSettledConversation(c, Date.parse(c.last_active_at || ''),
+        progress?.[c.conversation_id]?.seen ? recent : cursor, idleBeforeMs));
+    // Membership cannot admit activity already excluded by the shared cursor,
+    // settling or running predicate. Avoid synchronous legacy directory scans
+    // for accounts with no eligible conversation metadata.
+    if (!convs.length) return false;
     if (agentId !== DEFAULT_AGENT_ID) {
       for (const { cid } of listAgentGmemberFiles(uid, agentId)) memberSessionCids.add(cid);
     }
@@ -363,18 +536,25 @@ export async function isAgentDirty(uid: string, agentId: string, sinceMs: number
     log.warn('isAgentDirty: conversation discovery failed', { error: logErrorSummary(err, { closed: true }) });
     return false;
   }
-  const idleBeforeMs = now - CONVERSATION_IDLE_MS;
-  return convs.some((c) => conversationBelongsToAgent(c, agentId, memberSessionCids)
-    && isUnreadSettledConversation(c, Date.parse(c.last_active_at || ''), { ms: sinceMs, cid: sinceCid }, idleBeforeMs));
+  const unread = convs.filter(c => conversationBelongsToAgent(c, agentId, memberSessionCids));
+  try {
+    return await meetsReflectionThreshold(uid, agentId, unread, cursor, now, idleBeforeMs, progress);
+  } catch (err) {
+    // An unverified threshold cannot consume a slot. Retry on the next check.
+    log.warn('isAgentDirty: conversation evidence unavailable', { error: logErrorSummary(err, { closed: true }) });
+    return false;
+  }
 }
 
 // ── Reflection invocation ────────────────────────────────────────────────
 
 /**
+ * A superseded selection never started inference and consumes no local work.
  * Successful/no-change outcomes advance the baseline. A deferred write keeps
  * its window pending, just like a failure, without adding a model retry.
  *
- *   - `reflected`          wrote something durable (metacognition or a skill)
+ *   - `reflected`          wrote a note, memory or skill
+ *   - `partial`            kept durable changes despite unresolved operations
  *   - `nothing_to_save`    read the window, deliberately wrote nothing
  *   - `nothing_to_reflect` the window itself held no activity
  *
@@ -384,7 +564,7 @@ export async function isAgentDirty(uid: string, agentId: string, sinceMs: number
  * reports "the LLM replied" while claiming to report "the loop produced
  * something" — which is exactly how this feature ran for weeks unnoticed.
  */
-export type ReflectOutcome = 'reflected' | 'nothing_to_save' | 'nothing_to_reflect' | 'write_deferred';
+export type ReflectOutcome = 'reflected' | 'partial' | 'nothing_to_save' | 'nothing_to_reflect' | 'write_deferred' | 'superseded';
 
 /** One batch's result. `through` is where the agent's next batch starts; a
  *  reflector that reports only an outcome (test seams) moves the cursor to the
@@ -401,12 +581,22 @@ export interface ReflectBatch {
 /** What a batch selected, reported before its model call so a deadline or
  *  failure still knows how far the batch reached. */
 export interface ReflectSelection {
+  ranges?: DeferredReview[];
+  includedDeferred?: DeferredReview[];
+  progress?: MessageProgress;
+  failureThrough?: TranscriptCursor;
   through?: TranscriptCursor;
   remaining: number;
   read: number;
 }
 
 export interface ReflectBatchOptions {
+  /** Shared receipts at selection time, excluding device-only parked pages. */
+  confirmedProgress?: MessageProgress;
+  deferred?: DeferredReview[];
+  onUnresolved?: (count: number) => void;
+  pauseForCompression?: () => () => void;
+  progress?: MessageProgress;
   /** Tie-break id at the cursor time. */
   afterCid?: string;
   /** Only conversations quiet since this time are read. */
@@ -430,8 +620,6 @@ export type ReflectFn = (
   batch?: ReflectBatchOptions,
 ) => Promise<ReflectOutcome | ReflectBatch>;
 
-/** Tag a failure with a bounded analytics code so the cycle aggregate can
- *  report why without widening the dimension or leaking a raw message. */
 function reflectionError(code: ReflectionErrorCode, message: string): Error {
   return Object.assign(new Error(message), { reflectionCode: code });
 }
@@ -466,7 +654,7 @@ function isModelUnavailableError(err: unknown): boolean {
   return /no candidates/i.test(message);
 }
 
-/** Map `runReflection`'s failure observation onto the bounded analytics
+/** Map `runReflection`'s failure observation onto the bounded local
  *  code. `empty_output` keeps the historical `empty_response` code: it is
  *  the one case where the model genuinely replied with nothing. */
 function failureCode(failure: { kind: string; error?: unknown } | undefined): ReflectionErrorCode {
@@ -479,6 +667,25 @@ function failureCode(failure: { kind: string; error?: unknown } | undefined): Re
     case 'empty_output': return 'empty_response';
     default: return 'empty_response';
   }
+}
+
+/** Compare only the selected conversations, including any parked evidence.
+ * A partial overlap invalidates the prepared prompt too. Re-select later
+ * instead of consuming the unread remainder or sending stale evidence. */
+function selectionSuperseded(uid: string, agentId: string, before: MessageProgress | undefined,
+  selected: MessageProgress | undefined, included?: DeferredReview[]): boolean {
+  const cids = new Set(Object.keys(selected ?? {}));
+  for (const row of included ?? []) cids.add(row.cid);
+  if (!cids.size) return false;
+  const current = readJsonSync<ReflectionProgress | null>(userReflectionProgressFile(uid))?.messageProgress?.[agentId];
+  for (const cid of cids) {
+    const row = current?.[cid];
+    if (!row || !validProgress(row)) continue;
+    if (row.reviewedAtMs !== undefined && (!Number.isSafeInteger(row.reviewedAtMs) || row.reviewedAtMs < 0)) continue;
+    const prior = before?.[cid];
+    if (!isDeepStrictEqual(mergeCheckpoint(prior, row), prior)) return true;
+  }
+  return false;
 }
 
 /** Build the reflection prompt for one agent and run it. Throws only for
@@ -502,10 +709,11 @@ async function realReflectForAgent(
   const sessionId = `reflect-${tail}`;
 
   const commander = agentId === DEFAULT_AGENT_ID;
-  const build = async (reflectionMemoryProjectIds?: readonly string[]) => {
+  let queryUnavailable = false;
+  const build = async (reflectionMemoryProjectIds: readonly string[], reflectionWindows: readonly ReflectionWindow[] = []) => {
     try {
-      return (await buildRunner({ sessionId, userId: uid, agentId: runnerAgentId,
-        ...(reflectionMemoryProjectIds ? { reflectionMemoryProjectIds } : {}) })).runner;
+      return (await buildRunner({ sessionId, userId: uid, agentId: runnerAgentId, pauseForCompression: batch.pauseForCompression,
+        reflectionMemoryProjectIds, reflectionWindows, onReflectionUnavailable: () => { queryUnavailable = true; } })).runner;
     } catch (err) {
       if (signal?.aborted) throw reflectionError(abortCode(signal), 'reflection cancelled');
       // No usable model entry, expired OAuth, or a similar host-side gate:
@@ -513,9 +721,8 @@ async function realReflectForAgent(
       throw reflectionError('runner_unavailable', 'runner unavailable');
     }
   };
-  // Commander's tool surface lists the batch's projects, so it is built again
-  // once the batch is known; the first build sizes the evidence.
-  let runner = await build(commander ? [] : undefined);
+  // Size the fixed tools before selecting batch-specific history and projects.
+  let runner = await build([]);
   if (signal?.aborted) throw reflectionError(abortCode(signal), 'reflection cancelled');
 
   const ca = await import('#core-agent');
@@ -530,30 +737,36 @@ async function realReflectForAgent(
     const promptFor = (transcript: string, projectIds: readonly string[]) =>
       ca.buildReviewPrompt({ experience, transcript, memory: memoryFor(projectIds), ...(agent ? { agent } : {}), languageName });
     const reserve = commander ? REFLECTION_COMMANDER_TOOL_RESERVE_TOKENS : REFLECTION_NOTE_TOOL_RESERVE_TOKENS;
-    const evidenceBudget = Math.max(0, runner.getReflectionInputBudget(promptFor('', [])) - reserve);
+    const fixedPrompt = promptFor('', []);
+    const evidenceBudget = Math.max(0, runner.getReflectionInputBudget(fixedPrompt) - reserve);
+    const projectCost = (ids: readonly string[]) => PROJECT_SCHEMA_TOKENS + PROJECT_SCHEMA_TOKENS_PER_ID * ids.length
+      + (commander ? estimateBudgetTokens(promptFor('', ids)) - estimateBudgetTokens(fixedPrompt) : 0);
     const transcriptOpts = {
+      ...(batch.deferred?.length ? { deferred: batch.deferred, projectCost } : {}),
       ...(batch.afterCid !== undefined ? { afterCid: batch.afterCid } : {}),
       ...(batch.idleBeforeMs !== undefined ? { idleBeforeMs: batch.idleBeforeMs } : {}),
-      ...(commander ? { projectLabel: (pid: string) => pid } : {}),
+      // A shared project's entries name who wrote them, so Commander's
+      // reflection writes its projects too (recall plan W16, 2026-12-14).
+      projectLabel: (pid: string) => pid,
+      progress: batch.progress ?? {},
+      confirmedProgress: batch.confirmedProgress ?? {},
     };
     let transcriptResult = await buildTranscript(uid, agentId, sinceMs, evidenceBudget, transcriptOpts);
-    // The projects' entry lists join the evidence after the batch is chosen;
-    // when they do not fit beside it, the batch is chosen again without their room.
-    const projectCost = (ids: readonly string[]) => ids.length
-      ? estimateBudgetTokens(promptFor('', ids)) - estimateBudgetTokens(promptFor('', []))
-        + PROJECT_SCHEMA_TOKENS + PROJECT_SCHEMA_TOKENS_PER_ID * ids.length
-      : 0;
-    if (commander && transcriptResult.projectIds.length) {
+    // Both actors need the project enum. Only Commander receives memory lists.
+    // Reserve both before sending the selected batch.
+    if (transcriptResult.projectIds.length) {
       const cost = projectCost(transcriptResult.projectIds);
       if (transcriptResult.stats.estimatedTokens + cost > evidenceBudget) {
         transcriptResult = await buildTranscript(uid, agentId, sinceMs, Math.max(0, evidenceBudget - cost), transcriptOpts);
       }
     }
-    const projectIds = commander ? transcriptResult.projectIds : [];
+    const projectIds = transcriptResult.projectIds;
     const { through, remaining } = transcriptResult;
     // A source read failure has no selection or measured backlog to report.
     if (!transcriptResult.unavailable) {
-      try { batch.onSelected?.({ ...(through ? { through } : {}), remaining, read: transcriptResult.stats.convsIncluded }); }
+      try { batch.onSelected?.({ ...(through ? { through } : {}), progress: transcriptResult.progress,
+        ranges: transcriptResult.ranges, includedDeferred: transcriptResult.includedDeferred,
+        failureThrough: transcriptResult.failureThrough, remaining, read: transcriptResult.stats.convsIncluded }); }
       catch { /* observer only */ }
     }
     if (signal?.aborted) throw reflectionError(abortCode(signal), 'reflection cancelled');
@@ -574,21 +787,55 @@ async function realReflectForAgent(
         return { outcome: 'nothing_to_reflect', through, remaining, read };
       }
 
-      if (projectIds.length) runner = await build(projectIds);
+      if (projectIds.length || transcriptResult.windows?.length) runner = await build(projectIds, transcriptResult.windows);
+      const withdrawn = new AbortController();
+      const reviewSignal = signal ? AbortSignal.any([signal, withdrawn.signal]) : withdrawn.signal;
+      const current = async (phase: 'selection' | 'inflight' = 'inflight') => {
+        if (reviewSignal.aborted) return false;
+        const visible = !transcriptResult.windows?.length
+          || await reflectionWindowsCurrent(uid, agentId, transcriptResult.windows, phase);
+        if (!visible || getActiveUserId() !== uid || !metacognition.isFeatureEnabledForUser(uid)) withdrawn.abort();
+        return !reviewSignal.aborted;
+      };
+      if (!await current('selection')) return { outcome: 'superseded', remaining, read };
       const prompt = promptFor(transcriptResult.text, projectIds);
+      if (selectionSuperseded(uid, agentId, batch.confirmedProgress,
+        transcriptResult.progress, transcriptResult.includedDeferred)) {
+        log.debug('reflection skipped after local progress changed');
+        return { outcome: 'superseded', remaining, read };
+      }
 
       // `runReflection` swallows provider/LLM/loop errors and returns ''; the
       // failure observer is the only way to learn which one it was. An empty
       // response is a failed reflection (baseline not stamped).
+      let requestedWrite = false;
       let writes = 0;
+      let unresolved = 0;
       let failure: { kind: string; error?: unknown } | undefined;
+      // Each tool can write evidence or lead to another request containing the
+      // original transcript. Withdraw the batch if access changes during either.
+      const guardedTool = async (execute: () => Promise<ToolResult>) => {
+        if (!await current()) throw reviewSignal.reason;
+        const result = await execute();
+        if (!await current()) throw reviewSignal.reason;
+        return result;
+      };
       const responseText = await runner.runReflection(
-        prompt, signal, undefined, undefined,
+        prompt, reviewSignal, undefined,
+        event => { if (event.writeRequestCount > 0) requestedWrite = true; },
         () => { writes += 1; onDurableWrite?.(); },
         (f) => { failure = f; },
-        withToolExecution,
+        execute => withToolExecution ? withToolExecution(() => guardedTool(execute)) : guardedTool(execute),
+        count => { unresolved = count; batch.onUnresolved?.(count); },
       );
+      if (signal?.aborted) throw reflectionError(abortCode(signal), 'reflection cancelled');
+      if (!await current()) return { outcome: 'superseded', remaining, read };
       if (review.hasDeferredWrites()) return { outcome: 'write_deferred', through, remaining, read };
+      if (writes && (unresolved || queryUnavailable)) {
+        return { outcome: 'partial', through, remaining, read };
+      }
+      // An unavailable lookup alone cannot establish a no-change decision.
+      if (queryUnavailable) throw reflectionError('transcript_unavailable', 'review evidence unavailable');
       if (!responseText || !responseText.trim()) {
         // Every failure inside `runReflection` collapses to '', including our own
         // deadline, so ask the signal before blaming the provider.
@@ -609,6 +856,11 @@ async function realReflectForAgent(
         );
       }
 
+      // A final reply after rejected writes must not consume the window as a
+      // deliberate no-change. A later success still prevents a duplicate replay.
+      if (requestedWrite && writes === 0) {
+        throw reflectionError('write_failed', 'no requested reflection write succeeded');
+      }
       const transcriptStats = `transcript ${transcriptResult.stats.convsIncluded}/${transcriptResult.stats.convsConsidered} convs, ~${transcriptResult.stats.estimatedTokens} tokens`;
       if (writes === 0) {
         // The prompt's own instruction when a window holds no new lesson.
@@ -659,7 +911,7 @@ export interface RunCycleOpts {
 async function withDeadline<T>(
   parent: AbortSignal | undefined,
   timeoutMs: number,
-  fn: (signal: AbortSignal) => Promise<T>,
+  fn: (signal: AbortSignal, pauseForCompression: () => () => void) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController();
   let rejectAbort!: (reason: unknown) => void;
@@ -671,16 +923,30 @@ async function withDeadline<T>(
   parent?.addEventListener('abort', onParentAbort, { once: true });
   if (parent?.aborted) onParentAbort();
   let timer: NodeJS.Timeout | undefined;
+  let expire!: () => void;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
+    expire = () => {
       const err = reflectionError('timeout', 'reflection deadline exceeded');
       controller.abort(err);
       reject(err);
-    }, Math.max(1, timeoutMs));
-    timer.unref?.();
+    };
   });
+  const arm = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(expire, Math.max(1, ms));
+    timer.unref?.();
+  };
+  const started = performance.now();
+  arm(timeoutMs);
+  // Exclude only time actually spent in the one independently bounded call.
+  // Lifecycle cancellation stays active during compression.
+  const pauseForCompression = () => {
+    const remaining = timeoutMs - (performance.now() - started);
+    arm(remaining + COMPRESSION_TIMEOUT_MS);
+    return () => { if (!controller.signal.aborted) arm(remaining); };
+  };
   try {
-    const run = controller.signal.aborted ? Promise.reject(controller.signal.reason) : fn(controller.signal);
+    const run = controller.signal.aborted ? Promise.reject(controller.signal.reason) : fn(controller.signal, pauseForCompression);
     return await Promise.race([run, deadline, cancelled]);
   } finally {
     if (timer) clearTimeout(timer);
@@ -708,7 +974,6 @@ export async function runOneCycle(uid: string, opts: RunCycleOpts = {}): Promise
       realReflectForAgent(uid, aid, since, signal, onWrite, (execute) => lease.runTool(execute, signal), onDeferred, batch));
     return await runCycle(uid, { ...opts, signal: lease.signal, isIdle: opts.isIdle ?? (() => isBootAdmissionIdle(0)), reflect });
   } finally {
-    if (isReflectionYield(lease.signal.reason)) opts.onDeferred?.();
     await lease.close();
   }
 }
@@ -725,11 +990,9 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
   }
   fs.mkdirSync(userLocalConfigDir(uid), { recursive: true });
 
-  const startedAt = Date.now();
   const now = (opts.now ?? Date.now)();
   const reflect: ReflectFn = opts.reflect ?? ((uid, aid, since, signal, onWrite, onDeferred, batch) =>
     realReflectForAgent(uid, aid, since, signal, onWrite, undefined, onDeferred, batch));
-  const dirtyFn = opts.isDirty ?? ((u, a, since, cid) => isAgentDirty(u, a, since, now, cid));
   const idleBeforeMs = now - CONVERSATION_IDLE_MS;
 
   // Every configured candidate cooling down means no model call can succeed
@@ -759,6 +1022,8 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
   const agentIds = [DEFAULT_AGENT_ID, ...agents.map((a) => a.agent_id)];
   const agentNames = new Map(agents.map((a) => [a.agent_id, a.name]));
   const state = readReflectionState(uid);
+  const dirtyFn = (u: string, a: string, since: number, cid?: string, progress?: MessageProgress) =>
+    opts.isDirty?.(u, a, since, cid) ?? isAgentDirty(u, a, since, now, cid, progress ?? resumeProgress(state, a));
   const eligible = await pickAgentsForCycle(uid, agentIds, state, now, dirtyFn, opts.signal);
 
   if (eligible.length === 0) {
@@ -770,9 +1035,6 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
   let completed = 0;
   let noChange = 0;
   let emptyAgents = 0;
-  let failed = 0;
-  let interrupted = eligible.length;
-  let conversationsRead = 0;
   let remainingConversations = 0;
   const isIdle = opts.isIdle ?? (() => isBootAdmissionIdle(0));
   const perAgentTimeoutMs = opts.perAgentTimeoutMs ?? PER_AGENT_TIMEOUT_MS;
@@ -783,23 +1045,53 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
       opts.onDeferred?.();
       break;
     }
+    // Another desktop may have completed this actor while earlier actors ran.
+    const latest = readReflectionState(uid);
+    if (sharedCooldown(latest, agentId, (opts.now ?? Date.now)())) {
+      emptyAgents += 1;
+      continue;
+    }
+    let confirmedProgress = latest.messageProgress?.[agentId];
+    let progress = resumeProgress(latest, agentId);
+    let deferred = latest.deferred?.[agentId]?.filter(row => !row.exhausted);
     let cursor: TranscriptCursor = { ms: sinceMs, ...(sinceCid !== undefined ? { cid: sinceCid } : {}) };
     // The agent's verdict across its batches: the strongest finished outcome,
     // or a failure when a batch failed before any finished.
     let verdict: ReflectOutcome | undefined;
     let terminal: 'finished' | 'failed' | undefined;
     let agentRemaining = 0;
+    let continuingConversation = false;
     for (let batch = 0; batch < MAX_BATCHES_PER_AGENT; batch++) {
       if (opts.signal?.aborted) break;
       if (batch > 0 && !isIdle()) { opts.onDeferred?.(); break; }
+      if (batch > 0 && !continuingConversation) {
+        // Use the committed cursor and prefixes. A small remainder stays unread
+        // without starting another runner or recording a failed attempt.
+        const ready = await dirtyFn(uid, agentId, cursor.ms, cursor.cid, progress);
+        if (opts.signal?.aborted) break;
+        if (!ready) { terminal = 'finished'; break; }
+        if (!isIdle()) { opts.onDeferred?.(); break; }
+      }
       let durableWrites = 0;
+      let unresolved = 0;
+      const notePartial = () => log.warn('reflection partially saved', {
+        agent_id: maskId(agentId), write_count: durableWrites, unresolved_count: unresolved,
+      });
       let writeDeferred = false;
       let selected: ReflectSelection | undefined;
       try {
+        // Pin only after admission. A failed or deferred first batch must
+        // survive restart without aging out while waiting for its next check.
+        if (batch === 0 && reason === 'never_reflected' && state.initialSinceMs?.[agentId] !== sinceMs) {
+          const next = readReflectionState(uid);
+          next.initialSinceMs = { ...next.initialSinceMs, [agentId]: sinceMs };
+          writeReflectionState(uid, next);
+        }
         const raw = await withDeadline(
           opts.signal, perAgentTimeoutMs,
-          (signal) => reflect(uid, agentId, cursor.ms, signal, () => { durableWrites += 1; }, pending => { writeDeferred = pending; },
-            { ...(cursor.cid !== undefined ? { afterCid: cursor.cid } : {}), idleBeforeMs,
+          (signal, pauseForCompression) => reflect(uid, agentId, cursor.ms, signal, () => { durableWrites += 1; }, pending => { writeDeferred = pending; },
+            { progress, confirmedProgress, deferred, onUnresolved: count => { unresolved = count; },
+              pauseForCompression, ...(cursor.cid !== undefined ? { afterCid: cursor.cid } : {}), idleBeforeMs,
               ...(agentNames.get(agentId) ? { agentName: agentNames.get(agentId) } : {}),
               onSelected: (selection) => { selected = selection; } }),
         );
@@ -812,6 +1104,11 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
         // after observing cancellation, but that stale work must never earn a
         // cooldown stamp or suppress the new account's next reflection.
         if (opts.signal?.aborted) break;
+        if (result.outcome === 'superseded') {
+          verdict ??= 'nothing_to_reflect';
+          terminal = 'finished';
+          break;
+        }
         if (result.outcome === 'write_deferred' || writeDeferred) {
           // A retained, uncommitted candidate is neither success nor no-change.
           // Keep the activity window; a later check owns the next attempt.
@@ -823,17 +1120,25 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
         cursor = result.through ?? selected?.through ?? (outcomeOnly ? { ms: now } : cursor);
         const next = readReflectionState(uid);
         setCursor(next, agentId, cursor);
+        settleDeferred(next, agentId, selected);
+        deferred = next.deferred?.[agentId]?.filter(row => !row.exhausted);
+        progress = commitProgress(next, agentId, selected?.progress, now, selected?.ranges);
+        confirmedProgress = next.messageProgress?.[agentId];
         recordAttempt(next, agentId, nowIso, true);
         writeReflectionState(uid, next);
         // Older reflectors return counts directly without the selection callback.
         selected ??= { read: result.read ?? 0, remaining: result.remaining ?? 0 };
-        if (result.outcome === 'reflected') verdict = 'reflected';
+        if (result.outcome === 'partial') notePartial();
+        if (result.outcome === 'reflected' || result.outcome === 'partial') verdict = 'reflected';
         else if (result.outcome === 'nothing_to_save' && verdict !== 'reflected') verdict = 'nothing_to_save';
         else verdict ??= 'nothing_to_reflect';
         if (!selected.remaining || batch + 1 === MAX_BATCHES_PER_AGENT) {
           terminal = 'finished';
           break;
         }
+        // A successful selection has a separate failure cursor only when
+        // the budget split the conversation and its next page is still due.
+        continuingConversation = selected.failureThrough !== undefined;
       } catch (err) {
         if (opts.signal?.aborted) break;
         if (writeDeferred) { terminal = 'failed'; break; }
@@ -848,36 +1153,45 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
           // reflectors, which consume the window up to the cycle time.
           cursor = failedThrough(err) ?? selected?.through ?? { ms: now };
           setCursor(next, agentId, cursor);
+          settleDeferred(next, agentId, selected);
+          commitProgress(next, agentId, selected?.progress, now, selected?.ranges);
           recordAttempt(next, agentId, nowIso, true);
           writeReflectionState(uid, next);
           verdict = 'reflected';
           terminal = 'finished';
+          if (unresolved) notePartial();
           log.warn(`reflect ${maskId(agentId)}: deadline after ${durableWrites} durable write(s); batch consumed`);
           break;
         }
         terminal = 'failed';
         log.warn('reflection failed', { agent_id: maskId(agentId), reason, error_code: reflectionErrorCode(err), error: logErrorSummary(err, { closed: true }) });
-        // A per-agent failure keeps the cursor so the batch is retried, but
-        // the attempt timestamp sends the agent to the back of the queue and
-        // the streak lengthens its cooldown. After `MAX_FAILURE_STREAK` in a
-        // row that batch is skipped — the same evidence failing the same way
-        // again is not worth a slot, and later conversations must not wait
-        // behind it forever.
         // A failure before any evidence was selected (no runner, no model)
         // has nothing to skip: the streak keeps growing the cooldown instead.
         const next = readReflectionState(uid);
         recordAttempt(next, agentId, nowIso, false);
-        const skipTo = failedThrough(err) ?? selected?.through;
+        const skipTo = selected?.failureThrough ?? failedThrough(err) ?? selected?.through;
         if (skipTo) {
           const previous = next.failedBatch?.[agentId];
+          const digest = selected?.ranges?.length
+            ? createHash('sha256').update(JSON.stringify(selected.ranges)).digest('hex') : undefined;
           const count = previous && previous.through.ms === skipTo.ms && previous.through.cid === skipTo.cid
+            && (!previous.digest || previous.digest === digest)
             ? previous.count + 1 : 1;
+          settleDeferred(next, agentId, selected, count);
           if (count >= MAX_FAILURE_STREAK) {
-            setCursor(next, agentId, skipTo);
+            const cid = selected?.failureThrough?.cid;
+            // Resume at the attempted page end, never at a sparse shared prefix.
+            const page = cid && (selected?.ranges?.find(row => row.cid === cid)?.end ?? selected?.progress?.[cid]);
+            if (cid && page) {
+              next.skippedPage = { ...next.skippedPage, [agentId]: { cid, ...page } };
+              setCursor(next, agentId, selected?.through ?? cursor);
+            } else {
+              setCursor(next, agentId, skipTo);
+            }
             recordAttempt(next, agentId, nowIso, true);
-            log.warn(`reflect ${maskId(agentId)}: ${count} consecutive failures; skipping this batch`);
+            log.warn('Reflection standalone retry limit reached', { deferred_count: selected?.ranges?.length ?? 0 });
           } else {
-            next.failedBatch = { ...next.failedBatch, [agentId]: { through: skipTo, count } };
+            next.failedBatch = { ...next.failedBatch, [agentId]: { through: skipTo, count, digest } };
           }
         } else {
           clearFailedBatch(next, agentId);
@@ -885,10 +1199,8 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
         writeReflectionState(uid, next);
         break;
       } finally {
-        // Measure the transcript read even if inference failed or was interrupted.
         // Cursor advancement and retry eligibility are tracked separately.
         if (selected) {
-          conversationsRead += selected.read;
           agentRemaining = selected.remaining;
         }
       }
@@ -899,17 +1211,14 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
       log.info(`reflect ${maskId(agentId)}: completed (${reason})`);
     } else if (verdict === 'nothing_to_save') noChange += 1;
     else if (verdict === 'nothing_to_reflect') emptyAgents += 1;
-    if (terminal) interrupted -= 1;
-    if (terminal === 'failed') failed += 1;
+    if (!terminal) break;
   }
   const endDetail = [
     noChange ? `${noChange} with nothing to save` : '',
     emptyAgents ? `${emptyAgents} with no reflectable activity` : '',
     remainingConversations ? `${remainingConversations} conversation(s) left for later` : '',
   ].filter(Boolean).join(', ');
-  log.info(`cycle end: ${completed}/${eligible.length} agent(s) wrote an update${endDetail ? `, ${endDetail}` : ''}`, {
-    failed, interrupted, conversationsRead, durationMs: Date.now() - startedAt,
-  });
+  log.info(`cycle end: ${completed}/${eligible.length} agent(s) wrote an update${endDetail ? `, ${endDetail}` : ''}`);
   return completed;
 }
 
@@ -939,7 +1248,7 @@ function createReflectionLoop(uid: string, opts: RunCycleOpts): LoopHandle {
       // Hang net only. Throttling is `PER_AGENT_TIMEOUT_MS` per batch plus
       // the between-batches idle check: a cycle-wide slice aborts mid-write,
       // so the net must clear a full cycle of slow agents and batches.
-      maxSliceMs: MAX_AGENTS_PER_CYCLE * MAX_BATCHES_PER_AGENT * PER_AGENT_TIMEOUT_MS + 60 * 1000,
+      maxSliceMs: MAX_AGENTS_PER_CYCLE * MAX_BATCHES_PER_AGENT * (PER_AGENT_TIMEOUT_MS + COMPRESSION_TIMEOUT_MS) + 60 * 1000,
     });
     void scheduled.promise.finally(() => {
       scheduled = null;

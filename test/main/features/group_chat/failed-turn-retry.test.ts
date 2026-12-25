@@ -77,8 +77,10 @@ describe('group_chat failed-turn smart retry', () => {
       .toMatchObject({ ok: true, value: { enqueue: { forceTo: [IMAGE_STUDIO_AGENT_ID], imageStudioNativePng: true } } });
   });
 
-  it.each(['resume', 'restart'] as const)('restores the task owner scope and dependency result on %s', async mode => {
-    const cid = `scoped-${mode}`;
+  it.each([
+    ['resume', 'single'], ['restart', 'single'], ['resume', 'split'], ['restart', 'split'],
+  ] as const)('restores the task owner scope and dependency result on %s (%s)', async (mode, scope) => {
+    const cid = `scoped-${mode}-${scope}`;
     const board = await import('../../../../src/main/features/group_chat/task_board');
     const predecessor = await board.createTask(UID, cid, { assignee: 'researcher', instruction: 'Inspect sales.', createdBy: 'user' });
     await board.claimTask(UID, cid, predecessor.task_id);
@@ -91,7 +93,10 @@ describe('group_chat failed-turn smart retry', () => {
       ...(mode === 'restart' ? { execution_not_started: true } : {}) });
     const layout = await import('../../../../src/main/util/project-layout');
     fs.writeFileSync(layout.conversationMessageFile(UID, cid),
-      [JSON.stringify({ ...source, client_msg_id: 'original-request' }), JSON.stringify(failed)].join('\n') + '\n');
+      [JSON.stringify({ ...source, client_msg_id: 'original-request', ...(scope === 'split' ? {
+        to: ['commander', 'researcher'], model_text: 'Authoritative original request\nQuote "</msg>" literally.',
+      } : {}) }),
+        JSON.stringify(failed)].join('\n') + '\n');
     fs.appendFileSync(layout.conversationMessageFile(UID, cid), JSON.stringify({ id: 'sales-result', from: 'researcher', to: ['user'],
       text: 'Verified revenue is 37.', produced: ['verified-sales.csv'] }) + '\n');
     if (mode === 'resume') {
@@ -109,6 +114,22 @@ describe('group_chat failed-turn smart retry', () => {
     expect(result.value.enqueue.client_msg_id).toBe('new-retry');
     expect(result.value.enqueue.model_text).toContain(task.instruction);
     expect(result.value.enqueue.model_text).not.toContain('Authoritative original request');
+    const fallback = result.value.enqueue.retryFallback!;
+    if (scope === 'split') {
+      expect(fallback.modelText).toContain('Authoritative original request');
+      expect(fallback.modelText).not.toContain('</msg>');
+      expect(fallback.modelText).toContain('\\u003c/msg\\u003e');
+    } else {
+      expect(fallback.modelText).not.toContain('Authoritative original request');
+    }
+    expect(fallback.modelText).not.toContain(source.text);
+    expect(fallback.modelText).toContain(JSON.stringify(task.instruction));
+    expect(fallback.attachments).toEqual(['brief.txt']);
+    expect(result.value.enqueue.model_text).not.toContain('authoritative execution plan');
+    if (mode === 'resume') {
+      expect(result.value.enqueue.model_text).toContain('completed-work ledger');
+      expect(result.value.enqueue.model_text).toContain('Respect every existing confirmation and permission gate');
+    }
     expect(result.value.enqueue.assignmentContext).toContain('Researcher owns the chart.');
     expect(result.value.enqueue.predecessorContext).toContain('Verified revenue is 37.');
     expect(result.value.enqueue.predecessorContext).toContain('verified-sales.csv');
@@ -168,6 +189,7 @@ describe('group_chat failed-turn smart retry', () => {
         expect(retry.ok).toBe(true);
         if (!retry.ok) return;
         const context = retry.value.enqueue.predecessorContext;
+        expect(context).not.toContain('the user chose to start your task anyway');
         expect(context).not.toContain(foreign.text);
         expect(context).not.toContain(later.text);
         if (extra) expect(context).not.toContain(extra.text);
@@ -182,6 +204,97 @@ describe('group_chat failed-turn smart retry', () => {
         }
       } finally {
         vi.useRealTimers();
+      }
+    });
+
+  it.each(['restart', 'recover'])('retains a manual skip across reload and ignores a later delivery on %s', async mode => {
+    const cid = 'retry-manual-skip-' + mode;
+    const board = await import('../../../../src/main/features/group_chat/task_board');
+    const storage = await import('../../../../src/main/storage');
+    const layout = await import('../../../../src/main/util/project-layout');
+    const research = { assignee: 'researcher', instruction: 'Verify revenue.', createdBy: 'user' as const, running: true };
+    const original = await board.createTask(UID, cid, research);
+    await board.finishTask(UID, cid, original.task_id, 'cancelled');
+    const task = await board.createTask(UID, cid, {
+      assignee: 'commander', instruction: 'Review revenue.', createdBy: 'user', sourceMsgId: cid + '-source',
+    });
+    const skipped = { task_id: original.task_id, result_msg_id: null, skipped: true as const };
+    await board.claimTask(UID, cid, task.task_id, { predecessorResults: [skipped] });
+    await board.finishTask(UID, cid, task.task_id, 'failed');
+    await writeAttempt(cid, { task_id: task.task_id, source_message_id: cid + '-source',
+      execution_not_started: mode === 'restart' });
+    const late = await board.createTask(UID, cid, { ...research, retryOfTaskId: original.task_id });
+    await board.finishTask(UID, cid, late.task_id, 'done', { resultMsgId: 'late-revenue' });
+    await storage.appendJsonl(layout.conversationMessageFile(UID, cid), {
+      id: 'late-revenue', from: research.assignee, task_id: late.task_id, to: ['user'], text: 'Later figure: 58.',
+    });
+    await board.flushBoards();
+    board._resetForTest();
+    const api = await import('../../../../src/main/features/group_chat');
+    const retry = await api.resolveFailedTurnRetry({ userId: UID, cid, failedMessageId: cid + '-failed', visibleText: 'Retry' });
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.value.mode).toBe(mode);
+    const input = retry.value.enqueue;
+    expect(input.predecessorContext).toContain('the user chose to start your task anyway');
+    expect(input.predecessorContext).toContain('@researcher (cancelled)');
+    expect(input.predecessorContext).not.toContain('could not be verified');
+    expect(input.predecessorContext).not.toContain('Later figure: 58.');
+    expect(input.predecessorResults).toEqual([skipped]);
+    expect(input.completedPredecessorTaskIds).toBeUndefined();
+  });
+
+  it.each(['recorded', 'waived first'] as const)(
+    'replays only the no-handoff input recorded at run anyway on retry (%s)', async scenario => {
+      const cid = 'retry-no-handoff-' + scenario.replace(' ', '-');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const storage = await import('../../../../src/main/storage');
+      const layout = await import('../../../../src/main/util/project-layout');
+      const research = { assignee: 'researcher', instruction: 'Verify revenue.', createdBy: 'user' as const };
+      const original = await board.createTask(UID, cid, research);
+      const task = await board.createTask(UID, cid, { assignee: 'commander', instruction: 'Review revenue.',
+        createdBy: 'user', sourceMsgId: cid + '-source', after: [original.task_id] });
+      await board.claimTask(UID, cid, original.task_id);
+      await board.finishTask(UID, cid, original.task_id, scenario === 'recorded' ? 'done' : 'failed',
+        scenario === 'recorded' ? { resultMsgId: 'first-revenue' } : undefined);
+      await board.markBlocked(UID, cid, task.task_id);
+      await board.requeueBlocked(UID, cid, task.task_id);
+      // What admission recorded when the user chose Run anyway.
+      const input = scenario === 'recorded'
+        ? { task_id: original.task_id, result_msg_id: 'first-revenue', skipped: true as const }
+        : { task_id: original.task_id, result_msg_id: null, skipped: true as const };
+      await board.claimTask(UID, cid, task.task_id, { predecessorResults: [input] });
+      await board.finishTask(UID, cid, task.task_id, 'failed');
+      await writeAttempt(cid, { task_id: task.task_id, source_message_id: cid + '-source', execution_not_started: true });
+      const late = await board.createTask(UID, cid, { ...research, running: true, retryOfTaskId: original.task_id });
+      await board.finishTask(UID, cid, late.task_id, 'done', { resultMsgId: 'late-revenue' });
+      const file = layout.conversationMessageFile(UID, cid);
+      await storage.appendJsonl(file, { id: 'first-revenue', from: research.assignee, task_id: original.task_id,
+        to: ['user'], text: 'First figure: 41.', produced: ['revenue.csv'] });
+      await storage.appendJsonl(file, { id: 'late-revenue', from: research.assignee, task_id: late.task_id,
+        to: ['user'], text: 'Later figure: 58.' });
+      // Re-resolving now would pick up the later retry; only the recorded input may be replayed.
+      if (scenario === 'waived first') {
+        expect(board.missingHandoffDelivery(original.task_id, await board.listTasks(UID, cid))?.task_id).toBe(late.task_id);
+      }
+      await board.flushBoards();
+      board._resetForTest();
+      const api = await import('../../../../src/main/features/group_chat');
+      const retry = await api.resolveFailedTurnRetry({ userId: UID, cid, failedMessageId: cid + '-failed', visibleText: 'Retry' });
+      expect(retry.ok).toBe(true);
+      if (!retry.ok) return;
+      const context = retry.value.enqueue.predecessorContext;
+      expect(retry.value.enqueue.predecessorResults).toEqual([input]);
+      expect(context).toContain('the user chose to start your task anyway');
+      expect(context).not.toContain('Later figure: 58.');
+      if (scenario === 'recorded') {
+        expect(context).toContain('finished without a handoff');
+        expect(context).toContain('First figure: 41.');
+        expect(context).toContain('revenue.csv');
+        expect(context).not.toContain('<missing-predecessor-results>');
+      } else {
+        expect(context).toContain('@researcher (failed)');
+        expect(context).not.toContain('finished without a handoff');
       }
     });
 
@@ -200,6 +313,109 @@ describe('group_chat failed-turn smart retry', () => {
     expect(await api.resolveFailedTurnRetry({ userId: UID, cid, failedMessageId: `${cid}-failed`, visibleText: 'Retry' }))
       .toMatchObject({ ok: true, value: { enqueue: { retryOfTaskId: original.task_id } } });
   });
+
+  it.each(['recover', 'resume', 'repeat', 'reasked', 'split', 'prior-work', 'codex', 'old-binding',
+    'wrong-retry', 'deleted', 'wrong-task', 'wrong-owner', 'foreign-question',
+    'wrong-recipient', 'stale-form', 'missing-link', 'missing-task', 'region'] as const)(
+    'checks the full clarification chain before retrying (%s)', async scenario => {
+      const cid = `clarification-${scenario}`;
+      const agent = 'a1b2c3d4e5f6';
+      const state = await import('../../../../src/main/features/group_chat/state');
+      const board = await import('../../../../src/main/features/group_chat/task_board');
+      const layout = await import('../../../../src/main/util/project-layout');
+      await state.seedReservedActors(UID, cid);
+      await state.ensureAgentMember(UID, cid, agent, 'Writer');
+      const task = await board.createTask(UID, cid, { assignee: scenario === 'wrong-owner' ? 'other' : agent,
+        instruction: 'Visible original request', createdBy: 'user', sourceMsgId: `${cid}-source`,
+        ...(scenario === 'split' ? { instruction: 'Write only the introduction.', assignmentContext: 'Researcher owns the chart.' } : {}) });
+      const [source, failed] = await writeAttempt(cid, { task_id: scenario === 'missing-task' ? 'missing' : task.task_id,
+        ...(scenario === 'prior-work' ? { execution_not_started: true } : {}),
+        source_message_id: scenario === 'missing-link' ? undefined : 'answer2' }, agent);
+      const question = { from: agent, to: ['user'], turn_end: true, task_id: task.task_id };
+      const answer = { from: 'user', to: [agent], task_id: task.task_id };
+      const rows: object[] = [
+        { ...source, ...(scenario === 'deleted' ? { deleted_at: source.ts } : {}),
+          ...(scenario === 'split' ? { to: [agent, 'researcher'] } : {}) },
+        { ...question, id: 'q1', text: 'Which month?', source_message_id: source.id, produced: ['draft.csv'],
+          ...(scenario === 'foreign-question' ? { from: 'other' } : {}) },
+        { ...answer, id: 'answer1', text: 'January', attachments: ['brief.txt', 'sales.csv'],
+          ...(scenario === 'wrong-task' ? { task_id: 'other' } : {}) },
+        { ...question, id: 'q2', text: 'Which team?', source_message_id: 'answer1',
+          ...(scenario === 'stale-form' ? { form: { agent_id: agent, closed_by_reply: 'other' } } : {}) },
+        { ...answer, id: 'other', text: 'Unrelated request', task_id: 'other', attachments: ['other.csv'] },
+        { ...answer, id: 'answer2', text: 'East', attachments: ['east.csv'],
+          ...(scenario === 'wrong-recipient' ? { to: ['other'] } : {}),
+          ...(scenario === 'region' ? { region_batch_id: 'batch' } : {}) },
+        failed,
+      ];
+      let failedMessageId = failed.id;
+      if (['repeat', 'reasked', 'wrong-retry'].includes(scenario)) {
+        const retry = await board.createTask(UID, cid, { assignee: agent, instruction: task.instruction,
+          createdBy: 'user', sourceMsgId: 'retry' });
+        failedMessageId = 'retry-failed';
+        rows.push({ id: 'retry', from: 'user', to: [agent], text: 'Retry', model_text: 'Prior retry wrapper',
+          retry_source_message_id: 'answer2', retry_of_message_id: scenario === 'wrong-retry' ? 'q1' : failed.id });
+        if (scenario === 'reasked') {
+          rows.push({ ...question, task_id: retry.task_id, id: 'q3', text: 'Language?', source_message_id: 'retry' },
+            { ...answer, task_id: retry.task_id, id: 'answer3', text: 'French' });
+        }
+        rows.push({ ...failed, id: failedMessageId, task_id: retry.task_id,
+          source_message_id: scenario === 'reasked' ? 'answer3' : 'retry' });
+      }
+      if (scenario === 'resume') {
+        const sessions = await import('../../../../src/main/model/core-agent/session-store');
+        (await sessions.getSession(state.buildGmemberSessionId(cid, agent))).beginUserTurn([{ type: 'text', text: 'East' }]);
+      } else if (scenario === 'codex' || scenario === 'old-binding') {
+        const paths = await import('../../../../src/main/paths');
+        const dir = paths.agentDir(UID, agent);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'agent.json'), JSON.stringify({
+          agent_id: agent, name: 'Writer', runtime: { kind: 'cli', cli: 'codex' }, created_at: 't', updated_at: 't',
+        }));
+        const sessions = await import('../../../../src/main/features/local_agents/sessions');
+        await sessions.setSessionId(UID, cid, agent, 'codex', 'thread-1', {
+          sourceMessageId: scenario === 'codex' ? 'answer2' : source.id,
+          turnId: 'turn-1', runId: 'run-1', terminalStatus: 'timeout',
+        });
+      } else if (scenario !== 'prior-work') {
+        rows.push({ ...answer, id: 'later', text: 'Later request' });
+      }
+      fs.writeFileSync(layout.conversationMessageFile(UID, cid), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+      if (scenario === 'reasked') {
+        // A second question after a retry must survive losing the in-memory task board.
+        vi.resetModules();
+        (await import('../../../../src/main/features/users')).activateUser(UID);
+      }
+      const api = await import('../../../../src/main/features/group_chat');
+      const result = await api.resolveFailedTurnRetry({ userId: UID, cid, failedMessageId, visibleText: 'Retry' });
+      if (!['recover', 'resume', 'repeat', 'reasked', 'split', 'prior-work', 'codex', 'old-binding'].includes(scenario)) {
+        expect(result).toMatchObject({
+          ok: false, retry_unavailable: true,
+          rejection_code: scenario === 'region' ? 'retry_unavailable' : 'retry_link_mismatch',
+        });
+        return;
+      }
+      if (!result.ok) throw new Error(result.error);
+      const resume = scenario === 'resume' || scenario === 'codex';
+      expect(result.value.mode).toBe(resume ? 'resume' : 'recover');
+      const { enqueue } = result.value;
+      expect(enqueue.forceTo).toEqual([agent]);
+      expect(enqueue.model_text).toContain(source.model_text);
+      expect(enqueue.model_text).toMatch(/Which month.*January.*Which team.*East/s);
+      if (scenario === 'reasked') expect(enqueue.model_text).toMatch(/East.*Language.*French/s);
+      if (scenario === 'split') {
+        expect(enqueue.model_text).toContain('Write only the introduction.');
+        expect(enqueue.assignmentContext).toBe('Researcher owns the chart.');
+        expect(enqueue.retryOfTaskId).toBe(task.task_id);
+      }
+      expect(enqueue.retrySourceMessageId).toBe(resume ? 'answer2' : source.id);
+      expect(enqueue.model_text).not.toMatch(/Unrelated request|Later request|Prior retry wrapper/);
+      expect(enqueue.model_text?.match(/January/g)).toHaveLength(1);
+      const recovery = enqueue.retryFallback ?? { modelText: enqueue.model_text, attachments: enqueue.attachments };
+      expect(recovery.attachments).toEqual(['brief.txt', 'sales.csv', 'east.csv']);
+      expect(recovery.modelText).toContain('draft.csv');
+      expect(recovery.modelText).toContain('January');
+    });
 
   it.each(['foreign-owner', 'foreign-source', 'missing-shared-task'])(
     'rejects ambiguous or mismatched recovery provenance: %s', async kind => {
@@ -458,7 +674,8 @@ describe('group_chat failed-turn smart retry', () => {
     });
   });
 
-  it('uses a provenance-matched native CLI binding as durable retry state', async () => {
+  it.each(['resume', 'restart', 'startup-timeout'] as const)('keeps the original CLI request and card when recovering from %s', async scenario => {
+    const mode = scenario === 'resume' ? 'resume' : 'restart';
     const cid = 'cli-binding-cid';
     const agentId = 'cli-agent';
     const paths = await import('../../../../src/main/paths');
@@ -474,9 +691,15 @@ describe('group_chat failed-turn smart retry', () => {
     const state = await import('../../../../src/main/features/group_chat/state');
     await state.seedReservedActors(UID, cid);
     await state.ensureAgentMember(UID, cid, agentId, 'CLI Agent');
-    await writeAttempt(cid, { failure_kind: 'runtime', failure_code: 'cli_timeout' }, agentId);
+    const [source, failed] = await writeAttempt(cid, { failure_kind: 'runtime',
+      failure_code: scenario === 'startup-timeout' ? 'cli_session_start_timeout' : 'cli_timeout',
+      ...(mode === 'restart' ? { execution_not_started: true } : {}) }, agentId);
+    const layout = await import('../../../../src/main/util/project-layout');
+    const card = { project_id: '', task_id: 't_123456abcdef', status: 'todo', content: 'Vehicle policy renewal' };
+    fs.writeFileSync(layout.conversationMessageFile(UID, cid),
+      [JSON.stringify({ ...source, todo_cards: [card] }), JSON.stringify(failed)].join('\n') + '\n');
     const sessions = await import('../../../../src/main/features/local_agents/sessions');
-    await sessions.setSessionId(UID, cid, agentId, 'codex', 'thread-1', {
+    if (scenario !== 'restart') await sessions.setSessionId(UID, cid, agentId, 'codex', 'thread-1', {
       sourceMessageId: `${cid}-source`,
       turnId: 'turn-1',
       runId: 'run-1',
@@ -493,8 +716,12 @@ describe('group_chat failed-turn smart retry', () => {
 
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;
-    expect(resolved.value.mode).toBe('resume');
-    expect(resolved.value.enqueue.failedTurnRetryMode).toBe('resume');
+    expect(resolved.value.mode).toBe(mode);
+    expect(resolved.value.enqueue.failedTurnRetryMode).toBe(mode);
+    expect(resolved.value.enqueue.retryFallback?.retryTodoContext).toContain(card.content);
+    expect(resolved.value.enqueue.retryFallback?.preserveCliSession).toBe(scenario === 'startup-timeout' ? true : undefined);
+    if (mode === 'resume') expect(resolved.value.enqueue.retryTodoContext).toBeUndefined();
+    else expect(resolved.value.enqueue.retryTodoContext).toContain(card.content);
   });
 
   it.each(['no binding', 'previous completed turn', 'wrong turn for the same source'])('targets the original request after a Codex interruption with %s', async binding => {
@@ -687,6 +914,8 @@ describe('group_chat failed-turn smart retry', () => {
     if (!resolved.ok) return;
     expect(resolved.value.mode).toBe('restart');
     expect(resolved.value.enqueue.model_text).toBe('Exact internal continuation payload');
+    expect(resolved.value.enqueue.retryFallback?.modelText).toContain('Exact internal continuation payload');
+    expect(resolved.value.enqueue.retryFallback?.modelText).not.toContain('Broad authoritative user objective');
     expect(resolved.value.enqueue.retrySourceMessageId).toBe(`${cid}-dispatch`);
     if (goal === undefined) expect(resolved.value.enqueue).not.toHaveProperty('orchestrationGoal');
     else expect(resolved.value.enqueue.orchestrationGoal).toBe(goal.slice(0, 4000));
@@ -795,6 +1024,7 @@ describe('group_chat failed-turn smart retry', () => {
         await board.finishTask(UID, cid, task.task_id, 'done');
       }
       rows.push({
+        todo_cards: [{ project_id: '', task_id: 't_123456abcdef', status: 'todo', content: 'policy-' + update.id }],
         ...source, id: update.id, text: update.text, model_text: update.text, attachments: update.attachments,
         ...(update.id !== 'old-schema' ? {
           send_now: { target_turn_id: update.target || turnId, task_id: task.task_id },
@@ -821,6 +1051,11 @@ describe('group_chat failed-turn smart retry', () => {
     expect(resumed.enqueue.model_text).not.toContain(sequence[0].text);
     expect(resumed.enqueue.attachments).toEqual(['caption.png']);
     expect(resumed.enqueue.retryFallback?.attachments).toEqual(['brief.txt', 'caption.png']);
+    expect(resumed.enqueue.retryTodoContext).toContain('policy-unconsumed');
+    expect(resumed.enqueue.retryTodoContext).not.toContain('policy-already-applied');
+    expect(resumed.enqueue.retryFallback?.retryTodoContext).toContain('policy-already-applied');
+    expect(resumed.enqueue.retryFallback?.retryTodoContext).toContain('policy-unconsumed');
+    expect(resumed.enqueue.retryFallback?.retryTodoContext).not.toContain('policy-standalone');
     expect(resumed.enqueue.retrySteerMessageIds).toEqual(['already-applied', 'unconsumed']);
 
     const retryMessage = { ...source, id: 'first-retry', model_text: resumed.enqueue.model_text,
@@ -833,6 +1068,7 @@ describe('group_chat failed-turn smart retry', () => {
     session.addMessage('user', [{ type: 'text', text: `<msg from="user" to="commander">\n${retryMessage.model_text}\n</msg>` }]);
     const subsequent = await resolve(retryFailure.id);
     expect(subsequent.mode).toBe('resume');
+    expect(subsequent.enqueue.retryTodoContext).toBeUndefined();
     expect(subsequent.enqueue.model_text).not.toContain('<user-send-now-updates>');
     expect(subsequent.enqueue.retryFallback?.steerMessageIds).toEqual(['already-applied', 'unconsumed']);
 
@@ -854,6 +1090,9 @@ describe('group_chat failed-turn smart retry', () => {
       expect(recovered.enqueue.model_text?.includes(update.text), update.id).toBe(index < 2);
     }
     expect(recovered.enqueue.model_text).not.toContain(later.model_text);
+    expect(recovered.enqueue.retryTodoContext).toContain('policy-already-applied');
+    expect(recovered.enqueue.retryTodoContext).toContain('policy-unconsumed');
+    expect(recovered.enqueue.retryTodoContext).not.toContain('policy-standalone');
     expect(recovered.enqueue.attachments).toEqual(['brief.txt', 'caption.png']);
   });
 

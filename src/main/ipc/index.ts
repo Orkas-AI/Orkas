@@ -65,7 +65,7 @@ import * as imageAuth from '../features/image_auth';
 import * as searchAuth from '../features/search_auth';
 import * as videoAuth from '../features/video_auth';
 import * as videoCanvas from '../features/video_canvas';
-import * as videoCanvasJobs from '../features/video_canvas_jobs';
+import { createVideoCanvasChannels } from '../features/video_canvas_channels';
 import * as ttsAuth from '../features/tts_auth';
 import * as voiceInput from '../features/voice_input';
 import * as permissions from '../features/permissions';
@@ -204,17 +204,16 @@ function logInvokeResultFailure(channel: string, result: Record<string, unknown>
   });
 }
 
-/** What a canvas job needs to know about its conversation. */
-async function videoCanvasJobContext(uid: string, cid: string, dir: unknown): Promise<videoCanvasJobs.VideoCanvasJobContext> {
-  const conversation = await chats.getConversationMetadata(uid, cid);
-  return {
-    uid,
-    cid,
-    dir: String(dir ?? ''),
-    ...(conversation?.project_id ? { projectId: conversation.project_id } : {}),
-    ...(conversation?.title ? { conversationTitle: conversation.title } : {}),
-  };
+async function canvasReview(uid: string, cid: string, dir: unknown, video: string, revision: string, patch?: string, version?: string) {
+  if (!safeId(cid) || typeof video !== 'string' || typeof revision !== 'string') return { ok: false, code: 'invalid' };
+  const { accessCanvasBoard } = await import('../features/video_canvas_review');
+  return accessCanvasBoard(uid, cid, dir, video, revision, () => users.getActiveUserId() === uid
+    && (patch === undefined || groupChat.busIsQuiescent(uid, cid)), patch, version);
 }
+
+const videoCanvasChannels = createVideoCanvasChannels({
+  isBusy: (uid, cid) => !groupChat.busIsQuiescent(uid, cid),
+});
 
 async function conversationNavigationRows(uid: string, rows: chats.Conversation[]): Promise<chats.Conversation[]> {
   try {
@@ -379,7 +378,7 @@ async function _importLocalFileEntries(payload: any, ctx: IpcContext): Promise<{
         ? { index: entry.index }
         : {};
       try {
-        const result = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, entry.path, name);
+        const result = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, entry.path, name, payload.displacedNames);
         results.push({ ...index, name, ...result });
       } catch (err) {
         results.push({ ...index, name, ok: false, error: (err as Error)?.message || String(err), failure_kind: fileFailureKind(err) });
@@ -558,6 +557,17 @@ async function _savedAppRecoverySource(userId:string,payload:any):Promise<{rootD
   const inspected=await savedApps.inspectBundleFromPath(target,{fenceRoots:await _ipcFileSandboxAllowedRoots(userId,payload)});
   if(!inspected.ok||!inspected.canSave)throw Object.assign(new Error('app_edit_target_missing'),{code:'app_edit_target_missing'});
   return {rootDir:inspected.rootDir};
+}
+
+function _savedAppManifestFailure(result: Extract<savedApps.Result, { ok: false }>) {
+  // Desktop copy uses known schema fields and does not need raw diagnostics.
+  const field = result.manifestIssues?.[0]?.path[0];
+  return {
+    ok: false as const,
+    code: result.error,
+    ...(field === 'sdkVersion' || field === 'minimumClient' || field === 'capabilities' || field === 'data'
+      ? { manifestField: field } : {}),
+  };
 }
 
 // Trusted host previews may read local user files outside the workspace, as
@@ -846,14 +856,31 @@ async function _importProducedToLibrary(payload: any, ctx: IpcContext): Promise<
 async function _writeTextToLibrary(payload: any, ctx: IpcContext): Promise<any> {
   const content = typeof payload?.content === 'string' ? payload.content : '';
   const targetName = _libraryTextTargetName(payload);
+  const { archiveAction, editRevision, expectedUserId } = payload ?? {};
+  if (archiveAction !== undefined && archiveAction !== 'keep_both' && archiveAction !== 'replace') {
+    return { ok: false, error: 'invalid_archive_action' };
+  }
   const projectId = await _resolveLibraryTargetProjectId(ctx.userId, payload);
-  if (projectId) {
-    const result = await projectFiles.uploadProjectFile(ctx.userId, projectId, targetName, Buffer.from(content, 'utf8'));
+  if ((expectedUserId !== undefined && expectedUserId !== ctx.userId) || users.getActiveUserId() !== ctx.userId) {
+    return { ok: false, error: 'account_changed' };
+  }
+  if (archiveAction === 'replace') {
+    if (typeof editRevision !== 'string' || !editRevision) return { ok: false, error: FILE_EDIT_CONFLICT };
+    const result = projectId
+      ? await projectFiles.updateProjectTextFile(ctx.userId, projectId, targetName, content, editRevision)
+      : contexts.updateContextFile(targetName, content, editRevision);
     if (!result.ok) return result;
-    return { ok: true, scope: 'project', projectId, info: result.info };
+    return { ok: true, scope: projectId ? 'project' : 'global', projectId, path: targetName };
   }
 
-  const result = contexts.writeContextFile(targetName, content);
+  const archive = { keepBoth: archiveAction === 'keep_both' };
+  if (projectId) {
+    const result = await projectFiles.uploadProjectFile(ctx.userId, projectId, targetName, Buffer.from(content, 'utf8'), archive);
+    if (!result.ok) return result;
+    return { ok: true, scope: 'project', projectId, path: result.info.relPath, info: result.info };
+  }
+
+  const result = contexts.writeContextFile(targetName, content, archive);
   if (!result.ok) return result;
   return { ok: true, scope: 'global', path: result.path };
 }
@@ -971,7 +998,9 @@ async function _afterRecycleRestore(ctx: IpcContext, paths: string[]): Promise<v
 // outcome available independently of delivery on the original send stream.
 type ConversationSendStatus = 'accepted' | 'rejected' | 'unconfirmed';
 const CONVERSATION_SEND_RECEIPT_TTL_MS = 60_000;
-const conversationSendReceipts = new Map<string, { status: ConversationSendStatus; expiresAt: number }>();
+const conversationSendReceipts = new Map<string, {
+  status: ConversationSendStatus; expiresAt: number; rejection_code?: groupChat.SendRejectionCode;
+}>();
 const directConversationSends = new Map<string, ReturnType<typeof groupChat.send>>();
 let conversationSendReceiptCoverageStart = Date.now();
 
@@ -981,14 +1010,17 @@ function conversationSendReceiptKey(userId: string, cid: string, clientMsgId: un
     : '';
 }
 
-function getConversationSendStatus(key: string): ConversationSendStatus | undefined {
+function getConversationSendReceipt(key: string) {
   const receipt = conversationSendReceipts.get(key);
-  return receipt && receipt.expiresAt > Date.now() ? receipt.status : undefined;
+  return receipt && receipt.expiresAt > Date.now() ? receipt : undefined;
 }
 
-function rememberConversationSendStatus(key: string, status: ConversationSendStatus): void {
+function rememberConversationSendStatus(key: string, status: ConversationSendStatus, rejection_code?: groupChat.SendRejectionCode): void {
   if (!key) return;
-  conversationSendReceipts.set(key, { status, expiresAt: Date.now() + CONVERSATION_SEND_RECEIPT_TTL_MS });
+  conversationSendReceipts.set(key, {
+    status, expiresAt: Date.now() + CONVERSATION_SEND_RECEIPT_TTL_MS,
+    ...(status === 'rejected' && rejection_code ? { rejection_code } : {}),
+  });
   if (conversationSendReceipts.size > 256) {
     const oldest = conversationSendReceipts.keys().next();
     if (!oldest.done) {
@@ -1006,6 +1038,15 @@ async function startupOperation(run: () => unknown | Promise<unknown>) {
     log.warn('startup operation rejected', { code });
     return { ok: false, code };
   }
+}
+
+function autoTaskSaveResponse(result: Awaited<ReturnType<typeof autoTasks.createTask>>) {
+  if (result.ok === true) return { task: result.task };
+  if (result.error === 'edit_conflict') return { ...result, code: result.error };
+  if (result.error === 'content_too_long') {
+    return { ...result, code: result.error, limit: autoTasks.MAX_CONTENT_LEN };
+  }
+  throw new Error(result.error);
 }
 
 const invokeHandlers: Record<string, InvokeHandler> = {
@@ -1185,11 +1226,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const receiptKey = args.receipt_client_msg_id
       ? conversationSendReceiptKey(ctx.userId, cid, args.receipt_client_msg_id)
       : '';
-    const sendReceipt = getConversationSendStatus(receiptKey);
+    const sendReceipt = getConversationSendReceipt(receiptKey);
     return {
       conversation: { ...conv, ...runtime, agent_enabled },
       history,
-      ...(sendReceipt ? { send_receipt: sendReceipt } : {}),
+      ...(sendReceipt ? { send_receipt: sendReceipt.status } : {}),
+      ...(sendReceipt?.rejection_code ? { rejection_code: sendReceipt.rejection_code } : {}),
       ...(args.live === '1' ? { live_display: await groupChat.displaySnapshot(ctx.userId, cid, resolvedProjectId) } : {}),
       next_cursor: page.nextCursor,
       following_cursor: 'followingCursor' in page ? page.followingCursor : null,
@@ -1312,6 +1354,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const conv = await chats.renameConversation(
       ctx.userId, cid, title, conversationProjectHint(args));
     if (!conv) throw new Error('conversation not found');
+    if (users.getActiveUserId() === ctx.userId) broadcastToRenderer('projects:updates-changed', { projectId: conv.project_id || '' });
     return { conversation: conv };
   },
 
@@ -1607,12 +1650,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   'projects.tasks.list': async ({ projectId } = {}, ctx) => {
     const scopeProjectId = todoProjectScope(projectId);
-    const tasks = await projectTasks.listTasks(ctx.userId, scopeProjectId);
+    const { tasks, unavailable } = await projectTasks.listTaskSnapshot(ctx.userId, scopeProjectId);
     const { backlogExecutionSnapshot } = await import('../features/group_chat/task_board');
     const executions = backlogExecutionSnapshot(ctx.userId, scopeProjectId);
     return {
       tasks: tasks.map((task) => ({ ...task, is_running: executions.get(task.id)?.is_running ?? null })),
       progress: projectTasks.computeProgress(tasks),
+      ...(unavailable.size ? { stale: true } : {}),
     };
   },
 
@@ -1825,7 +1869,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return projectFiles.uploadProjectFile(ctx.userId, projectId, name || '', buf);
   },
 
-  'projects.files.attachToDraft': async ({ cid, projectId, name } = {}, ctx) => {
+  'projects.files.attachToDraft': async ({ cid, projectId, name, displacedNames } = {}, ctx) => {
     let stage = 'input_validation';
     try {
       if (typeof cid !== 'string' || !cid) throw new Error('missing cid');
@@ -1835,7 +1879,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       const resolved = await projectFiles.resolveProjectFileAbsPath(ctx.userId, projectId, name);
       if (!resolved.ok) throw Object.assign(new Error((resolved as { error?: string }).error || 'not_found'), { failure_kind: fileFailureKind(resolved) });
       stage = 'attachment_import';
-      const imported = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, resolved.absPath);
+      const imported = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, resolved.absPath, undefined, displacedNames);
       if (!imported.ok) throw Object.assign(new Error((imported as { error?: string }).error || 'attach_failed'), { failure_kind: fileFailureKind(imported) });
       return { info: imported.info };
     } catch (error) {
@@ -2046,11 +2090,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const opts: { projectId?: string | null } = {};
     if (projectId === null) opts.projectId = null;
     else if (typeof projectId === 'string' && projectId) opts.projectId = projectId;
-    const tasks = await autoTasks.listTasks(ctx.userId, opts);
-    return { tasks };
+    return autoTasks.listTasksForDisplay(ctx.userId, opts);
   },
 
-  'autoTasks.create': async ({ id, content, message_parts, schedule, end_condition, title, enabled, recipient, skill, connector, project_id, attachments }, ctx) => {
+  'autoTasks.create': async ({ id, content, message_parts, schedule, end_condition, title, enabled, recipient, skill, connector, project_id, attachments, attachmentEdit }, ctx) => {
     const result = await autoTasks.createTask(ctx.userId, {
       ...(typeof id === 'string' && id ? { id } : {}),
       content: typeof content === 'string' ? content : '',
@@ -2063,10 +2106,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       skill: skill && typeof skill === 'object' ? skill : undefined,
       connector: connector && typeof connector === 'object' ? connector : undefined,
       project_id: typeof project_id === 'string' ? project_id : undefined,
+      attachmentEdit,
       attachments: Array.isArray(attachments) ? attachments.filter((n: any) => typeof n === 'string' && n) : undefined,
     });
-    if (!result.ok) throw new Error((result as { error: string }).error);
-    return { task: result.task };
+    return autoTaskSaveResponse(result);
   },
 
   'autoTasks.allocateDraftId': async () => {
@@ -2086,17 +2129,17 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { items: await autoTasks.listAttachments(ctx.userId, taskId) };
   },
 
-  'autoTasks.attachments.upload': async ({ taskId, name, dataBase64 }, ctx) => {
+  'autoTasks.attachments.upload': async ({ taskId, draftId, name, dataBase64 }, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (typeof name !== 'string' || !name) throw new Error('invalid name');
     if (typeof dataBase64 !== 'string') throw new Error('invalid data');
     const buf = Buffer.from(dataBase64, 'base64');
-    const res = await autoTasks.uploadAttachment(ctx.userId, taskId, name, buf);
+    const res = await autoTasks.uploadAttachment(ctx.userId, taskId, name, buf, draftId);
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { name: res.name };
   },
 
-  'autoTasks.attachments.attachContext': async ({ taskId, relPath } = {}, ctx) => {
+  'autoTasks.attachments.attachContext': async ({ taskId, draftId, relPath } = {}, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (typeof relPath !== 'string' || !relPath.trim()) throw new Error('missing relPath');
     const absPath = contexts.resolveContextFileAbsPath(relPath);
@@ -2107,12 +2150,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       taskId,
       path.basename(absPath),
       fs.readFileSync(absPath),
+      draftId,
     );
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { name: res.name };
   },
 
-  'autoTasks.attachments.attachProjectFile': async ({ taskId, projectId, name } = {}, ctx) => {
+  'autoTasks.attachments.attachProjectFile': async ({ taskId, draftId, projectId, name } = {}, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (!safeId(projectId)) throw new Error('invalid projectId');
     if (typeof name !== 'string' || !name.trim()) throw new Error('missing name');
@@ -2125,6 +2169,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       taskId,
       path.basename(resolved.absPath),
       fs.readFileSync(resolved.absPath),
+      draftId,
     );
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { name: res.name };
@@ -2132,6 +2177,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   'autoTasks.attachments.import': async (payload = {}, ctx) => {
     const taskId = (payload as any)?.taskId;
+    const draftId = (payload as any)?.draftId;
     const sourcePath = (payload as any)?.path;
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (typeof sourcePath !== 'string' || !sourcePath) throw new Error('missing path');
@@ -2156,22 +2202,24 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       taskId,
       path.basename(displayName),
       fs.readFileSync(norm),
+      draftId,
     );
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { name: res.name };
   },
 
-  'autoTasks.attachments.pickAndUpload': async ({ taskId } = {}, ctx) => {
+  'autoTasks.attachments.pickAndUpload': async ({ taskId, draftId, reservedNames } = {}, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     const picked = await _pickLocalFiles('Choose files', CHAT_PICK_EXTENSIONS, true);
     if (!picked.length) return { cancelled: true, items: [], failed: [] };
     const items: string[] = [];
     const failed: Array<{ name: string; error: string }> = [];
-    for (const filePath of picked) {
+    const names = autoTasks.planAttachmentNames(picked.map(file => path.basename(file)), Array.isArray(reservedNames) ? reservedNames : []);
+    for (const [index, filePath] of picked.entries()) {
       const name = path.basename(filePath);
       try {
         const buf = fs.readFileSync(filePath);
-        const res = await autoTasks.uploadAttachment(ctx.userId, taskId, name, buf);
+        const res = await autoTasks.uploadAttachment(ctx.userId, taskId, names[index], buf, draftId);
         if (res.ok) items.push(res.name);
         else failed.push({ name, error: (res as any).error });
       } catch (err) {
@@ -2179,6 +2227,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       }
     }
     return { cancelled: false, items, failed };
+  },
+
+  'autoTasks.attachments.discardDraft': async ({ taskId, draftId } = {}, ctx) => {
+    await autoTasks.discardAttachmentDraft(ctx.userId, taskId, draftId);
+    return { ok: true };
   },
 
   'autoTasks.attachments.delete': async ({ taskId, name }, ctx) => {
@@ -2197,8 +2250,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     if (!updates || typeof updates !== 'object') throw new Error('invalid updates');
     const result = await autoTasks.updateTask(ctx.userId, taskId, updates as any);
-    if (!result.ok) throw new Error((result as { error: string }).error);
-    return { task: result.task };
+    return autoTaskSaveResponse(result);
   },
 
   'autoTasks.delete': async ({ taskId }, ctx) => {
@@ -2237,10 +2289,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'autoTasks.runNow': async ({ taskId }, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
     const result = await autoTasks.runTaskNow(ctx.userId, taskId);
-    if (result.ok === false && result.error === 'attachments_unavailable') {
-      return { ok: false, code: result.error, error: result.error };
-    }
-    if (result.ok === false) throw new Error(result.error);
+    if (result.ok === false) return { ...result, code: result.error };
     return { cid: result.cid };
   },
 
@@ -2253,7 +2302,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     title_text,
     attachments,
     use_selections,
+    queue_parts,
     references,
+    todo_cards,
+    region_reply_to,
     steer_active_turn,
     client_msg_id,
     form_submission,
@@ -2291,13 +2343,16 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       ...(hasTitleText ? { title_text: titleText } : {}),
       ...(atts.length ? { attachments: atts } : {}),
       ...(useSelections.length ? { use_selections: useSelections } : {}),
+      ...(useSelections.length && Array.isArray(queue_parts) ? { queue_parts } : {}),
       ...(refs.length ? { references: refs } : {}),
+      ...(Array.isArray(todo_cards) && todo_cards.length ? { todo_cards: todo_cards.slice(0, 10) } : {}),
+      ...(region_reply_to !== undefined ? { region_reply_to } : {}),
     });
     if (!receiptKey) return retry_submission_started_at === undefined
       ? send() : { ok: false, send_receipt: 'unconfirmed' };
     const inFlight = directConversationSends.get(receiptKey);
     if (inFlight) return inFlight;
-    const previous = getConversationSendStatus(receiptKey);
+    const previous = getConversationSendReceipt(receiptKey)?.status;
     if (previous === 'accepted') return { send_receipt: 'accepted' };
     if (previous === 'unconfirmed') return { ok: false, send_receipt: 'unconfirmed' };
     // Absence of a receipt is safe to replay only while the original attempt
@@ -2314,7 +2369,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     try {
       const result = await pending;
       rememberConversationSendStatus(receiptKey, result.ok ? 'accepted'
-        : 'admission_rejected' in result && result.admission_rejected === true ? 'rejected' : 'unconfirmed');
+        : 'admission_rejected' in result && result.admission_rejected === true ? 'rejected' : 'unconfirmed', result.rejection_code);
       return result;
     } catch (error) {
       rememberConversationSendStatus(receiptKey, 'unconfirmed');
@@ -2336,8 +2391,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return groupChat.listTasks(ctx.userId, cid);
   },
 
-  'groupChat.tasks.cancel': async ({ cid, task_id }, ctx) => {
+  'groupChat.tasks.cancel': async ({ cid, task_id, discarded_attachments }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
+    if (Array.isArray(discarded_attachments)) {
+      await chatAttachments.releaseAttachmentSelections(ctx.userId, cid, discarded_attachments);
+    }
     return groupChat.cancelTask(ctx.userId, cid, String(task_id || ''));
   },
 
@@ -2351,8 +2409,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return groupChat.beginTaskEdit(ctx.userId, cid, task_id);
   },
 
-  'groupChat.tasks.cancelEdit': async ({ cid, task_id }, ctx) => {
+  'groupChat.tasks.cancelEdit': async ({ cid, task_id, discarded_attachments }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
+    if (Array.isArray(discarded_attachments)) {
+      await chatAttachments.releaseAttachmentSelections(ctx.userId, cid, discarded_attachments);
+    }
     return groupChat.cancelTaskEdit(ctx.userId, cid, task_id);
   },
 
@@ -2484,15 +2545,15 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       : await chatAttachments.readComposerAttachmentInventory(ctx.userId, cid);
   },
 
-  'conversations.attachments.upload': async ({ cid, name, data }, ctx) => {
+  'conversations.attachments.upload': async ({ cid, name, data, displacedNames }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
     // `data` arrives as base64 (contextBridge can't ferry Buffers cleanly —
     // same convention as contexts.tmp.upload).
     const buf = typeof data === 'string' ? Buffer.from(data, 'base64') : Buffer.from(data || []);
-    return chatAttachments.uploadAttachment(ctx.userId, cid, name || '', buf);
+    return chatAttachments.uploadAttachment(ctx.userId, cid, name || '', buf, displacedNames);
   },
 
-  'conversations.attachments.pickAndUpload': async ({ cid } = {}, ctx) => {
+  'conversations.attachments.pickAndUpload': async ({ cid, displacedNames } = {}, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
     const picked = await _pickLocalFiles('Choose files', CHAT_PICK_EXTENSIONS, true);
     if (!picked.length) return { cancelled: true, items: [], failed: [] };
@@ -2501,7 +2562,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     for (const filePath of picked) {
       const name = path.basename(filePath);
       try {
-        const res = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, filePath, name);
+        const res = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, filePath, name, displacedNames);
         if (res.ok === true) items.push({ displayName: name, info: res.info, reused: !!res.reused });
         else failed.push({ name, error: res.error, error_code: res.error_code, failure_kind: res.failure_kind });
       } catch (err) {
@@ -2521,7 +2582,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!path.isAbsolute(sourcePath) || sourcePath.includes('\0')) throw new Error('invalid path');
     // Explicit attachment selection follows the same import rules as the native
     // picker and file drops; the source does not need to be in the workspace.
-    return chatAttachments.importAttachmentFromPath(ctx.userId, cid, sourcePath);
+    return chatAttachments.importAttachmentFromPath(ctx.userId, cid, sourcePath, undefined, payload.displacedNames);
   },
 
   'conversations.attachments.delete': async ({ cid, name }, ctx) => {
@@ -2573,6 +2634,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!safeId(cid)) throw new Error('invalid cid');
     if (mode !== undefined && !['new','update','auto'].includes(mode)) throw new Error('invalid save mode');
     const r = await savedApps.saveFromArtifact(ctx.userId, String(cid), String(artifactId || ''), mode || 'auto',recovery);
+    if (r.ok === false && r.error === 'app_invalid_manifest') return _savedAppManifestFailure(r);
     if (!r.ok) return { ok: false, code: (r as { error: string }).error };
     return { ok: true, id: (r as { id: string }).id, title: (r as { title: string }).title };
   },
@@ -2633,8 +2695,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       fenceRoots: await _ipcFileSandboxAllowedRoots(ctx.userId, payload),
     });
     if (!r.ok && (r as { error?: string }).error === 'app_bundle_root') return r;
-    if (!r.ok && (r as { error?: string }).error === 'app_edit_data_migration') return {ok:false,code:'app_edit_data_migration'};
-    if (r.ok === false && r.error === 'app_invalid_manifest') return {ok:false,code:r.error};
+    if (r.ok === false && ['app_edit_data_migration', 'app_edit_entry_missing', 'app_edit_entry_mismatch'].includes(r.error)) {
+      return { ok: false, code: r.error };
+    }
+    if (r.ok === false && r.error === 'app_invalid_manifest') return _savedAppManifestFailure(r);
     if (!r.ok) { const code = (r as { error?: string }).error || 'app_save_failed'; throw Object.assign(new Error(code), { code }); }
     return r;
   },
@@ -2647,8 +2711,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     try { await builtinApps.syncBuiltinApps(ctx.userId, () => users.getActiveUserId() === ctx.userId); }
     catch (error) { log.warn('built-in app refresh deferred', {error:logErrorSummary(error)}); }
     if (users.getActiveUserId() !== ctx.userId) throw Object.assign(new Error('account_changed'), {code:'E_CLOSED'});
-    return { apps: payload?.localOnly === true ? savedApps.listSavedApps(ctx.userId)
-      : await savedApps.listResolvedSavedApps(ctx.userId), builtinApps: builtinApps.listBuiltinApps(ctx.userId) };
+    const unavailableAppIds: string[] = [];
+    const onUnavailable = (appId: string) => { unavailableAppIds.push(appId); };
+    const apps = payload?.localOnly === true ? savedApps.listSavedApps(ctx.userId, onUnavailable)
+      : await savedApps.listResolvedSavedApps(ctx.userId, onUnavailable);
+    const platformApps = builtinApps.listBuiltinApps(ctx.userId, onUnavailable);
+    if (unavailableAppIds.length) log.warn('application listing partially unavailable', { count: unavailableAppIds.length });
+    return { apps, builtinApps: platformApps, ...(unavailableAppIds.length ? { unavailableAppIds } : {}) };
   },
   'savedApps.openExternal': async ({ appId }, ctx) => {
     const r = savedApps.resolveSavedAppIndex(ctx.userId, String(appId || ''));
@@ -3159,7 +3228,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return contexts.writeContextFile(path || '', content || '');
   },
 
-  'contexts.attachToDraft': async ({ cid, relPath } = {}, ctx) => {
+  'contexts.attachToDraft': async ({ cid, relPath, displacedNames } = {}, ctx) => {
     let stage = 'input_validation';
     try {
       if (typeof cid !== 'string' || !cid) throw new Error('missing cid');
@@ -3167,7 +3236,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       stage = 'source_resolve';
       const absPath = contexts.resolveContextFileAbsPath(relPath);
       stage = 'attachment_import';
-      const imported = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, absPath);
+      const imported = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, absPath, undefined, displacedNames);
       if (!imported.ok) throw Object.assign(new Error((imported as { error?: string }).error || 'attach_failed'), { failure_kind: fileFailureKind(imported) });
       return { info: imported.info };
     } catch (error) {
@@ -3469,7 +3538,18 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // consent page renders where the user is already logged in).
   'auth.openExternal':     async ({ url }) => auth.openExternalUrl(url),
   // Priority list (entries) — ordered (provider, model, profile) tuples.
-  'auth.getEntryThinking': async ({ entryId }, ctx) => auth.getEntryThinking(ctx.userId, entryId),
+  'auth.getAgentModel': async ({ agentId }, ctx) => ({
+    selection: await auth.getAgentModel(ctx.userId, agentId),
+  }),
+  'auth.setAgentModel': async ({ agentId, selection }, ctx) => {
+    if (typeof agentId !== 'string' || !agentId.trim()) throw new Error('agent required');
+    if (agentId !== 'commander') {
+      const agent = await agents.getAgent(agentId);
+      if (!agent || agent.runtime?.kind === 'cli') throw new Error('agent not available');
+    }
+    return { selection: await auth.setAgentModel(ctx.userId, agentId, selection) };
+  },
+  'auth.getEntryThinking': async ({ entryId, agentModel }, ctx) => auth.getEntryThinking(ctx.userId, entryId, agentModel),
   'auth.setEntryThinking': async ({ entryId, model, level }, ctx) => auth.setEntryThinking(ctx.userId, entryId, model, level),
   'auth.listEntries':     async ({ includeUnavailable } = {}) => (
     auth.listEntries({ includeUnavailable: !!includeUnavailable })
@@ -3522,49 +3602,62 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'imageAuth.test':     async ({ id }) => imageAuth.testImageProfile(id),
 
   // ── Video canvas: a conversation's productions as cards, changed without a model ──
-  'videoCanvas.read': async ({ cid }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    const busy = !groupChat.busIsQuiescent(ctx.userId, cid);
-    const videoStudio = videoCanvasJobs.conversationUsesVideoStudio(await chats.getConversation(ctx.userId, cid));
-    return {
-      ok: true,
-      busy,
-      // Workspace folders are named lazily and can repeat between conversations that have
-      // produced nothing yet, so a chat that never used VideoStudio must not list what is in
-      // its folder. Nor should opening one take it a folder name.
-      productions: videoStudio ? await videoCanvas.readVideoCanvasProductions(ctx.userId, cid) : [],
-      jobs: videoCanvasJobs.videoCanvasJobs(ctx.userId, cid, { busy }),
-      video_studio: videoStudio,
-    };
-  },
-  'videoCanvas.layout': async ({ cid, dir, cards }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvas.saveVideoCanvasLayout({ uid: ctx.userId, cid, dir, cards });
-  },
-  'videoCanvas.edit': async ({ cid, dir, edit }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    const result = await videoCanvas.applyVideoCanvasEdit({ uid: ctx.userId, cid, dir, busy: !groupChat.busIsQuiescent(ctx.userId, cid), edit });
-    // A change waits for the user's Update, and an update in progress no longer matches it.
-    if (result.ok === true && result.changed_videos.length) {
-      const job = await videoCanvasJobContext(ctx.userId, cid, dir);
-      for (const video of result.changed_videos) videoCanvasJobs.stopVideoCanvasRender(job, video);
+  ...videoCanvasChannels,
+  'videoCanvas.read': async (args, ctx) => {
+    const read = await videoCanvasChannels['videoCanvas.read'](args, ctx) as { productions: videoCanvas.VideoCanvasProduction[] };
+    if (read.productions.length) {
+      const { noteCurrentVideos } = await import('../features/video_canvas_jobs');
+      const projectId = (await chats.getConversation(ctx.userId, args.cid))?.project_id;
+      for (const { dir, videos } of read.productions) {
+        await noteCurrentVideos({ uid: ctx.userId, cid: args.cid, dir, ...(projectId ? { projectId } : {}) }, videos);
+      }
     }
-    return result;
+    return read;
   },
-  'videoCanvas.render': async ({ cid, dir, video }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    if (!groupChat.busIsQuiescent(ctx.userId, cid)) return { ok: false, code: 'busy' };
-    return videoCanvasJobs.updateVideoCanvasVideo(await videoCanvasJobContext(ctx.userId, cid, dir), String(video));
+  'videoCanvas.board': async ({ cid, dir, video, revision, version }, ctx) =>
+    canvasReview(ctx.userId, cid, dir, video, revision, undefined, version),
+  'videoCanvas.packageBoard': async ({ cid, dir, video, revision, version }, ctx) => {
+    if (!safeId(cid) || typeof dir !== 'string' || typeof video !== 'string' ||
+        typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) ||
+        typeof version !== 'string' || !/^v[1-9]\d{0,15}$/.test(version)) return { ok: false, code: 'invalid' };
+    const { conversationUsesVideoStudio, packageVideoCanvasBoard } = await import('../features/video_canvas_jobs');
+    const conversation = await chats.getConversation(ctx.userId, cid);
+    if (!conversationUsesVideoStudio(conversation)) return { ok: false, code: 'changed' };
+    const projectId = conversation?.project_id;
+    return packageVideoCanvasBoard({ uid: ctx.userId, cid, dir, projectId }, video, revision, version, {
+      isBusy: () => !groupChat.busIsQuiescent(ctx.userId, cid),
+      current: async () => {
+        const latest = await chats.getConversation(ctx.userId, cid);
+        return conversationUsesVideoStudio(latest) && latest?.project_id === projectId;
+      },
+    });
   },
-  'videoCanvas.resolveDelivery': async ({ cid, dir, video, reviewId, decision }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    const job = await videoCanvasJobContext(ctx.userId, cid, dir);
-    return videoCanvasJobs.resolveVideoCanvasDelivery(job, String(video), reviewId, decision,
-      () => !groupChat.busIsQuiescent(ctx.userId, cid));
+  'videoCanvas.stageBoard': async ({ cid, dir, video, revision, patch }, ctx) => {
+    if (typeof patch !== 'string') return { ok: false, code: 'invalid' };
+    return canvasReview(ctx.userId, cid, dir, video, revision, patch);
   },
-  'videoCanvas.voices': async ({ cid, dir, video }, ctx) => {
+  'videoCanvas.saveBoard': async ({cid, dir, video, revision, patch, format}, ctx) => {
+    if (typeof patch !== 'string' || (format !== 'html' && format !== 'json')) return { ok: false, code: 'invalid' };
+    const source = await canvasReview(ctx.userId, cid, dir, video, revision);
+    const file = 'details' in source && source.details?.documents['storyboard.html'];
+    if (!file) return { ok: false, code: 'changed' };
+    const { portableCanvasRevision } = await import('../features/video_revision');
+    const bytes = await portableCanvasRevision(file, revision, patch, format);
+    const name = format === 'html' ? 'storyboard' : 'changes';
+    const result = await dialog.showSaveDialog({ defaultPath: name + '-' + video + '.' + format,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+    if (result.canceled || !result.filePath) return { ok: false, cancelled: true };
+    if (users.getActiveUserId() !== ctx.userId || path.extname(result.filePath).toLowerCase() !== '.' + format
+        || isPathAllowed(result.filePath, [path.dirname(file)])) return { ok: false, code: 'invalid' };
+    await fs.promises.writeFile(result.filePath, bytes, 'utf8');
+    return { ok: true };
+  },
+  // The canvas is locked while an update renders, so stopping one is a press of its own.
+  'videoCanvas.stopRender': async ({ cid, dir, video }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvas.readVideoCanvasVoices(ctx.userId, cid, dir, video);
+    const { stopVideoCanvasRender } = await import('../features/video_canvas_jobs');
+    stopVideoCanvasRender({ uid: ctx.userId, cid, dir: String(dir ?? '') }, String(video ?? ''));
+    return { ok: true };
   },
   'videoCanvas.saveCopy': async ({ cid, dir, file, name }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
@@ -3575,47 +3668,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (result.canceled || !result.filePath) return { ok: false, cancelled: true };
     await fs.promises.copyFile(file, result.filePath);
     return { ok: true };
-  },
-  'videoCanvas.redoOptions': async ({ cid, dir, asset, inputs, settings }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.videoCanvasRedoOptions(await videoCanvasJobContext(ctx.userId, cid, dir), asset, inputs, settings);
-  },
-  'videoCanvas.quoteRedo': async ({ cid, dir, asset, choice, inputs, settings }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.quoteVideoCanvasRedo(await videoCanvasJobContext(ctx.userId, cid, dir), asset, choice, inputs, settings);
-  },
-  'videoCanvas.redo': async ({ cid, dir, asset, prompt, choice, inputs, settings }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.startVideoCanvasRedo({
-      ctx: await videoCanvasJobContext(ctx.userId, cid, dir),
-      asset,
-      prompt,
-      choice,
-      inputs,
-      settings,
-      isBusy: () => !groupChat.busIsQuiescent(ctx.userId, cid),
-    });
-  },
-  // A new shot drawn from footage lives on the canvas until the user generates it (2026-11-10).
-  'videoCanvas.draft': async ({ cid, dir, change }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvas.applyVideoCanvasDraftChange({ uid: ctx.userId, cid, dir, change });
-  },
-  'videoCanvas.draftOptions': async ({ cid, dir, id }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.videoCanvasDraftOptions(await videoCanvasJobContext(ctx.userId, cid, dir), id);
-  },
-  'videoCanvas.quoteDraft': async ({ cid, dir, id }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.quoteVideoCanvasDraft(await videoCanvasJobContext(ctx.userId, cid, dir), id);
-  },
-  'videoCanvas.generateDraft': async ({ cid, dir, id }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    return videoCanvasJobs.startVideoCanvasDraft({
-      ctx: await videoCanvasJobContext(ctx.userId, cid, dir),
-      id,
-      isBusy: () => !groupChat.busIsQuiescent(ctx.userId, cid),
-    });
   },
 
   // ── Video-generation API key (independent from chat/image entries) ──
@@ -4202,18 +4254,20 @@ const streamHandlers: Record<string, StreamHandler> = {
     attachments,
     use_selections,
     references,
+    todo_cards,
+    region_reply_to,
     retry_message_id,
     client_msg_id,
     form_submission,
   }, ctx, signal) {
     if (!safeId(cid)) {
-      yield { type: 'error', text: 'invalid cid', admission_rejected: true };
+      yield { type: 'error', text: 'invalid cid', admission_rejected: true, rejection_code: 'invalid_cid' };
       return;
     }
     bindWebAssistConversation(ctx.userId, cid, ctx.sender);
     const text = (content || '').trim();
     if (!text) {
-      yield { type: 'error', text: 'empty message', admission_rejected: true };
+      yield { type: 'error', text: 'empty message', admission_rejected: true, rejection_code: 'empty_message' };
       return;
     }
     const modelText = typeof model_text === 'string' ? model_text.trim() : '';
@@ -4295,11 +4349,14 @@ const streamHandlers: Record<string, StreamHandler> = {
               ...(atts.length ? { attachments: atts } : {}),
               ...(useSelections.length ? { use_selections: useSelections } : {}),
               ...(refs.length ? { references: refs } : {}),
+              ...(Array.isArray(todo_cards) && todo_cards.length ? { todo_cards: todo_cards.slice(0, 10) } : {}),
+              ...(region_reply_to !== undefined ? { region_reply_to } : {}),
             });
         admissionRejected = !!sendRes && 'admission_rejected' in sendRes && sendRes.admission_rejected === true;
         const receiptKey = conversationSendReceiptKey(ctx.userId, cid, client_msg_id);
         if (sendRes?.ok || admissionRejected) {
-          rememberConversationSendStatus(receiptKey, sendRes?.ok ? 'accepted' : 'rejected');
+          const rejectionCode = sendRes && 'rejection_code' in sendRes ? sendRes.rejection_code : undefined;
+          rememberConversationSendStatus(receiptKey, sendRes?.ok ? 'accepted' : 'rejected', rejectionCode);
         }
       } catch (err) {
         sendErr = err;
@@ -4330,10 +4387,12 @@ const streamHandlers: Record<string, StreamHandler> = {
             return;
           }
           if (!sendRes?.ok) {
+            const rejectionCode = sendRes && 'rejection_code' in sendRes ? sendRes.rejection_code : undefined;
             yield {
               type: 'error',
               text: sendRes?.error || 'send failed',
               ...(admissionRejected ? { admission_rejected: true } : {}),
+              ...(rejectionCode ? { rejection_code: rejectionCode } : {}),
               ...(sendRes && 'retry_unavailable' in sendRes && sendRes.retry_unavailable === true
                 ? { retry_unavailable: true } : {}),
               ...(sendRes && 'retry_unconfirmed' in sendRes && sendRes.retry_unconfirmed === true
@@ -4428,16 +4487,19 @@ const streamHandlers: Record<string, StreamHandler> = {
   // reload its conv list (manual runs mutate the list locally, but auto
   // fires create the conv from main with no other notification path).
   'autoTasks.events': async function* (_payload, ctx, signal) {
-    const buf: autoTasks.AutoFireEvent[] = [];
+    const buf: autoTasks.AutoTaskEvent[] = [];
     let wake: (() => void) | null = null;
     let cancelled = signal.aborted;
     const onAbort = () => { cancelled = true; const w = wake; wake = null; w?.(); };
     if (!cancelled) signal.addEventListener('abort', onAbort, { once: true });
-    const unsub = autoTasks.subscribeFiresForUser(ctx.userId, (ev) => {
+    const unsub = autoTasks.subscribeAutoTaskEventsForUser(ctx.userId, (ev) => {
       buf.push(ev);
       const w = wake; wake = null; w?.();
     });
     try {
+      // Boot defers this subscription. Reconcile views opened before it
+      // was installed, including on reconnect, without replaying fires.
+      if (!cancelled) yield { type: 'event', event: { type: 'subscription_ready', user_id: ctx.userId } };
       while (!cancelled) {
         while (buf.length) {
           const ev = buf.shift()!;

@@ -75,6 +75,7 @@ export async function inputFingerprint(repoRoot, env, selection, inventory, exec
   add({ schema: 1, host: os.hostname(), release: os.release(), platform: process.platform, arch: process.arch,
     versions: process.versions, executable, cwd: repoRoot, selection, inventory,
     env: Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) });
+  const electronRuntimeLog = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'debug.log');
   let entries = 0;
   // Bound both outstanding IO and retained results. Preserve sorted visitation
   // order so completion order cannot change the fingerprint. Settle the whole
@@ -93,6 +94,8 @@ export async function inputFingerprint(repoRoot, env, selection, inventory, exec
     }
   };
   const record = async (file, stat) => {
+    // Electron appends startup and shutdown diagnostics here, beside its binary.
+    if (file === electronRuntimeLog) return;
     if (++entries > 500_000) throw new Error('Input inventory exceeds the checkpoint safety limit');
     try {
       if (!stat) { add([file, 'missing']); return; }

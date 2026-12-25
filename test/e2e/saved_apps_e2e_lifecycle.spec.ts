@@ -1,4 +1,4 @@
-import { appendFileSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expectComposerText } from './fixtures/composer';
 import { reopenCompletedConversation } from './fixtures/conversation-completion';
@@ -238,6 +238,58 @@ test('retains saved app cards when the local inventory is unreadable and recover
   await preview.screenshot({path:info.outputPath('recovered-planner.png')});
   await orkas.closePreview(preview);
   expect(orkas.modelRequests).toHaveLength(0);
+});
+
+test('shows and opens readable apps on the first visit when one directory is unavailable', async ({ orkas }, info) => {
+  const page = orkas.page!;
+  const keep = orkas.createWorkspaceFile('app-list-keep/index.html', '<!doctype html><h1>Budget planner</h1>');
+  const affected = orkas.createWorkspaceFile('app-list-fault/index.html', '<!doctype html><h1>Travel planner</h1>');
+  const healthy = await orkas.invoke<any>('savedApps.saveFromPath', { path: keep, title: 'Budget planner' });
+  const unavailable = await orkas.invoke<any>('savedApps.saveFromPath', { path: affected, title: 'Travel planner' });
+  expect(healthy.ok && unavailable.ok).toBe(true);
+  const faultyDir = path.join(orkas.workspaceRoot, 'account-e2e/cloud/saved_apps', unavailable.id);
+  const healthyCard = page.locator(`.app-card[data-app-id="${healthy.id}"]`);
+  const restoredCard = page.locator(`.app-card[data-app-id="${unavailable.id}"]`);
+  const warning = page.locator('#apps-list-warning');
+  await orkas.electronApp!.evaluate((_electron, dir) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const fs = load('node:fs'), modules = load('node:module');
+    const original = fs.lstatSync;
+    (globalThis as any).__restoreAppDirectoryLookup = () => { fs.lstatSync = original; modules.syncBuiltinESMExports(); };
+    fs.lstatSync = (target: unknown, ...args: unknown[]) => {
+      if (String(target) === dir) throw Object.assign(new Error('Fixture app directory unavailable'), { code: 'EIO' });
+      return original(target, ...args);
+    };
+    modules.syncBuiltinESMExports();
+  }, faultyDir);
+  try {
+    expect(await orkas.invoke('savedApps.list', { localOnly: true })).toMatchObject({
+      apps: [{ id: healthy.id }], unavailableAppIds: [unavailable.id],
+    });
+    await openSidebarEntry(page, '#apps-btn');
+    await page.evaluate(() => (window as any).setLang('en'));
+    await expect(healthyCard).toBeVisible();
+    await expect(restoredCard).toHaveCount(0);
+    await expect(warning).toHaveText('Some apps could not be loaded.');
+    await expect(page.locator('#apps-empty')).toBeHidden();
+    await page.screenshot({ path: info.outputPath('apps-partial-en.png') });
+    await page.setViewportSize({ width: 760, height: 560 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await expect(warning).toHaveText('部分应用暂时无法加载。');
+    await page.screenshot({ path: info.outputPath('apps-partial-zh.png') });
+    await healthyCard.focus();
+    const preview = await orkas.openPreview(() => healthyCard.press('Enter'));
+    await expect(preview.frameLocator('.saved-app-viewer-frame').locator('h1')).toHaveText('Budget planner');
+    await orkas.closePreview(preview);
+  } finally {
+    await orkas.electronApp!.evaluate(() => {
+      (globalThis as any).__restoreAppDirectoryLookup(); delete (globalThis as any).__restoreAppDirectoryLookup;
+    });
+  }
+  await page.evaluate(() => (window as any).loadSavedApps(true));
+  await expect(restoredCard).toBeVisible();
+  await expect(warning).toBeHidden();
+  expect(readFileSync(path.join(faultyDir, 'index.html'), 'utf8')).toContain('Travel planner');
 });
 
 test('root-level Save as app explains the separate-folder requirement and saves only the recovered bundle', async ({ orkas }, testInfo) => {
@@ -891,6 +943,96 @@ test('Enter and Space each open one preview and the icon tone survives rename', 
   expect((await orkas.invoke<any>('savedApps.list')).apps).toEqual([expect.objectContaining({ id: saved.id, title: 'Renamed key app' })]);
 });
 
+test('invalid manifests show actionable error toasts in all manual app saves', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const created = await orkas.invoke<any>('conversations.create', { title: 'Fix an application manifest' });
+  const cid = created.conversation.conversation_id;
+  const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+  const bundle = path.join(root, 'inventory');
+  mkdirSync(bundle, { recursive: true });
+  const html = '<!doctype html><title>Inventory</title><h1>Inventory</h1>';
+  writeFileSync(path.join(bundle, 'inventory.html'), html);
+  const manifest = path.join(bundle, 'orkas-app.json');
+  writeFileSync(manifest, JSON.stringify({ sdkVersion: 1, capabilities: ['data'] }));
+
+  const artifact = await orkas.electronApp!.evaluate(async (_electron, args) =>
+    (process as any).mainModule.require(args.module).createArtifact('account-e2e', args.cid, 'commander', {
+      title: 'Inventory draft', files: [{ path: 'index.html', content: args.html }],
+    }), { module: path.resolve(__dirname, '../../src/main/features/chat_artifacts.ts'), cid, html });
+  expect(artifact.ok).toBe(true);
+  appendFileSync(path.join(orkas.workspaceRoot, 'account-e2e/cloud/chats', `${cid}.jsonl`), JSON.stringify({
+    id: 'm_invalid_manifest', ts: new Date().toISOString(), from: 'commander', to: ['user'],
+    text: 'Inventory draft is ready to review.',
+    artifacts: [{ id: artifact.artifactId, title: artifact.title, agent_id: 'commander' }],
+  }) + '\n');
+  await page.evaluate(async id => {
+    const windowApi = window as any;
+    await windowApi.setLang('en');
+    await windowApi.loadConversations();
+    await windowApi.setView('conversation', id);
+  }, cid);
+
+  const panel = page.locator('#conversation-info-panel');
+  if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+  await panel.locator('[data-info-tab="files"]').click();
+  const folder = panel.locator('details.conversation-info-dir').filter({ hasText: 'inventory' });
+  if (!await folder.evaluate(node => (node as HTMLDetailsElement).open)) await folder.locator('> summary').click();
+  const row = folder.locator('.conversation-info-file').filter({ hasText: 'inventory.html' });
+  const preview = await orkas.openPreview(() => row.click());
+  const save = preview.locator('.chat-file-viewer-save-app');
+  const previewToast = preview.locator('.ui-toast.is-error.is-visible[role="alert"]');
+  for (const [language, width, height] of [['zh', 1080, 720], ['en', 560, 600]] as const) {
+    await preview.evaluate(locale => (window as any).setLang(locale), language);
+    await preview.setViewportSize({ width, height });
+    const neighbor = preview.locator('.chat-file-viewer-add-library');
+    const neighborBeforeSave = await neighbor.boundingBox();
+    expect(neighborBeforeSave).not.toBeNull();
+    await save.click();
+    await expect(previewToast).toHaveCount(1);
+    await expect(previewToast).toContainText(language === 'zh' ? '应用未保存' : 'App not saved');
+    await expect(previewToast).toContainText('orkas-app.json');
+    await expect(previewToast).toContainText('data');
+    await expect(previewToast).toBeInViewport({ ratio: 1 });
+    await expect(preview.getByRole('alertdialog')).toHaveCount(0);
+    expect(await neighbor.boundingBox()).toEqual(neighborBeforeSave);
+    await expect(preview.locator('.action-tooltip:popover-open')).toHaveCount(0);
+    await preview.screenshot({ path: testInfo.outputPath(`app-save-error-${language}.png`) });
+    await previewToast.click();
+    await expect(previewToast).toHaveCount(0);
+  }
+  await orkas.closePreview(preview);
+
+  const errorToast = page.locator('.ui-toast.is-error.is-visible[role="alert"]');
+  await row.hover();
+  await row.locator('[data-file-menu]').click();
+  await page.locator('#conversation-info-file-menu [data-action="save-as-app"]').click();
+  await expect(errorToast).toHaveCount(1);
+  await expect(errorToast).toContainText('data');
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+  await errorToast.click();
+  await expect(errorToast).toHaveCount(0);
+
+  const card = page.locator('#chat-history .chat-artifact-card');
+  await expect(card).toHaveCount(1);
+  // An existing artifact can predate validation at save time.
+  writeFileSync(path.join(orkas.workspaceRoot, 'account-e2e/cloud/chat_artifacts', cid,
+    artifact.artifactId, 'orkas-app.json'), JSON.stringify({ sdkVersion: 0, capabilities: [] }));
+  await card.locator('.chat-artifact-more').click();
+  await page.locator('.chat-artifact-menu [data-action="save"]').click();
+  await expect(errorToast).toHaveCount(1);
+  await expect(errorToast).toContainText('sdkVersion');
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+  expect((await orkas.invoke<any>('savedApps.list')).apps).toHaveLength(0);
+  await errorToast.click();
+
+  writeFileSync(manifest, JSON.stringify({ sdkVersion: 1, capabilities: [] }));
+  await row.hover();
+  await row.locator('[data-file-menu]').click();
+  await page.locator('#conversation-info-file-menu [data-action="save-as-app"]').click();
+  await expect(page.locator('.ui-toast.is-success')).toHaveCount(1);
+  expect((await orkas.invoke<any>('savedApps.list')).apps).toHaveLength(1);
+});
+
 test('saving an artifact shows exactly one confirmation toast and no dialog', async ({ orkas }) => {
   const page = orkas.page!;
   const created = await orkas.invoke<any>('conversations.create', { title: 'Artifact save' });
@@ -999,6 +1141,29 @@ test('reads saved time, local delete confirmation and the create dialog in Chine
   await panel.locator('[data-create-cancel]').click(); await expect(panel).toHaveCount(0);
   expect((await orkas.invoke<{ apps: unknown[] }>('savedApps.list')).apps).toHaveLength(1);
   expect(orkas.modelRequests).toHaveLength(0);
+});
+
+test('file preview reports a different entry and leaves the original app openable', async ({ orkas }) => {
+  const page = orkas.page!;
+  const original = orkas.createWorkspaceFile('entry-check/home.html', '<title>Entry check</title><h1>Original page</h1>');
+  const alternate = orkas.createWorkspaceFile('entry-check/index.html', '<title>Another page</title><h1>Another page</h1>');
+  const openFile = (file: string) => orkas.openPreview(() => page.evaluate(path =>
+    (window as any).openChatFileViewer(path, path.split(/[\\/]/).pop()), file));
+  let preview = await openFile(original);
+  await preview.getByRole('button', { name: 'Save as app', exact: true }).click();
+  await expect(preview.getByRole('button', { name: 'Update original app' })).toBeEnabled();
+  const [app] = (await orkas.invoke<any>('savedApps.list')).apps;
+  await orkas.closePreview(preview);
+
+  preview = await openFile(alternate);
+  await preview.getByRole('button', { name: 'Update original app' }).click();
+  await expect(preview.getByText('The selected entry file differs from the original app’s entry file.')).toBeVisible();
+  expect((await orkas.invoke<any>('savedApps.list')).apps.map((row: any) => row.id)).toEqual([app.id]);
+  await orkas.closePreview(preview);
+  await openSidebarEntry(page, '#apps-btn');
+  const reopened = await orkas.openPreview(() => page.locator(`.app-card[data-app-id="${app.id}"]`).click());
+  await expect(reopened.frameLocator('.saved-app-viewer-frame').getByRole('heading', { name: 'Original page' })).toBeVisible();
+  await orkas.closePreview(reopened);
 });
 
 test('file preview saves once, updates that app, saves an independent copy and remembers the copy after reopening', async ({ orkas }, testInfo) => {
@@ -1517,7 +1682,10 @@ test('reloads a saved app in its existing window only after confirming the updat
   await card.click();
   await expect(dialog.getByRole('button', { name: 'Reload', exact: true })).toBeVisible();
   await dialog.locator('.ui-dialog').screenshot({ path: testInfo.outputPath('saved-app-reload-dialog.png') });
-  await dialog.getByRole('button', { name: 'Reload', exact: true }).click();
+  await Promise.all([
+    preview.waitForEvent('framenavigated', frame => frame === preview.mainFrame()),
+    dialog.getByRole('button', { name: 'Reload', exact: true }).click(),
+  ]);
   await expect(frame.locator('h1')).toHaveText('Version two');
   await frame.getByRole('button', { name: 'Read note' }).click();
   await expect(frame.locator('output')).toHaveText('Saved note');

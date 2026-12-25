@@ -380,6 +380,7 @@ function _settingsRecycleAvailable() {
 const _settingsRecycleExpandedIds = new Set();
 let _settingsRecycleBatches = [];
 let _settingsRecycleBusy = false;
+let _settingsRecycleClearProgress = null;
 
 function _settingsRecycleAutomationKey(item) {
     const path = String(item?.path || '').replace(/\\/g, '/');
@@ -602,9 +603,8 @@ function _settingsRenderRecycleBin() {
   const body = document.getElementById('settings-recycle-body');
   if (!body) return;
   const rows = _settingsRecycleBatches;
-  body.innerHTML = `<div class="settings-recycle-toolbar">
-    <button class="btn btn-sm btn-danger" type="button" data-recycle-clear ${!rows.length || _settingsRecycleBusy ? 'disabled' : ''}>${escapeHtml(t('settings.recycle.clear'))}</button>
-    </div><div class="settings-recycle-scroll" data-recycle-source="local">${rows.length ? rows.map(_settingsRecycleRowHtml).join('') : '<div class="settings-empty">' + escapeHtml(t('settings.recycle.empty')) + '</div>'}</div>`;
+  _settingsRenderRecycleClearButton();
+  body.innerHTML = `<div class="settings-recycle-scroll" data-recycle-source="local">${rows.length ? rows.map(_settingsRecycleRowHtml).join('') : '<div class="settings-empty">' + escapeHtml(t('settings.recycle.empty')) + '</div>'}</div>`;
 }
 
 async function _settingsRefreshRecycleBin() {
@@ -623,27 +623,43 @@ window.initRecycleBin = async function () {
   await _settingsRefreshRecycleBin();
 };
 
+function _settingsRenderRecycleClearButton() {
+  const button = document.getElementById('settings-recycle-clear');
+  if (!button) return;
+  const progress = _settingsRecycleClearProgress;
+  button.disabled = !_settingsRecycleBatches.length || progress !== null || typeof window.orkas?.recycleBin?.delete !== 'function';
+  button.textContent = progress
+    ? t('settings.recycle.clearing').replace('{done}', String(progress.done)).replace('{total}', String(progress.total))
+    : t('settings.recycle.clear');
+}
+
 async function _settingsClearRecycleBin() {
-  if (_settingsRecycleBusy || !_settingsRecycleBatches.length || !_settingsRecycleAvailable()) return;
+  if (_settingsRecycleBusy || !_settingsRecycleBatches.length || !_settingsRecycleAvailable()
+      || typeof window.orkas.recycleBin.delete !== 'function') return;
   const ids = _settingsRecycleBatches.map(batch => String(batch.id));
   _settingsRecycleBusy = true;
-  _settingsRenderRecycleBin();
   try {
     if (!await uiConfirmDanger({ title: t('settings.recycle.clear_title'),
       message: t('settings.recycle.clear_confirm').replace('{source}', t('settings.recycle.title')).replace('{count}', String(ids.length)),
       dangerLabel: t('settings.recycle.clear') })) return;
-    const body = document.getElementById('settings-recycle-body');
-    if (body) body.innerHTML = '<div role="status">' + escapeHtml(t('settings.recycle.clearing').replace('{done}', '0').replace('{total}', String(ids.length))) + '</div>';
+    _settingsRecycleClearProgress = { done: 0, total: ids.length };
+    _settingsRenderRecycleClearButton();
     for (const id of ids) {
       const result = await window.orkas.recycleBin.delete(id);
       if (result?.ok === false || result?.deleted !== true) throw new Error('recycle_delete_failed');
       _settingsRecycleExpandedIds.delete(id);
+      _settingsRecycleClearProgress.done += 1;
+      _settingsRenderRecycleClearButton();
     }
     if (typeof uiToast === 'function') uiToast(t('settings.recycle.cleared'), { variant: 'success' });
   } catch (_) {
     _settingsLog.warn('recycle bin clearing failed', { code: 'recycle_delete_failed' });
     if (typeof uiToast === 'function') uiToast(t('settings.recycle.clear_failed'), { variant: 'error' });
-  } finally { _settingsRecycleBusy = false; await _settingsRefreshRecycleBin(); }
+  } finally {
+    _settingsRecycleClearProgress = null;
+    _settingsRecycleBusy = false;
+    await _settingsRefreshRecycleBin();
+  }
 }
 
 
@@ -652,9 +668,9 @@ function _settingsBindRecycleBinOnce() {
   const body = document.getElementById('settings-recycle-body');
   if (!body) return;
   _settingsState.recycleBound = true;
+  document.getElementById('settings-recycle-clear')?.addEventListener('click', _settingsClearRecycleBin);
   body.addEventListener('click', async (event) => {
     if (_settingsRecycleBusy) return;
-    if (event.target?.closest?.('[data-recycle-clear]')) { await _settingsClearRecycleBin(); return; }
     const viewButton = event.target?.closest?.('[data-recycle-view]');
     if (viewButton) {
       const id = viewButton.getAttribute('data-recycle-view') || '';
@@ -3224,6 +3240,7 @@ function _settingsRenderImageEntries() {
 
 const _VIDEO_AUTH_PROVIDER_OPTIONS = [
   {id:'orkas-api',provider:'orkas-api',model:'orkas-video',label:_settingsOrkasServiceLabel('Video'),docs:_ORKAS_API_KEYS_URL},
+  { id: 'doubao:doubao-seedance-2-6-261215', provider: 'doubao', model: 'doubao-seedance-2-6-261215', label: 'Seedance 2.6' },
   { id: 'doubao:doubao-seedance-2-5-260628', provider: 'doubao', model: 'doubao-seedance-2-5-260628', label: 'Seedance 2.5' },
   { id: 'doubao:doubao-seedance-2-5-flash', provider: 'doubao', model: 'doubao-seedance-2-5-flash', label: 'Seedance 2.5 Flash' },
   { id: 'doubao:doubao-seedance-2-0-260128', provider: 'doubao', model: 'doubao-seedance-2-0-260128', label: 'Doubao Seedance 2.0' },
@@ -3241,6 +3258,8 @@ const _VIDEO_AUTH_PROVIDER_OPTIONS = [
   { id: 'google-cloud:veo-3.1-generate-001', provider: 'google-cloud', model: 'veo-3.1-generate-001', label: 'Google Cloud Veo 3.1' },
   { id: 'google-cloud:veo-3.1-fast-generate-001', provider: 'google-cloud', model: 'veo-3.1-fast-generate-001', label: 'Google Cloud Veo 3.1 Fast' },
   { id: 'google-cloud:veo-3.1-lite-generate-001', provider: 'google-cloud', model: 'veo-3.1-lite-generate-001', label: 'Google Cloud Veo 3.1 Lite' },
+  { id: 'aliyun:happywan', provider: 'aliyun', model: 'happywan', label: 'HappyWan' },
+  { id: 'aliyun:happywan-prime', provider: 'aliyun', model: 'happywan-prime', label: 'HappyWan Prime' },
   { id: 'aliyun:wan3.0-video', provider: 'aliyun', model: 'wan3.0-video', label: 'Wan 3.0' },
   { id: 'aliyun:wan3.0-video-prime', provider: 'aliyun', model: 'wan3.0-video-prime', label: 'Wan 3.0 Prime' },
   { id: 'runway', provider: 'runway', model: 'gen4.5', label: 'Runway Gen-4.5' },

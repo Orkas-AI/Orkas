@@ -599,7 +599,7 @@ const ConversationInfo = (() => {
   }
 
   function _attachmentMenuButton() {
-    const label = _label('common.more', 'More');
+    const label = t('common.more');
     return `<button type="button" class="ctx-row-menu-btn conversation-info-file-menu-btn ci-attachment-menu-btn"
       data-action-tooltip data-ci-attachment-menu aria-label="${escapeHtml(label)}" aria-haspopup="menu"
       aria-expanded="false">${_uiIcon('more-horizontal', 'ctx-row-menu-icon')}</button>`;
@@ -637,8 +637,8 @@ const ConversationInfo = (() => {
 
   function _renderIncompleteInventory(tab) {
     return `<div class="conversation-info-empty is-small is-error ci-file-load-status">
-      <span role="status">${escapeHtml(_label('conversation_info.files_load_incomplete', 'Could not load the full file list.'))}</span>
-      <button class="btn btn-sm" type="button" data-ci-retry-${tab}${_loading ? ' disabled' : ''}>${escapeHtml(_label('common.refresh', 'Refresh'))}</button>
+      <span role="status">${escapeHtml(t('conversation_info.files_load_incomplete'))}</span>
+      <button class="btn btn-sm" type="button" data-ci-retry-${tab}${_loading ? ' disabled' : ''}>${escapeHtml(t('common.refresh'))}</button>
     </div>`;
   }
 
@@ -1196,6 +1196,7 @@ const ConversationInfo = (() => {
     if (!res || res.ok === false) {
       _logSavedAppSaveFailure(_savedAppSaveFailure(res, 'operation'));
       try {
+        if (window.OrkasAppSave.showValidationError(res, _label)) return;
         const message = res?.error === 'app_bundle_root'
           ? _label('apps.save_root_folder_required', 'Move the HTML and its resources into a separate folder, then save as an app again.')
           : _label('apps.save_failed', 'Could not save the app');
@@ -1234,8 +1235,8 @@ const ConversationInfo = (() => {
       : _label('conversation_info.file_delete_confirm_msg', 'Delete "{name}"?', { name });
     const dangerLabel = _label('common.delete', 'Delete');
     const payload = _fileActionPayload(absPath, options.cid);
-    const showConflict = () => uiAlert(_label('conversation_info.delete_conflict', 'The file or folder changed or is no longer available. Check it before trying to delete it again.'));
-    const showFailure = () => uiAlert(_label('contexts.delete_failed', 'Could not delete. Try again.'));
+    const showConflict = () => uiAlert(t('conversation_info.delete_conflict'));
+    const showFailure = () => uiAlert(t('contexts.delete_failed'));
     try {
       const prepared = await window.orkas.invoke('workspace.prepareDeletePath', payload);
       if (!prepared?.ok) {
@@ -1320,8 +1321,8 @@ const ConversationInfo = (() => {
     const rect = anchor.getBoundingClientRect();
     anchor.focus();
     showContextMenu({ clientX: rect.right, clientY: rect.bottom + 4 }, [
-      { label: _label('project.files.open', 'Open'), onClick: () => open(false) },
-      { label: _label('conversation_info.file_reveal_action', 'Open folder'), onClick: () => open(true) },
+      { label: t('project.files.open'), onClick: () => open(false) },
+      { label: t('conversation_info.file_reveal_action'), onClick: () => open(true) },
     ], { scrollAnchor: anchor, onClose: () => {
       anchor.setAttribute('aria-expanded', 'false');
       _attachmentMenuAnchor = null;

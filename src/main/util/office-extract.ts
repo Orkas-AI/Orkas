@@ -4,33 +4,32 @@ import { Worker } from 'node:worker_threads';
 import * as path from 'node:path';
 import { isZipSpreadsheet, xlsBufferToMarkdown } from './extract-xls';
 
-export type OfficeExtraction = 'docx-markdown' | 'docx-html' | 'xlsx-markdown' | 'xlsx-html' | 'pptx-markdown' | 'pptx-html' | 'spreadsheet-markdown';
-type Input = Buffer | ((signal: AbortSignal) => Promise<Buffer>);
+export type OfficeExtraction = 'odt-text' | 'docx-markdown' | 'docx-html' | 'xlsx-markdown' | 'xlsx-html' | 'pptx-markdown' | 'pptx-html' | 'spreadsheet-markdown';
 type Extraction = OfficeExtraction | 'pdf-pages';
-type Result = string | string[];
-type Job = { kind: Extraction; input: Input; resolve(value: Result): void; reject(error: Error): void };
+type Input = Buffer | ((signal: AbortSignal) => Promise<Buffer>);
+type Job = { kind: Extraction; input: Input; resolve(value: any): void; reject(error: Error): void };
 const queue: Job[] = [];
 const active = new Set<{ cancel(): Promise<void> }>();
 const idle: Worker[] = [];
 let closing: Promise<void> | undefined;
 
 export function extractOffice(kind: OfficeExtraction, input: Input): Promise<string> {
-  return enqueue(kind, input) as Promise<string>;
+  return enqueue(kind, input);
 }
 
-export function extractPdfPages(input: Buffer): Promise<string[]> {
-  return enqueue('pdf-pages', input) as Promise<string[]>;
+/** Per-page text of a PDF (`extract-pdf.ts` pdfBufferToPagesInProcess, run in a thread). */
+export function extractPdfPages(input: Input): Promise<string[]> {
+  return enqueue('pdf-pages', input);
 }
 
-function enqueue(kind: Extraction, input: Input): Promise<Result> {
+function enqueue(kind: Extraction, input: Input): Promise<any> {
   if (closing) return Promise.reject(new Error('Office extraction closed'));
   return new Promise((resolve, reject) => { queue.push({ kind, input, resolve, reject }); pump(); });
 }
 
-function validResult(kind: Extraction, value: unknown): value is Result {
-  return kind === 'pdf-pages'
-    ? Array.isArray(value) && value.every(page => typeof page === 'string')
-    : typeof value === 'string';
+function validResult(kind: Extraction, value: unknown): boolean {
+  if (kind === 'pdf-pages') return Array.isArray(value) && value.every(page => typeof page === 'string');
+  return typeof value === 'string';
 }
 
 function pump(): void {
@@ -40,7 +39,7 @@ function pump(): void {
     let worker: Worker | undefined = idle.pop(), settled = false;
     let completion: Promise<void> | undefined;
     const failure = job.kind === 'pdf-pages' ? 'PDF extraction failed' : 'Office extraction failed';
-    const finish = (error?: Error, text?: Result): Promise<void> => {
+    const finish = (error?: Error, text?: unknown): Promise<void> => {
       if (completion) return completion;
       settled = true;
       const reuse = !error && worker && queue.length && !closing;
@@ -90,7 +89,7 @@ function pump(): void {
       listen();
       // Transfer an owned copy; caller buffers and caches must stay attached.
       const bytes = new Uint8Array(input);
-      worker.postMessage({ kind: job.kind === 'spreadsheet-markdown' ? 'xlsx-markdown' : job.kind, bytes }, [bytes.buffer]);
+      worker.postMessage({ kind: job.kind, bytes }, [bytes.buffer]);
     })().catch(error => { if (!settled) void finish(error instanceof Error ? error : new Error(failure)); });
   }
 }

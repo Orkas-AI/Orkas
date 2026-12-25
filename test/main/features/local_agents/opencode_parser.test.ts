@@ -176,6 +176,30 @@ describe('local_agents/backends/opencode › mapOpencodeEvent', () => {
     expect((r?.event as any).output).toBe('{"hits":4}');
   });
 
+  it('keeps attachments from a failed tool out of generated media', () => {
+    const r = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'image_generate', callID: 'failed-1', state: {
+        status: 'error', error: 'generation failed',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'data:image/png;base64,AAAA' }],
+      },
+    } });
+    expect(r?.events ?? [r?.event]).toEqual([
+      expect.objectContaining({ type: 'tool-event', callId: 'failed-1', phase: 'result', isError: true }),
+    ]);
+  });
+
+  it('keeps an error receipt without scheduling its attached screenshot for publication', () => {
+    const result = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'image_generate', callID: 'failed', state: {
+        status: 'failed', error: 'generation failed',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'https://example.test/debug.png' }],
+      },
+    } });
+    expect(result?.events ?? [result?.event]).toEqual([
+      expect.objectContaining({ phase: 'result', isError: true, error: 'generation failed' }),
+    ]);
+  });
+
   it.each(['image_generate', 'image_inner_browser-poster', 'studio_inner_browser'])(
     'maps completed image attachments from %s without replacing the tool result', tool => {
       const r = mapOpencodeEvent({
@@ -219,18 +243,6 @@ describe('local_agents/backends/opencode › mapOpencodeEvent', () => {
     } });
     expect(r?.events ?? [r?.event]).toEqual([
       expect.objectContaining({ type: 'tool-event', callId: 'shot-1', phase: 'result' }),
-    ]);
-  });
-
-  it('keeps attachments from a failed tool out of generated media', () => {
-    const r = mapOpencodeEvent({ type: 'tool_use', part: {
-      tool: 'image_generate', callID: 'failed-1', state: {
-        status: 'error', error: 'generation failed',
-        attachments: [{ type: 'file', mime: 'image/png', url: 'data:image/png;base64,AAAA' }],
-      },
-    } });
-    expect(r?.events ?? [r?.event]).toEqual([
-      expect.objectContaining({ type: 'tool-event', callId: 'failed-1', phase: 'result', isError: true }),
     ]);
   });
 

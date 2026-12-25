@@ -1,4 +1,4 @@
-import type { PageVideoBrowser, PageVideoDownload } from './web_assist_page_video';
+import { followPageVideoDownload, PAGE_SHOWN_SCRIPT, pageShown, PLAYING_VIDEO_SCRIPT, type PageVideoBrowser } from './web_assist_page_video';
 import { armWebAssistMediaCapture } from './web_assist_media_capture';
 /**
  * In-app Web Assist runtime for model-originated web work.
@@ -6,13 +6,16 @@ import { armWebAssistMediaCapture } from './web_assist_media_capture';
  * The application renderer owns only trusted toolbar controls and a layout
  * placeholder. Third-party content runs in a main-process WebContentsView so
  * it never receives the Orkas application preload, Node, or renderer IPC bridge.
- * An isolated activity preload reports only trusted composition state and wheel activity. A
+ * An isolated frame preload handles trusted activity and restore-time playback. A
  * machine-local Chromium profile per Orkas user preserves provider login
  * state without sharing the system browser's profile or cloud-syncing it.
  */
 
 import { displayBrowserUrl } from './web_assist_url';
-import { forgetLocalPages, grantLocalPage, localPageFilePath, localPageUrl, localPageUrlInGrant, serveLocalPage } from './web_assist_local_page';
+import {
+  forgetLocalPages, grantArtifactPage, grantLocalPage, localPageAddress, localPageFilePath,
+  localPageUrl, localPageUrlInGrant, serveLocalPage,
+} from './web_assist_local_page';
 import { LOCAL_PAGE_SCHEME } from '../util/local-page-scheme';
 import { createHash } from 'node:crypto';
 import { webAssistVisualStampScript, buildWebAssistPointScript, type WebAssistVisualStamp } from './web_assist_visual';
@@ -22,10 +25,12 @@ import * as path from 'node:path';
 import {
   BrowserWindow,
   clipboard,
+  ipcMain,
   Menu,
   session,
   shell,
   WebContentsView,
+  webContents as allWebContents,
   type Rectangle,
   type DownloadItem,
   type Session,
@@ -97,7 +102,7 @@ import {
 import { webAssistEvaluate, webAssistFrames, webAssistRootPointer, webAssistPointPointer, setWebAssistInputFiles,
   attachWebAssistFileChoosers, refreshWebAssistFileChoosers, webAssistFileChooser, clearWebAssistFileChooser,
   configureWebAssistFilePickers, takeWebAssistFilePickerNotice, cancelWebAssistFileChooser,
-  webAssistFrameOwnerIdentities, type WebAssistFrame } from './web_assist_protocol';
+  webAssistFrameOwnerIdentities, releaseWebAssistDebugger, type WebAssistFrame } from './web_assist_protocol';
 
 export { fitWebAssistObservation } from './web_assist_page';
 import { configureWebAssistPermissions, resetWebAssistSitePermissions, webAssistSitePermissionChoices, resetWebAssistOriginPermissions, webAssistPermissionRequest, respondWebAssistPermission, respondModelWebAssistPermission, webAssistNativeSelection, cancelWebAssistNativeSelection, type WebAssistPermissionRequest } from './web_assist_permissions';
@@ -114,12 +119,16 @@ const { MAX_PAGE_ACTION_TEXT_LENGTH } = require('../../../bin/browser-tool-contr
 };
 const MAX_LABEL_LENGTH = 120;
 const MAX_SEARCH_INPUT_LENGTH = 2048;
-/** Raised from 10 on 2026-09-18 for research sessions. The idle scan reclaims
- *  safely restorable pages after ten minutes out of view, including when the
- *  native window is hidden. */
+/** Raised from 10 on 2026-09-18 for research sessions. Idle reclamation ends
+ *  the renderer of safely reloadable pages after ten minutes out of view,
+ *  including when the native window is hidden. */
 export const MAX_TABS_PER_CONVERSATION = 30;
 const IDLE_PAGE_TIMEOUT_MS = 10 * 60_000;
-const IDLE_PAGE_SCAN_MS = 30_000;
+/** A due page kept loaded is checked again after this long, so a page that
+ *  stays unsafe costs one probe per interval rather than one per sweep. */
+const IDLE_PAGE_RECHECK_MS = 5 * 60_000;
+/** More frames than this are not probed one by one; the page stays loaded. */
+const IDLE_PAGE_MAX_FRAMES = 32;
 const MIN_VIEW_EDGE = 80;
 const WEB_ASSIST_SEARCH_URL = 'https://www.bing.com/search';
 
@@ -277,6 +286,11 @@ interface WebAssistTabRecord {
   relatedTabs: Set<string>;
   wakeAfterUnload?: boolean;
   idleCheckInFlight?: boolean;
+  /** Earliest time a page found unsafe to reload is probed again. */
+  idleRecheckAt?: number;
+  /** Set while the page has no renderer. With a live WebContents the renderer
+   *  was ended for idleness (or is ending) and the page reloads in place; with
+   *  no WebContents the page is recreated from this history. */
   suspended?: { url: string; title: string; entries: Array<{ url: string; title: string }>; index: number };
   label: string;
   loading: boolean;
@@ -286,6 +300,8 @@ interface WebAssistTabRecord {
    *  it commits on screen. See `requestPageFocus`. */
   focusRequest?: 'navigating' | 'committed';
   errorCode?: WebAssistSnapshot['error_code'];
+  /** Chromium's name for the last failed load; meaningful with `page_load_failed`. */
+  loadError?: string;
   controlContext?: WebAssistControlContext;
   assistantAction?: WebAssistSnapshot['assistant_action'];
   observation?: WebAssistObservationState;
@@ -302,7 +318,11 @@ interface WebAssistRecord {
   overlayBlocked: boolean;
   overlayRevision: number;
   overlayEpoch: number;
-  idleTimer?: ReturnType<typeof setInterval>;
+  /** One inactivity check per owner, armed for the earliest live page that can
+   *  next become reclaimable; absent when no page has a renderer. */
+  idleTimer?: ReturnType<typeof setTimeout>;
+  idleDueAt?: number;
+  idleReport?: { summary: string; at: number };
 }
 
 interface WebAssistConversationBinding {
@@ -486,8 +506,8 @@ export function forgetWebAssistDownloads(userId: string, conversationId: string)
 
 export function displayUrl(raw: unknown): string {
   if (raw === 'about:blank') return 'about:blank';
-  // A local page reads as its file, which is also what the Agent edits.
-  const local = localPageFilePath(raw);
+  // Identify a local page by its file or artifact, never by the session grant.
+  const local = localPageAddress(raw);
   if (local) return local;
   const safe = safeWebAssistUrl(raw);
   if (!safe) return '';
@@ -588,11 +608,43 @@ export function isWebAssistPermissionAllowed(permission: unknown): boolean {
   return permission === 'clipboard-sanitized-write';
 }
 
+// One guard per native task tab, including its cross-site frames. Mute before
+// Chromium starts the new document, even if the frame preload cannot run.
+const restoredAudio = new WeakMap<WebContents, boolean>();
+let playbackConfigured = false;
+function guardRestoredPage(contents: WebContents): void {
+  if (!restoredAudio.has(contents)) restoredAudio.set(contents, contents.isAudioMuted());
+  contents.setAudioMuted(true);
+}
+
+function releaseRestoredPage(contents: WebContents): void {
+  const previous = restoredAudio.get(contents);
+  if (previous === undefined) return;
+  restoredAudio.delete(contents);
+  if (!contents.isDestroyed() && !retiredViews.has(contents.id)) contents.setAudioMuted(previous);
+}
+
+function configureRestorePlayback(): void {
+  if (playbackConfigured) return;
+  playbackConfigured = true;
+  // The session also hosts non-tab frames. Always answer before page scripts
+  // run, with only the requesting contents' flag and no page or account data.
+  ipcMain.on('web-assist:restore-playback', event => {
+    event.returnValue = restoredAudio.has(event.sender);
+  });
+  ipcMain.on('web-assist:media-gesture', event => {
+    if (!event.sender.isDestroyed() && event.senderFrame?.top === event.sender.mainFrame) {
+      releaseRestoredPage(event.sender);
+    }
+  });
+}
+
 function configureSession(userId: string, ses: Session): ReturnType<typeof prepareBrowserProxy> {
   const existing = configuredSessions.get(ses);
   if (existing) return existing;
   const proxy = prepareBrowserProxy(ses);
   configureWebAssistViewport();
+  configureRestorePlayback();
   configureWebAssistPageErrorRequests(ses);
   // Local pages this account opened; other sessions and accounts never resolve them.
   ses.protocol.handle(LOCAL_PAGE_SCHEME, request => serveLocalPage(userId, request));
@@ -870,7 +922,7 @@ function rendererSnapshot(record: WebAssistRecord): WebAssistSnapshot {
       const dialog = webAssistDialogs(contents)?.pending();
       return {
         ...tab,
-        address_url: rawUrl === 'about:blank' ? rawUrl : safeWebAssistUrl(rawUrl) || localPageFilePath(rawUrl) || '',
+        address_url: rawUrl === 'about:blank' ? rawUrl : safeWebAssistUrl(rawUrl) || localPageAddress(rawUrl) || '',
         ...(permission ? { permission_request: permission } : {}),
         ...(dialog ? { page_dialog: { id: dialog.id, type: dialog.info.dialogType,
           message: dialog.info.messageText.slice(0, 6000),
@@ -993,7 +1045,8 @@ function closeRecord(record: WebAssistRecord, notifyRenderer = false, modelClose
   // Active input, pending native decisions and security-sensitive shutdown
   // retain immediate physical cancellation.
   const deferred = new Set(immediate ? [] : [...record.tabs.values()].filter(tab => canDeferNativeClose(record, tab)));
-  clearInterval(record.idleTimer);
+  clearTimeout(record.idleTimer);
+  record.idleTimer = undefined;
   records.delete(record.owner.id);
   record.owner.removeListener('closed', record.ownerClosed);
   if (!record.owner.isDestroyed()) record.owner.webContents.removeListener('did-start-navigation', record.ownerNavigation);
@@ -1085,8 +1138,8 @@ function setTabVisible(tab: WebAssistTabRecord, visible: boolean): void {
 /** Electron gives a page keyboard focus whenever its main frame commits
  *  (`focusOnNavigation`, default on). Task tabs are child views of the app
  *  window and usually off screen, so they turn that off: an Agent browsing in
- *  the background must never take the user's typing out of the composer.
- *  A navigation the user asks for still hands focus to the page
+ *  the background must never take the user's typing out of the composer
+ *  (2026-12-15). A navigation the user asks for still hands focus to the page
  *  in front of them, as a browser does after the address bar. */
 const TASK_TAB_FOCUS_PREFERENCES = { focusOnNavigation: false } as const;
 
@@ -1185,97 +1238,213 @@ function applyDesktopViewport(tab: WebAssistTabRecord): Promise<void> {
 }
 
 // Inspect only structural reload hazards. No field contents leave the page.
-// Opaque frames and rich editors are conservatively retained.
+// The host runs this in every frame, so each call checks one document; a frame
+// it cannot evaluate keeps the page. Rich editors are conservatively retained.
+// Tab-scoped storage is not a hazard: idle reclamation keeps the WebContents,
+// whose sessionStorage survives the renderer and the reload.
 export const webAssistIdleSafetyScript = `(() => {
-  const safeDocument = (doc) => {
-    // A recreated WebContents cannot restore tab-scoped storage without copying secrets.
-    if (doc.defaultView.sessionStorage.length) return false;
-    if (doc.querySelector('[contenteditable]:not([contenteditable="false"])')) return false;
-    for (const el of doc.querySelectorAll('input,textarea,select')) {
-      if (el.type === 'password' || el.autocomplete === 'one-time-code') return false;
-      if (el.tagName === 'SELECT') {
-        if ([...el.options].some(o => o.selected !== o.defaultSelected)) return false;
-      } else if (el.type === 'checkbox' || el.type === 'radio') {
-        if (el.checked !== el.defaultChecked) return false;
-      } else if (el.type === 'file' ? el.files.length > 0 : el.value !== el.defaultValue) return false;
-    }
-    for (const media of doc.querySelectorAll('audio,video')) if (!media.paused && !media.ended) return false;
-    for (const frame of doc.querySelectorAll('iframe,frame')) {
-      if (!frame.contentDocument || !safeDocument(frame.contentDocument)) return false;
+  try {
+    // Document selectors stop at component boundaries. Check each open
+    // shadow tree in this frame without returning form values to the host.
+    const roots = [document];
+    for (const root of roots) {
+      if (root.querySelector('[contenteditable]:not([contenteditable="false"])')) return false;
+      for (const el of root.querySelectorAll('input,textarea,select')) {
+        if (el.type === 'password' || el.autocomplete === 'one-time-code') return false;
+        if (el.tagName === 'SELECT') {
+          // A single-row dropdown implicitly selects the first enabled
+          // option even when no option has a selected attribute. Compare
+          // indices, not values: distinct options can have identical values.
+          const options = [...el.options];
+          if (el.multiple === false && el.size <= 1 && !options.some(o => o.defaultSelected)) {
+            const first = options.findIndex(o => !o.disabled && !o.closest('optgroup[disabled]'));
+            if (el.selectedIndex !== first) return false;
+          } else if (options.some(o => o.selected !== o.defaultSelected)) return false;
+        } else if (el.type === 'range' || el.type === 'color') {
+          // Chromium derives defaults (including rounding to a valid
+          // step). Use a detached input, never reset the live form.
+          const baseline = document.createElement('input');
+          for (const key of ['min', 'max', 'step', 'value', 'alpha', 'colorspace']) {
+            if (el.hasAttribute(key)) baseline.setAttribute(key, el.getAttribute(key));
+          }
+          // Apply type last so the initial midpoint uses the final bounds.
+          baseline.type = el.type;
+          if (el.value !== baseline.value) return false;
+        } else if (el.type === 'checkbox' || el.type === 'radio') {
+          if (el.checked !== el.defaultChecked) return false;
+        } else if (el.type === 'file' ? el.files.length > 0 : el.value !== el.defaultValue) return false;
+      }
+      for (const media of root.querySelectorAll('audio,video')) if (!media.paused && !media.ended) return false;
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
     }
     return true;
-  };
-  try { return safeDocument(document); } catch { return false; }
+  } catch { return false; }
 })()`;
 
-function canUnloadTab(record: WebAssistRecord, tab: WebAssistTabRecord, now: number): boolean {
+/** Only due, live tabs contribute to the retention summary. */
+function idleBlocker(record: WebAssistRecord, tab: WebAssistTabRecord, now: number) {
   const hiddenSince = tab.visible ? getWindowHiddenSince(record.owner) : tab.lastUsedAt;
   const contents = tab.view?.webContents;
-  return records.get(record.owner.id) === record && record.tabs.get(tab.id) === tab
-    && !!contents && !contents.isDestroyed() && !tab.suspended
-    && hiddenSince !== undefined && now - Math.max(hiddenSince, tab.lastUsedAt) >= IDLE_PAGE_TIMEOUT_MS
-    && !tab.userControlled && !tab.inputBusy
-    && !tab.loading && !contents.isLoading() && !tab.activeOperations
-    && !tab.assistantAction && !tab.edited && tab.replayable
-    && tab.lifetime.retention !== 'handoff' && tab.controlContext?.scope !== 'connector_setup'
-    && !tab.authorizationPopups.size
-    && ![...tab.relatedTabs].some(id => record.tabs.has(id))
-    && !contents.isCurrentlyAudible()
-    && !webAssistDialogs(contents)?.pending() && !webAssistPermissionRequest(contents)
-    && !webAssistNativeSelection(contents) && !webAssistPasskeyRequest(contents) && !webAssistFileChooser(contents);
+  if (records.get(record.owner.id) !== record || record.tabs.get(tab.id) !== tab
+      || !contents || tab.suspended || hiddenSince === undefined
+      || now - Math.max(hiddenSince, tab.lastUsedAt) < IDLE_PAGE_TIMEOUT_MS
+      || contents.isDestroyed() || contents.isCrashed()) return 'skip';
+  if (tab.userControlled || tab.inputBusy || tab.batchBusy || tab.activeOperations || tab.assistantAction) return 'busy';
+  if (tab.loading || contents.isLoading()) return 'loading';
+  if (tab.edited) return 'edited';
+  if (!tab.replayable) return 'nonReplayable';
+  if (tab.lifetime.retention === 'handoff') return 'handoff';
+  if (tab.controlContext?.scope === 'connector_setup') return 'connector';
+  if (tab.authorizationPopups.size || [...tab.relatedTabs].some(id => record.tabs.has(id))) return 'linked';
+  if (contents.isCurrentlyAudible()) return 'audible';
+  if (webAssistDialogs(contents)?.pending() || webAssistPermissionRequest(contents)
+      || webAssistNativeSelection(contents) || webAssistPasskeyRequest(contents) || webAssistFileChooser(contents)) return 'decision';
+  return undefined;
 }
 
-/** Host maintenance only. Listing tabs never calls this or wakes a page. */
-export async function reclaimIdleWebAssistPages(now = Date.now(), ownerId?: number): Promise<void> {
-  for (const record of records.values()) for (const tab of record.tabs.values()) {
-    if ((ownerId !== undefined && record.owner.id !== ownerId) || tab.idleCheckInFlight || !canUnloadTab(record, tab, now)) continue;
-    const view = tab.view;
-    const touchedAt = tab.lastUsedAt;
-    const url = webAssistPageUrl(view.webContents.getURL());
-    if (!url) continue; // Empty/document-written contexts cannot be replayed.
-    tab.idleCheckInFlight = true;
-    let timer: ReturnType<typeof setTimeout>;
+/** Every frame, including cross-origin ones its parent cannot read, must pass
+ *  the per-document check. Any frame that cannot be evaluated keeps the page. */
+async function idleDocumentBlocker(contents: WebContents) {
+  const frames = await webAssistFrames(contents);
+  if (!frames.length || frames.length > IDLE_PAGE_MAX_FRAMES) return 'frames';
+  const results = await Promise.all(frames.map(frame => interruptOnWebAssistDialog(contents,
+    () => webAssistEvaluate(contents, webAssistIdleSafetyScript, frame.id, true, false, frames))));
+  return results.every(result => result === true) ? undefined : 'document';
+}
+
+/** Chromium can host another page, or another page's frame, in the same
+ *  renderer. Ending it would crash that page too, so such a page stays loaded. */
+function ownsRendererProcess(contents: WebContents): boolean {
+  const pid = contents.getOSProcessId();
+  if (!pid) return false;
+  for (const other of allWebContents.getAllWebContents()) {
+    if (other === contents || other.isDestroyed()) continue;
+    if (other.getOSProcessId() === pid) return false;
     try {
-      const safe = await Promise.race([
-        executeWebAssistScript(view.webContents, webAssistIdleSafetyScript),
-        new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
-      ]);
-      if (safe !== true || tab.view !== view || tab.lastUsedAt !== touchedAt
-          || view.webContents.getURL() !== url || !canUnloadTab(record, tab, now)) continue;
-      const history = view.webContents.navigationHistory;
-      const entries = history.getAllEntries().map(entry => ({ url: entry.url, title: safeLabel(entry.title) }));
-      if (entries.length > 100 || entries.some(entry => !webAssistPageUrl(entry.url))) continue;
-      const saved = { url, title: safeLabel(view.webContents.getTitle()), entries, index: history.getActiveIndex() };
-      // Respect the page's beforeunload veto. Do not force-close unsaved work.
-      const veto = () => {
-        if (tab.view !== view) return;
-        tab.edited = true;
-        tab.suspended = undefined;
-        tab.wakeAfterUnload = false;
-        emit(record);
-      };
-      view.webContents.once('will-prevent-unload', veto);
-      tab.suspended = saved;
-      invalidateObservation(tab);
-      view.webContents.close({ waitForBeforeUnload: true });
-    } catch {
-      // A busy, inaccessible or changed document is not evidence of safe reload.
-      if (tab.view === view) tab.suspended = undefined;
-    } finally {
-      clearTimeout(timer!);
-      tab.idleCheckInFlight = false;
+      if (other.mainFrame?.framesInSubtree.some(frame => frame.osProcessId === pid)) return false;
+    } catch { /* A page without a live renderer hosts no frames. */ }
+  }
+  return true;
+}
+
+/** A native failure on one tab must not starve every tab behind it. */
+async function reclaimIdleTab(record: WebAssistRecord, tab: WebAssistTabRecord, now: number) {
+  const view = tab.view;
+  const touchedAt = tab.lastUsedAt;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  tab.idleCheckInFlight = true;
+  try {
+    const blocked = idleBlocker(record, tab, now);
+    if (blocked || !view) return blocked;
+    const contents = view.webContents;
+    const url = webAssistPageUrl(contents.getURL());
+    if (!url) return 'address';
+    const hazard = await Promise.race([
+      idleDocumentBlocker(contents),
+      new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), 1000); }),
+    ]);
+    // A page used during the probe restarts its own inactivity instead.
+    if (tab.view !== view || tab.lastUsedAt !== touchedAt || contents.getURL() !== url) return;
+    const changed = idleBlocker(record, tab, now);
+    if (changed) return changed;
+    // Only a safe page needs its (potentially large) navigation state.
+    if (hazard) return hazard;
+    const history = contents.navigationHistory;
+    const entries = history.getAllEntries();
+    if (entries.length > 100 || entries.some(entry => !webAssistPageUrl(entry.url))) return 'history';
+    if (!ownsRendererProcess(contents)) return 'shared';
+    tab.suspended = { url, title: safeLabel(contents.getTitle()), index: history.getActiveIndex(),
+      entries: entries.map(entry => ({ url: entry.url, title: safeLabel(entry.title) })) };
+    tab.idleRecheckAt = undefined;
+    invalidateObservation(tab);
+    releaseWebAssistDebugger(contents);
+    contents.forcefullyCrashRenderer();
+  } catch {
+    if (tab.view !== view) return;
+    tab.suspended = undefined;
+    return 'unavailable';
+  } finally {
+    clearTimeout(timer);
+    tab.idleCheckInFlight = false;
+  }
+  log.info('idle page renderer released');
+  emit(record);
+}
+
+/** Host maintenance only. Listing tabs never calls this or wakes a page.
+ *  Ends only the renderer of a hidden, idle page that can reload without
+ *  losing work. The WebContents keeps its history and sessionStorage. */
+export async function reclaimIdleWebAssistPages(now = Date.now(), ownerId?: number): Promise<void> {
+  for (const record of records.values()) {
+    if (ownerId !== undefined && record.owner.id !== ownerId) continue;
+    const retained: Record<string, number> = {};
+    for (const tab of record.tabs.values()) {
+      if (tab.idleCheckInFlight || (tab.idleRecheckAt !== undefined && now < tab.idleRecheckAt)) continue;
+      const reason = await reclaimIdleTab(record, tab, now);
+      if (!reason || reason === 'skip') continue;
+      tab.idleRecheckAt = now + IDLE_PAGE_RECHECK_MS;
+      retained[reason] = (retained[reason] || 0) + 1;
     }
+    // Counts from this pass only. No addresses, identifiers or page data.
+    if (!Object.keys(retained).length || records.get(record.owner.id) !== record) continue;
+    const summary = JSON.stringify(retained);
+    if (record.idleReport && (record.idleReport.summary === summary
+        || now - record.idleReport.at < IDLE_PAGE_RECHECK_MS)) continue;
+    record.idleReport = { summary, at: now };
+    log.info('idle pages retained', retained);
   }
 }
 
-/** Recreate only the requested tab, retaining its logical ID and account profile. */
+/** Arm the owner's single inactivity check for the earliest page with a
+ *  renderer that can next become reclaimable. Inactivity only moves forward,
+ *  so a check that finds nothing due re-arms; with no live page, no timer. */
+function scheduleIdleReclaim(record: WebAssistRecord, now = Date.now()): void {
+  if (records.get(record.owner.id) !== record) return;
+  let next = Infinity;
+  for (const tab of record.tabs.values()) {
+    const contents = tab.view?.webContents;
+    if (!contents || contents.isDestroyed() || tab.suspended) continue;
+    const hiddenSince = tab.visible ? getWindowHiddenSince(record.owner) : tab.lastUsedAt;
+    let due = hiddenSince === undefined ? now + IDLE_PAGE_TIMEOUT_MS
+      : Math.max(Math.max(hiddenSince, tab.lastUsedAt) + IDLE_PAGE_TIMEOUT_MS, tab.idleRecheckAt ?? 0);
+    // Due but kept for its current state (loading, in use, handed off...).
+    if (due <= now) due = now + IDLE_PAGE_RECHECK_MS;
+    next = Math.min(next, due);
+  }
+  if (record.idleTimer && record.idleDueAt !== undefined && record.idleDueAt <= next) return;
+  clearTimeout(record.idleTimer);
+  record.idleTimer = undefined;
+  record.idleDueAt = undefined;
+  if (next === Infinity) return;
+  record.idleDueAt = next;
+  record.idleTimer = setTimeout(() => {
+    record.idleTimer = undefined;
+    record.idleDueAt = undefined;
+    void reclaimIdleWebAssistPages(Date.now(), record.owner.id)
+      .catch(error => log.warn('idle page check failed', { error: logErrorRef(error) }))
+      .finally(() => scheduleIdleReclaim(record));
+  }, Math.max(0, next - now));
+  record.idleTimer.unref?.();
+}
+
+/** Bring a tab's page back, retaining its logical ID and account profile. A
+ *  page whose renderer was ended reloads in its own WebContents; a page with
+ *  no WebContents is recreated from its saved history. */
 function ensureTabLoaded(record: WebAssistRecord, tab: WebAssistTabRecord, load = true, historyIndex?: number): boolean {
   tab.lastUsedAt = Date.now();
-  if (tab.suspended && tab.view && !tab.view.webContents.isDestroyed()) {
-    tab.wakeAfterUnload = true;
-    return false;
+  const contents = tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
+  // A new address or explicit history action replaces the guarded page,
+  // including when it was reclaimed a second time before any interaction.
+  if (contents && (!load || historyIndex !== undefined)) releaseRestoredPage(contents);
+  if (tab.suspended && contents) {
+    // The renderer is still exiting; its exit event continues this wake.
+    if (!contents.isCrashed()) {
+      if (load) tab.wakeAfterUnload = true;
+      return false;
+    }
+    return reviveTab(record, tab, contents, load, historyIndex);
   }
-  if (tab.view && !tab.view.webContents.isDestroyed()) return true;
+  if (contents) return true;
   const saved = tab.suspended;
   if (!saved) return false;
   try {
@@ -1285,8 +1454,10 @@ function ensureTabLoaded(record: WebAssistRecord, tab: WebAssistTabRecord, load 
     tab.loading = true;
     tab.errorCode = undefined;
     invalidateObservation(tab);
+    scheduleIdleReclaim(record);
     const view = tab.view;
     if (!load) return true;
+    if (historyIndex === undefined) guardRestoredPage(view.webContents);
     tab.pendingAddressUrl = saved.entries.length ? saved.entries[historyIndex ?? saved.index].url : saved.url;
     const loaded = saved.entries.length
       ? view.webContents.navigationHistory.restore({ entries: saved.entries, index: historyIndex ?? saved.index })
@@ -1299,6 +1470,28 @@ function ensureTabLoaded(record: WebAssistRecord, tab: WebAssistTabRecord, load 
     emit(record);
     return false;
   }
+}
+
+/** Reload a page whose renderer was ended, in the same WebContents. Chromium
+ *  keeps its history and sessionStorage, so nothing is restored by hand. */
+function reviveTab(
+  record: WebAssistRecord, tab: WebAssistTabRecord, contents: WebContents, load: boolean, historyIndex?: number,
+): boolean {
+  const saved = tab.suspended!;
+  tab.suspended = undefined;
+  tab.wakeAfterUnload = false;
+  tab.loading = true;
+  tab.errorCode = undefined;
+  invalidateObservation(tab);
+  scheduleIdleReclaim(record);
+  if (!load) return true;
+  if (historyIndex === undefined) guardRestoredPage(contents);
+  const history = contents.navigationHistory;
+  const index = historyIndex ?? history.getActiveIndex();
+  tab.pendingAddressUrl = saved.entries[index]?.url || saved.url;
+  if (index !== history.getActiveIndex()) history.goToIndex(index);
+  else contents.reload();
+  return true;
 }
 
 function navigateTabHistory(record: WebAssistRecord, tab: WebAssistTabRecord, action: unknown, modelInitiated = false):
@@ -1325,6 +1518,7 @@ function navigateTabHistory(record: WebAssistRecord, tab: WebAssistTabRecord, ac
       || action === 'forward' && !contents.navigationHistory.canGoForward()) return unavailable;
     tab.modelControlRunId = modelInitiated ? browserTaskRunId(record.ownerUserId, tab.conversationId) : undefined;
     requestPageFocus(tab, !modelInitiated);
+    releaseRestoredPage(contents);
     if (action === 'back') contents.navigationHistory.goBack();
     else if (action === 'forward') contents.navigationHistory.goForward();
     else contents.reload();
@@ -1768,8 +1962,6 @@ function createRecord(owner: BrowserWindow, userId: string): WebAssistRecord {
     }
   };
   owner.webContents.on('did-start-navigation', record.ownerNavigation);
-  record.idleTimer = setInterval(() => { void reclaimIdleWebAssistPages(Date.now(), record.owner.id); }, IDLE_PAGE_SCAN_MS);
-  record.idleTimer.unref();
   return record;
 }
 
@@ -1822,6 +2014,7 @@ function createTab(
   };
   mountTab(record, tab, options);
   record.tabs.set(tab.id, tab);
+  scheduleIdleReclaim(record);
   tab.lifetime = registerBrowserTab(record.ownerUserId, conversationId, tab.id, createdBy, () => {
     removeTab(record, tab, true, true);
   });
@@ -1859,10 +2052,8 @@ function mountTab(
       //
       // Measured cost of turning that off: a parked page stays at 0% CPU, and
       // a page running a continuous rAF animation — the worst case — reaches
-      // 0.9%. Idle reclamation still closes any tab left unattended for ten
-      // minutes, so nothing accumulates. Scoped to task tabs; authorization
-      // popups below keep the default, since a popup the user is completing is
-      // on screen anyway.
+      // 0.9%. Only safely reloadable pages release their idle renderer.
+      // Authorization popups keep the default because they are on screen.
       backgroundThrottling: false,
     }),
   });
@@ -2096,9 +2287,10 @@ function mountTab(
     emit(record);
   });
   contents.on('page-title-updated', () => { if (tab.view === view) emit(record); });
-  contents.on('did-fail-load', (_event, errorCode, _description, _url, isMainFrame) => {
+  contents.on('did-fail-load', (_event, errorCode, description, _url, isMainFrame) => {
     if (tab.view === view && isMainFrame && errorCode !== -3) {
       tab.focusRequest = undefined;
+      tab.loadError = description;
       handleLoadFailure(record, tab, errorCode);
     }
   });
@@ -2112,6 +2304,13 @@ function mountTab(
     if (tab.view !== view) return;
     tab.loading = false;
     tab.pendingAddressUrl = undefined;
+    // Idle reclamation ended this renderer on purpose: no failure, and an
+    // access that arrived while it was exiting reloads the page now.
+    if (tab.suspended) {
+      if (tab.wakeAfterUnload) ensureTabLoaded(record, tab);
+      emit(record);
+      return;
+    }
     tab.errorCode = 'page_load_failed';
     tab.focusRequest = undefined;
     if (details?.reason !== 'clean-exit') {
@@ -2426,16 +2625,19 @@ export async function openWebAssistChatLink(
 export async function openWebAssistLocalPage(
   userId: string,
   sender: WebContents,
-  input: { path?: unknown; conversationId?: unknown },
+  input: { path?: unknown; artifactId?: unknown; conversationId?: unknown },
 ): Promise<{ ok: true; state: WebAssistSnapshot; tab_id: string } | { ok: false; code: string; error: string }> {
   if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
   const conversationId = String(input?.conversationId || '');
   if (!safeId(conversationId)) return { ok: false, code: 'invalid_conversation', error: 'Open Web Assist from a valid task.' };
-  const granted = grantLocalPage(userId, input?.path);
+  const granted = input?.artifactId !== undefined
+    ? grantArtifactPage(userId, conversationId, input.artifactId)
+    : grantLocalPage(userId, input?.path);
   if (granted.ok === false) return { ok: false, code: granted.code, error: granted.error };
   const record = recordForSender(sender);
-  const existing = record && [...record.tabs.values()].find(tab => tab.conversationId === conversationId
-    && localPageFilePath(tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : tab.suspended?.url) === granted.path);
+  const address = localPageAddress(granted.url);
+  const existing = record && address && [...record.tabs.values()].find(tab => tab.conversationId === conversationId
+    && localPageAddress(tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() : tab.suspended?.url) === address);
   if (existing) {
     const shown = activateWebAssistTab(sender, existing.id);
     if (shown.ok) {
@@ -2460,6 +2662,13 @@ export function activateWebAssistTab(
   const tab = record?.tabs.get(String(tabId || ''));
   if (!record || !tab) {
     return { ok: false, code: 'unknown_tab', error: 'This browser tab is unavailable.' };
+  }
+  if (tab.suspended && (!taskIsForeground(sender, tab.conversationId)
+      || getWindowHiddenSince(record.owner) !== undefined || record.owner.isMinimized()
+      // The exit event republishes the snapshot; only a still-visible drawer
+      // will ask again. Do not queue an unconditional background reload.
+      || (tab.view && !tab.view.webContents.isDestroyed() && !tab.view.webContents.isCrashed()))) {
+    return { ok: true, state: rendererSnapshot(record) };
   }
   record.activeTabId = tab.id;
   for (const candidate of record.tabs.values()) {
@@ -3857,6 +4066,7 @@ export async function actBatchOnModelWebAssist(
   let changed = false;
   let stop: Record<string, unknown> | undefined;
   let decision: Record<string, unknown> | undefined;
+  const fieldValidations: Array<{ step: number; valid: boolean; reasons?: string[] }> = [];
   // What the page did after the last step, before the next one may run.
   const settled = async (): Promise<boolean> => {
     if (changed) await new Promise(resolve => setTimeout(resolve, ACT_OBSERVE_START_MS));
@@ -3892,6 +4102,11 @@ export async function actBatchOnModelWebAssist(
         return;
       }
       done += 1;
+      // Batch receipts keep per-step status. read_value can retrieve the field's full detail.
+      const field = result.field_validation as { valid?: boolean; reasons?: string[] } | undefined;
+      if (typeof field?.valid === 'boolean') {
+        fieldValidations.push({ step: done, valid: field.valid, ...(field.reasons ? { reasons: field.reasons } : {}) });
+      }
       if (tab.observation !== read) {
         changed = true;
         // Retired by this step alone: keep it for the next one, so anything
@@ -3910,7 +4125,8 @@ export async function actBatchOnModelWebAssist(
       // Once a step changed the page, the read the steps used is not current.
       if (changed && tab.observation === read) invalidateObservation(tab);
     }
-    const progress = { steps_done: done, steps_total: total };
+    const progress = { steps_done: done, steps_total: total,
+      ...(fieldValidations.length ? { field_validations: fieldValidations } : {}) };
     if (decision) {
       return done < total
         ? { ...decision, ...progress, ok: false, code: 'batch_stopped',
@@ -4137,24 +4353,6 @@ export function closeModelWebAssistTab(
 
 const downloadClaims = new Map<number, { url: string; savePath: string; accept: (item: DownloadItem) => void }>();
 
-const PAGE_VIDEO_IDLE_MS = 30_000;
-
-/** The largest video in view whose length is known. A fixed read-only script in
- *  the controller's isolated world; `src` only when the player names a file. */
-const PLAYING_VIDEO_SCRIPT = `(() => {
-  const width = innerWidth, height = innerHeight;
-  let best = null;
-  for (const video of document.querySelectorAll('video')) {
-    const duration = video.duration;
-    if (!Number.isFinite(duration) || duration <= 0) continue;
-    const box = video.getBoundingClientRect();
-    const area = Math.max(0, Math.min(box.right, width) - Math.max(box.left, 0)) * Math.max(0, Math.min(box.bottom, height) - Math.max(box.top, 0));
-    if (area < 1 || (best && area <= best.area)) continue;
-    best = { area, durationSec: duration, src: /^https?:/i.test(video.currentSrc) ? video.currentSrc : '' };
-  }
-  return best && { durationSec: best.durationSec, src: best.src };
-})()`;
-
 /** The task browser side of saving a page's video for VideoStudio
  *  (web_assist_page_video): a visible task tab with the user's own sign-ins. */
 export function createModelPageVideoBrowser(
@@ -4198,44 +4396,20 @@ export function createModelPageVideoBrowser(
       const contents = contentsFor(tabId);
       if (!contents || limits.signal.aborted) return Promise.resolve({ state: limits.signal.aborted ? 'cancelled' : 'refused' });
       const id = contents.id;
-      return new Promise<PageVideoDownload>((resolve) => {
-        let item: DownloadItem | null = null;
-        let settled = false;
-        let received = 0;
-        const finish = (state: PageVideoDownload['state']) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(idleTimer);
-          limits.signal.removeEventListener('abort', onAbort);
-          if (downloadClaims.get(id)?.savePath === savePath) downloadClaims.delete(id);
-          if (state !== 'completed' && item?.getState() === 'progressing') item.cancel();
-          resolve({ state });
-        };
-        const onAbort = () => finish('cancelled');
-        // A download that never starts, or stops receiving for this long, counts as
-        // refused rather than holding the call until its overall budget.
-        let idleTimer = setTimeout(() => finish('refused'), PAGE_VIDEO_IDLE_MS);
-        const progressed = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => finish('refused'), PAGE_VIDEO_IDLE_MS); };
-        limits.signal.addEventListener('abort', onAbort, { once: true });
-        downloadClaims.set(id, { url, savePath, accept: (started) => {
-          item = started;
-          if (settled) { started.cancel(); return; }
-          progressed();
-          started.on('updated', () => {
-            const bytes = started.getReceivedBytes();
-            if (bytes > limits.maxBytes) { finish('too_large'); return; }
-            if (bytes > received) { received = bytes; progressed(); }
-          });
-          started.once('done', (_event, state) => finish(state === 'completed' ? 'completed' : 'refused'));
-        } });
-        try {
-          contents.downloadURL(url, { headers: { Referer: contents.getURL() } });
-        } catch {
-          finish('refused');
-        }
-      });
+      return followPageVideoDownload(limits, (accept) => {
+        downloadClaims.set(id, { url, savePath, accept });
+        contents.downloadURL(url, { headers: { Referer: contents.getURL() } });
+      }, () => { if (downloadClaims.get(id)?.savePath === savePath) downloadClaims.delete(id); });
     },
-    keepOpen(tabId) { retainModelWebAssistTab(userId, conversationId, tabId, 'handoff'); },
+    async shown(tabId) {
+      const resolved = taskTab(userId, conversationId, tabId);
+      const contents = contentsFor(tabId);
+      if (!resolved.ok || !contents) return null;
+      const loadError = resolved.tab.errorCode === 'page_load_failed' ? resolved.tab.loadError : undefined;
+      const read = loadError ? null : await webAssistEvaluate(contents, PAGE_SHOWN_SCRIPT).catch(() => null);
+      return pageShown({ ...read, url: contents.getURL(), httpStatus: capture.documentStatus(contents.id), loadError });
+    },
+    keepOpen(tabId) { retainModelWebAssistTab(userId, conversationId, tabId, 'handoff'); return true; },
     close(tabId) { closeModelWebAssistTab(userId, conversationId, tabId); },
     release() { capture.release(); },
   };
@@ -4443,9 +4617,9 @@ export function layoutWebAssist(
   if (!bounds) return { ok: false, code: 'invalid_bounds', error: 'Web Assist could not be positioned.' };
   const tab = activeTab(record);
   if (!tab) return { ok: false, code: 'not_open', error: 'Web Assist is not open.' };
-  // A layout queued before native hide must not wake an unloaded page.
-  if (tab.suspended && getWindowHiddenSince(record.owner) !== undefined) return { ok: true, state: rendererSnapshot(record) };
-  if (!ensureTabLoaded(record, tab)) return { ok: true, state: rendererSnapshot(record) };
+  // Geometry can arrive after a drawer or task change. Only activation or a
+  // real page operation may wake a dormant tab.
+  if (tab.suspended || !tab.view || tab.view.webContents.isDestroyed()) return { ok: true, state: rendererSnapshot(record) };
   for (const candidate of record.tabs.values()) {
     if (candidate !== tab) setTabVisible(candidate, false);
   }
@@ -4480,7 +4654,7 @@ export function navigateWebAssist(
 
 // ── Bringing a page into the task's chat (user-initiated, not model exposure) ──
 
-type WebAssistChatTab = { ok: true; record: WebAssistRecord; tab: WebAssistTabRecord; contents: WebContents; conversationId: string };
+type WebAssistChatTab = { ok: true; record: WebAssistRecord; tab: WebAssistTabRecord; contents: WebContents; conversationId: string; displacedNames?: unknown };
 type WebAssistChatFailure = { ok: false; code: string; error: string };
 export type WebAssistChatCapture = {
   ok: true; kind: 'page' | 'element' | 'area'; target?: { type: string; label: string };
@@ -4491,7 +4665,7 @@ const chatAnnotations = new WeakMap<WebAssistTabRecord, { cancelled: boolean }>(
 
 /** The page a user brings into a task's chat: that task's selected tab here. */
 function chatCaptureTab(
-  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown },
+  userId: string, sender: WebContents, input: { tabId?: unknown; displacedNames?: unknown; conversationId?: unknown },
 ): WebAssistChatTab | WebAssistChatFailure {
   if (!safeId(userId)) return { ok: false, code: 'invalid_user', error: 'Web Assist is unavailable for this account.' };
   const conversationId = String(input?.conversationId || '');
@@ -4505,7 +4679,7 @@ function chatCaptureTab(
   if (!contents || contents.isDestroyed() || tab.suspended || !webAssistPageUrl(contents.getURL())) {
     return { ok: false, code: 'page_unavailable', error: 'There is no web page to add.' };
   }
-  return { ok: true, record, tab, contents, conversationId };
+  return { ok: true, record, tab, contents, conversationId, displacedNames: input.displacedNames };
 }
 
 /** The visible page with sensitive fields masked and an optional pick drawn on it. */
@@ -4543,7 +4717,7 @@ async function saveWebAssistChatCapture(
     log.warn('browser chat capture failed', { error: logErrorRef(error) });
     return { ok: false, code: 'capture_failed', error: 'The page could not be captured.' };
   }
-  const saved = await uploadAttachment(userId, conversationId, name, png);
+  const saved = await uploadAttachment(userId, conversationId, name, png, resolved.displacedNames);
   if (saved.ok === false) return { ok: false, code: saved.error_code || 'attachment_failed', error: saved.error };
   return {
     ok: true,
@@ -4559,7 +4733,7 @@ async function saveWebAssistChatCapture(
  * pending attachment of the task. Esc, Cancel, a new document or closing the
  * tab ends it without saving anything. */
 export async function annotateWebAssistPage(
-  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown; number?: unknown },
+  userId: string, sender: WebContents, input: { tabId?: unknown; displacedNames?: unknown; conversationId?: unknown; number?: unknown },
 ): Promise<WebAssistChatCapture | WebAssistChatFailure | { ok: true; cancelled: true }> {
   const resolved = chatCaptureTab(userId, sender, input);
   if (resolved.ok === false) return resolved;
@@ -4663,7 +4837,7 @@ export function cancelWebAssistAnnotation(sender: WebContents): { ok: true; canc
 
 /** Save the masked visible page as a pending attachment of this task. */
 export async function addWebAssistPageToChat(
-  userId: string, sender: WebContents, input: { tabId?: unknown; conversationId?: unknown },
+  userId: string, sender: WebContents, input: { tabId?: unknown; displacedNames?: unknown; conversationId?: unknown },
 ): Promise<WebAssistChatCapture | WebAssistChatFailure> {
   const resolved = chatCaptureTab(userId, sender, input);
   if (resolved.ok === false) return resolved;

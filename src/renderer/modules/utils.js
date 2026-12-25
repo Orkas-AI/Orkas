@@ -2503,6 +2503,16 @@ function formatTime(iso) {
   }
 }
 
+/** Private memory identifies the local writer type and the saved revision time. */
+function memoryEntryMetaText(item, translate) {
+  if (!item) return '';
+  const tr = translate || t;
+  const who = !item.author ? ''
+    : item.author === 'commander' ? tr('chat.recipient_commander') : tr(`memory.author_${item.author}`);
+  const when = item.updatedAt ? formatTime(new Date(item.updatedAt).toISOString()) : '';
+  return [who, when].filter(Boolean).join(' · ');
+}
+
 // ─── Custom dropdown (AiSelect) ───────────────────────────────────────────
 // Native <select> renders OS-default chrome that looks dated next to the
 // rest of the app. AiSelect is a minimal styled replacement:
@@ -3106,6 +3116,7 @@ function _aiSelectPick(api, value) {
 if (typeof module !== 'undefined' && typeof module.exports === 'object') {
   module.exports = {
     formatTime,
+    memoryEntryMetaText,
     _BARE_URL_RE,
     _BARE_EMAIL_RE,
     _linkifyBareUrls,

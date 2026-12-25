@@ -187,8 +187,7 @@ export interface ResolveOpts {
    *  commander handed the user off to, or the one the user picked on the
    *  composer chip. When a USER message carries no `@` mention, it routes
    *  here instead of the commander. Absent / commander ⇒ the default
-   *  (user → commander). It also owns prose before the first mention;
-   *  an opening `@<target>` replaces it.
+   *  (user → commander). An explicit eligible mention takes precedence.
    *
    *  VALIDATED BY THE CALLER: the bus checks the floor against the enabled
    *  agent registry before passing it (roster membership is a lazily written
@@ -336,13 +335,12 @@ export type UserMentionRoute =
 /**
  * Decide how a USER message with resolved mentions is dispatched (D29).
  * Deterministic and structural only — no attempt to read intent:
- *   - `direct`: the message starts with its only mentioned actor (repeats of
- *     that same actor are fine). The whole text goes to that actor; this is
- *     ~97% of real mention traffic and keeps the single-recipient path.
+ *   - `direct`: the whole message goes to its only mentioned actor, wherever
+ *     it appears. Repeated mentions of the same actor still count as one.
  *   - `mention_only`: nothing but mentions (and quote lines), with no
  *     host-validated references or attachments — no work.
- *   - `plan`: anything else — several actors, a mention after prose, or
- *     Commander mixed with Agents. The user is orchestrating, so the bus asks
+ *   - `plan`: several distinct actors, including Commander mixed with Agents.
+ *     The user is orchestrating, so the bus asks
  *     the dispatch planner to split the message into dependent tasks among
  *     `candidates` (resolved actors, first-mention order) and Commander.
  * Mentions in code or blockquote lines never count (literal context, same
@@ -376,16 +374,13 @@ export function classifyUserMentionRoute(
     spans.push({ start, end: start + 1 + token.length, id });
   }
   if (!spans.length) return { kind: 'direct' };
-  const hasProse = (chunk: string) => chunk.split('\n').some((line) => line.trim() && !/^\s*>/.test(line));
   let body = text;
   for (const span of [...spans].reverse()) body = body.slice(0, span.start) + body.slice(span.end);
-  if (!hasProse(body) && !opts.hasMessageContent) return { kind: 'mention_only' };
+  if (!opts.hasMessageContent && !body.split('\n').some((line) => line.trim() && !/^\s*>/.test(line))) {
+    return { kind: 'mention_only' };
+  }
   const candidates = [...new Set(spans.map((span) => span.id))];
-  // Commander is always a planner candidate, so naming only Commander leaves a
-  // single possible owner and nothing to split.
-  if (candidates.length === 1
-    && (candidates[0] === COMMANDER_ID || !hasProse(text.slice(0, spans[0].start)))) return { kind: 'direct' };
-  return { kind: 'plan', candidates };
+  return candidates.length === 1 ? { kind: 'direct' } : { kind: 'plan', candidates };
 }
 
 // ── Form payload + agent-container parsers (moved here so bus can apply
@@ -414,6 +409,10 @@ export interface ChatFormPayload {
   /** The answer is saved locally and is still eligible for delivery. */
   submission_pending?: true;
   submission_message_id?: string;
+  /** Host-owned receipt: a formal chat reply ended this form's wait, without submitting values. */
+  closed_by_reply?: string;
+  /** Host-created decision for this conversation's current VideoStudio offer. */
+  configured_video_quote?: string;
   values?: Record<string, unknown>;
   submitted_at?: string;
 }

@@ -126,6 +126,7 @@ export type TaskError =
   | 'owner_not_bound'
   | 'agent_disabled'
   | 'dependency_not_found'
+  | 'dependency_unavailable'
   | 'dependency_self'
   | 'dependency_cycle'
   | 'id_taken'
@@ -294,23 +295,36 @@ export async function listTasks(uid: string, pid: string): Promise<ProjectTaskRe
   return listLocalTasksForMigration(uid, pid);
 }
 
+/** Distinguish unreadable local tasks from tasks that were removed. */
+export async function listTaskSnapshot(uid: string, pid: string): Promise<{
+  tasks: ProjectTaskRead[]; unavailable: ReadonlySet<string>;
+}> {
+  const unavailable = new Set<string>();
+  const tasks = await listLocalTasksForMigration(uid, pid, unavailable);
+  return { tasks, unavailable };
+}
+
 type TaskSearchRow = Pick<ProjectTask, 'id' | 'content' | 'status' | 'origin_cid'>;
 const _searchSnapshots = new FileSnapshotCache<TaskSearchRow>(row => 128 + 2 * row.content.length);
 
 /** A cached read-only projection within the resolved local task scope. */
 export async function listTaskSearchRows(
-  uid: string, pid: string, _project?: { project_id: string; name: string },
+  uid: string, pid: string, _project?: { project_id: string; name: string }, onIncomplete?: () => void,
 ): Promise<TaskSearchRow[]> {
   if (!(await _scopeExists(uid, pid))) return [];
   let entries: fs.Dirent[];
   try { entries = await fsp.readdir(_tasksDir(uid, pid), { withFileTypes: true }); }
-  catch { return []; }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') onIncomplete?.();
+    return [];
+  }
   const ids = entries.filter(entry => entry.isFile() && entry.name.endsWith('.json'))
     .map(entry => entry.name.slice(0, -5)).filter(id => TASK_ID_RE.test(id));
   const rows = await mapFileSnapshots(ids, id => _searchSnapshots.read(_taskFile(uid, pid, id), async () => {
     const task = await _readTask(uid, pid, id);
     return task ? { id: task.id, content: task.content, status: task.status, origin_cid: task.origin_cid } : null;
   }));
+  if (rows.some(row => row === null)) onIncomplete?.();
   return rows.filter((row): row is TaskSearchRow => row !== null);
 }
 
@@ -336,16 +350,20 @@ export function compareDueFirst(a: Pick<ProjectTask, 'due_at'>, b: Pick<ProjectT
 // only files that changed, whoever wrote them (to-do edits, a synced copy by
 // rename, an in-place conflict rewrite). Recently completed rows also feed news.
 // Per account, only the scopes and files seen by the latest listing are kept.
-type OpenTaskFile = { signature: string; task: ProjectTask | null };
+type OpenTaskFile = { signature: string; task: ProjectTask | null; unreadable: boolean };
 const _openTaskFiles = new Map<string, Map<string, Map<string, OpenTaskFile>>>();
 
 async function _openTasksInScope(
   uid: string, pid: string, previous: Map<string, OpenTaskFile> | undefined, kept: Map<string, OpenTaskFile>,
+  onIncomplete?: () => void,
 ): Promise<ProjectTask[]> {
   if (!(await _scopeExists(uid, pid))) return [];
   let entries: fs.Dirent[];
   try { entries = await fsp.readdir(_tasksDir(uid, pid), { withFileTypes: true }); }
-  catch { return []; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') onIncomplete?.();
+    return [];
+  }
   const files = entries.filter(e => e.isFile() && e.name.endsWith('.json')
     && TASK_ID_RE.test(e.name.slice(0, -'.json'.length)));
   const rows = new Array<ProjectTask | null>(files.length).fill(null);
@@ -358,18 +376,19 @@ async function _openTasksInScope(
       const tid = files[index].name.slice(0, -'.json'.length);
       const file = _taskFile(uid, pid, tid);
       let st: fs.Stats;
-      try { st = await fsp.stat(file); } catch { continue; }
+      try { st = await fsp.stat(file); } catch { onIncomplete?.(); continue; }
       const signature = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
       const cached = previous?.get(file);
       let entry = cached;
       if (cached?.signature !== signature) {
         const task = await _readTask(uid, pid, tid);
-        entry = { signature, task: task && (task.status !== 'done' ||
+        entry = { signature, unreadable: !task, task: task && (task.status !== 'done' ||
           Date.parse(task.status_changed_at || task.done_at || task.updated_at) >= Date.now() - COMPLETED_TODO_VISIBLE_MS)
           ? task : null };
       }
-      kept.set(file, entry!);
-      rows[index] = entry!.task;
+      if (entry?.unreadable) onIncomplete?.();
+      else if (entry) kept.set(file, entry);
+      rows[index] = entry?.task ?? null;
     }
   }));
   return rows.filter((task): task is ProjectTask => task !== null);
@@ -379,21 +398,26 @@ async function _openTasksInScope(
 export async function listOpenTasks(
   uid: string,
   limit?: number,
-): Promise<{ tasks: OpenTaskRow[]; total: number; project_count: number }> {
-  const { rows, projectCount } = await _listAccountTaskRows(uid);
+): Promise<{ tasks: OpenTaskRow[]; total: number; project_count: number; incomplete?: true }> {
+  const { rows, projectCount, incomplete } = await _listAccountTaskRows(uid);
   const touched = (task: ProjectTask) => recordRevision(task.updated_at) || recordRevision(task.created_at);
   rows.sort((a, b) => compareDueFirst(a, b) || touched(b) - touched(a) || a.id.localeCompare(b.id));
   return {
     tasks: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
     total: rows.length,
     project_count: projectCount,
+    ...(incomplete ? { incomplete: true } : {}),
   };
 }
 
 /** The news feed uses the same responsibility and file-snapshot boundaries. */
 type ProjectNameRows = Awaited<ReturnType<typeof projects.listProjectNameRows>>;
-export async function listTasksForUpdates(uid: string, pid: string | undefined, projectNames: ProjectNameRows): Promise<OpenTaskRow[]> {
-  return (await _listAccountTaskRows(uid, { pid, projectNames })).rows;
+export async function listTasksForUpdates(
+  uid: string, pid: string | undefined, projectNames: ProjectNameRows, onIncomplete?: () => void,
+): Promise<OpenTaskRow[]> {
+  const { rows, incomplete } = await _listAccountTaskRows(uid, { pid, projectNames });
+  if (incomplete) onIncomplete?.();
+  return rows;
 }
 
 async function _listAccountTaskRows(uid: string, updates?: { pid?: string; projectNames: ProjectNameRows }) {
@@ -405,6 +429,7 @@ async function _listAccountTaskRows(uid: string, updates?: { pid?: string; proje
     })),
   ];
   const rows: OpenTaskRow[] = [];
+  let incomplete = false;
   const previousFiles = _openTaskFiles.get(uid);
   const keptFiles = updates?.pid ? new Map(previousFiles) : new Map<string, Map<string, OpenTaskFile>>();
   for (const scope of scopes) {
@@ -412,10 +437,11 @@ async function _listAccountTaskRows(uid: string, updates?: { pid?: string; proje
     let tasks: ProjectTaskRead[];
     try {
       const kept = new Map<string, OpenTaskFile>();
-      tasks = await _openTasksInScope(uid, scope.pid, previousFiles?.get(scope.pid), kept);
+      tasks = await _openTasksInScope(uid, scope.pid, previousFiles?.get(scope.pid), kept, () => { incomplete = true; });
       keptFiles.set(scope.pid, kept);
     } catch (err) {
       log.warn(`open to-do scope skipped user=${maskId(uid)} scope=${_scopeLog(scope.pid)}`, { error: logErrorSummary(err) });
+      incomplete = true;
       continue;
     }
     for (const task of tasks) {
@@ -424,29 +450,39 @@ async function _listAccountTaskRows(uid: string, updates?: { pid?: string; proje
     }
   }
   _openTaskFiles.set(uid, keptFiles);
-  return { rows, projectCount: scopes.length - 1 };
+  return { rows, projectCount: scopes.length - 1, incomplete };
 }
 
 /** Local snapshot for the initial owner import; never pulls from Server. */
-export async function listLocalTasksForMigration(uid: string, pid: string): Promise<ProjectTask[]> {
+export async function listLocalTasksForMigration(uid: string, pid: string, unavailable?: Set<string>): Promise<ProjectTask[]> {
   if (!(await _scopeExists(uid, pid))) return [];
   const dir = _tasksDir(uid, pid);
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
-  catch { return []; }
+  catch (error) {
+    if (unavailable && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+    return [];
+  }
   const ids: string[] = [];
   for (const e of entries) {
-    if (!e.isFile() || !e.name.endsWith('.json')) continue;
+    if (!e.name.endsWith('.json')) continue;
     const tid = e.name.slice(0, -'.json'.length);
-    if (TASK_ID_RE.test(tid)) ids.push(tid);
+    if (!TASK_ID_RE.test(tid)) continue;
+    if (e.isFile()) ids.push(tid);
+    else unavailable?.add(tid);
   }
-  const tasks = (await Promise.all(ids.map((tid) => _readTask(uid, pid, tid))))
+  const tasks = (await Promise.all(ids.map(async (tid) => {
+    if (!unavailable) return _readTask(uid, pid, tid);
+    try { return await readTaskRecordStrict(_taskFile(uid, pid, tid), tid); }
+    catch { unavailable.add(tid); return null; }
+  })))
     .filter((t): t is ProjectTask => t !== null);
   // created_at asc, id asc as a tiebreaker so ordering is DETERMINISTIC across
   // reloads (same-ms tasks won't jump around the list on refresh).
   tasks.sort((a, b) => recordRevision(a.created_at) - recordRevision(b.created_at) || a.id.localeCompare(b.id));
   return tasks;
 }
+
 
 /** Read a single task (normalised) or null if missing/malformed. */
 export async function getTask(uid: string, pid: string, tid: string): Promise<ProjectTaskRead | null> {
@@ -596,7 +632,10 @@ export async function validateDependencies(
   const ids = [...new Set(raw.map((id) => (typeof id === 'string' ? id.trim() : '')))];
   if (!ids.length) return { ok: true, ids: [] };
   if (tid && ids.includes(tid)) return { ok: false, error: 'dependency_self' };
-  const byId = new Map((await listTasks(uid, pid)).map((task) => [task.id, task]));
+  const { tasks, unavailable } = await listTaskSnapshot(uid, pid);
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const unreadable = (id: string) => unavailable.has(id) && !byId.has(id);
+  if (ids.some(unreadable)) return { ok: false, error: 'dependency_unavailable' };
   if (ids.some((id) => !TASK_ID_RE.test(id) || !byId.has(id))) return { ok: false, error: 'dependency_not_found' };
   if (tid) {
     const seen = new Set<string>();
@@ -605,6 +644,7 @@ export async function validateDependencies(
       const id = stack.pop()!;
       if (id === tid) return { ok: false, error: 'dependency_cycle' };
       if (seen.has(id)) continue;
+      if (unreadable(id)) return { ok: false, error: 'dependency_unavailable' };
       seen.add(id);
       for (const next of byId.get(id)?.depends_on || []) stack.push(next);
     }

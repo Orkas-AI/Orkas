@@ -486,6 +486,39 @@ it('orders cache clearing after already-admitted live projections', async () => 
   } finally { release(); await Promise.allSettled([projection, purge]); spy.mockRestore(); }
 });
 
+it('keeps a pending cache deletion off the history readers and orders reads of its source', async () => {
+  const client = await import('../../../src/main/features/conversation-history-client');
+  const cache = await import('../../../src/main/features/conversation_history_cache');
+  const original = client.ConversationHistoryWorker.prototype.request;
+  const deletion = gate();
+  const deletionStarted = gate();
+  const lanes: { worker: unknown; kind: string; source: string }[] = [];
+  const spy = vi.spyOn(client.ConversationHistoryWorker.prototype, 'request').mockImplementation(function(command) {
+    lanes.push({ worker: this, kind: command.kind, source: command.sourceFile });
+    if (command.kind === 'purge') {
+      deletionStarted.release();
+      return deletion.pending.then(() => original.call(this, command));
+    }
+    return original.call(this, command);
+  });
+  const file = historySource('removed-history');
+  const other = historySource('unrelated-history');
+  await cache.readConversationHistoryPage('user', file, 10);
+  const purge = cache.purgeConversationHistoryCache('user', file);
+  await deletionStarted.pending;
+  const same = cache.readConversationHistoryPage('user', file, 10);
+  try {
+    expect((await cache.readConversationHistoryPage('user', other, 10)).records[0].id).toBe('unrelated-history');
+    expect(lanes.at(-1)?.worker).toBe(lanes[0].worker);
+    expect(lanes[1].worker).not.toBe(lanes[0].worker);
+    expect(lanes.filter(job => job.kind === 'page' && job.source === file)).toHaveLength(1);
+  } finally {
+    deletion.release();
+    await Promise.allSettled([purge, same]);
+    spy.mockRestore();
+  }
+});
+
 it('does not turn a failed cache clear into a live-query failure', async () => {
   const client = await import('../../../src/main/features/conversation-history-client');
   const real = client.ConversationHistoryWorker.prototype.request;

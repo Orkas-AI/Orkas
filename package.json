@@ -91,7 +91,7 @@
     "typebox": "1.4.3"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "^1.8.0",
+    "@earendil-works/pi-ai": "^1.11.0",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@modelcontextprotocol/server": "2.3.1",
     "adm-zip": "^0.6.1",
@@ -218,6 +218,7 @@
       "node_modules/base64-js/LICENSE",
       "node_modules/base64-js/index.js",
       "!node_modules/ag-psd/.v8-cache/**",
+      "!node_modules/better-sqlite3/bin/**",
       "!node_modules/ag-psd/dist-es/**",
       "!node_modules/ag-psd/src/**",
       "!node_modules/ag-psd/dist/*.map",
@@ -238,6 +239,7 @@
     "asarUnpack": [
       "bin/**/*",
       "src/main/features/web_apps/data-worker.js",
+      "src/main/features/video-canvas-delivery-worker.js",
       "src/main/native/build/*.node",
       "node_modules/tsx/**/*",
       "node_modules/get-tsconfig/**/*",

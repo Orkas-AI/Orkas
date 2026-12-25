@@ -115,6 +115,19 @@ describe('local_agents/backends/_acp › handleAcpMessage', () => {
     });
   });
 
+  it('does not turn pending screenshots or failed inline calls into deliverables', () => {
+    const h = makeHandlers();
+    const send = (update: object) => handleAcpMessage({ method: 'session/update', params: { update } }, h);
+    const rawOutput = { image: 'https://example.test/preview.png' };
+    send({ sessionUpdate: 'tool_call', toolCallId: 'pending', status: 'pending', rawOutput });
+    send({ kind: 'tool_call_update', tool: { id: 'pending', status: 'in_progress', output: rawOutput } });
+    expect(h.onToolResult).not.toHaveBeenCalled();
+    send({ sessionUpdate: 'tool_call', toolCallId: 'failed', status: 'failed', title: 'Edit', rawOutput });
+    expect(h.onToolResult).toHaveBeenCalledWith(expect.objectContaining({ callId: 'failed', isError: true }));
+    send({ kind: 'tool_call_update', tool: { id: 'read', name: 'read_file', output: rawOutput } });
+    expect(h.onMediaOutput).not.toHaveBeenCalled();
+  });
+
   it('extracts the Hermes image_generate URL from rawOutput JSON', () => {
     const h = makeHandlers();
     handleAcpMessage({

@@ -210,6 +210,8 @@ describe('shipVideoFile against a timeline', () => {
     expect(await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file })).toMatchObject({ ok: true });
 
     const [run, ...others] = fs.readdirSync(path.join(production, 'preview', 'main'));
+    const [cut] = JSON.parse(fs.readFileSync(path.join(production, 'versions.json'), 'utf8')).versions;
+    expect(cut.preview_run_ms).toBe(Number(run));
     expect(others).toEqual([]);
     const frames = fs.readdirSync(path.join(production, 'preview', 'main', run)).sort();
     expect(frames).toEqual(['01-a-end.png', '02-b-end.png']);
@@ -957,7 +959,8 @@ describe('shipVideoFile hints and overrides', () => {
       const result = await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: file });
       expect(result).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED' });
       const held = ((result as { issues?: Array<{ code: string; message: string }> }).issues ?? []).find((issue) => issue.code === 'DELIVERY_HELD_STILLS');
-      expect(held?.message).toMatch(/^6[0-9]% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with \.\/assets\/vendor\/screen-demo\.js \(timeline\.md\); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words \(explainer\.md\)\.$/);
+      expect(held?.message).toMatch(/^6[0-9]% of this video is a still frame held for a second or more, so it plays as a slideshow\. It stands still in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, .*slow push in, pan or scroll.*data-clip.*index\.html.*; on a screen of a site or app, show the step the line names done on it with \.\/assets\/vendor\/screen-demo\.js \(timeline\.md\); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words \(explainer\.md\)\.$/);
+      expect(held?.message).toMatch(/motion alone[^;]+clip durations[^;]+cut points[^;]+music start/i);
       expect(codes(result, 'warnings')).not.toContain('DELIVERY_MOSTLY_STATIC');
     }, 60_000);
 
@@ -1002,7 +1005,20 @@ describe('shipVideoFile hints and overrides', () => {
       holds(changed, 6, 0, '0x993366');
       const delivered = await ship(changed);
       expect(delivered).toMatchObject({ ok: true });
-      expect(heldIssue(delivered, 'warnings')?.message).toMatch(/^(99|100)% of this video still stands still after one round of changes, in scenes "(points|summary)" \(3\.0 s\), "(points|summary)" \(3\.0 s\)\./);
+      expect(heldIssue(delivered, 'warnings')?.message).toMatch(/^(99|100)% of this video still stands still and gets no more changes this turn, in scenes "(points|summary)" \(3\.0 s\), "(points|summary)" \(3\.0 s\)\./);
+    }, 120_000);
+
+    // 2026-12-21: a 179 s training video's two repairs went on review findings; held still at its
+    // next delivery, it could neither be changed nor delivered, and the turn ended with no video.
+    it('delivers a held video with the finding as a warning when the turn\'s rework is spent, without a first stop', async () => {
+      const root = makeRoot();
+      const { production, video } = promo(root, false, [{ id: 'points', duration: 3 }, { id: 'summary', duration: 3 }]);
+      const cards = path.join(production, 'render.mp4');
+      holds(cards, 6);
+      const delivered = await shipVideoFile({ productionDirAbs: production, videoDirAbs: video, allowedRoots: [root], videoPathAbs: cards, reworkSpent: true });
+      expect(delivered).toMatchObject({ ok: true });
+      expect(heldIssue(delivered, 'warnings')?.message).toMatch(/^(99|100)% of this video still stands still and gets no more changes this turn, in scenes "(points|summary)" \(3\.0 s\), "(points|summary)" \(3\.0 s\)\. It is delivered as it is: say in your reply which scenes still hold still/);
+      expect(heldIssue(delivered)).toBeUndefined();
     }, 120_000);
 
     it('lets out a page that moves for more than a tenth of the video', async () => {
@@ -1120,7 +1136,7 @@ describe('shipVideoFile hints and overrides', () => {
       const delivered = await ship(changed);
       expect(delivered).toMatchObject({ ok: true });
       const warning = ((delivered as { warnings?: Array<{ code: string; message: string }> }).warnings ?? []).find((issue) => issue.code === 'DELIVERY_HELD_STILLS');
-      expect(warning?.message).toMatch(/^6[0-9]% of this video still stands still after one round of changes, in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. It is delivered as it is: say in your reply which scenes still hold still, so the user can ask for more movement\.$/);
+      expect(warning?.message).toMatch(/^6[0-9]% of this video still stands still and gets no more changes this turn, in scenes "(hook|site)" \(2\.0 s\), "(hook|site)" \(2\.0 s\)\. It is delivered as it is: say in your reply which scenes still hold still, so the user can ask for more movement\.$/);
       expect(stopped()).toBeUndefined();
 
       // A delivery starts the next round: the next held file is stopped again.

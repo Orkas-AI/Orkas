@@ -101,8 +101,7 @@ import {
   assertModelProviderAllowed,
   isModelProviderAllowed,
 } from '../model/provider_policy';
-import { isCooledDown, getCooldown, clearCooldown } from '../model/core-agent/profile-cooldown';
-import type { KeyFailureKind } from '../model/core-agent/auth-error';
+import { isCooledDown, getCooldown, modelCooldownId, clearCooldown, type CooldownEntry } from '../model/core-agent/profile-cooldown';
 import { hasServerProviderModelList } from './client_config';
 import { providerHttpErrorLabel, providerRejectionDetail } from '../model/core-agent/user-visible-errors';
 import { providerErrorFacts } from '../../core-agent/src/shared/provider-error-facts';
@@ -113,8 +112,9 @@ import { sanitizeLogTextForUpload } from '../util/log-sanitize';
 import {
   ORKAS_API_BASE_URL,
   ORKAS_API_DEFAULT_VOICE,
-  ORKAS_API_IMAGE_MODEL,
   ORKAS_API_LLM_MODELS,
+  ORKAS_API_MAX_MODEL,
+  ORKAS_API_IMAGE_MODEL,
   ORKAS_API_PROVIDER,
   ORKAS_API_TTS_MODEL,
   ORKAS_API_VIDEO_MODEL,
@@ -313,7 +313,30 @@ export interface OrkasApiCredentialStatus {
   updatedAt: number;
 }
 
+interface AgentModelSelection {
+  entryId: string;
+  model: string;
+  /** Omitted when selecting a model, null when clearing its thinking preference. */
+  thinkingLevel?: ModelThinkingLevel | null;
+}
+
+interface StoredAgentModel extends AgentModelSelection {
+  /** Preferences for other providers while the agent has a manual binding. */
+  otherThinking?: Record<string, ModelThinkingLevel | null>;
+}
+
+/** One per actor turn. Freeze the choice across host continuations without
+ * changing the account's priority order or any auxiliary model requests. */
+export interface AgentModelTurn {
+  readonly userId: string;
+  readonly agentId: string;
+  selection?: AgentModelSelection | null;
+  selectedName?: string;
+  selectedThinkingLevel?: ModelThinkingLevel;
+}
+
 interface ProfilesFile {
+  agentModels?: Record<string, StoredAgentModel>;
   /** v3 = chat profiles only. v4 adds BYO search / image / video / speech profiles. */
   version: number;
   profiles: Record<string, StoredProfile>;
@@ -325,6 +348,8 @@ interface ProfilesFile {
   ttsProfiles?: TtsProfile[];
   /** One user-owned Orkas credential shared by every public API feature. */
   orkasApiCredential?: OrkasApiCredential;
+  /** One-time upgrade of the old two-model quick setup. Respect subsequent removals. */
+  orkasApiMaxInitialized?: true;
 }
 
 // The shared credential is optional, so it remains wire-compatible with the v6 profiles file.
@@ -493,8 +518,10 @@ function loadProfiles(opts: LoadProfilesOptions = {}): ProfilesFile {
           shouldRewrite = true;
         }
       }
-      const store = {
+      const store: ProfilesFile = {
         version: PROFILES_FILE_VERSION,
+        ...(data.agentModels && typeof data.agentModels === 'object' && !Array.isArray(data.agentModels)
+          ? { agentModels: Object.assign(Object.create(null), data.agentModels) } : {}),
         profiles,
         entries,
         ...(Object.keys(thinkingByProvider).length ? { thinkingByProvider } : {}),
@@ -503,7 +530,10 @@ function loadProfiles(opts: LoadProfilesOptions = {}): ProfilesFile {
         videoProfiles,
         ttsProfiles,
         ...(orkasApiCredential ? { orkasApiCredential } : {}),
+        ...(data.orkasApiMaxInitialized === true ? { orkasApiMaxInitialized: true } : {}),
       };
+      if (upgradeOrkasApiQuickSetup(store)) shouldRewrite = true;
+      if (pruneAgentModels(store)) shouldRewrite = true;
       if (shouldRewrite || Number((data as any).version) !== PROFILES_FILE_VERSION) {
         try { saveProfiles(store, uid); }
         catch (err) {
@@ -728,6 +758,25 @@ function updateOrAppendOrkasServiceProfile<T extends { provider: string; apiKey:
   return updated;
 }
 
+function upgradeOrkasApiQuickSetup(store: ProfilesFile): boolean {
+  if (store.orkasApiMaxInitialized || !store.orkasApiCredential?.key) return false;
+  const rows = store.entries.filter(row => row.provider === ORKAS_API_PROVIDER);
+  if (!rows.length) return false;
+  store.orkasApiMaxInitialized = true;
+  const { profileId } = rows[0];
+  const profile = store.profiles[profileId];
+  if (profile?.type === 'api_key' && profile.provider === ORKAS_API_PROVIDER
+    && profile.key === store.orkasApiCredential.key && rows.length === 2
+    && rows.every(row => row.profileId === profileId)
+    && rows.some(row => row.model === 'orkas-llm-1.5')
+    && rows.some(row => row.model === 'orkas-llm-1.5-pro')) {
+    // Append only. The active public catalog still controls selection and rotation.
+    store.entries.push({ entryId: nextEntryId(), provider: ORKAS_API_PROVIDER,
+      model: ORKAS_API_MAX_MODEL, profileId, lastUsed: 0, createdAt: Date.now() });
+  }
+  return true;
+}
+
 /** Configure every public Orkas API surface using the same user-supplied key.
  * The data remains in the existing five profile collections; this function
  * only batches their normal auth-profiles.json write. Existing provider order
@@ -759,7 +808,9 @@ export function configureAllOrkasApiServices(rawApiKey: string): { configured: t
       lastUsed: 0,
     };
   }
-  for (const model of ORKAS_API_LLM_MODELS) {
+  store.orkasApiMaxInitialized = true;
+  for (const model of curatedModelsFor(ORKAS_API_PROVIDER)) {
+    if (!ORKAS_API_LLM_MODELS.some(row => row.id === model.id)) continue;
     if (store.entries.some((entry) => (
       entry.provider === ORKAS_API_PROVIDER
       && entry.model === model.id
@@ -929,6 +980,7 @@ export function removeOrkasApiCredential(): { removed: boolean } {
   store.videoProfiles = (store.videoProfiles || []).filter((profile) => profile.provider !== ORKAS_API_PROVIDER);
   store.ttsProfiles = (store.ttsProfiles || []).filter((profile) => profile.provider !== ORKAS_API_PROVIDER);
   delete store.orkasApiCredential;
+  delete store.orkasApiMaxInitialized;
   if (removed) {
     saveProfiles(store);
     invalidateCoreAgentRunner();
@@ -937,6 +989,7 @@ export function removeOrkasApiCredential(): { removed: boolean } {
 }
 
 function saveProfiles(store: ProfilesFile, userId?: string): void {
+  pruneAgentModels(store);
   const localId = userId ?? getActiveUserId();
   const target = userAuthProfilesFile(localId);
   const targetDir = path.dirname(target);
@@ -1198,19 +1251,20 @@ function configuredModelState(store: ProfilesFile): { configured: boolean } {
   return { configured: false };
 }
 
-export function getConfiguredModelCooldown(): {
-  profileId: string;
-  cooledUntil: number;
-  kind: KeyFailureKind;
-  reason: string;
-  providerWait?: true;
-} | null {
+/** A provider wait applies to one model. A rejected key can affect every model on the profile. */
+function entryCooldown(entry: Pick<Entry, 'provider' | 'model' | 'profileId'>): Readonly<CooldownEntry> | undefined {
+  return getCooldown(modelCooldownId(entry.profileId, entry.provider, entry.model)) ?? getCooldown(entry.profileId);
+}
+
+type ConfiguredModelCooldown = CooldownEntry & { profileId: string };
+
+export function getConfiguredModelCooldown(): ConfiguredModelCooldown | null {
   const store = loadProfiles();
-  let best: { profileId: string; cooledUntil: number; kind: KeyFailureKind; reason: string; providerWait?: true } | null = null;
+  let best: ConfiguredModelCooldown | null = null;
   for (const entry of store.entries) {
     if (!isEntryAllowed(store, entry)) continue;
     if (!store.profiles[entry.profileId]) continue;
-    const cooldown = getCooldown(entry.profileId);
+    const cooldown = entryCooldown(entry);
     if (!cooldown) continue;
     const current = { profileId: entry.profileId, ...cooldown };
     if (!best || current.cooledUntil < best.cooledUntil) best = current;
@@ -1226,7 +1280,7 @@ export function allConfiguredModelsCooledDown(): boolean {
     if (!isEntryAllowed(store, entry)) continue;
     if (!store.profiles[entry.profileId]) continue;
     configured += 1;
-    if (!getCooldown(entry.profileId)) return false;
+    if (!entryCooldown(entry)) return false;
   }
   return configured > 0;
 }
@@ -1450,6 +1504,14 @@ export async function listModels(providerId: string): Promise<{ models: { id: st
 
 // ── Credential writes ────────────────────────────────────────────────────
 
+// A request can still be using the old key when the replacement is saved.
+// Only re-read the encrypted store if a key edit actually overlapped the run.
+let apiKeyRevision = 0;
+function savedApiKey(profileId: string): void {
+  apiKeyRevision++;
+  clearCooldown(profileId);
+}
+
 export async function addApiKey(
   providerId: string,
   apiKey: string,
@@ -1484,7 +1546,7 @@ export async function addApiKey(
   // User updated the key — their manual intervention overrides any auto
   // cooldown from a past failure. Clear it so the next chat request
   // actually tries this profile again instead of skipping it.
-  clearCooldown(profileId);
+  savedApiKey(profileId);
   invalidateCoreAgentRunner();
   return { profileId };
 }
@@ -1541,7 +1603,7 @@ export async function addApiKeyEntry(
     });
   }
   saveProfiles(store, userId);
-  clearCooldown(profileId);
+  savedApiKey(profileId);
   invalidateCoreAgentRunner();
   return { profileId, entryId };
 }
@@ -1657,7 +1719,7 @@ export async function addCustomModelEntry(
   });
 
   saveProfiles(store, userId);
-  clearCooldown(profileId);
+  savedApiKey(profileId);
   invalidateCoreAgentRunner();
   return { profileId, entryId };
 }
@@ -1837,7 +1899,7 @@ export async function getChatPreloadApi(): Promise<string | null> {
   if (!hasActiveUser()) return null;
   const uid = getActiveUserId();
   const store = loadProfiles();
-  const allowed = store.entries.filter(entry => isEntryAllowed(store, entry) && !isCooledDown(entry.profileId));
+  const allowed = store.entries.filter(entry => isEntryAllowed(store, entry) && !entryCooldown(entry));
   if (!allowed.length) return null;
   const resolvable = await buildRuntimeModelResolver(allowed);
   if (!isActiveAuthOwner(uid)) return null;
@@ -1910,14 +1972,145 @@ async function effectiveEntryThinking(entry: Entry, store: ProfilesFile, userId?
   return saved && (await entryThinkingLevels(entry, store, userId)).includes(saved) ? saved : undefined;
 }
 
-export async function getEntryThinking(userId: string, entryId: string) {
+// Only persistent catalog and policy facts invalidate a choice. Credential
+// refresh, cooldowns, context limits and provider outages are run-local.
+function agentModelEntry(store: ProfilesFile, selection?: AgentModelSelection | null, candidate?: Entry): Entry | undefined {
+  if (!selection || typeof selection.entryId !== 'string' || typeof selection.model !== 'string'
+    || !selection.model || selection.model !== selection.model.trim()) return;
+  const base = candidate ?? store.entries.find(item => item.entryId === selection.entryId);
+  if (!base) return;
+  const { provider } = base;
+  const { model } = selection;
+  if ((provider === ORKAS_API_PROVIDER || providerUsesCustomOpenAIConfig(provider)) && model !== base.model) return;
+  if (!isSelectableModel(provider, model) || resolveModelUpgrade(provider, model).upgraded
+    || !isModelProviderAllowed(provider, model)) return;
+  return { ...base, model };
+}
+
+// Manual choices belong to the same encrypted local store as the configured entries.
+function commitAgentModel(userId: string, store: ProfilesFile, agentId: string, choice: StoredAgentModel | null) {
+  const agentModels = Object.assign(Object.create(null), store.agentModels);
+  if (choice) agentModels[agentId] = choice;
+  else delete agentModels[agentId];
+  saveProfiles({ ...store, agentModels }, userId);
+}
+
+function pruneAgentModels(store: ProfilesFile): boolean {
+  if (!store.agentModels) return false;
+  let changed = false;
+  for (const [id, selection] of Object.entries(store.agentModels)) {
+    if (!agentModelEntry(store, selection)) {
+      delete store.agentModels[id];
+      changed = true;
+    } else if (selection.thinkingLevel != null && !isModelThinkingLevel(selection.thinkingLevel)) {
+      delete selection.thinkingLevel;
+      changed = true;
+    }
+  }
+  if (!Object.keys(store.agentModels).length) delete store.agentModels;
+  return changed;
+}
+
+function agentModelName(entry: Entry): string {
+  const name = curatedModelsFor(entry.provider).find(item => item.id === entry.model)?.name || entry.model;
+  return name.split('·').map(part => part.trim()).filter(Boolean).pop() || entry.model;
+}
+
+// Match the composer's provider/account grouping. Seed each scope from the
+// global preference once, then keep it private to this agent. A model's
+// supported levels constrain the effective choice, not the saved preference.
+function agentThinkingPreference(store: ProfilesFile, agentId: string, entry: Entry) {
+  const previous = store.agentModels?.[agentId];
+  const previousEntry = agentModelEntry(store, previous);
+  const previousScope = previousEntry && entryThinkingScope(previousEntry, store.profiles);
+  const scope = entryThinkingScope(entry, store.profiles);
+  const otherThinking = { ...previous?.otherThinking };
+  // Older bindings did not distinguish a missing level from Default.
+  // Leave running turns intact and seed the level on the next selection.
+  if (previousScope && previous?.thinkingLevel !== undefined) otherThinking[previousScope] = previous.thinkingLevel;
+  const remembered = scope ? otherThinking[scope] : undefined;
+  if (scope) delete otherThinking[scope];
+  const level = remembered === null || isModelThinkingLevel(remembered)
+    ? remembered : savedEntryThinking(entry, store);
+  return { level, otherThinking };
+}
+
+async function agentModelThinking(entry: Entry, choice: AgentModelSelection, store: ProfilesFile, userId: string) {
+  const level = choice.thinkingLevel;
+  return isModelThinkingLevel(level) && (await entryThinkingLevels(entry, store, userId)).includes(level) ? level : undefined;
+}
+
+function clearMissingAgentModel(turn: AgentModelTurn): void {
+  const { userId, agentId, selection } = turn;
+  turn.selection = null;
+  delete turn.selectedName;
+  delete turn.selectedThinkingLevel;
+  if (!selection || !isActiveAuthOwner(userId)) return;
+  try {
+    const store = loadProfiles({ userId, throwOnInvalidExisting: true });
+    const models = store.agentModels;
+    if (!models) return;
+    const current = models[agentId];
+    if (!current || current.entryId !== selection.entryId || current.model !== selection.model
+      || current.thinkingLevel !== selection.thinkingLevel) return;
+    delete models[agentId];
+    saveProfiles(store, userId);
+  } catch (err) {
+    // Permission to try the next configured candidate is independent of
+    // whether this account's local preference could be repaired on disk.
+    log.warn('failed to clear missing agent model', { error: logErrorSummary(err) });
+  }
+}
+
+export async function getAgentModel(userId: string, agentId: string) {
   assertActiveAuthOwner(userId);
   const store = await loadProfilesWithRetry(userId);
-  const entry = store.entries.find(item => item.entryId === entryId);
+  const selection = store.agentModels?.[agentId];
+  const entry = agentModelEntry(store, selection);
+  if (!entry || !selection) return null;
+  const thinkingLevel = await agentModelThinking(entry, selection, store, userId);
+  assertActiveAuthOwner(userId);
+  return { entryId: entry.entryId, model: entry.model, modelName: agentModelName(entry), thinkingLevel };
+}
+
+export async function setAgentModel(userId: string, agentId: string, selection: AgentModelSelection | null) {
+  assertActiveAuthOwner(userId);
+  if (typeof agentId !== 'string' || !agentId.trim() || agentId.length > 256) throw modelNotAvailableError();
+  const store = loadProfiles({ userId, throwOnInvalidExisting: true });
+  if (selection === null) {
+    commitAgentModel(userId, store, agentId, null);
+    return null;
+  }
+  const snapshot = JSON.stringify(store);
+  const entry = agentModelEntry(store, selection);
+  if (!entry || !isEntryAllowed(store, entry)) throw modelNotAvailableError();
+  await assertRuntimeSelectableModel(entry.provider, entry.model);
+  const { level, otherThinking } = agentThinkingPreference(store, agentId, entry);
+  const requested = selection.thinkingLevel === undefined ? level : selection.thinkingLevel;
+  const saved: StoredAgentModel = {
+    entryId: entry.entryId, model: entry.model,
+    thinkingLevel: requested ?? null,
+    ...(Object.keys(otherThinking).length ? { otherThinking } : {}),
+  };
+  const thinkingLevel = await agentModelThinking(entry, saved, store, userId);
+  if (selection.thinkingLevel != null && selection.thinkingLevel !== thinkingLevel) throw modelNotAvailableError();
+  assertAuthStoreUnchanged(userId, snapshot);
+  commitAgentModel(userId, store, agentId, saved);
+  return { entryId: entry.entryId, model: entry.model, modelName: agentModelName(entry), thinkingLevel };
+}
+
+export async function getEntryThinking(userId: string, entryId: string, agentModel?: { agentId: string; model: string }) {
+  assertActiveAuthOwner(userId);
+  const store = await loadProfilesWithRetry(userId);
+  const entry = agentModel
+    ? agentModelEntry(store, { entryId, model: agentModel.model })
+    : store.entries.find(item => item.entryId === entryId);
   if (!entry || !isEntryAllowed(store, entry)) throw modelNotAvailableError();
   const levels = await entryThinkingLevels(entry, store, userId);
   assertActiveAuthOwner(userId);
-  const saved = savedEntryThinking(entry, store);
+  const saved = agentModel
+    ? agentThinkingPreference(store, agentModel.agentId, entry).level
+    : savedEntryThinking(entry, store);
   return { model: entry.model, levels, level: saved && levels.includes(saved) ? saved : null };
 }
 
@@ -1953,6 +2146,8 @@ export async function listEntries(
   const runtimeResolvable = await buildRuntimeModelResolver(store.entries);
   const lookup = await buildModelNameLookup();
   const entries = await Promise.all(store.entries
+      .filter(entry => entry.provider !== ORKAS_API_PROVIDER || entry.model !== ORKAS_API_MAX_MODEL
+        || isSelectableModel(entry.provider, entry.model))
       .filter((entry) => (
         opts.includeUnavailable === true
         || (isEntryAllowed(store, entry) && runtimeResolvable(entry.provider, entry.model))
@@ -2466,7 +2661,17 @@ export function cancelOAuthFlow(flowId: string): { ok: boolean } {
 
 // ── Chat entry picker (runner integration) ───────────────────────────────
 
+/** Only a response for the current key may change its shared cooldown. */
+export function isCurrentChatApiKey(userId: string | undefined, choice: ChatEntryChoice): boolean {
+  if (!hasActiveUser() || (userId && !isActiveAuthOwner(userId))) return false;
+  if (choice.apiKeyRevision === apiKeyRevision) return true;
+  const current = loadProfiles({ userId }).profiles[choice.profileId];
+  return current?.type === 'api_key' && current.key === choice.apiKey;
+}
+
 export interface ChatEntryChoice {
+  onModelNotFound?: () => void;
+  apiKeyRevision?: number;
   entryId: string;
   profileId: string;
   cooldownProbe?: true;
@@ -2587,10 +2792,15 @@ export function bumpEntryLastUsed(entryId: string): void {
  * bumps the winning candidate via `onSuccess`).
  */
 export async function pickChatEntryGroup(options: {
+  agentModel?: AgentModelTurn;
+  onSkippedAhead?: (entry: { provider: string; model: string; reason: CooldownEntry['kind'] | 'auth' }) => void;
   retryLocalCooldown?: boolean;
 } = {}): Promise<ChatEntryChoice[]> {
   if (!hasActiveUser()) return [];
   const userId = getActiveUserId();
+  const turn = options.agentModel;
+  if (turn && turn.userId !== userId) return [];
+  const revision = apiKeyRevision;
   let store: ProfilesFile;
   try {
     store = await loadProfilesWithRetry(userId);
@@ -2599,12 +2809,21 @@ export async function pickChatEntryGroup(options: {
     throw error;
   }
   if (!isActiveAuthOwner(userId)) return [];
-  if (store.entries.length === 0) return [];
-  const runtimeResolvable = await buildRuntimeModelResolver(store.entries);
+  if (turn && turn.selection === undefined) turn.selection = store.agentModels?.[turn.agentId] ?? null;
+  const pinned = agentModelEntry(store, turn?.selection);
+  if (turn) {
+    delete turn.selectedThinkingLevel;
+    if (pinned) turn.selectedName = agentModelName(pinned);
+    else delete turn.selectedName;
+  }
+  // Keep the global version as a fallback if the agent chose a different
+  // version on the same account. Never retry an identical candidate.
+  const ordered = pinned ? [pinned, ...store.entries.filter(entry =>
+    entry.profileId !== pinned.profileId || entry.provider !== pinned.provider || entry.model !== pinned.model,
+  )] : store.entries;
+  if (!ordered.length) return [];
+  const runtimeResolvable = await buildRuntimeModelResolver(ordered);
   if (!isActiveAuthOwner(userId)) return [];
-
-  // User priority applies to each credential, including identical models.
-  const ordered: Entry[] = [...store.entries];
 
   const choices: ChatEntryChoice[] = [];
   const locallyCooled: Entry[] = [];
@@ -2612,6 +2831,9 @@ export async function pickChatEntryGroup(options: {
   // picker pass so an expired profile performs one refresh-token exchange,
   // not one sequential exchange per configured model.
   const resolvedApiKeys = new Map<string, Promise<string | undefined>>();
+  const skipAhead = (entry: Entry, reason: CooldownEntry['kind'] | 'auth'): void => {
+    if (!choices.length) options.onSkippedAhead?.({ provider: entry.provider, model: entry.model, reason });
+  };
   const resolveChoice = async (entry: Entry, cooldownProbe = false): Promise<void> => {
     let apiKeyPromise = resolvedApiKeys.get(entry.profileId);
     if (!apiKeyPromise) {
@@ -2621,13 +2843,18 @@ export async function pickChatEntryGroup(options: {
     const apiKey = await apiKeyPromise;
     if (!isActiveAuthOwner(userId)) return;
     if (!apiKey) {
-
+      skipAhead(entry, 'auth');
       return;
     }
     const customConfig = customRuntimeConfigFromProfile(store.profiles[entry.profileId]);
-    const thinkingLevel = await effectiveEntryThinking(entry, store, userId);
+    const thinkingLevel = entry === pinned && turn?.selection
+      ? await agentModelThinking(entry, turn.selection, store, userId)
+      : await effectiveEntryThinking(entry, store, userId);
+    if (entry === pinned && turn && thinkingLevel) turn.selectedThinkingLevel = thinkingLevel;
     if (!isActiveAuthOwner(userId)) return;
     choices.push({
+      ...(entry === pinned && turn ? { onModelNotFound: () => clearMissingAgentModel(turn) } : {}),
+      ...(store.profiles[entry.profileId]?.type === 'api_key' ? { apiKeyRevision: revision } : {}),
       entryId: entry.entryId,
       profileId: entry.profileId,
       ...(cooldownProbe ? { cooldownProbe: true as const } : {}),
@@ -2644,20 +2871,20 @@ export async function pickChatEntryGroup(options: {
   for (const entry of ordered) {
     if (!isEntryAllowed(store, entry)) {
       log.info(`skipping disabled provider/model ${entry.provider}/${entry.model}`);
-
+      skipAhead(entry, 'unavailable');
       continue;
     }
     if (!runtimeResolvable(entry.provider, entry.model)) {
       log.info(`skipping unresolved provider/model ${entry.provider}/${entry.model}`);
-
+      skipAhead(entry, 'unavailable');
       continue;
     }
     const cooldownId = entry.profileId;
-    const cooldown = getCooldown(cooldownId);
+    const cooldown = entryCooldown(entry);
     if (cooldown) {
       log.info(`skipping cooled-down model credential ${cooldownId}`);
       if (options.retryLocalCooldown && !cooldown.providerWait && cooldown.kind !== 'rate_limit') locallyCooled.push(entry);
-
+      skipAhead(entry, cooldown.kind);
       continue;
     }
     await resolveChoice(entry);
@@ -2665,7 +2892,7 @@ export async function pickChatEntryGroup(options: {
   }
   if (!choices.length) {
     for (const entry of locallyCooled) {
-      const cooldown = getCooldown(entry.profileId);
+      const cooldown = entryCooldown(entry);
       if (cooldown?.providerWait || cooldown?.kind === 'rate_limit') continue;
       await resolveChoice(entry, true);
       if (!isActiveAuthOwner(userId)) return [];
@@ -2907,6 +3134,8 @@ async function measureConnectionFirstResponse(
 
 // Keep existing model-less probes independent of the bundled picker order.
 const BUNDLED_CONNECTION_PROBE_MODELS = new Map([
+  ['anthropic', 'claude-opus-5-5'],
+  ['openrouter', 'anthropic/claude-opus-5.5'],
   ['google', 'gemini-3.8-flash'],
   ['openai', 'gpt-6-astra'],
   ['openai-codex', 'gpt-6-astra'],

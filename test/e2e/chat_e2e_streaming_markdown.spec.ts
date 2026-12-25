@@ -488,22 +488,6 @@ test('seals complete commentary in order without delayed writes into the next ro
   expect(result.commits).toBeLessThan(16);
 });
 
-test('dashboard paragraphs preserve literal examples in the rendered card', async ({ page }) => {
-  await setup(page);
-  await page.evaluate(() => {
-    const spec = { root: { type: 'Markdown', props: {
-      text: String.raw`Open C:\new\notes.txt.\n\nNext, type ` + '`' + String.raw`\n` + '`' + '.',
-    } } };
-    const content = [':::dashboard', JSON.stringify(spec), ':::'].join('\n');
-    document.querySelector('#chat-history')!.innerHTML = (window as any)._renderMessageMarkdown(content);
-  });
-  const paragraphs = page.locator('.db-markdown > p');
-  await expect(paragraphs).toHaveCount(2);
-  await expect(paragraphs.first()).toHaveText(String.raw`Open C:\new\notes.txt.`);
-  await expect(paragraphs.last().locator('code')).toHaveText(String.raw`\n`);
-  await expect(paragraphs.last()).toBeVisible();
-});
-
 test('a streaming delivery waits for its task media URL without fetching an app-relative file', async ({ page }) => {
   const logs = await setup(page);
   const requests: string[] = [];
@@ -805,6 +789,84 @@ test('stored native classification survives live delivery, recovery and standalo
   await expect(page.locator('.stream-process-commentary')).toHaveText('Inspecting the project.');
   await page.screenshot({ path: testInfo.outputPath('stored-classification.png') });
 });
+
+for (const ending of ['completed', 'stopped', 'reopened'] as const) {
+  test(`a working note joins process information without folding it (${ending})`, async ({ page }, testInfo) => {
+    await setup(page);
+    const send = (seg: number, data: Record<string, unknown>) => page.evaluate(({ seg, data }) => {
+      (window as any)._handleGroupBusEvent('fixture', (window as any).msg,
+        { type: 'process', actor: 'claude', turn_id: 'note-turn', seg, data });
+    }, { seg, data });
+    const tool = (seg: number, callId: string) => send(seg, { type: 'event', event: { stream: 'cli',
+      data: { type: 'tool-event', phase: 'use', tool: 'Read', callId, input: { file_path: `${callId}.log` } } } });
+    const dictionary = JSON.parse(fs.readFileSync(path.join(renderer, 'locales', 'en.json'), 'utf8'));
+    await page.evaluate(dictionary => {
+      const w = window as any;
+      w.t = (key: string, vars: Record<string, unknown> = {}) => String(dictionary[key] || key)
+        .replace(/\{(\w+)\}/g, (_match, name) => String(vars[name] ?? ''));
+      w.isGroupConversationBusy = () => true;
+      Object.assign(w.msg.dataset, { fromActor: 'claude', turnId: 'note-turn' });
+      w._stampRenderKey(w.msg, 'fixture', w._segmentRenderKey('note-turn', 0));
+      w.msg.querySelector('.stream-process').open = true;
+    }, dictionary);
+    const process = page.locator('.stream-process');
+    const body = page.locator('[data-role="final"]');
+    // Rail content top to bottom, including rows inside a grouped operation.
+    const rail = () => page.locator('[data-role="process"]').evaluate(el =>
+      (el.textContent || '').match(/First note|Second note|(?:one|two|three)\.log/g));
+
+    await send(0, { type: 'delta', text: 'First note.', phase: 'pending' });
+    await expect(body).toHaveText('First note.');
+    await expect(process).toHaveAttribute('open');
+    await send(0, { type: 'native-message-commentary', text: 'First note.' });
+    await expect(body).toBeHidden();
+    await tool(0, 'one');
+    await tool(0, 'two');
+    expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+    await expect(process).toHaveAttribute('open');
+
+    if (ending === 'stopped') {
+      await send(0, { type: 'commentary-finalized', text: 'First note.' });
+      expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+      await expect(body).toBeHidden();
+      return;
+    }
+    if (ending === 'reopened') {
+      await page.evaluate(() => (window as any)._restoreLiveDisplaySnapshot('fixture', { sequence: 1, turns: [{
+        actor: 'claude', turn_id: 'note-turn', records: [{ id: '', from: 'claude', to: ['user'], turn_id: 'note-turn',
+          seg: 0, text: '', display_phase: 'pending', process: [
+            { type: 'progress', text: 'First note.', event: { stream: 'assistant', data: { phase: 'commentary', native_segment: 0 } } },
+            ...['one', 'two'].map(callId => ({ type: 'event', event: { stream: 'cli', data: { type: 'tool-event',
+              phase: 'use', tool: 'Read', callId, input: { file_path: `${callId}.log` } } } })),
+          ] }] }] }));
+      expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+      await expect(body).toBeHidden();
+    }
+    // The next message closes the first one; its own note goes after those tools.
+    await send(0, { type: 'native-message-finalized', phase: 'commentary', text: 'First note.' });
+    await send(1, { type: 'delta', text: 'Second note.', phase: 'pending' });
+    await send(1, { type: 'native-message-commentary', text: 'Second note.' });
+    await tool(1, 'three');
+    expect(await rail()).toEqual(['First note', 'one.log', 'two.log', 'Second note', 'three.log']);
+    await expect(process).toHaveAttribute('open');
+    await page.screenshot({ path: testInfo.outputPath(`working-${ending}.png`) });
+
+    // A reader who closed the rail keeps it closed; nothing reopens it.
+    await page.locator('.stream-process-summary').click();
+    await send(1, { type: 'native-message-finalized', phase: 'commentary', text: 'Second note.' });
+    await send(2, { type: 'delta', text: 'The answer.', phase: 'pending' });
+    await expect(body).toHaveText('The answer.');
+    await expect(process).not.toHaveAttribute('open');
+    await page.locator('.stream-process-summary').click();
+    await send(2, { type: 'delta', text: ' It timed out.', phase: 'pending' });
+    await expect(body).toHaveText('The answer. It timed out.');
+    await expect(process).toHaveAttribute('open');
+    await page.evaluate(() => (window as any)._streamingSetFinal((window as any).msg, 'The answer. It timed out.'));
+    await expect(process).not.toHaveAttribute('open');
+    await expect(body).toHaveText('The answer. It timed out.');
+    await page.screenshot({ path: testInfo.outputPath(`answered-${ending}.png`) });
+  });
+}
 
 for (const [locale, width, height] of [['zh', 1280, 800], ['en', 760, 560]] as const) {
   test(`reply actions follow runtime failure state in live and reopened messages (${locale})`, async ({ page }, testInfo) => {

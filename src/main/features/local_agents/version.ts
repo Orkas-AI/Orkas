@@ -45,6 +45,8 @@ export const MIN_VERSIONS: Readonly<Record<LocalCliType, string>> = {
   antigravity: '1.5.1',
   // Verified against the `mcode acp` stdio server in 0.8.4.
   mcode: '0.8.4',
+  // Verified ACP v1, session/new and session/load with gemini --acp.
+  gemini: '0.74.1',
 };
 
 /** Anthropic's upstream CHANGELOG.md, 2.1.81: --bare was introduced for
@@ -180,11 +182,12 @@ async function probeVersion(
 
     let stdout = '';
     let stderr = '';
-    const launch = resolveCliCommand(binPath, [...versionArgs]);
+    const env = buildCliSpawnEnv(binPath);
+    const launch = resolveCliCommand(binPath, [...versionArgs], process.platform, env);
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(launch.command, launch.args, {
-        env: buildCliSpawnEnv(binPath),
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: launch.windowsVerbatimArguments,

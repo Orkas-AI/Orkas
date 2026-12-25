@@ -121,6 +121,14 @@ it.skipIf(!['darwin', 'win32'].includes(process.platform))('partitions a Word ha
     expect(rows.flatMap((row: { paragraphs: string[] }) => row.paragraphs)).toEqual(
       Array.from({ length: 24 }, (_, i) => `Line ${String(i + 1).padStart(3, '0')}: confirmed handover item`),
     );
+    expect(result.sourcePreserved).toBe(true);
+    expect(result.short.isError, result.short.content).toBeUndefined();
+    expect(JSON.parse(result.short.content)).toMatchObject({ page_count: 2, pagination: 'orkas_word_preview' });
+    expect(result.long.isError, result.long.content).toBeUndefined();
+    expect(JSON.parse(result.long.content)).toMatchObject({ page_count: 53, artifact_sha256: `sha256:${result.longHash}` });
+    expect(result.long.images).toBeUndefined();
+    expect(result.residentStillOpen).toBe(true);
+    expect(result.longSourcePreserved).toBe(true);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 40_000);
 

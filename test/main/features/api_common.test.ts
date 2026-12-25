@@ -17,6 +17,14 @@ vi.mock('../../../src/main/system_info', () => ({
 }));
 
 describe('api_common client metadata cache', () => {
+  it('provides anonymous distribution metadata without accessing device or account identity', async () => {
+    const { distributionHeaders } = await import('../../../src/main/features/api_common');
+    expect(distributionHeaders()).toEqual({
+      'Orkas-Platform': 'mac', 'Orkas-Channel': 'prod', 'Orkas-App-Version': '2.0.0', 'Orkas-Arch': process.arch,
+    });
+    expect(mocks.osVersion).not.toHaveBeenCalled();
+    expect(mocks.getCurrentLang).not.toHaveBeenCalled();
+  });
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();

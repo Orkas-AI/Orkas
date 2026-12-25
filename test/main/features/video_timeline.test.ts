@@ -1090,6 +1090,19 @@ describe('a narrated video with scenes that would be silent', () => {
     expect(silentSceneIssues(video({ scenes: withSound } as Partial<VideoManifestV3>))).toEqual([]);
   });
 
+  it('distinguishes an unlinked recording from a line that still needs a voice', () => {
+    const cut = video({ scenes: [{ id: 'recap', duration: 30, narration: { text: 'Where is the contract?' } }] });
+    const issue = silentSceneIssues(cut, undefined, [
+      { id: 'existing-voice', label: 'Voice', kind: 'audio', origin: 'generated', path: 'voice/a.mp3', request: { voice_ref: 'mock' } },
+      { id: 'bed', label: 'Music', kind: 'audio', origin: 'generated', path: 'bgm.mp3' },
+    ])[0];
+    expect(issue.code).toBe('TIMELINE_NARRATION_UNVOICED');
+    expect(issue.message).toContain('existing-voice');
+    expect(issue.message).toContain('narration.asset');
+    expect(issue.message).not.toContain('bed');
+    expect(cut.scenes[0].narration?.asset).toBeUndefined();
+  });
+
   it('names narration that was written for the scenes and never voiced', () => {
     // 2026-11-17: 2 of 5 explainers made without a requested length wrote a line for every
     // scene, never called generate_speech and shipped 27-40 s of silent captions.

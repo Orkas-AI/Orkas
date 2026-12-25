@@ -37,6 +37,13 @@ export default function fixtureSharp(input: Buffer | string | object, options?: 
   }
   const pipeline = {
     png(options?: object) { steps.push(['png', options ? [options] : []]); return pipeline; },
+    webp(options?: object) { steps.push(['webp', options ? [options] : []]); return pipeline; },
+    avif(options?: object) { steps.push(['avif', options ? [options] : []]); return pipeline; },
+    withMetadata(options?: object) { steps.push(['withMetadata', options ? [options] : []]); return pipeline; },
+    resize(width: number, height: number) { steps.push(['resize', [width, height]]); return pipeline; },
+    extractChannel(channel: number) { steps.push(['extractChannel', [channel]]); return pipeline; },
+    removeAlpha() { steps.push(['removeAlpha', []]); return pipeline; },
+    stats(): Promise<{ channels: Array<{ stdev: number }> }> { return run('stats'); },
     ensureAlpha() { steps.push(['ensureAlpha', []]); return pipeline; },
     raw() { steps.push(['raw', []]); return pipeline; },
     jpeg(options?: object) { steps.push(['jpeg', options ? [options] : []]); return pipeline; },

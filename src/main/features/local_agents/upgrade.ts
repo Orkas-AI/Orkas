@@ -27,7 +27,7 @@ const PACKAGES: Partial<Record<LocalCliType, readonly string[]>> = {
   codex: ['@openai/codex'], claude: ['@anthropic-ai/claude-code'],
   opencode: ['opencode-ai', '@opencode/cli'], openclaw: ['openclaw'],
   kimi: ['@moonshot-ai/kimi-code'], dsh: ['@deepseek-ai/dsh'], copilot: ['@github/copilot'],
-  mcode: [MCODE_PACKAGE],
+  mcode: [MCODE_PACKAGE], gemini: ['@google/gemini-cli'],
 };
 type UnavailableReason = 'path_missing' | 'path_unresolved' | 'bundled_app' | 'owner_unknown'
   | 'owner_tool_missing' | 'owner_mismatch' | 'native_command_unverified' | 'vendor_manual_only';
@@ -237,6 +237,7 @@ export async function planCliUpgrade(type: LocalCliType, binPath: string): Promi
   const owner = cellar >= 0 ? cellar : cask;
   const brewNames: Partial<Record<LocalCliType, readonly string[]>> = {
     codex: ['codex'], claude: ['claude-code'], opencode: ['opencode'], openclaw: ['openclaw'], kimi: ['kimi-code'], copilot: ['copilot-cli'],
+    gemini: ['gemini-cli'],
   };
   if (owner >= 0 && brewNames[type]?.includes(segments[owner + 1])) {
     const brew = path.join(segments.slice(0, owner).join(path.sep), 'bin', 'brew');

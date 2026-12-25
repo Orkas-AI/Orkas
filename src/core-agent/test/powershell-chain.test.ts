@@ -195,10 +195,10 @@ describe.runIf(process.platform === "win32")("native Windows PowerShell UTF-8 ou
   }, 25_000);
 
   it("relays a program's UTF-8 output through a PowerShell pipeline unchanged", async () => {
-    // ÖĞRENCİ from code points, so the command line itself stays ASCII.
+    // Use ASCII input, and let the native producer finish so this tests decoding.
     const js = 'process.stdout.write(String.fromCharCode(214,286,82,69,78,67,304,10))';
     const result = await new SandboxExecutor({ workingDir: os.tmpdir(), shell: "powershell.exe" })
-      .execute(`& ${quote(node)} -e ${quote(js)} | Select-Object -First 1`);
+      .execute(`& ${quote(node)} -e ${quote(js)} | Select-Object -First 1 -Wait`);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe('ÖĞRENCİ');
   }, 25_000);

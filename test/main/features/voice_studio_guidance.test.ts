@@ -27,8 +27,41 @@ it('makes each private editing reference reachable without changing narration or
   for (const name of ['project-format', 'local-audio']) {
     const body = fs.readFileSync(path.join(skill, 'references', `${name}.md`), 'utf8');
     for (const link of ['timeline-mixing', 'word-editing']) expect(body).toContain(`](${link}.md)`);
+    if (name === 'project-format') {
+      const render = body.split('\n').find(line => line.startsWith('| `render` |'));
+      expect(render).toContain('](media-delivery.md)');
+      const delivery = fs.readFileSync(path.join(skill, 'references/media-delivery.md'), 'utf8');
+      expect(delivery).toMatch(/^\| `bit_depth` \| .*WAV.*16/m);
+    }
   }
 });
+
+it('distinguishes render evidence, final PCM sample checks and project metadata', () => {
+  const guide = fs.readFileSync(path.join(skill, 'references/local-audio.md'), 'utf8');
+  const pcm = guide.split(/\n\n/).find(section => section.includes('`wave`')) ?? '';
+  expect(pcm).toMatch(/final (file|WAV|delivery)/i);
+  for (const method of ['getnchannels', 'getsampwidth', 'getframerate', 'getnframes', 'readframes']) {
+    expect(pcm).toContain(method);
+  }
+  expect(pcm).toMatch(/truncat|short read/i);
+  expect(guide).toMatch(/receipt.*sha256/i);
+  expect(guide).toMatch(/audio -- probe.*project.*input_path/);
+  expect(guide).not.toMatch(/\$\{?ORKAS_\w*FFPROBE/i);
+});
+
+it('probes a project FLAC with bundled tools but rejects a separate delivery outside the project', async () => {
+  seedVoiceFixture('voice-recorded-preserve-zh', root);
+  const dir = path.join(root, 'audio'), project = path.join(dir, 'voice-project.json');
+  const flac = path.join(dir, 'track.flac');
+  const encoded = spawnSync(process.env.ORKAS_BUNDLED_FFMPEG!, ['-v', 'error', '-nostdin', '-i',
+    path.join(dir, 'sources/recording.wav'), '-ar', '44100', '-ac', '2', flac], { timeout: 15000 });
+  expect(encoded.status, encoded.stderr?.toString()).toBe(0);
+  delete process.env.ORKAS_FFPROBE;
+  const meta = await audio.execute('probe', { project, input_path: 'track.flac' });
+  expect(meta).toMatchObject({ sample_rate: 44100, channels: 2, audio_streams: [{ codec: 'flac' }] });
+  fs.copyFileSync(flac, path.join(root, 'delivery.flac'));
+  await expect(audio.execute('probe', { project, input_path: '../delivery.flac' })).rejects.toMatchObject({ code: 'E_PATH' });
+}, 30000);
 
 it('renders the saved revision returned by a colliding write and reports it for delivery', async () => {
   const id = 'voice-trim-edges';

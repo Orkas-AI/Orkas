@@ -735,7 +735,12 @@ export async function transitionStatus(
     const s = await readState(uid, cid);
     const cur = s.status;
     const next = decide(cur);
-    if (next === null || next === cur) return { changed: false, state: s };
+    if (next === null || next === cur) {
+      // A local run can resume a record whose status survived an interrupted
+      // journal write. Recover its registry entry before the runner proceeds.
+      if (next === 'running') await _trackRunningConversation(uid, cid);
+      return { changed: false, state: s };
+    }
     s.status = next;
     s.last_active_at = nowIso();
     if (next !== 'running') { s.in_flight = []; delete s.in_flight_turns; }
@@ -865,6 +870,18 @@ export function waitingFloorBinding(taskId: string): string {
   return `wait:${taskId}`;
 }
 
+/** The Agent holds the floor of a `hand_off_to` with no Commander work to
+ * resume. It keeps answering the user, including after it asks a question,
+ * until the user picks someone else. */
+export function holdsHandoffWithoutResume(s: StateFile, agentId: string): boolean {
+  const binding = s.active_recipient_handoff_id;
+  const ledger = s.orchestration_ledger;
+  return s.active_recipient === agentId
+    && s.active_recipient_source === 'commander_handoff'
+    && !!binding && !binding.startsWith(waitingFloorBinding(''))
+    && !(ledger && ledger.status !== 'interrupted' && ledger.owner_agent_id === agentId);
+}
+
 /** Give a free floor to a waiting Agent, or bind its existing automatic floor, so the
  * user's next mention-less reply reaches that Agent instead of Commander.
  * A floor someone already holds is never taken: the first Agent to ask keeps
@@ -883,6 +900,7 @@ export async function claimFloorForWaitingTask(
     if (s.active_recipients?.length || (s.active_recipient
       && (s.active_recipient !== agentId || s.active_recipient_source === 'user_selection'))) return false;
     if (s.active_recipient_handoff_id === waitingFloorBinding(taskId)) return false;
+    if (holdsHandoffWithoutResume(s, agentId)) return false;
     s.active_recipient = agentId;
     s.active_recipient_source = 'commander_handoff';
     s.active_recipient_handoff_id = waitingFloorBinding(taskId);

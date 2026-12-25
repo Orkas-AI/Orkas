@@ -19,10 +19,9 @@
  *   tool_progress → {type:'event', event:{stream:'tool', data:{phase:'progress', id, name, message}}}
  *   tool_end   → {type:'event', event:{stream:'tool', data:{phase:'end', id, name, isError, result_preview}}}
  *                + optional errorCode/errorSeverity for recoverable guard rails
- *   retry      → {type:'progress', text: 'retrying · <friendly reason>'} —
- *                the raw reason (e.g. undici "terminated", "fetch failed",
- *                "ECONNRESET") is mapped to a user-facing string via
- *                `friendlyRetryReason`
+ *   retry      → silent current-call draft cleanup for native recovery;
+ *                legacy events without the silent flag keep their localized
+ *                progress display through `friendlyRetryReason`
  *   provider_fallback → non-blocking credential warning; the run continues
  *                       on the next configured candidate
  *   context_status → {type:'event', event:{stream:'context', data:{phase,...}}}
@@ -35,6 +34,7 @@
  * `streamChatWithModel`.
  */
 
+import { ToolApprovalTimings } from './approval-timing';
 import { createLogger } from '../../logger';
 import { t } from '../../i18n';
 import { ALL_CONFIGURED_RATE_LIMITED_MESSAGE } from './rate-limit-messages';
@@ -184,7 +184,13 @@ type AgentErrorMeta = {
   code?: string;
   statusCode?: number;
   providerCode?: string;
+  requestRejected?: true;
 };
+
+function explicitProviderAccessFailure(error: AgentErrorMeta): 'auth' | 'permission' | null {
+  const kind = providerCredentialFailure({ code: error.providerCode }, false);
+  return kind === 'auth' || kind === 'permission' ? kind : null;
+}
 
 function modelFailureDetails(
   error: AgentErrorMeta,
@@ -212,19 +218,28 @@ function modelFailureDetails(
     || code === 'PROVIDER_RETRIES_EXHAUSTED'
     || code === 'RETRY_EXHAUSTED';
   const statusCode = typeof error.statusCode === 'number' ? error.statusCode : 0;
-  const credentialKind = providerCredentialFailure(error);
+  const explicitAccess = explicitProviderAccessFailure(error);
+  const credentialKind = explicitAccess ?? providerCredentialFailure(error);
   const transientKind = classifyTransientNetworkErrorForDisplay(error);
   let failureCode = 'provider_error';
-  let failurePhase: NonNullable<StreamEvent['failurePhase']> = hasVisibleText ? 'model_text' : 'provider_wait';
+  const failurePhase: NonNullable<StreamEvent['failurePhase']> = hasVisibleText ? 'model_text' : 'provider_wait';
 
   if (isStorageFullError(error)) failureCode = 'storage_full';
   else if (code === 'OUTPUT_LIMIT') failureCode = 'provider_max_tokens';
   else if (code === 'PROVIDER_CANDIDATES_UNAVAILABLE') failureCode = 'provider_unavailable';
+  // A structured upstream status remains a service error even when the
+  // request reached the host's connection retry limit.
+  else if (Number.isInteger(statusCode) && statusCode >= 500 && statusCode <= 599
+    && !credentialKind && error.kind !== 'context_overflow' && error.kind !== 'auth' && error.kind !== 'rate_limit') {
+    failureCode = `provider_http_${statusCode}`;
+  }
   // Rotation uses this wrapper for any unclassified failure that ended the
   // candidate chain, including an unchanged request it never retried. A 4xx
   // below it remains an endpoint rejection for advice and dashboards.
+  else if (explicitAccess) failureCode = `provider_${explicitAccess}`;
   else if (code === 'PROVIDER_RETRIES_EXHAUSTED') {
-    failureCode = statusCode >= 400 && statusCode < 500 ? `provider_http_${statusCode}` : 'provider_retries_exhausted';
+    failureCode = statusCode >= 400 && statusCode < 500 ? `provider_http_${statusCode}`
+      : error.requestRejected ? 'provider_request' : 'provider_retries_exhausted';
   }
   else if (code === 'PROVIDER_NO_FIRST_EVENT_TIMEOUT') failureCode = 'provider_no_first_event';
   else if (code === 'PROVIDER_EMPTY_NORMAL') failureCode = 'empty_response_normal';
@@ -240,10 +255,10 @@ function modelFailureDetails(
   else if (code === 'NO_PROVIDER') failureCode = 'provider_not_configured';
   else if (error.kind === 'auth') failureCode = 'provider_auth';
   else if (error.kind === 'rate_limit') failureCode = 'provider_rate_limit';
-  else if (error.kind === 'context_overflow') {
-    failureCode = 'context_overflow';
-    failurePhase = 'compaction';
-  } else if (error.kind === 'timeout') failureCode = 'provider_timeout';
+  // A main-call overflow can occur without a summary attempt, including after
+  // model-free folding. Summary failures have their own context_status receipts.
+  else if (error.kind === 'context_overflow') failureCode = 'context_overflow';
+  else if (error.kind === 'timeout') failureCode = 'provider_timeout';
   else if (/INVALID_REQUEST|INVALID_ARGUMENT|INVALID_SCHEMA|MODEL_NOT_FOUND|UNSUPPORTED_MODEL/.test(code)) failureCode = 'provider_request';
   // An endpoint-level HTTP client rejection (custom/BYOK endpoint gone, bad
   // request without a body, …). The status is syntax-bounded into the code so
@@ -766,6 +781,19 @@ export async function* mapCoreAgentEvents(
   const earlyToolStarts = new Set<string>();
   const toolDeltaNames = new Map<string, string>();
   const toolLifecycleStartedAt = new Map<string, number>();
+  // Starting execution removes its proposal. A missing result for a running
+  // tool must remain uncertain on retry.
+  function* closeUnstartedTools(): Generator<StreamEvent> {
+    for (const [id, name] of toolDeltaNames) {
+      if (earlyToolStarts.has(id)) yield { type: 'event', event: {
+        stream: 'tool', data: { phase: 'end', execution_state: 'skipped', id, name },
+      } };
+      earlyToolStarts.delete(id);
+      toolLifecycleStartedAt.delete(id);
+    }
+    toolDeltaNames.clear();
+  }
+  const approvalTimings = new ToolApprovalTimings();
   const nowMs = opts.nowMs ?? (() => performance.now());
   const failureTracking = modelFailureTrackingState(opts.failureTrackingScope);
   let thinkingSequence = 0;
@@ -778,6 +806,9 @@ export async function* mapCoreAgentEvents(
   let thinkingProgressEmitted = false;
   let lastThinkingProgressMs = 0;
   let pendingUnphasedText: string[] = [];
+  let callDraft = '';
+  let completedFinalText = '';
+  let callHasCommentary = false;
   let allowsEmptyFinal = false;
   // Provider that served the terminal result, for the textless-answer advice.
   let doneProviderId: string | undefined;
@@ -792,7 +823,12 @@ export async function* mapCoreAgentEvents(
     for (const piece of pieces) {
       if (!piece) continue;
       hasAssistantText = true;
-      if (phase === 'final_answer') finalText += piece;
+      if (phase === 'final_answer') {
+        finalText += piece;
+        callDraft += piece;
+      } else {
+        callHasCommentary = true;
+      }
       output.push({ type: 'delta', text: piece, phase });
     }
     return output;
@@ -808,6 +844,9 @@ export async function* mapCoreAgentEvents(
         finalText += text;
         return [];
       }
+      // Classified commentary no longer belongs to the replaceable body.
+      if (callDraft.endsWith(text)) callDraft = callDraft.slice(0, -text.length);
+      callHasCommentary = true;
       return [{ type: 'commentary-finalized', text }];
     }
     return phasedTextEvents(pieces, phase);
@@ -971,6 +1010,7 @@ export async function* mapCoreAgentEvents(
           pendingUnphasedText.push(piece);
           if (opts.streamUnphasedText) {
             hasAssistantText = true;
+            callDraft += piece;
             yield { type: 'delta', text: piece, phase: 'pending' };
           }
         }
@@ -1097,6 +1137,7 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'tool_progress': {
+        if (ev.phase === 'permission') approvalTimings.observe(ev.id, ev.data);
         yield {
           type: 'event',
           event: {
@@ -1132,6 +1173,21 @@ export async function* mapCoreAgentEvents(
         const endToEndDurationMs = observedEndToEndMs === null
           ? executionDurationMs
           : Math.max(observedEndToEndMs, executionDurationMs ?? 0);
+        // The runner's duration includes approval. Only the command's own
+        // receipt measures process time. A later session poll can carry the
+        // previous command's receipt, which does not belong to that poll.
+        const wait = approvalTimings.finish(ev.id);
+        const command = ev.name === 'bash' && ev.execution?.status !== 'start_failed'
+          ? ev.execution?.durationMs : undefined;
+        const timing = !ev.skipped && endToEndDurationMs !== null
+          && (wait !== undefined || command !== undefined)
+          && (command === undefined || (Number.isSafeInteger(command) && command >= 0))
+          && (wait ?? 0) + (command ?? 0) <= endToEndDurationMs
+          ? {
+              total_ms: endToEndDurationMs,
+              ...(wait !== undefined ? { approval_ms: wait } : {}),
+              ...(command !== undefined ? { command_execution_ms: command } : {}),
+            } : undefined;
         earlyToolStarts.delete(ev.id);
         toolDeltaNames.delete(ev.id);
         const skillMeta = skillReadByToolId.get(ev.id) || null;
@@ -1165,6 +1221,7 @@ export async function* mapCoreAgentEvents(
           ...(ev.displayName ? { display_name: ev.displayName } : {}),
           ...(executionDurationMs !== null ? { duration_ms: executionDurationMs } : {}),
           ...(endToEndDurationMs !== null ? { end_to_end_duration_ms: endToEndDurationMs } : {}),
+          ...(timing ? { tool_timing: timing } : {}),
           ...(ev.errorCode ? { errorCode: ev.errorCode } : {}),
           ...(ev.errorSeverity ? { errorSeverity: ev.errorSeverity } : {}),
           ...(ev.fileReadBatch ? { fileReadBatch: ev.fileReadBatch } : {}),
@@ -1200,6 +1257,19 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'retry': {
+        if (ev.resetDraft) {
+          // The failed call has not entered Session. Remove only its visible
+          // draft; completed rounds and process/tool history remain intact.
+          if (callDraft) yield { type: 'draft-discard', text: callDraft, keepChars: completedFinalText.length };
+          pendingUnphasedText = [];
+          callDraft = '';
+          finalText = completedFinalText;
+          yield* closeUnstartedTools();
+          if (callHasCommentary) yield { type: 'delta', text: '\n', phase: 'commentary' };
+          callHasCommentary = false;
+          break;
+        }
+        if (ev.silent) break;
         const statusLabel = providerHttpErrorLabel(ev.model || '', ev.httpStatus);
         const friendly = statusLabel || friendlyRetryReason(ev.reason);
         const prefix = ev.attempt <= 1 ? t('model.retrying') : t('model.retrying_n', { attempt: ev.attempt });
@@ -1268,16 +1338,16 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'provider_call':
-        // `provider_call.stopReason` is the completed model round's structured
-        // terminal marker. It covers providers that return a complete tool
-        // call without streaming `tool_delta` first.
-        for (const event of flushPendingText(
-          ev.outcome === 'completed' && ev.stopReason !== 'tool_use'
-            ? 'final_answer'
-            : 'commentary',
-        )) yield event;
-        // Internal latency telemetry. The user already sees streamed model
-        // output/progress; rendering another row would add noise.
+        // A failure is not a text phase. Keep its pending draft until Runner
+        // either retries (discard) or terminates (the existing failure flush).
+        if (ev.outcome === 'completed') {
+          for (const event of flushPendingText(
+            ev.stopReason !== 'tool_use' ? 'final_answer' : 'commentary',
+          )) yield event;
+          completedFinalText = finalText;
+          callDraft = '';
+          callHasCommentary = false;
+        }
         break;
 
       case 'context_status': {
@@ -1307,17 +1377,7 @@ export async function* mapCoreAgentEvents(
         break;
 
       case 'done': {
-        // A tool_start removes its proposal before execution. Only proposals
-        // still in the map can be closed without inventing a receipt.
-        for (const [id, name] of toolDeltaNames) {
-          if (earlyToolStarts.has(id)) yield {
-            type: 'event',
-            event: { stream: 'tool', data: { phase: 'end', execution_state: 'skipped', id, name } },
-          };
-          earlyToolStarts.delete(id);
-          toolLifecycleStartedAt.delete(id);
-        }
-        toolDeltaNames.clear();
+        yield* closeUnstartedTools();
         const result = ev.result;
         // Only a successful host boundary permits a textless result. A tool
         // call or provider tool_use stop alone does not establish a handoff.
@@ -1347,17 +1407,30 @@ export async function* mapCoreAgentEvents(
         }
         if (result.meta.error) {
           const errorProviderId = opts.outcomeProviderId?.() || result.meta.provider;
-          const upstreamStatus = errorProviderId
+          // A structured context rejection has actionable local guidance.
+          // Its response body can include provider diagnostics and user input.
+          const contextOverflow = result.meta.error.kind === 'context_overflow';
+          const accessFailure = explicitProviderAccessFailure(result.meta.error);
+          const upstreamStatus = errorProviderId && !contextOverflow && !accessFailure
             ? providerHttpErrorLabel(opts.outcomeModelLabel?.() || providerLabel(errorProviderId),
               result.meta.error.statusCode)
             : undefined;
           providerResponse = !!upstreamStatus;
-          error = upstreamStatus || localizeKnownRunnerError(result.meta.error, errorProviderId);
+          error = accessFailure
+            ? t(accessFailure === 'auth' ? 'errors.model_auth_unavailable' : 'errors.model_permission_unavailable')
+            : upstreamStatus || localizeKnownRunnerError(result.meta.error, errorProviderId);
           failureDetails = modelFailureDetails(
             result.meta.error,
             hasAssistantText,
             errorProviderId,
           );
+          const serviceFailure = failureDetails.failureCode?.startsWith('provider_http_5');
+          const networkWrapper = result.meta.error.code === 'PROVIDER_NETWORK_EXHAUSTED';
+          if (serviceFailure) {
+            error = [upstreamStatus, t('errors.model_service_unavailable')].filter(Boolean).join(' ');
+          } else if (networkWrapper && failureDetails.failureCode === 'provider_network' && !result.meta.error.statusCode) {
+            error = t('errors.model_network_unavailable');
+          }
           const endpointDiagnostic = customEndpointDiagnostic(
             failureTracking,
             result.meta.provider,
@@ -1367,7 +1440,11 @@ export async function* mapCoreAgentEvents(
           if (endpointDiagnostic) error = providerResponse ? `${error} ${endpointDiagnostic}` : endpointDiagnostic;
           const capAdvice = maxTokensAdvice(failureTracking, failureDetails.failureCode || '');
           if (capAdvice) error = `${error} ${capAdvice}`;
-          const rejectionAdvice = requestRejectionAdvice(failureTracking, failureDetails.failureCode || '');
+          // In-band rejections retain their original provider text and do not
+          // start a new repeated-request advice streak.
+          const adviceCode = result.meta.error.requestRejected ? '' : failureDetails.failureCode || '';
+          const rejectionAdvice = requestRejectionAdvice(failureTracking, adviceCode);
+
           if (rejectionAdvice) error = `${error} ${rejectionAdvice}`;
           const unproductiveAdvice = customModelUnproductiveAdvice(
             failureTracking,
@@ -1376,11 +1453,11 @@ export async function* mapCoreAgentEvents(
           );
           if (unproductiveAdvice) error = `${error} ${unproductiveAdvice}`;
           if (
-            errorProviderId
-            && (providerResponse || REQUEST_REJECTION_FAILURE_CODES.has(failureDetails.failureCode || ''))
+            errorProviderId && !contextOverflow && !accessFailure
+            && (providerResponse || REQUEST_REJECTION_FAILURE_CODES.has(adviceCode))
           ) {
             const providerDetail = sanitizePublicReasoningSummary(
-              [result.meta.error.providerCode, providerRejectionDetail(result.meta.error)].filter(Boolean).join(' · ')).slice(0, 240);
+              [result.meta.error.providerCode, serviceFailure && networkWrapper ? undefined : providerRejectionDetail(result.meta.error)].filter(Boolean).join(' · ')).slice(0, 240);
             // An unmapped status already shows the provider's text verbatim.
             if (providerDetail && !error.includes(providerDetail)) {
               errorDetail = t('errors.provider_reply_detail', { detail: providerDetail });

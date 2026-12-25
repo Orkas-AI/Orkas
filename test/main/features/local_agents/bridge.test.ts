@@ -147,7 +147,7 @@ async function startTestBridge(opts: {
   projectId?: string;
   automaticTodoTarget?: import('../../../../src/main/features/project_task_record').AutomaticTodoTarget;
   workingDir?: string;
-  onOutputsPublished?: (paths: string[]) => string[];
+  onOutputsPublished?: (paths: string[], options?: import('../../../../src/main/util/output-publication').OutputPublicationOptions) => string[];
   signal?: AbortSignal;
   runId?: string;
   conversationTitle?: string;
@@ -530,7 +530,9 @@ describe('local_agents/bridge › auth + skills', () => {
     fs.writeFileSync(output, 'report');
     const selected: string[][] = [];
     const controller = new AbortController();
-    const bridge = await startTestBridge({ workingDir: workspace, signal: controller.signal, onOutputsPublished: (paths) => {
+    const bridge = await startTestBridge({ workingDir: workspace, signal: controller.signal, onOutputsPublished: (paths, options) => {
+      const prior = path.join(workspace, 'prior.txt');
+      if (paths.includes(prior)) options?.rejections?.set(prior, 'creation_not_verified');
       const accepted = paths.filter((p) => p === output);
       selected.push(accepted);
       return accepted;
@@ -539,14 +541,16 @@ describe('local_agents/bridge › auth + skills', () => {
       id: 1, token: bridge.token, method: 'publish_outputs', params: { paths },
     })).reply as any;
     try {
-      const receipt = (await publish(['report.txt', 'unknown.txt'])).result;
+      const receipt = (await publish(['report.txt', './report.txt', 'prior.txt'])).result;
       expect(receipt).toMatchObject({ evidence_scope: 'turn_output_selection', selection_complete: false,
-        published: 1, requested: 2, outputs: [{ path: output }] });
+        published: 1, requested: 2, outputs: [{ path: output }],
+        rejected: [{ index: 2, reason: 'creation_not_verified' }] });
+      expect(JSON.stringify(receipt)).not.toContain('prior.txt');
       expect(receipt.outputs).toHaveLength(1);
       expect(decodeURIComponent(new URL(receipt.outputs[0].url).pathname).replace(/^\/(?=[A-Za-z]:\/)/, '')).toBe(output.replace(/\\/g, '/'));
       expect((await publish(['../secret'])).ok).toBe(false);
       expect(await publish(['unknown.txt'])).toMatchObject({ ok: true, result: {
-        published: 0, requested: 1, outputs: [], status: 'incomplete', next_action: expect.stringMatching(/check.*paths/i),
+        published: 0, requested: 1, outputs: [], status: 'incomplete', rejected: [{ index: 0, reason: 'not_eligible' }],
       } });
       expect((await publish([])).result).toMatchObject({ evidence_scope: 'turn_output_selection',
         selection_complete: true, published: 0, requested: 0, outputs: [] });
@@ -1896,6 +1900,12 @@ describe('local_agents/bridge › Library project scope', () => {
       expect(text).toMatch(/global total=1 ready=1/);
       expect(text).not.toContain('project total=');
       expect(text).toContain('scope=global path="global-only.md"');
+      const invalid = await rpcOnce(bridge.socketPath, {
+        id: 71, token: bridge.token, method: 'library', params: { action: 'list', scope: 'project' },
+      });
+      expect(invalid.reply).toMatchObject({ ok: false });
+      expect(JSON.stringify(invalid.reply)).toContain('E_BAD_INPUT');
+      expect(JSON.stringify(invalid.reply)).not.toContain('global-only.md');
       expect(text).not.toMatch(/project-hidden\.md/);
 
       const search = await rpcOnce(bridge.socketPath, {

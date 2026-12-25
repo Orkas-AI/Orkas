@@ -86,6 +86,28 @@ it('reconciles lost acceptance before a repeat and never creates a second canoni
   expect(calls).toHaveLength(1);
   expect(await rows()).toHaveLength(1);
 });
+it('repairs a legacy failure from its exact waiting task and rejects a stale retry', async () => {
+  const a = await api(), s = await store(), cid = source.conversationId;
+  const batch = await a.submitSourceRegions(uid, source, 2);
+  await s.claimBatchItem(uid, cid, batch.id, 'r-a', 'attempt-a');
+  await s.settleBatchItem(uid, cid, batch.id, 'r-a', 'attempt-a',
+    { status: 'failed', errorCode: 'execution_failed', replyMessageId: 'ask' });
+  const task = { cid, source_msg_id: batch.id, created_by: 'user', assignee: 'commander',
+    turn_id: 'attempt-a', task_id: 'task-a', status: 'waiting_input', result_msg_id: 'ask' };
+  taskRows.push(task, { ...task, task_id: 'other-task', source_msg_id: 'another-batch', status: 'failed' });
+  await fs.appendFile(path.join(root, uid, cid, 'main.jsonl'), JSON.stringify({
+    id: 'ask', from: 'commander', to: ['user'], turn_id: 'attempt-a', turn_end: true, task_id: 'task-a',
+    region_item: { batchId: batch.id, regionId: 'r-a', attemptId: 'attempt-a', status: 'failed' },
+  }) + '\n');
+  active = false;
+  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a', 'attempt-a'))
+    .rejects.toMatchObject({ code: 'item_not_failed' });
+  const reopened = await a.inspectSourceBatchStatus(uid, source, batch.id);
+  expect(reopened.batch.items[0]).toMatchObject({ status: 'waiting_input', replyMessageId: 'ask' });
+  expect(reopened.batch.items[0]).not.toHaveProperty('failedAttemptId');
+  expect(calls).toHaveLength(1);
+  expect((await rows()).filter(row => row.from === 'user')).toHaveLength(1);
+});
 it('manual retry keeps completed evidence and retries only the failed identity without another user message', async () => {
   const a = await api(), s = await store();
   const batch = await a.submitSourceRegions(uid, source, 2);
@@ -94,12 +116,12 @@ it('manual retry keeps completed evidence and retries only the failed identity w
   await s.claimBatchItem(uid, source.conversationId, batch.id, 'r-b', 'attempt-b');
   await s.settleBatchItem(uid, source.conversationId, batch.id, 'r-b', 'attempt-b', { status: 'failed', errorCode: 'provider_error' });
   active = false;
-  const retried = await a.retrySourceBatchItem(uid, source, batch.id, 'r-b');
+  const retried = await a.retrySourceBatchItem(uid, source, batch.id, 'r-b', 'attempt-b');
   expect(retried.items[0]).toMatchObject({ status: 'completed', attempts: 1, replyMessageId: 'reply-a' });
   expect(retried.items[1]).toMatchObject({ status: 'queued', attempts: 1 });
   expect(calls[1].regionResumeMessage.id).toBe(batch.id);
   expect(await rows()).toHaveLength(1);
-  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a')).rejects.toMatchObject({ code: 'item_not_failed' });
+  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a', 'attempt-a')).rejects.toMatchObject({ code: 'item_not_failed' });
 });
 it('does not replay uncertain work after restart even if its terminal receipt is missing', async () => {
   const a = await api(), s = await store();
@@ -184,7 +206,8 @@ it.each([true, false])('restores bubbleless task completions individually withou
     const attempt = `attempt-${i}`;
     await s.claimBatchItem(uid, cid, batch.id, item.region.id, attempt);
     await s.settleBatchItem(uid, cid, batch.id, item.region.id, attempt, { status: 'failed', errorCode: 'execution_failed' });
-    taskRows.push({ cid, source_msg_id: batch.id, created_by: 'user', turn_id: attempt, task_id: `task-${i}`, status: !i || both ? 'done' : 'failed' });
+    taskRows.push({ cid, source_msg_id: batch.id, created_by: 'user', assignee: 'commander',
+      turn_id: attempt, task_id: `task-${i}`, status: !i || both ? 'done' : 'failed' });
   }
   taskRows.push({ ...taskRows[1], source_msg_id: 'another-batch', status: 'done' });
   active = false;
@@ -192,7 +215,7 @@ it.each([true, false])('restores bubbleless task completions individually withou
     const view = await a.inspectSourceBatchView(uid, source, batch.id);
     expect(view.batch.items.map(item => item.status)).toEqual(['completed', both ? 'completed' : 'failed']);
   }
-  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a')).rejects.toMatchObject({ code: 'item_not_failed' });
+  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a', 'attempt-0')).rejects.toMatchObject({ code: 'item_not_failed' });
   expect(calls).toHaveLength(1);
 });
 
@@ -215,7 +238,7 @@ it('reads historical batch status without reading a changed source, but still re
   expect(view.batch.items[0]).not.toHaveProperty('attemptId');
   await expect(a.inspectSourceBatchView(uid, source, batch.id)).rejects.toMatchObject({ code: 'source_changed' });
   await expect(a.resumeSourceBatch(uid, source, batch.id)).rejects.toMatchObject({ code: 'source_changed' });
-  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a')).rejects.toMatchObject({ code: 'source_changed' });
+  await expect(a.retrySourceBatchItem(uid, source, batch.id, 'r-a', 'attempt-a')).rejects.toMatchObject({ code: 'source_changed' });
   expect(calls).toHaveLength(1);
   conversationDenied = true;
   await expect(a.inspectSourceBatchStatus(uid, source, batch.id)).rejects.toMatchObject({ code: 'permission_denied' });

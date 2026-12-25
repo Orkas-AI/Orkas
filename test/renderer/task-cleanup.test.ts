@@ -181,7 +181,7 @@ describe('inline history cleanup', () => {
     const original = h.invoke.getMockImplementation()!;
     const stop = h.scope.stopPolling = vi.fn();
     const seen: boolean[] = [];
-    const removing = (cid: string) => h.scope.window.TaskCleanupNavigation.isRemoving?.(cid) === true;
+    const removing = h.scope.window.TaskCleanupNavigation.isRemoving;
     h.invoke.mockImplementation(async (channel, payload) => {
       if (channel.endsWith('remove')) {
         seen.push(removing(payload.cid), removing('other'));

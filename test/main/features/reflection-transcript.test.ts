@@ -152,7 +152,7 @@ describe('reflection-transcript › parseMsgWrapper', () => {
   it('extracts from + inner text from a well-formed wrapper', async () => {
     const { _internals } = await loadModule();
     const r = _internals.parseMsgWrapper('<msg from="user" to="commander">\nhello\n</msg>');
-    expect(r).toEqual({ from: 'user', inner: 'hello' });
+    expect(r).toEqual({ from: 'user', to: ['commander'], inner: 'hello' });
   });
 
   it('treats unwrapped text as user (defensive default)', async () => {
@@ -247,6 +247,20 @@ describe('reflection-transcript › renderSignalEntry', () => {
     const e = _internals.renderSignalEntry(sig({ type: 'silence' }));
     expect(e?.kind).toBe('system');
     expect(e?.text).toContain('no user response');
+  });
+
+  it('distinguishes a submitted default from a blank field in the reflection transcript', async () => {
+    const { _internals } = await loadModule();
+    const { buildFormLeftBlankSignals } = await import('../../../src/main/features/expert_signals/extractors/event');
+    const signals = buildFormLeftBlankSignals({
+      cid: 'c1', aid: 'a1', turn_id: 't1', msg_id: 'm1',
+      fields: [{ id: 'budget', default: 'confirm', required: true }, { id: 'note' }],
+      values: { budget: 'confirm', note: '' },
+    });
+    const text = signals.map(event => _internals.renderSignalEntry(sig(event))?.text);
+    expect(text[0]).toMatch(/budget.*default|default.*budget/i);
+    expect(text[0]).not.toMatch(/blank/i);
+    expect(text[1]).toContain('blank');
   });
 
   it('renders form_left_blank distinguishing required field', async () => {
@@ -350,6 +364,18 @@ describe('reflection-transcript › buildTranscript', () => {
     expect(i1).toBeLessThan(i2);
     expect(i2).toBeLessThan(i3);
     expect(i3).toBeLessThan(i4);
+  });
+
+  it('withdraws legacy evidence when a contributing member session changes', async () => {
+    const { sessionId, gmemberSessionId } = writeConv(TEST_UID, { cid: 'legacy', agentId: 'agent-x' });
+    writeSessionJsonl(TEST_UID, sessionId, [userMsg('question', 100)]);
+    writeSessionJsonl(TEST_UID, gmemberSessionId, [agentMsg('first answer', 200)]);
+    const { buildTranscript, reflectionWindowsCurrent } = await loadModule();
+    const selected = await buildTranscript(TEST_UID, 'agent-x', 0, 5000, { progress: {} });
+    expect(selected.text).toContain('first answer');
+    expect(await reflectionWindowsCurrent(TEST_UID, 'agent-x', selected.windows!)).toBe(true);
+    writeSessionJsonl(TEST_UID, gmemberSessionId, [agentMsg('revised answer', 200)]);
+    expect(await reflectionWindowsCurrent(TEST_UID, 'agent-x', selected.windows!)).toBe(false);
   });
 
   it('uses gconv assistant for _default agent (no gmember)', async () => {
@@ -778,7 +804,8 @@ describe('reflection evidence budget and complete conversation', () => {
     const file = conversationMessageReadFile(TEST_UID, 'full');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const records = [
-      { id: 'a', ts: new Date(100).toISOString(), from: 'user', to: ['commander'], text: 'original request' },
+      { id: 'a', ts: new Date(100).toISOString(), from: 'user', to: ['commander'], text: 'original request',
+        todo_cards: [{ project_id: '', task_id: 't_123456abcdef', status: 'todo', content: 'PRIVATE forwarded snapshot' }] },
       { id: 'b', ts: new Date(200).toISOString(), from: 'agent-y', to: ['user'], text: 'other agent ' + 'Y'.repeat(2000),
         process: [{ type: 'event', event: { stream: 'thinking', data: { text: 'PRIVATE THOUGHT' } } }] },
       { id: 'c', ts: new Date(300).toISOString(), from: 'agent-x', to: ['user'], text: 'current reply' },
@@ -813,7 +840,7 @@ describe('reflection-transcript › selection rule', () => {
     expect(rule(conv('b'), Number.NaN, { ms: 1_000 })).toBe(false);
   });
 
-  it('assigns conversations to Commander or to the named agents that joined them', async () => {
+  it('treats the roster as a preliminary scope and excludes legacy bindings from Commander', async () => {
     const { conversationBelongsToAgent: owns } = await loadModule();
     const none = new Set<string>();
     const c = (extra: Record<string, unknown>) => ({ conversation_id: 'c', agent_id: '', ...extra }) as any;
@@ -822,5 +849,270 @@ describe('reflection-transcript › selection rule', () => {
     expect(owns(c({ agent_ids: ['x'] }), 'x', none)).toBe(true);
     expect(owns(c({ agent_ids: ['x'] }), 'y', none)).toBe(false);
     expect(owns(c({}), 'y', new Set(['c']))).toBe(true);
+  });
+
+  it('includes old session requests to a specialist in the global review', async () => {
+    const { sessionId } = writeConv(TEST_UID, { cid: 'legacy-routing', agentId: '' });
+    const messages = [agentMsg('old response', 100), userMsg('writer only', 200, 'user', 'writer')];
+    writeSessionJsonl(TEST_UID, sessionId, messages);
+    const { buildTranscript } = await loadModule();
+    expect((await buildTranscript(TEST_UID, '_default', 100)).text).toContain('writer only');
+    writeSessionJsonl(TEST_UID, sessionId, [...messages, userMsg('both actors', 300, 'user', 'writer,commander')]);
+    expect((await buildTranscript(TEST_UID, '_default', 100)).text).toContain('both actors');
+  });
+});
+
+describe('reflection-transcript › participant scope', () => {
+  async function task(cid: string, rows: any[], agentIds: string[] = []) {
+    writeConv(TEST_UID, { cid, agentId: '', title: `Task ${cid}` });
+    if (agentIds.length) {
+      const idxPath = path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json');
+      const list = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      Object.assign(list[0], { agent_ids: agentIds, commander_in_chat: true, participant_summary_updated_at: list[0].updated_at });
+      fs.writeFileSync(idxPath, JSON.stringify(list));
+    }
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(TEST_UID, cid);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  }
+  const row = (id: string, ms: number, from: string, text: string, extra: Record<string, unknown> = {}) =>
+    ({ id, ts: new Date(ms).toISOString(), from, to: from === 'user' ? ['commander'] : ['user'], text, ...extra });
+
+  it('keeps global review incremental and limits specialist review to active participants', async () => {
+    const { buildTranscript } = await loadModule();
+    const cid = 'handoff';
+    const actors = ['_default', 'writer', 'editor'];
+    await task(cid, [
+      row('a', 100, 'commander', 'coordinate', { to: ['writer', 'editor'] }),
+      row('b', 101, 'editor', 'first draft'),
+    ], actors.slice(1));
+    const review = (actor: string, since: number, progress = {}) =>
+      buildTranscript(TEST_UID, actor, since, undefined, { progress });
+    const previous = await Promise.all(actors.map(actor => review(actor, 0)));
+    for (const result of previous) expect(result.text).toContain('first draft');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    fs.appendFileSync(conversationMessageReadFile(TEST_UID, cid), [
+      row('c', 102, 'user', 'ask writer about commander', { to: ['writer'] }),
+      row('d', 103, 'commander', 'removed', { deleted_at: 'gone' }),
+      row('e', 104, 'writer', 'revised'),
+    ].map(record => JSON.stringify(record) + '\n').join(''));
+    const skipped = await review('editor', 101, previous[2].progress);
+    expect(skipped.text).toBe('');
+    expect(skipped.windows ?? []).toHaveLength(0);
+    expect(skipped.remaining).toBe(0);
+    for (const i of [0, 1]) {
+      const result = await review(actors[i], 101, previous[i].progress);
+      expect(result.text).toContain('ask writer');
+      expect(result.text).toContain('revised');
+      expect(result.text).not.toMatch(/first draft|removed/);
+      expect(result.windows?.[0].before).toBe(2);
+      expect((await review(actors[i], 104, result.progress)).text).toBe('');
+    }
+    expect((await review('editor', 101)).text).toBe('');
+  });
+
+  it('binds history to the reviewing actor and batch even when another live chat has the same search term', async () => {
+    const { buildTranscript } = await loadModule();
+    const { createChatHistoryTool } = await import('../../../src/main/model/core-agent/chat-history-tools');
+    await task('shared', [row('a', 100, 'writer', 'decision from writer')], ['writer']);
+    await task('private', [row('b', 150, 'user', 'decision from commander')]);
+    const lookup = async (agentId: string) => {
+      const { windows } = await buildTranscript(TEST_UID, agentId, 0, 5000, { progress: {} });
+      const tool = createChatHistoryTool({ userId: TEST_UID, reflection: { agentId, windows: windows! } });
+      return (cid: string) => tool.execute({ action: 'search', query: 'decision', cid }, { state: {} } as any);
+    };
+    const commander = await lookup('_default');
+    const writer = await lookup('writer');
+    expect((await commander('private')).content).toContain('decision from commander');
+    expect((await commander('shared')).content).toContain('decision from writer');
+    expect((await writer('shared')).content).toContain('decision from writer');
+    expect((await writer('private')).isError).toBe(true);
+    await task('later', [row('c', 200, 'user', 'decision outside this batch')]);
+    expect((await commander('later')).isError).toBe(true);
+  });
+
+  it('includes a private task addressed only to a specialist in global review', async () => {
+    await task('solo', [row('a', 100, 'user', 'question', { to: ['writer'] }),
+      row('b', 110, 'writer', 'reply')], ['writer']);
+    const { buildTranscript } = await loadModule();
+    expect((await buildTranscript(TEST_UID, '_default', 0)).text).toContain('question');
+    expect((await buildTranscript(TEST_UID, 'writer', 0)).text).toContain('question');
+  });
+
+});
+
+describe('incremental reflection and on-demand evidence', () => {
+  async function fixture() {
+    writeConv(TEST_UID, { cid: 'increment', agentId: '' });
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(TEST_UID, 'increment');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const save = (texts: string[]) => fs.writeFileSync(file, texts.map((text, i) => JSON.stringify({
+      id: 'row' + i, from: 'user', to: ['commander'], ts: new Date(100 + i).toISOString(), text,
+      ...(i === 1 ? { deleted_at: 'gone' } : {}),
+      process: [{ type: 'progress', text: 'hidden-process' }],
+    })).join('\n') + '\n');
+    const before = ['first option', 'deleted', 'second option'];
+    save(before);
+    const { buildTranscript } = await loadModule();
+    const first = await buildTranscript(TEST_UID, '_default', 0, 5000, { progress: {} });
+    save([...before, 'choose second']);
+    const second = await buildTranscript(TEST_UID, '_default', 102, 5000, { progress: first.progress });
+    return { first, second, save, before, buildTranscript };
+  }
+
+  it('fits earlier evidence only after fresh work, retaining its exact scope and progress', async () => {
+    const { first, second, buildTranscript } = await fixture();
+    const row = { cid: 'increment', before: 0, end: first.progress!.increment };
+    const read = (budget: number, item: typeof row & { projectId?: string } = row) => buildTranscript(TEST_UID, '_default', 102, budget,
+      { progress: first.progress, deferred: [item] });
+    const combined = await read(5000);
+    expect(combined.text).toContain('first option');
+    expect(combined.text.match(/choose second/g)).toHaveLength(1);
+    expect(combined.text).not.toMatch(/deleted|hidden-process/);
+    expect(combined.progress).toEqual(second.progress);
+    expect(combined.through).toEqual(second.through);
+    expect(combined.includedDeferred).toEqual([row]);
+    const tight = await read(second.stats.estimatedTokens + 22);
+    expect(tight.text).toBe(second.text);
+    expect(tight.includedDeferred?.length ?? 0).toBe(0);
+    expect((await read(5000, { ...row, end: { ...row.end, digest: 'a'.repeat(64) } })).text).toBe(second.text);
+    expect((await read(5000, { ...row, projectId: 'another' })).text).toBe(second.text);
+    const idle = await buildTranscript(TEST_UID, '_default', 103, 5000, { progress: second.progress, deferred: [row] });
+    expect(idle.text).toBe('');
+  });
+
+  it('sends only the append and rechecks changed prefixes, even same-length edits', async () => {
+    const { first, second, save, buildTranscript } = await fixture();
+    expect(second.text).toContain('choose second');
+    expect(second.text).not.toContain('option');
+    expect(second.stats.estimatedTokens).toBeLessThan(first.stats.estimatedTokens);
+    save(['third option', 'deleted', 'second option', 'choose second', 'confirm']);
+    const edited = await buildTranscript(TEST_UID, '_default', 103, 5000, { progress: second.progress });
+    expect(edited.text).toContain('third option');
+    expect(edited.text).toContain('confirm');
+  });
+
+  it('reads live dialogue with authorship and rejects broader task selectors and hidden records', async () => {
+    const { second, save } = await fixture();
+    const { createChatHistoryTool } = await import('../../../src/main/model/core-agent/chat-history-tools');
+    const tool = createChatHistoryTool({ userId: TEST_UID, reflection: { agentId: '_default', windows: second.windows! } });
+    const call = (params: object) => tool.execute({ action: 'read', cid: 'increment', ...params }, { state: {} } as any);
+    const read = await call({});
+    expect(read.content).toContain('first option');
+    expect(read.content).toContain('second option');
+    expect(read.content).toContain('choose second');
+    expect(read.content).not.toMatch(/hidden-process|deleted/);
+    expect(JSON.parse((await call({ action: 'search', query: 'hidden-process' })).content).messages).toEqual([]);
+    expect((await call({ action: 'search', query: 'second' })).content).toContain('second option');
+    expect((await call({ action: 'search', query: 'missing' })).isError).toBeFalsy();
+    for (const bad of [{ scope: 'all' }, { scope: 'project' }, { cid: 'elsewhere' }, { action: 'list' },
+      { action: 'read_process' }, { action: 'read_output' }, { include_process: true }, { before: 5 }]) {
+      expect((await call(bad)).isError).toBe(true);
+    }
+    save(['updated decision']);
+    const latest = await call({});
+    expect(latest.content).toContain('updated decision');
+    expect(latest.content).not.toContain('first option');
+  });
+
+  it('continues a bounded search from the live end even when the first page has no hit', async () => {
+    const { first, save } = await fixture();
+    const { createChatHistoryTool } = await import('../../../src/main/model/core-agent/chat-history-tools');
+    const tool = createChatHistoryTool({ userId: TEST_UID, reflection: { agentId: '_default', windows: first.windows! } });
+    save(['old decision', 'deleted', ...Array(128).fill('unrelated')]);
+    const find = async (page = {}) => JSON.parse((await tool.execute({
+      action: 'search', cid: 'increment', query: 'decision', ...page,
+    }, { state: {} } as any)).content);
+    const newest = await find();
+    expect(newest.messages).toEqual([]);
+    expect(newest.before).toBeGreaterThan(0);
+    const prior = await find({ before: newest.before });
+    expect(prior.messages).toHaveLength(1);
+    expect(prior.messages[0]).toContain('old decision');
+    expect(prior.before).toBeUndefined();
+  });
+
+  it('revokes a project lookup after removing the Agent even when the conversation still names it', async () => {
+    const projects = await import('../../../src/main/features/projects');
+    const project = await projects.createProject(TEST_UID, 'Review project');
+    if (!project.ok) throw new Error('project fixture failed');
+    const projectId = project.project.project_id;
+    await projects.addAgentBinding(TEST_UID, projectId, 'writer');
+    writeConv(TEST_UID, { cid: 'owned', agentId: 'writer', projectId });
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(TEST_UID, 'owned');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      { id: 'a', from: 'writer', text: 'Authorized project note' },
+      { id: 'b', from: 'commander', dispatch: true, text: 'Internal dispatch' },
+    ].map(message => JSON.stringify({ ...message, ts: new Date(100).toISOString() })).join('\n') + '\n');
+    const { createChatHistoryTool } = await import('../../../src/main/model/core-agent/chat-history-tools');
+    const { historyMessageIndex } = await import('../../../src/main/features/chat-history-records');
+    const window = { cid: 'owned', projectId, stamp: (await historyMessageIndex(TEST_UID, 'owned')).stamp, before: 0 };
+    const tool = createChatHistoryTool({ userId: TEST_UID, reflection: { agentId: 'writer', windows: [window] } });
+    const read = () => tool.execute({ action: 'read', cid: 'owned' }, { state: {} } as any);
+    const { reflectionWindowVisible } = await loadModule();
+    expect(await reflectionWindowVisible(TEST_UID, 'writer', window)).toBe(true);
+    const authorized = await read();
+    expect(authorized.content).toContain('Authorized project note');
+    expect(authorized.content).not.toContain('Internal dispatch');
+    await projects.removeAgentBinding(TEST_UID, projectId, 'writer');
+    expect(await reflectionWindowVisible(TEST_UID, 'writer', window)).toBe(false);
+    expect((await read()).isError).toBe(true);
+  });
+
+  it('refuses a deleted conversation and a different account even with an intact history file', async () => {
+    const { second } = await fixture();
+    const { reflectionWindowVisible } = await loadModule();
+    const window = second.windows![0];
+    const users = await import('../../../src/main/features/users');
+    users.activateUser('switched');
+    expect(await reflectionWindowVisible(TEST_UID, '_default', window)).toBe(false);
+    users.activateUser(TEST_UID);
+    fs.writeFileSync(path.join(tmpDir, TEST_UID, 'cloud', 'chats', '_index.json'), '[]');
+    expect(await reflectionWindowVisible(TEST_UID, '_default', window)).toBe(false);
+  });
+
+  it('keeps later messages available after one oversized record exhausts its retry budget', async () => {
+    const { first, before, save, buildTranscript } = await fixture();
+    save([...before, 'x'.repeat(10000), 'later lesson']);
+    const failed = await buildTranscript(TEST_UID, '_default', 102, 300, { progress: first.progress });
+    expect(failed.capacityExceeded).toBe(true);
+    expect(failed.through?.ms).toBe(102);
+    expect(failed.progress?.increment.count).toBe(4);
+    const next = await buildTranscript(TEST_UID, '_default', 102, 300, { progress: failed.progress });
+    expect(next.text).toContain('later lesson');
+    expect(next.through?.ms).toBe(104);
+  });
+
+  it('can resume after a previously oversized last row when new messages arrive later', async () => {
+    const { first, before, save, buildTranscript } = await fixture();
+    const oversized = 'x'.repeat(10000);
+    save([...before, oversized]);
+    const cap = await buildTranscript(TEST_UID, '_default', 102, 300, { progress: first.progress });
+    expect(cap.capacityExceeded).toBe(true);
+    save([...before, oversized, 'later lesson']);
+    const next = await buildTranscript(TEST_UID, '_default', 103, 300, { progress: cap.progress ?? first.progress });
+    expect(next.text).toContain('later lesson');
+    expect(next.text).not.toContain(oversized);
+    expect(next.through?.ms).toBe(104);
+  });
+
+  it('resumes large conversations without skipping the oldest unread messages', async () => {
+    const { first, before, save, buildTranscript } = await fixture();
+    const more = Array.from({ length: 6 }, (_, i) => 'segment-' + i + ' ' + 'x'.repeat(350));
+    save([...before, ...more]);
+    let progress = first.progress;
+    const seen: string[] = [];
+    for (let page = 0; page < 6; page++) {
+      const result = await buildTranscript(TEST_UID, '_default', 102, 300, { progress });
+      seen.push(...(result.text.match(/segment-\d/g) ?? []));
+      progress = result.progress;
+      if (!result.remaining) break;
+      expect(result.through?.ms ?? 102).toBe(102);
+    }
+    expect(seen).toEqual(more.map((_, i) => 'segment-' + i));
   });
 });

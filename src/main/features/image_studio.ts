@@ -1012,8 +1012,11 @@ export async function inspectImageStudioProject(
   const sourceRef = explicitRasterAbsPath || (manifest.raster_source ? path.resolve(projectDir, manifest.raster_source) : '');
   const sourceAbs = sourceRef ? path.resolve(sourceRef) : '';
   if (!sourceAbs) pushIssue(blockers, 'E_RASTER_SOURCE_REQUIRED', 'raster_source or input_path is required for a raster; use entry for an HTML composition.');
-  else if (!isPathAllowed(sourceAbs, [projectDir])) pushIssue(blockers, 'E_RASTER_SOURCE_OUTSIDE_PROJECT', 'The raster source must stay inside the image project.');
-  else if (explicitRasterAbsPath && sourceAbs === read.manifestPath) {
+  else if (!isPathAllowed(sourceAbs, [projectDir])) {
+    pushIssue(blockers, 'E_RASTER_SOURCE_OUTSIDE_PROJECT', explicitRasterAbsPath
+      ? 'The raster source must stay inside the image project. Resolve input_path from the workspace, including the project_dir prefix, or omit it for a valid manifest raster_source.'
+      : 'The raster source must stay inside the image project. Set raster_source relative to the folder containing image-manifest.json.');
+  } else if (explicitRasterAbsPath && sourceAbs === read.manifestPath) {
     pushIssue(blockers, 'E_RASTER_SOURCE_INVALID', 'input_path points to image-manifest.json. Omit input_path to use the project raster binding, or pass the path of a project-local raster image.');
   }
   if (blockers.length) return { ok: false, route: manifest.route, blockers, advisories, resources: [], manifest };

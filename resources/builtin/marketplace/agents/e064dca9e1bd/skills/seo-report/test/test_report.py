@@ -563,6 +563,39 @@ class MergeCoverageTest(unittest.TestCase):
         self.assertEqual(merged["data"]["dimension_scores"]["performance"], 88)
 
 
+class HealthScoreLabelTest(unittest.TestCase):
+    """2026-12-02 orkas.ai and 2026-12-13 nintendo.co.jp: the plan of a
+    diagnosis gave one bare health score, the merge of every finding in the
+    report, while tech.json held seo-tech-audit's own score; both runs called
+    the merged score the technical SEO health. A merged report names both."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.audit = os.path.join(self.tmp, "tech.json")
+        with open(self.audit, "w", encoding="utf-8") as fh:
+            json.dump(AUDIT, fh)
+
+    def test_a_merged_report_names_both_scores(self):
+        content = os.path.join(self.tmp, "content.json")
+        with open(content, "w", encoding="utf-8") as fh:
+            json.dump({"ok": True, "data": {"findings": [{"id": "thin_content", "dimension": "content",
+                       "severity": "high", "title": "Thin content", "evidence": "120 words",
+                       "recommendation": "Expand the page.", "leading_indicator": "word count above 300",
+                       "failure_criterion": "still under 300 words", "data_tier": "Measured"}]}}, fh)
+        env = report_main(["--audit", self.audit, "--add", content])
+        # 100 - (25 + 12 + 6 + 12): the merge recomputes from every finding.
+        self.assertEqual((env["health_score"], env["technical_health_score"]), (45, 51))
+        self.assertIn("\n- Health score: 45/100 from every check in this report (covers assessed checks only)\n"
+                      "- Technical checks alone (seo-tech-audit): 51/100\n", env["action_plan_md"])
+
+    def test_a_single_audit_keeps_its_one_score(self):
+        env = report_main(["--audit", self.audit])
+        self.assertEqual(env["health_score"], 51)
+        self.assertNotIn("technical_health_score", env)
+        self.assertIn("\n- Health score: 51/100\n- Findings:", env["action_plan_md"])
+        self.assertNotIn("Technical checks alone", env["action_plan_md"])
+
+
 class LocalFileDisclosureTest(unittest.TestCase):
     """What the user reads must say the live page was not requested.
 
@@ -752,6 +785,46 @@ class DataTierGateTest(unittest.TestCase):
 
     def test_tier_vocabulary_is_the_documented_three(self):
         self.assertEqual(set(_DATA_TIERS), {"Measured", "Estimated", "unverified"})
+
+
+
+class OpeningNotAssessedTest(unittest.TestCase):
+    """2026-12-13 requester decision A: an answer-first check that could not
+    find a prose opening is reported as not assessed in the plan, for the
+    content audit and for the GEO score alike, and is not ranked."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def _write(self, name, obj):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        return path
+
+    def test_both_answer_first_checks_are_disclosed_and_neither_is_ranked(self):
+        reason = "no prose opening outside page chrome"
+        content = {"ok": True, "data": {"content_score": 100, "findings": [], "summary": {"total": 0},
+                   "not_assessed": [{"dimension": "content", "check": "answer_first", "reason": reason}]}}
+        geo = {"ok": True, "data": {"geo_score": 80,
+               "geo_dimensions": {"citability": None, "structure": 80, "multimodal": 70, "authority": 80, "technical": 90},
+               "not_assessed": [{"dimension": "citability", "check": "answer_first", "reason": reason}],
+               "entity_status": "partial", "geo_recommendations": []}}
+        env = report_main(["--audit", self._write("audit.json", AUDIT), "--add", self._write("content.json", content),
+                           "--geo", self._write("geo.json", geo)])
+        plan = env["action_plan_md"]
+        header, geo_section = plan.split("## GEO (Generative Engine Optimization)")
+        self.assertIn("answer_first (content) — " + reason, header)
+        self.assertIn("- Not assessed: answer_first (citability) — " + reason, geo_section)
+        self.assertNotIn("No direct answer in the opening", plan)
+        self.assertNotIn("No extractable answer up top", plan)
+
+    def test_a_geo_score_without_gaps_adds_no_disclosure(self):
+        geo = {"ok": True, "data": {"geo_score": 80, "geo_dimensions": {"citability": 60}, "not_assessed": [],
+               "entity_status": "partial", "geo_recommendations": []}}
+        env = report_main(["--audit", self._write("audit.json", AUDIT), "--geo", self._write("geo.json", geo)])
+        geo_section = env["action_plan_md"].split("## GEO (Generative Engine Optimization)")[1]
+        self.assertNotIn("Not assessed", geo_section)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,326 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "One Clean Flip",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01-1",
+          "asset": "teaser",
+          "in": 0,
+          "dur": 2
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "One clean flip"
+        }
+      },
+      "design": {
+        "action": "Preview the lift, flip and landing on the same black griddle.",
+        "camera": "Close oblique view over the griddle.",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "The flip",
+        "scene": "The leading edge of a spatula meets the pancake. Preview the lift, flip and landing on the same black griddle. The pancake lands with the browned side up.",
+        "start": "The leading edge of a spatula meets the pancake.",
+        "end": "The pancake lands with the browned side up.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Let the initial beat stop.",
+        "accept": "Keep the lower edge of the cake visible.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s02",
+      "clips": [
+        {
+          "id": "v-s02-1",
+          "asset": "pour",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "caption": {
+          "value": "Pour the batter into the center."
+        }
+      },
+      "narration": {
+        "text": "Pour the batter into the center.",
+        "asset": "voice-s02"
+      },
+      "design": {
+        "action": "Pour a narrow stream of batter in the middle.",
+        "camera": "High three-quarter food close-up.",
+        "need": "edit",
+        "carry": "none",
+        "join": "reset",
+        "purpose": "Pour the batter",
+        "scene": "The spoon hovers over a dark griddle. Pour a narrow stream of batter in the middle. A round pool settles on the pan.",
+        "start": "The spoon hovers over a dark griddle.",
+        "end": "A round pool settles on the pan.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Batter meets hot iron.",
+        "bridge": "Cut back to the start of the recipe.",
+        "accept": "One round pancake forms.",
+        "screen_summary": "",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-02",
+        "cue_in": 10,
+        "cue_out": 103,
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s03",
+      "clips": [
+        {
+          "id": "v-s03-1",
+          "asset": "slide",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "caption": {
+          "value": "Slide the spatula under the middle."
+        }
+      },
+      "narration": {
+        "text": "Slide the spatula under the middle.",
+        "asset": "voice-s03"
+      },
+      "design": {
+        "action": "Work the broad blade under the centre of the pancake.",
+        "camera": "Stay on the blade and its contact with the pan.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Slide the spatula",
+        "scene": "The edges have set. Work the broad blade under the centre of the pancake. The turner is under the pancake.",
+        "start": "The edges have set.",
+        "end": "The turner is under the pancake.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A soft metal scrape.",
+        "bridge": "Let the cooking interval pass in the cut.",
+        "accept": "The spatula goes underneath the cake.",
+        "screen_summary": "",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-03",
+        "cue_in": 10,
+        "cue_out": 103,
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s04",
+      "clips": [
+        {
+          "id": "v-s04-1",
+          "asset": "turn",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Real time"
+        }
+      },
+      "design": {
+        "action": "Turn the wrist once so the cooked side comes up.",
+        "camera": "Show the lift and landing together.",
+        "need": "edit",
+        "carry": "none",
+        "join": "action",
+        "purpose": "Real time",
+        "scene": "The blade supports the pancake. Turn the wrist once so the cooked side comes up. The pancake lands flat.",
+        "start": "The blade supports the pancake.",
+        "end": "The pancake lands flat.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Leave the tap of the pancake audible.",
+        "bridge": "Keep the same blade in shot.",
+        "accept": "One turn and one landing.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-04",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s05",
+      "clips": [
+        {
+          "id": "v-s05-1",
+          "asset": "replay",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Half-speed replay"
+        },
+        "caption": {
+          "value": "Lift, turn, and let it land."
+        }
+      },
+      "narration": {
+        "text": "Lift, turn, and let it land.",
+        "asset": "voice-s05"
+      },
+      "design": {
+        "action": "Play two seconds from the turn again at half speed with the label in view.",
+        "camera": "Repeat the unobstructed angle on the pan and blade.",
+        "need": "edit",
+        "carry": "none",
+        "join": "reset",
+        "purpose": "Half-speed replay",
+        "scene": "The blade slides in again. Play two seconds from the turn again at half speed with the label in view. The golden surface comes into view again.",
+        "start": "The blade slides in again.",
+        "end": "The golden surface comes into view again.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Leave space for the line.",
+        "bridge": "Mark the start of the replay.",
+        "accept": "Keep the label clear of the turning pancake.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-05",
+        "cue_in": 10,
+        "cue_out": 103,
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s06",
+      "clips": [
+        {
+          "id": "v-s06-1",
+          "asset": "stack",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Serve warm"
+        }
+      },
+      "design": {
+        "action": "Lower the last pancake onto the stack.",
+        "camera": "Settle on the plate.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Stack and serve",
+        "scene": "Two pancakes are on a plate. Lower the last pancake onto the stack. The edges of the stack are in view.",
+        "start": "Two pancakes are on a plate.",
+        "end": "The edges of the stack are in view.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A light ceramic tap.",
+        "bridge": "Match the golden face to the top of the stack.",
+        "accept": "Keep the stack in frame.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-06",
+        "use_source": true,
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "sound",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "38bda23dac464bba69291d649a167621e7583e4d08b13e6dac3c76e6dc0cd82b",
+    "title": "One Clean Flip",
+    "language": "en",
+    "aspect": "9:16",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "Butter and cast iron",
+        "light": "Warm window light rakes across air bubbles in the batter. The black griddle frames the cake.",
+        "palette": [
+          "#28231B",
+          "#FFDC8C",
+          "#FFF6DF",
+          "#A94318",
+          "#776644"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "obj1",
+        "kind": "product",
+        "look": "One round American pancake, 12 cm wide, in the centre of a matte black cast iron griddle. A wide thin stainless steel turner with a dark wooden handle slides in from the right. Ivory ceramic plate on honey oak.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Make the support under the pancake and the turn of the wrist easy to follow for a home cook.",
+      "audience": "English-speaking viewers interested in recipe technique.",
+      "concept": "One Clean Flip · Recipe technique.",
+      "story": "Preview the lift, flip and landing on the same black griddle. Pour a narrow stream of batter in the middle. Work the broad blade under the centre of the pancake. Turn the wrist once so the cooked side comes up. Play two seconds from the turn again at half speed with the label in view. Lower the last pancake onto the stack.",
+      "art": "Warm window light rakes across air bubbles in the batter. The black griddle frames the cake. One round American pancake, 12 cm wide, in the centre of a matte black cast iron griddle. A wide thin stainless steel turner with a dark wooden handle slides in from the right. Ivory ceramic plate on honey oak.",
+      "music": "Light acoustic rhythm, a brief stop for the pan tap and a quiet landing.",
+      "voice": "Three English instructions over the pour, the slide and the replay. Leave the flip itself to the sound of the pan.",
+      "materials": "1 generated video source. Picture, music, sound effects and English text are separate. Keep the English captions and recordings in sync.",
+      "edit": "Preview the flip, return to the batter and the spatula, then show the turn at normal speed and replay the same take at half speed. Finish on the stack.",
+      "notes": "A cooking demonstration with one generated take. The first shot previews the flip. The replay shows two seconds of the same take over four seconds, with the original motion cadence retained. If the flip changes, update the teaser and replay together."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

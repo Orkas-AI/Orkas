@@ -302,6 +302,20 @@ describe('native process log capture', () => {
     expect(report.processes.every((process: any) => process.producer === null)).toBe(true);
   });
 
+  it('stops only an owned preview that outlives its case and still fails the audit', async () => {
+    const audit = begin(directory());
+    const preview = launch('setInterval(() => {}, 1000)');
+    tagNativeProcess(preview, 'python-http-preview');
+    const other = launch('setInterval(() => {}, 1000)');
+
+    const { report } = await audit.finish({ waitMs: 1000 });
+
+    expect(report.passed).toBe(false);
+    expect(report.processes[0]).toMatchObject({ closed: true, issues: { preview_outlived_case: 1 } });
+    expect(other.killed).toBe(false);
+    expect(report.processes[1].closed).toBe(false);
+  });
+
   it('accepts only exact case-verified404 responses from the owned preview and keeps their original errors', async () => {
     const root = directory(), audit = begin(root), target = '/missing?next=PRIVATE_TARGET';
     const get = `127.0.0.1 - - [06/Nov/2026 00:00:00] "GET ${target} HTTP/1.1" 404 -`;

@@ -12,13 +12,13 @@ interface ImageRequestOptions extends Pick<SharpOptions, 'failOn' | 'limitInputP
   extract?: Region;
 }
 
-interface WebpPreviewOptions {
+interface ImagePreviewOptions {
   maxDim: number;
   quality: number;
 }
 
 interface ImageClient {
-  request(operation: string, buffer: Buffer, options?: ImageRequestOptions | WebpPreviewOptions | { reference: Buffer; canvas: { width: number; height: number } }): Promise<any>;
+  request(operation: string, buffer: Buffer, options?: ImageRequestOptions | ImagePreviewOptions | { reference: Buffer; canvas: { width: number; height: number } }): Promise<any>;
   close(): void;
 }
 
@@ -49,13 +49,13 @@ export function encodeImage(buffer: Buffer, options: ImageRequestOptions): Promi
   return imageClient().request('encode', buffer, options);
 }
 
-export function encodeWebpPreview(buffer: Buffer, options: WebpPreviewOptions): Promise<{
+export function encodeImagePreview(buffer: Buffer, options: ImagePreviewOptions): Promise<{
   data: Buffer;
   info: OutputInfo;
   sourceWidth: number;
   sourceHeight: number;
 }> {
-  return imageClient().request('webp-preview', buffer, options);
+  return imageClient().request('image-preview', buffer, options);
 }
 
 export async function matchesPsdPreview(buffer: Buffer, reference: Buffer, canvas: { width: number; height: number }): Promise<boolean> {

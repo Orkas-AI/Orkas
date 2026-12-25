@@ -10,6 +10,12 @@ export type ResolvedCliCommand = {
 
 const WINDOWS_COMMAND_SCRIPT_RE = /\.(?:cmd|bat)$/i;
 const WINDOWS_CMD_RE = /\.cmd$/i;
+// Only extend the launch environment for binaries found by the fallback.
+const runtimePaths = new Map<string, { bins: string[]; dirs: string[] }>();
+export function setCliRuntimePaths(type: string, bins: string[], dirs: string[]): void {
+  if (bins.length && dirs.length) runtimePaths.set(type, { bins, dirs });
+  else runtimePaths.delete(type);
+}
 const CMD_META_RE = /([()\][%!^"`<>&|;, *?])/g;
 
 /**
@@ -59,6 +65,9 @@ export function buildCliSpawnEnv(
   const rawPath = env.PATH || env.Path || '';
   const candidates = rawPath.split(delimiter).filter(Boolean);
   candidates.push(pathApi.dirname(binPath));
+  for (const { bins, dirs } of runtimePaths.values()) {
+    if (bins.includes(binPath)) candidates.push(...dirs);
+  }
 
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || (home ? path.win32.join(home, 'AppData', 'Local') : '');

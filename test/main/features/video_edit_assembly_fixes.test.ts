@@ -555,6 +555,41 @@ describe.skipIf(!haveFfmpeg)('captions over captions already in the picture', ()
   const red = (r: number, g: number, b: number) => r > 150 && g < 90 && b < 90;
   const white = (r: number, g: number, b: number) => r > 200 && g > 200 && b > 200;
 
+  it.each(['srt', 'vtt'])('backs the whole wrapped %s translation only while it is visible', async ext => {
+    const dir = tmp();
+    const [w, h] = [540, 960];
+    const input = path.join(dir, 'clip.mp4');
+    const made = spawnSync(bins.ffmpeg!, ['-y', '-v', 'error', '-f', 'lavfi', '-i', `color=c=0x506070:s=${w}x${h}:r=10:d=3`,
+      '-vf', 'drawbox=x=40:y=ih*0.81:w=460:h=ih*0.04:color=red:t=fill', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', input]);
+    expect(made.status).toBe(0);
+    const subtitles = path.join(dir, 'english.' + ext);
+    const cues = '1\n00:00:01,000 --> 00:00:02,000\nJust 199 yuan.\n\n2\n00:00:02,000 --> 00:00:03,000\nHi! Let me show you this eye-friendly desk lamp.\n';
+    const source = ext === 'srt' ? cues : 'WEBVTT\n\n' + cues.replaceAll(',000', '.000');
+    fs.writeFileSync(subtitles, source);
+    const out = path.join(dir, 'english.mp4');
+    const result = await editVideo({ op: 'burnsubs', inputAbsPath: input, subtitlesAbsPath: subtitles,
+      cover: { top: 0.80, bottom: 0.86 }, outputAbsPath: out });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(fs.readFileSync(subtitles, 'utf8')).toBe(source);
+    const greyPicture = (r: number, g: number, b: number) => b - r > 16 && g > 60;
+    for (const at of [0.5, 1.5, 2.5]) {
+      const frame = rgbFrame(out, w, h, at);
+      expect(count(frame, w, [0, h], red)).toBe(0);
+      expect(count(frame, w, [828, 840], greyPicture)).toBe(w * 12);
+      const rows = Array.from({ length: h }, (_, y) => y).filter(y => count(frame, w, [y, y + 1], white));
+      if (at < 2) {
+        expect(rows.length > 0).toBe(at > 1);
+        expect(count(frame, w, [690, 760], greyPicture)).toBe(w * 70);
+      } else {
+        expect(rows[rows.length - 1] - rows[0]).toBeGreaterThan(h * 0.06);
+        // Sample the space between letters and lines, above the original opaque strip too.
+        for (let y = rows[0]; y <= rows[rows.length - 1]; y++) {
+          expect(count(frame.subarray((y * w + 180) * 3), 180, [0, 1], greyPicture), 'row ' + y).toBe(0);
+        }
+      }
+    }
+  }, 60_000);
+
   it('covers the old band, sets the new captions in it, and leaves the rest of the picture', async () => {
     const dir = tmp();
     const [w, h] = [360, 640];

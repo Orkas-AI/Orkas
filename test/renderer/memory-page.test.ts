@@ -6,6 +6,9 @@ import { describe, expect, it, vi } from 'vitest';
 // Settings memory manages current personal entries and existing Agents' notes.
 const rendererRoot = path.join(__dirname, '../../src/renderer');
 const memorySource = fs.readFileSync(path.join(rendererRoot, 'modules/memory.js'), 'utf8');
+// The entry metadata line is shared with the project page (utils.js loads first in the app).
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const metaSource = String(require('../../src/renderer/modules/utils.js').memoryEntryMetaText);
 const localeDir = path.join(rendererRoot, 'locales');
 const locales = Object.fromEntries(fs.readdirSync(localeDir).filter((f) => f.endsWith('.json')).map((f) => [
   f.replace(/\.json$/, ''),
@@ -23,6 +26,7 @@ function memoryContext(invoke = vi.fn()) {
     setTimeout, clearTimeout,
     t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key}${JSON.stringify(vars)}` : key),
   });
+  vm.runInContext(metaSource, context, { filename: 'utils.js' });
   vm.runInContext(memorySource, context, { filename: 'memory.js' });
   return context;
 }
@@ -50,6 +54,38 @@ describe('memory page', () => {
     expect(html).toContain('memory.section_about_sub');
     expect(html).not.toContain('memory.folded_notice');
     expect(html).not.toMatch(/USER\.md|MEMORY\.md|memory-usage/);
+  });
+
+  it('uses only the local writer kind and timestamp for entry metadata', () => {
+    const context = memoryContext();
+    const at = Date.parse('2026-12-14T09:00:00Z');
+    context.items = [
+      { author: 'commander', updatedAt: at },
+      { author: 'user', updatedAt: at },
+      { author: 'agent', updatedAt: at },
+      { author: 'reflection', updatedAt: at },
+      { author: 'import' },
+      { updatedAt: at },
+      {},
+    ];
+    expect(vm.runInContext('items.map((item) => memoryEntryMetaText(item))', context)).toEqual([
+      'chat.recipient_commander · 2026-12-14',
+      'memory.author_user · 2026-12-14',
+      'memory.author_agent · 2026-12-14',
+      'memory.author_reflection · 2026-12-14',
+      'memory.author_import',
+      '2026-12-14',
+      '',
+    ]);
+  });
+
+  it('has a label for every writer in every language', () => {
+    for (const [lang, table] of Object.entries(locales)) {
+      for (const key of ['memory.author_user', 'memory.author_reflection', 'memory.author_import', 'memory.author_agent',
+        'chat.recipient_commander']) {
+        expect((table as Record<string, string>)[key], `${lang}: ${key}`).toBeTruthy();
+      }
+    }
   });
 
   it('shows each Agent\'s experience and old notes, with clear and delete', () => {

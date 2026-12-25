@@ -1988,8 +1988,12 @@ export async function renderResponsiveHtmlPreview(
   options: HtmlPreviewRenderOptions = {},
 ): Promise<HtmlPreviewRenderResult> {
   if (!viewports.length) throw new Error('E_HTML_PREVIEW_VIEWPORT_REQUIRED: at least one viewport is required');
-  const steps = options.steps === undefined ? undefined : parseHtmlPreviewSteps(options.steps);
-  if (typeof steps === 'string') throw new Error(`E_BAD_INPUT: ${steps}`);
+  let steps: HtmlPreviewStep[] | undefined;
+  if (options.steps !== undefined) {
+    const parsed = parseHtmlPreviewSteps(options.steps);
+    if (!Array.isArray(parsed)) throw new Error(`E_BAD_INPUT: ${parsed.message}`);
+    steps = parsed;
+  }
   if (options.captureAfterSteps && !steps) throw new Error('E_BAD_INPUT: capture after steps requires explicit steps');
   const downloadCheck = options.downloadCheck === undefined ? undefined : parseHtmlPreviewDownloadCheck(options.downloadCheck);
   if (typeof downloadCheck === 'string') throw new Error(`E_BAD_INPUT: ${downloadCheck}`);
@@ -2008,8 +2012,9 @@ export async function renderResponsiveHtmlPreview(
   }
 
   const bundle = await previewBundle(entryReal);
-  if (steps && bundle) throw new Error('E_BAD_INPUT: explicit steps do not support host SDK apps');
-  if (downloadCheck && bundle) throw new Error('E_BAD_INPUT: download_check does not support host SDK apps');
+  if (bundle && (steps || downloadCheck)) {
+    throw new Error('E_BAD_INPUT: orkas-app.json selects host SDK preview. Omit steps, capture_after_steps and download_check to preview this app.');
+  }
   const sdkOrigin: { current?: string } = {};
   const blocked = { count: 0, samples: [] as string[] };
   const partition = `html-preview-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;

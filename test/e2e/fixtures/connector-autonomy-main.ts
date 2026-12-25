@@ -40,7 +40,7 @@ export async function installConnectorAutonomy(input: {
   let screenshotReceipts = 0;
   let savedObserved = false;
   let calibrationFailure: string | undefined;
-  let groupsLoaded = false;
+  let requestedToolGroups = false;
   let applicationFrame: string;
   let handbackForm: any;
   let challengeObserved = false;
@@ -84,7 +84,19 @@ export async function installConnectorAutonomy(input: {
         yield { type: 'text_delta', text: input.earlyStop ? 'Please click the console and complete the form.' : 'Application saved.' };
         yield { type: 'message_end', stopReason: 'end_turn' }; return;
       }
-      if (!groupsLoaded) { name = 'tool_load'; args = { groups: ['connectors', 'web'] }; groupsLoaded = true; }
+      const loadableGroups = params.tools.find((tool: any) => tool.name === 'tool_load')
+        ?.inputSchema?.properties?.groups?.items?.enum;
+      const neededGroups = [['connector_setup', 'connectors'], ['inner_browser', 'web']]
+        .filter(([tool]) => !params.tools.some((definition: any) => definition.name === tool))
+        .map(([, group]) => group);
+      if (!requestedToolGroups && neededGroups.length) {
+        if (!neededGroups.every(group => loadableGroups?.includes(group))) {
+          throw new Error('Required connector calibration tool groups are unavailable');
+        }
+        name = 'tool_load';
+        args = { groups: neededGroups };
+        requestedToolGroups = true;
+      }
       else if (input.handback) {
         name = 'connector_setup';
         if (step === 0) args = { operation: 'show', connector_id: 'fixture-shop' };

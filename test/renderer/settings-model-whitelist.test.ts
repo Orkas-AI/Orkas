@@ -36,7 +36,8 @@ describe('settings model whitelist', () => {
 it('keeps fallback and loaded video model names aligned for new and saved profiles', () => {
     const sandbox = loadSettingsSandbox();
     const models = Object.entries(VIDEO_MODEL_SPECS).flatMap(([provider, specs]) => specs.map(spec => ({ provider, ...spec })));
-    expect(sandbox._settingsVideoProviderOptions()).toHaveLength(21);
+    expect(sandbox._settingsVideoProviderOptions()).toHaveLength(24);
+    expect(sandbox._videoProviderLabel('doubao', 'doubao-seedance-2-6-261215')).toBe('Seedance 2.6');
     expect(models).toEqual(expect.arrayContaining([expect.objectContaining({ provider: 'doubao', id: 'doubao-seedance-2-5-flash' })]));
     for (const model of models) {
       expect(sandbox._videoProviderLabel(model.provider, model.id)).toBe(model.name);

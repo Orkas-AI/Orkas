@@ -14,7 +14,7 @@
   }
   function options(opts) {
     const result = {};
-    for (const key of ['cid', 'projectId', 'absPath', 'regionReference', 'readOnly', 'fileRevision', 'autoplay', 'startTime', 'duration', 'ended']) {
+    for (const key of ['cid', 'projectId', 'absPath', 'regionReference', 'readOnly', 'fileRevision', 'autoplay', 'startTime', 'endTime', 'duration', 'ended']) {
       const value = opts?.[key];
       if (value != null && (typeof value !== 'number' || Number.isFinite(value))) result[key] = value;
     }
@@ -48,12 +48,15 @@
     try {
       if (request.kind === 'gallery') result = await readConversationPreviewImages(request.source.cid, request.before);
       else if (request.kind === 'open-browser') {
-        // An HTML file previewed from a task opens in that task's browser.
-        const cid = request.source.options?.cid;
+        const source = request.source;
+        const artifact = source.kind === 'artifact';
+        const cid = artifact ? source.cid : source.options?.cid;
+        if (!cid) throw new Error('conversation_unavailable');
         await setView('conversation', cid);
         if (currentCid !== cid) throw new Error('conversation_unavailable');
-        result = { ok: await window.WebAssist?.openLocalPage(request.source.path) === true };
-    }
+        const page = artifact ? { artifactId: source.artifactId } : source.path;
+        result = { ok: await window.WebAssist?.openLocalPage(page) === true };
+      }
       else if (request.kind === 'region-source' || request.kind === 'region-submit') {
         const cid = request.source.options?.cid;
         await setView('conversation', cid);

@@ -5,6 +5,7 @@ export const ORKAS_API_BASE_URL = 'https://orkas.ai/v1';
 export const ORKAS_API_KEYS_URL = 'https://orkas.ai/views/account/account.html#api-keys';
 
 export const ORKAS_API_DEFAULT_LLM_MODEL = 'orkas-llm-1.5';
+export const ORKAS_API_MAX_MODEL = 'orkas-llm-1.5-max';
 export const ORKAS_API_LLM_MODELS = [
   {
     id: ORKAS_API_DEFAULT_LLM_MODEL,
@@ -13,14 +14,22 @@ export const ORKAS_API_LLM_MODELS = [
     includedModels: [
       'DeepSeek V4.1 Flash',
       'GPT-6 Luna',
-      'Claude-Sonnet-5',
-      'Gemini-3.8 Flash',
+      'Claude Haiku 5.5',
+      'Gemini Helium',
     ],
   },
   {
     id: 'orkas-llm-1.5-pro',
     name: 'Orkas-1.5 Pro',
-    includedModels: ['GPT-6.1 Sol', 'Claude Opus 5.5', 'Kimi K3'],
+    includedModels: ['GPT-6.2 Sol', 'Claude Sonnet 5.6', 'Gemini 4 Neon'],
+  },
+  {
+    id: ORKAS_API_MAX_MODEL,
+    name: 'Orkas-1.5 Max',
+    includedModels: ['GPT-6.3 Astra', 'Claude Opus 5.6', 'Gemini 4 Carbon'],
+    contextWindow: 272_000,
+    maxTokens: 32_000,
+    maxInputImages: 20,
   },
 ];
 

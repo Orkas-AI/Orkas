@@ -1,0 +1,29 @@
+{
+  "versions": [
+    {
+      "id": "v1",
+      "video_id": "main",
+      "path": "versions/main-v1.mp4",
+      "sha256": "dc7ed6f1a7b958511c48bb76f3dba1e1aad52224ccbecfb4fd0ba447819adea1",
+      "duration_sec": 17,
+      "canvas": "1080x1920",
+      "fps": 30,
+      "integrated_lufs": -14,
+      "visual_review": {
+        "status": "not_checked",
+        "scope": "sampled_page",
+        "advisory": true,
+        "findings": []
+      },
+      "shipped_at": "2026-12-20T17:29:46.233Z",
+      "preview_run_ms": 1797787785327,
+      "warnings": [],
+      "voiced": true
+    }
+  ],
+  "delivered_narration": {
+    "9b20e9eb9070c5c3b71b53be32a8bcd41b6121226ae904ba08b43a32cd38ffdb": [
+      "Watch where each hem falls."
+    ]
+  }
+}

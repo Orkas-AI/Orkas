@@ -1,6 +1,6 @@
 import { MEDIA_TRANSFER_POLICY } from '../util/media-transfer-policy';
 import { fetchMediaAndRead } from '../util/media-rate-limit';
-import { VEO_DURATIONS, VIDEO_MODEL_SPECS, LEGACY_VIDEO_MODELS, isSeedance25Model, videoModelSpec, videoFrameSupport, isRetiredVideoModel, WAN_REGIONS } from './video_models';
+import { VEO_DURATIONS, VIDEO_MODEL_SPECS, LEGACY_VIDEO_MODELS, videoModelSpec, videoFrameSupport, isRetiredVideoModel, WAN_REGIONS } from './video_models';
 import { fitVideoParameters, videoParameterModel } from './video_parameter_compatibility';
 import { createVideoCloudCredentials } from './video_cloud_auth';
 /** Video generation through configured user-owned provider keys. */
@@ -809,8 +809,8 @@ function normalizeVideoInput(input: GenerateVideoInput, profile?: VideoProfile):
   const spec = known?.spec;
   const nativeProvider = known?.provider ?? profile?.provider;
   const current = spec && !profile!.model.startsWith('doubao-seedance-2-0');
-  const edit25 = isSeedance25Model(profile?.model) && input.operation === 'edit';
-  const duration = current ? input.duration ?? (edit25 ? -1 : nativeProvider === 'google-cloud' ? 8 : 5) : clampNumber(input.duration, 5, 4, 15);
+  const automaticEdit = (spec?.seedanceExplicitEdit || spec?.happyWan) && input.operation === 'edit';
+  const duration = current ? input.duration ?? (automaticEdit ? -1 : nativeProvider === 'google-cloud' ? 8 : 5) : clampNumber(input.duration, 5, 4, 15);
   const pollIntervalMs = clampNumber(input.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 1000, 30000);
   const timeoutMs = clampNumber(input.timeoutMs, DEFAULT_TIMEOUT_MS, 30_000, 60 * 60 * 1000);
   const framed = hasFirstFrame(input);
@@ -825,7 +825,7 @@ function normalizeVideoInput(input: GenerateVideoInput, profile?: VideoProfile):
     ...(firstFrameUrl ? { firstFrameUrl } : {}),
     ...(lastFrameUrl ? { lastFrameUrl } : {}),
     operation: input.operation === 'edit' ? 'edit' : 'generate',
-    ratio: current || profile?.provider === 'doubao' ? input.ratio ?? (edit25 || frameRatio ? 'adaptive' : '16:9')
+    ratio: current || profile?.provider === 'doubao' ? input.ratio ?? (automaticEdit || frameRatio ? 'adaptive' : '16:9')
       : normalizeChoice(input.ratio, ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'], '16:9'),
     duration,
     resolution: current ? input.resolution ?? (spec?.resolutions.includes('720p') ? '720p' : '768p') : normalizeChoice(input.resolution, ['480p', '720p', '1080p'], '720p'),
@@ -883,7 +883,7 @@ export async function callDoubaoVideo(req: AdapterVideoRequest): Promise<Adapter
     resolution: req.resolution,
     generate_audio: req.generateAudio,
     watermark: req.watermark,
-    ...(isSeedance25Model(req.model) && req.operation === 'edit' ? { omni_reference_task_type: 'edit' } : {}),
+    ...(videoModelSpec('doubao', req.model)?.seedanceExplicitEdit && req.operation === 'edit' ? { omni_reference_task_type: 'edit' } : {}),
     ...(typeof req.seed === 'number' ? { seed: req.seed } : {}),
   };
 
@@ -1572,6 +1572,7 @@ export function videoGenerationInputError(input: GenerateVideoInput, profile: Vi
   }
   const images = (input.referenceImageUrls?.length || 0) + (input.referenceImagePaths?.length || 0);
   const videos = (input.referenceVideoUrls?.length || 0) + (input.referenceVideoPaths?.length || 0);
+  if (spec.happyWan && framed && input.resolution === '4k') return 'HappyWan Prime supports framed video up to 1080p.';
   if (images > spec.images) return `${spec.name} accepts at most ${spec.images} reference images.`;
   if (videos > spec.videos) return `${spec.name} accepts at most ${spec.videos} reference videos.`;
   const frameError = videoFrameInputError(input, profile,
@@ -1586,7 +1587,7 @@ export function videoGenerationInputError(input: GenerateVideoInput, profile: Vi
   if (input.resolution !== undefined && !spec.resolutions.includes(input.resolution)) return `${spec.name} resolution must be ${spec.resolutions.join(', ')}.`;
   if (profile.provider === 'runway' && !images && !framed && input.ratio !== undefined && !['16:9', '9:16'].includes(input.ratio)) return 'Runway Gen-4.5 text-to-video supports 16:9 or 9:16.';
   if (input.generateAudio === false && !spec.silent) return `${spec.name} does not expose a silent-video control. Use a service that supports silent generation.`;
-  if ((profile.provider === 'kling' || profile.provider === 'minimax' || profile.provider === 'google') && input.seed !== undefined) return `${spec.name} does not expose a seed parameter.`;
+  if ((spec.happyWan || profile.provider === 'kling' || profile.provider === 'minimax' || profile.provider === 'google') && input.seed !== undefined) return `${spec.name} does not expose a seed parameter.`;
   if (profile.provider === 'google') {
     if (input.duration !== undefined) return 'Omni controls video duration through the prompt. Omit duration and describe the timing in the prompt.';
   }
@@ -1596,9 +1597,9 @@ export function videoGenerationInputError(input: GenerateVideoInput, profile: Vi
     try { createVideoCloudCredentials(profile.apiKey); }
     catch (err) { return (err as Error).message; }
   }
-  if (isSeedance25Model(profile.model) && input.operation === 'edit') {
-    if (input.duration !== undefined && input.duration !== -1) return 'Seedance 2.5 editing requires duration=-1.';
-    if (input.ratio !== undefined && input.ratio !== 'adaptive') return 'Seedance 2.5 editing requires ratio=adaptive.';
+  if ((spec.seedanceExplicitEdit || spec.happyWan) && input.operation === 'edit') {
+    if (input.duration !== undefined && input.duration !== -1) return `${spec.name} editing requires duration=-1.`;
+    if (input.ratio !== undefined && input.ratio !== 'adaptive') return `${spec.name} editing requires ratio=adaptive.`;
   }
   if (profile.provider === 'minimax' && !images && !videos && !framed && input.ratio === 'adaptive') return 'MiniMax H3 text-to-video requires a concrete aspect ratio.';
   if (profile.provider === 'kling' && !images && !videos && !framed && input.ratio === 'adaptive') return 'Kling text-to-video requires a concrete aspect ratio.';
@@ -1745,6 +1746,7 @@ async function callKling4Video(req: AdapterVideoRequest): Promise<AdapterVideoRe
 }
 
 async function callWanVideo(req: AdapterVideoRequest): Promise<AdapterVideoResult> {
+  const happyWan = videoModelSpec('aliyun', req.model)?.happyWan;
   const base = `https://${req.workspaceId}.${req.region}.maas.aliyuncs.com/api/v1`;
   const headers = { Authorization: `Bearer ${req.apiKey}` };
   const media = [
@@ -1757,6 +1759,10 @@ async function callWanVideo(req: AdapterVideoRequest): Promise<AdapterVideoResul
     headers: { ...headers, 'Content-Type': 'application/json', 'X-DashScope-Async': 'enable' }, body: JSON.stringify({
     model: req.model, input: { prompt: req.prompt, ...(media.length ? { media } : {}) },
     parameters: { resolution: req.resolution.toUpperCase(), ratio: req.ratio, duration: req.duration, audio: req.generateAudio,
+      ...(happyWan ? {
+        watermark: req.watermark,
+        reference_task_type: req.operation === 'edit' ? 'edit' : req.referenceImageUrls.length || req.referenceVideoUrls.length ? 'reference' : 'auto',
+      } : {}),
       ...(req.seed !== undefined ? { seed: req.seed } : {}) },
   }) }, req, 'Wan video create');
   const taskId = String(created?.output?.task_id || '');
@@ -1766,8 +1772,12 @@ async function callWanVideo(req: AdapterVideoRequest): Promise<AdapterVideoResul
     data => String(data?.output?.task_status || ''), async data => {
       const videoUrl = String(data?.output?.video_url || '');
       if (!videoUrl) throw new Error('Wan completed without a video output.');
+      // HappyWan usage.duration also includes the input video.
+      const outputSeconds = happyWan ? data.usage?.output_video_duration : undefined;
+      const duration = typeof outputSeconds === 'number' && Number.isFinite(outputSeconds) && outputSeconds > 0
+        ? outputSeconds : data.output.duration;
       return { buffer: await downloadVideo(videoUrl, taskId, req.signal, req.onProgress), taskId, videoUrl, status: 'succeeded', model: req.model,
-        ...(typeof data.output.duration === 'number' ? { duration: data.output.duration } : {}), resolution: req.resolution };
+        ...(typeof duration === 'number' ? { duration } : {}), resolution: req.resolution };
     });
 }
 

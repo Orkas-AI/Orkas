@@ -220,7 +220,7 @@ describe('isolated bundled-Node image processing', () => {
     const packagedImages = client({ workerPath: entry });
     expect(await packagedImages.request('psd-check', candidate, { canvas: { width: 4, height: 3 }, reference: input(4, 3) })).toEqual({ matches: true });
     const webp = await packagedImages.request('encode', input(80, 40), { format: 'webp' });
-    const preview = await packagedImages.request('webp-preview', webp.data, { maxDim: 64, quality: 70 });
+    const preview = await packagedImages.request('image-preview', webp.data, { maxDim: 64, quality: 70 });
     expect(preview).toMatchObject({ sourceWidth: 80, sourceHeight: 40, info: { format: 'jpeg', width: 64, height: 32 } });
     expect(probeImageRuntime(node, entry)).toMatchObject({ status: 'passed', sharp: 'png-2x2', electron: null, arch: process.arch });
     // The persistent client still owns the native DLLs on Windows. Unload it

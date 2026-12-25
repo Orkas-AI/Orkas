@@ -288,7 +288,7 @@ export function accountUserIdToLocalId(accountUserId: string): string {
 }
 
 export function isAnonymousLocalId(localId?: string): boolean {
-  return (localId ?? ACTIVE_UID ?? '') === ANONYMOUS_LOCAL_ID;
+  return (localId ?? (hasActiveUser() ? getActiveUserId() : '')) === ANONYMOUS_LOCAL_ID;
 }
 
 export function readStoredAccountUserIdForLocalId(localId: string): string | null {

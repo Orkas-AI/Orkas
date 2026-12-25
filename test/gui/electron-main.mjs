@@ -49,7 +49,12 @@ if (!electronUserDataDir || !path.isAbsolute(electronUserDataDir)) {
   throw new Error('ORKAS_GUI_TEST_USER_DATA_DIR must be an absolute path');
 }
 app.setPath('userData', electronUserDataDir);
-app.disableHardwareAcceleration();
+if (process.env.ORKAS_GUI_TEST_HARDWARE_ACCELERATION !== '1') app.disableHardwareAcceleration();
+if (process.env.ORKAS_VIDEO_TIMELINE_DISABLE_WEBGL === '1') {
+  for (const feature of ['disable-3d-apis', 'disable-webgl', 'disable-webgl2', 'disable-software-rasterizer']) {
+    app.commandLine.appendSwitch(feature);
+  }
+}
 app.dock?.hide();
 app.on('window-all-closed', () => {
   // The runner owns the lifetime; a rendering window closing is not terminal.

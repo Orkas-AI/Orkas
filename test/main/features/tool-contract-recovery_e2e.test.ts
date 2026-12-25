@@ -138,8 +138,9 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       if (isPreview) {
         expect(declared.parameters.properties.path.type).toEqual(['string', 'null']);
         expect(declared.parameters.properties.artifact_id.type).toEqual(['string', 'null']);
-        expect(declared.parameters.properties.path.description).toMatch(/omit artifact_id/i);
-        expect(declared.parameters.properties.artifact_id.description).toMatch(/omit path/i);
+        expect(declared.description).toMatch(/exactly one source; null\/blank are omitted/i);
+        expect(declared.parameters.properties.path.description).toMatch(/\.html\/\.htm entry/i);
+        expect(declared.parameters.properties.artifact_id.description).toMatch(/app id.*current conversation/i);
         expect(render).toHaveBeenCalledOnce();
         expect(render.mock.calls[0][0]).toBe(expectedEntry);
         expect(fs.readFileSync(expectedEntry)).toEqual(beforePreview);

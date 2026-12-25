@@ -9,12 +9,13 @@ import {
   PROVIDER_EMPTY_NORMAL_CODE,
   PROVIDER_EMPTY_SAFETY_CODE,
   PROVIDER_EMPTY_UNKNOWN_CODE,
+  type CreateRotatingProviderConfig,
   type RotatingCandidate,
 } from '../../../../src/main/model/core-agent/rotating-provider';
 import type { LLMProvider, StreamEvent, CompletionParams, CompletionResult } from '#core-agent';
 import { createPiProvider, AgentRunner, createConfig, defineTool, ContextOverflowError, ProviderError, ProviderRegistry } from '#core-agent';
 import { _resetCustomModelWindowsForTest, customModelWindowRecovery, primeCustomModelWindows } from '../../../../src/main/model/core-agent/custom-model-window';
-import { _clearAll, getCooldown, markCooldown } from '../../../../src/main/model/core-agent/profile-cooldown';
+import { _clearAll, getCooldown, modelCooldownId, markCooldown } from '../../../../src/main/model/core-agent/profile-cooldown';
 import { normalizeElectronNetFetchError } from '../../../../src/main/util/proxy-dispatcher';
 import { getCurrentLang, setCurrentLang, t } from '../../../../src/main/i18n';
 
@@ -95,6 +96,278 @@ it('keeps a selected effort on its model when the request falls back', async () 
   } finally { _clearAll(); }
 });
 
+it.each([429, 503])('keeps HTTP %i independent from the provider wait in both call modes', async status => {
+  vi.useFakeTimers();
+  try {
+    for (const mode of ['stream', 'complete'] as const) {
+      _clearAll();
+      const error = Object.assign(new Error('test'), { status, headers: { 'retry-after': '60' } });
+      const entry = candidate('wait', { throwBefore: error, completeError: error });
+      const build = vi.spyOn(entry, 'build');
+      const waitId = modelCooldownId(entry.profileId, entry.providerId, entry.modelId);
+      const provider = createRotatingProvider({ providerId: 'test', candidates: [entry] });
+      const send = () => mode === 'stream' ? collect(provider.stream(PARAMS)) : provider.complete(PARAMS);
+      await expect(send()).rejects.toThrow();
+      expect(getCooldown(waitId)).toMatchObject({
+        kind: status === 429 ? 'rate_limit' : 'unavailable', providerWait: true, httpStatus: status,
+        cooledUntil: Date.now() + 60_000,
+      });
+      vi.advanceTimersByTime(59_999);
+      await expect(send()).rejects.toThrow();
+      expect(build).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(getCooldown(waitId)).toBeUndefined();
+    }
+  } finally { vi.useRealTimers(); _clearAll(); }
+});
+
+describe('provider Retry-After waits', () => {
+  const answer: CompletionResult = { content: [{ type: 'text', text: 'served' }], stopReason: 'end_turn',
+    model: 'test-model', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+  const servingBehavior: FakeBehavior = {
+    streamEvents: [{ type: 'text_delta', text: 'served' } as StreamEvent], completeResult: answer,
+  };
+  /** Configured models sharing one credential, in order; records each build. */
+  const sharedKey = (models: Array<[string, FakeBehavior]>, builds: string[]): RotatingCandidate[] => (
+    models.map(([model, behavior]) => ({
+      ...candidate('shared-key', behavior, 'custom', model),
+      async build() { builds.push(model); return fakeProvider(model, behavior); },
+    }))
+  );
+  const served = async (provider: LLMProvider, mode: 'stream' | 'complete'): Promise<string> => {
+    if (mode === 'complete') {
+      const block = (await provider.complete(PARAMS)).content[0];
+      return block?.type === 'text' ? block.text : '';
+    }
+    return (await collect(provider.stream(PARAMS)))
+      .map(event => (event.type === 'text_delta' ? event.text : '')).join('');
+  };
+
+  afterEach(() => { vi.useRealTimers(); _clearAll(); });
+
+  it.each(['stream', 'complete'] as const)(
+    'keeps a working sibling after a network failure for later rounds (%s)', async mode => {
+      _clearAll();
+      const offline = Object.assign(new Error('connection dropped'), { code: 'ECONNRESET' });
+      const builds: string[] = [];
+      const run = () => createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+        candidates: sharedKey([['model-a', { throwBefore: offline, completeError: offline }],
+          ['model-b', servingBehavior]], builds) });
+      const first = run();
+      expect(await served(first, mode)).toBe('served');
+      expect(await served(first, mode)).toBe('served');
+      expect(builds).toEqual(['model-a', 'model-a', 'model-a', 'model-a', 'model-b', 'model-b']);
+      builds.length = 0;
+      expect(await served(run(), mode)).toBe('served');
+      expect(builds[0]).toBe('model-a');
+    });
+
+  describe.each(['stream', 'complete'] as const)('own HTTP status policy (%s)', mode => {
+    it.each([
+      [400, 'server_error', 1], [404, 'invalid_api_key', 1], [409, 'timeout', 1],
+      [422, 'insufficient_quota', 1], [425, 'overloaded_error', 1], [418, 'rate_limit', 1],
+      [408, 'invalid_api_key', 4], [503, 'insufficient_quota', 4], [500, 'rate_limit', 4],
+    ] as const)('uses HTTP %i despite %s and stays on the configured key', async (status, code, count) => {
+      const builds: string[] = [];
+      const error = Object.assign(new Error('rejected'), { status, code, providerRequestRejected: true });
+      const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+        candidates: sharedKey([['a', { throwBefore: error, completeError: error }], ['b', servingBehavior]], builds) });
+      expect(await served(provider, mode)).toBe('served');
+      expect(builds).toEqual([...Array(count).fill('a'), 'b']);
+      expect(getCooldown('shared-key')).toBeUndefined();
+    });
+
+    it.each([
+      [401, 'permission_denied', 'PROVIDER_AUTH_EXHAUSTED'],
+      [402, 'rate_limit_error', 'PROVIDER_BALANCE_EXHAUSTED'],
+      [403, 'invalid_api_key', 'PROVIDER_PERMISSION_EXHAUSTED'],
+      [429, 'insufficient_quota', 'PROVIDER_RATE_LIMIT_EXHAUSTED'],
+    ] as const)('isolates HTTP %i despite %s across rounds and turns', async (status, code, terminal) => {
+      const error = Object.assign(new Error('rejected'), { status, code, providerRequestRejected: true });
+      const builds: string[] = [];
+      const rejection = { throwBefore: error, completeError: error };
+      const run = (first: FakeBehavior) => createRotatingProvider({ providerId: 'custom',
+        candidates: [...sharedKey([['a', first], ['b', servingBehavior]], builds),
+          candidate('other-key', servingBehavior, 'openai')] });
+      const current = run(rejection);
+      expect(await served(current, mode)).toBe('served');
+      expect(await served(current, mode)).toBe('served');
+      expect(builds).toEqual(status === 403 || status === 429 ? ['a', 'b', 'b'] : ['a']);
+      if (status === 401) expect(getCooldown('shared-key')?.kind).toBe('auth');
+      else {
+        expect(getCooldown('shared-key')).toBeUndefined();
+        expect(await served(run(servingBehavior), mode)).toBe('served');
+        expect(builds.at(-1)).toBe('a');
+      }
+      const single = createRotatingProvider({ providerId: 'custom', candidates: [candidate('only', rejection, 'custom')] });
+      await expect(served(single, mode)).rejects.toMatchObject({ code: terminal, cause: error });
+    });
+  });
+
+  it.each([401, 402])('reports the actual independently configured destination after HTTP %s skips a sibling', async status => {
+    _clearAll();
+    const builds: string[] = [];
+    const refused = Object.assign(new Error('rejected'), { status });
+    const own = sharedKey([['model-a', { throwBefore: refused }], ['model-b', servingBehavior]], builds);
+    const p = createRotatingProvider({ providerId: 'custom', candidates: [
+      ...own, candidate('other-key', servingBehavior, 'openai', 'gpt-5.6-sol'),
+    ] });
+    const events = [...await collect(p.stream(PARAMS)), ...await collect(p.stream(PARAMS))];
+    expect(builds).toEqual(['model-a']);
+    expect(events.filter(e => e.type === 'provider_fallback')).toEqual([
+      expect.objectContaining({ providerId: 'custom', toProviderId: 'openai', httpStatus: status }),
+    ]);
+  });
+
+  it('does not announce a switch when a rejected credential has no usable destination', async () => {
+    _clearAll();
+    const builds: string[] = [];
+    const rejected = Object.assign(new Error('invalid key'), { status: 401 });
+    const p = createRotatingProvider({ providerId: 'custom', candidates:
+      sharedKey([['model-a', { throwBefore: rejected }], ['model-b', servingBehavior]], builds) });
+    const events: StreamEvent[] = [];
+    await expect((async () => { for await (const event of p.stream(PARAMS)) events.push(event); })())
+      .rejects.toMatchObject({ code: 'PROVIDER_AUTH_EXHAUSTED' });
+    expect(builds).toEqual(['model-a']);
+    expect(events.some(e => e.type === 'provider_fallback')).toBe(false);
+  });
+
+  describe.each([
+    { source: 'HTTP 429', error: { status: 429, headers: { 'retry-after': '60' } }, waitMs: 60_000 },
+    { source: 'stream rejection without HTTP status',
+      error: { providerRequestRejected: true, cause: { code: 'service_unavailable' }, retryAfterMs: 10_000 },
+      waitMs: 10_000 },
+  ])('provider wait from $source', ({ error, waitMs }) => {
+    it.each(['stream', 'complete'] as const)(
+      'serves the sibling until the wait expires and then restores the first choice (%s)', async mode => {
+        vi.useFakeTimers();
+        _clearAll();
+        const rejected = Object.assign(new Error('Provider busy'), error);
+        const builds: string[] = [];
+        const run = () => createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+          candidates: sharedKey([['model-a', { throwBefore: rejected, completeError: rejected }],
+            ['model-b', servingBehavior]], builds) });
+
+        expect(await served(run(), mode)).toBe('served');
+        expect(builds).toEqual(['model-a', 'model-b']);
+        const wait = getCooldown(modelCooldownId('shared-key', 'custom', 'model-a'));
+        expect(wait?.providerWait).toBe(true);
+        expect(wait?.httpStatus).toBe(error.status);
+        expect(getCooldown('shared-key')).toBeUndefined();
+        vi.advanceTimersByTime(waitMs - 1);
+        expect(await served(run(), mode)).toBe('served');
+        expect(builds).toEqual(['model-a', 'model-b', 'model-b']);
+        vi.advanceTimersByTime(1);
+        expect(await served(run(), mode)).toBe('served');
+        expect(builds).toEqual(['model-a', 'model-b', 'model-b', 'model-a', 'model-b']);
+      });
+  });
+
+  it.each(['stream', 'complete'] as const)('uses the HTTP 429 hint even within a long task (%s)', async mode => {
+    vi.useFakeTimers();
+    _clearAll();
+    const limited = Object.assign(new Error('slow down'), {
+      status: 429, code: 'insufficient_quota', providerRequestRejected: true, retryAfterMs: 3000,
+    });
+    const builds: string[] = [];
+    const primary: FakeBehavior = { throwBefore: limited, completeError: limited };
+    const provider = createRotatingProvider({ providerId: 'custom',
+      candidates: sharedKey([['a', primary], ['b', servingBehavior]], builds) });
+    expect(await served(provider, mode)).toBe('served');
+    expect(getCooldown(modelCooldownId('shared-key', 'custom', 'a'))).toMatchObject({
+      kind: 'rate_limit', httpStatus: 429, cooledUntil: Date.now() + 3000,
+    });
+    Object.assign(primary, servingBehavior, { throwBefore: undefined, completeError: undefined });
+    vi.advanceTimersByTime(2999);
+    expect(await served(provider, mode)).toBe('served');
+    vi.advanceTimersByTime(1);
+    expect(await served(provider, mode)).toBe('served');
+    expect(builds).toEqual(['a', 'b', 'b', 'a']);
+  });
+
+  it.each(['stream', 'complete'] as const)('rechecks a timed 429 after every candidate was unavailable (%s)', async mode => {
+    vi.useFakeTimers();
+    _clearAll();
+    const limited = Object.assign(new Error('throttled'), { status: 429, retryAfterMs: 2000 });
+    const builds: string[] = [];
+    const primary: FakeBehavior = { throwBefore: limited, completeError: limited };
+    const provider = createRotatingProvider({ providerId: 'custom', candidates: sharedKey([['a', primary]], builds) });
+    await expect(served(provider, mode)).rejects.toMatchObject({ code: 'PROVIDER_RATE_LIMIT_EXHAUSTED' });
+    Object.assign(primary, servingBehavior, { throwBefore: undefined, completeError: undefined });
+    vi.advanceTimersByTime(1999);
+    await expect(served(provider, mode)).rejects.toMatchObject({ code: 'PROVIDER_RATE_LIMIT_EXHAUSTED' });
+    expect(builds).toEqual(['a']);
+    vi.advanceTimersByTime(1);
+    expect(await served(provider, mode)).toBe('served');
+    expect(builds).toEqual(['a', 'a']);
+  });
+
+  it('keeps ordinary retries for a local transport failure with an unrelated delay', async () => {
+    const offline = Object.assign(new Error('connection lost'), { code: 'ECONNRESET', retryAfterMs: 10_000 });
+    const builds: string[] = [];
+    const run = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+      candidates: sharedKey([['model-a', { throwBefore: offline }], ['model-b', servingBehavior]], builds) });
+    expect(await served(run, 'stream')).toBe('served');
+    expect(builds).toEqual(['model-a', 'model-a', 'model-a', 'model-a', 'model-b']);
+    expect(getCooldown(modelCooldownId('shared-key', 'custom', 'model-a'))).toBeUndefined();
+  });
+
+  it('keeps an explicit wait on the denied model without cooling its credential', async () => {
+    _clearAll();
+    vi.useFakeTimers();
+    const denied = Object.assign(new Error('Forbidden'), { status: 403, code: 'model_not_found', retryAfterMs: 5000 });
+    const builds: string[] = [];
+    const run = () => served(createRotatingProvider({ providerId: 'custom',
+      candidates: sharedKey([['model-a', { throwBefore: denied }], ['model-b', servingBehavior]], builds),
+    }), 'stream');
+    expect(await run()).toBe('served');
+    vi.advanceTimersByTime(4999);
+    expect(await run()).toBe('served');
+    expect(builds).toEqual(['model-a', 'model-b', 'model-b']);
+    expect(getCooldown('shared-key')).toBeUndefined();
+  });
+
+  it.each([
+    ['retry-after: 86400', { headers: { 'retry-after': '86400' } }, 600_000],
+    ['retry-after: 601', { headers: { 'retry-after': '601' } }, 600_000],
+    ['retry-after: 600', { headers: { 'retry-after': '600' } }, 600_000],
+    ['retry-after-ms of an hour', { headers: { 'retry-after-ms': '3600000' } }, 600_000],
+    ['a body retryAfterMs of an hour', { retryAfterMs: 3_600_000 }, 600_000],
+    ['retry-after: 5', { headers: { 'retry-after': '5' } }, 5_000],
+    ['retry-after-ms: 1500', { headers: { 'retry-after-ms': '1500' } }, 1_500],
+  ])('waits min(hint, ten minutes) after %s', async (_hint, hint, waitMs) => {
+    vi.useFakeTimers();
+    _clearAll();
+    const outage = Object.assign(new Error('Service Unavailable'), { status: 503 }, hint);
+    const builds: string[] = [];
+    const send = () => collect(createRotatingProvider({ providerId: 'custom',
+      candidates: sharedKey([['model-a', { throwBefore: outage }]], builds) }).stream(PARAMS));
+
+    await expect(send()).rejects.toThrow();
+    expect(builds).toEqual(['model-a']);
+    vi.advanceTimersByTime(waitMs - 1);
+    await expect(send()).rejects.toThrow();
+    expect(builds).toEqual(['model-a']);
+    vi.advanceTimersByTime(1);
+    await expect(send()).rejects.toThrow();
+    expect(builds).toEqual(['model-a', 'model-a']);
+  });
+
+  it('lets the hint on a credential failure decide when that model returns, instead of the default cooldown', async () => {
+    vi.useFakeTimers();
+    _clearAll();
+    const refused = Object.assign(new Error('Payment Required'), { status: 402, headers: { 'retry-after': '5' } });
+    const builds: string[] = [];
+    await expect(collect(createRotatingProvider({ providerId: 'custom',
+      candidates: sharedKey([['model-a', { throwBefore: refused }]], builds) }).stream(PARAMS))).rejects.toThrow();
+    expect(builds).toEqual(['model-a']);
+    expect(getCooldown('shared-key')).toBeUndefined();
+    expect(getCooldown(modelCooldownId('shared-key', 'custom', 'model-a'))).toMatchObject({
+      kind: 'balance', providerWait: true, httpStatus: 402, cooledUntil: Date.now() + 5_000,
+    });
+  });
+});
+
 it('limits deliberate cooldown recovery to one request per failed credential and respects an upstream wait', async () => {
   _clearAll();
   try {
@@ -108,13 +381,13 @@ it('limits deliberate cooldown recovery to one request per failed credential and
         return fakeProvider(name, { throwBefore: error });
       },
     });
-    markCooldown('explicit-wait', 'rate_limit', 'HTTP 429', 60_000, true);
+    markCooldown(modelCooldownId('explicit-wait', 'custom', 'explicit-wait'), 'rate_limit', 'HTTP 429', 60_000, 429);
     const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0, candidates: [
       probe('explicit-wait', http(429)), probe('edgeone', http(402)), probe('fallback', http(429, 30_000)),
     ] });
     await expect(collect(provider.stream(PARAMS))).rejects.toThrow();
     expect(builds).toEqual(['edgeone', 'fallback']);
-    expect(getCooldown('fallback')).toMatchObject({ kind: 'rate_limit' });
+    expect(getCooldown(modelCooldownId('fallback', 'custom', 'fallback'))).toMatchObject({ kind: 'rate_limit' });
     await expect(collect(provider.stream(PARAMS))).rejects.toThrow();
     expect(builds).toEqual(['edgeone', 'fallback']);
   } finally {
@@ -262,6 +535,40 @@ describe('recovery of actual upstream rejections', () => {
       });
       expect(getCooldown('primary')).toBeUndefined();
     } finally { vi.unstubAllGlobals(); _clearAll(); }
+  });
+
+  it.each(['complete', 'stream'] as const)('does not resend an initial keep-count overflow in %s', async method => {
+    const message = 'Trying to keep the first 5000 tokens when the context overflows. However, the model is loaded with context length of only 4096 tokens.';
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const api of ['openai-completions', 'openai-responses'] as const) {
+        _clearAll();
+        const frame = api === 'openai-completions' ? { error: { message } } : { type: 'error', message };
+        const fetchStub = vi.fn(async () => new Response('data: ' + JSON.stringify(frame) + '\n\n', {
+          headers: { 'content-type': 'text/event-stream' },
+        }));
+        vi.stubGlobal('fetch', fetchStub);
+        const fallback = vi.fn(async () => fakeProvider('fallback', { completeError: new Error('unexpected fallback') }));
+        const onContextOverflow = vi.fn();
+        const provider = createRotatingProvider({ providerId: 'custom', networkRetryDelayMs: () => 0,
+          candidates: [{ profileId: 'primary', providerId: 'custom', modelId: 'fixture', onContextOverflow,
+            build: async () => createPiProvider({ provider: 'custom', apiKey: 'fixture', customModel: {
+              id: 'fixture', name: 'fixture', api, provider: 'custom', baseUrl: 'https://fixture.invalid/v1',
+              reasoning: false, input: ['text'], contextWindow: 131072, maxTokens: 4096,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            } }),
+          }, { profileId: 'fallback', providerId: 'custom', modelId: 'fixture', build: fallback }],
+        });
+        const request = method === 'complete' ? provider.complete(PARAMS) : collect(provider.stream(PARAMS));
+        const failure = await request.catch(error => error);
+        expect(fetchStub).toHaveBeenCalledTimes(1);
+        expect(failure).toBeInstanceOf(ContextOverflowError);
+        expect(onContextOverflow).toHaveBeenCalledTimes(1);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(getCooldown('primary')).toBeUndefined();
+      }
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(message);
+    } finally { vi.unstubAllGlobals(); warning.mockRestore(); _clearAll(); }
   });
 
   it('immediately reverts the configured endpoint budget after an upstream context rejection', async () => {
@@ -685,7 +992,7 @@ describe('rotating-provider › rotatable stream failures', () => {
     expect(getCooldown('p1')).toBeUndefined();
   });
 
-  it('treats a 429 insufficient-quota response as balance exhaustion without a network retry', async () => {
+  it('handles a 429 insufficient-quota response as throttling without a network retry', async () => {
     const quotaErr = Object.assign(new Error('429 {"error":{"message":"insufficient quota","type":"insufficient_quota"}}'), { status: 429, code: 'insufficient_quota' });
     const p = createRotatingProvider({
       providerId: 'test',
@@ -698,7 +1005,8 @@ describe('rotating-provider › rotatable stream failures', () => {
     const events = await collect(p.stream(PARAMS));
     expect(events.some((ev: any) => ev.type === 'retry')).toBe(false);
     expect((events.at(-1) as any).text).toBe('ok');
-    expect(getCooldown('p1')?.kind).toBe('balance');
+    expect(events.filter(event => event.type === 'provider_fallback')).toHaveLength(0);
+    expect(getCooldown('p1')).toBeUndefined();
   });
 
   it('rotates on an in-band balance-exhaustion error', async () => {
@@ -719,7 +1027,8 @@ describe('rotating-provider › rotatable stream failures', () => {
     const events = await collect(p.stream(PARAMS));
     expect(events.some((ev: any) => ev.type === 'retry')).toBe(false);
     expect((events.at(-1) as any).text).toBe('ok');
-    expect(getCooldown('p1')?.kind).toBe('balance');
+    expect(events.filter(event => event.type === 'provider_fallback')).toEqual([expect.objectContaining({ reason: 'balance' })]);
+    expect(getCooldown('p1')).toBeUndefined();
   });
 
   it('rotates on a localized balance-exhaustion error', async () => {
@@ -731,8 +1040,10 @@ describe('rotating-provider › rotatable stream failures', () => {
         candidate('p2', { streamEvents: [{ type: 'text_delta', text: 'ok' } as any] }),
       ],
     });
-    await collect(p.stream(PARAMS));
-    expect(getCooldown('p1')?.kind).toBe('balance');
+    const events = await collect(p.stream(PARAMS));
+    expect((events.at(-1) as any).text).toBe('ok');
+    expect(events.filter(event => event.type === 'provider_fallback')).toEqual([expect.objectContaining({ reason: 'balance' })]);
+    expect(getCooldown('p1')).toBeUndefined();
   });
 
   it('rotates when provider construction reports a credential failure', async () => {
@@ -1732,7 +2043,7 @@ describe('rotating-provider › exhausted stream candidates', () => {
       }),
     )).toBeTruthy();
     expect(p1Builds).toBe(4);
-    expect(p2Builds).toBe(4);
+    expect(p2Builds).toBe(2);
     expect(getCooldown('p1')).toBeUndefined();
     expect(getCooldown('p2')).toBeUndefined();
   });
@@ -2516,7 +2827,7 @@ it('does not latch anything when every candidate fails network-class, so recover
     const events = await collect(p.stream(PARAMS));
 
     expect(p1Builds).toBe(5); // 4 during the blip + 1 recovered attempt
-    expect(p2Builds).toBe(4); // only the blip round
+    expect(p2Builds).toBe(2); // initial attempt and one retry during the blip
     expect((events.at(-1) as any).text).toBe('back');
   });
 it('announces omitted images when the committed candidate is text-only', async () => {
@@ -2746,7 +3057,7 @@ describe('structured stream rejection through the real SDK', () => {
 
 it.each([
   { status: 401, code: 'invalid_api_key', retries: 0 },
-  { status: 400, code: 'server_error', retries: 3 },
+  { status: 400, code: 'server_error', retries: 0 },
   { status: 400, code: 'invalid_request_error', retries: 0 },
 ])('continues a real SDK tool round after $status/$code without foreign ciphertext or a duplicate write', async ({ status, code, retries }) => {
   _clearAll();
@@ -3026,8 +3337,8 @@ it('does not dispatch another model under a credential invalidated earlier in th
 describe('public configured-provider balance fallback notices', () => {
   beforeEach(() => _clearAll());
   it('announces an empty user-owned account once before continuing with another configured account', async () => {
-    const balance = new ProviderError('insufficient_quota', 'openai', 429, Object.assign(new Error('Provider HTTP error'), {
-      status: 429, error: { type: 'insufficient_quota', code: 'insufficient_quota' },
+    const balance = new ProviderError('insufficient_quota', 'openai', 402, Object.assign(new Error('Provider HTTP error'), {
+      status: 402, error: { type: 'insufficient_quota', code: 'insufficient_quota' },
     }));
     const p = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0, candidates: [
       candidate('public-empty-balance', { throwBefore: balance }, 'openai', 'gpt-test'),
@@ -3039,7 +3350,7 @@ describe('public configured-provider balance fallback notices', () => {
     ]);
     expect(first.filter(event => event.type === 'retry')).toEqual([]);
     expect((first.at(-1) as any).text).toBe('Continued.');
-    expect(getCooldown('public-empty-balance')?.kind).toBe('balance');
+    expect(getCooldown('public-empty-balance')).toBeUndefined();
     const second = await collect(p.stream(PARAMS));
     expect(second.some(event => event.type === 'provider_fallback')).toBe(false);
     expect((second.at(-1) as any).text).toBe('Continued.');
@@ -3079,7 +3390,7 @@ describe('configured-provider credential, auxiliary and exhaustion recovery', ()
           });
           if (method === 'complete') expect((await provider.complete(PARAMS)).content.some(block => block.type === 'text' && block.text === 'Finished')).toBe(true);
           else expect((await collect(provider.stream(PARAMS))).filter(event => event.type === 'message_end')).toHaveLength(1);
-          expect(requests).toEqual(code === 'server_error' ? ['primary', 'primary', 'primary', 'primary', 'fallback'] : ['primary', 'fallback']);
+          expect(requests).toEqual(['primary', 'fallback']);
           expect(getCooldown('primary')).toBeUndefined();
         }
       }
@@ -3251,7 +3562,7 @@ describe('configured-provider credential, auxiliary and exhaustion recovery', ()
     'Opaque gateway rule Z7 rejected the request',
     'require is not defined',
     'EPERM: operation not permitted, open <redacted>',
-  ])('preserves unknown diagnostics through rotation, runner and display: %s', async (message) => {
+  ])('keeps recovery silent and preserves unknown diagnostics on terminal failure: %s', async (message) => {
     let calls = 0;
     const rotating = createRotatingProvider({
       providerId: 'mock',
@@ -3276,9 +3587,7 @@ describe('configured-provider credential, auxiliary and exhaustion recovery', ()
     for await (const event of mapCoreAgentEvents(runner.runStream({ message: 'fixture' }), { failureTrackingScope: {} })) events.push(event);
     expect(calls).toBe(2);
     expect(getCooldown('unknown-error')).toBeUndefined();
-    expect(events.filter((event) => event.type === 'progress')).toEqual([
-      expect.objectContaining({ text: expect.stringContaining(message) }),
-    ]);
+    expect(events.filter((event) => event.type === 'progress')).toEqual([]);
     expect(events.filter((event) => event.type === 'error' || event.type === 'final')).toEqual([
       expect.objectContaining({ type: 'error', text: message, failureCode: 'provider_retries_exhausted' }),
     ]);
@@ -3311,7 +3620,7 @@ describe('configured-provider credential, auxiliary and exhaustion recovery', ()
     });
     const events = [];
     for await (const event of mapCoreAgentEvents(runner.runStream({ message: 'Finish the report' }), { failureTrackingScope: {} })) events.push(event);
-    expect(requests).toEqual({ primary: 4, fallback: fallbackFails ? 4 : 1 });
+    expect(requests).toEqual({ primary: 4, fallback: fallbackFails ? 2 : 1 });
     expect(events.filter((event) => event.type === 'error' || event.type === 'final')).toEqual([
       expect.objectContaining(fallbackFails
         ? { type: 'error', failureCode: 'provider_network', retryExhausted: true }
@@ -3795,7 +4104,7 @@ describe('user-owned provider balance isolation', () => {
       candidates: [candidate('custom-key', { throwBefore: lookalike }, 'custom', 'custom-model')],
     });
     await expect(collect(p.stream(PARAMS))).rejects.toMatchObject({ code: 'PROVIDER_BALANCE_EXHAUSTED' });
-    expect(getCooldown('custom-key')?.kind).toBe('balance');
+    expect(getCooldown('custom-key')).toBeUndefined();
   });
   it('stays quiet when throttling moves the run between the user\'s own credentials', async () => {
     const p = createRotatingProvider({
@@ -3813,8 +4122,8 @@ describe('user-owned provider balance isolation', () => {
   });
 });
 describe('rotating-provider › failures that a same-candidate retry cannot help', () => {
-  // The managed Server's in-band startup failure after it has tried its own routes.
-  const managedStartupFailure = () => Object.assign(new Error('Provider stream error'), {
+  // A configured endpoint returned an explicit 503 response.
+  const serviceUnavailable = () => Object.assign(new Error('Provider stream error'), {
     status: 503, cause: { code: 'upstream_error', cause: {} }, providerRequestRejected: true,
   });
   // A configured model the provider does not have.
@@ -3854,11 +4163,59 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
   beforeEach(() => { _clearAll(); vi.useFakeTimers({ toFake: ['performance'] }); });
   afterEach(() => { vi.useRealTimers(); _clearAll(); });
 
-  it.each(['stream', 'complete'] as const)('sends an configured candidate once when it failed only after a long wait (%s)', async (method) => {
+  it.each(['stream', 'complete'] as const)('keeps three network retries for the primary and one per fallback (%s)', async (method) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const sends: string[] = [];
+    const offline = (code: string) => ({ fail: () => Object.assign(new TypeError('fetch failed'), { cause: { code } }) });
+    const candidates = [
+      timedCandidate('primary', sends, offline('ECONNRESET'), 'custom'),
+      timedCandidate('backup-1', sends, offline('ECONNRESET'), 'custom'),
+      timedCandidate('backup-2', sends, offline('UND_ERR_HEADERS_TIMEOUT'), 'custom'),
+      timedCandidate('healthy', sends, {}, 'custom'),
+    ];
+    const provider = createRotatingProvider({ providerId: 'custom', candidates });
+    const start = performance.now();
+    const response = method === 'stream'
+      ? collect(provider.stream(PARAMS))
+      : provider.complete(PARAMS).then(result => result.content);
+    const finished = response.then(output => ({ output, elapsed: performance.now() - start }));
+    await vi.advanceTimersByTimeAsync(10_500);
+    const { output, elapsed } = await finished;
+    expect(output).toContainEqual({ type: method === 'stream' ? 'text_delta' : 'text', text: 'ok' });
+    expect({ sends, elapsed }).toEqual({
+      sends: ['primary', 'primary', 'primary', 'primary', 'backup-1', 'backup-1', 'backup-2', 'backup-2', 'healthy'],
+      elapsed: 4_500,
+    });
+    if (method === 'stream') {
+      expect(output.some(event => event.type === 'provider_fallback')).toBe(false);
+    }
+    // A new user turn starts from the recovered primary without a network cooldown.
+    sends.length = 0;
+    const next = createRotatingProvider({ providerId: 'custom', candidates: [
+      timedCandidate('primary', sends, {}, 'custom'), ...candidates.slice(1),
+    ] });
+    expect(await call(next, method)).toBe('ok');
+    expect(sends).toEqual(['primary']);
+    expect(getCooldown('primary')).toBeUndefined();
+  });
+
+  it.each(['stream', 'complete'] as const)('honors a smaller network retry limit on every fallback (%s)', async (method) => {
+    const sends: string[] = [];
+    const down = { fail: () => Object.assign(new Error('Disconnected'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }) };
+    const provider = createRotatingProvider({ providerId: 'custom', networkRetryAttempts: 0, candidates: [
+      timedCandidate('primary', sends, down, 'custom'),
+      timedCandidate('backup', sends, down, 'custom'),
+      timedCandidate('healthy', sends, {}, 'custom'),
+    ] });
+    expect(await call(provider, method)).toBe('ok');
+    expect(sends).toEqual(['primary', 'backup', 'healthy']);
+  });
+
+  it.each(['stream', 'complete'] as const)('sends a configured candidate once when it failed only after a long wait (%s)', async (method) => {
     const sends: string[] = [];
     const provider = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0,
-      candidates: [timedCandidate('configured-first', sends, { fail: managedStartupFailure, waitMs: 280_000 })] });
-    expect(await call(provider, method)).toBe('PROVIDER_NETWORK_EXHAUSTED');
+      candidates: [timedCandidate('configured-first', sends, { fail: serviceUnavailable, waitMs: 280_000 })] });
+    expect(await call(provider, method)).toBe('PROVIDER_RETRIES_EXHAUSTED');
     expect(sends).toEqual(['configured-first']);
   });
 
@@ -3866,7 +4223,7 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
     const sends: string[] = [];
     const provider = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0,
       candidates: [
-        timedCandidate('configured-first', sends, { fail: managedStartupFailure, waitMs: 30_000 }),
+        timedCandidate('configured-first', sends, { fail: serviceUnavailable, waitMs: 30_000 }),
         timedCandidate('configured-next', sends, {}),
       ] });
     expect(await call(provider, method)).toBe('ok');
@@ -3876,8 +4233,8 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
   it.each(['stream', 'complete'] as const)('still retries a quick failure in place three times (%s)', async (method) => {
     const sends: string[] = [];
     const provider = createRotatingProvider({ providerId: 'openai', networkRetryDelayMs: () => 0,
-      candidates: [timedCandidate('configured-first', sends, { fail: managedStartupFailure, waitMs: 29_999 })] });
-    expect(await call(provider, method)).toBe('PROVIDER_NETWORK_EXHAUSTED');
+      candidates: [timedCandidate('configured-first', sends, { fail: serviceUnavailable, waitMs: 29_999 })] });
+    expect(await call(provider, method)).toBe('PROVIDER_RETRIES_EXHAUSTED');
     expect(sends).toEqual(['configured-first', 'configured-first', 'configured-first', 'configured-first']);
   });
 
@@ -3901,6 +4258,34 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
       expect(await call(next, method)).toBe('ok');
       expect(nextRun).toEqual(['missing-model', 'working-model']);
       expect(getCooldown('missing-model')).toBeUndefined();
+    }
+  });
+
+  it.each(['stream', 'complete'] as const)('isolates model access denials for this run and retries after activation (%s)', async method => {
+    for (const [status, code] of [[404, 'ModelNotOpen'], [403, 'model_not_found']] as const) {
+      const sends: string[] = [];
+      const onModelNotFound = vi.fn();
+      const fail = () => Object.assign(new Error('Provider rejection'), {
+        status, providerRequestRejected: true, cause: { code },
+      });
+      const primary = (denied: boolean) => ({
+        ...timedCandidate('primary', sends, denied ? { fail } : {}, 'openai'),
+        profileId: 'shared', cooldownId: 'shared', onModelNotFound,
+      });
+      const run = (denied: boolean) => createRotatingProvider({ providerId: 'openai', candidates: [
+        primary(denied),
+        { ...timedCandidate('backup', sends, {}, 'openai'), profileId: 'shared', cooldownId: 'shared' },
+        timedCandidate('configured-backup', sends, {}, 'custom'),
+      ] });
+      const first = run(true);
+      expect(await call(first, method)).toBe('ok');
+      expect(await call(first, method)).toBe('ok');
+      expect(await call(run(false), method)).toBe('ok');
+      expect(sends).toEqual(['primary', 'backup', 'backup', 'primary']);
+      expect(onModelNotFound).not.toHaveBeenCalled();
+      expect(getCooldown('shared')).toBeUndefined();
+      expect(await call(createRotatingProvider({ providerId: 'openai', candidates: [primary(true)] }), method))
+        .toBe(status === 403 ? 'PROVIDER_PERMISSION_EXHAUSTED' : 'PROVIDER_RETRIES_EXHAUSTED');
     }
   });
 
@@ -3948,12 +4333,12 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
         async *stream() {
           sends.push(id);
           yield { type: 'message_start' } as StreamEvent;
-          if (down()) { yield { type: 'error', error: managedStartupFailure() } as unknown as StreamEvent; return; }
+          if (down()) { yield { type: 'error', error: serviceUnavailable() } as unknown as StreamEvent; return; }
           yield { type: 'text_delta', text: 'ok' } as StreamEvent;
         },
         async complete() {
           sends.push(id);
-          if (down()) throw managedStartupFailure();
+          if (down()) throw serviceUnavailable();
           return { content: [{ type: 'text', text: 'ok' }], stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } } as unknown as CompletionResult;
         },
       }),
@@ -4013,8 +4398,8 @@ describe('rotating-provider › failures that a same-candidate retry cannot help
         flakyCandidate('own-model', sends, () => true, 'custom', 131_072),
         flakyCandidate('fallback-model', sends, () => true, 'custom', 272_000),
       ] });
-    expect(await call(provider, method)).toBe('PROVIDER_NETWORK_EXHAUSTED');
-    expect(await call(provider, method)).toBe('PROVIDER_NETWORK_EXHAUSTED');
+    expect(await call(provider, method)).toBe('PROVIDER_RETRIES_EXHAUSTED');
+    expect(await call(provider, method)).toBe('PROVIDER_RETRIES_EXHAUSTED');
     const once = ['own-model', 'own-model', 'own-model', 'own-model',
       'fallback-model', 'fallback-model', 'fallback-model', 'fallback-model'];
     expect(sends).toEqual([...once, ...once]);
@@ -4094,8 +4479,8 @@ describe('default retry pacing for provider HTTP failures', () => {
     { method: 'stream', providerId: 'custom', status: 500, times: [0, 1000, 3000, 7000, 7000] },
     { method: 'complete', providerId: 'custom', status: 503, times: [0, 1000, 3000, 7000, 7000] },
     { method: 'stream', providerId: 'openai', status: 500, times: [0, 500, 1500, 3500, 3500] },
-    { method: 'stream', providerId: 'custom', status: 400, times: [0, 500, 1500, 3500, 3500] },
-  ])('recovers through the fallback after three $method retries for $providerId HTTP $status', async ({
+    { method: 'stream', providerId: 'custom', status: 400, times: [0, 0] },
+  ])('recovers through the fallback with the expected $method pacing for $providerId HTTP $status', async ({
     method, providerId, status, times,
   }) => {
     _clearAll();
@@ -4129,12 +4514,174 @@ describe('default retry pacing for provider HTTP failures', () => {
       });
       await vi.advanceTimersByTimeAsync(7_000);
       await recovered;
-      expect(requests).toEqual(['primary', 'primary', 'primary', 'primary', 'fallback'].map((profileId, index) => ({
-        profileId, elapsedMs: times[index],
+      expect(requests).toEqual(times.map((elapsedMs, index) => ({
+        profileId: index === times.length - 1 ? 'fallback' : 'primary', elapsedMs,
       })));
     } finally {
       vi.useRealTimers();
       _clearAll();
     }
+  });
+});
+
+
+describe('primary context notice is independent of recovery', () => {
+  const rejected = (window: unknown, code = 'exceed_context_size_error', status = 400) =>
+    new ContextOverflowError('Fixture overflow', Object.assign(new Error('Provider HTTP error'), {
+      status, providerRequestRejected: true, error: { code, serviceContextCode: code, serviceContextWindow: window },
+    }));
+  it.each(['stream', 'complete'] as const)('reports only a proven small primary in %s without changing its failure', async mode => {
+    const notice = vi.fn();
+    const error = rejected(8192);
+    const p = createRotatingProvider({ providerId: 'custom', candidates: [{ profileId: 'notice-primary', providerId: 'custom', modelId: 'fixture-small',
+      build: () => fakeProvider('custom', { throwBefore: error, completeError: error }) }], onPrimaryContextWindow: notice });
+    if (mode === 'stream') await expect(collect(p.stream(PARAMS))).rejects.toBe(error);
+    else await expect(p.complete(PARAMS)).rejects.toBe(error);
+    expect(notice).toHaveBeenCalledExactlyOnceWith({ model: 'fixture-small', window: 8192 });
+    expect(getCooldown('notice-primary')).toBeUndefined();
+  });
+  it.each([
+    [32000, 'exceed_context_size_error', 400], [131072, 'context_length_exceeded', 400],
+    ['8192', 'exceed_context_size_error', 400], [8192, 'invalid_request_error', 400],
+    [8192, 'exceed_context_size_error', 429], [undefined, 'context_length_exceeded', 400],
+  ])('does not guess a small window from ambiguous errors (%s/%s/%s)', async (window, code, status) => {
+    const notice = vi.fn(); const error = rejected(window, code, status);
+    const p = createRotatingProvider({ providerId: 'custom', candidates: [{ profileId: 'notice-unknown', providerId: 'custom', modelId: 'fixture',
+      build: () => fakeProvider('custom', { throwBefore: error }) }], onPrimaryContextWindow: notice });
+    await expect(collect(p.stream(PARAMS))).rejects.toBe(error);
+    expect(notice).not.toHaveBeenCalled();
+  });
+  it('does not attribute a fallback window to the primary', async () => {
+    const notice = vi.fn(); const error = rejected(8192);
+    const p = createRotatingProvider({ providerId: 'custom', candidates: [
+      { profileId: 'notice-429', providerId: 'custom', modelId: 'primary', build: () => fakeProvider('custom', {
+        throwBefore: new ProviderError('Fixture rate limit', 'custom', 429, { status: 429, code: 'rate_limit_exceeded' }) }) },
+      { profileId: 'notice-backup', providerId: 'custom', modelId: 'backup', build: () => fakeProvider('custom', { throwBefore: error }) },
+    ], onPrimaryContextWindow: notice });
+    await expect(collect(p.stream(PARAMS))).rejects.toBe(error);
+    expect(notice).not.toHaveBeenCalled();
+  });
+});
+
+it('keeps the reflection batch across fallback without carrying Chat retention into Claude', async () => {
+  _clearAll();
+  try {
+    const sent: CompletionParams[] = [];
+    const provider = createRotatingProvider({
+      providerId: 'moonshot', reflectionSessionId: 'fixture-batch',
+      candidates: ['moonshot', 'anthropic'].map(id => ({
+        ...candidate(id, {}, id),
+        async build() {
+          return { ...fakeProvider(id, {}), async complete(params: CompletionParams) {
+            sent.push(params);
+            if (id === 'moonshot') throw Object.assign(new Error('Rate limit'), { status: 429 });
+            return { content: [{ type: 'text' as const, text: 'Done' }], stopReason: 'end_turn' as const,
+              model: 'test-model', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+          } };
+        },
+      })),
+    });
+    await expect(provider.complete(PARAMS)).resolves.toMatchObject({ stopReason: 'end_turn' });
+    expect(sent.map(p => [p.sessionId, p.cacheRetention])).toEqual([
+      ['fixture-batch', 'long'], ['fixture-batch', undefined],
+    ]);
+    expect(PARAMS.sessionId).toBeUndefined();
+  } finally { _clearAll(); }
+});
+
+describe('model switch note', () => {
+  const MAIN: CompletionParams = {
+    ...PARAMS,
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: 'check these frames' },
+      { type: 'image', data: 'frame-1', mediaType: 'image/png' },
+    ] }],
+    requestMetadata: { outputLimitSource: 'model_default' },
+  };
+  const recording = (
+    sent: Array<{ model: string; messages: CompletionParams['messages'] }>,
+    entry: Omit<RotatingCandidate, 'build'>,
+    fail?: unknown,
+  ): RotatingCandidate => ({
+    ...entry,
+    async build() {
+      return { ...fakeProvider(entry.profileId, {}), async *stream(input: CompletionParams) {
+        sent.push({ model: input.model, messages: input.messages });
+        if (fail) throw fail;
+        yield { type: 'text_delta', text: 'done' } as StreamEvent;
+      } };
+    },
+  });
+  const noteOf = (messages: CompletionParams['messages']): string => {
+    const last = messages[messages.length - 1];
+    const text = last.content[0];
+    return last.role === 'developer' && text.type === 'text' && text.text.startsWith('<model-switch') ? text.text : '';
+  };
+  beforeEach(() => _clearAll());
+  afterEach(() => _clearAll());
+
+  it('tells a fallback model which model it replaced and why, on every later round', async () => {
+    const sent: Array<{ model: string; messages: CompletionParams['messages'] }> = [];
+    const dropped = Object.assign(new TypeError('fetch failed'), { code: 'ECONNRESET' });
+    const provider = createRotatingProvider({ providerId: 'openai-codex', networkRetryAttempts: 0, candidates: [
+      recording(sent, { profileId: 'codex', providerId: 'openai-codex', modelId: 'gpt-6.2-sol' }, dropped),
+      recording(sent, { profileId: 'ds', providerId: 'deepseek', modelId: 'deepseek-chat', maxInputImages: 0 }),
+    ] });
+
+    await collect(provider.stream(MAIN));
+    await collect(provider.stream(MAIN));
+
+    expect(sent.map(request => request.model)).toEqual(['gpt-6.2-sol', 'deepseek-chat', 'deepseek-chat']);
+    expect(noteOf(sent[0].messages)).toBe('');
+    for (const request of sent.slice(1)) {
+      const note = noteOf(request.messages);
+      expect(note).toContain('configured_model="gpt-6.2-sol (OpenAI Codex)" current_model="deepseek-chat (DeepSeek)"');
+      expect(note).toContain('because the connection to the configured model broke.');
+      expect(note).toContain('Open your final reply to the user with one short, plain sentence');
+      // The image-limit fact stays, just before the note that explains it.
+      const limit = request.messages[request.messages.length - 2].content[0];
+      expect(limit.type === 'text' && limit.text).toContain('vision_supported="false"');
+    }
+    // The durable history is never changed.
+    expect(MAIN.messages).toHaveLength(1);
+  });
+
+  it('names a configured model skipped before the run and why', async () => {
+    const sent: Array<{ model: string; messages: CompletionParams['messages'] }> = [];
+    const provider = createRotatingProvider({ providerId: 'deepseek',
+      skippedAhead: { providerId: 'openai-codex', reason: 'rate_limit' },
+      candidates: [recording(sent, { profileId: 'ds', providerId: 'deepseek', modelId: 'deepseek-chat' })] });
+
+    await collect(provider.stream({ ...PARAMS, requestMetadata: { outputLimitSource: 'model_default' } }));
+
+    expect(noteOf(sent[0].messages)).toContain(
+      'from the configured OpenAI Codex model to deepseek-chat (DeepSeek) because the configured model\'s provider was limiting requests shortly before, so this turn did not try it.');
+  });
+
+  it('adds no note for the configured model, summaries, reflection or a change of credentials', async () => {
+    const dropped = Object.assign(new TypeError('fetch failed'), { code: 'ECONNRESET' });
+    const run = async (
+      entries: Array<[Omit<RotatingCandidate, 'build'>, unknown?]>,
+      params: CompletionParams,
+      extra: Pick<CreateRotatingProviderConfig, 'reflectionSessionId' | 'skippedAhead'> = {},
+    ) => {
+      _clearAll();
+      const sent: Array<{ model: string; messages: CompletionParams['messages'] }> = [];
+      const provider = createRotatingProvider({ providerId: entries[0][0].providerId, networkRetryAttempts: 0, ...extra,
+        candidates: entries.map(([entry, fail]) => recording(sent, entry, fail)) });
+      await collect(provider.stream(params));
+      return sent.map(request => noteOf(request.messages));
+    };
+    const codex = { profileId: 'codex', providerId: 'openai-codex', modelId: 'gpt-6.2-sol' };
+    const deepseek = { profileId: 'ds', providerId: 'deepseek', modelId: 'deepseek-chat' };
+
+    expect(await run([[codex], [deepseek]], MAIN)).toEqual(['']);
+    expect(await run([[codex, dropped], [deepseek]],
+      { ...MAIN, requestMetadata: { outputLimitSource: 'provider_default' } })).toEqual(['', '']);
+    expect(await run([[codex, dropped], [deepseek]], MAIN, { reflectionSessionId: 'reflect-1' })).toEqual(['', '']);
+    // Another credential for the same model is the same model to the user.
+    expect(await run([[codex, dropped], [{ ...codex, profileId: 'codex-2' }]], MAIN)).toEqual(['', '']);
+    expect(await run([[{ ...codex, profileId: 'codex-2' }]], MAIN,
+      { skippedAhead: { providerId: codex.providerId, modelId: codex.modelId, reason: 'auth' } })).toEqual(['']);
   });
 });

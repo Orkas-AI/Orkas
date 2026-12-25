@@ -65,7 +65,7 @@ test('reuses a provider level across models and restores it after an unsupported
   const page = orkas.page!;
   const config = { baseUrl: 'https://api.openai.com/v1', protocol: 'responses', contextWindow: 131072 };
   const limited = await orkas.invoke<{ ok: boolean; entryId: string }>('auth.addCustomModelEntry', {
-    ...config, label: 'Limited fixture', model: 'gpt-5', apiKey: 'synthetic-limited',
+    ...config, label: 'Limited fixture', model: 'gpt-5.1', apiKey: 'synthetic-limited',
   });
   const preferred = await orkas.invoke<{ ok: boolean; entryId: string }>('auth.addCustomModelEntry', {
     ...config, label: 'Preferred fixture', model: 'gpt-5.2', apiKey: 'synthetic-preferred',
@@ -82,7 +82,7 @@ test('reuses a provider level across models and restores it after an unsupported
   await levels.getByRole('button', { name: 'Low', exact: true }).click();
   await expect(chip).toHaveText('gpt-5.2 · Low');
   await model(limited.entryId).locator('.composer-model-menu-select').click();
-  await expect(chip).toHaveText('gpt-5 · Low');
+  await expect(chip).toHaveText('gpt-5.1 · Low');
   await chip.click();
   await model(preferred.entryId).locator('.composer-model-menu-select').click();
   await chip.click();
@@ -90,17 +90,17 @@ test('reuses a provider level across models and restores it after an unsupported
   await levels.getByRole('button', { name: 'XHigh', exact: true }).click();
   await expect(chip).toHaveText('gpt-5.2 · XHigh');
   await model(limited.entryId).locator('.composer-model-menu-select').click();
-  await expect(chip).toHaveText('gpt-5');
+  await expect(chip).toHaveText('gpt-5.1');
   await chip.click();
   await model(limited.entryId).locator('.composer-model-menu-disclosure').click();
-  await expect(levels.getByRole('button')).toHaveText(['Default', 'Minimal', 'Low', 'Medium', 'High']);
+  await expect(levels.getByRole('button')).toHaveText(['Default', 'Off', 'Low', 'Medium', 'High']);
   await expect(levels.getByRole('button', { pressed: true })).toHaveText('Default');
   await model(preferred.entryId).locator('.composer-model-menu-select').click();
   await expect(chip).toHaveText('gpt-5.2 · XHigh');
 
   await chip.click();
   await model(limited.entryId).locator('.composer-model-menu-select').click();
-  await expect(chip).toHaveText('gpt-5');
+  await expect(chip).toHaveText('gpt-5.1');
   await chip.click();
   await model(limited.entryId).locator('.composer-model-menu-disclosure').click();
   await levels.getByRole('button', { name: 'Default', exact: true }).click();
@@ -109,6 +109,43 @@ test('reuses a provider level across models and restores it after an unsupported
   )).level).toBeNull();
   await model(preferred.entryId).locator('.composer-model-menu-select').click();
   await expect(chip).toHaveText('gpt-5.2');
+});
+
+test('selects the saved version when the provider row is clicked before the save reply', async ({ orkas }) => {
+  const page = orkas.page!;
+  const profile = await orkas.invoke<{ profileId: string }>('auth.addApiKey', {
+    provider: 'openai', label: 'Version fixture', apiKey: 'synthetic-version-key',
+  });
+  const target = await orkas.invoke<{ entryId: string }>('auth.addEntry', {
+    provider: 'openai', profileId: profile.profileId, model: 'gpt-5.6-sol',
+  });
+  const current = await orkas.invoke<{ entryId: string }>('auth.addCustomModelEntry', {
+    label: 'Current', baseUrl: 'https://gateway.example.test/v1', model: 'fixture-current', apiKey: 'synthetic-key',
+  });
+  const first = async () => (await orkas.invoke<{ entries: { entryId: string; model: string }[] }>(
+    'auth.listComposerEntries',
+  )).entries[0];
+  expect(await first()).toMatchObject({ entryId: current.entryId, model: 'fixture-current' });
+  const chip = page.locator('[data-composer-model-chip="new-chat"]');
+  await chip.click();
+  const row = page.locator(`#composer-model-menu [data-entry-id="${target.entryId}"]`);
+  await row.locator('.composer-model-menu-disclosure').click();
+  await holdInvokeResponse(orkas.electronApp!, 'auth.updateEntryModel');
+  try {
+    await page.locator('.composer-model-menu-version-item[data-model="gpt-5.6-luna"]').click();
+    await expect.poll(() => orkas.electronApp!.evaluate(() => (globalThis as any).__heldInvokeResponse.ready)).toBe(true);
+    await row.locator('.composer-model-menu-select').click();
+    await expect(page.locator('#composer-model-menu')).toHaveCount(0);
+    expect((await first()).entryId).toBe(current.entryId);
+  } finally {
+    await orkas.electronApp!.evaluate(() => {
+      const control = (globalThis as any).__heldInvokeResponse;
+      control.release();
+      control.restore();
+    });
+  }
+  await expect(chip).toHaveText('GPT-5.6 Luna');
+  expect(await first()).toMatchObject({ entryId: target.entryId, model: 'gpt-5.6-luna' });
 });
 
 for (const update of ['newer-read', 'selection'] as const) {

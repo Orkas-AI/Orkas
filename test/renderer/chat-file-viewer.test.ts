@@ -114,6 +114,30 @@ describe('file preview availability feedback', () => {
     ]));
   });
 
+  it.each([
+    ['verified', false, false, true, true],
+    ['unregistered', false, false, false, false],
+    ['read-only', true, false, true, false],
+    ['exported copy', false, true, true, false],
+  ] as const)('opens a %s storyboard in the correct owner', async (_kind, readOnly, standaloneBoard, handled, inCanvas) => {
+    const open = vi.fn();
+    const storyboard = vi.fn(async () => handled);
+    const context = vm.createContext({
+      window: {
+        orkas: { invoke: vi.fn(async () => ({ ok: true, exists: true, isFile: true, readOnly })) },
+        VideoCanvas: { openStoryboard: storyboard },
+        OrkasPreviewWindows: { open, options: (value: unknown) => value },
+      },
+    });
+    vm.runInContext(readFileSync(require.resolve('../../src/renderer/modules/chat-file-viewer.js'), 'utf8'), context);
+    const file = '/workspace/videos/main/direction/000001/storyboard.html';
+    await context.openChatFileViewer(file, 'Storyboard', { cid: 'task', standaloneBoard });
+    if (readOnly || standaloneBoard) expect(storyboard).not.toHaveBeenCalled();
+    else expect(storyboard).toHaveBeenCalledWith('task', file, expect.any(Function));
+    if (inCanvas) expect(open).not.toHaveBeenCalled();
+    else expect(open).toHaveBeenCalledWith(expect.objectContaining({ kind: 'file', path: file }));
+  });
+
   it.each([true, false])('carries authoritative read-only=%s into the native preview without changing caller options', async readOnly => {
     const open = vi.fn();
     const opts = { cid: 'task', readOnly: false };

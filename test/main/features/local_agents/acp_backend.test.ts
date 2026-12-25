@@ -14,40 +14,55 @@ function isAlive(pid: number): boolean {
 }
 
 describe('local_agents/backends/_acp process lifecycle', () => {
-  it('keeps ACP inspection images out of generated attachments across partial updates', async () => {
+  it.each([false, 'negotiated'] as const)('isolates ACP replies and publishes only successful generated images (resume=%s)', async resume => {
     const fixture = String.raw`
       const send = message => process.stdout.write(JSON.stringify(message) + '\n');
-      const update = update => send({ method: 'session/update', params: { sessionId: 'native-1', update } });
+      const update = (update, sessionId = 'current') => send({ method: 'session/update', params: { sessionId, update } });
+      const text = text => ({ sessionUpdate: 'agent_message_chunk', content: { text } });
       const image = [{ type: 'content', content: { type: 'image', data: 'AAAA', mimeType: 'image/png' } }];
-      const start = (toolCallId, title, kind) => update({ sessionUpdate: 'tool_call', toolCallId, title, kind });
+      const start = (toolCallId, title, kind) => update({ sessionUpdate: 'tool_call', toolCallId, title, kind, status: 'pending' });
       const result = (toolCallId, status) => update({ sessionUpdate: 'tool_call_update', toolCallId, status, content: image });
       require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-        const request = JSON.parse(line);
-        if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
-        if (request.method === 'session/new') send({ id: request.id, result: { sessionId: 'native-1' } });
-        if (request.method === 'session/prompt') {
-          start('browser', 'inner_browser (orkas MCP Server)', 'other');
-          start('read', 'Inspect input', 'read');
-          start('generate', 'inner_browser (studio MCP Server)', 'other');
-          start('failed', 'Generate image', 'other');
-          result('browser', undefined);
-          result('browser', 'completed');
-          result('read', 'completed');
-          result('generate', 'completed');
-          result('failed', 'failed');
-          update({ sessionUpdate: 'agent_message_chunk', content: { text: 'answer' } });
-          send({ id: request.id, result: { stopReason: 'end_turn' } });
+        const { id, method } = JSON.parse(line);
+        if (method === 'initialize') send({ id, result: { protocolVersion: 1 } });
+        if (method === 'session/new') {
+          update(text('stale'));
+          send({ id, result: { sessionId: 'current' } });
         }
+        if (method !== 'session/prompt') return;
+        update(text('foreign'), 'other');
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'foreign', status: 'completed', content: image }, 'other');
+        send({ id: 87, method: 'session/request_permission', params: { sessionId: 'other',
+          toolCall: { title: 'Foreign edit' }, options: [{ optionId: 'once', kind: 'allow_once' }] } });
+        start('edit', 'Edit', 'edit');
+        result('edit', 'in_progress');
+        // A partial update can omit unchanged status and include only a preview.
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'edit', content: image });
+        start('read', 'Inspect input', 'read');
+        start('browser', 'inner_browser (orkas MCP Server)', 'other');
+        start('generate', 'Generate image', 'other');
+        result('edit', 'failed');
+        result('read', 'completed');
+        result('browser', 'completed');
+        result('generate', 'completed');
+        send({ method: 'session/update', params: { update: text('legacy ') } });
+        update(text('answer'));
+        send({ id, result: { stopReason: 'end_turn' } });
       });`;
-    const events: Array<{ type: string; phase?: string; callId?: string }> = [];
-    await makeAcpBackend({ logName: 'local-agents:test-inspection', argv: ['-e', fixture],
-      clientName: 'fixture', resume: 'negotiated' }).run({
-      binPath: TEST_NODE, cwd: process.cwd(), prompt: 'Inspect and generate one image',
-      signal: new AbortController().signal, timeoutMs: 5_000,
+    const events: any[] = [];
+    const requestPermission = vi.fn(async () => 'deny' as const);
+    const onActivity = vi.fn();
+    await makeAcpBackend({ logName: 'local-agents:test-acp', argv: ['-e', fixture], clientName: 'fixture', resume }).run({
+      binPath: TEST_NODE, cwd: process.cwd(), prompt: 'Inspect and generate',
+      signal: new AbortController().signal, timeoutMs: 3000, requestPermission, onActivity,
       onEvent: event => events.push(event),
     });
-    expect(events.filter(e => e.type === 'tool-event' && e.phase === 'result').map(e => e.callId))
-      .toEqual(['browser', 'browser', 'read', 'generate', 'failed']);
+    expect.soft(events.at(-1)).toMatchObject({ status: 'completed', output: resume ? 'answer' : 'legacy answer' });
+    expect.soft(requestPermission).not.toHaveBeenCalled();
+    expect.soft(onActivity).toHaveBeenCalled();
+    expect.soft(events.filter(e => e.type === 'tool-event' && e.phase === 'result')).toMatchObject([
+      { callId: 'edit', tool: 'Edit', isError: true }, { callId: 'read' }, { callId: 'browser' }, { callId: 'generate' },
+    ]);
     expect(events.filter(e => e.type === 'media-output').map(e => e.callId)).toEqual(['generate']);
   });
 
@@ -882,6 +897,8 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       cliError: 'parameter_unsupported',
       retrySafe: false,
     });
+    // The notice names the rejected model so the user knows what to change.
+    expect(events.at(-1).error).toContain('provider/model-silent');
   });
 
   it('does not infer a transport failure from successful ACP response text', async () => {

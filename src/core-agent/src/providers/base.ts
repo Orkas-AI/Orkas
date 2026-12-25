@@ -60,7 +60,7 @@ export type CandidateContextRecovery = (
     estimatedInputTokens?: number;
   },
   provider: Pick<LLMProvider, "stream">,
-) => AsyncGenerator<Extract<AgentRunEvent, { type: "context_status" }>, CandidateContextDraft | undefined>;
+) => AsyncGenerator<Extract<AgentRunEvent, { type: "context_status" | "provider_fallback" }>, CandidateContextDraft | undefined>;
 
 /** Parameters for an LLM completion request. */
 export type CompletionParams = {

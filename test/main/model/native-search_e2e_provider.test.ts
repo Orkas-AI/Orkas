@@ -144,9 +144,9 @@ describe('Google server tool context through the SDK and durable session', () =>
     { text: 'Checking the release.', thought: true, thoughtSignature: 'dGhvdWdodA==' },
     { functionCall: { id: 'lookup:1', name: 'lookup', args: { revision: 'v1' } }, thoughtSignature: 'Y2FsbA==' },
   ];
-  function sse(parts: any[], finishReason: string | null = 'STOP') {
+  function sse(parts: any[], finishReason: string | null = 'STOP', cachedContentTokenCount = 3) {
     const chunks = parts.map(part => ({ candidates: [{ content: { role: 'model', parts: [part] } }] }));
-    if (finishReason) chunks.push({ candidates: [{ finishReason }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, cachedContentTokenCount: 3, totalTokenCount: 25 } } as any);
+    if (finishReason) chunks.push({ candidates: [{ finishReason }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, cachedContentTokenCount, totalTokenCount: 25 } } as any);
     const bytes = new TextEncoder().encode(chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join(''));
     return new Response(new ReadableStream({ start(controller) {
       for (let i = 0; i < bytes.length; i += 17) controller.enqueue(bytes.slice(i, i + 17));
@@ -164,6 +164,18 @@ describe('Google server tool context through the SDK and durable session', () =>
       onPayload: buildNativeSearchOnPayload(providerId, modelId),
     });
   }
+
+  it('preserves a reported zero cache read with native search', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => sse([{ text: 'Verified.' }], 'STOP', 0));
+    try {
+      policy.enabled = true; policy.configured = false;
+      const provider = await factory('google');
+      const result = await provider.complete({ model: 'gemini-3.8-flash', tools: definitions,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check' }] }] });
+      expect(result.usage).toMatchObject({ inputTokens: 20, cacheReadTokens: 0 });
+    } finally { globalThis.fetch = originalFetch; }
+  });
 
   it.each(['gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-neon'])('preserves %s signed search/function order through reload and retry', async (modelId) => {
     const providerId = 'google';

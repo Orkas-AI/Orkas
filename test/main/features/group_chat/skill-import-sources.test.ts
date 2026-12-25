@@ -142,8 +142,13 @@ describe('historical import source authorization', () => {
     fs.writeFileSync(zip, 'Fixture bytes; package validation belongs to the importer.');
     resolveAttachment.mockReturnValue({ ok: true, absPath: zip });
     history([{ ...userSource('', await receivedAfter(zip)), attachments: ['source.zip', 'notes.txt'] }, current]);
-    expect(await historicalSkillImportAuthorization('account', 'task', 'current', zip)).toBe('authorized');
+    expect(await historicalSkillImportAuthorization('account', 'task', 'current', zip)).toEqual({ attachmentMessageId: 'earlier' });
     expect(resolveAttachment.mock.calls).toEqual([['account', 'task', 'source.zip']]);
+  });
+
+  it('does not treat a shared participant as the importing user', async () => {
+    history([{ ...userSource(`Keep \`${source}\``, receivedAt), shared_author_uid: 'someone-else' }, current]);
+    expect(await authorize()).toBe('missing');
   });
 
   it('requires selection when an earlier attachment can no longer be resolved', async () => {

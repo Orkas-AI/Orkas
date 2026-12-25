@@ -6,6 +6,7 @@ import { chmodAddsSharedAccess, type RiskCategory } from './bash-risk';
 
 interface Context {
   cwd: string;
+  trusted?: boolean;
   platform: NodeJS.Platform;
   canWrite: (file: string) => boolean;
   ownsTree: (file: string) => boolean;
@@ -19,6 +20,11 @@ function literalInvocation(command: string): string[] | undefined {
   const tokens = tokenize(command);
   if (!tokens.length || tokens.some(t => t.type !== 'word')) return;
   return tokens.map(t => t.value);
+}
+
+export function noImplicitCurlConfig(child?: Record<string, string>): boolean {
+  return !!child?.HOME && !child.CURL_HOME && !child.XDG_CONFIG_HOME
+    && !fs.existsSync(path.join(child.HOME, '.curlrc'));
 }
 
 export function literalRecursiveRemovalTarget(command: string, cwd: string, platform: NodeJS.Platform): string | undefined {
@@ -63,9 +69,13 @@ function projectInstall(cmd: string, args: string[], ctx: Context): boolean {
   let target: string | undefined;
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
-    if (targetFlags.includes(arg)) {
-      if (target || !args[i + 1] || args[i + 1].startsWith('-')) return false;
-      target = path.resolve(ctx.cwd, args[++i]); continue;
+    const inline = ctx.trusted && arg.startsWith(conda ? '--prefix=' : '--root=');
+    if (inline || targetFlags.includes(arg)) {
+      const value = inline ? arg.slice(arg.indexOf('=') + 1) : args[++i];
+      if (target || !value || value.startsWith('-')) return false;
+      // Resolving ".." lexically can hide traversal through a symlink.
+      if (value.split(/[\\/]/).includes('..')) return false;
+      target = path.resolve(ctx.cwd, value); continue;
     }
     if ((conda ? ['-y', '--yes', '--quiet'] : ['--locked', '--offline', '--quiet', '--force']).includes(arg)) continue;
     if (arg.startsWith('-') || !/^[a-zA-Z0-9_.=<>+-]+$/.test(arg)) return false;
@@ -99,7 +109,9 @@ export function ordinaryBashReasons(command: string, ctx: Context): Set<RiskCate
   if (!words) return exempt;
   const [raw, ...args] = words;
   const cmd = raw.toLowerCase().replace(/\.exe$/, '');
-  if (projectInstall(cmd, args, ctx)) exempt.add('system_package_change');
+  if (projectInstall(cmd, args, ctx) || (ctx.trusted && cmd === 'brew' && args.length === 1 && args[0] === 'tap')) {
+    exempt.add('system_package_change');
+  }
   if (cmd === 'git' && args.length === 3 && args[0] === 'branch' && args[1] === '-d'
     && /^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(args[2])) exempt.add('destructive');
   const readArgs = cmd === 'get-content'

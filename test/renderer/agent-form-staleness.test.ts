@@ -141,6 +141,24 @@ describe('form answer and replay ordering', () => {
     return { runtime, mount };
   }
 
+  it('closes the exact live form on a persisted reply receipt and keeps a newer form interactive', () => {
+    const { runtime, mount } = fixture();
+    const first = mount('f1', '2026-11-14T00:00:01Z');
+    const closed = { ...first.message, form: { ...first.message.form, closed_by_reply: 'reply1' } };
+    runtime._handleGroupBusEvent('conversation-a', null, { type: 'message', msg: { id: 'f1', ...closed }, turn_end: false });
+    expect(first.host.view.message.form.closed_by_reply).toBe('reply1');
+    expect(first.host.view.message.form.submitted).toBe(false);
+    const next = mount('f2', '2026-11-14T00:00:02Z');
+    runtime._handleGroupBusEvent('conversation-a', null, { type: 'message', msg: { id: 'f1', ...closed }, turn_end: false });
+    expect(next.host.view.stale).toBe(false);
+    expect(next.host.view.message.form.closed_by_reply).toBeUndefined();
+    // A refreshed closed record must not replace the newer live mount.
+    const oldHost: any = { isConnected: true, innerHTML: '' };
+    runtime._mountChatInputForm(oldHost, { dataset: { msgId: 'f1' } }, closed, { cid: 'conversation-a' });
+    expect(next.host.view.stale).toBe(false);
+    expect(oldHost.view.message.form.closed_by_reply).toBe('reply1');
+  });
+
   it('preserves the durable answer while replay mounts a new question before returning', async () => {
     const { runtime, mount } = fixture();
     let release!: () => void;

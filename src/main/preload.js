@@ -87,6 +87,7 @@ function importLocalFiles(scope, files, opts) {
     projectId: opts && opts.projectId ? String(opts.projectId) : '',
     targetDir: opts && opts.targetDir ? String(opts.targetDir) : '',
     cid: opts && opts.cid ? String(opts.cid) : '',
+    ...(importScope === 'conversation' && opts?.displacedNames ? { displacedNames: opts.displacedNames } : {}),
     entries,
   });
 }

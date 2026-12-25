@@ -6,20 +6,14 @@ The picture is the user's footage; the new part is the voice-over. Cutting
 follows [stage-decide](@skill/stage-decide) and [stage-edit](@skill/stage-edit);
 the voice follows [audio guidance](@skill/video-studio/references/audio.md).
 
-Three things every recap gets right, whether or not you write the files below:
+Write `scenes.md` before drafting narration. Use only the supplied episodes'
+main story (正文) as evidence for the recap. Cutting a preview (下集预告)
+out of the picture still leaves its dialogue in the transcript. Keep it out
+of the hook, title, narration and captions too, even as a leading question.
+If the user requests a preview, label it separately.
 
-- Leave out title cards, credits, recaps of earlier episodes (前情提要) and
-  previews of the next one (下集预告). The last line before an episode's
-  credits is usually its preview.
-- A preview shows an episode the user did not supply: never tell it as
-  something that has happened. End where the last supplied episode ends, or
-  name what is coming as a question ("下一集，他会说出真相吗？").
-- Keep at least one key line in the characters' own voices. Mix the narration
-  with `--on-existing-audio mix --duck`; `replace` drops every line of
-  dialogue.
-
-Work in this order. Each step leaves a file the next one reads; do not write
-narration before `scenes.md` exists.
+Keep at least one key line in the characters' own voices. Mix the narration
+with `--on-existing-audio mix --duck` to preserve the dialogue.
 
 ## 1. Rights
 
@@ -41,9 +35,17 @@ AI label where it is published, and offer to add a small visible one.
   suspect until a frame or a second line confirms it. If you cannot see
   images, ground on the dialogue and mark every claim about the picture
   unverified.
-- One row per scene: source, in, out, who is there, what happens, the key line
-  as written on screen or heard, and whether to use it. Mark ads, sponsor
-  reads and the parts listed at the top as not used.
+- Start the table with the opening and closing phrases of each episode,
+  including excluded ones. Read the frame over each time range. Copy its
+  section heading and dialogue subtitle into the same row with the episode,
+  in/out and cut choice. A heading above a subtitle applies to that line.
+  Never move the heading to the gap before or after it. For an unclear or
+  missing sample, inspect the source frame during the line and its neighbors.
+- Record the other scenes, people and events. Mark the last confirmed event
+  of each episode's body. Exclude title cards, earlier recaps (前情提要), ads,
+  sponsor reads, previews and credits. Omit disputed details if unresolved.
+  Keep genuine closing dialogue. Use a previewed event only if confirmed
+  in the body of a later supplied episode, citing that body scene.
 - The transcript has no speaker names. Work out who is who from how people
   address each other (a line opening "林总，" is said to 林总, not by her) and
   from frames; mark each speaker as seen, addressed or guessed.
@@ -53,8 +55,14 @@ AI label where it is published, and offer to add a small visible one.
 
 ## 3. Cut list (`cuts.json`)
 
-- Choose spans from the used scenes, in story order, adding up to about the
-  target length. Each span records source, in, out, its sound and why.
+- Choose spans in story order, adding up to about the target length. Record
+  source, in, out, sound and purpose. Check the entire source range against
+  body rows, including muted footage under narration, bridges and any
+  extensions for timing. Start the hook inside the story after any opening
+  cards. Move or trim spans that cross an excluded section.
+- Play the chosen lines in order on paper. Keep a denial with the claim it
+  answers, a reaction with its trigger, and a correction with what changed.
+  If a setup gets cut, carry it in a short attributed line before the response.
 - Each span's sound is one of: `original` (the characters say the key line
   themselves: a confession, a slap, a reveal), `narrated` (the source silent),
   or `ducked` (narration over the source's ambience turned down). Narration and
@@ -67,16 +75,26 @@ AI label where it is published, and offer to add a small visible one.
 
 ## 4. Narration
 
-- One line per `narrated` or `ducked` span, written from `scenes.md`. A guessed
+- Trace each claim to a body row in `scenes.md` by episode and source time,
+  even when the picture shows a reaction. Attribute allegations and denials.
+  A request leaves the outcome open. If the story ends with “Open the envelope”
+  and only the teaser shows a name, “Whose name did they find?” already
+  assumes someone opened it. End on the request.
+- Write one line per `narrated` or `ducked` span. A guessed
   speaker's action is narrated without naming them. Open on the central
   conflict or question, tell the story as cause and effect, put a bridge line
-  at each jump between episodes, places or times, and end where the episodes
-  end: the turn, the reveal or the cliffhanger.
+  at each jump between episodes, places or times, and close on the last
+  confirmed event.
 - Write for the ear: short sentences, names rather than "he" or "she" when
   several people are on screen. Fit each line to its span with
   [script timing](@skill/video-studio/references/script-timing.md); if it is
   longer, extend the span within its scene or shorten the line, never let the
   picture run on into the next scene.
+- After shortening or resuming, check the exact final lines before preflight
+  or synthesis. For the independent `speech.review` in [VideoStudio](@skill/video-studio),
+  send each episode's original path in story order. Check flagged lines
+  against the source itself, especially the last body scene and the following
+  frames. A scene list can place the boundary on the wrong side of a line.
 - A recap over about 2 minutes shows the narration for review before it is
   voiced; a shorter one goes straight on.
 
@@ -95,4 +113,5 @@ AI label where it is published, and offer to add a small visible one.
    above them in an `.ass` file. Make captions from the finished cut's
    transcript.
 4. `normalize_loudness`, check the cut as `stage-decide` describes (every join,
-   the transcript of the cut against `cuts.json`), and deliver.
+   the transcript of the cut against `cuts.json`), verify the spoken claims
+   against the body rows and deliver.

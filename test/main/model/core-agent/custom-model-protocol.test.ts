@@ -163,7 +163,7 @@ describe('custom model protocol wire contract', () => {
   expect(bodies.map(body => body.reasoning_effort)).toEqual([undefined, 'none', 'low', 'medium', 'high', 'xhigh']);
  });
  const responsesEfforts = [
-  { modelId: 'gpt-5', baseUrl: 'https://api.openai.com/v1', levels: ['minimal', 'low', 'medium', 'high'] },
+  { modelId: 'gpt-5.1', baseUrl: 'https://api.openai.com/v1', levels: ['off', 'low', 'medium', 'high'] },
   { modelId: 'gpt-5.2', baseUrl: 'https://api.openai.com/v1', levels: ['off', 'low', 'medium', 'high', 'xhigh'] },
   { modelId: 'deepseek-v4-pro', baseUrl: 'https://api.deepseek.com', levels: ['off', 'low', 'high', 'max'] },
  ] as const;

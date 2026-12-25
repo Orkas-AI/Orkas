@@ -2,6 +2,7 @@ import type { ToolContext, ToolResult } from '#core-agent';
 import { getLocalExecMode } from '../../features/permissions';
 import { composeAbortSignal } from '../../util/abort';
 import { downloadBinaryWithProxyPolicy, isPublicRemoteIp } from '../../util/proxy-dispatcher';
+import { withApprovalProgress } from './approval-timing';
 import { requestBashDecision } from './bash-permissions';
 
 interface MetadataReadIdentity {
@@ -34,17 +35,13 @@ export function createPublicMetadataRead(identity: MetadataReadIdentity) {
 async function readPublicMetadata(url: URL, identity: MetadataReadIdentity, ctx: ToolContext): Promise<ToolResult> {
   const subject = url.href;
   if (getLocalExecMode() === 'workspace_approval') {
-    const decision = await requestBashDecision({
+    const decision = await withApprovalProgress(ctx, 'Waiting for approval to read public metadata', onWaiting => requestBashDecision({
       uid: identity.userId, cid: identity.cid ?? '', agentId: identity.agentId ?? '', agentName: identity.agentName ?? '',
       command: '', operation: 'web_fetch', subject, taskTarget: subject,
       reasons: ['network_egress'],
       keyFacts: [{ kind: 'risk', reason: 'network_egress', operation: 'GET', target: subject }],
-      onWaiting: elapsedMs => ctx.emitProgress?.({
-        phase: 'permission',
-        message: 'Waiting for approval to read public metadata',
-        data: { heartbeat: true, userAction: true, elapsedMs, timeoutMs: elapsedMs + 60_000 },
-      }),
-    });
+      onWaiting,
+    }));
     if (decision === 'deny') return { content: 'E_WEB_FETCH_PERMISSION_DENIED: Permission to read the public metadata was declined.', isError: true };
   }
   if (ctx.signal?.aborted) return { content: 'The public metadata request was cancelled.', isError: true };

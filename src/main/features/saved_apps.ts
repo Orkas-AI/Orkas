@@ -75,7 +75,7 @@ class InvalidAppManifest extends Error {
 /** Validate the staged declaration against the same contract as native opening.
  * Ordinary HTML needs no SDK declaration; successful local saves keep its bytes. */
 async function validateLocalManifest(dir: string): Promise<void> {
-  const { MANIFEST_FILE, MAX_MANIFEST_BYTES, manifestSchema } = await import('./web_apps/catalog');
+  const { MANIFEST_FILE, MAX_MANIFEST_BYTES, isAppDataDefinitionMissing, manifestSchema } = await import('./web_apps/catalog');
   const file = path.join(dir, MANIFEST_FILE);
   let stat: fs.Stats;
   try { stat = await fsp.lstat(file); }
@@ -97,7 +97,7 @@ async function validateLocalManifest(dir: string): Promise<void> {
       message: issue.code === 'unrecognized_keys' ? 'Remove unrecognized properties; use the SDK manifest schema.' : issue.message.slice(0, 240),
     })));
   }
-  if (parsed.data.capabilities.includes('data') && parsed.data.data === undefined) {
+  if (isAppDataDefinitionMissing(parsed.data)) {
     throw new InvalidAppManifest([{ path: ['data'], message: 'Add a data definition when capabilities includes "data".' }]);
   }
 }
@@ -368,10 +368,10 @@ function savedAppMimeFor(name: string): string {
   }
 }
 
-async function chooseHtmlEntryInDir(dir: string): Promise<string> {
+async function chooseHtmlEntryInDir(dir: string): Promise<string | null> {
   let entries: fs.Dirent[];
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
-  catch { return ''; }
+  catch { return null; }
   const html = entries
     .filter((e) => e.isFile() && isHtmlEntryName(e.name) && shouldIncludeBundleFile(e.name))
     .map((e) => e.name)
@@ -428,7 +428,7 @@ async function findBundleRoot(target: string, opts: BundleInspectOptions = {}): 
 
   if (st.isDirectory()) {
     const entry = await chooseHtmlEntryInDir(abs);
-    if (!entry) return { ok: false, reason: 'folder has no HTML entry' };
+    if (entry === null) return { ok: false, reason: 'could not scan bundle' };
     return { ok: true, rootDir: abs, entry };
   }
   if (!st.isFile()) return { ok: false, reason: 'unsupported file type' };
@@ -450,7 +450,9 @@ async function findBundleRoot(target: string, opts: BundleInspectOptions = {}): 
   return { ok: false, reason: 'no HTML entry found for this file' };
 }
 
-async function inspectBundle(targetPath: string, opts: BundleInspectOptions): Promise<BundleInspection & { files?: string[]; realRoot?:string }> {
+export async function inspectBundle(targetPath: string, opts: BundleInspectOptions): Promise<BundleInspection & {
+  files?: string[]; realRoot?: string; explicitEntry?: string; emptyFolderRoot?: string;
+}> {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return { ok: false, error: 'path required' };
   const found = await findBundleRoot(targetPath, opts);
   if (!found.ok) return { ok: true, canSave: false, reason: (found as { ok: false; reason: string }).reason };
@@ -467,6 +469,7 @@ async function inspectBundle(targetPath: string, opts: BundleInspectOptions): Pr
     }
   }
   const entry = found.entry;
+  if (!entry) return { ok: true, canSave: false, reason: 'folder has no HTML entry', emptyFolderRoot: rootDir };
   const entryAbs = path.join(rootDir, entry);
   let entryStat: fs.Stats;
   try { entryStat = await fsp.stat(entryAbs); }
@@ -482,6 +485,7 @@ async function inspectBundle(targetPath: string, opts: BundleInspectOptions): Pr
     rootDir,
     realRoot,
     entry,
+    ...(path.resolve(targetPath) === entryAbs ? { explicitEntry: entry } : {}),
     title: await inferTitleFromHtml(entryAbs, rootDir),
     files: scanned.files,
     fileCount: scanned.files.length,
@@ -490,7 +494,7 @@ async function inspectBundle(targetPath: string, opts: BundleInspectOptions): Pr
 }
 
 export async function inspectBundleFromPath(targetPath: string, opts: BundleInspectOptions = {}): Promise<BundleInspection> {
-  const { files: _files, realRoot: _realRoot, ...inspection } = await inspectBundle(targetPath, opts);
+  const { files: _files, realRoot: _realRoot, explicitEntry: _explicitEntry, emptyFolderRoot: _emptyFolderRoot, ...inspection } = await inspectBundle(targetPath, opts);
   return inspection;
 }
 
@@ -611,6 +615,17 @@ function readPathBinding(uid:string,key:string):{version:1|2;appId:string}|null 
 }
 
 type SaveTargetSource = { artifactId?: string; rootDir?: string; legacyRoot?: string };
+type UpdateEntrySource = { rootDir: string; explicitEntry?: string; files?: readonly string[] };
+
+function validateUpdateEntry(destDir: string, source: UpdateEntrySource): string {
+  const entry = normaliseEntryRel(readMeta(destDir).entry);
+  if (source.explicitEntry && source.explicitEntry !== entry) throw new Error('app_edit_entry_mismatch');
+  const candidate = path.join(source.rootDir, entry);
+  const present = source.files ? source.files.includes(candidate)
+    : isPathAllowed(candidate, [source.rootDir]) && fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile();
+  if (!present) throw new Error('app_edit_entry_missing');
+  return entry;
+}
 
 /** Destination precedence is shared by presentation and writes; only writes resolve missing types. */
 async function findSaveTarget<T extends AppType | undefined>(
@@ -696,9 +711,17 @@ export function getSaveTarget(uid: string, cid: string, source: SaveTargetSource
 }
 
 /** Read an opaque code revision without exposing the saved directory. */
-export async function inspectSaveTarget(uid: string, cid: string, source: SaveTargetSource) {
+export async function inspectSaveTarget(uid: string, cid: string, source: SaveTargetSource, pathSource?: UpdateEntrySource) {
   const target = await getSaveTarget(uid, cid, source, { requireExisting: true });
-  return target ? { ...target, revision: await fingerprintAppAsync(savedAppDir(uid, target.appId)) } : null;
+  if (!target) return null;
+  const destDir = savedAppDir(uid, target.appId);
+  if (pathSource) validateUpdateEntry(destDir, pathSource);
+  else if (source.artifactId) {
+    const artifact = chatArtifacts.resolveArtifactDir(uid, cid, source.artifactId);
+    if (!artifact.ok) throw new Error('app_save_source');
+    validateUpdateEntry(destDir, { rootDir: artifact.dirPath });
+  }
+  return { ...target, revision: await fingerprintAppAsync(destDir) };
 }
 
 function bindSave(uid: string, cid: string, artifactId: string, appId: string, source?: PathSource) {
@@ -778,8 +801,6 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
     ||!Number.isInteger(recovery.clearVersion)||typeof recovery.clearFingerprint!=='string'
     ||recovery.clearFingerprint!==context.fingerprint))return {ok:false,error:'app_edit_conflict'};
   mode = context ? 'update' : 'new';
-  const entry = source && context && !source.explicitEntry
-    ? normaliseEntryRel(readMeta(savedAppDir(userId,context.appId)).entry) : source?.entry ?? 'index.html';
 
   let appId = '';
   let destDir = '';
@@ -794,9 +815,13 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
   }
 
   const tmpDir = stagingDir(destDir);
+  let entry = source?.entry ?? 'index.html';
   let release:(()=>void)|undefined,dataFile='',candidate='',migrationId='';
   let journalPending = false;
   try {
+    if (context) entry = validateUpdateEntry(destDir, {
+      rootDir: srcDir, files: source?.files, explicitEntry: source?.explicitEntry ? source.entry : undefined,
+    });
     // Copy everything except the source `__orkas-meta.json` (we write a fresh
     // one stamped with the source provenance).
     if (source) {
@@ -825,15 +850,15 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
         }
       }
     }
-    if (!fs.existsSync(path.join(tmpDir, entry))) {
-      throw new Error('source artifact is missing index.html');
+    if (!fs.lstatSync(path.join(tmpDir, entry), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(context ? 'app_edit_entry_missing' : 'app_save_source');
     }
     if (appType === 'local') await validateLocalManifest(tmpDir);
     if (source && appType === 'web') {
-      const {manifestSchema} = await import('./web_apps/catalog');
+      const {isAppDataDefinitionMissing,manifestSchema} = await import('./web_apps/catalog');
       const file = path.join(tmpDir,'orkas-app.json');
       const manifest = manifestSchema.parse(fs.existsSync(file) ? JSON.parse(await fsp.readFile(file,'utf8')) : {sdkVersion:1,capabilities:[]});
-      if (manifest.capabilities.some(capability => capability !== 'data') || (manifest.capabilities.includes('data') && !manifest.data)) throw new Error('app_web_interfaces_required');
+      if (manifest.capabilities.some(capability => capability !== 'data') || isAppDataDefinitionMissing(manifest)) throw new Error('app_web_interfaces_required');
       await fsp.writeFile(file,JSON.stringify({...manifest,minimumClient:'1.9.0'}));
     }
     const previousMeta = context ? readMeta(savedAppDir(userId,context.appId))
@@ -845,7 +870,7 @@ async function saveArtifact(userId: string, cid: string, artifactId: string, mod
       ...(origin ? {builtinOrigin:origin} : {}),
       ...(mode === 'new' || hasIsolatedBrowserStorage(userId, appId) ? { browserStorage: 'isolated-v1' as const } : {}),
       appType,
-      ...(source ? {sourcePathKey:pathSourceKey(source.rootDir),entry} : {}),
+      ...(source ? { sourcePathKey: pathSourceKey(source.rootDir), entry } : entry !== 'index.html' ? { entry } : {}),
       description: await readHtmlDescription(path.join(tmpDir, entry)),
       title,
       sourceCid: source ? source.sourceCid : cid,
@@ -951,12 +976,18 @@ export async function saveFromPath(
   try {
     const inspected = await inspectBundle(targetPath, opts);
     if (!inspected.ok) return { ok: false, error: (inspected as { ok: false; error: string }).error };
-    if (!inspected.canSave) return { ok: false, error: (inspected as { ok: true; canSave: false; reason: string }).reason };
+    const sourceCid=typeof opts.sourceCid==='string'?opts.sourceCid:'';
+    if (!inspected.canSave) {
+      if (inspected.emptyFolderRoot && (opts.mode === 'update' || opts.mode === 'auto')) {
+        const target = await getSaveTarget(userId, sourceCid, { rootDir: inspected.emptyFolderRoot });
+        if (target) validateUpdateEntry(savedAppDir(userId, target.appId), { rootDir: inspected.emptyFolderRoot });
+      }
+      return { ok: false, error: (inspected as { ok: true; canSave: false; reason: string }).reason };
+    }
     try { storedAppType(inspected.rootDir); }
     catch { return { ok: false, error: 'app_edit_target_missing' }; }
-  
+
     const title = sanitiseTitle(opts.title || inspected.title);
-    const sourceCid=typeof opts.sourceCid==='string'?opts.sourceCid:'';
     const assistance=sourceCid?(await chats.getConversationMetadata(userId,sourceCid))?.assistance:undefined;
     let editType:AppType|undefined;
     try{editType=sourceCid?(await getEditTarget(userId,sourceCid))?.appType:undefined;}
@@ -966,7 +997,7 @@ export async function saveFromPath(
     const operationCid = sourceCid || `file-${pathSourceKey(realRoot)}`;
     const result = await saveFromArtifact(userId,operationCid,'',opts.mode ?? 'new',opts.recovery,{
       rootDir:realRoot,bindingRoot:inspected.rootDir,entry:inspected.entry,
-      explicitEntry:/\.html?$/i.test(targetPath)&&fs.statSync(targetPath).isFile(),
+      explicitEntry: !!inspected.explicitEntry,
       explicitTitle:!!opts.title,title,files:inspected.files!.map(file=>path.join(realRoot,path.relative(inspected.rootDir,file))),appType,sourceCid,
     }, opts.guard);
     if (result.ok === false) return result;
@@ -977,8 +1008,9 @@ export async function saveFromPath(
   }
 }
 
-/** List the user's saved apps, newest save first. */
-export function listSavedApps(userId: string): SavedAppListItem[] {
+/** List the user's saved apps, newest save first. Display callers can handle
+ * individual unavailable entries. Save target lookup requires a complete list. */
+export function listSavedApps(userId: string, onUnavailable?: (appId: string) => void): SavedAppListItem[] {
   let pendingEdits: ReadonlySet<string> | undefined;
   try { pendingEdits = recoverEditedSaves(userId); }
   catch (error) { log.warn('edited app save recovery unavailable', { error: logErrorSummary(error) }); }
@@ -998,7 +1030,12 @@ export function listSavedApps(userId: string): SavedAppListItem[] {
     let appId: string;
     try { appId = safeAppId(name); } catch { continue; }
     const dir = savedAppDir(userId, appId);
-    if (!isRealSavedAppDirectory(dir, 'app_list_failed')) continue;
+    try { if (!isRealSavedAppDirectory(dir, 'app_list_failed')) continue; }
+    catch (error) {
+      if (!onUnavailable) throw error;
+      onUnavailable(appId);
+      continue;
+    }
     let meta: Partial<SavedAppMeta> = {};
     try { meta = readMeta(dir); }
     catch (err) {
@@ -1035,13 +1072,8 @@ export function listSavedApps(userId: string): SavedAppListItem[] {
 }
 
 /** Listing never contacts an account or publication service. */
-export async function listResolvedSavedApps(uid: string): Promise<SavedAppListItem[]> {
-  const items = listSavedApps(uid);
-  for (const item of items) {
-    try { item.appType = storedAppType(savedAppDir(uid, item.id)) ?? 'local'; }
-    catch { item.appType = undefined; }
-  }
-  return items;
+export async function listResolvedSavedApps(uid: string, onUnavailable?: (appId: string) => void): Promise<SavedAppListItem[]> {
+  return listSavedApps(uid, onUnavailable).map(item => ({ ...item, appType: item.appType ?? 'local' }));
 }
 
 /** Resolve a saved app's entry HTML absolute path (for `shell.openPath`).

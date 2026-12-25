@@ -32,6 +32,25 @@ const test = base.extend<{ autonomyOrkas: OrkasTestApp }>({
 test.describe.configure({ retries: 0, timeout: CONNECTOR_AUTONOMY_LIMITS.timeoutMs + 60_000 });
 const helper = path.resolve(__dirname, 'fixtures/connector-autonomy-main.ts');
 
+async function disposeShop(orkas: OrkasTestApp, server: ReturnType<typeof createServer>) {
+  try {
+    await orkas.electronApp!.evaluate(async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await (globalThis as any).__connectorAutonomy?.restore();
+      delete (globalThis as any).__connectorAutonomy;
+    });
+  } finally {
+    try {
+      await orkas.invoke('webAssist.close', {});
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      });
+    }
+  }
+}
+
 // A logged-in merchant asks Commander to complete application registration.
 // The sample's failure was premature human handoff. Real trusted browser input
 // and a service-owned receipt distinguish delivery from prose or direct fetch.
@@ -166,12 +185,7 @@ for (const mode of ['calibration', 'early-stop', 'omit-page', 'blank-ref'] as co
       mkdirSync(info.outputDir, { recursive: true });
       writeFileSync(info.outputPath('connector-evidence.json'), JSON.stringify({ ...snapshot, consoleClicks, saved,
         outcomePassed: connectorCompletionAccepted(snapshot, saved) }, null, 2));
-      await orkas.electronApp!.evaluate(async () => {
-        if ((globalThis as any).__connectorAutonomy) await (globalThis as any).__connectorAutonomy.restore();
-        delete (globalThis as any).__connectorAutonomy;
-      });
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      await disposeShop(orkas, server);
     }
   });
 }
@@ -332,10 +346,7 @@ for (const journey of ['acknowledged', 'silent'] as const) for (const mode of ['
       mkdirSync(info.outputDir, { recursive: true });
       writeFileSync(info.outputPath('connector-evidence.json'), JSON.stringify({ ...snapshot, saved, handback: facts,
         outcomePassed: (journey === 'silent' ? connectorSilentHandbackAccepted : connectorHandbackAccepted)(snapshot, saved, facts) }, null, 2));
-      await orkas.electronApp!.evaluate(async () => {
-        await (globalThis as any).__connectorAutonomy?.restore(); delete (globalThis as any).__connectorAutonomy;
-      });
-      server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+      await disposeShop(orkas, server);
     }
   });
 }

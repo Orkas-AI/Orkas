@@ -30,7 +30,8 @@ function _initSkillsStaticBindings() {
   document.getElementById('skills-back-btn')?.addEventListener('click', () => _onSkillsBack());
   document.getElementById('skills-source-toggle')?.addEventListener('click', () => _toggleSkillsSource());
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
+    // A dialog above this page consumes its own Escape.
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
     const skillsPanel = document.getElementById('panel-skills');
     if (!skillsPanel || !skillsPanel.classList.contains('active')) return;
     const detail = document.getElementById('skills-detail-view');

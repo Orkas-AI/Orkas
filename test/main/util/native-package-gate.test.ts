@@ -106,6 +106,15 @@ afterEach(() => {
 });
 
 describe('native-package-gate', () => {
+  it('excludes the duplicate SQLite install cache without permitting undeclared runtime binaries', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+    expect(pkg.build.files).toContain('!node_modules/better-sqlite3/bin/**');
+    const root = windowsFixture();
+    writePe(root, 'better-sqlite3/bin/win32-x64-146/better-sqlite3.node');
+    expect(() => verifyNativePackagePayload(root, 'win32', 'x64')).toThrow(/unregistered native package payload/);
+    fs.rmSync(path.join(root, 'better-sqlite3/bin'), { recursive: true });
+    expect(verifyNativePackagePayload(root, 'win32', 'x64')).toEqual(requiredNativeVerificationEntries('win32', 'x64'));
+  });
   it('verifies current Windows Sharp payload and rejects a missing libvips DLL', () => {
     const root = windowsFixture();
     const lib = path.join(root, '@img/sharp-win32-x64/lib');

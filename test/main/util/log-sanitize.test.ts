@@ -11,6 +11,27 @@ import { inspect } from 'node:util';
 import { sanitizeLogTextForUpload } from '../../../src/main/util/log-sanitize';
 
 describe('sanitizeLogTextForUpload › set A (must be masked)', () => {
+  it.each(['/orkas/user-data/0f8fad5bd9cb469f/workspace/launch plan~a1/brief.md', '/scratch/runs/r1/launch plan.mp4'])(
+    'masks the cloud host path %s in message text', file => {
+      const out = sanitizeLogTextForUpload(`open '${file}' failed`);
+      expect(out).toMatch(/^open '<abs-path:[a-f0-9]{12}>' failed$/);
+    });
+
+  it('leaves look-alike routes and relative segments readable', () => {
+    for (const text of ['GET /orkas-guide 200', 'https://orkas.ai/orkas/page', 'scope=a/scratch/b', '/scratchpad/x']) {
+      expect(sanitizeLogTextForUpload(text)).toBe(text);
+    }
+  });
+
+  it('hides the whole cloud path in raw exceptions, stack lines and diagnostic values', () => {
+    const file = "/orkas/user-data/privateuid/workspace/it's my, draft for family~a1/brief.md";
+    for (const message of [`open '${file}'`, `source=${file}`, `Error: ${file}\n    at read`]) {
+      const out = sanitizeLogTextForUpload(message);
+      expect(out).toContain('<abs-path:');
+      expect(out).not.toMatch(/privateuid|draft|family|brief/);
+    }
+  });
+
   it('masks Bearer token from raw Authorization header', () => {
     const out = sanitizeLogTextForUpload('Authorization: Bearer abc.def-123_XYZ');
     expect(out).toBe('Authorization: Bearer ***');

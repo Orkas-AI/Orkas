@@ -25,6 +25,7 @@ import {
   type BackendRunOptions,
   StderrTail,
   spawnCli,
+  armCliStartupTimeout,
   armKillWatchdog,
   reapCliAfterProtocolTerminal,
   rpcErrorMessage,
@@ -70,12 +71,11 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       let finishProtocol!: () => void;
       let sessionId: string | undefined;
       let resultText = '';
-      let resultStatus: 'completed' | 'failed' | 'cancelled' | undefined;
+      let resultStatus: 'completed' | 'failed' | 'cancelled' | 'timeout' | undefined;
       let resultError: string | undefined;
       let nativeError: string | undefined;
       let compatibilityFailure: 'parameter_unsupported' | 'tool_restore_failed' | undefined;
-      const toolNames = new Map<string, string>();
-      const suppressedMediaCalls = new Set<string>();
+      const activeTools = new Map<string, AcpToolOrigin>();
       // Captured upstream-provider error text from stderr. ACP servers
       // (notably hermes 0.9) treat upstream HTTP 400/auth errors as
       // "non-retryable" and still return `stopReason: end_turn` with
@@ -207,6 +207,11 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       const cli = def.cliName ?? def.clientName;
       const failSelection = (parameter: string, detail?: string) => failCompatibility('parameter_unsupported',
         t('cli_agent.parameter_unsupported', { cli, parameter }), detail);
+      // A rejected model is the user's own runtime choice: name the model in the
+      // unsupported-parameter notice so they know exactly what to change,
+      // instead of an opaque "parameter model".
+      const failSelectionFor = (selection: { category: string; value: string }, detail?: string) =>
+        failSelection(selection.category === 'model' ? `${selection.category} ${selection.value}` : selection.category, detail);
       const failToolRestore = (reason: 'unsupported' | 'rejected' | 'timeout', detail?: string) => failCompatibility(
         'tool_restore_failed', t(`cli_agent.tool_restore_${reason}`, { cli }), detail);
       const applyNextSelection = (id: string) => {
@@ -236,7 +241,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           }
           if (!config || typeof config.id !== 'string' || !config.id
             || config.type !== 'select' || !values.some((option: any) => option?.value === selection.value)) {
-            failSelection(selection.category); return;
+            failSelectionFor(selection); return;
           }
           if (config.currentValue === selection.value) { applyNextSelection(id); return; }
           pendingSelection = { configId: config.id, value: selection.value };
@@ -252,7 +257,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           send({ jsonrpc: '2.0', id: 3, method: 'session/set_model',
             params: { sessionId: id, modelId: selection.value } });
         } else { applyNextSelection(id); return; }
-        modelSetTimer = setTimeout(() => failSelection(selection.category), 3_000);
+        modelSetTimer = setTimeout(() => failSelectionFor(selection), 3_000);
         modelSetTimer.unref?.();
       };
       const onSessionReady = (id: string) => {
@@ -276,6 +281,18 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           // the process rail.
           if (!negotiate) opts.onEvent({ type: 'raw-line', line: trimmed });
           return;
+        }
+        // Older Hermes updates can omit the session ID. Never accept an
+        // explicit mismatch or replayed traffic before this prompt was sent.
+        if (env?.method === 'session/update' || env?.method === 'session/request_permission') {
+          const id = env.params?.sessionId;
+          const matchesSession = id === sessionId || (!negotiate && id === undefined);
+          if (!promptSent || !matchesSession) {
+            if (env.method === 'session/request_permission' && env.id !== undefined) {
+              send({ jsonrpc: '2.0', id: env.id, result: { outcome: { outcome: 'cancelled' } } });
+            }
+            return;
+          }
         }
         diagnostics.received(env);
         if (negotiate && (!env || typeof env !== 'object' || Array.isArray(env))) return;
@@ -314,7 +331,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           const command = typeof rawInput.command === 'string' ? rawInput.command : undefined;
           diagnostics.permissionStarted();
           void (async () => {
-            if (negotiate && (!promptSent || cancellationRequested || params.sessionId !== sessionId || !optionId()
+            if (negotiate && (cancellationRequested || !optionId()
               || !(description?.trim() || command?.trim()))) {
               send({ jsonrpc: '2.0', id: env.id, result: { outcome: { outcome: 'cancelled' } } });
               return;
@@ -431,15 +448,6 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
         if (env.method === 'session/update' && env.params?.sessionId === sessionId
           && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']
             .includes(env.params?.update?.sessionUpdate)) reportStartedSession();
-        if (negotiate && env.method === 'session/update') {
-          if (!promptSent || env.params?.sessionId !== sessionId) return;
-          const update = env.params.update;
-          if (update?.sessionUpdate === 'tool_call_update'
-            && (update.status === 'pending' || update.status === 'in_progress')) {
-            opts.onActivity?.();
-            return;
-          }
-        }
         if (negotiate && Number(env.id) === PROMPT_REQ_ID) {
           if (!promptSent) return;
           if (env.error || typeof env.result?.stopReason !== 'string') {
@@ -465,17 +473,14 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
           },
           onThinking: text => opts.onEvent({ type: 'thinking', text }),
           onToolUse: tool => {
-            if (tool.callId && !toolNames.has(tool.callId)) pendingText?.finalizeCommentary();
-            if (tool.callId) toolNames.set(tool.callId, tool.name);
+            if (tool.callId && !activeTools.has(tool.callId)) pendingText?.finalizeCommentary();
             opts.onEvent({ type: 'tool-event', tool: tool.name, callId: tool.callId, phase: 'use', input: tool.input });
           },
-          onToolResult: tool => {
-            const name = tool.name === 'tool' && tool.callId
-              ? toolNames.get(tool.callId) || tool.name
-              : tool.name;
-            opts.onEvent({ type: 'tool-event', tool: name, callId: tool.callId, phase: 'result', output: tool.output });
-            if (tool.callId) toolNames.delete(tool.callId);
-          },
+          onToolProgress: opts.onActivity,
+          onToolResult: tool => opts.onEvent({
+            type: 'tool-event', tool: tool.name, callId: tool.callId, phase: 'result', output: tool.output,
+            ...(tool.isError ? { isError: true } : {}),
+          }),
           onMediaOutput: media => opts.onEvent({
             type: 'media-output',
             source: 'acp',
@@ -503,7 +508,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
               source: 'acp',
             });
           },
-        }, suppressedMediaCalls);
+        }, activeTools);
       };
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
@@ -519,12 +524,10 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       // from creating a second session after a normal initialize response.
       const initTimer = negotiate ? undefined : setTimeout(sendSessionStart, 250);
       initTimer?.unref?.();
-      const bootstrapTimer = negotiate ? setTimeout(() => {
-        resultStatus = 'failed';
-        resultError = t('cli_agent.session_start_failed', { cli });
+      const bootstrapTimer = armCliStartupTimeout(opts, () => {
+        resultStatus = 'timeout';
         finishProtocol();
-      }, 15_000) : undefined;
-      bootstrapTimer?.unref?.();
+      });
 
       const stderrLines = new LineSplitter(64 * 1024);
       const stderrLine = (line: string) => {
@@ -598,6 +601,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
               timeoutKind: watchdog.fired(), error: `cli ${watchdog.reason()}`,
               output: resultText, stderrTail: tail.toString(),
             });
+            if (resultStatus === 'timeout') return finish('timeout', { timeoutKind: 'session_start', stderrTail: tail.toString() });
             if (resultStatus === 'failed') return finish('failed', {
               error: resultError, output: resultText, stderrTail: tail.toString(),
               ...(nativeError ? { nativeError } : {}),
@@ -647,20 +651,26 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
   };
 }
 
+interface AcpToolOrigin {
+  name: string;
+  read: boolean;
+  status?: string;
+}
+
 interface AcpHandlers {
   onSessionNew(sessionId: string): void;
   onTextDelta(text: string): void;
   onThinking(text: string): void;
   onToolUse(tool: { name: string; callId: string; input: unknown }): void;
-  onToolResult(tool: { name: string; callId: string; output: string }): void;
+  onToolProgress?(): void;
+  onToolResult(tool: { name: string; callId: string; output: string; isError?: boolean }): void;
   onMediaOutput(media: { callId: string; items: Array<Record<string, string>> }): void;
   onPromptResult(r: { ok: boolean; text?: string; error?: string }): void;
   onUnknown(raw: any): void;
 }
 
 /**
- * Pure dispatcher — given a parsed ACP message envelope, invokes the
- * matching handler. Exposed for unit testing without spawning the CLI.
+ * Dispatch an ACP envelope, correlating partial tool updates within one run.
  *
  * Field-name reality check (vs ACP spec drafts):
  *   - Hermes 0.9 uses `update.sessionUpdate` as the discriminator
@@ -670,7 +680,7 @@ interface AcpHandlers {
  *   - Some older / draft variants use `update.kind` instead.
  *   We check `sessionUpdate` first, then `kind` so both work.
  */
-export function handleAcpMessage(env: any, h: AcpHandlers, suppressedMediaCalls?: Set<string>): void {
+export function handleAcpMessage(env: any, h: AcpHandlers, activeTools?: Map<string, AcpToolOrigin>): void {
   if (!env || typeof env !== 'object') return;
   // Notifications: { method: "session/update", params: { sessionId, update: {...} } }
   if (env.method === 'session/update') {
@@ -693,27 +703,34 @@ export function handleAcpMessage(env: any, h: AcpHandlers, suppressedMediaCalls?
       if (typeof text === 'string' && text.length) h.onThinking(text);
       return;
     }
-    if (kind === 'tool_call') {
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
       const tool = upd.tool && typeof upd.tool === 'object' ? upd.tool : {};
       const callId = String(upd.toolCallId || tool.id || tool.callId || '');
-      const name = String(upd.title || tool.name || upd.kind || 'tool');
-      h.onToolUse({
-        name,
-        callId,
-        input: upd.rawInput ?? tool.input ?? {},
-      });
-      emitAcpMedia(upd, tool, callId, h, suppressedMediaCalls);
-      return;
-    }
-    if (kind === 'tool_call_update') {
-      const tool = upd.tool && typeof upd.tool === 'object' ? upd.tool : {};
-      const callId = String(upd.toolCallId || tool.id || tool.callId || '');
+      const prior = activeTools?.get(callId);
+      const name = String(upd.title || tool.name || prior?.name || (upd.sessionUpdate && upd.kind) || 'tool');
+      const read = prior?.read || upd.kind === 'read' || tool.kind === 'read'
+        || isInspectionToolName(name) || isInspectionToolName(tool.name);
+      // ACP updates are partial. An omitted status keeps the last known state.
+      const status = upd.status ?? tool.status ?? prior?.status;
+      if (kind === 'tool_call') {
+        h.onToolUse({ name, callId, input: upd.rawInput ?? tool.input ?? {} });
+      }
+      // Legacy results carry output without a status. A progress notification
+      // must not commit a pending write or publish a preview as a new image.
+      const legacyResult = kind === 'tool_call_update' && status == null
+        && (upd.rawOutput !== undefined || tool.output !== undefined || Array.isArray(upd.content));
+      if (status !== 'completed' && status !== 'failed' && !legacyResult) {
+        if (callId) activeTools?.set(callId, { name, read, status });
+        if (kind === 'tool_call_update') h.onToolProgress?.();
+        return;
+      }
+      if (callId) activeTools?.delete(callId);
+      const failed = status === 'failed';
       h.onToolResult({
-        name: String(upd.title || tool.name || 'tool'),
-        callId,
-        output: acpToolOutput(upd, tool),
+        name, callId, output: acpToolOutput(upd, tool),
+        ...(failed ? { isError: true } : {}),
       });
-      emitAcpMedia(upd, tool, callId, h, suppressedMediaCalls);
+      if (!failed && !read) emitAcpMedia(upd, callId, h);
       return;
     }
     if (kind === 'available_commands_update') {
@@ -761,22 +778,7 @@ function acpToolOutput(upd: any, tool: any): string {
   }).join('\n');
 }
 
-function emitAcpMedia(
-  upd: any,
-  tool: any,
-  callId: string,
-  h: AcpHandlers,
-  suppressedCalls?: Set<string>,
-): void {
-  const status = upd.status ?? tool.status;
-  if (upd.kind === 'read' || tool.kind === 'read'
-      || isInspectionToolName(upd.title) || isInspectionToolName(tool.name)
-      || status === 'failed' || status === 'cancelled') {
-    if (callId) suppressedCalls?.add(callId);
-    return;
-  }
-  // ACP result updates can omit both the tool name and its kind.
-  if (callId && suppressedCalls?.has(callId)) return;
+function emitAcpMedia(upd: any, callId: string, h: AcpHandlers): void {
   const items: Array<Record<string, string>> = [];
   if (Array.isArray(upd.content)) {
     for (const entry of upd.content) {

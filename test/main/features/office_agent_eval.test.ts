@@ -19,6 +19,27 @@ const excelSkillPath = path.join(
 );
 
 describe('OfficeWorker built-in agent evaluation', () => {
+  it('requires source comparison and limits repeat repairs even outside the large-table workflow', () => {
+    const skill = fs.readFileSync(excelSkillPath, 'utf8');
+    const review = skill.split('### Artifact identity and convergence')[1]?.split('### Authorized local fallback')[0];
+    const general = review.split('\n').filter(line => !line.includes('large-table route')).join('\n');
+    expect(general).toMatch(/compare all requested entries.*source.*before editing/i);
+    expect(general).toMatch(/stable key or actual position/i);
+    expect(general).toMatch(/mismatch.*cell address.*current value.*replacement/i);
+    expect(general).toMatch(/preserve blanks unless the source supplies a value/i);
+    expect(general).toMatch(/one `edit_office` batch.*recheck the new revision/i);
+    expect(general).toMatch(/recheck the new revision.*changed cells.*affected/i);
+    expect(general).toMatch(/edit again only.*concrete blocking defect and a targeted repair/i);
+    expect(general).toMatch(/stop editing and publish.*required checks pass/i);
+  });
+
+  it('keeps the get instruction to formulas and cached values without a tool-option workaround', () => {
+    const skill = fs.readFileSync(excelSkillPath, 'utf8');
+    const get = skill.split('\n').find(line => line.includes('office_read') && line.includes('mode:"get"'));
+    expect(get).toMatch(/batch-check representative formulas and computed\/cached values/i);
+    expect(skill).not.toContain('metadata_only:true` when available with the sheet path');
+  });
+
   it('conditions formula update verification on the requested workbook behavior', () => {
     const skill = fs.readFileSync(excelSkillPath, 'utf8');
     const formulaRule = skill.split('## Integrity Rules')[1]?.split('## Delivery Check')[0];
@@ -76,7 +97,6 @@ describe('OfficeWorker built-in agent evaluation', () => {
     expect(excelSkill).toContain('category/value source ranges');
     expect(excelSkill).toContain('`artifact_path` in the latest create/edit `<office-artifact>` receipt');
     expect(excelSkill).toContain('Do not repeat `office_review` for an unchanged `artifact_revision`');
-    expect(excelSkill).toContain('concrete blocking defect and a targeted repair');
     expect(excelSkill).toContain('Pass `preview:false` when the required `office_review` will provide the visual evidence');
     expect(excelSkill).toContain('with one `targets` array to batch-check representative formulas');
     expect(excelSkill).toContain('`mode:"text"` exposes displayed values, not formula definitions');

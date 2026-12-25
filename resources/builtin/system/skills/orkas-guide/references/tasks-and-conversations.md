@@ -41,13 +41,17 @@ When the task finishes:
 4. Ask for a focused revision in the same task when the existing context is useful.
 5. Start a new task when the goal or sensitive context is materially different.
 
+**Delete one task.** Open the task’s three-dot menu → **Delete task**, check the task and confirm. This moves the task and its attachments to the Recycle Bin. There is no minimum age for a single task.
+
 Past tasks can be reopened from the conversation or task history. Search by title, phrase, project, or result name. Click a quote from the current task to locate its original message.
 
 To bring messages into another task, choose **Select** on a message, select the messages you want, then choose **Reference in…**. Pick the destination and send from its input box. The quote expands to show the message, its author, time, and included files. Eligible attachments and results can be copied with the quote. Files uploaded by another member stay in the source task under its access permissions. In a shared destination, task members can open the copied files once they sync, even without access to the source task. If a transfer fails, the sender can retry from the message or **Task details** when **Retry** is available.
 
-Clicking a web link in a message opens it in **Task Details > Browser** as a tab of that task; a page already open there is shown again. The task's Agent can read and operate pages opened this way. Shift-, Cmd- or Ctrl-click opens the link in the default browser instead; to always do that, set **Settings > General > Links in chat** to **Default browser**. Links the task browser cannot open still go to the default browser.
+Clicking a web link in a message opens it in **Task Details > Browser** as a tab of that task; a page already open there is shown again. The task's Agent can read and operate pages opened this way. Shift-, Cmd- or Ctrl-click opens the link in the default browser instead; to always do that, set **Settings > General > Browser > Open links in** to **Default browser**. Links the task browser cannot open still go to the default browser.
 
 To view an HTML file from a task in the Browser, open the file's preview and choose **Open in Orkas browser** (the globe at its top right). The page opens as a tab of that task and its address shows the file. It runs as in the preview: it can load Web content, but of the files on this computer only those in its own folder; other pages in that folder open from its links or by typing their path in the address bar. The task's Agent can read the page like other tabs, but cannot open local files in the Browser itself. **More > Open in default browser** opens the file in the app your computer uses for it. Previews opened outside a task, such as from a project's files, do not offer this.
+
+For an interactive result, open its preview in the task and choose **Open in Orkas browser**. The task browser can load the files bundled with that result, including its styles and scripts, so you can use the page and annotate it in the original task.
 
 To point at a page, use **Annotate** in the **Task Details > Browser** toolbar. Click an element or drag over an area; Esc stops. **Add to chat** takes the whole visible page instead. Either one adds a screenshot to this task's message input, with password, verification-code and card fields blacked out, plus a line naming the page and what was picked; a picked element also gets its CSS selector, so the Agent can find it in the page's source. Write the comment after that line and send as usual. Clicking the page to annotate pauses the task's Agent there, as any input on the page does.
 

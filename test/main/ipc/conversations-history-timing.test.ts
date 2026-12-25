@@ -27,7 +27,7 @@ function setup() {
     safeId: () => true,
     conversationProjectHint: () => null,
     isAgentEnabled: () => true,
-    getConversationSendStatus: () => undefined,
+    getConversationSendReceipt: () => undefined,
     projectProviderErrorDetail,
     log: { info },
     chats: {
@@ -129,7 +129,7 @@ function anchorSetup(found: boolean, indexedId = 'm23') {
     safeId: () => true,
     conversationProjectHint: () => null,
     isAgentEnabled: () => true,
-    getConversationSendStatus: () => undefined,
+    getConversationSendReceipt: () => undefined,
     projectProviderErrorDetail,
     log: { info: vi.fn() },
     chats: {

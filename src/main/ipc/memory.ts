@@ -121,9 +121,11 @@ export const invokeHandlers = {
     const scope = await resolveScope(ctx.userId, payload);
     const res = memory.listEntries(ctx.userId, scope);
     const entryFiles = memory.usesEntryFiles(ctx.userId, scope);
+    const ref = typeof scope === 'string' ? { kind: 'user' as const }
+      : 'project' in scope ? { kind: 'project' as const, projectId: scope.project } : null;
     return {
       ...res,
-      ...(scope === 'user' && res.items ? { items: withLegacyEntryAuthors(ctx.userId, res.items) } : {}),
+      ...(entryFiles && ref && res.items ? { items: withLegacyEntryAuthors(ctx.userId, ref, res.items) } : {}),
       entryCharLimit: entryFiles ? ENTRY_CHAR_LIMIT : res.usage.limit,
       path: fileForScope(ctx.userId, scope),
     };

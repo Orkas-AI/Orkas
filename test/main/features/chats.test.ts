@@ -784,6 +784,21 @@ describe('chats › conversation turn navigation index', () => {
 });
 
 describe('chats › automation execution history', () => {
+  it('counts every automation sharing a run conversation without double-counting its creator', async () => {
+    const chats = await loadChats();
+    const shared = await chats.createConversation(TEST_UID, { title: 'Shared run', originAutoTaskId: 'at_first' });
+    const ids = ['at_first', 'at_second', 'at_third'];
+    const bindings = Object.fromEntries(ids.map(id => [id, shared.conversation_id]));
+    expect(await chats.countAutoTaskConversations(TEST_UID, ids, bindings))
+      .toEqual({ at_first: 1, at_second: 1, at_third: 1 });
+    for (const id of ids) {
+      expect((await chats.listAutoTaskConversationPage(TEST_UID, id, 0, shared.conversation_id)).total).toBe(1);
+    }
+    await chats.deleteConversation(TEST_UID, shared.conversation_id);
+    expect(await chats.countAutoTaskConversations(TEST_UID, ids, bindings))
+      .toEqual({ at_first: 0, at_second: 0, at_third: 0 });
+  });
+
   it('paginates runs across global and project roots and reports exact totals', async () => {
     const chats = await loadChats();
     const projects = await import('../../../src/main/features/projects');
@@ -2755,6 +2770,40 @@ describe('chats › sweepStaleProcessing', () => {
       .toEqual({ version: 1, items: [] });
   });
 
+  it.each(['interrupted', 'idle-state'])(
+    'persists interrupted local task rows before clearing the running journal: %s', async scenario => {
+      const chats = await loadChats();
+      const paths = await import('../../../src/main/paths');
+      const { getDeviceId } = await import('../../../src/main/features/machine_device_id');
+      const cid = (await chats.createConversation(TEST_UID)).conversation_id;
+      const groupDir = path.join(tmpDir, TEST_UID, 'cloud', 'chats', cid);
+      fs.mkdirSync(groupDir, { recursive: true });
+      fs.writeFileSync(path.join(groupDir, 'state.json'), JSON.stringify(scenario === 'interrupted'
+        ? { version: 1, status: 'running', last_active_at: staleActiveAt(), in_flight: ['commander'] }
+        : { version: 1, status: 'idle', last_active_at: staleActiveAt(), in_flight: [] }));
+      const row = (taskId: string, status: string, device: string) => ({
+        task_id: taskId, cid, assignee: 'commander', instruction: taskId, status, created_by: 'user',
+        created_at: staleActiveAt(), ...(status === 'running' ? { started_at: staleActiveAt() } : {}),
+        updated_at: staleActiveAt(), _sync_rev: 2, _sync_device_id: device,
+      });
+      const tasksFile = path.join(groupDir, 'tasks.json');
+      fs.writeFileSync(tasksFile, JSON.stringify([
+        row('own-running', 'running', getDeviceId()), row('own-queued', 'queued', getDeviceId()),
+      ]));
+      const journal = paths.userRunningConversationsFile(TEST_UID);
+      fs.mkdirSync(path.dirname(journal), { recursive: true });
+      fs.writeFileSync(journal, JSON.stringify({ version: 1, items: [{ conversation_id: cid }] }));
+
+      await chats.sweepStaleProcessing(TEST_UID);
+
+      const onDisk = new Map<string, any>(JSON.parse(fs.readFileSync(tasksFile, 'utf8')).map((t: any) => [t.task_id, t]));
+      for (const id of ['own-running', 'own-queued']) {
+        expect(onDisk.get(id)).toMatchObject({ status: 'cancelled', _sync_rev: 3, _sync_device_id: getDeviceId() });
+      }
+      expect(JSON.parse(fs.readFileSync(journal, 'utf8'))).toEqual({ version: 1, items: [] });
+    });
+
+
   it('does not claim unowned running state when establishing a missing journal', async () => {
     const chats = await loadChats();
     const active = await chats.createConversation(TEST_UID);
@@ -3159,3 +3208,37 @@ it('retains bounded edit source identity on reload without accepting arbitrary i
       expect(chats.normalizeConversationAssistance(raw)).toBeUndefined();
     }
   });
+
+describe('tasks saved by a newer version', () => {
+  it('keeps fields written by a newer version when this one edits the task', async () => {
+    const chats = await loadChats();
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title: 'Trip' } as any);
+    const dir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    const indexFile = path.join(dir, '_index.json');
+    const metaFile = path.join(dir, cid, 'meta.json');
+    const seed = (file: string, change: (row: any) => void) => {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      change(Array.isArray(value) ? value[0] : value);
+      fs.writeFileSync(file, JSON.stringify(value));
+    };
+    for (const file of [indexFile, metaFile]) seed(file, row => {
+      row.future_field = { nested: ['kept'] };
+      // Damaged known values and live-only status are still cleaned.
+      row.pinned_at = 42;
+      row.web_preview_ticket = 'opaque';
+      row.shared_draft_owner = 'remote-project';
+      row.cloud_resume_cursor = 'remote-cursor';
+      row.processing = true;
+      row.last_active_at = 'stale';
+    });
+    vi.resetModules();
+    const reopened = await loadChats();
+    const renamed = await reopened.renameConversation(TEST_UID, cid, 'Renamed');
+    expect(renamed).toMatchObject({ title: 'Renamed' });
+    expect(JSON.parse(JSON.stringify(renamed))).not.toHaveProperty('future_field');
+    for (const row of [JSON.parse(fs.readFileSync(indexFile, 'utf8'))[0], JSON.parse(fs.readFileSync(metaFile, 'utf8'))]) {
+      expect(row).toMatchObject({ title: 'Renamed', future_field: { nested: ['kept'] } });
+      for (const key of ['pinned_at', 'processing', 'last_active_at', 'web_preview_ticket', 'shared_draft_owner', 'cloud_resume_cursor']) expect(row).not.toHaveProperty(key);
+    }
+  });
+});

@@ -21,7 +21,7 @@ import { logErrorSummary } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
 import { sha256OfFileStream } from '../util/sha256';
 import { uniquifyPath } from '../util/uniquify-path';
-import { runVideoProcessForTest, type VideoStudioResult } from './video_studio';
+import { referenceVideoInput, runVideoProcessForTest, type VideoStudioResult } from './video_studio';
 import {
   assessDeliveredNarration,
   assessDeliveredSpec,
@@ -112,6 +112,8 @@ export type VideoVersion = {
   integrated_lufs: number | null;
   visual_review?: VideoVisualReview;
   shipped_at: string;
+  /** Internal link to the preview run sampled from this exact cut. Absent on legacy versions. */
+  preview_run_ms?: number;
   warnings: string[];
   /** Blocking findings the user chose to deliver anyway, and why. */
   override?: { codes: string[]; reason: string };
@@ -151,6 +153,9 @@ export type VideoShipOptions = {
   /** Waits for the canvas' decision after all delivery checks. The returned guard
    * still owns the same canvas update when the version is recorded. */
   reviewHeldStills?: (finding: HeldStillsFinding) => Promise<(() => boolean) | null>;
+  /** This turn's rework for the video is spent, so a held-stills stop could not get its round
+   *  of changes: the finding is delivered as a warning, as it is after that round. */
+  reworkSpent?: boolean;
   /** The video is cut to its music's beat, so each cut is checked against that beat. */
   cutToBeat?: boolean;
   /** The reference this video was made from: delivery sets the two side by side and
@@ -223,13 +228,13 @@ function heldStillsWhere(scenes: ReadonlyArray<{ id: string; seconds: number }>)
 
 /** What a video built from held stills should do next. */
 export function heldStillsMessage(share: number, scenes: ReadonlyArray<{ id: string; seconds: number }>): string {
-  return `${Math.round(share * 100)}% of this video is a still frame held for a second or more, so it plays as a slideshow. It stands still in ${heldStillsWhere(scenes)}. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, move across it with a slow push in, pan or scroll; on a screen of a site or app, show the step the line names done on it with ./assets/vendor/screen-demo.js (timeline.md); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words (explainer.md).`;
+  return `${Math.round(share * 100)}% of this video is a still frame held for a second or more, so it plays as a slideshow. It stands still in ${heldStillsWhere(scenes)}. Make those scenes move, then render and deliver again: where the shot need not be the user's own, such as a place or people using this kind of thing, cut to suitable available footage; where it is the user's own product or photo, prefer a slow push in, pan or scroll on the existing data-clip in index.html (timeline.md). For motion alone, keep clip durations, cut points and music start unchanged; on a screen of a site or app, show the step the line names done on it with ./assets/vendor/screen-demo.js (timeline.md); in a scene drawn in the page, such as a diagram or a card of points, bring in each part as the voice names it and draw the thing the line is about instead of holding its words (explainer.md).`;
 }
 
-/** Said when a video stopped once for held stills comes back still held: it is delivered, so
- *  changes cannot go round and round. */
+/** Said when a video stopped once for held stills comes back still held, or is held when the
+ *  turn's rework is spent: it is delivered, so changes cannot go round and round. */
 export function heldStillsDeliveredMessage(share: number, scenes: ReadonlyArray<{ id: string; seconds: number }>): string {
-  return `${Math.round(share * 100)}% of this video still stands still after one round of changes, in ${heldStillsWhere(scenes)}. It is delivered as it is: say in your reply which scenes still hold still, so the user can ask for more movement.`;
+  return `${Math.round(share * 100)}% of this video still stands still and gets no more changes this turn, in ${heldStillsWhere(scenes)}. It is delivered as it is: say in your reply which scenes still hold still, so the user can ask for more movement.`;
 }
 
 async function visualHintIssues(
@@ -761,21 +766,26 @@ export async function writeTimedFrameSheet(input: {
   width: number;
   height: number;
   samples: ReadonlyArray<{ atSec: number; label: string }>;
+  /** Review citations use tile numbers. Never drop a tile and shift later citations. */
+  requireAllLocal?: boolean;
   signal?: AbortSignal;
 }): Promise<string | null> {
   const { ffmpeg } = bundledFfmpegPaths();
   if (!ffmpeg || !input.samples.length || !input.width || !input.height) return null;
+  const mediaArgs = input.requireAllLocal ? referenceVideoInput(input.videoPathAbs) : ['-i', input.videoPathAbs];
+  if (!mediaArgs) return null;
   const layout = sheetLayoutFor(input.width, input.height);
   const taken: Array<{ label: string; time_seconds: number; path: string }> = [];
   for (const [index, sample] of input.samples.entries()) {
     const framePath = path.join(input.outputDirAbs, `${String(index).padStart(2, '0')}.png`);
     const run = await runVideoProcessForTest(ffmpeg, [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-ss', sample.atSec.toFixed(3), '-i', input.videoPathAbs,
+      '-ss', sample.atSec.toFixed(3), ...mediaArgs,
       '-frames:v', '1', '-vf', `scale=${layout.thumbWidth}:${layout.thumbHeight}`, framePath,
     ], { timeoutMs: DELIVERED_FRAME_TIMEOUT_MS, ...(input.signal ? { signal: input.signal } : {}) });
     // A frame is used only when it is an image: a cell left blank would show nothing as if it were the picture.
     const wrote = run.code === 0 && await isPngFile(framePath);
+    if (!wrote && input.requireAllLocal) return null;
     if (wrote) taken.push({ label: sample.label, time_seconds: sample.atSec, path: framePath });
   }
   return taken.length
@@ -979,8 +989,11 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
   }
   // 2026-11-22: stopped for held stills, a video gets one round of changes. A later file of it,
   // even one still held, is delivered with the finding as a warning; the same file is stopped again.
+  // 2026-12-21: with the turn's rework already spent on other repairs there is no round to give, so
+  // a 179 s training video built over 18 minutes was neither changed nor delivered; it is delivered.
   const stoppedSha = timeline ? stored?.held_stills_stopped[timeline.videoId] : undefined;
-  const stoppedBefore = !p.reviewHeldStills && !!stoppedSha && await sha256OfFileStream(p.videoPathAbs) !== stoppedSha;
+  const stoppedBefore = !p.reviewHeldStills
+    && (p.reworkSpent === true || (!!stoppedSha && await sha256OfFileStream(p.videoPathAbs) !== stoppedSha));
   const held: { finding?: HeldStillsFinding } = {};
   issues.push(...await visualHintIssues(ffmpeg, p.videoPathAbs, spec.durationSec, p.signal, timeline, stoppedBefore,
     p.reviewHeldStills ? (finding) => { held.finding = finding; } : undefined, !p.reviewHeldStills));
@@ -1148,6 +1161,7 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
         integrated_lufs: integratedLufs,
         visual_review: visual,
         shipped_at: new Date().toISOString(),
+        ...(timeline && previewDirAbs ? { preview_run_ms: Number(path.basename(previewDirAbs)) } : {}),
         warnings: warnings.map((issue) => issue.code),
         ...(blocking.length && override ? { override: { codes: blocking.map((issue) => issue.code), reason: override.reason } } : {}),
         ...(voiced ? { voiced: true as const } : {}),
@@ -1174,7 +1188,7 @@ export async function shipVideoFile(p: VideoShipOptions): Promise<VideoStudioRes
     });
   }
   // versions.json keeps the review on the version; the reply shows it once, below.
-  const { visual_review: _storedReview, ...shownVersion } = version;
+  const { visual_review: _storedReview, preview_run_ms: _run, ...shownVersion } = version;
   return {
     ok: true,
     op,

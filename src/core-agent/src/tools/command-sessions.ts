@@ -56,10 +56,14 @@ export async function withCommandWaitProgress(ctx: ToolContext, ms: number, wait
   finally { clearInterval(heartbeat); }
 }
 
+export function runningCommandSessionIds(owner: string): string[] {
+  const ids: string[] = [];
+  for (const session of sessions.values()) if (session.owner === owner && !session.result) ids.push(session.id);
+  return ids;
+}
+
 export function runningCommandSessions(owner: string): number {
-  let count = 0;
-  for (const session of sessions.values()) if (session.owner === owner && !session.result) count++;
-  return count;
+  return runningCommandSessionIds(owner).length;
 }
 
 function owner(ctx: ToolContext): string {

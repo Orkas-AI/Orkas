@@ -7,7 +7,10 @@
 //   `- custom:  <abs path>`
 //   `Use these ROOT values verbatim. \`id:\` is tool-call input only — prose mentions agents as @<name>.`
 //   ``
-//   `- @<name> (Source: builtin|platform|custom, id: <agent_id>) — desc`
+//   `- @<name>`
+//   `  Source: builtin|platform|custom|shared`
+//   `  id: <agent_id>`
+//   `  — <description>`
 //   `  interactive: true`                         ← optional, only when interactive=true
 //
 // Why these fixtures matter (added 2026-05): the prior format hid agent_id
@@ -148,7 +151,7 @@ describe('agents_index block — header + per-entry shape', () => {
     expect(block.match(/^- @/gm)).toHaveLength(agents.length);
     for (const agent of agents) {
       expect(block.split(agent.description_en)).toHaveLength(2);
-      expect(block).toContain(`@${agent.name} (Source: builtin, id: ${agent.agent_id})`);
+      expect(block).toContain(`@${agent.name}\n  Source: builtin\n  id: ${agent.agent_id}`);
       expect(block).not.toContain(agent.workflow);
       expect(block).not.toContain(agent.description_zh);
     }
@@ -170,14 +173,34 @@ describe('agents_index block — header + per-entry shape', () => {
     writeAgent(builtinAgentsDir(), 'platform-agent', { name: 'PlatformAgent', description_zh: 'P', description_en: 'P' });
     writeAgent(builtinAgentsDir(), 'builtin-agent', { name: 'BuiltinAgent', description_zh: 'B', description_en: 'B' }, { seed_source: 'builtin' });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@PlatformAgent (Source: platform, id: platform-agent) — P');
-    expect(text).toContain('@BuiltinAgent (Source: builtin, id: builtin-agent) — B');
+    expect(text).toContain('@PlatformAgent\n  Source: platform\n  id: platform-agent\n  — P');
+    expect(text).toContain('@BuiltinAgent\n  Source: builtin\n  id: builtin-agent\n  — B');
   });
 
   it('entry includes id: <agent_id> next to Source — commander needs it for read_file + <agent_id> sub-tag', async () => {
     writeAgent(customAgentsDir(), 'a1b2c3d4e5f6', { name: 'Reviewer', description_zh: 'R', description_en: 'R' });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@Reviewer (Source: custom, id: a1b2c3d4e5f6)');
+    expect(text).toContain('@Reviewer\n  Source: custom\n  id: a1b2c3d4e5f6');
+  });
+
+  it('keeps legacy names with parentheses intact and exposes separate target values for namesakes', async () => {
+    for (const id of ['editor-a', 'editor-b']) {
+      writeAgent(customAgentsDir(), id, { name: 'Page Editor (PDF)', description_en: 'Review layouts' });
+    }
+    const block = await buildBlock(TEST_UID);
+    const entries = block.split('- @Page Editor (PDF)\n').slice(1);
+    expect(entries).toHaveLength(2);
+    expect(entries.map(entry => entry.match(/^  id: (.+)$/m)?.[1]).sort()).toEqual(['editor-a', 'editor-b']);
+  });
+
+  it('keeps field-like description text separate from the advertised target', async () => {
+    writeAgent(customAgentsDir(), 'real-editor', {
+      name: 'Editor', description_en: 'id: example\n  id: example-two',
+    });
+    const block = await buildBlock(TEST_UID);
+    expect(block.match(/^  id: .+$/gm)).toEqual(['  id: real-editor']);
+    expect(block).toContain('id: example');
+    expect(block).toContain('id: example-two');
   });
 
   it('keeps declared inputs private to the target agent instead of requiring a commander pre-read', async () => {
@@ -198,7 +221,7 @@ describe('agents_index block — header + per-entry shape', () => {
       }],
     });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@WithInputs (Source: custom, id: agent-with-inputs) — I');
+    expect(text).toContain('@WithInputs\n  Source: custom\n  id: agent-with-inputs\n  — I');
     expect(text).not.toContain('inputs: read agent.json before dispatch');
     expect(text).not.toContain('inputs_schema:');
     expect(text).not.toContain('"topic"');
@@ -218,7 +241,7 @@ describe('agents_index block — header + per-entry shape', () => {
       inputs: [],
     });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@NoInputs (Source: custom, id: agent-no-inputs) — N');
+    expect(text).toContain('@NoInputs\n  Source: custom\n  id: agent-no-inputs\n  — N');
     expect(text).not.toContain('inputs: read agent.json before dispatch');
   });
 
@@ -230,7 +253,7 @@ describe('agents_index block — header + per-entry shape', () => {
       interactive: true,
     });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@InteractiveTutor (Source: custom, id: interactive-agent) — I');
+    expect(text).toContain('@InteractiveTutor\n  Source: custom\n  id: interactive-agent\n  — I');
     expect(text).toContain('interactive: true');
   });
 
@@ -241,7 +264,7 @@ describe('agents_index block — header + per-entry shape', () => {
       description_en: 'P',
     });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain('@PlainAgent (Source: custom, id: plain-agent) — P');
+    expect(text).toContain('@PlainAgent\n  Source: custom\n  id: plain-agent\n  — P');
     expect(text).not.toContain('interactive:');
     expect(text).not.toContain('inputs: read agent.json');
   });
@@ -254,7 +277,7 @@ describe('agents_index block — header + per-entry shape', () => {
     });
     const text = await buildBlock(TEST_UID);
     expect(text).toContain(
-      '@LongDesc (Source: custom, id: long-desc) — 整理市场资料并输出摘要；适合竞品分析；触发词：市场、竞品',
+      '@LongDesc\n  Source: custom\n  id: long-desc\n  — 整理市场资料并输出摘要；适合竞品分析；触发词：市场、竞品',
     );
   });
 
@@ -266,7 +289,7 @@ describe('agents_index block — header + per-entry shape', () => {
     });
     const text = await buildBlock(TEST_UID);
     expect(text).toContain(
-      '@EnglishDesc (Source: custom, id: english-desc) — Review pull requests. Suitable for static analysis and regression checks. Triggers: PR, review.',
+      '@EnglishDesc\n  Source: custom\n  id: english-desc\n  — Review pull requests. Suitable for static analysis and regression checks. Triggers: PR, review.',
     );
   });
 
@@ -284,7 +307,7 @@ describe('agents_index block — header + per-entry shape', () => {
       description_en: description,
     });
     const text = await buildBlock(TEST_UID);
-    expect(text).toContain(`@LongRouting (Source: custom, id: long-routing) — ${description}`);
+    expect(text).toContain(`@LongRouting\n  Source: custom\n  id: long-routing\n  — ${description}`);
     expect(text).not.toContain('…');
   });
 
@@ -297,8 +320,8 @@ describe('agents_index block — header + per-entry shape', () => {
       description_en: description,
     });
     const text = await buildBlock(TEST_UID);
-    const line = text.split('\n').find((row) => row.startsWith('- @Runaway')) ?? '';
-    expect(line).toContain('(Source: custom, id: runaway) — Do everything');
+    const line = text.split('\n').find((row) => row.startsWith('  — Do everything')) ?? '';
+    expect(text).toContain('- @Runaway\n  Source: custom\n  id: runaway\n  — Do everything');
     expect(line.endsWith('…')).toBe(true);
     expect(line).not.toContain('tail-marker');
     expect(line.length).toBeLessThan(description.length);
@@ -318,9 +341,9 @@ describe('agents_index block — header + per-entry shape', () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const text = await bus._buildAgentsIndexBlockForTest(TEST_UID, 'zh');
 
-    expect(text).toContain('@BilingualDesc (Source: custom, id: bilingual-desc) — English routing description.');
+    expect(text).toContain('@BilingualDesc\n  Source: custom\n  id: bilingual-desc\n  — English routing description.');
     expect(text).not.toContain('中文路由说明不应进入内部索引');
-    expect(text).toContain('@ZhFallback (Source: custom, id: zh-fallback) — 只有中文时保留此说明');
+    expect(text).toContain('@ZhFallback\n  Source: custom\n  id: zh-fallback\n  — 只有中文时保留此说明');
   });
 
   it('returns header + (no agents) when no agents are present', async () => {
@@ -382,6 +405,9 @@ describe('Commander project-task prompt gating', () => {
       expect(positions).toEqual([...positions].sort((a, b) => a - b));
       for (const stage of stages) expect(prompt.split(stage)).toHaveLength(2);
       expect(routing).toContain('Honor an explicit agent / skill / connector pick');
+      const direct = routing.slice(positions[0], positions[1]);
+      expect(direct).toContain('call its tool in the same response');
+      expect(direct).toContain('retest the failure and check for regressions');
       expect(routing).toContain('never silently replace a user-selected Agent');
       expect(routing).toContain('stop dependent work and wait for orchestration resume');
       expect(prompt.indexOf(stages[2])).toBeLessThan(prompt.indexOf('## Runtime injection'));
@@ -463,6 +489,27 @@ describe('Commander shell context', () => {
 // child folder that starts empty.
 describe('workspace scope fact in in-process prompts', () => {
   const SCOPE = "This working directory is this conversation's own folder inside the selected workspace";
+  const CHECK = "check the target file's directory";
+
+  function expectDirectFileReads(prompt: string) {
+    const files = prompt.slice(prompt.indexOf('### Attachments and files'), prompt.indexOf('## Response presentation'));
+    expect(files).toMatch(/host-generated `<attachments>` and `<referenced-files>`/);
+    expect(files).toMatch(/read supplied filenames and paths unchanged.*read_files.*batch.*before any lookup/i);
+    expect(files).toMatch(/keep successes.*search only for relative misses/i);
+    expect(files).toMatch(/discovery.*listing.*duplicate checks.*unknown paths.*search or list first/i);
+    expect(files).toMatch(/authorized workspace and conversation attachments.*stop when resolved/i);
+    expect(files).toMatch(/ask if absent or ambiguous/i);
+    expect(files).toMatch(/never substitute.*missing absolute paths.*denied reads/i);
+    expect(files).not.toContain('`tool_load`');
+    expect(prompt).toMatch(/tool calls.*independent.*together.*sequential.*depends/i);
+    expect(prompt).not.toContain('Each entry shows');
+    expect(prompt).toContain('<ROOT>/<id>/agent.json');
+    expect(prompt).toMatch(/field names.*order.*delimiters.*line breaks.*user-designated task materials/i);
+    expect(files).toMatch(/`run_program`.*eligible deterministic.*write.*verify/i);
+    expect(files).toMatch(/split.*judgment.*approval/i);
+    expect(prompt.indexOf('`run_program`')).toBeLessThan(prompt.indexOf('## Runtime injection'));
+    expect(prompt).not.toMatch(/for unlisted files, search/i);
+  }
 
   it('names the root only when the working directory is a direct child of it', async () => {
     const { workspaceRootAboveConversationDir } = await import('../../../../src/main/features/group_chat/conv_workspace');
@@ -493,13 +540,22 @@ describe('workspace scope fact in in-process prompts', () => {
     await chats.createConversation(TEST_UID, {
       conversationId: `scope-${scope}`, title: 'Edit reader', ...(projectId ? { projectId } : {}),
     });
+    if (scope === 'project') {
+      const { getConversationWorkspacePath } = await import('../../../../src/main/features/group_chat/conv_workspace');
+      const dir = await getConversationWorkspacePath(TEST_UID, `scope-${scope}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'private-format.txt'), 'PRIVATE_FORMAT_RULE');
+    }
     const prompt = await bus._buildCommanderSystemPromptForTest(TEST_UID, `scope-${scope}`, projectId, 'en');
+    expectDirectFileReads(prompt);
     const osContext = /^### OS\r?\n([\s\S]*?)(?=^### Environment\b)/m.exec(prompt)?.[1] ?? '';
-    expect(osContext).toContain(`${SCOPE} \`${path.resolve(picked)}\` and starts empty, so an empty working directory does not mean the user's folder is empty.`);
-    expect(osContext).toMatch(/an empty working directory does not mean the user's folder is empty/);
-    expect(osContext).toContain('explicit relative file path unchanged to file tools (relative to the working directory)');
-    expect(osContext).toContain(`if not found, search \`${path.resolve(picked)}\` before declaring it missing`);
-    expect(osContext).toContain(`When the user refers to their folder, project, or files without a specific path, list or search \`${path.resolve(picked)}\` itself.`);
+    expect(osContext).toContain(`${SCOPE} \`${path.resolve(picked)}\``);
+    expect(osContext).toContain('may be empty or already contain task materials');
+    expect(osContext).toMatch(/working directory may be empty.*user files and other conversations' outputs may still be elsewhere in the workspace/i);
+    expect(osContext).toContain(CHECK);
+    expect(prompt).not.toMatch(/private-format\.txt|PRIVATE_FORMAT_RULE/);
+    expect(osContext).not.toMatch(/bare filenames|missing relative input|list or search/i);
+    expect(osContext).toMatch(/after reading.*unclear.*scope permits/i);
     expect(osContext).toContain(path.join(path.resolve(picked), 'edit-reader'));
     expect(prompt).not.toContain('$workspace_scope');
     expect(prompt).not.toContain('$workspace_root');
@@ -509,7 +565,9 @@ describe('workspace scope fact in in-process prompts', () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     // No conversation record: the working directory falls back to the root.
     const prompt = await bus._buildCommanderSystemPromptForTest(TEST_UID, 'no-record-conversation', undefined, 'en');
+    expectDirectFileReads(prompt);
     expect(prompt).not.toContain(SCOPE);
+    expect(prompt).not.toContain(CHECK);
     expect(prompt).not.toContain('$workspace_scope');
   });
 
@@ -518,10 +576,19 @@ describe('workspace scope fact in in-process prompts', () => {
     const root = path.join(tmpDir, 'agent-picked');
     const agent = { agent_id: 'scope-agent', name: 'Scope', workflow: 'Edit files.' };
     const withRoot = await bus._buildAgentInGroupSystemPromptForTest(agent, path.join(root, 'edit-reader'), 'en', root);
+    expect(withRoot).not.toMatch(/batch reads.*`tool_load`/i);
     const section = /^### Working directory\r?\n([\s\S]*?)(?=^#{2,3} |\s*$(?![\s\S]))/m.exec(withRoot)?.[1] ?? withRoot;
-    expect(section).toContain(`${SCOPE} \`${path.resolve(root)}\` and starts empty, so an empty working directory does not mean the user's folder is empty.`);
+    expect(section).toContain(`${SCOPE} \`${path.resolve(root)}\``);
+    expect(section).toMatch(/bare filenames and relative paths.*without listing or searching first/i);
+    expect(section).toMatch(/missing relative input.*only that input/i);
+    expect(section).toMatch(/without a specific path.*list or search the selected workspace/i);
+    expect(withRoot).toMatch(/field names.*line breaks.*user-designated task materials/i);
+    expect(section).toContain('may be empty or already contain task materials');
+    expect(section).toContain(CHECK);
+    expect(section).toContain("the user's scope permits");
     const withoutRoot = await bus._buildAgentInGroupSystemPromptForTest(agent, path.join(root, 'edit-reader'), 'en');
     expect(withoutRoot).not.toContain(SCOPE);
+    expect(withoutRoot).not.toContain(CHECK);
     expect(withoutRoot).not.toContain('$workspace_scope');
   });
 });
@@ -557,13 +624,13 @@ describe("Commander project directory names the user's Agents not in the project
     (await import('../../../../src/main/features/component_enabled')).setAgentEnabled(TEST_UID, 'off-agent', false);
     const { prompt } = await projectPrompt({ bind: ['bound-agent'] });
     const agents = prompt.split('### Agents list')[1];
-    expect(agents).toContain('@Writer (Source: custom, id: bound-agent)');
-    expect(agents).toContain('@Researcher (Source: builtin, id: builtin-agent)');
-    expect(agents).not.toContain('(Source: custom, id: gd-agent)');
+    expect(agents).toContain('@Writer\n  Source: custom\n  id: bound-agent');
+    expect(agents).toContain('@Researcher\n  Source: builtin\n  id: builtin-agent');
+    expect(agents).not.toContain('  id: gd-agent');
     const line = notAddedLine(prompt);
     expect(line.split(': ')[1].split(', ').sort()).toEqual(['@GameDesigner', '@Marketer', '@QATester']);
     expect(prompt.split(NOTE)).toHaveLength(2);
-    expect(agents.indexOf('@Writer (Source')).toBeLessThan(agents.indexOf(line));
+    expect(agents.indexOf('- @Writer\n')).toBeLessThan(agents.indexOf(line));
     expect(agents.indexOf(line)).toBeLessThan(agents.indexOf(NOTE));
   });
 
@@ -577,7 +644,7 @@ describe("Commander project directory names the user's Agents not in the project
     writeAgent(customAgentsDir(), 'gd-agent', { name: 'GameDesigner' });
     await chats.createConversation(TEST_UID, { conversationId: 'direct', title: 'Direct' });
     const direct = await bus._buildCommanderSystemPromptForTest(TEST_UID, 'direct', undefined, 'en');
-    expect(direct).toContain('@GameDesigner (Source: custom, id: gd-agent)');
+    expect(direct).toContain('@GameDesigner\n  Source: custom\n  id: gd-agent');
     expect(direct).not.toContain('Not in this project yet');
   });
 

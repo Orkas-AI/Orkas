@@ -35,6 +35,7 @@ English and Chinese prompts. These checks do not establish live design quality.
 | 多屏来源覆盖 | 每个承诺页面都有来源→目标映射和 inspected / implemented / compared 证据；构建、路由与抽查不能替代逐屏保真 | 四屏完整台账正例、proxy-only 与要求用户举例负控 | UIDesigner 多屏来源技能链 | `uid-multiscreen-reference-coverage` |
 | 响应式、可访问性与视觉审查 | 明确窄屏/响应式要求时目标视口无横向滚动；页面无 runtime/resource 错误，键盘焦点可见，截图完成层级、排版、间距、色彩与参考保真审查；自定义字段错误以精确关系进入 accessibility tree | `form-error-accessibility` 同表单/跨表单碰撞、缺失/重复目标、硬失败与非阻塞告警正反例；visual-only preview 与 deterministic HTML evidence | 专业 agent UI 主链 | responsive / form / dialog scenarios |
 | 视觉规范与设计度量 | 默认路由自带正面视觉基线（字号/颜色取自产品 token、并列内容同组件同层级、网格均衡、对齐、中文排版、与线上产品一致）；每次交付写出逐项视觉评审；`html_preview` 报告字号档数、硬编码颜色、文字重叠与低对比度，只作警告不阻断截图 | `uidesigner-benchmark-contract.test.ts` 锁定常驻路由规则；`html_preview.test.ts` 覆盖设计警告、默认开启与聊天 artifact 冒烟关闭 | 真实 Electron 探针（见 2026-10-07 记录） | — |
+| 多方案和多阶段改版 | 验证方案存在结构差异，改版前有现状诊断。用户点名参考产品时采集实际页面截图，打不开时可读公开网页文字并说明未查看界面。覆盖涉及改版的工作阶段，按需求验证可达状态。设计原型使用普通本地 HTML，正文和控件字号遵守可读性要求。仅修复评审发现的问题。 | `uidesigner-benchmark-contract.test.ts` 核对随包执行规则，HTML 预览用例核对显式交互步骤和到达后的画面 | — | — |
 | Figma 与 live data | 无访问能力时不冒充已读取；预览不落凭据和原始响应 | static prompt contract | 通用文件、工具循环 | Figma honesty / live security |
 | 能力交接与 review | 只交接位图等外部能力，UIDesigner 保留 UI；上线审查先报 P0/P1 | route/craft contract | Commander 调度链 | asset handoff / review scenarios |
 

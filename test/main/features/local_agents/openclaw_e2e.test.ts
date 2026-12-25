@@ -78,14 +78,17 @@ const timer=setInterval(()=>{if(offset>=bytes.length){clearInterval(timer);proce
     expect(events.at(-1)).toMatchObject({type:'done',status:'completed',sessionId:'native-reply'});
   });
 
-  itPosix('rejects a structured native failure even when stdout contains payload text and exit code is zero', async () => {
+  itPosix.each([{ message: 'Fixture unavailable' }, { message: '' }, ''])('rejects an explicit failure with partial text and zero exit code (error=%j)', async error => {
     const fake = writeNodeExecutable(tmpDir, 'native-error', `
-process.stdout.write(JSON.stringify({ok:false,error:{type:'model_unavailable',message:'Fixture unavailable'},payloads:[{text:'Incomplete reply'}]}));
+process.stdout.write(JSON.stringify({ok:false,error:${JSON.stringify(error)},payloads:[{text:'Incomplete reply'}]}));
 `);
     const events: any[] = [];
     await openclawBackend.run({binPath:fake,prompt:'Do work',cwd:tmpDir,signal:new AbortController().signal,
       timeoutMs:5000,onEvent:event=>events.push(event)});
-    expect(events.at(-1)).toMatchObject({type:'done',status:'failed'});
+    expect(events.at(-1)).toMatchObject({
+      type: 'done', status: 'failed',
+      error: typeof error === 'object' && error.message ? 'Fixture unavailable' : expect.stringMatching(/\S/),
+    });
     expect(events.filter(event=>event.type==='text-delta').map(event=>event.text)).toEqual(['Incomplete reply']);
     expect(events.filter(event=>event.type==='stderr-line')).toEqual([]);
   });

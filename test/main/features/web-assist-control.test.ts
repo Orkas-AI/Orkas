@@ -11,9 +11,18 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { logWebAssistFailure } from '../../../src/main/features/web_assist_diagnostics';
 import { recordGeneratedAttachment, deleteAttachment } from '../../../src/main/features/chat_attachments';
 
+const idleInfo = vi.hoisted(() => vi.fn());
+vi.mock('../../../src/main/logger', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../src/main/logger')>();
+  return { ...original, createLogger(scope: string) {
+    const logger = original.createLogger(scope);
+    return scope === 'web-assist' ? { ...logger, info: idleInfo } : logger;
+  } };
+});
+
 // The native lifecycle suite controls publication faults. Real attachment
 // ownership, restart recovery and sending are exercised by download E2E.
-const uploadAttachmentMock = vi.hoisted(() => vi.fn(async (_uid: string, _cid: string, name: string, raw: Buffer) => ({
+const uploadAttachmentMock = vi.hoisted(() => vi.fn(async (_uid: string, _cid: string, name: string, raw: Buffer, _displacedNames?: unknown) => ({
   ok: true as const, info: { name, bytes: raw.length, kind: 'image', mtime: 1 },
 })));
 vi.mock('../../../src/main/features/chat_attachments', async (importOriginal) => {
@@ -63,6 +72,8 @@ const electronMock = vi.hoisted(() => ({
   pageElementCount: 1,
   /** An offscreen PDF/Office/video render host, listed before the app window. */
   renderHost: null as any,
+  /** Every live fake page, as Electron's webContents.getAllWebContents() lists them. */
+  pages: new Set<any>(),
 }));
 
 vi.mock('../../../src/main/paths', async (importOriginal) => ({
@@ -137,7 +148,7 @@ vi.mock('electron', () => {
 
   class FakePage extends FakeEmitter {
     nativeDialogs = vi.fn((_info: any, callback: any) => callback(false, ''));
-    constructor() { super(); this.on('-run-dialog', this.nativeDialogs); }
+    constructor() { super(); this.on('-run-dialog', this.nativeDialogs); electronMock.pages.add(this); }
     ipc = new FakeEmitter();
     session = fakeSession;
     static nextId = 1;
@@ -148,8 +159,25 @@ vi.mock('electron', () => {
     title = 'Provider console';
     audible = false;
     idleSafe = true;
-    vetoUnload = false;
     restoredEntries: any[] = [];
+    /** Renderer process identity: unique per page unless a test shares it,
+     *  zero while the renderer is gone, as Electron reports it. */
+    static nextPid = 7000;
+    pid = FakePage.nextPid++;
+    crashed = false;
+    reloads = 0;
+    isCrashed(): boolean { return this.crashed; }
+    getOSProcessId(): number { return this.crashed || this.destroyed ? 0 : this.pid; }
+    /** Ends only the renderer; Electron reports it asynchronously as `killed`. */
+    forcefullyCrashRenderer = vi.fn(() => {
+      this.crashed = true;
+      this.emit('render-process-gone', {}, { reason: 'killed', exitCode: 0 });
+    });
+    private revive(): void {
+      if (!this.crashed) return;
+      this.crashed = false;
+      this.pid = FakePage.nextPid++;
+    }
     windowOpenHandler: null | ((details: { url: string; disposition?: string; features?: string; postBody?: any; referrer?: any }) => any) = null;
     navigationHistory = {
       canGoBack: () => false,
@@ -158,6 +186,10 @@ vi.mock('electron', () => {
       goForward: vi.fn(),
       getAllEntries: () => [{ url: this.url, title: this.title, pageState: 'private-form-state' }],
       getActiveIndex: () => 0,
+      goToIndex: vi.fn((index: number) => {
+        this.revive();
+        void this.loadURL(this.navigationHistory.getAllEntries()[index].url);
+      }),
       restore: async (options: any) => {
         this.restoredEntries = options.entries;
         await this.loadURL(options.entries[options.index].url);
@@ -182,13 +214,19 @@ vi.mock('electron', () => {
     setWindowOpenHandler(handler: NonNullable<FakePage['windowOpenHandler']>): void {
       this.windowOpenHandler = handler;
     }
-    reload(): void {}
+    reload(): void {
+      this.reloads++;
+      if (!this.crashed) return;
+      this.revive();
+      void this.loadURL(this.url);
+    }
     stop = vi.fn();
     focus = vi.fn();
+    isAudioMuted = () => false;
     setAudioMuted = vi.fn();
-    close(options?: { waitForBeforeUnload?: boolean }): void {
-      if (options?.waitForBeforeUnload && this.vetoUnload) { this.emit('will-prevent-unload', {}); return; }
+    close(): void {
       this.destroyed = true;
+      electronMock.pages.delete(this);
       this.emit('destroyed');
     }
 
@@ -212,7 +250,7 @@ vi.mock('electron', () => {
     ): Promise<unknown> {
       expect(worldId).toBeGreaterThanOrEqual(1000);
       const script = scripts[0]?.code || '';
-      if (script.includes('const safeDocument')) return this.idleSafe;
+      if (script.includes("el.autocomplete === 'one-time-code'")) return this.idleSafe;
       if (script.includes('ref_end:')) {
         // Window the page the way the real script does: element markers in
         // reading order, then the corpus text, so a paging test exercises the
@@ -355,6 +393,7 @@ vi.mock('electron', () => {
       return { popup: vi.fn(), closePopup: vi.fn() };
     } },
     WebContentsView: FakeWebContentsView,
+    webContents: { getAllWebContents: () => [...electronMock.pages] },
   };
 });
 
@@ -1352,7 +1391,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       const added = await addWebAssistPageToChat('u1', electronMock.renderer, { conversationId: cid });
       expect(added).toMatchObject({ ok: true, kind: 'page', title: 'Orders', info: { name: 'page-screenshot.png', kind: 'image' } });
       expect((added as any).display_url).not.toContain('abc');
-      expect(uploadAttachmentMock).toHaveBeenCalledExactlyOnceWith('u1', cid, 'page-screenshot.png', expect.any(Buffer));
+      expect(uploadAttachmentMock).toHaveBeenCalledExactlyOnceWith('u1', cid, 'page-screenshot.png', expect.any(Buffer), undefined);
       const png = uploadAttachmentMock.mock.calls[0][3] as Buffer;
       expect(await pixel(png, 30, 20)).toEqual([0, 0, 0]);
       expect(await pixel(png, 200, 200)).toEqual([255, 255, 255]);
@@ -1363,7 +1402,12 @@ describe('Web Assist controlled connector lifecycle', () => {
       const fixture = await setup(cid, () => ({ status: 'picked', result: {
         kind: 'element', rect: { x: 100, y: 50, width: 80, height: 30 }, target: { type: 'button', label: 'Ship order' },
       } }));
-      const result = await annotateWebAssistPage('u1', electronMock.renderer, { conversationId: cid, number: 3 });
+      const result = await annotateWebAssistPage('u1', electronMock.renderer, {
+        conversationId: cid, number: 3, displacedNames: ['draft.png'],
+      });
+      expect(uploadAttachmentMock).toHaveBeenCalledExactlyOnceWith(
+        'u1', cid, 'page-annotation-3.png', expect.any(Buffer), ['draft.png'],
+      );
       expect(result).toMatchObject({ ok: true, kind: 'element', target: { type: 'button', label: 'Ship order' },
         title: 'Orders', info: { name: 'page-annotation-3.png' } });
       expect(fixture.stopped()).toBe(true);
@@ -2251,12 +2295,72 @@ describe('Web Assist controlled connector lifecycle', () => {
       return { tabId: result.active_tab_id as string, page: electronMock.page };
     }
 
+    /** Reclamation ends only the renderer: the same WebContents, its history
+     *  and tab-scoped storage stay, so the page can reload in place. */
+    function expectRendererReleased(page: any): void {
+      expect(page.forcefullyCrashRenderer).toHaveBeenCalledOnce();
+      expect(page.isCrashed()).toBe(true);
+      expect(page.isDestroyed()).toBe(false);
+    }
+    function expectRendererKept(page: any): void {
+      expect(page.forcefullyCrashRenderer).not.toHaveBeenCalled();
+      expect(page.isCrashed()).toBe(false);
+      expect(page.isDestroyed()).toBe(false);
+    }
+    const safetyProbes = (page: any) => vi.spyOn(page, 'executeJavaScriptInIsolatedWorld');
+    const countSafetyProbes = (spy: ReturnType<typeof safetyProbes>) => spy.mock.calls
+      .filter(([, scripts]: any) => scripts?.[0]?.code === webAssistIdleSafetyScript).length;
+
+    it.each(['layout', 'background', 'minimized', 'leaving'] as const)(
+      'keeps a reclaimed page dormant on a late %s request', async reason => {
+        const { page, tabId } = await open();
+        const { renderer, owner } = electronMock;
+        if (reason === 'leaving') page.forcefullyCrashRenderer.mockImplementationOnce(() => {});
+        await vi.advanceTimersByTimeAsync(600_000);
+        if (reason === 'background') setActiveWebAssistConversation(renderer, 'other');
+        if (reason === 'minimized') owner.minimized = true;
+        try {
+          if (reason === 'layout') layoutWebAssist(renderer, { x: 0, y: 0, width: 600, height: 400 });
+          else activateWebAssistTab(renderer, tabId);
+          if (reason === 'leaving') {
+            setActiveWebAssistConversation(renderer, 'other');
+            page.crashed = true;
+            page.emit('render-process-gone', {}, { reason: 'killed', exitCode: 0 });
+          }
+          expect(page.reloads).toBe(0);
+          expect(listModelWebAssistTabs('u1', 'c-idle').tabs).toMatchObject([{ suspended: true }]);
+          // Real work in the background still wakes this page, with audio blocked before reload.
+          await observeModelWebAssist('u1', 'c-idle', tabId);
+          expect(page.reloads).toBe(1);
+          expect(page.setAudioMuted).toHaveBeenCalledWith(true);
+          await navigateWebAssistTo(renderer, { tabId, url: 'https://example.com/new' });
+          expect(page.setAudioMuted).toHaveBeenLastCalledWith(false);
+        } finally { owner.minimized = false; }
+      });
+
+    it.each([true, false])('preserves the original mute setting (%s) across repeated reclaim and direct navigation', async muted => {
+      const { tabId, page } = await open();
+      page.isAudioMuted = () => muted;
+      await vi.advanceTimersByTimeAsync(600_000);
+      activateWebAssistTab(electronMock.renderer, tabId);
+      expect(page.setAudioMuted.mock.calls).toEqual([[true]]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(page.isCrashed()).toBe(true);
+      await navigateWebAssistTo(electronMock.renderer, { tabId, url: 'https://example.com/new' });
+      expect(page.reloads).toBe(1);
+      expect(page.setAudioMuted.mock.calls).toEqual([[true], [muted]]);
+    });
+
     it('ignores a restored navigation rejection after the user replaces it', async () => {
       const { tabId, page: oldPage } = await open();
       await vi.advanceTimersByTimeAsync(600_000);
+      expectRendererReleased(oldPage);
+      // If native contents are lost while inactive, the tab is recreated from its history.
+      oldPage.close();
       let reject!: (error: unknown) => void;
       vi.spyOn(Object.getPrototypeOf(oldPage), 'loadURL').mockImplementationOnce(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
       activateWebAssistTab(electronMock.renderer, tabId);
+      expect(electronMock.page).not.toBe(oldPage);
       await navigateWebAssistTo(electronMock.renderer, { tabId, url: 'https://example.com/recovered' });
       electronMock.page.emit('did-finish-load');
       reject(Object.assign(new Error('Fixture restore cancelled'), { code: 'ERR_ABORTED', errno: -3 }));
@@ -2267,20 +2371,23 @@ describe('Web Assist controlled connector lifecycle', () => {
       expect(webAssistState(electronMock.renderer).state.error_code).toBeUndefined();
     });
 
-    it.each(['back', 'forward', 'reload'] as const)('restores %s directly without a second navigation', async action => {
+    it.each(['back', 'forward', 'reload'] as const)('restores %s in place with a single navigation', async action => {
       const { tabId, page } = await open();
       const entries = ['previous', 'current', 'next'].map(name => ({ url: `https://example.com/${name}`, title: name }));
+      await page.loadURL(entries[1].url);
       page.navigationHistory.getAllEntries = () => entries;
       page.navigationHistory.getActiveIndex = () => 1;
       await vi.advanceTimersByTimeAsync(600_000);
+      expectRendererReleased(page);
       expect(webAssistState(electronMock.renderer).state).toMatchObject({ can_go_back: true, can_go_forward: true });
       expect(await navigateModelWebAssist('u1', 'c-idle', { tabId, action })).toMatchObject({ ok: true });
-      expect(electronMock.page.getURL()).toBe(entries[action === 'back' ? 0 : action === 'forward' ? 2 : 1].url);
-      expect(electronMock.page.navigationHistory.goBack).not.toHaveBeenCalled();
-      expect(electronMock.page.navigationHistory.goForward).not.toHaveBeenCalled();
-      page.emit('did-start-loading');
-      page.emit('render-process-gone');
-      expect(webAssistState(electronMock.renderer).state).toMatchObject({ loading: false });
+      expect(electronMock.page).toBe(page);
+      expect(page.getURL()).toBe(entries[action === 'back' ? 0 : action === 'forward' ? 2 : 1].url);
+      expect(page.navigationHistory.goToIndex).toHaveBeenCalledTimes(action === 'reload' ? 0 : 1);
+      expect(page.reloads).toBe(action === 'reload' ? 1 : 0);
+      expect(page.navigationHistory.goBack).not.toHaveBeenCalled();
+      expect(page.navigationHistory.goForward).not.toHaveBeenCalled();
+      expect(page.restoredEntries).toEqual([]);
       expect(webAssistState(electronMock.renderer).state.error_code).toBeUndefined();
     });
 
@@ -2290,32 +2397,36 @@ describe('Web Assist controlled connector lifecycle', () => {
       const checking = reclaimIdleWebAssistPages(Date.now() + 600_000);
       await vi.advanceTimersByTimeAsync(1000);
       await checking;
-      expect(page.isDestroyed()).toBe(false);
+      expectRendererKept(page);
       probe.mockRestore();
       let finish!: (value: unknown) => void;
       vi.spyOn(page, 'executeJavaScriptInIsolatedWorld').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
       const observing = observeModelWebAssist('u1', 'c-idle', tabId);
       await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
-      await reclaimIdleWebAssistPages(Date.now() + 600_000);
-      expect(page.isDestroyed()).toBe(false);
+      // Past the unsafe page's recheck time, only the in-flight observation protects it.
+      await reclaimIdleWebAssistPages(Date.now() + 1_200_000);
+      expectRendererKept(page);
       finish({ ok: true, text: '', elements: [] });
       await observing;
     });
 
-    it('restores an access arriving during asynchronous native close without duplicating the tab', async () => {
+    it('restores an access arriving while the renderer is exiting without duplicating the tab', async () => {
       const { tabId, page } = await open();
-      const close = vi.spyOn(page, 'close').mockImplementationOnce(() => {});
+      page.forcefullyCrashRenderer.mockImplementationOnce(() => {});
       await reclaimIdleWebAssistPages(Date.now() + 600_000);
       expect(await observeModelWebAssist('u1', 'c-idle', tabId)).toMatchObject({ ok: false, code: 'page_loading' });
-      close.mockRestore();
-      page.close();
-      expect(electronMock.page).not.toBe(page);
+      expect(page.reloads).toBe(0);
+      page.crashed = true;
+      page.emit('render-process-gone', {}, { reason: 'killed', exitCode: 0 });
+      expect(electronMock.page).toBe(page);
+      expect(page.reloads).toBe(1);
       expect(listModelWebAssistTabs('u1', 'c-idle').tabs).toHaveLength(1);
       expect(await observeModelWebAssist('u1', 'c-idle', tabId)).toMatchObject({ ok: true });
+      expect(page.reloads).toBe(1);
     });
 
-    it.each(['clean', 'password', 'otp', 'text', 'checkbox', 'select', 'file', 'editor', 'media', 'frame', 'session_storage'])(
-      'runs the actual reload safety script against %s document hazards without returning content', hazard => {
+    it.each(['clean', 'password', 'otp', 'text', 'checkbox', 'select', 'file', 'editor', 'media', 'session_storage', 'opaque_child_frame'])(
+      'runs the actual per-document reload safety script against %s without returning content', hazard => {
         const element = { tagName: 'INPUT', type: 'text', value: '', defaultValue: '', checked: false, defaultChecked: false, files: [], options: [], autocomplete: '' } as any;
         if (hazard === 'password') element.type = 'password';
         if (hazard === 'otp') element.autocomplete = 'one-time-code';
@@ -2328,36 +2439,45 @@ describe('Web Assist controlled connector lifecycle', () => {
           querySelector: () => hazard === 'editor' ? {} : null,
           querySelectorAll: (selector: string) => selector === 'input,textarea,select' ? [element]
             : selector === 'audio,video' && hazard === 'media' ? [{ paused: false, ended: false }]
-            : selector === 'iframe,frame' && hazard === 'frame' ? [{ contentDocument: null }] : [],
+            : selector === 'iframe,frame' && hazard === 'opaque_child_frame' ? [{ contentDocument: null }] : [],
         };
-        expect(vm.runInNewContext(webAssistIdleSafetyScript, { document })).toBe(hazard === 'clean');
+        // sessionStorage survives renderer reclamation; the host checks each
+        // child frame in its own document, so neither keeps this document.
+        const reloadable = ['clean', 'session_storage', 'opaque_child_frame'].includes(hazard);
+        expect(vm.runInNewContext(webAssistIdleSafetyScript, { document })).toBe(reloadable);
       },
     );
 
-    it('unloads at ten minutes, retains tab identity, and recreates once on actual observation', async () => {
+    it('releases the renderer at ten minutes, keeps the page, and reloads once on actual observation', async () => {
       const { tabId, page } = await open();
       const observed = await observeModelWebAssist('u1', 'c-idle', tabId);
-      await vi.advanceTimersByTimeAsync(599_999);
-      expect(page.isDestroyed()).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(page.isDestroyed()).toBe(true);
-      expect(electronMock.owner.contentView.removeChildView).toHaveBeenCalledOnce();
       const count = electronMock.owner.contentView.addChildView.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(599_999);
+      expectRendererKept(page);
+      await vi.advanceTimersByTimeAsync(1);
+      expectRendererReleased(page);
+      expect(electronMock.owner.contentView.removeChildView).not.toHaveBeenCalled();
       for (let i = 0; i < 3; i++) {
         expect(listModelWebAssistTabs('u1', 'c-idle')).toMatchObject({
           tab_limit: TAB_LIMIT, tabs: [{ tab_id: tabId, suspended: true, display_url: 'https://example.com/work?item=1' }],
         });
         webAssistState(electronMock.renderer);
       }
-      expect(webAssistState(electronMock.renderer).state.tabs[0].address_url).toBe('https://example.com/work?item=1');
+      const state = webAssistState(electronMock.renderer).state;
+      expect(state.tabs[0].address_url).toBe('https://example.com/work?item=1');
+      // Ending the renderer on purpose is neither a page failure nor a crash report.
+      expect(state.tabs[0].error_code).toBeUndefined();
+      expect(vi.mocked(logWebAssistFailure).mock.calls.some(call => call[1] === 'renderer_gone')).toBe(false);
       await openWebAssistInDefaultBrowser(electronMock.renderer);
-      expect(electronMock.owner.contentView.addChildView).toHaveBeenCalledTimes(count);
+      expect(page.reloads).toBe(0);
       const fresh = await observeModelWebAssist('u1', 'c-idle', tabId);
       expect(fresh).toMatchObject({ ok: true, tab_id: tabId });
       expect(fresh.page_id).not.toBe(observed.page_id);
-      expect(electronMock.page.getURL()).toBe('https://example.com/work?item=1');
-      expect(electronMock.page.restoredEntries).toEqual([{ url: 'https://example.com/work?item=1', title: 'Provider console' }]);
-      expect(electronMock.owner.contentView.addChildView).toHaveBeenCalledTimes(count + 1);
+      expect(electronMock.page).toBe(page);
+      expect(page.reloads).toBe(1);
+      expect(page.getURL()).toBe('https://example.com/work?item=1');
+      expect(page.restoredEntries).toEqual([]);
+      expect(electronMock.owner.contentView.addChildView).toHaveBeenCalledTimes(count);
       expect(await actOnModelWebAssist('u1', 'c-idle', {
         tabId, pageId: observed.page_id, elementRef: 'e1', action: 'fill', text: 'Draft',
       })).toMatchObject({ ok: false, code: 'stale_page' });
@@ -2367,25 +2487,26 @@ describe('Web Assist controlled connector lifecycle', () => {
       const { tabId, page } = await open();
       const observation = await observeModelWebAssist('u1', 'c-idle', tabId);
       await vi.advanceTimersByTimeAsync(600_000);
-      expect(page.isDestroyed()).toBe(true);
-      const count = electronMock.owner.contentView.addChildView.mock.calls.length;
+      expectRendererReleased(page);
       if (operation === 'activate') expect(activateWebAssistTab(electronMock.renderer, tabId)).toMatchObject({ ok: true });
       if (operation === 'goto') {
         expect(await navigateModelWebAssist('u1', 'c-idle', { tabId, action: 'goto', url: 'https://example.com/new' })).toMatchObject({ ok: true });
-        expect(electronMock.page.getURL()).toBe('https://example.com/new');
-        expect(electronMock.page.restoredEntries).toEqual([]);
+        expect(page.getURL()).toBe('https://example.com/new');
       }
       if (operation === 'act') expect(await actOnModelWebAssist('u1', 'c-idle', {
         tabId, pageId: observation.page_id, elementRef: 'e1', action: 'click',
       })).toMatchObject({ ok: false, code: 'stale_page' });
       if (operation === 'wait') expect(await waitForModelWebAssist('u1', 'c-idle', { tabId })).toMatchObject({ ok: true });
       if (operation === 'close') expect(closeModelWebAssistTab('u1', 'c-idle', tabId)).toMatchObject({ ok: true, closed: true });
-      expect(electronMock.owner.contentView.addChildView).toHaveBeenCalledTimes(count + (operation === 'close' ? 0 : 1));
+      expect(electronMock.page).toBe(page);
+      expect(page.reloads).toBe(operation === 'close' || operation === 'goto' ? 0 : 1);
+      expect(page.navigationHistory.goToIndex).not.toHaveBeenCalled();
     });
 
-    it.each(['visible', 'handoff', 'connector', 'edited', 'media', 'unsafe_document', 'popup', 'post', 'veto'])(
+    it.each(['visible', 'handoff', 'connector', 'edited', 'media', 'unsafe_document', 'popup', 'post', 'shared_renderer'])(
       'retains %s pages without losing work', async protection => {
         const { tabId, page } = await open();
+        let neighbour: any;
         if (protection === 'visible') layoutWebAssist(electronMock.renderer, { x: 0, y: 0, width: 600, height: 400 });
         if (protection === 'handoff') {
           beginBrowserTaskRun('u1', 'c-idle', 'r1');
@@ -2404,14 +2525,62 @@ describe('Web Assist controlled connector lifecycle', () => {
           page.emit('did-create-window', popup);
         }
         if (protection === 'post') electronMock.beforeRequest({ resourceType: 'mainFrame', method: 'POST', webContentsId: page.id }, () => {});
-        if (protection === 'veto') page.vetoUnload = true;
+        // Chromium may host another page in this renderer; ending it would crash that page too.
+        if (protection === 'shared_renderer') { neighbour = electronMock.createPage!(); neighbour.pid = page.pid; }
         const protectedPage = electronMock.page;
-        await vi.advanceTimersByTimeAsync(1_200_000);
-        expect(protectedPage.isDestroyed()).toBe(false);
-        expect(listModelWebAssistTabs('u1', 'c-idle').tabs).not.toEqual([]);
-        expect(webAssistState(electronMock.renderer).state.tabs.every(tab => !tab.suspended)).toBe(true);
+        try {
+          await vi.advanceTimersByTimeAsync(1_200_000);
+          expectRendererKept(protectedPage);
+          expect(listModelWebAssistTabs('u1', 'c-idle').tabs).not.toEqual([]);
+          expect(webAssistState(electronMock.renderer).state.tabs.every(tab => !tab.suspended)).toBe(true);
+        } finally {
+          neighbour?.close();
+        }
       },
     );
+
+    it('isolates a failing native page, retries it and reports only bounded retention reasons', async () => {
+      const { page: faulty } = await open();
+      const { page: draft } = await open();
+      const { page: clean } = await open();
+      draft.idleSafe = false;
+      const history = vi.spyOn(draft.navigationHistory, 'getAllEntries');
+      const audible = vi.spyOn(faulty, 'isCurrentlyAudible').mockImplementation(() => {
+        throw new Error('private page detail');
+      });
+      idleInfo.mockClear();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expectRendererReleased(clean);
+      expectRendererKept(faulty);
+      expectRendererKept(draft);
+      expect(history).not.toHaveBeenCalled();
+      const reports = () => idleInfo.mock.calls.filter(([event]) => event === 'idle pages retained');
+      expect(reports()).toEqual([['idle pages retained', { unavailable: 1, document: 1 }]]);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(reports()).toHaveLength(1);
+      audible.mockRestore();
+      draft.idleSafe = true;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expectRendererReleased(faulty);
+      expectRendererReleased(draft);
+    });
+
+    it('probes a page that stays unsafe at most once per recheck interval, and not after release', async () => {
+      const { page } = await open();
+      page.idleSafe = false;
+      const probes = safetyProbes(page);
+      // A fixed 30 s sweep would probe this page about forty times in this window.
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(countSafetyProbes(probes)).toBeGreaterThanOrEqual(1);
+      expect(countSafetyProbes(probes)).toBeLessThanOrEqual(5);
+      expectRendererKept(page);
+      page.idleSafe = true;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expectRendererReleased(page);
+      const afterRelease = countSafetyProbes(probes);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(countSafetyProbes(probes)).toBe(afterRelease);
+    });
 
     it('starts inactivity when hidden rather than expiring a page still in use', async () => {
       const { page } = await open();
@@ -2419,35 +2588,37 @@ describe('Web Assist controlled connector lifecycle', () => {
       await vi.advanceTimersByTimeAsync(1_200_000);
       layoutWebAssist(electronMock.renderer, { visible: false });
       await vi.advanceTimersByTimeAsync(599_999);
-      expect(page.isDestroyed()).toBe(false);
+      expectRendererKept(page);
       await vi.advanceTimersByTimeAsync(1);
-      expect(page.isDestroyed()).toBe(true);
+      expectRendererReleased(page);
     });
 
     it.each([['hide', 'show'], ['minimize', 'restore']])(
-      'reclaims an idle page after native %s and recreates it on %s', async (background, foreground) => {
+      'releases an idle page after native %s and reloads it in place on %s', async (background, foreground) => {
         const { tabId, page } = await open();
         const owner = electronMock.owner;
         installWindowPresentationEvents(owner);
         const bounds = { x: 0, y: 0, width: 600, height: 400 };
         layoutWebAssist(electronMock.renderer, bounds);
         await vi.advanceTimersByTimeAsync(1_200_000);
-        expect(page.isDestroyed()).toBe(false);
+        expectRendererKept(page);
 
         owner.emit(background);
         await vi.advanceTimersByTimeAsync(599_999);
-        expect(page.isDestroyed()).toBe(false);
+        expectRendererKept(page);
         await vi.advanceTimersByTimeAsync(1);
-        expect(page.isDestroyed()).toBe(true);
+        expectRendererReleased(page);
         expect(webAssistState(electronMock.renderer).state.tabs).toMatchObject([{ tab_id: tabId, suspended: true }]);
         layoutWebAssist(electronMock.renderer, bounds);
-        expect(electronMock.page).toBe(page);
+        expect(page.reloads).toBe(0);
 
         owner.emit(foreground);
         activateWebAssistTab(electronMock.renderer, tabId);
-        expect(electronMock.page).not.toBe(page);
+        expect(electronMock.page).toBe(page);
+        expect(page.reloads).toBe(1);
+        expect(page.isCrashed()).toBe(false);
         expect(webAssistState(electronMock.renderer).state.tabs[0].suspended).toBeUndefined();
-        expect(electronMock.page.getURL()).toBe('https://example.com/work?item=1');
+        expect(page.getURL()).toBe('https://example.com/work?item=1');
       },
     );
 
@@ -2461,11 +2632,11 @@ describe('Web Assist controlled connector lifecycle', () => {
       const probe = vi.spyOn(page, 'executeJavaScriptInIsolatedWorld')
         .mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
       const checking = reclaimIdleWebAssistPages(Date.now() + 600_000);
-      expect(probe).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
       owner.emit('show');
       finish(true);
       await checking;
-      expect(page.isDestroyed()).toBe(false);
+      expectRendererKept(page);
     });
 
     it('keeps an unanswered site permission while the native window is hidden', async () => {
@@ -2485,7 +2656,7 @@ describe('Web Assist controlled connector lifecycle', () => {
 
       owner.emit('hide');
       await vi.advanceTimersByTimeAsync(600_000);
-      expect(page.isDestroyed()).toBe(false);
+      expectRendererKept(page);
       expect(reply).not.toHaveBeenCalled();
 
       owner.emit('show');
@@ -2493,7 +2664,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       expect(await response).toBe(false);
       owner.emit('hide');
       await vi.advanceTimersByTimeAsync(600_000);
-      expect(page.isDestroyed()).toBe(true);
+      expectRendererReleased(page);
     });
 
     it('rechecks activity after a delayed safety probe and never overlaps probes', async () => {
@@ -2502,34 +2673,41 @@ describe('Web Assist controlled connector lifecycle', () => {
       const probe = vi.spyOn(page, 'executeJavaScriptInIsolatedWorld').mockImplementation(() => new Promise<boolean>(done => { resolve = done; }));
       const checking = reclaimIdleWebAssistPages(Date.now() + 600_000);
       await reclaimIdleWebAssistPages(Date.now() + 600_000);
-      expect(probe).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
       activateWebAssistTab(electronMock.renderer, tabId);
       layoutWebAssist(electronMock.renderer, { x: 0, y: 0, width: 600, height: 400 });
       resolve(true);
       await checking;
-      expect(page.isDestroyed()).toBe(false);
+      expect(probe).toHaveBeenCalledOnce();
+      expectRendererKept(page);
     });
 
-    it('retains inaccessible pages and retries creation failures without removing the inactive tab', async () => {
+    it('retains inaccessible pages and retries recreation failures without removing the inactive tab', async () => {
       const { tabId, page } = await open();
       const probe = vi.spyOn(page, 'executeJavaScriptInIsolatedWorld').mockRejectedValueOnce(new Error('Fixture inaccessible document'));
       await reclaimIdleWebAssistPages(Date.now() + 600_000);
-      expect(page.isDestroyed()).toBe(false);
+      expectRendererKept(page);
       probe.mockRestore();
-      await vi.advanceTimersByTimeAsync(600_000);
+      // The inaccessible page is checked again after its recheck interval.
+      await vi.advanceTimersByTimeAsync(900_000);
+      expectRendererReleased(page);
+      // Native contents lost while inactive are recreated from history on use.
+      page.close();
       electronMock.owner.contentView.addChildView.mockImplementationOnce(() => { throw new Error('Fixture native allocation failure'); });
       expect(activateWebAssistTab(electronMock.renderer, tabId)).toMatchObject({ ok: true, state: { tabs: [{ suspended: true, error_code: 'page_load_failed' }] } });
       expect(activateWebAssistTab(electronMock.renderer, tabId)).toMatchObject({ ok: true, state: { tabs: [{ tab_id: tabId }] } });
+      expect(electronMock.page).not.toBe(page);
       expect(electronMock.page.isDestroyed()).toBe(false);
     });
 
     it('keeps twenty inactive tabs across two independent task quotas and rejects cross-task access', async () => {
+      const pages: any[] = [];
       for (const cid of ['c-a', 'c-b']) {
-        for (let i = 0; i < 10; i++) await open(cid);
+        for (let i = 0; i < 10; i++) pages.push((await open(cid)).page);
       }
       await vi.advanceTimersByTimeAsync(600_000);
+      for (const page of pages) expectRendererReleased(page);
       expect(webAssistState(electronMock.renderer).state.tabs).toHaveLength(20);
-      const before = electronMock.owner.contentView.addChildView.mock.calls.length;
       for (const cid of ['c-a', 'c-b']) {
         setActiveWebAssistConversation(electronMock.renderer, cid);
         const listed = listModelWebAssistTabs('u1', cid);
@@ -2539,7 +2717,7 @@ describe('Web Assist controlled connector lifecycle', () => {
       }
       const aTab = webAssistState(electronMock.renderer).state.tabs.find(tab => tab.conversation_id === 'c-a')!;
       expect(await observeModelWebAssist('u1', 'c-b', aTab.tab_id)).toMatchObject({ ok: false, code: 'unknown_tab' });
-      expect(electronMock.owner.contentView.addChildView).toHaveBeenCalledTimes(before);
+      expect(pages.every(page => page.reloads === 0)).toBe(true);
     });
   });
 
@@ -5314,9 +5492,45 @@ describe('task browser observation failure causes', () => {
 });
 
 describe('task browser keyboard focus', () => {
+  // 2026-12-15, measured in a live window: every main-frame commit in a task
+  // tab took keyboard focus, because Electron's focusOnNavigation defaults to
+  // true. Task tabs are child views of the app window, so an Agent browsing
+  // hidden or background pages kept moving the user's typing out of the
+  // composer into pages they could not see. Only a navigation the user asked
+  // for hands focus to the page in front of them.
   const shown = { x: 0, y: 0, width: 600, height: 700 };
   beforeEach(() => { electronMock.createWindow?.(); });
   afterEach(() => { closeWebAssist(electronMock.renderer); vi.restoreAllMocks(); });
+
+  it('consumes a main-frame same-document hand-off and clears a failed navigation', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-focus-retry';
+    setActiveWebAssistConversation(renderer, cid);
+    const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
+    if (!opened.ok) throw new Error('open failed');
+    const page = electronMock.page;
+    layoutWebAssist(renderer, shown);
+    page.focus.mockClear();
+    vi.spyOn(page, 'loadURL').mockResolvedValue(undefined);
+
+    const url = 'https://example.com/start#section';
+    expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url })).toMatchObject({ ok: true });
+    page.emit('did-navigate-in-page', {}, url, false);
+    expect(page.focus).not.toHaveBeenCalled();
+    page.emit('did-navigate-in-page', {}, url, true);
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+
+    page.focus.mockClear();
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-fail-load', {}, -105, '', url, true);
+    page.emit('did-navigate');
+    expect(page.focus).not.toHaveBeenCalled();
+
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+  });
 
   it('builds task tabs and page-opened tabs that never take focus by navigating', async () => {
     bindWebAssistConversation('u1', 'c-focus-prefs', electronMock.renderer);
@@ -5374,36 +5588,6 @@ describe('task browser keyboard focus', () => {
     layoutWebAssist(renderer, { ...shown, width: 640 });
     expect(frontPage.focus).not.toHaveBeenCalled();
     expect(backPage.focus).not.toHaveBeenCalled();
-  });
-
-  it('consumes a main-frame same-document hand-off and clears a failed navigation', async () => {
-    const { renderer } = electronMock;
-    const cid = 'c-focus-retry';
-    setActiveWebAssistConversation(renderer, cid);
-    const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
-    if (!opened.ok) throw new Error('open failed');
-    const page = electronMock.page;
-    layoutWebAssist(renderer, shown);
-    page.focus.mockClear();
-    vi.spyOn(page, 'loadURL').mockResolvedValue(undefined);
-
-    const url = 'https://example.com/start#section';
-    expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url })).toMatchObject({ ok: true });
-    page.emit('did-navigate-in-page', {}, url, false);
-    expect(page.focus).not.toHaveBeenCalled();
-    page.emit('did-navigate-in-page', {}, url, true);
-    page.emit('did-navigate');
-    expect(page.focus).toHaveBeenCalledTimes(1);
-
-    page.focus.mockClear();
-    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
-    page.emit('did-fail-load', {}, -105, '', url, true);
-    page.emit('did-navigate');
-    expect(page.focus).not.toHaveBeenCalled();
-
-    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
-    page.emit('did-navigate');
-    expect(page.focus).toHaveBeenCalledTimes(1);
   });
 
   it.each(['agent takes the tab', 'browser hidden', 'other tab selected'])(

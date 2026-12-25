@@ -79,8 +79,96 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
+it('uses the Model Studio async header only to create the configured Wan task', async () => {
+  const profile = {
+    id: 'own-wan', provider: 'aliyun', model: 'wan3.0-video', apiKey: 'fixture-key',
+    label: 'Own Wan', createdAt: 1, workspaceId: 'workspace123', region: 'ap-southeast-1',
+  };
+  mocks.profiles = [profile];
+  const base = 'https://workspace123.ap-southeast-1.maas.aliyuncs.com/api/v1';
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      expect(url).toBe(base + '/services/aigc/video-generation/video-synthesis');
+      expect(new Headers(init.headers).get('x-dashscope-async')).toBe('enable');
+      return Response.json({ output: { task_id: 'wan-task' } });
+    }
+    expect(url).toBe(base + '/tasks/wan-task');
+    expect(init?.method).toBe('GET');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer fixture-key');
+    expect(headers.has('x-dashscope-async')).toBe(false);
+    return Response.json({ output: { task_status: 'SUCCEEDED', video_url: 'https://media.example/wan.mp4' } });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const outputAbsPath = path.join(tmpDir, 'wan.mp4');
+  const result = await generateVideo({ profileId: profile.id, prompt: 'A quiet landscape', outputAbsPath, pollIntervalMs: 1 });
+  expect(result).toMatchObject({ ok: true });
+  expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+  expect(fs.readFileSync(outputAbsPath)).toEqual(mp4Fixture());
+});
+
+describe('configured HappyWan', () => {
+  const profile = {
+    id: 'own-happywan', provider: 'aliyun', model: 'happywan-prime', apiKey: 'fixture-key',
+    label: 'Own HappyWan', createdAt: 1, workspaceId: 'workspace123', region: 'ap-southeast-1',
+  };
+
+  it.each([['happywan', '720p'], ['happywan-prime', '4k']])(
+    'sends %s edits to the configured workspace and reads the produced duration', async (model, resolution) => {
+    mocks.profiles = [{ ...profile, model }];
+    const source = 'https://media.example.test/input.mp4';
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        expect(url).toBe('https://workspace123.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis');
+        expect(new Headers(init.headers).get('x-dashscope-async')).toBe('enable');
+        expect(JSON.parse(String(init.body))).toMatchObject({
+          model,
+          input: { media: [{ type: 'reference_video', url: source }] },
+          parameters: { duration: -1, ratio: 'adaptive', resolution: resolution.toUpperCase(), reference_task_type: 'edit', watermark: false },
+        });
+        return Response.json({ output: { task_id: 'happywan-task' } });
+      }
+      expect(url).toBe('https://workspace123.ap-southeast-1.maas.aliyuncs.com/api/v1/tasks/happywan-task');
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture-key');
+      expect(new Headers(init?.headers).has('x-dashscope-async')).toBe(false);
+      return Response.json({
+        output: { task_status: 'SUCCEEDED', video_url: 'https://media.example.test/output.mp4' },
+        usage: { duration: 9.8, input_video_duration: 5, output_video_duration: 4.8 },
+      });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const outputAbsPath = path.join(tmpDir, 'happywan.mp4');
+    const result = await generateVideo({
+      profileId: profile.id, prompt: 'Change the sky', operation: 'edit',
+      referenceVideoUrls: [source], resolution, watermark: false, outputAbsPath, pollIntervalMs: 1,
+    });
+    expect(result).toMatchObject({ ok: true, duration: 4.8 });
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+    expect(fs.readFileSync(outputAbsPath)).toEqual(mp4Fixture());
+  });
+
+  it.each([
+    [{ duration: 46 }, '2-45 seconds'],
+    [{ firstFrameUrl: 'https://media.example.test/frame.png', resolution: '4k' }, 'framed video up to 1080p'],
+    [{ seed: 17 }, 'does not expose a seed parameter'],
+  ] as const)('refuses unsupported native settings %j before contacting the provider', async (input, reason) => {
+    mocks.profiles = [profile];
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const result = await generateVideo({
+      profileId: profile.id, prompt: 'A stream', outputAbsPath: path.join(tmpDir, 'refusal.mp4'), ...input,
+    });
+    expect(result).toMatchObject({ ok: false, dispatched: false, errorCode: 'BAD_INPUT', message: expect.stringContaining(reason) });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 describe('native Doubao model serialization', () => {
-  it('sends the official Flash ID and native edit mode from the saved model ID', async () => {
+  it.each([
+    ['doubao-seedance-2-5-flash', 'doubao-seedance-2-5-flash-261115', '720p'],
+    ['doubao-seedance-2-6-261215', 'doubao-seedance-2-6-261215', '4k'],
+  ])('serializes the selected %s model with native edit parameters', async (model, wireModel, resolution) => {
     const posts: any[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'POST') { posts.push(JSON.parse(String(init.body))); return Response.json({ id: 'flash-task' }); }
@@ -88,15 +176,45 @@ describe('native Doubao model serialization', () => {
       return new Response(new Uint8Array(mp4Fixture()));
     }));
     const { callDoubaoVideo } = await import('../../../src/main/features/video_gen');
-    const result = await callDoubaoVideo({ model: 'doubao-seedance-2-5-flash', apiKey: 'fixture', prompt: 'Edit the sky',
-      operation: 'edit', duration: -1, ratio: 'adaptive', resolution: '720p', generateAudio: true, watermark: false,
+    const result = await callDoubaoVideo({ model, apiKey: 'fixture', prompt: 'Edit the sky',
+      operation: 'edit', duration: -1, ratio: 'adaptive', resolution, generateAudio: true, watermark: false,
       referenceImageUrls: [], referenceVideoUrls: ['https://media.example/source.mp4'], pollIntervalMs: 1, timeoutMs: 5000 });
     expect(result.taskId).toBe('flash-task');
     expect(result.buffer).toEqual(mp4Fixture());
     expect(posts).toHaveLength(1);
-    expect(posts[0]).toMatchObject({ model: 'doubao-seedance-2-5-flash-261115', omni_reference_task_type: 'edit', duration: -1,
+    expect(posts[0]).toMatchObject({ model: wireModel, resolution, omni_reference_task_type: 'edit', duration: -1, ratio: 'adaptive',
       content: expect.arrayContaining([expect.objectContaining({ type: 'video_url', role: 'reference_video' })]) });
   });
+});
+
+it('dispatches the configured Seedance 2.6 profile with all references and local edit defaults', async () => {
+  const model = 'doubao-seedance-2-6-261215';
+  mocks.profiles = [{ id: 'own-video', provider: 'doubao', model, apiKey: 'fixture', label: 'Mine', createdAt: 1 }];
+  const images = Array.from({ length: 30 }, (_, index) => 'https://images.example/' + index + '.png');
+  const videos = Array.from({ length: 10 }, (_, index) => 'https://video.example/' + index + '.mp4');
+  const posts: any[] = [];
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)));
+      return Response.json({ id: 'configured-task' });
+    }
+    if (url.includes('/contents/generations/tasks/')) {
+      return Response.json({ status: 'succeeded', content: { video_url: 'https://media.example/result.mp4' } });
+    }
+    throw new Error('Unexpected fixture request');
+  });
+  vi.stubGlobal('fetch', fetch);
+  const outputAbsPath = path.join(tmpDir, 'selected.mp4');
+  const result = await generateVideo({
+    profileId: 'own-video', prompt: 'Edit the video', outputAbsPath, resolution: '4k',
+    operation: 'edit', referenceImageUrls: images, referenceVideoUrls: videos, pollIntervalMs: 1,
+  });
+  expect(result).toMatchObject({ ok: true });
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ model, resolution: '4k', duration: -1, ratio: 'adaptive', omni_reference_task_type: 'edit' });
+  expect(posts[0].content.filter((part: any) => part.role === 'reference_image').map((part: any) => part.image_url.url)).toEqual(images);
+  expect(posts[0].content.filter((part: any) => part.role === 'reference_video').map((part: any) => part.video_url.url)).toEqual(videos);
+  expect(fs.readFileSync(outputAbsPath)).toEqual(mp4Fixture());
 });
 
 describe('native Wan video request lifecycle', () => {

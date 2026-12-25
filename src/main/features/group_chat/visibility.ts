@@ -1,3 +1,4 @@
+import { historicalTodoCards, type ChatTodoCard } from '../chat_todo_cards';
 import { fitHistoryTextSuffix } from '../../util/history-text-window';
 import { projectHistoryMediaText } from '../../util/history-media';
 import { estimateBudgetTokenQuarters } from '../../util/token-estimate';
@@ -11,7 +12,7 @@ import { COMMANDER_ID, USER_ID } from './state';
  * the serialized dialogue shape changes so persisted session tails and shared
  * summaries rebuild from the canonical JSONL instead of retaining an older
  * prompt-visible format. */
-export const GROUP_HISTORY_SOURCE_VERSION = 8;
+export const GROUP_HISTORY_SOURCE_VERSION = 10;
 
 const HANDBACK_ENVELOPE_START = '<agent-handback>\n';
 const HANDBACK_ENVELOPE_END = '\n</agent-handback>';
@@ -96,6 +97,9 @@ export type GroupMessageFailureKind =
  * or output ever enter this shape.
  */
 export interface TurnExecutionFacts {
+  /** Display facts include only the selected model, never an account label. */
+  selected_model?: string;
+  selected_thinking_level?: import('@earendil-works/pi-ai').ModelThinkingLevel;
   /** Every tool invocation the turn started. */
   tool_calls: number;
   /** Calls that read state back: file/dir reads, searches, previews, fetches. */
@@ -109,10 +113,16 @@ export interface TurnExecutionFacts {
 }
 
 export interface GroupMessage {
+  todo_cards?: ChatTodoCard[];
   /** Immutable host-owned document batch; absent on ordinary messages. */
   region_batch_id?: string;
   /** Trusted result association, never inferred from answer text or order. */
-  region_item?: { batchId: string; regionId: string; attemptId: string; status?: 'completed' | 'failed' };
+  region_item?: {
+    batchId: string; regionId: string; attemptId: string;
+    status?: 'completed' | 'failed';
+    /** v1 readers ignore this field. An absent status cannot imply completion. */
+    terminal?: 'waiting_input' | 'stopped' | 'cancelled';
+  };
   /** The persisted result of an actor turn. Older conversations use segment metadata. */
   turn_end?: true;
   /** Stable per-message id (not jsonl line index). Used by dedupe. */
@@ -186,6 +196,8 @@ export interface GroupMessage {
   failure_kind?: GroupMessageFailureKind;
   /** Stable low-cardinality reason paired with `failure_kind`. */
   failure_code?: string;
+  /** App-owned result projection from the host before formatting the chat bubble. */
+  app_failure?: { replyText: string; message: string };
   /** A host preflight stopped this request before it could execute work. */
   execution_not_started?: true;
   /** Internal model-facing text. UI renders `display_text` or `text`; workers use this when
@@ -332,6 +344,7 @@ type CommanderHistoryRecord = {
   failure_code?: string;
   attachments?: string[];
   references?: ChatMessageReference[];
+  quotedTodos?: string;
   produced?: string[];
 };
 
@@ -365,6 +378,7 @@ function commanderHistoryRecord(
     ...(message.failure_kind ? { failure_kind: message.failure_kind } : {}),
     ...(message.failure_code ? { failure_code: message.failure_code } : {}),
     ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
+    ...(message.todo_cards?.length ? { quotedTodos: historicalTodoCards(message) } : {}),
     ...(message.references?.length ? { references: message.references.map((ref) => ({ ...ref })) } : {}),
     ...(message.produced?.length ? { produced: [...message.produced] } : {}),
   };
@@ -539,6 +553,7 @@ function commanderHistoryRecordText(
         formatReferences ? formatReferences(record.references) : record.references,
       )}`
       : '',
+    record.quotedTodos,
     record.produced?.length
       ? `Produced files: ${JSON.stringify(record.produced)}`
       : '',

@@ -5,7 +5,7 @@ description: "Create or revise explicitly requested custom Agents, including con
 
 # agent-creator
 
-Create or edit a custom Agent by emitting one inline `<agent>...</agent>` container in the final reply. The host parses and applies the container; do not call a mutation tool or write `agent.json` directly.
+Create or edit a custom Agent by emitting one inline `<agent>...</agent>` container in the final reply. The host parses and applies the container; do not call a mutation tool.
 
 ## Read only the reference needed for this request
 

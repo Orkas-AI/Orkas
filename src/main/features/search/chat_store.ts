@@ -30,7 +30,7 @@
  * Concurrency: better-sqlite3 is synchronous and every mutation here is a
  * single `db.transaction(...)`. The indexer admits one serialized worker per
  * account for live writes and reconciliation. WAL readers remain usable during
- * writes; data_version invalidates their cached scoring aggregates.
+ * writes; data_version and doc_revision invalidate cached scoring aggregates.
  */
 
 import * as fs from 'node:fs';
@@ -39,6 +39,7 @@ import { isMainThread } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 
 import { userSearchDir } from '../../paths';
+import { maintainBatch } from './chat-maintenance';
 import { tokenize } from './tokenize';
 
 function warn(message: string, error: unknown): void {
@@ -58,7 +59,8 @@ function note(message: string, fields: Record<string, unknown>): void {
   createLogger('search:chat_store').info(message, fields);
 }
 
-export const CHAT_STORE_SCHEMA_VERSION = 2;
+// Rebuild postings and snippets that previously omitted forwarded to-dos.
+export const CHAT_STORE_SCHEMA_VERSION = 3;
 
 export interface ChatDocInput {
   cid: string;
@@ -110,6 +112,7 @@ interface Handle {
    *  a full table scan, so they are cached and dropped by any document write. */
   stats: { count: number; avgLen: number } | null;
   dataVersion: number;
+  docRevision?: string;
 }
 
 const _stores = new Map<string, Handle>();
@@ -158,6 +161,8 @@ function createSchema(db: Database.Database): void {
       value TEXT NOT NULL
     );
 
+    INSERT INTO chat_meta VALUES ('term_cursor', 'done'), ('projection_cursor', 'done');
+
     -- Terms are interned. Storing the term text on every posting row makes
     -- the table larger than the JSON index it replaces, because JSON wrote
     -- each term once and listed its documents underneath; measured on a real
@@ -189,11 +194,15 @@ function discardStore(dbPath: string): void {
 }
 
 function openDatabase(dbPath: string): Database.Database {
+  const fresh = !fs.existsSync(dbPath);
   const db = new Database(dbPath);
   // WAL keeps a reader (a search) from blocking behind an append; DELETE mode
   // would serialize them. `synchronous = NORMAL` is the same durability trade
   // vec_store makes for a derived index that reconciles from source.
   try {
+    // Must precede WAL initialization. Never rewrite an existing database
+    // just to opt it into incremental space reclamation.
+    if (fresh) db.pragma('auto_vacuum = INCREMENTAL');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     return db;
@@ -239,6 +248,7 @@ function handleFor(uid: string): Handle {
   // Additive derived cache: preserve every existing v2 posting during upgrade.
   // Old applications can ignore these tables; source stamps prevent stale reuse.
   try { db.exec(`
+    CREATE TABLE IF NOT EXISTS chat_retired_terms (id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS chat_projection_files (cid TEXT PRIMARY KEY, stamp TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS chat_projections (
       cid TEXT NOT NULL, msg_index INTEGER NOT NULL, payload BLOB NOT NULL,
@@ -278,6 +288,19 @@ export function readChatProjection(uid: string, cid: string, index: number, stam
 
 // ── Writes ───────────────────────────────────────────────────────────────
 
+// Keep only ids, in the same transaction as the removal. Shared or re-used
+// terms are checked against the live postings when the idle batch runs.
+function removePostings(db: Database.Database, target: number | string): void {
+  const where = typeof target === 'number' ? 'doc = ?' : 'doc IN (SELECT id FROM chat_docs WHERE cid = ?)';
+  db.prepare('INSERT OR IGNORE INTO chat_retired_terms SELECT term_id FROM chat_postings WHERE ' + where).run(target);
+  db.prepare('DELETE FROM chat_postings WHERE ' + where).run(target);
+}
+
+function documentsChanged(db: Database.Database): void {
+  db.prepare(`INSERT INTO chat_meta VALUES ('doc_revision', '1')
+    ON CONFLICT(key) DO UPDATE SET value = value + 1`).run();
+}
+
 /**
  * Index one message, replacing whatever that document held before. A message
  * whose text tokenizes to nothing is still recorded so the file watermark can
@@ -304,7 +327,8 @@ export function upsertDoc(uid: string, doc: ChatDocInput): void {
     const id = (db.prepare('SELECT id FROM chat_docs WHERE doc_id = ?').get(docId) as { id: number }).id;
     // Re-indexing the same position must not leave the previous text's terms
     // behind; an edited or replayed message would otherwise match forever.
-    db.prepare('DELETE FROM chat_postings WHERE doc = ?').run(id);
+    removePostings(db, id);
+    documentsChanged(db);
     const insert = db.prepare('INSERT INTO chat_postings (term_id, doc, tf) VALUES (?, ?, ?)');
     const intern = _internStatements(db);
     for (const [term, tf] of terms) insert.run(intern(term), id, tf);
@@ -347,7 +371,8 @@ export function deleteConversation(uid: string, cid: string): void {
   const handle = handleFor(uid);
   const { db } = handle;
   db.transaction(() => {
-    db.prepare('DELETE FROM chat_postings WHERE doc IN (SELECT id FROM chat_docs WHERE cid = ?)').run(cid);
+    removePostings(db, cid);
+    documentsChanged(db);
     db.prepare('DELETE FROM chat_docs WHERE cid = ?').run(cid);
     db.prepare('DELETE FROM chat_files WHERE cid = ?').run(cid);
     db.prepare('DELETE FROM chat_projection_files WHERE cid = ?').run(cid);
@@ -392,6 +417,7 @@ export function writeRebuildBatch(
       for (const [term, tf] of terms) insertPosting.run(intern(term), id, tf);
       writeProjection(db, doc);
     }
+    if (!projectionOnly && !reset && docs.length) documentsChanged(db);
     if (complete) {
       setFileWatermark(uid, cid, mark);
       setProjectionStamp(uid, cid, projectionStamp);
@@ -432,7 +458,8 @@ export function replaceConversation(
   db.transaction(() => {
     setProjectionStamp(uid, cid);
     db.prepare('DELETE FROM chat_projections WHERE cid = ?').run(cid);
-    db.prepare('DELETE FROM chat_postings WHERE doc IN (SELECT id FROM chat_docs WHERE cid = ?)').run(cid);
+    removePostings(db, cid);
+    documentsChanged(db);
     db.prepare('DELETE FROM chat_docs WHERE cid = ?').run(cid);
     const insertDoc = db.prepare(`
       INSERT INTO chat_docs (doc_id, cid, msg_index, role, time, len)
@@ -569,7 +596,11 @@ function statsFor(uid: string): { count: number; avgLen: number } {
   const handle = handleFor(uid);
   const dataVersion = handle.db.pragma('data_version', { simple: true }) as number;
   if (dataVersion !== handle.dataVersion) {
-    handle.stats = null;
+    // An idle maintenance commit changes data_version without changing
+    // BM25 inputs. Avoid scanning all documents on the next keystroke.
+    const revision = handle.db.prepare("SELECT value FROM chat_meta WHERE key = 'doc_revision'").pluck().get() as string | undefined;
+    if (revision !== handle.docRevision) handle.stats = null;
+    handle.docRevision = revision;
     handle.dataVersion = dataVersion;
   }
   if (handle.stats) return handle.stats;
@@ -625,23 +656,64 @@ export function indexedConversationIds(uid: string): Set<string> {
 
 // ── Lifecycle ────────────────────────────────────────────────────────────
 
+/** Avoid waking a writer on clean startup or extending its lifetime after
+ * ordinary appends. Only indexed probes and page counters on the open reader. */
+export function hasChatMaintenance(uid: string): boolean {
+  const handle = _stores.get(uid);
+  if (!handle) return false;
+  const { db } = handle;
+  if (db.prepare('SELECT 1 FROM chat_retired_terms LIMIT 1').get()) return true;
+  if (db.prepare("SELECT COUNT(*) FROM chat_meta WHERE key IN ('term_cursor', 'projection_cursor') AND value = 'done'")
+    .pluck().get() !== 2) return true;
+  return !!reclaimMode(db);
+}
+
+/** A single worker command. Lock contention must yield to foreground writes. */
+export function maintainChatStore(uid: string): boolean {
+  const { db, dbPath } = handleFor(uid);
+  const timeout = db.pragma('busy_timeout', { simple: true });
+  try {
+    db.pragma('busy_timeout = 0');
+    // Long-lived readers can prevent WAL recycling. Pause maintenance
+    // rather than growing a second copy of the dictionary behind them.
+    if (fs.statSync(dbPath + '-wal', { throwIfNoEntry: false })?.size > 32 * 1024 * 1024) {
+      const [state] = db.pragma('wal_checkpoint(PASSIVE)') as Array<{ log: number; checkpointed: number }>;
+      if (state.log > state.checkpointed) throw Error('Chat checkpoint deferred');
+    }
+    return maintainBatch(db) || compact(uid);
+  } finally { db.pragma('busy_timeout = ' + timeout); }
+}
+
+function reclaimMode(db: Database.Database): 'incremental' | 'full' | undefined {
+  const free = db.pragma('freelist_count', { simple: true }) as number;
+  if (!free) return;
+  const pageSize = db.pragma('page_size', { simple: true }) as number;
+  if (free * pageSize < 32 * 1024 * 1024) return;
+  const pages = db.pragma('page_count', { simple: true }) as number;
+  if (free * 4 < pages) return;
+  // A multi-GB VACUUM would monopolize the serialized live writer and
+  // need another copy on disk. Legacy stores can reuse their free pages.
+  if (pages * pageSize <= 64 * 1024 * 1024) return 'full';
+  if (db.pragma('auto_vacuum', { simple: true }) === 2) return 'incremental';
+}
+
 /** Reclaim space after a rebuild only when enough of the database is empty.
  * Small reconciliations need their index immediately, but rewriting the whole
  * database to reclaim a few pages costs more I/O than leaving them reusable. */
-export function compact(uid: string): void {
+export function compact(uid: string): boolean {
   const handle = handleFor(uid);
   try {
-    const freePages = handle.db.pragma('freelist_count', { simple: true }) as number;
-    const pages = handle.db.pragma('page_count', { simple: true }) as number;
-    const pageSize = handle.db.pragma('page_size', { simple: true }) as number;
-    // The migration probe had 74 MB free in a 259 MB database. Both limits
-    // avoid a whole-file rewrite for routine edits and still reclaim that case.
-    if (freePages * pageSize < 32 * 1024 * 1024 || freePages * 4 < pages) return;
-    handle.db.pragma('wal_checkpoint(TRUNCATE)');
+    const mode = reclaimMode(handle.db);
+    if (!mode) return false;
+    if (mode === 'incremental') {
+      handle.db.pragma('incremental_vacuum(128)');
+      return true;
+    }
     handle.db.exec('VACUUM');
   } catch (err) {
     warn('chat store vacuum failed', err);
   }
+  return false;
 }
 
 export function closeChatStore(uid: string): void {

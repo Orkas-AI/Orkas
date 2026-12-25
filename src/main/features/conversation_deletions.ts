@@ -23,6 +23,7 @@ const registry = globalThis as typeof globalThis & { __orkasTaskDeletions?: Map<
 const caches = registry.__orkasTaskDeletions ||= new Map<string, Promise<TaskDeletions>>();
 const cacheKey = (uid: string) => userCloudRoot(uid);
 export const isTaskIndexPath = (rel: string) => /^cloud\/(?:projects\/[^/]+\/)?chats\/_index\.json$/.test(rel);
+export const isTaskTranscriptPath = (rel: string) => /^cloud\/(?:projects\/[A-Za-z0-9_-]+\/)?chats\/[A-Za-z0-9_-]+\.jsonl$/.test(rel);
 export function invalidateTaskDeletions(uid: string): void { caches.delete(cacheKey(uid)); }
 
 /** Exact ownership, including hyphenated ids and session sidecars. Never match
@@ -70,7 +71,7 @@ export function normalizeDeletedFiles(raw: unknown, deletion: TaskDeletion): Rec
   }
   return files;
 }
-async function readDeletions(uid: string, projectIds?: string[]): Promise<TaskDeletions> {
+export async function readTaskDeletionSnapshot(uid: string, projectIds?: string[]): Promise<TaskDeletions> {
   const out: TaskDeletions = new Map();
   let projects: string[] = projectIds || [];
   if (!projectIds) {
@@ -112,7 +113,7 @@ export async function taskDeletions(uid: string): Promise<TaskDeletions> {
   const k = cacheKey(uid);
   for (;;) {
     let pending = caches.get(k);
-    if (!pending) { pending = readDeletions(uid); caches.set(k, pending); }
+    if (!pending) { pending = readTaskDeletionSnapshot(uid); caches.set(k, pending); }
     try {
       const snapshot = await pending;
       if (caches.get(k) === pending) return snapshot;
@@ -132,8 +133,8 @@ export async function conversationFileInventory(uid: string, cid: string, pid: s
   if (!safeId(cid) || (pid !== null && !safeId(pid))) throw new Error('invalid conversation identity');
   // Ordinary project deletion reads its own compact catalog and the legacy
   // global catalog, rather than scanning every project once per child.
-  const all = ownership ? new Map(ownership) : await readDeletions(uid, pid ? [pid] : []);
-  if (ownership && pid) for (const [key, owner] of await readDeletions(uid, [])) all.set(key, owner);
+  const all = ownership ? new Map(ownership) : await readTaskDeletionSnapshot(uid, pid ? [pid] : []);
+  if (ownership && pid) for (const [key, owner] of await readTaskDeletionSnapshot(uid, [])) all.set(key, owner);
   const lookup: TaskDeletions = new Map(all);
   const task = lookup.get(key(pid, cid)) || { cid, projectId: pid, deletedAt: '' };
   let legacy = !!pid && (!lookup.has(key(null, cid)) || lookup.get(key(null, cid))!.projectId === pid);

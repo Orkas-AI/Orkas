@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import mutableFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import AdmZip from 'adm-zip';
 
 import { makeMinimalPdf } from '../../fixtures/make-minimal-pdf';
 import { makeMinimalDocx } from '../../fixtures/make-minimal-docx';
@@ -30,13 +31,13 @@ beforeEach(async () => {
   users.activateUser(UID);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   vi.useRealTimers();
   if (prevWs === undefined) delete process.env.ORKAS_WORKSPACE_ROOT;
   else process.env.ORKAS_WORKSPACE_ROOT = prevWs;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function attDir(): string {
@@ -272,6 +273,7 @@ describe('chat_attachments › diagnostic privacy', () => {
     expect(manifest.skipped).toEqual([]);
     expect(manifest.manifest).toContain(name);
     expect(manifest.manifest).not.toContain('total_chars=');
+    await recordSentAttachments([name]);
     expect(await m.buildConversationAttachmentIndex(UID, CID)).toContain(name);
     expect(fs.readFileSync(path.join(attDir(), name), 'utf8')).toBe('retained bytes');
     expect(m.deleteAttachment(UID, CID, name)).toEqual({ ok: true });
@@ -304,6 +306,19 @@ describe('chat_attachments › uploadAttachment', () => {
     expect(fs.existsSync(path.join(draftAttDir('main_chat'), 'draft.txt'))).toBe(true);
     expect(fs.existsSync(path.join(cloudAttDir('main_chat'), 'draft.txt'))).toBe(false);
     expect(m.listPendingAttachments(UID, 'main_chat').map((i) => i.name)).toEqual(['draft.txt']);
+  });
+
+  it('does not charge displaced pending files against the edited message limit', async () => {
+    const m = await loadMod();
+    const previous = ['draft.txt'];
+    expect(await m.uploadAttachment(UID, CID, previous[0], Buffer.from('draft'))).toMatchObject({ ok: true });
+    for (let i = 0; i < m.MAX_PENDING_ATTACHMENTS_PER_MESSAGE; i++) {
+      expect(await m.uploadAttachment(UID, CID, 'queued-' + i + '.txt', Buffer.from(String(i)), previous))
+        .toMatchObject({ ok: true });
+    }
+    expect(await m.uploadAttachment(UID, CID, 'extra.txt', Buffer.from('extra'), previous))
+      .toMatchObject({ ok: false, error_code: 'too_many_attachments' });
+    expect(fs.readFileSync(path.join(attDir(), previous[0]), 'utf8')).toBe('draft');
   });
 
   it('caps distinct pending attachments per message and still reuses duplicates', async () => {
@@ -382,6 +397,64 @@ describe('chat_attachments › uploadAttachment', () => {
     expect(siblings).toEqual([]);
   });
 
+  it('keeps supported 3D attachments by exact path in this turn and after reopening', async () => {
+    const m = await loadMod();
+    const names = ['blend', 'GLB', 'gltf', 'obj', 'fbx', 'stl', 'ply', 'usd', 'usda', 'usdc', 'usdz'].map(ext => 'vase.' + ext);
+    for (const name of names) {
+      const body = Buffer.from('private-mesh-' + name);
+      expect(await m.uploadAttachment(UID, CID, name, body)).toMatchObject({ ok: true, info: { kind: 'model' } });
+      expect(fs.readFileSync(path.join(attDir(), name))).toEqual(body);
+    }
+    const current = await m.buildAttachmentManifest(UID, CID, names);
+    expect(current.metadata.attachmentTypes).toEqual(['model']);
+    expect(current.images).toEqual([]);
+    await recordSentAttachments(names);
+    for (const listing of [current.manifest, await m.buildConversationAttachmentIndex(UID, CID)]) {
+      expect(listing).not.toContain('private-mesh');
+      expect(listing.match(/kind="model"[^>]*model_readable="false"/g)).toHaveLength(names.length);
+      for (const name of names) expect(listing).toContain(path.join(attDir(), name));
+    }
+  });
+
+  it('admits large model bundles through both routes, keeping ordinary ZIPs at 8 MiB', async () => {
+    const m = await loadMod();
+    const zip = new AdmZip();
+    zip.addFile('mesh/data.bin', crypto.randomBytes(8 * 1024 * 1024));
+    zip.addFile('mesh/scene.gltf', Buffer.from('{"asset":{"version":"2.0"}}'));
+    const bytes = zip.toBuffer();
+    expect(bytes.length).toBeGreaterThan(8 * 1024 * 1024);
+    const source = path.join(tmpDir, 'product.zip');
+    fs.writeFileSync(source, bytes);
+    expect(await m.importAttachmentFromPath(UID, CID, source)).toMatchObject({ ok: true, info: { kind: 'archive' } });
+    expect(await m.uploadAttachment(UID, CID, 'same.zip', bytes)).toMatchObject({ ok: true, reused: true });
+    expect(fs.existsSync(path.join(attDir(), 'mesh'))).toBe(false);
+    // Reject unsafe or malformed directory metadata without extracting entries.
+    const bad = Buffer.from(bytes);
+    const modelName = bad.lastIndexOf('mesh/scene.gltf');
+    expect(modelName).toBeGreaterThan(0);
+    bad.write('../x/scene.gltf', modelName);
+    expect(await m.uploadAttachment(UID, CID, 'escape.zip', bad)).toMatchObject({ ok: false, error_code: 'file_too_large' });
+    bad.write('mesh/scene.gltf', modelName);
+    bad.writeUInt32LE(0xffffffff, modelName - 46 + 24);
+    expect(await m.uploadAttachment(UID, CID, 'expanded.zip', bad)).toMatchObject({ ok: false, error_code: 'file_too_large' });
+    expect(await m.uploadAttachment(UID, CID, 'cut.zip', bytes.subarray(0, -1)))
+      .toMatchObject({ ok: false, error_code: 'file_too_large' });
+    zip.deleteFile('mesh/scene.gltf');
+    expect(await m.uploadAttachment(UID, CID, 'decoy.blend.zip', zip.toBuffer()))
+      .toMatchObject({ ok: false, error_code: 'file_too_large' });
+  });
+
+  it('rejects model files and bundles over the 200 MiB sync ceiling before copying', async () => {
+    const m = await loadMod();
+    for (const name of ['oversize.blend', 'oversize.zip']) {
+      const source = path.join(tmpDir, name);
+      fs.writeFileSync(source, '');
+      fs.truncateSync(source, 200 * 1024 * 1024 + 1);
+      expect(await m.importAttachmentFromPath(UID, CID, source)).toMatchObject({ ok: false, error_code: 'file_too_large' });
+      expect(fs.existsSync(path.join(attDir(), name))).toBe(false);
+    }
+  });
+
   it('stores ZIP archives as opaque path-only attachments', async () => {
     const m = await loadMod();
     const r = await m.uploadAttachment(UID, CID, 'skills.zip', Buffer.from('PK\u0003\u0004fixture'));
@@ -456,6 +529,24 @@ describe('chat_attachments › uploadAttachment', () => {
       }
     }
   });
+
+  it('admits 200 MiB images without decoding them inline and rejects the next byte before copying', async () => {
+    const m = await loadMod();
+    const source = path.join(tmpDir, 'photo.png');
+    fs.writeFileSync(source, '');
+    fs.truncateSync(source, 200 * 1024 ** 2);
+    expect(await m.importAttachmentFromPath(UID, CID, source)).toMatchObject({ ok: true });
+    const result = await m.buildAttachmentManifest(UID, CID, ['photo.png']);
+    expect(result.manifest).toContain('attached="deferred"');
+    expect(result.images).toEqual([]);
+    expect(result.skipped).toEqual([]);
+    fs.truncateSync(source, 200 * 1024 ** 2 + 1);
+    const copy = vi.spyOn(fs.promises, 'copyFile');
+    for (const name of ['photo.png', 'voice.wav', 'slides.pptx', 'sales.xlsx', 'paper.pdf', 'doc.docx']) {
+      expect(await m.importAttachmentFromPath(UID, CID, source, name)).toMatchObject({ error_code: 'file_too_large' });
+    }
+    expect(copy).not.toHaveBeenCalled();
+  }, 90_000); // Real copy and hash at the file size limit.
 
   it('rejects videos over 200MB that arrive as bytes', async () => {
     const m = await loadMod();
@@ -700,7 +791,7 @@ describe('chat_attachments › uploadAttachment', () => {
   });
 
   it.each([
-    ['docx', false], ['zip', false], ['pdf', true], ['xlsx', true], ['txt', true],
+    ['docx', true], ['zip', false], ['pdf', true], ['xlsx', true], ['txt', true],
   ])('diagnoses a 47,332,414-byte %s on both import routes without changing stored bytes', async (ext, admitted) => {
     // Match the observed byte size, not a private production file. Size alone
     // cannot establish rejection: the accepted per-kind limits are different.
@@ -1124,6 +1215,22 @@ describe('chat_attachments › listPendingAttachments', () => {
     expect(restored.listPendingAttachments(UID, CID).map(item => item.name)).toEqual(['kept.txt']);
     expect(restored.deleteAttachment(UID, CID, 'orphan.txt')).toMatchObject({ ok: true });
     expect(await restored.uploadAttachment(UID, CID, 'orphan.txt', Buffer.from('explicit retry'))).toMatchObject({ ok: true });
+  });
+
+  it('releases only queue selections without deleting files or losing a concurrent upload', async () => {
+    const m = await loadMod();
+    for (const name of ['draft.txt', 'queued.txt']) {
+      expect(await m.uploadAttachment(UID, CID, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    await Promise.all([
+      m.uploadAttachment(UID, CID, 'new.txt', Buffer.from('new')),
+      m.releaseAttachmentSelections(UID, CID, ['queued.txt', 'queued.txt', 'missing.txt']),
+    ]);
+    vi.resetModules();
+    const restored = await loadMod();
+    expect((await restored.readComposerAttachmentInventory(UID, CID)).items.map(item => item.name).sort())
+      .toEqual(['draft.txt', 'new.txt']);
+    expect(fs.readFileSync(path.join(attDir(), 'queued.txt'), 'utf8')).toBe('queued.txt');
   });
 
   it('keeps queued and blocked message files out of drafts across edits and sync, without losing independent drafts or cancellation recovery', async () => {
@@ -2402,16 +2509,22 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     }
   });
 
-  it('surfaces a ZIP by path without parsing archive bytes into model context', async () => {
+  it('routes current and earlier ZIPs to listing and selective reads without inlining bytes or assuming import', async () => {
     const m = await loadMod();
     const opaqueBytes = Buffer.from('PK\u0003\u0004private-package-body');
     await m.uploadAttachment(UID, CID, 'skills.zip', opaqueBytes);
     const r = await m.buildAttachmentManifest(UID, CID, ['skills.zip']);
 
-    expect(r.manifest).toMatch(/<file[^>]*name="skills\.zip"[^>]*kind="archive"[^>]*model_readable="false"/);
-    expect(r.manifest).toMatch(/path="[^"]+"/);
-    expect(r.manifest).toContain('task-specific host import tool');
-    expect(r.manifest).not.toContain('private-package-body');
+    await recordSentAttachments(['skills.zip']);
+    const history = await m.buildConversationAttachmentIndex(UID, CID);
+    for (const payload of [r.manifest, history]) {
+      expect(payload).toContain(path.join(attDir(), 'skills.zip'));
+      expect(payload).toMatch(/<file[^>]*name="skills\.zip"[^>]*kind="archive"[^>]*inline="false"/);
+      expect(payload).toMatch(/read_files.*list.*archive_entry/);
+      expect(payload).toMatch(/explicit.*Skill/i);
+      expect(payload).toMatch(/3D/);
+      expect(payload).not.toMatch(/opaque|model_readable="false"|do not call read_files|private-package-body/i);
+    }
     expect(r.images).toEqual([]);
     expect(r.skipped).toEqual([]);
     expect(r.metadata).toEqual({ hasAttachments: true, attachmentTypes: ['archive'] });
@@ -2428,6 +2541,7 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     expect(r.manifest).toContain(`total_chars="${body.length}"`);
     expect(r.manifest).toContain('host-validated paths are authoritative and readable');
     expect(r.manifest).toContain('call read_files with the exact path directly');
+    expect(r.manifest).not.toContain('archive_entry');
     // bytes attribute removed — model only sees chars.
     expect(r.manifest).not.toMatch(/bytes="/);
     // No body / chunks / preview leakage.
@@ -2557,6 +2671,26 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     expect(r.metadata).toEqual({ hasAttachments: true, attachmentTypes: ['image'] });
   });
 
+  it('delivers valid AVIF pixels stored under a PNG attachment name without modifying the source', async () => {
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
+    const bytes = await sharp({ create: { width: 80, height: 40, channels: 3, background: '#2050a0' } })
+      .avif({ lossless: true }).toBuffer();
+    const m = await loadMod();
+    expect(await m.uploadAttachment(UID, CID, 'reference.png', bytes)).toMatchObject({ ok: true });
+    const result = await m.buildAttachmentManifest(UID, CID, ['reference.png']);
+    expect(result.skipped).toEqual([]);
+    expect(result.images).toHaveLength(1);
+    expect(result.manifest).toContain('name="reference.png"');
+    expect(result.manifest).toContain('source_dimensions="80x40" preview_dimensions="80x40"');
+    expect(result.manifest).toContain('image_order="1"');
+    const { Jimp } = await import('jimp' as any);
+    const image: any = await Jimp.read(Buffer.from(result.images[0].data, 'base64'));
+    expect([image.bitmap.width, image.bitmap.height]).toEqual([80, 40]);
+    expect(fs.readFileSync(path.join(attDir(), 'reference.png'))).toEqual(bytes);
+    const { closeImageRuntime } = await import('../../../src/main/util/sharp-runtime');
+    closeImageRuntime();
+  });
+
   it('keeps over-cap images path-addressable as deferred instead of reporting them as skipped', async () => {
     const m = await loadMod();
     for (let i = 0; i < 7; i++) {
@@ -2592,12 +2726,9 @@ describe('chat_attachments › buildAttachmentManifest', () => {
       source.composite(patch, Math.floor(width * (index + 0.5) / 4), height / 4);
     });
     const png: Buffer = await source.getBuffer('image/png');
-    let input = png;
-    if (format === 'webp') {
-      const { encodeImage, closeImageRuntime } = await import('../../../src/main/util/sharp-runtime');
-      onTestFinished(closeImageRuntime);
-      input = (await encodeImage(png, { format: 'webp', encodeOptions: { lossless: transparent } })).data;
-    }
+    const input = format === 'webp'
+      ? await (await import('../../helpers/fixture-sharp')).default(png).webp({ lossless: transparent }).toBuffer()
+      : png;
     const name = `reference.${format}`;
     const m = await loadMod();
     expect(await m.uploadAttachment(UID, CID, name, input)).toMatchObject({ ok: true });
@@ -2704,7 +2835,59 @@ describe('chat_attachments › buildAttachmentManifest', () => {
   });
 });
 
+async function recordSentAttachments(attachments: string[]) {
+  const { appendJsonl } = await import('../../../src/main/storage');
+  const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+  await appendJsonl(conversationMessageReadFile(UID, CID), { from: 'user', text: 'Sent files', attachments });
+}
+
 describe('chat_attachments › buildConversationAttachmentIndex', () => {
+  it('keeps drafts, cancelled uploads and unrelated files out of history before applying its limit', async () => {
+    const m = await loadMod();
+    for (const name of ['a-draft.txt', 'b-cancelled.txt', 'z-sent.txt']) {
+      expect(await m.uploadAttachment(UID, CID, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    await m.releaseAttachmentSelections(UID, CID, ['b-cancelled.txt']);
+    expect(await m.buildConversationAttachmentIndex(UID, CID)).toBe('');
+    await recordSentAttachments(['z-sent.txt']);
+    const { appendJsonl } = await import('../../../src/main/storage');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(UID, CID);
+    await appendJsonl(file, { from: 'user', text: 'chat-media://cid/' + CID + '/a-draft.txt',
+      references: [{ source_cid: 'elsewhere', attachments: [{ name: 'b-cancelled.txt' }] }] });
+    fs.appendFileSync(file, '{}\n'.repeat(260));
+    fs.writeFileSync(path.join(attDir(), 'c-orphan.txt'), 'unclaimed');
+    const index = await m.buildConversationAttachmentIndex(UID, CID, { maxFiles: 1 });
+    expect(index).toContain('z-sent.txt');
+    expect(index).not.toMatch(/draft|cancelled|orphan|omitted/);
+    expect(m.listAttachments(UID, CID)).toHaveLength(4);
+  });
+
+  it('returns an empty index when local history fails, then recovers sent quotes', async () => {
+    const logger = await import('../../../src/main/logger');
+    const original = logger.createLogger;
+    const warn = vi.fn();
+    vi.spyOn(logger, 'createLogger').mockImplementation(scope => scope === 'chat_attachments'
+      ? { ...original(scope), warn } : original(scope));
+    const m = await loadMod();
+    const storage = await import('../../../src/main/storage');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    await m.uploadAttachment(UID, CID, 'draft.txt', Buffer.from('private'));
+    await m.uploadAttachment(UID, CID, 'quoted.txt', Buffer.from('shared'));
+    await storage.appendJsonl(conversationMessageReadFile(UID, CID), {
+      from: 'user', references: [{ source_cid: CID, attachments: [{ name: 'quoted.txt' }] }],
+    });
+    vi.spyOn(storage, 'readJsonlPageWithOffsets').mockRejectedValueOnce(
+      Object.assign(new Error('private details'), { code: 'EIO' }));
+    const index = await m.buildConversationAttachmentIndex(UID, CID);
+    expect(index).toBe('');
+    expect(warn).toHaveBeenCalledWith('attachment index history unavailable', expect.any(Object));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');
+    const recovered = await m.buildConversationAttachmentIndex(UID, CID);
+    expect(recovered).toContain('quoted.txt');
+    expect(recovered).not.toContain('draft.txt');
+  });
+
   it('lists persisted conversation attachments without leaking file bodies', async () => {
     const m = await loadMod();
     const body = '# Orkas 1.0.5\nRelease note: local attachment index stays lightweight.';
@@ -2712,6 +2895,7 @@ describe('chat_attachments › buildConversationAttachmentIndex', () => {
     await m.uploadAttachment(UID, CID, 'intro.mp4', Buffer.from('fake-video'));
     await m.uploadAttachment(UID, CID, 'logo.png', Buffer.from('fake-image'));
 
+    await recordSentAttachments(['orkas-1.0.5-update.md', 'intro.mp4', 'logo.png']);
     const index = await m.buildConversationAttachmentIndex(UID, CID);
 
     expect(index).toContain('<conversation-attachments');
@@ -2725,12 +2909,14 @@ describe('chat_attachments › buildConversationAttachmentIndex', () => {
     expect(index).toContain('kind="image"');
     expect(index).toContain('inline="false"');
     expect(index).not.toContain('local attachment index stays lightweight');
+    expect(index).not.toContain('archive_entry');
   });
 
   it('lists a non-UTF-8 text attachment as ordinary text without leaking its body', async () => {
     const m = await loadMod();
     await m.uploadAttachment(UID, CID, 'orders.csv', Buffer.from([0xD6, 0xD0, 0xCE, 0xC4, 0x2C, 0x31]));
 
+    await recordSentAttachments(['orders.csv']);
     const index = await m.buildConversationAttachmentIndex(UID, CID);
 
     expect(index).toContain('name="orders.csv"');
@@ -2743,12 +2929,69 @@ describe('chat_attachments › buildConversationAttachmentIndex', () => {
     await m.uploadAttachment(UID, CID, 'old.md', Buffer.from('old', 'utf8'));
     await m.uploadAttachment(UID, CID, 'current.md', Buffer.from('current', 'utf8'));
 
+    await recordSentAttachments(['old.md', 'current.md']);
     const index = await m.buildConversationAttachmentIndex(UID, CID, {
       excludeNames: ['current.md'],
     });
 
     expect(index).toContain('name="old.md"');
     expect(index).not.toContain('name="current.md"');
+  });
+
+  const listedNames = (index: string) => [...index.matchAll(/<file name="([^"]+)"/g)].map(match => match[1]);
+
+  it('reads an unchanged history once and only the appended records on a later turn', async () => {
+    const m = await loadMod();
+    const storage = await import('../../../src/main/storage');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(UID, CID);
+    for (const name of ['draft.txt', 'old.txt', 'new.txt', 'quoted.txt']) {
+      expect(await m.uploadAttachment(UID, CID, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    // The unsent draft is never found, so every page of this history is needed.
+    await recordSentAttachments(['old.txt']);
+    fs.appendFileSync(file, '{}\n'.repeat(600));
+    const read = vi.spyOn(storage, 'readJsonlPageWithOffsets');
+
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID))).toEqual(['old.txt']);
+    expect(read.mock.calls.length).toBeGreaterThan(1);
+    read.mockClear();
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID))).toEqual(['old.txt']);
+    expect(read).not.toHaveBeenCalled();
+
+    const appendedAt = fs.statSync(file).size;
+    await storage.appendJsonlAtomic(file, { from: 'user', attachments: ['new.txt'],
+      references: [{ source_cid: CID, attachments: [{ name: 'quoted.txt' }] }] });
+    read.mockClear();
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID)))
+      .toEqual(['new.txt', 'old.txt', 'quoted.txt']);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0][2]).toBe(fs.statSync(file).size);
+    expect(read.mock.calls[0][3]).toMatchObject({ from: appendedAt });
+  });
+
+  it('rebuilds the list after an edited or rewritten history instead of extending it', async () => {
+    const m = await loadMod();
+    const storage = await import('../../../src/main/storage');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    const file = conversationMessageReadFile(UID, CID);
+    for (const name of ['first.txt', 'second.txt', 'edited.txt', 'grown.txt']) {
+      expect(await m.uploadAttachment(UID, CID, name, Buffer.from(name))).toMatchObject({ ok: true });
+    }
+    await recordSentAttachments(['first.txt']);
+    await recordSentAttachments(['second.txt']);
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID))).toEqual(['first.txt', 'second.txt']);
+
+    // An atomic rewrite replaces the file; its new size is no evidence of an append.
+    expect(await storage.rewriteJsonlLine<Record<string, unknown>>(file, 0, record => (
+      { ...record, attachments: ['edited.txt'], text: 'Edited message with a longer body' }))).toMatchObject({ ok: true });
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID))).toEqual(['edited.txt', 'second.txt']);
+
+    // An in-place rewrite keeps the inode and grows the file, but changes earlier records.
+    const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    rows[1] = { ...rows[1], attachments: ['grown.txt'] };
+    fs.writeFileSync(file, `${rows.map(row => JSON.stringify(row)).join('\n')}\n${'{}\n'.repeat(8)}`);
+    expect(listedNames(await m.buildConversationAttachmentIndex(UID, CID))).toEqual(['edited.txt', 'grown.txt']);
   });
 });
 

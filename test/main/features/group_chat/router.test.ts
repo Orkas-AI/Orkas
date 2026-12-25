@@ -213,9 +213,7 @@ describe('group_chat router › resolveRecipients', () => {
   it.each([
     ['check this', ['writer']],
     ['  @commander check this', ['commander']],
-    // D29: prose before a mention no longer leaves the leading text to the
-    // floor. Agent mentions go to the dispatch planner; a Commander-only
-    // mention has one possible owner and goes straight to Commander.
+    // A sole explicit recipient takes precedence over the inherited floor.
     ['check first @commander review', ['commander']],
     ['> @writer quoted\n @commander review', ['commander']],
     ['@writer first @writer second', ['writer']],
@@ -550,9 +548,13 @@ describe('group_chat router › classifyUserMentionRoute (D29)', () => {
     names: Object.keys(NAMES),
   });
 
-  it('keeps a message that starts with its only mentioned actor on the direct path', () => {
+  it('routes one resolved recipient directly regardless of mention position', () => {
     expect(route('@A do the whole thing')).toEqual({ kind: 'direct' });
     expect(route('@A first step @A second step')).toEqual({ kind: 'direct' });
+    expect(route('帮我把这段翻译成英文 @A')).toEqual({ kind: 'direct' });
+    expect(route('这个方案 @A 你看下有没有问题')).toEqual({ kind: 'direct' });
+    expect(route('Review `@B`, then check this @A.')).toEqual({ kind: 'direct' });
+    expect(route('先检查内容 @A，再检查附件 @A')).toEqual({ kind: 'direct' });
     expect(route('> quoted context\n@A handle it')).toEqual({ kind: 'direct' });
     expect(route('@指挥官 总结现状')).toEqual({ kind: 'direct' });
     expect(route('just some text')).toEqual({ kind: 'direct' });
@@ -568,8 +570,7 @@ describe('group_chat router › classifyUserMentionRoute (D29)', () => {
 
   it('sends every orchestrated shape to the planner with candidates in first-mention order', () => {
     // The shapes positional segmentation cut apart (2026-10-04 probe).
-    expect(route('帮我把这段翻译成英文 @A')).toEqual({ kind: 'plan', candidates: [IDS.a] });
-    expect(route('这个方案 @A 你看下有没有问题')).toEqual({ kind: 'plan', candidates: [IDS.a] });
+    expect(route('先准备提纲 @指挥官，再把它写成文章 @A')).toEqual({ kind: 'plan', candidates: [CMD, IDS.a] });
     expect(route('@A 和 @B 一起评审这份方案')).toEqual({ kind: 'plan', candidates: [IDS.a, IDS.b] });
     expect(route('让 @A 和 @B 分别写初稿，最后汇总成一份')).toEqual({ kind: 'plan', candidates: [IDS.a, IDS.b] });
     expect(route('把 @A 的报告发给 @B 改一下')).toEqual({ kind: 'plan', candidates: [IDS.a, IDS.b] });

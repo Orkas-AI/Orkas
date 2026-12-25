@@ -150,11 +150,14 @@ import { serveFileRange as serveFileRangeCore } from './util/http-range';
 import {
   type BootResourceClass,
   configureBootAdmission,
+  isBootAdmissionIdle,
   noteBootUserActivity,
   registerDeferred,
+  registerImmediate,
   runBootPhases,
   scheduleBootBackground,
 } from './util/boot_init';
+import { installCaptureWindows, offerCaptureRecovery } from './features/screen_capture_desktop';
 import { getBootDeviceProfile } from './util/boot-device-profile';
 
 // `CORE_AGENT_AUTH_DIR` is pinned per-uid by `features/users.activateUser()`
@@ -296,6 +299,7 @@ function rendererChannel(channel: string, options: RendererChannelOptions): Rend
 }
 const taskTerminalUi = rendererChannel('conversation:task_terminal', { maxPending: 100, ownerScoped: true });
 const projectUpdatesChanged = rendererChannel('projects:updates-changed', { maxPending: 1, ownerScoped: true });
+const recordingSaved = rendererChannel('conversations:recording-saved', { maxPending: 20, ownerScoped: true });
 const videoCanvasJob = rendererChannel('conversations:video-canvas-job', { maxPending: 50, ownerScoped: true });
 const conversationFilingFailure = rendererChannel('conversations:filing-failed', { maxPending: 20, ownerScoped: true });
 
@@ -1843,7 +1847,24 @@ if (!gotLock) {
         });
       } catch { log.warn('startup presentation unavailable; showing the main window'); }
     }
-    createWindow(startupHidden);
+    installCaptureWindows(mainWindows, () => isQuitting, (userId, cid, msg) => {
+      recordingSaved.emit({ userId, cid, msg }, userId);
+    });
+    const initialWindow = createWindow(startupHidden);
+    registerImmediate('screen-capture:offer-recovery', () => {
+      if (initialWindow.isDestroyed()) return;
+      const recover = () => {
+        if (!users.hasActiveUser() || isQuitting || initialWindow.isDestroyed()) return;
+        void offerCaptureRecovery(users.getActiveUserId(), initialWindow)
+          .catch(() => log.warn('capture recovery unavailable'));
+      };
+      const afterLoad = () => {
+        if (initialWindow.isVisible()) recover();
+        else initialWindow.once('show', recover);
+      };
+      if (mainRendererReady) afterLoad();
+      else initialWindow.webContents.once('did-finish-load', afterLoad);
+    });
     openLifecycleTracking = startOpenLifecycleTracking({
       app,
       getActiveUserId: () => users.getActiveUserId(),
@@ -1964,6 +1985,44 @@ if (!gotLock) {
     registerDeferred('marketplace:reconcile', (signal) => runMarketplaceInstallReconcile('startup', signal));
 
     registerDeferred('boot:maintenance-sweeps', () => runBootMaintenanceSweeps(), 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // Yield this disk slot while the user is active, including after the usual
+    // boot admission deadline would allow a task to run beside renderer input.
+    const historyCacheDisk = { resourceClass: idleDisk.resourceClass, maxSliceMs: idleDisk.maxSliceMs };
+    registerDeferred('history:deleted-cache', (signal) => {
+      const uid = users.getActiveUserId();
+      const isCurrentAccount = () => !isQuitting && users.getActiveUserId() === uid;
+      const canSweep = () => isCurrentAccount() && isBootAdmissionIdle();
+      let cacheDone = false;
+      let archiveSweep: AsyncGenerator<number> | undefined;
+      const runSlice = async (sliceSignal?: AbortSignal): Promise<void> => {
+        if (sliceSignal?.aborted || !isCurrentAccount()) return;
+        if (canSweep()) {
+          const maintenance = await import('./features/conversation-history-maintenance');
+          if (!cacheDone) {
+            const { removed, paused } = await maintenance.sweepDeletedConversationHistoryCaches(uid, sliceSignal, canSweep);
+            if (removed) log.info('Deleted task history caches reclaimed', { removed });
+            cacheDone = !paused && !sliceSignal?.aborted;
+          }
+          if (cacheDone) {
+            archiveSweep ??= maintenance.reclaimOldCliEventArchives(uid);
+            const deadline = performance.now() + 2_000;
+            let removed = 0;
+            let done = false;
+            while (!sliceSignal?.aborted && canSweep() && performance.now() < deadline) {
+              const next = await archiveSweep.next();
+              if (next.done) { done = true; break; }
+              removed += next.value;
+            }
+            if (removed) log.info('CLI archive cleanup completed', { removed });
+            if (done) return;
+          }
+        }
+        if (isCurrentAccount()) {
+          scheduleBootBackground('history:deleted-cache', runSlice, 2_000, historyCacheDisk);
+        }
+      };
+      return runSlice(signal);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, historyCacheDisk);
     registerDeferred('saved-apps:legacy-recovery-index', () => savedApps.primeSavedAppRecovery(users.getActiveUserId()),
       'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('browser:http-cache', async (signal) => {

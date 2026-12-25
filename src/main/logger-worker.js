@@ -34,6 +34,7 @@ Object.assign(log, { processInternalErrorFn: () => { writeFailed = true; } });
 for (const stream of [process.stdout, process.stderr]) {
   stream.on('error', () => { safeConsole.level = false; consoleTransport.level = false; });
 }
+
 function sweep() {
   try { sweepLogDirectory(workerData.directory, workerData.retainDays, workerData.totalMaxBytes); }
   catch (_) { /* Failure to sweep must not disable new logs. */ }

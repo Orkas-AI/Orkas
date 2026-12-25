@@ -34,6 +34,7 @@ function _updatesAccount() {
 
 function _subscribeToUpdates(refresh) {
   window.addEventListener('task-unread-change', refresh);
+  window.addEventListener('automation-activity-change', refresh);
   window.addEventListener('connector-activity-change', refresh);
   window.addEventListener('i18n-change', refresh);
   if (typeof window.orkas?.onPushEvent !== 'function') return;
@@ -60,6 +61,17 @@ function _updatesRowKey(row) {
   return JSON.stringify([row.kind, row.projectId, row.queueTaskId ? row.id + ':' + row.queueTaskId : row.id]);
 }
 
+function _automationLaunchFailureText(reason) {
+  switch (reason) {
+    case 'attachments_unavailable': return t('auto.run_attachments_unavailable');
+    case 'schedule_failed': return t('auto.launch_schedule_failed');
+    case 'create_failed': return t('auto.launch_create_failed');
+    case 'agent_disabled': return t('auto.launch_agent_disabled');
+    case 'unconfirmed': return t('auto.launch_unconfirmed');
+    default: return t('auto.launch_not_sent');
+  }
+}
+
 function _updatesRow(row, projectPage) {
   if (!Object.hasOwn(_UPDATE_STATUS, row.status) || !Object.hasOwn(_UPDATE_KIND, row.kind)) return '';
   const [typeIcon, typeKey] = _UPDATE_KIND[row.kind];
@@ -69,9 +81,10 @@ function _updatesRow(row, projectPage) {
   const title = row.title || t('new_chat.home.untitled');
   const source = projectPage ? '' : row.projectName;
   const unread = row.kind !== 'todo' && row.status === 'completed';
-  const failure = Object.hasOwn(_UPDATE_FAILURE_TEXT, row.failureReason) ? t(_UPDATE_FAILURE_TEXT[row.failureReason]) : '';
+  const failure = row.launchFailure ? _automationLaunchFailureText(row.launchFailure) : Object.hasOwn(_UPDATE_FAILURE_TEXT, row.failureReason) ? t(_UPDATE_FAILURE_TEXT[row.failureReason]) : '';
   const note = row.note || failure;
   const action = row.kind === 'connector' ? 'chat.header.details' : row.kind === 'todo' ? 'updates.view_todo'
+    : row.launchFailure ? 'updates.view_automation'
     : row.status === 'waiting_input' ? 'new_chat.home.action.reply'
     : row.status === 'failed' || row.status === 'stopped' || row.status === 'blocked' ? 'updates.view_task'
     : 'new_chat.home.action.view_result';
@@ -261,7 +274,15 @@ class ProjectUpdatesList {
     const key = button.dataset.updateRow;
     if (!key || !this.data) return;
     const row = [...this.data.attention, ...this.data.recent].find(item => _updatesRowKey(item) === key);
-    if (row?.kind === 'connector') void window.openConnectorActivityDetail(row.id);
+    if (row?.kind === 'automation' && row.launchFailure) {
+      setView('auto', null, {
+        async onAutoReady() {
+          if (currentView !== 'auto') return;
+          try { if (await window.focusAutoTaskById(row.id, { expand: true })) return; } catch {}
+          if (currentView === 'auto') uiToast(t('chat.app_nav_failed'));
+        },
+      });
+    } else if (row?.kind === 'connector') void window.openConnectorActivityDetail(row.id);
     else if (row) this.onOpen(row);
   }
 }

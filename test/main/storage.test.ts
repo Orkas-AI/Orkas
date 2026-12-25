@@ -517,6 +517,29 @@ describe('storage › JSONL append/read', () => {
     expect(page.nextCursor).toBe(page.entries[0].start);
   });
 
+  it('pages only the records at or after a record-start offset', async () => {
+    const p = path.join(tmpDir, 'appended-log.jsonl');
+    // A strict read throws on the broken prefix if it parses any byte before `from`.
+    const prefix = `{broken\n${JSON.stringify({ i: 0, pad: 'x'.repeat(300 * 1024) })}\n`;
+    const rows = [1, 2, 3].map((i) => JSON.stringify({ i, text: '中'.repeat(i) }));
+    fs.writeFileSync(p, `${prefix}${rows.join('\n')}\n`, 'utf8');
+    const from = Buffer.byteLength(prefix, 'utf8');
+    const project = { fields: new Set(['i']), record: (value: unknown) => value as { i: number } };
+
+    for (const options of [{ strict: true, from }, { strict: true, from, project }]) {
+      const all = await readJsonlPageWithOffsets<{ i: number }>(p, 10, undefined, options);
+      expect(all.entries.map(({ record }) => record.i)).toEqual([1, 2, 3]);
+      expect(all.entries[0].start).toBe(from);
+      expect(all.nextCursor).toBeNull();
+      const newest = await readJsonlPageWithOffsets<{ i: number }>(p, 2, undefined, options);
+      expect(newest.entries.map(({ record }) => record.i)).toEqual([2, 3]);
+      const oldest = await readJsonlPageWithOffsets<{ i: number }>(p, 2, newest.nextCursor, options);
+      expect(oldest.entries).toEqual([{ record: { i: 1, ...(options.project ? {} : { text: '中' }) }, start: from }]);
+      expect(oldest.nextCursor).toBeNull();
+    }
+    await expect(readJsonlPageWithOffsets(p, 10, undefined, { strict: true })).rejects.toThrow('JSONL record is invalid');
+  });
+
   it('assembles multi-megabyte tail records without repeatedly copying partial prefixes', async () => {
     const p = path.join(tmpDir, 'wide-records.jsonl');
     const pad = 'x'.repeat(2 * 1024 * 1024);

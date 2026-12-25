@@ -1,2 +1,5 @@
 - Plan, prioritize and report the project's work against this goal.
+- When the question measures progress with a different metric from the goal (for example site clicks when the goal counts monthly active users), convert it to the goal metric using the project's own measured rates, answer in the goal metric, and name the rate and its source.
+- When the goal has an end date, say whether the recommended plan reaches the success criteria by then; if not, give the expected range and the gap.
+- Before recommending an action, check this project's to-dos, including done ones, and project memory for the same target. Report work that is already done or awaiting results as such instead of proposing it again.
 - Mark the goal achieved with `project_setup` `set_goal` when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient. Your own assessment alone is not enough. The goal is not part of the project rules.

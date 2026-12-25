@@ -171,6 +171,7 @@ describe('conversation failed assistant retry actions', () => {
 
   it('requires recorded failure state even for older replies with error markup', () => {
     const isFailed = loadFailedClassifier();
+
     const text = '<span style="color:var(--danger)">模型调用失败：503</span>';
     expect(isFailed({ text })).toBe(false);
     expect(isFailed({ text, failed: false })).toBe(false);

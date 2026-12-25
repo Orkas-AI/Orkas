@@ -10,6 +10,7 @@ import {
   detectPreferredVersion,
   detectPreferredVersionResult,
   findAllInstalled,
+  findAdditionalInstalled,
   invalidateCache,
   localCliCapabilities,
   localCliDefaultPermissionPolicy,
@@ -28,13 +29,17 @@ import {
 import { configureBootAdmission, noteBootUserActivity, _resetForTests as resetBoot } from '../../../../src/main/util/boot_init';
 import { MIN_VERSIONS } from '../../../../src/main/features/local_agents/version';
 import * as versionProbe from '../../../../src/main/features/local_agents/version';
+import { buildCliSpawnEnv } from '../../../../src/main/features/local_agents/spawn-command';
+import { spawnCli } from '../../../../src/main/features/local_agents/backends/base';
+import * as locations from '../../../../src/main/features/local_agents/installation-paths';
+import * as lookup from '../../../../src/main/features/local_agents/which';
 
 const isWindows = process.platform === 'win32';
 const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 const stableCliTypes = ['claude', 'codex', 'openclaw', 'opencode', 'hermes'];
 const expandedCliCommands = {
   kimi: 'kimi', dsh: 'dsh', traecli: 'traecli', zcode: 'zcode', copilot: 'copilot',
-  cursor: 'cursor-agent', antigravity: 'agy', mcode: 'mcode',
+  cursor: 'cursor-agent', antigravity: 'agy', mcode: 'mcode', gemini: 'gemini',
 };
 const allCliTypes = [...stableCliTypes, ...Object.keys(expandedCliCommands)];
 
@@ -250,7 +255,7 @@ function writeMockCli(basePath: string, output: string): string {
 
 function writeArgAwareMockCli(
   basePath: string,
-  outputs: Partial<Record<'version' | '--version', string>>,
+  outputs: Partial<Record<'version' | '--version' | 'run', string>>,
 ): string {
   const binPath = isWindows ? `${basePath}.cmd` : basePath;
   fs.mkdirSync(path.dirname(binPath), { recursive: true });
@@ -338,11 +343,7 @@ describe('local_agents/registry', () => {
   let savedEnvOverrides: Record<string, string | undefined> = {};
 
   const ENV_KEYS = [
-    'ORKAS_CLAUDE_PATH',
-    'ORKAS_CODEX_PATH',
-    'ORKAS_OPENCLAW_PATH',
-    'ORKAS_OPENCODE_PATH',
-    'ORKAS_HERMES_PATH',
+    ...LOCAL_CLI_TYPES.map(type => `ORKAS_${type.toUpperCase()}_PATH`),
     'APPDATA',
     'LOCALAPPDATA',
     'VOLTA_HOME',
@@ -370,11 +371,13 @@ describe('local_agents/registry', () => {
     }
     process.env.APPDATA = path.join(process.env.HOME, 'AppData', 'Roaming');
     process.env.LOCALAPPDATA = path.join(process.env.HOME, 'AppData', 'Local');
+    vi.spyOn(locations, 'installationPaths').mockResolvedValue({ dirs: [] });
     invalidateCache();
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     process.env.PATH = savedPath;
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
@@ -466,6 +469,217 @@ describe('local_agents/registry', () => {
     fs.writeFileSync(path.join(artifactDir, 'presence-scan.json'), JSON.stringify(measurement, null, 2));
     // This is the documented local-filesystem target, not a network-disk guarantee.
     expect(Math.max(...samples)).toBeLessThan(500);
+  });
+
+  it('recovers standard installs for every CLI when only the runtime needs the user PATH', async () => {
+    const standard = path.join(process.env.HOME!, '.local', 'bin');
+    const runtime = path.join(tmpDir, 'custom runtime');
+    process.env.PATH = tmpDir;
+    writeArgAwareMockCli(path.join(runtime, 'fixture-runtime'), {
+      '--version': '9999.0.0', version: '9999.0.0', run: 'started',
+    });
+    for (const command of [...stableCliTypes, ...Object.values(expandedCliCommands)]) {
+      const bin = writeMockCli(path.join(standard, command), '');
+      fs.writeFileSync(bin, isWindows
+        ? '@echo off\r\ncall fixture-runtime.cmd %*\r\n'
+        : '#!/bin/sh\nexec fixture-runtime "$@"\n');
+    }
+    // Keep real system installations out of both discovery and version checks.
+    const scan = lookup.whichBins;
+    vi.spyOn(lookup, 'whichBins').mockImplementation((name, opts) =>
+      scan(name, { ...opts, extraDirs: opts?.extraDirs?.filter(dir => dir === standard) }));
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [runtime] });
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult');
+    const entries = await Promise.all(LOCAL_CLI_TYPES.map(type => resolveCliForDispatch(type)));
+    expect(entries.filter(entry => !entry.available).map(entry => entry.type)).toEqual([]);
+    for (const entry of entries) {
+      expect(entry.version).toBe('9999.0.0');
+      expect(path.dirname(entry.path!)).toBe(standard);
+      expect(await resolveCliForDispatch(entry.type)).toEqual(entry);
+      const child = spawnCli(entry.path!, ['run'], tmpDir);
+      let output = '';
+      child.stdout.on('data', chunk => { output += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', code => code === 0 ? resolve() : reject(new Error(entry.type + ' launch failed')));
+      });
+      expect(output.trim()).toBe('started');
+    }
+    // Hermes has two version commands. Cache hits must not launch further probes.
+    expect(probe).toHaveBeenCalledTimes(2 * (LOCAL_CLI_TYPES.length + 1));
+    expect(buildCliSpawnEnv(path.join(tmpDir, 'other')).PATH!.split(path.delimiter)).not.toContain(runtime);
+    expect(process.env.PATH).toBe(tmpDir);
+  });
+
+  it('retries only the unidentified candidate among old and timed-out installs', async () => {
+    const unknown = path.join(tmpDir, 'unknown');
+    const slow = path.join(tmpDir, 'slow');
+    const old = path.join(tmpDir, 'old');
+    const runtime = path.join(tmpDir, 'runtime');
+    vi.spyOn(lookup, 'whichBins').mockImplementation(async (_, opts) => opts?.onlyDirs ? [] : [unknown, slow, old]);
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [runtime] });
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult').mockImplementation(async bin => {
+      if (bin === slow) return { status: 'timeout', version: null };
+      if (bin === old) return { status: 'success', version: '1.0.0' };
+      return buildCliSpawnEnv(bin).PATH!.split(path.delimiter).includes(runtime)
+        ? { status: 'success', version: '3.0.0' } : { status: 'failed', version: null };
+    });
+    expect(await detectOne('kimi')).toMatchObject({ available: true, path: unknown });
+    expect(probe.mock.calls.map(([bin]) => bin)).toEqual([unknown, slow, old, unknown]);
+    for (const bin of [old, slow]) expect(buildCliSpawnEnv(bin).PATH!.split(path.delimiter)).not.toContain(runtime);
+  });
+
+  it.each([
+    [{ status: 'failed', version: null }, 'version_unknown'],
+    [{ status: 'timeout', version: null }, 'version_timeout'],
+    [{ status: 'success', version: '1.0.0' }, 'version_too_old'],
+  ] as const)('discards the extra PATH after a failed retry (%s) and reports %s', async (result, error) => {
+    const bin = path.join(tmpDir, 'kimi');
+    const runtime = path.join(tmpDir, 'runtime');
+    vi.spyOn(lookup, 'whichBins').mockImplementation(async (_, opts) => opts?.onlyDirs ? [] : [bin]);
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [runtime] });
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult')
+      .mockResolvedValueOnce({ status: 'failed', version: null })
+      .mockResolvedValue(result);
+    expect(await detectOne('kimi')).toMatchObject({ available: false, error });
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(buildCliSpawnEnv(bin).PATH!.split(path.delimiter)).not.toContain(runtime);
+  });
+
+  it('does not retry Hermes when even one version command timed out', async () => {
+    const bin = path.join(tmpDir, 'hermes');
+    vi.spyOn(lookup, 'whichBins').mockImplementation(async (_, opts) => opts?.onlyDirs ? [] : [bin]);
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [path.join(tmpDir, 'runtime')] });
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult')
+      .mockResolvedValueOnce({ status: 'timeout', version: null })
+      .mockResolvedValue({ status: 'failed', version: null });
+    expect(await detectOne('hermes')).toMatchObject({ error: 'version_unknown' });
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it('can use a directory already searched for launchers when it is missing from the runtime PATH', async () => {
+    const bin = path.join(tmpDir, 'kimi');
+    const runtime = path.join(process.env.HOME!, '.kimi-code', 'bin');
+    const scan = vi.spyOn(lookup, 'whichBins').mockImplementation(async (_, opts) => opts?.onlyDirs ? [] : [bin]);
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [runtime] });
+    vi.spyOn(versionProbe, 'detectVersionResult').mockImplementation(async file =>
+      buildCliSpawnEnv(file).PATH!.split(path.delimiter).includes(runtime)
+        ? { status: 'success', version: '3.0.0' } : { status: 'failed', version: null });
+    expect(await detectOne('kimi')).toMatchObject({ available: true, path: bin });
+    expect(scan.mock.calls[1][1]?.onlyDirs).toEqual([]);
+  });
+
+  it('does not repeat probes during warmup or without a new runtime directory', async () => {
+    const bin = path.join(tmpDir, 'kimi');
+    vi.spyOn(lookup, 'whichBins').mockImplementation(async (_, opts) => opts?.onlyDirs ? [] : [bin]);
+    const probe = vi.spyOn(versionProbe, 'detectVersionResult').mockResolvedValue({ status: 'failed', version: null });
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [tmpDir] });
+    expect(await resolveCli('kimi', { warmup: true })).toMatchObject({ error: 'version_unknown' });
+    expect(locations.installationPaths).not.toHaveBeenCalled();
+    expect(await resolveCliForDispatch('kimi')).toMatchObject({ error: 'version_unknown' });
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it.skipIf(isWindows)('shares one shell lookup across absent CLIs, then validates and launches with the recovered PATH', async () => {
+    vi.mocked(locations.installationPaths).mockRestore();
+    const bin = path.join(tmpDir, 'custom cli');
+    const runtime = path.join(tmpDir, 'custom runtime');
+    fs.mkdirSync(bin);
+    fs.mkdirSync(runtime);
+    fs.writeFileSync(path.join(runtime, 'fixture-runtime'), '#!/bin/sh\necho 99.0.0\n', { mode: 0o755 });
+    for (const name of ['kimi', 'zcode']) {
+      fs.writeFileSync(path.join(bin, name), '#!/usr/bin/env fixture-runtime\n', { mode: 0o755 });
+    }
+    const shell = path.join(tmpDir, 'zsh');
+    const logFile = path.join(tmpDir, 'lookups');
+    fs.writeFileSync(shell, [
+      '#!/bin/sh', 'echo startup-noise', 'echo called >> "' + logFile + '"',
+      'export PATH="' + [bin, runtime, bin, '.', '/usr/bin'].join(':') + '"',
+      'exec /bin/sh -c "$2"',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('SHELL', shell);
+    process.env.PATH = '/usr/bin';
+    const fast = await findAllInstalled();
+    expect(fast.find(e => e.type === 'kimi')?.available).toBe(false);
+    expect(fs.existsSync(logFile)).toBe(false);
+    const [found, selected] = await Promise.all([findAdditionalInstalled(['kimi', 'zcode']), resolveCliForDispatch('kimi')]);
+    expect(found.map(e => e.type)).toEqual(['kimi', 'zcode']);
+    expect(selected).toMatchObject({ available: true, path: path.join(bin, 'kimi'), version: '99.0.0' });
+    const dirs = buildCliSpawnEnv(selected.path!).PATH!.split(':');
+    expect(dirs).toContain(runtime);
+    expect(dirs).not.toContain('.');
+    expect(buildCliSpawnEnv(path.join(tmpDir, 'other')).PATH!.split(':')).not.toContain(runtime);
+    const child = spawnCli(selected.path!, [], tmpDir);
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => code === 0 ? resolve() : reject(new Error('fixture failed')));
+    });
+    expect(output.trim()).toBe('99.0.0');
+    expect(process.env.PATH).toBe('/usr/bin');
+    expect(await findAdditionalInstalled(['copilot'])).toEqual([]);
+    expect(fs.readFileSync(logFile, 'utf8').trim()).toBe('called');
+    fs.unlinkSync(selected.path!);
+    expect(await resolveCliForDispatch('kimi')).toMatchObject({ available: false, error: 'not_found' });
+  });
+
+  it.skipIf(isWindows)('bounds a stalled shell, preserves fast hits and caches the miss', async () => {
+    vi.mocked(locations.installationPaths).mockRestore();
+    const shell = path.join(tmpDir, 'bash');
+    const logFile = path.join(tmpDir, 'calls');
+    fs.writeFileSync(shell, '#!/bin/sh\necho called >> "' + logFile + '"\n/bin/sleep 20\n', { mode: 0o755 });
+    vi.stubEnv('SHELL', shell);
+    process.env.PATH = tmpDir;
+    fs.writeFileSync(path.join(tmpDir, 'kimi'), '#!/bin/sh\necho 3.0.0\n', { mode: 0o755 });
+    vi.stubEnv('ORKAS_ZCODE_PATH', path.join(tmpDir, 'absent'));
+    expect(await findAdditionalInstalled(['zcode'])).toEqual([]);
+    expect(await resolveCliForDispatch('kimi')).toMatchObject({ available: true });
+    expect(fs.existsSync(logFile)).toBe(false);
+    const start = performance.now();
+    expect(await findAdditionalInstalled(['copilot'])).toEqual([]);
+    expect(await findAdditionalInstalled(['copilot'])).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(fs.readFileSync(logFile, 'utf8').trim()).toBe('called');
+  });
+
+  it('checks registered macOS bundle layouts and falls back from an incompatible primary', async () => {
+    const app = path.join(tmpDir, 'custom location', 'DeepSeek Harness.app');
+    const nested = path.join(app, 'Contents', 'Resources', 'runtime', 'cli', 'bin');
+    const cli = writeMockCli(path.join(nested, 'dsh'), '0.2.2-rc.5');
+    writeMockCli(path.join(tmpDir, 'dsh'), '0.0.1');
+    process.env.PATH = tmpDir;
+    vi.mocked(locations.installationPaths).mockResolvedValue({ dirs: [], dsh: [nested] });
+    await warmLocalClis();
+    expect(locations.installationPaths).not.toHaveBeenCalled();
+    expect(locations.macBundleDirs('dsh', '/Custom/DeepSeek Harness.app')).toEqual(['/Custom/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin']);
+    expect(locations.macBundleDirs('codex', '/Custom/ChatGPT.app')).toContain('/Custom/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS');
+    expect(locations.macBundleDirs('kimi', '/Custom/ChatGPT.app')).toEqual([]);
+    const warm = resolveCli('dsh', { warmup: true });
+    const result = await resolveCliForDispatch('dsh');
+    expect(await warm).toBe(result);
+    expect(locations.installationPaths).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ available: true, version: '0.2.2' });
+    expect(fs.realpathSync.native(result.path!)).toBe(fs.realpathSync.native(cli));
+  });
+
+  it.skipIf(!isWindows)('reads the Windows machine PATH when the GUI has only an isolated directory', async () => {
+    vi.mocked(locations.installationPaths).mockRestore();
+    process.env.PATH = tmpDir;
+    const { dirs } = await locations.installationPaths('kimi');
+    const system32 = path.win32.join(process.env.SystemRoot!, 'System32');
+    expect(dirs.some(dir => path.win32.resolve(dir).toLowerCase() === system32.toLowerCase())).toBe(true);
+    expect(process.env.PATH).toBe(tmpDir);
+  });
+
+  it('uses absolute Windows PATH entries and CLI subdirectories without treating GUI programs as commands', () => {
+    const paths = locations.windowsLocations(JSON.stringify({
+      search: 'C:\\System;"D:\\Custom Tools";.;relative',
+      apps: ['"E:\\OpenAI\\Codex.exe"', 'D:\\Apps\\DeepSeek Harness.exe', 'E:\\Tools\\dsh.exe'],
+    }));
+    expect(paths.dirs).toEqual(['C:\\System', 'D:\\Custom Tools']);
+    expect(paths.codex).toEqual(['E:\\OpenAI\\bin', 'E:\\OpenAI\\resources']);
+    expect(paths.dsh).toEqual(['D:\\Apps\\resources\\runtime\\cli\\bin', 'E:\\Tools']);
   });
 
   it('marks not_found when binary missing on PATH', async () => {
@@ -610,6 +824,7 @@ describe('local_agents/registry', () => {
   it.each([
     ['openclaw', '2026.4.10', '2026.4.11', 'ORKAS_OPENCLAW_PATH'],
     ['hermes', '0.8.9', '0.9.0', 'ORKAS_HERMES_PATH'],
+    ['gemini', '0.74.0', '0.74.1', 'ORKAS_GEMINI_PATH'],
   ] as const)('enforces the %s floor for externally pinned installations', async (cli, below, floor, envKey) => {
     const fake = writeMockCli(path.join(tmpDir, `pinned-${cli}`), below);
     process.env[envKey] = fake;
@@ -909,8 +1124,8 @@ describe('local_agents/registry › Windows GUI search paths', () => {
     expect(localCliSearchDirs('mcode', 'darwin', { MCODE_INSTALL_DIR: '/custom/mcode' }, '/users/fixture').slice(0, 2)).toEqual([
       '/custom/mcode/bin', '/users/fixture/.minimax-code/bin',
     ]);
-    expect(localCliSearchDirs('mcode', 'linux', { MCODE_INSTALL_DIR: 'relative' }, '/home/fixture')[0])
-      .toBe('/home/fixture/.minimax-code/bin');
+    expect(localCliSearchDirs('mcode', 'linux', { MCODE_INSTALL_DIR: 'relative' }, '/home/test')[0])
+      .toBe('/home/test/.minimax-code/bin');
   });
 
   it.each([

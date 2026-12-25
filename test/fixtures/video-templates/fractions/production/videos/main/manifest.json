@@ -1,0 +1,344 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "一张纸，两种方法画出一半",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "language": "zh-CN"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "duration": 4,
+      "text": {
+        "screen": {
+          "value": "分数小实验"
+        },
+        "heading": {
+          "value": "一张纸，怎么画出一半？"
+        },
+        "tagline": {
+          "value": "一个整体"
+        },
+        "whole": {
+          "value": "1"
+        }
+      },
+      "narration": {
+        "text": "先记住这张正方形纸。"
+      },
+      "design": {
+        "action": "描出一圈外框，保留四角",
+        "camera": "二维图解 · 正视 · 固定",
+        "need": "graphics",
+        "purpose": "认识整体",
+        "scene": "方格纸中央出现正方形。描出一圈外框，保留四角。右侧显示数字 1 和“一个整体”。",
+        "start": "方格纸中央出现正方形",
+        "end": "右侧显示数字 1 和“一个整体”",
+        "subjects": [],
+        "sound": "轻点",
+        "accept": "右侧显示数字 1 和“一个整体”。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s01",
+          "frame": 119,
+          "scene": "videos/main/index.html"
+        }
+      }
+    },
+    {
+      "id": "s02",
+      "duration": 6,
+      "text": {
+        "lesson": {
+          "value": "分数小实验"
+        },
+        "heading": {
+          "value": "平均分成两份"
+        },
+        "screen": {
+          "value": "二分之一"
+        },
+        "numerator": {
+          "value": "1"
+        },
+        "denominator": {
+          "value": "2"
+        }
+      },
+      "narration": {
+        "text": "平均分成两份，涂了其中一份。"
+      },
+      "design": {
+        "action": "竖线穿过中心，左侧填蓝，分数从旁边出现",
+        "camera": "二维图解 · 正视 · 固定",
+        "need": "graphics",
+        "join": "cut",
+        "purpose": "给一半涂色",
+        "scene": "外框固定，方形内保持空白。竖线穿过中心，左侧填蓝，分数从旁边出现。左半边涂蓝，右侧写出二分之一。",
+        "start": "外框固定，方形内保持空白",
+        "end": "左半边涂蓝，右侧写出二分之一",
+        "subjects": [],
+        "sound": "第一声木琴",
+        "bridge": "从“右侧显示数字 1 和“一个整体””切到“外框固定，方形内保持空白”。",
+        "accept": "左半边涂蓝，右侧写出二分之一。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s02",
+          "frame": 179,
+          "scene": "videos/main/index.html"
+        }
+      }
+    },
+    {
+      "id": "s03",
+      "duration": 6,
+      "text": {
+        "lesson": {
+          "value": "分数小实验"
+        },
+        "screen": {
+          "value": "分得更细，颜色变多了吗？"
+        },
+        "tagline": {
+          "value": "蓝色占几格？"
+        },
+        "numerator": {
+          "value": "?"
+        },
+        "denominator": {
+          "value": "4"
+        }
+      },
+      "narration": {
+        "text": "再加一条线。数一数，现在蓝色占几格？"
+      },
+      "design": {
+        "action": "加一条水平中线，暂停让人计数",
+        "camera": "二维图解 · 正视 · 固定",
+        "need": "graphics",
+        "join": "cut",
+        "purpose": "分成四格",
+        "scene": "蓝色占左半边。加一条水平中线，暂停让人计数。四格等大，右侧显示待填的分子。",
+        "start": "蓝色占左半边",
+        "end": "四格等大，右侧显示待填的分子",
+        "subjects": [],
+        "sound": "第二声木琴",
+        "bridge": "从“左半边涂蓝，右侧写出二分之一”切到“蓝色占左半边”。",
+        "accept": "四格等大，右侧显示待填的分子。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s03",
+          "frame": 179,
+          "scene": "videos/main/index.html"
+        }
+      }
+    },
+    {
+      "id": "s04",
+      "duration": 5,
+      "text": {
+        "lesson": {
+          "value": "分数小实验"
+        },
+        "heading": {
+          "value": "数一数蓝色的格子"
+        },
+        "screen": {
+          "value": "四分之二"
+        },
+        "numerator": {
+          "value": "2"
+        },
+        "denominator": {
+          "value": "4"
+        },
+        "unknown": {
+          "value": "?"
+        },
+        "first": {
+          "value": "1"
+        },
+        "second": {
+          "value": "2"
+        },
+        "resultNumerator": {
+          "value": "2"
+        },
+        "resultDenominator": {
+          "value": "4"
+        }
+      },
+      "narration": {
+        "text": "四格里面，两格是蓝色。"
+      },
+      "design": {
+        "action": "依次点亮两个蓝色格的边框",
+        "camera": "二维图解 · 正视 · 固定",
+        "need": "graphics",
+        "join": "cut",
+        "purpose": "数蓝色格子",
+        "scene": "四格等大，左侧两格涂蓝。依次点亮两个蓝色格的边框。左侧两格依次标出 1 和 2，右侧显示四分之二。",
+        "start": "四格等大，左侧两格涂蓝",
+        "end": "左侧两格依次标出 1 和 2，右侧显示四分之二",
+        "subjects": [],
+        "sound": "两次轻触",
+        "bridge": "从“四格等大，右侧显示待填的分子”切到“四格等大，左侧两格涂蓝”。",
+        "accept": "左侧两格依次标出 1 和 2，右侧显示四分之二。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s04",
+          "frame": 149,
+          "scene": "videos/main/index.html"
+        }
+      }
+    },
+    {
+      "id": "s05",
+      "duration": 6,
+      "text": {
+        "lesson": {
+          "value": "分数小实验"
+        },
+        "heading": {
+          "value": "涂色的面积变了吗？"
+        },
+        "tagline": {
+          "value": "还是一半"
+        },
+        "screen": {
+          "value": "1/2 = 2/4"
+        },
+        "compareMark": {
+          "value": "?"
+        }
+      },
+      "narration": {
+        "text": "分法变了，涂色的地方没有变。"
+      },
+      "design": {
+        "action": "横线渐隐再出现，蓝色保持原样",
+        "camera": "二维图解 · 正视 · 固定",
+        "need": "graphics",
+        "join": "cut",
+        "purpose": "比较两个分数",
+        "scene": "蓝色面积保持不变。横线渐隐再出现，蓝色保持原样。正方形下方显示 1/2 = 2/4。",
+        "start": "蓝色面积保持不变",
+        "end": "正方形下方显示 1/2 = 2/4",
+        "subjects": [],
+        "sound": "一声延音",
+        "bridge": "从“左侧两格依次标出 1 和 2，右侧显示四分之二”切到“蓝色面积保持不变”。",
+        "accept": "正方形下方显示 1/2 = 2/4。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s05",
+          "frame": 179,
+          "scene": "videos/main/index.html"
+        }
+      }
+    },
+    {
+      "id": "s06",
+      "duration": 4,
+      "text": {
+        "lesson": {
+          "value": "分数小实验"
+        },
+        "screen": {
+          "value": "换成右半边再试"
+        },
+        "tagline": {
+          "value": "你来涂一涂"
+        },
+        "blank": {
+          "value": "?"
+        },
+        "exercise": {
+          "value": "涂好后，你能写出两个相等的分数吗？"
+        }
+      },
+      "design": {
+        "action": "用虚线勾出右半边，不给答案",
+        "camera": "图文卡 · 平面正视 · 固定",
+        "need": "graphics",
+        "join": "cut",
+        "purpose": "换边练习",
+        "scene": "空白四格纸居中。用虚线勾出右半边，不给答案。右半边用虚线提示，保留问题让学生作答。",
+        "start": "空白四格纸居中",
+        "end": "右半边用虚线提示，保留问题让学生作答",
+        "subjects": [],
+        "sound": "留白",
+        "bridge": "从“正方形下方显示 1/2 = 2/4”切到“空白四格纸居中”。",
+        "accept": "右半边用虚线提示，保留问题让学生作答。",
+        "motion": "still",
+        "focus": "center",
+        "framing": {
+          "asset": "frame-s06",
+          "frame": 119,
+          "scene": "videos/main/index.html"
+        }
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "narration",
+      "asset": "narration",
+      "volume": 1
+    },
+    {
+      "kind": "sfx",
+      "asset": "pencil-cues",
+      "volume": 0.78
+    }
+  ],
+  "captions": {
+    "enabled": true
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "47c494e7797c72d07f2ed9525d2a0f158fe317918f4ef6e1faa307540c811fcd",
+    "title": "一张纸，两种方法画出一半",
+    "language": "zh",
+    "aspect": "16:9",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "教育",
+        "light": "浅底深字，讲到的对象用蓝色，练习与答案分时出现",
+        "palette": [
+          "#172E51",
+          "#F5F1E7",
+          "#176CB6"
+        ]
+      }
+    ],
+    "subjects": [],
+    "creative": {
+      "goal": "用同一张纸说明二分之一与四分之二为什么相等。",
+      "audience": "刚接触分数的学生",
+      "concept": "分数小实验 · 同一块蓝色，两种分数写法",
+      "story": "认识整体 → 给一半涂色 → 分成四格 → 数蓝色格子 → 比较两个分数 → 换边练习",
+      "art": "暖白方格纸上固定正方形的外框。用蓝色表示面积，黄色描边提醒学生数格子。铅笔角色在左侧，分数在图形旁边。",
+      "music": "用木琴提示分割，用两次轻触配合计数。",
+      "voice": "前五镜用普通话讲解并配同步字幕。第六镜留给学生作答。",
+      "materials": "正方形、两条等分线、蓝色色块、铅笔插画、分数和文字。另有中文旁白与画笔、木琴音效。",
+      "edit": "先竖直平分，涂蓝左半边。添上水平等分线，比较两种写法。最后让学生在右半边练习。",
+      "notes": "可替换课名、第三镜的提问和第六镜的练习。分割前后保持蓝色总面积不变。最后四秒不揭晓答案。"
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

@@ -13,6 +13,7 @@ import { isPathAllowed } from '../../util/path-sandbox';
 import {
   agentEvolvedSkillsDir,
   agentPrivateSkillsDir,
+  packagedBuiltinMarketplaceSkillsDir,
   userMarketplaceAgentSkillsDir,
   userMarketplaceSkillsDir,
   userPackageDir,
@@ -85,8 +86,29 @@ function _readObjectJson(file: string): Record<string, unknown> | null {
   }
 }
 
+// Ids of the shared Skills this app build ships. Seeding stamps
+// `seed_source: 'builtin'` only on installs it writes itself; an account that
+// installed the same marketplace id before the app bundled it keeps its
+// marketplace `_install.json`, because seeding overlays only a newer packaged
+// version. Install metadata alone would then demote a product builtin to a
+// searchable platform row whose description a full roster drops.
+let _packagedBuiltinSkillIds: ReadonlySet<string> | null = null;
+function packagedBuiltinSkillIds(): ReadonlySet<string> {
+  if (_packagedBuiltinSkillIds) return _packagedBuiltinSkillIds;
+  const ids = new Set<string>();
+  try {
+    const root = packagedBuiltinMarketplaceSkillsDir();
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory() && fs.existsSync(path.join(root, entry.name, 'SKILL.md'))) ids.add(entry.name);
+    }
+  } catch { /* no packaged tree: install metadata decides alone */ }
+  _packagedBuiltinSkillIds = ids;
+  return ids;
+}
+
 function _isBuiltinMarketplaceSkillDir(dir: string | undefined): boolean {
   if (!dir) return false;
+  if (packagedBuiltinSkillIds().has(path.basename(dir))) return true;
   return _readObjectJson(path.join(dir, '_install.json'))?.seed_source === 'builtin';
 }
 
@@ -672,23 +694,20 @@ export function normalizeKnownSkillRefsForDisplay(text: string, specs: SkillAllo
   );
 }
 
-// The uid is part of the cache identity. This is stronger than relying on an
-// async invalidation call from every login/logout path: even if a caller asks
-// for the next account immediately, it can never receive the previous
+// The uid and source set are the cache identity. This is stronger than relying
+// on an async invalidation call from every login/logout path: even if a caller
+// asks for the next account immediately, it can never receive the previous
 // account's loader or Skill roster.
-let _trustedLoader: { uid: string; promise: Promise<SkillLoaderInstance> } | null = null;
+let _trustedLoader: { key: string; promise: Promise<SkillLoaderInstance> } | null = null;
 
 async function getLoader(uid = getActiveUserId()): Promise<SkillLoaderInstance> {
-  if (!_trustedLoader || _trustedLoader.uid !== uid) {
-    const capturedUid = uid;
+  // builtin/platform listed first → product/platform override same-id custom skills.
+  const dirs = [userMarketplaceSkillsDir(uid), userSkillsDir(uid)];
+  const key = [uid, ...dirs].join('\0');
+  if (!_trustedLoader || _trustedLoader.key !== key) {
     _trustedLoader = {
-      uid: capturedUid,
-      promise: import('#core-agent').then((m) => {
-        return new m.SkillLoader({
-          // builtin/platform listed first → product/platform override same-id custom skills.
-          dirs: [userMarketplaceSkillsDir(capturedUid), userSkillsDir(capturedUid)],
-        });
-      }),
+      key,
+      promise: import('#core-agent').then((m) => new m.SkillLoader({ dirs })),
     };
   }
   return _trustedLoader.promise;
@@ -1078,19 +1097,32 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     }
   }
 
+  // Drop Skills owned by another Agent before anything is keyed by id or
+  // display name. Otherwise a stale owner-tagged copy left in a shared tier
+  // takes the id slot of the actor's own Skill and is then removed by the
+  // final owner filter, so neither copy reaches the prompt.
+  const ownedByAnother = (s: { ownerAgent?: string }) => !!s.ownerAgent && s.ownerAgent !== actorAgentId;
+  rendered = rendered.filter((s) => !ownedByAnother(s));
+
+  // The actor's own private Skill wins over a same-id or same-name shared
+  // Skill: the Agent's workflow was written against the copy it ships.
+  const ownPrivate = new Set<SkillSpec>();
   if (actorAgentId) {
-    const existingIds = new Set(rendered.map((s) => s.id));
+    const privateIds = new Set<string>();
     let privateIndex = 0;
     for (const { root, specs: privateList } of await loadAgentPrivateSkillSpecs(uid, actorAgentId)) {
       const privateSpecs = filterDisabled(privateList)
-        .filter((s) => !s.ownerAgent || s.ownerAgent === actorAgentId)
-        .filter((s) => !existingIds.has(s.id));
+        .filter((s) => !ownedByAnother(s))
+        .filter((s) => !privateIds.has(s.id));
       if (!privateSpecs.length) continue;
       rootEntries.push({ label: privateIndex === 0 ? 'agent' : `agent${privateIndex + 1}`, root });
       privateIndex++;
-      for (const s of privateSpecs) existingIds.add(s.id);
-      rendered = [...rendered, ...privateSpecs];
+      for (const s of privateSpecs) {
+        privateIds.add(s.id);
+        ownPrivate.add(s);
+      }
     }
+    if (ownPrivate.size) rendered = [...rendered.filter((s) => !privateIds.has(s.id)), ...ownPrivate];
   }
 
   // External-package and global-folder Skills stay lazy. Exact user selection
@@ -1242,12 +1274,12 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
   // (builtin > platform > custom > external > global). When external is merged
   // we pass a root-aware rank so the external roots map to their tier rank;
   // otherwise the default rank applies.
-  rendered = openRankByRoot.size
-    ? dedupeSkillsByDisplayName(rendered, (s) => {
-      const r = openRankByRoot.get(path.resolve(s.source || ''));
-      return r !== undefined ? r : skillSourceRank(s);
-    })
-    : dedupeSkillsByDisplayName(rendered);
+  // The actor's own private Skills rank above every shared tier.
+  rendered = dedupeSkillsByDisplayName(rendered, (s) => {
+    if (ownPrivate.has(s)) return -1;
+    const r = openRankByRoot.size ? openRankByRoot.get(path.resolve(s.source || '')) : undefined;
+    return r !== undefined ? r : skillSourceRank(s);
+  });
 
   if (allowlisted) {
     rendered = orderSkillsByRefs(rendered, rawAllow);
@@ -1255,11 +1287,10 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
   rendered = [...rendered, ...forcedSpecs];
 
   // Agent-private skills (frontmatter `ownerAgent`) render only for their
-  // owning agent. Drop owner-tagged specs whose owner isn't THIS actor — hides
-  // them from the commander, every other agent, and an allowlist that happens
-  // to name them. Applied after dedupe so a private skill can't shadow a
-  // same-name shared one for a non-owner. (Mirrors agent-private tool gating.)
-  rendered = rendered.filter((s) => !s.ownerAgent || s.ownerAgent === actorAgentId);
+  // owning agent. The selection above already dropped other owners' copies;
+  // this pass also covers user-forced selections. (Mirrors agent-private
+  // tool gating.)
+  rendered = rendered.filter((s) => !ownedByAnother(s));
 
   const includeSearchHint = opts.includeSkillSearchHint === true;
   const hintCost = includeSearchHint ? estimateBudgetTokens(`\n\n${SKILL_SEARCH_HINT}`) : 0;
@@ -1388,25 +1419,33 @@ export async function listSkillsForBridge(uid: string, agentId = ''): Promise<Br
     return openRank !== undefined ? openRank : SOURCE_DEDUPE_RANK[skillSourceLabelForSpec(s, uid)];
   });
   const privateDirs = new Set<string>();
-  if (agentId) {
-    const owned = await loadAgentPrivateSkillSpecs(uid, agentId);
+  if (agentId && agentId.toLowerCase() !== '_default') {
+    const owned: Array<{ root: string; specs: SkillSpec[]; overridesShared: boolean }> =
+      (await loadAgentPrivateSkillSpecs(uid, agentId)).map((entry) => ({ ...entry, overridesShared: true }));
     const evolvedRoot = agentEvolvedSkillsDir(uid, agentId);
     if (fs.existsSync(evolvedRoot)) {
-      owned.push({ root: evolvedRoot, specs: (await getAgentPrivateLoader(evolvedRoot)).list() as SkillSpec[] });
+      // Learned Skills keep yielding to a same-id shared Skill.
+      owned.push({ root: evolvedRoot, specs: (await getAgentPrivateLoader(evolvedRoot)).list() as SkillSpec[], overridesShared: false });
     }
-    const ids = new Set(specs.map((s) => s.id));
-    for (const { root, specs: privateSpecs } of owned) {
+    const sharedIds = new Set(specs.map((s) => s.id));
+    const ownIds = new Set<string>();
+    const ownSpecs: SkillSpec[] = [];
+    for (const { root, specs: privateSpecs, overridesShared } of owned) {
       // A private source cannot borrow another owner's directory or entry
       // through a symlink, even when the copied frontmatter omits ownerAgent.
       if (fs.lstatSync(root).isSymbolicLink() || fs.lstatSync(path.dirname(root)).isSymbolicLink()) continue;
       for (const s of privateSpecs) {
-        if ((s.ownerAgent && s.ownerAgent !== agentId) || ids.has(s.id)
+        if ((s.ownerAgent && s.ownerAgent !== agentId) || ownIds.has(s.id)
+            || (!overridesShared && sharedIds.has(s.id))
             || !isPathAllowed(s.dir, [root]) || !isPathAllowed(s.skillFile, [s.dir])) continue;
-        ids.add(s.id);
+        ownIds.add(s.id);
         privateDirs.add(s.dir);
-        specs.push(s);
+        ownSpecs.push(s);
       }
     }
+    // The Agent's own private copy wins over a same-id shared Skill, matching
+    // getSystemPromptBlock.
+    specs = [...specs.filter((s) => !ownIds.has(s.id)), ...ownSpecs];
   }
   // SDK guidance is a narrow System exception, not access to authoring/mutation
   // protocols. A custom/private name collision cannot replace this contract.
@@ -1520,7 +1559,7 @@ function scanSkillIds(root: string): string[] {
 
 export async function listAgentOwnedSkillIds(uid: string, agentId: string): Promise<string[]> {
   const owner = String(agentId || '').trim();
-  if (!uid || !owner) return [];
+  if (!uid || !owner || owner.toLowerCase() === '_default') return [];
   const out: string[] = [];
   const seen = new Set<string>();
   const add = (id: string) => {

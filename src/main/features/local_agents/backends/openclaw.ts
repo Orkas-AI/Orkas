@@ -42,6 +42,7 @@ import {
   stripAnsi,
   LineSplitter,
   reapCliAfterProtocolTerminal,
+  rpcErrorMessage,
 } from './base.js';
 
 import { OpenClawSetupError, prepareOpenclawBridge } from './openclaw-bridge.js';
@@ -306,7 +307,7 @@ export function parseOpenclawReply(stderrText: string):
       );
       return {
         diagnostics: clean.slice(0, start) + clean.slice(end + 1),
-        ...(obj.ok === false ? { error: typeof obj.error === 'string' ? obj.error : typeof obj.error?.message === 'string' ? obj.error.message : 'OpenClaw reported a failed run.' } : {}),
+        ...(obj.ok === false ? { error: openclawFailureMessage(obj.error) } : {}),
         text,
         media: Array.from(new Set(media)),
         files: Array.from(new Set(files)),
@@ -316,10 +317,15 @@ export function parseOpenclawReply(stderrText: string):
     }
     if (obj && typeof obj === 'object' && ((typeof obj.error === 'string' && !obj.level && !obj._meta) || obj.ok === false)) {
       return { text: '', media: [], files: [], diagnostics: clean.slice(0, start) + clean.slice(end + 1),
-        error: typeof obj.error === 'string' ? obj.error : typeof obj.error?.message === 'string' ? obj.error.message : 'OpenClaw reported a failed run.' };
+        error: openclawFailureMessage(obj.error) };
     }
   }
   return null;
+}
+
+function openclawFailureMessage(error: unknown): string {
+  const detail = typeof error === 'string' ? error.trim() : rpcErrorMessage(error);
+  return detail || 'OpenClaw reported a failed run.';
 }
 
 function openclawStringValues(value: unknown): string[] {

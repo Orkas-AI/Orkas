@@ -40,6 +40,7 @@ function loadCommentaryHarness() {
     _cancelPendingStreamRaf: cancel,
     _streamingDisplayText: (value: string) => value,
     _paintStreamingFinalMarkdown: paint,
+    _releaseStreamingMarkdown: vi.fn(),
     requestAnimationFrame: (callback: () => void) => { callback(); return 1; },
     setTimeout,
     clearTimeout,
@@ -48,9 +49,10 @@ function loadCommentaryHarness() {
     source.match(/^const STREAMING_MARKDOWN_PAINT_INTERVAL_MS = .*;$/m)![0],
     extractFunction('_queueStreamingPaint'),
     extractFunction('_streamingFinalizeCommentary'),
+    extractFunction('_streamingDiscardDraft'),
     extractFunction('_streamingAppendFinalDelta'),
   ].join('\n');
-  const api = vm.runInNewContext(`${funcs}\n({ finalize: _streamingFinalizeCommentary, append: _streamingAppendFinalDelta });`, context);
+  const api = vm.runInNewContext(`${funcs}\n({ finalize: _streamingFinalizeCommentary, append: _streamingAppendFinalDelta, discard: _streamingDiscardDraft });`, context);
   return { ...api, commentary, cancel, seal, paint };
 }
 
@@ -109,4 +111,35 @@ describe('conversation commentary finalization', () => {
     expect(seal).toHaveBeenCalledOnce();
     expect(msg.dataset.commentaryFinalized).toBe('1');
   });
+});
+
+
+it('replaces the failed body suffix in place, cancels queued paints, and ignores reset replay', () => {
+  const { append, discard, cancel } = loadCommentaryHarness();
+  const finalEl = { style: { display: '' }, innerHTML: 'same' };
+  const msg: any = { dataset: {}, querySelector: (selector: string) =>
+    selector === '[data-role="final"]' ? finalEl : null };
+  append(msg, 'same', 'final_answer');
+  append(msg, 'same', 'pending');
+  discard(msg, 'same', 4);
+  discard(msg, 'same', 4);
+  expect(msg.dataset.streamBuf).toBe('same');
+  expect(finalEl.innerHTML).toBe('same');
+  expect(cancel).toHaveBeenCalledOnce();
+  append(msg, 'Recovered.', 'final_answer');
+  expect(msg.dataset.finalText).toBe('sameRecovered.');
+});
+
+it('clears only the body while retaining process content', () => {
+  const { append, discard, commentary } = loadCommentaryHarness();
+  const finalEl = { style: { display: 'none' }, innerHTML: '' };
+  const msg: any = { dataset: {}, querySelector: (selector: string) =>
+    selector === '[data-role="final"]' ? finalEl : null };
+  append(msg, 'Checked.', 'commentary');
+  append(msg, 'Broken.', 'pending');
+  discard(msg, 'Broken.', 0);
+  expect(finalEl.style.display).toBe('none');
+  expect(commentary).toEqual(['Checked.']);
+  append(msg, 'Recovered.', 'final_answer');
+  expect(msg.dataset.finalText).toBe('Recovered.');
 });

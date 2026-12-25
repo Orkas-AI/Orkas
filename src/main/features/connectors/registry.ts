@@ -453,12 +453,6 @@ export async function remove(uid: string, id: string, expectedServerGrantId?: st
   return removed;
 }
 
-export function shouldReauthorize(uid: string, id: string): boolean {
-  if (!uid || !id) return false;
-  const file = _readSync(uid);
-  return !!file.oauth_hints?.[id]?.reauthorize;
-}
-
 export async function setReauthorizeHint(uid: string, id: string, enabled: boolean): Promise<void> {
   if (!uid || !id) return;
   await _writeMutex.runExclusive(async () => {

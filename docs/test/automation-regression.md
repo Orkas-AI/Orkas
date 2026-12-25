@@ -8,10 +8,10 @@ matrix states required outcomes; it does not certify every case as executed.
 | --- | --- | --- |
 | Create/edit/enable/disable/delete | Current content and schedule survive full relaunch; cancellation preserves data | `test/e2e/automation_e2e_crud.spec.ts`, `test/main/features/auto_tasks.test.ts` |
 | Local project scope | Reject nonexistent projects before writing; moving to Global migrates config and attachments without restoring old membership after restart | Same suites |
-| Dispatch and history | A task continues in its creating or first-run conversation; missing or mismatched-scope conversations are replaced. Preserve inline Skill/Connector chips, complete attachments and live notification without manual refresh | CRUD suite, `test/renderer/auto-events.test.ts` |
+| Dispatch and history | An automation created in chat runs in that conversation. An automation created in Auto opens a conversation on its first run and reuses it. Existing bindings remain valid, and missing or mismatched-scope conversations are replaced. Preserve inline Skill/Connector chips, complete attachments and live notification without manual refresh | CRUD suite, `test/renderer/auto-events.test.ts` |
 | Agent recipient | Stable Agent identity survives rename/relaunch; later messages retain the chosen recipient until explicitly changed | CRUD suite |
 | Manual run | Opens a run without changing enabled state, device binding, last scheduled boundary or scheduled-run count | CRUD and scheduler suites |
-| Partial update | Change only the requested fields; retain content, attachments and project scope; ambiguous deletion cannot guess an id | `test/main/features/auto_tasks_tool.test.ts` |
+| Partial update | Keep content, attachments and project scope when editing unrelated fields. Replacing text preserves the relative order of multiple Skill and Connector chips. Ambiguous deletion leaves the record alone | `test/main/features/auto_tasks_tool.test.ts`, `test/main/features/auto_tasks_dispatch.test.ts` |
 | Failed operation | Preserve retriable state, show the owning failure, and do not claim durable success after a failed save | Scheduler and CRUD suites |
 
 ## Calendar selection and device time
@@ -32,6 +32,11 @@ records have no scalar fallback: update the execution device before using them.
   before writes. Preserve weekly rollover, weekends, leap/short months and
   date/count cutoffs. Coincident clamped month-end dates execute once and consume
   one scheduled run. Content edits and reordered sets preserve an armed occurrence.
+- A delayed calendar callback uses the original scheduled day, including at its
+  final eligible date, while recording the actual start time. Check the
+  12-hour catch-up cutoff, cancellation and replacement after a schedule edit.
+  Re-enabling skips missed intervals. A failed admission leaves the original
+  occurrence retryable after the existing delay and never sends it twice.
 - Device-local timezone/offset and wall-clock corrections rebuild timers through
   existing restore/catch-up ownership, running only the latest eligible missed
   occurrence. One 30-second scheduler sample performs no I/O when unchanged.
@@ -48,9 +53,11 @@ isolation and invalid-selector rejection before writes or host RPC.
 
 ## Continued run ownership
 
-A task created in a conversation runs there; a task created in Auto opens its
-conversation on the first run and continues there. Deleted or mismatched project
-conversations require a new one. Busy conversations queue the run without moving
+Create two automations from one conversation and run each once. Both run
+histories point to that conversation, which keeps its messages and recipient.
+An automation created in Auto uses the conversation its first run opened. Existing saved bindings
+remain valid. Deleted or mismatched project conversations require a new one.
+Busy execution conversations queue the run without moving
 the user's reply target. Grant the task handoff directory alongside existing tool
 roots. Failed dispatch may delete only a new empty conversation. Keep attachments
 complete and collision-safe; preserve earlier user bytes.
@@ -76,6 +83,28 @@ names and inline resources. Preserve collapsed groups, expanded history and full
 message readability across save, enable/disable, rename and language refresh.
 Projects use sidebar order after Global; unavailable project metadata cannot hide
 or relabel an automation. Deleting a run refreshes its history and counts.
+
+## Concurrent edits and admission
+
+- Open an editor, then pause the automation or change its content or time from
+  a second entry point. Save only the title in the original editor. Check the
+  new title, latest content, enabled state and actual timer. Preserve seconds
+  and milliseconds on a one-time schedule and disregard only reordered sets.
+- Save conflicting changes to the same field from two editors. The second
+  editor retains its draft and reports the conflict. The stored value and
+  timer stay consistent, including an end condition added concurrently.
+- Hold the save receipt. Changes, attachment imports and duplicate submits stay
+  blocked while Cancel remains available. An error restores editing and keeps
+  the draft. A late receipt after reopening another editor must leave that draft intact.
+- Open the editor before a one-time or final counted run. After the schedule
+  flips off during preparation, inspect actual model requests, attachments and
+  run receipts. Explicit pause cancels admission, a title-only save preserves
+  the single due run, and changed instructions, recipient or replacement bytes
+  invalidate an older prepared send. The scheduler leaves no duplicate occurrence.
+- A manual run may start from a paused task. Recheck the saved task before both
+  new and reused conversation dispatch. Pending admission does not add a history
+  row. If admission cannot be established, report it as unconfirmed and preserve
+  an already recorded run. Retry must respect the original submission identity.
 
 ## Recovery and native checks
 

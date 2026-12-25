@@ -1,17 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { CLI_TASK_HELP_ARGS, adaptCliRuntimeOverrides, codexNativeModelMinimum, unsupportedCliOverride } from '../../../../src/main/features/local_agents/compatibility';
+import { CLI_TASK_HELP_ARGS, adaptCliRuntimeOverrides, unsupportedCliOverride } from '../../../../src/main/features/local_agents/compatibility';
 import { MIN_VERSIONS, cliVersionAtLeast } from '../../../../src/main/features/local_agents/version';
 
 describe('external CLI compatibility contracts', () => {
-  it.each([
-    ['0.145.0', 'gpt-6-sol', '0.156.1'], ['0.156.0', 'gpt-6-luna', '0.156.1'],
-    ['0.156.1', 'gpt-6-sol', null], ['0.156.1', 'gpt-6.1-sol', '0.159.1'],
-    ['0.159.0', 'gpt-6.1-sol', '0.159.1'], ['0.159.1-alpha.1', 'gpt-6.1-sol', '0.159.1'],
-    ['0.159.1', 'gpt-6.1-sol', null], ['0.159.3', 'gpt-6.1-sol', null],
-    ['0.156.1', 'custom/gpt-6.1-sol', null], ['0.156.1', 'gpt-6.1-sol-custom', null],
-    ['0.156.1', 'constructor', null], ['0.156.1', '__proto__', null],
-  ])('keeps the optional catalog boundary separate: %s / %s', (version, model, expected) => {
-    expect(codexNativeModelMinimum(model, version)).toBe(expected);
+  it('retains the required Codex app-server protocol minimum', () => {
     expect(MIN_VERSIONS.codex).toBe('0.145.0');
   });
   it.each([

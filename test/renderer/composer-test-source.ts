@@ -7,7 +7,7 @@ const parsed = ts.createSourceFile('composer-input.js', source, ts.ScriptTarget.
 // Exercise the actual boundary API with the small native-input doubles used by
 // existing routing/draft tests. Editor transactions and DOM have separate owning
 // model/Electron cases; no reimplementation of the accessor behavior lives here.
-const names = new Set(['_composerElement', '_composerApi', 'composerText', 'composerSetText',
+const names = new Set(['_composerElement', '_composerApi', '_newTaskDraftStorageId', 'composerText', 'composerSetText',
   'composerHasText', 'composerIncludes', 'composerSelection', 'composerSetSelection', 'composerChangeEvent', 'composerNotify',
   'composerSnapshot', 'composerBindOwner', 'composerDiscardStoredDraft', 'composerSetDisabled', 'composerPlaceholder', 'composerSetPlaceholder']);
 export const composerAccessorSource = 'var _composerNavigationEpoch; _composerNavigationEpoch ??= 0;\n' + parsed.statements.filter(node =>

@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { addEntry, removeEntry, replaceEntry, applyMemoryBatch, type MemoryOpResult, type MemoryScope, type WriteMeta } from './memory';
 import { projectMemoryFile, userLocalConfigDir } from '../paths';
 import { getActiveUserId } from './users';
+import { isFeatureEnabledForUser } from './metacognition';
 import { fileEditLock } from '../util/locks';
 
 /** Who asked for a write: Commander or another native Agent through
@@ -33,12 +34,17 @@ function cancelledWrite(): MemoryOpResult {
   return { ok: false, error: 'memory write cancelled', entries: [], usage: { current: 0, limit: 0 } };
 }
 
+function canWrite(uid: string, opts: WriteOptions): boolean {
+  return !opts.signal?.aborted && getActiveUserId() === uid
+    && (opts.modelWriter !== 'reflection' || isFeatureEnabledForUser(uid));
+}
+
 function write(uid: string, target: MemoryScope, opts: WriteOptions, op: () => MemoryOpResult): Promise<MemoryOpResult> {
-  if (opts.signal?.aborted || getActiveUserId() !== uid) return Promise.resolve(cancelledWrite());
+  if (!canWrite(uid, opts)) return Promise.resolve(cancelledWrite());
   if (typeof target === 'object' && 'project' in target) {
     // Serialize project edits and recheck ownership after waiting for the lock.
     return fileEditLock(projectMemoryFile(uid, target.project)).runExclusive(() => {
-      if (opts.signal?.aborted || getActiveUserId() !== uid) return cancelledWrite();
+      if (!canWrite(uid, opts)) return cancelledWrite();
       return op();
     }).then(saved => getActiveUserId() === uid ? saved : cancelledWrite());
   }
@@ -62,7 +68,7 @@ export async function removeMemoryEntry(uid: string, target: MemoryScope, oldTex
 export async function batchMemoryEntries(
   uid: string, target: MemoryScope, expectedRevision: unknown, operations: unknown, opts: WriteOptions = {},
 ): Promise<MemoryOpResult> {
-  const active = () => !opts.signal?.aborted && getActiveUserId() === uid;
+  const active = () => canWrite(uid, opts);
   if (!active()) return cancelledWrite();
   const commit = () => active() ? applyMemoryBatch(uid, target, expectedRevision, operations, active, writeMeta(opts)) : cancelledWrite();
   const saved = typeof target === 'object' && 'project' in target

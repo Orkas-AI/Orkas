@@ -1,3 +1,4 @@
+import { BUILTIN_AGENT_TOOL_SURFACE_CASES } from '../model/core-agent/builtin-agent-tool-surface-fixture';
 import { it, expect, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -48,6 +49,20 @@ it('measures every shipped Agent in global and project turns and warns on high g
       complete: async () => { throw new Error('Probe must not make secondary model calls'); },
       async *stream(params: any) {
         const initial = { ...params, messages: [] };
+        if (selected.agentId === 'commander') {
+          const names = params.tools.map((tool: any) => tool.name);
+          expect(names).toEqual(expect.arrayContaining(['bash', 'chat_history', 'cross_session_memory', 'dispatch_to',
+            'grep_files', 'hand_off_to', 'list_files', 'process_session', 'read_files', 'run_program', 'run_worker',
+            'search_files', 'tool_load', 'tool_result', 'web_fetch', 'web_search', 'write_file']));
+          const mode = params.tools.find((tool: any) => tool.name === 'dispatch_to').inputSchema.properties.mode;
+          expect(mode).toMatchObject({ default: 'sync', enum: ['sync', 'async'] });
+          expect(mode.description).toMatch(/sync.*parallel.*one response.*async.*queued task ID/i);
+          expect(mode.description).not.toContain('while the task runs');
+          const statusRule = params.systemPrompt.indexOf('Report only confirmed progress');
+          expect(statusRule).toBeGreaterThan(0);
+          expect(statusRule).toBeLessThan(params.systemPrompt.indexOf('## Runtime injection'));
+          expect(params.systemPrompt.indexOf('## User language')).toBeGreaterThan(statusRule);
+        }
         rows.push({ ...selected, F: actual.estimateCompletionRequestInputTokens(initial), systemChars: params.systemPrompt.length,
           systemSha256: createHash('sha256').update(params.systemPrompt).digest('hex'),
           toolsSha256: createHash('sha256').update(JSON.stringify(params.tools)).digest('hex'),
@@ -98,6 +113,12 @@ it('measures every shipped Agent in global and project turns and warns on high g
         await vi.waitFor(() => expect(bus.isQuiescent('initial-overhead-fixture', cid)).toBe(true), { timeout: 20000 });
         expect(rows.length, agent.agent_id).toBe(before + 1);
         expect(rows.at(-1).toolNames).toContain('tool_result');
+        if (agent.agent_id !== 'commander') {
+          const scenario = BUILTIN_AGENT_TOOL_SURFACE_CASES.find(entry => entry.agentId === agent.agent_id);
+          expect(scenario, agent.name).toBeDefined();
+          expect(agent.tool_list, agent.name).toEqual(scenario!.configuredGroups);
+          for (const name of scenario!.forbiddenTools) expect(rows.at(-1).toolNames, agent.name).not.toContain(name);
+        }
         if (projectId && agent.agent_id === 'commander') expect(rows.at(-1).toolNames).toContain('todo_tasks');
         const bindings = skillBindings.slice(bindingsBefore).filter(row => row.agentId === agent.agent_id);
         expect(bindings.length, `${agent.name} must assemble a real initial runner`).toBeGreaterThan(0);

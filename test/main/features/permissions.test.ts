@@ -54,6 +54,37 @@ describe('permissions › default state', () => {
   });
 });
 
+describe('permissions › read-only app_health', () => {
+  it('reports the default and legacy mode without creating or migrating settings', async () => {
+    const perm = await import('../../../src/main/features/permissions');
+    expect(perm.inspectLocalExecMode(TEST_UID)).toBe('all_files_approval');
+    const legacy = JSON.stringify({ localExec: { mode: 'allow_all' } });
+    fs.mkdirSync(path.dirname(legacyPermissionsFile()), { recursive: true });
+    fs.writeFileSync(legacyPermissionsFile(), legacy);
+    expect(perm.inspectLocalExecMode(TEST_UID)).toBe('all_files_auto');
+    expect(fs.readFileSync(legacyPermissionsFile(), 'utf8')).toBe(legacy);
+    expect(fs.existsSync(permissionsFile())).toBe(false);
+  });
+
+  it('reads the current account only and never substitutes stale trust for unreadable settings', async () => {
+    const perm = await import('../../../src/main/features/permissions');
+    const users = await import('../../../src/main/features/users');
+    fs.mkdirSync(path.dirname(legacyPermissionsFile()), { recursive: true });
+    fs.writeFileSync(legacyPermissionsFile(), JSON.stringify({ localExec: { mode: 'allow_all' } }));
+    perm.setLocalExecMode('workspace_approval');
+    expect(perm.inspectLocalExecMode(TEST_UID)).toBe('workspace_approval');
+    expect(() => perm.inspectLocalExecMode('other')).toThrow();
+    vi.spyOn(users, 'hasActiveUser').mockReturnValue(false);
+    expect(() => perm.inspectLocalExecMode(TEST_UID)).toThrow();
+    vi.restoreAllMocks();
+    fs.writeFileSync(permissionsFile(), '{');
+    expect(() => perm.inspectLocalExecMode(TEST_UID)).toThrow();
+    expect(perm.getLocalExecMode()).toBe('all_files_approval');
+    perm.setLocalExecMode('all_files_auto');
+    expect(perm.inspectLocalExecMode(TEST_UID)).toBe('all_files_auto');
+  });
+});
+
 describe('permissions › persistence', () => {
   it('setLocalExecMode persists mode-only state', async () => {
     const perm = await import('../../../src/main/features/permissions');

@@ -45,8 +45,10 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import {
+  autoTaskAttachmentEditDir,
   userCloudRoot,
   userLocalRoot,
+  userAutomationLaunchFailuresFile,
   projectMetaFile,
 } from '../paths';
 import {
@@ -56,13 +58,15 @@ import {
   globalAutoTaskLocation,
   listAutoTaskLocations,
 } from '../util/project-layout';
-import { genConversationId, readJson, writeJson, safeId } from '../storage';
+import { genConversationId, readJson, writeBytesAtomic, writeJson, safeId } from '../storage';
+import { commitAttachmentFiles, requireTaskAttachmentDirectory } from './attachment_edit';
 import { FileSnapshotCache, mapFileSnapshots } from '../util/file-snapshot';
 import { createLogger } from '../logger';
 import { logErrorSummary, maskId } from '../util/log-redact';
 import { replaceDirectoryAtomically } from '../util/atomic-directory-replace';
 import { sha256OfFileStream } from '../util/sha256';
 import { copyConversationAttachments } from '../util/copy-conversation-attachment';
+import { withLocalImportLock } from '../util/file-import';
 import { t as translate } from '../i18n';
 import {
   getCurrentDevice as getLegacyDeviceFingerprint,
@@ -79,12 +83,13 @@ import * as agents from './agents';
 import * as chats from './chats';
 import { isAgentEnabled } from './component_enabled';
 import * as groupChat from './group_chat';
-import { taskUpdateFailureReason } from './task_update_failure';
+import { currentAgentTaskBudget, type AgentTaskBudget } from '../util/agent-execution-budget';
+import { activityFailureFor, taskUpdateFailureReason } from './task_update_failure';
 
 const log = createLogger('auto-tasks');
 
 const SCHEMA_VERSION = 2;
-const MAX_CONTENT_LEN = 8000;
+export const MAX_CONTENT_LEN = 8000;
 const MAX_MESSAGE_PARTS = 256;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_INTERVAL_HOURS = 24 * 365 * 100;
@@ -149,6 +154,8 @@ export interface AutoTask {
   schedule: Schedule;
   /** Persisted start of a changed hourly cadence, including after earlier runs. */
   schedule_anchor_at?: string;
+  /** Preserve the schedule's effective time across content-only definition edits. */
+  catch_up_since?: { at: string; definition_at: string };
   /** Optional recurring-task cutoff. Date is interpreted in the assigned
    *  device's local timezone and includes the selected calendar day. */
   end_condition?: TaskEndCondition;
@@ -170,10 +177,8 @@ export interface AutoTask {
   updated_at: string;
   definition_updated_at?: string;
   last_run_at?: string;
-  /** Conversation every run is sent to: the one the task was created from,
-   *  else the one its first run opened. Absent on tasks saved before it
-   *  existed, which continue in `last_run.cid`. Host bookkeeping, not shown
-   *  to the model. */
+  /** The creating chat or the conversation opened by the first run.
+   *  Existing tasks can also carry the binding in last_run.cid. */
   conversation_id?: string;
   /** Runs started (scheduled and manual) since this field existed. */
   run_count?: number;
@@ -291,15 +296,6 @@ function _schedulesEqual(a: Schedule, b: Schedule): boolean {
     && JSON.stringify(_calendarSelection(a)) === JSON.stringify(_calendarSelection(b as ScheduleWeekly | ScheduleMonthly));
 }
 
-function _endConditionsEqual(
-  a: TaskEndCondition | undefined,
-  b: TaskEndCondition | undefined,
-): boolean {
-  if (!a || !b) return a === b;
-  if (a.type === 'date') return b.type === 'date' && a.date === b.date;
-  return b.type === 'count' && a.max_runs === b.max_runs;
-}
-
 function _isValidRecipient(r: any): r is TaskRecipient {
   if (!r || typeof r !== 'object') return false;
   if (r.kind === 'commander') return true;
@@ -316,7 +312,7 @@ function _isValidRef(r: any): r is { id: string; name: string } {
     && typeof r.name === 'string' && r.name;
 }
 
-function _normaliseMessageParts(value: unknown): TaskMessagePart[] | null {
+function _normaliseMessageParts(value: unknown): TaskMessagePart[] | 'content_too_long' | null {
   if (!Array.isArray(value) || !value.length || value.length > MAX_MESSAGE_PARTS) return null;
   const out: TaskMessagePart[] = [];
   let textLength = 0;
@@ -327,7 +323,7 @@ function _normaliseMessageParts(value: unknown): TaskMessagePart[] | null {
       const text = (raw as any).text;
       if (typeof text !== 'string' || !text.length) return null;
       textLength += text.length;
-      if (textLength > MAX_CONTENT_LEN) return null;
+      if (textLength > MAX_CONTENT_LEN) return 'content_too_long';
       out.push({ type: 'text', text });
       continue;
     }
@@ -363,7 +359,7 @@ export function isAutoTaskConfig(t: any): t is AutoTask {
   if (t.end_condition !== undefined && !_isValidEndCondition(t.end_condition)) return false;
   if (t.scheduled_run_count !== undefined
       && (!Number.isSafeInteger(t.scheduled_run_count) || t.scheduled_run_count < 0)) return false;
-  if (t.message_parts !== undefined && !_normaliseMessageParts(t.message_parts)) return false;
+  if (t.message_parts !== undefined && !Array.isArray(_normaliseMessageParts(t.message_parts))) return false;
   if (t.attachments !== undefined) {
     if (!Array.isArray(t.attachments)) return false;
     if (t.attachments.some((n: any) => typeof n !== 'string' || !n)) return false;
@@ -502,10 +498,7 @@ function _hasMatchingLocalLegacyClaim(uid: string, task: AutoTask): boolean {
   return false;
 }
 
-async function _migrateLegacyDeviceBindingIfOwned(
-  uid: string,
-  task: AutoTask,
-): Promise<AutoTask> {
+function _withOwnedDeviceBinding(uid: string, task: AutoTask): AutoTask {
   const assignedId = String(task.device_id || '').toLowerCase();
   const current = getCurrentDevice();
   if (!assignedId || !current.id || task.device_id === current.id
@@ -515,7 +508,7 @@ async function _migrateLegacyDeviceBindingIfOwned(
     || _hasMatchingLocalLegacyClaim(uid, task);
   if (!locallyOwned) return task;
   const revision = nextRecordRevision(task.updated_at, task.definition_updated_at);
-  const migrated: AutoTask = {
+  return {
     ...task,
     device_id: current.id,
     device_name: current.name,
@@ -523,6 +516,11 @@ async function _migrateLegacyDeviceBindingIfOwned(
     updated_at: revision,
     definition_updated_at: revision,
   };
+}
+
+async function _migrateLegacyDeviceBindingIfOwned(uid: string, task: AutoTask): Promise<AutoTask> {
+  const migrated = _withOwnedDeviceBinding(uid, task);
+  if (migrated === task) return task;
   await _writeOne(uid, migrated);
   log.info('legacy auto-task device binding migrated to persistent installation id');
   return migrated;
@@ -537,14 +535,40 @@ async function _migrateLegacyDeviceBindingsIfOwned(
   return out;
 }
 
-async function _readAll(uid: string, strict = false): Promise<AutoTask[]> {
+async function _readAll(
+  uid: string, strict = false, scope?: { projectId?: string | null; partial: boolean },
+  recovery?: { unreadable: Set<string>; scanFailed: boolean },
+): Promise<AutoTask[]> {
   const out: AutoTask[] = [];
-  for (const loc of listAutoTaskLocations(uid, strict)) {
+  // A failed directory scan invalidates the list. Individual unreadable
+  // records can still leave useful rows for the display caller.
+  let locations;
+  try {
+    locations = listAutoTaskLocations(uid, strict || !!scope || !!recovery);
+  } catch (error) {
+    if (!recovery) throw error;
+    // One bounded retry. Even a persistently inaccessible directory must
+    // not prevent other projects from scheduling on startup.
+    try { locations = listAutoTaskLocations(uid, true); }
+    catch {
+      recovery.scanFailed = true;
+      locations = listAutoTaskLocations(uid);
+      log.warn('automation schedule scan incomplete', logErrorSummary(error));
+    }
+  }
+  for (const loc of locations) {
     if (!_isValidTaskId(loc.taskId)) continue;
     // Discovery already resolved scope and duplicate precedence. Re-scanning
     // all directories per item makes a list quadratic in filesystem work.
-    const task = await _readOne(uid, loc.taskId, loc, strict);
+    let task = await _readOne(uid, loc.taskId, loc, strict);
+    if (!task && recovery) {
+      task = await _readOne(uid, loc.taskId, loc);
+      if (!task) recovery.unreadable.add(loc.taskId);
+    }
+    if (scope && scope.projectId !== undefined
+        && (task ? task.project_id || null : loc.projectId) !== scope.projectId) continue;
     if (task) out.push(task);
+    else if (scope) scope.partial = true;
   }
   // Newest-first by created_at — a brand-new task lands at the top so the
   // user sees what they just created without scrolling. Stable across
@@ -583,15 +607,20 @@ export type TaskDraft = {
 };
 
 export type TaskUpdatePatch = Partial<TaskDraft> & {
+  /** Original values of fields changed in this dialog. Never persisted. */
+  editorBase?: Partial<AutoTask>;
+  attachmentEdit?: { draftId: string; added: string[]; removed: string[] };
   /** Semantic update-only flag. Device identifiers always come from main so
    *  renderer callers cannot bind a task to an arbitrary machine. */
   run_on_current_device?: boolean;
 };
 
 export type TaskError =
+  | 'edit_conflict'
   | 'invalid_schedule'
   | 'invalid_end_condition'
   | 'invalid_content'
+  | 'content_too_long'
   | 'invalid_recipient'
   | 'invalid_message_parts'
   | 'invalid_skill'
@@ -604,7 +633,7 @@ export type TaskError =
 type NormalisedFields = Omit<
   AutoTask,
   'id' | 'created_at' | 'updated_at' | 'definition_updated_at' | 'last_run_at' | 'schedule_anchor_at'
-    | 'scheduled_run_count' | 'scheduled_count_started_at' | 'enabled_change'
+    | 'scheduled_run_count' | 'scheduled_count_started_at' | 'enabled_change' | 'catch_up_since'
 >;
 
 function _normaliseDraft(d: TaskDraft): { ok: true; fields: NormalisedFields } | { ok: false; error: TaskError } {
@@ -623,14 +652,15 @@ function _normaliseDraft(d: TaskDraft): { ok: true; fields: NormalisedFields } |
   let messageParts: TaskMessagePart[] | undefined;
   if (d.message_parts !== undefined && d.message_parts !== null) {
     const normalised = _normaliseMessageParts(d.message_parts);
+    if (normalised === 'content_too_long') return { ok: false, error: normalised };
     if (!normalised) return { ok: false, error: 'invalid_message_parts' };
     messageParts = normalised;
   }
-  let content = messageParts
+  const content = messageParts
     ? _contentFromMessageParts(messageParts)
     : (typeof d.content === 'string' ? d.content.trim() : '');
   if (!content) return { ok: false, error: 'invalid_content' };
-  if (content.length > MAX_CONTENT_LEN) content = content.slice(0, MAX_CONTENT_LEN);
+  if (content.length > MAX_CONTENT_LEN) return { ok: false, error: 'content_too_long' };
   let title = typeof d.title === 'string' ? d.title.trim() : '';
   title = limitNameDisplayText(title);
   const enabled = d.enabled === false ? false : true;
@@ -703,31 +733,76 @@ export async function listTasks(uid: string, opts?: { projectId?: string | null 
   });
 }
 
-type AutomationUpdateRow = { project_id: AutoTask['project_id']; title: string; last_run: AutoTaskRun };
-const _automationUpdateSnapshots = new FileSnapshotCache<{ row: AutomationUpdateRow | null }>(
-  ({ row }) => row ? 256 + 2 * (row.title.length + row.last_run.cid.length
-    + row.last_run.started_at.length + (row.last_run.ended_at?.length ?? 0)) : 64,
+// Pre-dispatch failures belong to the device that claimed the occurrence.
+// Keep them separate from synced task definitions and admitted run facts.
+const LAUNCH_FAILURE_REASONS = ['schedule_failed', 'create_failed', 'attachments_unavailable', 'agent_disabled', 'not_sent', 'unconfirmed'] as const;
+export type LaunchFailureReason = typeof LAUNCH_FAILURE_REASONS[number];
+type LaunchFailure = { atMs: number; reason: LaunchFailureReason };
+type LaunchReceipt = LaunchFailure & { taskId: string; createdAtMs: number };
+const MAX_LAUNCH_RECEIPTS = 200;
+
+async function _launchReceipts(uid: string): Promise<LaunchReceipt[]> {
+  const rows = await readJson<LaunchReceipt[]>(userAutomationLaunchFailuresFile(uid), { strict: true })
+    .catch(error => {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    });
+  return Array.isArray(rows) ? rows.filter(row => _isValidTaskId(row?.taskId)
+    && _isPositiveSafeInteger(row.createdAtMs) && _isPositiveSafeInteger(row.atMs)
+    && row.atMs <= 8.64e15 && LAUNCH_FAILURE_REASONS.includes(row.reason)).slice(0, MAX_LAUNCH_RECEIPTS) : [];
+}
+
+async function _withLaunchFailures<T extends Pick<AutoTask, 'id' | 'created_at'>>(
+  uid: string, tasks: T[],
+): Promise<(T & { launchFailures?: LaunchFailure[] })[]> {
+  if (!tasks.length) return [];
+  const receipts = await _launchReceipts(uid).catch(error => {
+    log.warn('automation launch history unavailable', logErrorSummary(error));
+    return [];
+  });
+  const byTask = new Map<string, LaunchReceipt[]>();
+  for (const receipt of receipts) {
+    const rows = byTask.get(receipt.taskId) || [];
+    rows.push(receipt);
+    byTask.set(receipt.taskId, rows);
+  }
+  return tasks.map(task => {
+    const launchFailures = byTask.get(task.id)?.filter(row => row.createdAtMs === recordRevision(task.created_at))
+      .map(({ atMs, reason }) => ({ atMs, reason }));
+    return launchFailures?.length ? { ...task, launchFailures } : task;
+  });
+}
+
+export async function listTasksForDisplay(uid: string, opts?: { projectId?: string | null }) {
+  const display = { projectId: opts?.projectId, partial: false };
+  const tasks = await _runExclusive(uid, async () =>
+    _migrateLegacyDeviceBindingsIfOwned(uid, await _readAll(uid, false, display)));
+  return { tasks: await _withLaunchFailures(uid, tasks), partial: display.partial };
+}
+
+type AutomationUpdateRow = Pick<AutoTask, 'id' | 'created_at' | 'project_id' | 'last_run'> & { title: string };
+const _automationUpdateSnapshots = new FileSnapshotCache<AutomationUpdateRow>(
+  row => 320 + 2 * (row.title.length + (row.last_run?.cid.length ?? 0)
+    + (row.last_run?.started_at.length ?? 0) + (row.last_run?.ended_at?.length ?? 0)),
 );
 
-/** The feed only needs committed run metadata. Configs are atomically replaced;
- * a read-only listing does not queue behind scheduler claims or migrate them. */
+/** Configs are atomically replaced. Join local history after reading the cached
+ * projections because a failed launch need not change the task config. */
 export async function listAutomationRunsForUpdates(uid: string, projectId?: string) {
   const locations = listAutoTaskLocations(uid, false, projectId).filter(loc => _isValidTaskId(loc.taskId));
   const snapshots = await mapFileSnapshots(locations, loc => (
     _automationUpdateSnapshots.read(loc.configFile, async () => {
       const task = await _readOne(uid, loc.taskId, loc);
       if (!task) return null;
-      // A valid configuration with no runs is also a reusable snapshot.
-      if (!task.last_run) return { row: null };
+      const row = { id: task.id, created_at: task.created_at, project_id: task.project_id, title: String(task.title || task.content) };
+      if (!task.last_run) return row;
       const { cid, started_at, status, ended_at, failure_code } = task.last_run;
-      return { row: { project_id: task.project_id, title: String(task.title || task.content),
-        last_run: { cid, started_at, status, ended_at, failure_code } } };
+      return { ...row, last_run: { cid, started_at, status, ended_at, failure_code } };
     })
   ));
-  return snapshots.flatMap(snapshot => {
-    const row = snapshot?.row;
-    return row && (projectId === undefined || row.project_id === projectId) ? [row] : [];
-  });
+  const rows = await _withLaunchFailures(uid, snapshots.filter((row): row is AutomationUpdateRow =>
+    !!row && (projectId === undefined || row.project_id === projectId)));
+  return rows.filter(row => row.last_run || row.launchFailures?.length);
 }
 
 type TaskSearchRow = Pick<AutoTask, 'id' | 'title' | 'content' | 'enabled' | 'project_id'>;
@@ -759,9 +834,8 @@ export async function getTask(uid: string, taskId: string): Promise<AutoTask | n
 }
 
 export async function createTask(
-  uid: string, draft: TaskDraft,
-  /** The conversation where the task was requested becomes its run conversation. */
-  provenance: { conversationId?: string } = {},
+  uid: string, draft: TaskDraft & Pick<TaskUpdatePatch, 'attachmentEdit'>,
+  mutation?: Pick<AutoTaskMutationOptions, 'conversationId' | 'sourceAttachmentCid'>,
 ): Promise<{ ok: true; task: AutoTask } | { ok: false; error: TaskError }> {
   const norm = _normaliseDraft(draft);
   if (!norm.ok) return { ok: false, error: (norm as { error: TaskError }).error };
@@ -794,20 +868,85 @@ export async function createTask(
       created_at: now,
       updated_at: now,
       definition_updated_at: now,
-      ...(provenance.conversationId && safeId(provenance.conversationId)
-        ? { conversation_id: provenance.conversationId } : {}),
+      ...(mutation?.conversationId && safeId(mutation.conversationId)
+        ? { conversation_id: mutation.conversationId } : {}),
     };
-    await _writeOne(uid, task);
+    if (mutation && task.attachments) {
+      await _commitMutationAttachments(uid, undefined, task, mutation.sourceAttachmentCid);
+    } else if (!mutation && draft.attachmentEdit) {
+      await _commitAttachmentEdit(uid, undefined, task, draft.attachmentEdit);
+    } else await _writeOne(uid, task);
     log.info(`task created uid=${maskId(uid)} id=${task.id} type=${task.schedule.type} project=${task.project_id || '-'} attachments=${(task.attachments || []).length}`);
     _scheduleTask(uid, task);
     return { ok: true as const, task };
   });
 }
 
+// The tool edits single fields. The editor supplies the complete ordered
+// message instead, and legacy clients still own their plain-text replacement.
+function editMessageParts(current: AutoTask, patch: TaskUpdatePatch): TaskMessagePart[] | undefined {
+  let parts = current.message_parts!.slice();
+  for (const kind of ['skill', 'connector'] as const) {
+    const ref = patch[kind];
+    if (ref === undefined) continue;
+    const matches = (part: TaskMessagePart) => part.type === 'use' && part.kind === kind;
+    if (ref === null) {
+      parts = parts.filter(part => !matches(part));
+      continue;
+    }
+    const index = parts.findIndex(matches);
+    const chip: TaskMessagePart = { type: 'use', kind, id: ref.id, name: ref.name };
+    if (index >= 0) parts[index] = chip;
+    else parts.unshift(chip, { type: 'text', text: ' ' });
+  }
+  const chips = parts.filter(part => part.type === 'use');
+  if (!chips.length) return;
+  if (patch.content === undefined || patch.content.trim() === current.content) return parts;
+  // Plain replacement text has no inline anchors. Keep the original resource
+  // order and separate each name from the next one and from the new text.
+  const next: TaskMessagePart[] = [];
+  for (const chip of chips) next.push(chip, { type: 'text', text: ' ' });
+  next[next.length - 1] = { type: 'text', text: ' ' + patch.content.trim() };
+  return next;
+}
+
+// The dialog sends only changed fields and their values at open. Check them
+// against the saved record under the same lock as the write. Run history,
+// sync timestamps and unrelated edits never make a draft stale.
+function checkEditorUpdate(current: AutoTask, patch: TaskUpdatePatch): 'apply' | 'unchanged' | 'conflict' {
+  const base = patch.editorBase;
+  if (!base) return 'apply';
+  if (base.created_at !== current.created_at) return 'conflict';
+  // A one-time claim has already switched enabled off. An explicit pause
+  // still changes the user's choice and must stop a launch in preparation.
+  let changed = !!patch.attachmentEdit
+    || (patch.enabled !== undefined && patch.enabled !== automationEnableChoice(current).enabled);
+  if (patch.run_on_current_device) {
+    if (base.device_id !== current.device_id && current.device_id !== getCurrentDevice().id) return 'conflict';
+    changed = true;
+  }
+  // Switching to one-time implicitly drops a cutoff. A cutoff cannot be
+  // silently applied to a task which has meanwhile become one-time.
+  if (patch.schedule?.type === 'one_time' && current.end_condition
+      && !isDeepStrictEqual(current.end_condition, base.end_condition)) return 'conflict';
+  if (patch.end_condition && !patch.schedule && current.schedule.type === 'one_time') return 'conflict';
+  for (const key of ['title', 'enabled', 'recipient', 'project_id', 'schedule', 'end_condition',
+    'content', 'message_parts', 'skill', 'connector', 'attachments'] as const) {
+    if (patch[key] === undefined) continue;
+    const next = patch[key] ?? undefined;
+    const saved = current[key];
+    if (isDeepStrictEqual(saved, next)) continue;
+    if (!isDeepStrictEqual(saved, base[key])) return 'conflict';
+    changed = true;
+  }
+  return changed ? 'apply' : 'unchanged';
+}
+
 export async function updateTask(
   uid: string, taskId: string, patch: TaskUpdatePatch,
   expectedProjectId?: string | null,
   expectedSourceProjectId?: string | null,
+  mutation?: Pick<AutoTaskMutationOptions, 'sourceAttachmentCid'>,
 ): Promise<{ ok: true; task: AutoTask } | { ok: false; error: TaskError }> {
   if (!_isValidTaskId(taskId)) return { ok: false, error: 'invalid_id' };
   const sourceProjectId = expectedProjectId !== undefined ? expectedProjectId : expectedSourceProjectId;
@@ -820,8 +959,10 @@ export async function updateTask(
     if (expectedProjectId !== undefined && patch.project_id !== undefined && patch.project_id !== expectedProjectId) {
       return { ok: false as const, error: 'not_found' as const };
     }
-    const cur = await _migrateLegacyDeviceBindingIfOwned(uid, stored);
-    const priorDueAtMs = _timers.get(taskId)?.dueAtMs;
+    const decision = checkEditorUpdate(stored, patch);
+    if (decision === 'conflict') return { ok: false as const, error: 'edit_conflict' as const };
+    if (decision === 'unchanged') return { ok: true as const, task: stored };
+    let cur = stored;
     const legacyMessageChanged = patch.content !== undefined
       || patch.skill !== undefined
       || patch.connector !== undefined;
@@ -829,7 +970,8 @@ export async function updateTask(
       ? undefined
       : (patch.message_parts !== undefined
           ? patch.message_parts
-          : (legacyMessageChanged ? undefined : cur.message_parts));
+          : (!legacyMessageChanged ? cur.message_parts
+            : mutation && cur.message_parts ? editMessageParts(cur, patch) : undefined));
     const merged: TaskDraft = {
       schedule: patch.schedule ? patch.schedule : cur.schedule,
       end_condition: patch.end_condition === null
@@ -853,17 +995,19 @@ export async function updateTask(
     if (!norm.ok) return { ok: false as const, error: (norm as { error: TaskError }).error };
     const scopeError = await _validateProjectScope(uid, norm.fields);
     if (scopeError) return { ok: false as const, error: scopeError };
+    // Migration writes a revision, so validate the entire edit before it runs.
+    cur = _withOwnedDeviceBinding(uid, stored);
     const choice = automationEnableChoice(cur);
     const updatedAt = nextRecordRevision(cur.updated_at, cur.definition_updated_at, choice.at, cur.scheduled_count_started_at);
     const updatedAtDate = new Date(updatedAt);
     const scheduleChanged = patch.schedule !== undefined
       && !_schedulesEqual(cur.schedule, norm.fields.schedule);
-    const endConditionChanged = !_endConditionsEqual(cur.end_condition, norm.fields.end_condition);
     const next: AutoTask = {
       ...cur,
       ...norm.fields,
       updated_at: updatedAt,
-      enabled_change: norm.fields.enabled !== cur.enabled ? { at: updatedAt, enabled: norm.fields.enabled } : choice,
+      enabled_change: patch.enabled !== undefined && (patch.enabled !== cur.enabled || patch.enabled !== choice.enabled)
+        ? { at: updatedAt, enabled: norm.fields.enabled } : choice,
     };
     if (next.schedule.type === 'hourly') {
       if (scheduleChanged) next.schedule_anchor_at = updatedAtDate.toISOString();
@@ -897,17 +1041,19 @@ export async function updateTask(
     if (!norm.fields.project_id) delete next.project_id;
     if (!norm.fields.attachments) delete next.attachments;
     if (!norm.fields.end_condition) delete next.end_condition;
-    next.definition_updated_at = isDeepStrictEqual(recordDefinition(cur, 'automation'), recordDefinition(next, 'automation'))
+    next.definition_updated_at = !patch.attachmentEdit && isDeepStrictEqual(recordDefinition(cur, 'automation'), recordDefinition(next, 'automation'))
       ? cur.definition_updated_at ?? cur.updated_at : updatedAt;
-    await _writeOne(uid, next);
+    if (next.definition_updated_at === updatedAt) _updateCatchUpSince(cur, next);
+    if (patch.attachmentEdit) {
+      await _commitAttachmentEdit(uid, cur, next, patch.attachmentEdit);
+    } else if (mutation && patch.attachments?.length) {
+      await _commitMutationAttachments(uid, cur, next, mutation.sourceAttachmentCid);
+    } else await _writeOne(uid, next);
     log.info(`task updated uid=${maskId(uid)} id=${taskId}`);
-    // Match the menu when re-enabling a one-time task through the editor.
+    // Use the same enable boundary as the menu, including an occurrence
+    // exactly at the instant the user resumes a one-time task.
     const resumedOnce = !cur.enabled && next.enabled && next.schedule.type === 'one_time';
-    const preserveArmedDueBoundary = !scheduleChanged
-      && !endConditionChanged
-      && priorDueAtMs !== undefined
-      && priorDueAtMs <= updatedAtDate.getTime();
-    const scheduleBaseline = resumedOnce || preserveArmedDueBoundary
+    const scheduleBaseline = resumedOnce
       ? undefined
       : (scheduleChanged && next.schedule.type === 'hourly'
           ? updatedAtDate
@@ -996,8 +1142,7 @@ export interface AutoTaskMutationOptions {
   projectId?: string | null;
   /** Source scope verified by an unbound caller; the storage lock rechecks it. */
   expectedSourceProjectId?: string | null;
-  /** Conversation the mutation was made in. A created task runs there;
-   *  an update leaves the run conversation unchanged. */
+  /** Host-bound conversation of the creating tool. Updates keep the original binding. */
   conversationId?: string;
 }
 
@@ -1026,12 +1171,9 @@ export async function applyAutoTaskMutation(
       const result = await createTask(
         uid,
         { ...mutation.updates, ...(opts.projectId ? { project_id: opts.projectId } : {}) } as TaskDraft,
-        {
-          ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
-        },
+        opts,
       );
       if (!result.ok) return { ok: false, error: (result as { error: string }).error };
-      await _stageMutationAttachments(uid, result.task.id, mutation, opts);
       return {
         ok: true,
         kind: 'created',
@@ -1064,9 +1206,8 @@ export async function applyAutoTaskMutation(
       };
     }
     if (!Object.keys(mutation.updates).length) return { ok: false, error: 'empty_update' };
-    const result = await updateTask(uid, taskId, mutation.updates, opts.projectId, sourceProjectId);
+    const result = await updateTask(uid, taskId, mutation.updates, opts.projectId, sourceProjectId, opts);
     if (!result.ok) return { ok: false, error: (result as { error: string }).error };
-    await _stageMutationAttachments(uid, taskId, mutation, opts);
     return {
       ok: true,
       kind: 'updated',
@@ -1079,50 +1220,77 @@ export async function applyAutoTaskMutation(
   }
 }
 
-async function _stageMutationAttachments(
-  uid: string,
-  taskId: string,
-  mutation: AutoTaskMutation,
-  opts: AutoTaskMutationOptions,
+/** Called inside the same account lock as the config write and timer change.
+ * An absent chat file may refer to a saved input. A failed copy never does. */
+async function _commitMutationAttachments(
+  uid: string, current: AutoTask | undefined, next: AutoTask, cid?: string,
 ): Promise<void> {
-  if (!_isValidTaskId(taskId)) return;
-  const names = Array.isArray(mutation.updates.attachments)
-    ? mutation.updates.attachments.map((name) => _sanitiseFilename(name)).filter((name) => !!name)
-    : [];
-  if (!names.length || !opts.sourceAttachmentCid) return;
-  const srcDir = chatAttachmentDirForConversation(uid, opts.sourceAttachmentCid);
-  const loc = findAutoTaskLocation(uid, taskId) || globalAutoTaskLocation(uid, taskId);
-  const destDir = loc.attachmentsDir;
-  if (!fs.existsSync(srcDir)) return;
-  try { fs.mkdirSync(destDir, { recursive: true }); } catch { return; }
-  for (const name of names) {
-    const src = path.join(srcDir, name);
-    if (!fs.existsSync(src)) continue;
-    try {
-      fs.copyFileSync(src, path.join(destDir, name));
-    } catch (err) {
-      log.warn(`attachment stage failed uid=${maskId(uid)} id=${taskId}`, logErrorSummary(err));
+  const target = autoTaskLocationForTask(uid, next.id, next.project_id);
+  const dir = current ? autoTaskLocationForTask(uid, current.id, current.project_id).attachmentsDir : target.attachmentsDir;
+  const existing = new Set(current?.attachments);
+  const draftId = crypto.randomUUID();
+  const scratch = _editDirectory(uid, next.id, draftId);
+  const added: string[] = [];
+  let writingRecord = false;
+  const writeRecord = () => {
+    writingRecord = true;
+    return _writeOne(uid, next);
+  };
+  try {
+    const source = cid ? chatAttachmentDirForConversation(uid, cid) : undefined;
+    if (source) requireTaskAttachmentDirectory(source, userCloudRoot(uid));
+    requireTaskAttachmentDirectory(dir, userCloudRoot(uid));
+    for (const name of new Set(next.attachments)) {
+      if (!name || _sanitiseFilename(name) !== name) throw new Error('invalid attachment name');
+      const file = source && path.join(source, name);
+      const stat = file && await fs.promises.lstat(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (!file || !stat) {
+        if (!existing.has(name) || !(await fs.promises.lstat(path.join(dir, name))).isFile()) {
+          throw new Error('missing saved input');
+        }
+        continue;
+      }
+      if (!stat.isFile()) throw new Error('invalid attachment source');
+      if (!added.length) await fs.promises.mkdir(scratch, { recursive: true });
+      await fs.promises.copyFile(file, path.join(scratch, name), fs.constants.COPYFILE_EXCL);
+      added.push(name);
     }
+    if (!added.length) return await writeRecord();
+    // A same-name replacement also invalidates a run holding the prior definition.
+    next.definition_updated_at = next.updated_at;
+    if (current) _updateCatchUpSince(current, next);
+    await withLocalImportLock(dir, () => commitAttachmentFiles(
+      uid, dir, scratch, { draftId, added, removed: [] }, writeRecord,
+    ));
+    _inputsReplaced(uid, next);
+  } catch (error) {
+    log.warn('automation input save failed', logErrorSummary(error));
+    throw new Error(writingRecord ? 'save_failed' : 'attachments_unavailable');
+  } finally {
+    await _clearEditDirectory(scratch).catch(() => log.warn('automation attachment draft cleanup failed'));
   }
 }
 
 async function _markRan(
   uid: string, taskId: string, at: Date, expectedBoundary: Date,
-  catchUp: boolean, schedulerEpoch?: number,
+  timer: TimerSchedule | undefined, schedulerEpoch?: number,
 ): Promise<AutoTask | null> {
   if (!_isValidTaskId(taskId)) return null;
   if (_markRanFailureForTest) throw _markRanFailureForTest;
   return _runExclusive(uid, async () => {
-    const cur = await _readOne(uid, taskId);
+    // A failed read releases the claim and retries the same occurrence as a failed write.
+    const cur = await _readOne(uid, taskId, undefined, true);
     // CRUD can commit while the timer's initial read is in flight. Admission
     // and its persisted stamp share the mutation lock, so a stale snapshot
     // cannot run a deleted/disabled/rescheduled task or use superseded content.
     if (!cur || !cur.enabled || _schedulerSuspended
+        || (timer && timer.scheduleStateKey !== _scheduleStateKey(cur))
         || !schedulerEpochIsCurrent(schedulerEpoch)
         || (cur.device_id && cur.device_id !== getCurrentDevice().id)) return null;
-    const boundary = catchUp
-      ? _catchUpBoundary(cur, at)
-      : _dueBoundary(cur, at, _scheduleBaseline(cur));
+    const boundary = _timerBoundary(cur, at, timer);
     if (!boundary || boundary.getTime() !== expectedBoundary.getTime()) return null;
     const next: AutoTask = {
       ...cur,
@@ -1179,7 +1347,7 @@ function _dropMalformedRunFacts(raw: Record<string, unknown>): void {
 // globalThis like the bus registries, so every loaded copy of this module
 // sees the same runs.
 const _ACTIVE_RUNS_KEY = Symbol.for('orkas.auto_tasks.active_runs');
-type ActiveRun = { taskId: string; startedAt: string; projectId: string | null };
+type ActiveRun = { taskId: string; owners?: WeakSet<AgentTaskBudget>; startedAt: string; projectId: string | null };
 const _activeRuns: Map<string, ActiveRun> = ((globalThis as Record<symbol, unknown>)[_ACTIVE_RUNS_KEY] as Map<string, ActiveRun>)
   || ((globalThis as Record<symbol, unknown>)[_ACTIVE_RUNS_KEY] = new Map<string, ActiveRun>());
 
@@ -1205,8 +1373,16 @@ function _endActiveRun(uid: string, cid: string, taskId: string, startedAt: stri
 }
 
 /** The task whose run is in progress in this conversation, or ''. */
-export function activeRunTaskId(uid: string, cid: string): string {
-  return _activeRuns.get(_activeRunKey(uid, cid))?.taskId || '';
+export function activeRunTaskId(uid: string, cid: string, scope: 'conversation' | 'turn' = 'conversation'): string {
+  const run = _activeRuns.get(_activeRunKey(uid, cid));
+  if (!run) return '';
+  // The bus gives each independent send its own execution scope. Live corrections
+  // and automatic descendants stay inside the original scope, including CLI turns.
+  if (scope === 'turn') {
+    const owner = currentAgentTaskBudget(uid, cid);
+    if (run.owners && (!owner || !run.owners.has(owner))) return '';
+  }
+  return run.taskId;
 }
 
 /** The handoff note a run reads first and rewrites before it ends. */
@@ -1217,11 +1393,14 @@ export function handoffNotePath(uid: string, task: Pick<AutoTask, 'id' | 'projec
 /** Count the run and remember its conversation, which later runs continue
  *  in. The run before it moves to `previous_run` so the new run can be told
  *  how that one ended. */
-export async function recordRunStart(uid: string, taskId: string, cid: string, startedAt: string): Promise<number | undefined> {
+export async function recordRunStart(
+  uid: string, taskId: string, cid: string, startedAt: string,
+  accept?: (task: AutoTask) => boolean,
+): Promise<number | undefined> {
   if (!_isValidTaskId(taskId) || !safeId(cid)) return;
   return _runExclusive(uid, async () => {
     const cur = await _readOne(uid, taskId);
-    if (!cur) return;
+    if (!cur || (accept && !accept(cur))) return;
     const runCount = (cur.run_count || 0) + 1;
     const next: AutoTask = {
       ...cur,
@@ -1231,7 +1410,13 @@ export async function recordRunStart(uid: string, taskId: string, cid: string, s
       last_run: { cid, started_at: startedAt, status: 'running' },
     };
     await _writeOne(uid, next);
-    _activeRuns.set(_activeRunKey(uid, cid), { taskId, startedAt, projectId: cur.project_id || null });
+    const key = _activeRunKey(uid, cid);
+    const active = _activeRuns.get(key);
+    const run: ActiveRun = { taskId, startedAt, projectId: cur.project_id || null };
+    if (active?.taskId === taskId && active.owners) run.owners = active.owners;
+    const owner = currentAgentTaskBudget(uid, cid);
+    if (owner) (run.owners ??= new WeakSet()).add(owner);
+    _activeRuns.set(key, run);
     return runCount;
   });
 }
@@ -1241,7 +1426,7 @@ export async function recordRunStart(uid: string, taskId: string, cid: string, s
 export async function recordRunTerminal(
   uid: string, taskId: string, cid: string, status: AutoRunStatus, endedAt: string, startedAt?: string,
   runCount?: number, target: 'either' | 'latest' | 'previous' = 'either',
-  failureCode?: string,
+  failureCode?: string, failureNote?: string,
 ): Promise<void> {
   if (!_isValidTaskId(taskId) || !safeId(cid)) return;
   await _runExclusive(uid, async () => {
@@ -1256,8 +1441,18 @@ export async function recordRunTerminal(
     if (!slot) return;
     const run = cur[slot];
     if (!run || run.cid !== cid || run.status !== 'running') return;
-    await _writeOne(uid, { ...cur, [slot]: { ...run, status, ended_at: endedAt,
-      ...(status === 'failed' && taskUpdateFailureReason(failureCode) ? { failure_code: failureCode } : {}) } });
+    const settled = { ...run, status, ended_at: endedAt,
+      ...(status === 'failed' && taskUpdateFailureReason(failureCode) ? { failure_code: failureCode } : {}) };
+    await _writeOne(uid, { ...cur, [slot]: settled });
+    if (slot === 'last_run') {
+      // The synced run is history. Only this installation records a local result for Activity.
+      try {
+        const { recordAutomationUpdateTerminal } = await import('./project_updates');
+        await recordAutomationUpdateTerminal(uid, taskId, settled, failureNote);
+      } catch (err) {
+        log.warn('Automation activity receipt unavailable', logErrorSummary(err));
+      }
+    }
     if (slot === 'last_run' || cur.last_run?.cid !== cid) _endActiveRun(uid, cid, taskId, run.started_at);
   });
 }
@@ -1286,11 +1481,11 @@ const _watchedBusRuns = new Map<string, { watchers: number; shared: boolean }>()
  * settle the previous slot before the next turn reads its context. */
 function _watchRunTerminal(uid: string, taskId: string, cid: string): {
   join(run: { runId: string; directMessageId?: string }): void;
-  joined(): boolean; admit(startedAt: string, count: number): void; cancel(): void;
+  joined(): boolean; admit(startedAt: string, count: number): void; cancel(): Promise<void>;
 } {
   const subscribe = (groupChat as { subscribeTaskTerminals?: typeof import('./group_chat/bus').subscribeTaskTerminals })
     .subscribeTaskTerminals;
-  if (typeof subscribe !== 'function') return { join() {}, joined: () => true, admit() {}, cancel() {} };
+  if (typeof subscribe !== 'function') return { join() {}, joined: () => true, admit() {}, async cancel() {} };
   let runId = '';
   let directMessageId: string | undefined;
   let startedAt = '';
@@ -1299,12 +1494,13 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
   let directReplyId: string | undefined;
   let directFailureCode: string | undefined;
   let laterUserResult: 'completed' | 'failed' | undefined;
-  let directTerminal: { status: AutoRunStatus; endedAt: string; failureCode?: string } | undefined;
+  let directTerminal: { status: AutoRunStatus; endedAt: string; failureCode?: string; cancelledInQueue: boolean } | undefined;
   let unsubscribeBus: (() => void) | undefined;
   let busRun: { watchers: number; shared: boolean } | undefined;
   let busRunKey = '';
-  const save = (status: AutoRunStatus, endedAt: string, target: 'either' | 'latest' | 'previous', failureCode?: string) =>
-    recordRunTerminal(uid, taskId, cid, status, endedAt, startedAt, runCount, target, failureCode)
+  const save = (status: AutoRunStatus, endedAt: string, target: 'either' | 'latest' | 'previous',
+    failureCode?: string, failureNote?: string) =>
+    recordRunTerminal(uid, taskId, cid, status, endedAt, startedAt, runCount, target, failureCode, failureNote)
       .catch(err => log.warn(`run terminal record failed uid=${maskId(uid)} id=${taskId}`, logErrorSummary(err)));
   const detach = () => {
     unsubscribe();
@@ -1321,16 +1517,15 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       // Actual run ownership ends even if its task was deleted or terminal
       // persistence fails. A late terminal must not clear a newer run.
       _endActiveRun(uid, cid, taskId, startedAt);
-      // An independent user question can finish after the automation in the same bus.
-      // Use the report's own receipt when that later reply explains the aggregate.
+      const failure = activityFailureFor(event);
+      const separate = shared || laterUserResult === status;
+      const note = !separate || failure?.messageId === directReplyId ? failure?.note : undefined;
       const finishedAt = new Date(event.finished_at_ms).toISOString();
-      if (directTerminal && (shared || laterUserResult === status)) {
-        // Activity matches the latest completed run to the unread receipt by exact instant.
-        const endedAt = directTerminal.status === 'completed' && status === 'completed'
-          ? finishedAt : directTerminal.endedAt;
-        void save(directTerminal.status, endedAt, 'either', directTerminal.failureCode);
+      if (directTerminal && (separate || directTerminal.cancelledInQueue)) {
+        const end = directTerminal.status === 'completed' && status === 'completed' ? finishedAt : directTerminal.endedAt;
+        void save(directTerminal.status, end, 'either', directTerminal.failureCode, note);
       } else {
-        void save(status, finishedAt, shared ? 'latest' : 'either', event.failure?.error_code);
+        void save(status, finishedAt, shared ? 'latest' : 'either', event.failure?.error_code, note);
       }
     };
     if (startedAt) finish();
@@ -1345,8 +1540,8 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       directFailureCode = event.msg.failure_code;
     }
     if (event.type !== 'task_state') return;
-    const task = event.task;
-    if (task.source_msg_id !== directMessageId) {
+    if (event.task.source_msg_id !== directMessageId) {
+      const task = event.task;
       if (directTerminal && task.source_msg_id && task.created_by === 'user' && !task.parent_task_id
           && !task.absorbed_into_turn_id && task.result_msg_id && task.result_msg_id !== directReplyId
           && (task.status === 'done' || task.status === 'failed')) {
@@ -1354,12 +1549,13 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       }
       return;
     }
-    if (!directReplyId || task.result_msg_id !== directReplyId) return;
+    const cancelledInQueue = event.task.status === 'cancelled' && !event.task.started_at && !event.task.result_msg_id;
+    if (!cancelledInQueue && (!directReplyId || event.task.result_msg_id !== directReplyId)) return;
     const status = event.task.status === 'done' ? 'completed' : event.task.status;
     if (status !== 'completed' && status !== 'failed' && status !== 'stopped'
         && status !== 'waiting_input' && status !== 'cancelled') return;
     laterUserResult = undefined;
-    directTerminal = { status, endedAt: task.ended_at || new Date().toISOString(), failureCode: directFailureCode };
+    directTerminal = { status, endedAt: event.task.ended_at || new Date().toISOString(), failureCode: directFailureCode, cancelledInQueue };
     void save(status, directTerminal.endedAt, 'previous', directTerminal.failureCode);
   };
   return {
@@ -1381,15 +1577,78 @@ function _watchRunTerminal(uid: string, taskId: string, cid: string): {
       pending = undefined;
       finish?.();
     },
-    cancel() {
+    async cancel() {
       detach();
       pending = undefined;
+      if (!startedAt) return;
+      // Only close a recorded start. A matching terminal already queued on
+      // the account lock wins, and a missing acknowledgement is not a retry.
+      await save(directTerminal?.status ?? 'unknown', directTerminal?.endedAt ?? new Date().toISOString(),
+        'either', directTerminal?.failureCode);
       _endActiveRun(uid, cid, taskId, startedAt);
     },
   };
 }
 
 // ── Attachment management ────────────────────────────────────────────────
+
+function _editDirectory(uid: string, taskId: string, draftId: string): string {
+  if (!_isValidTaskId(taskId) || typeof draftId !== 'string'
+      || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(draftId)) {
+    throw new Error('invalid attachment draft');
+  }
+  const dir = autoTaskAttachmentEditDir(uid, taskId, draftId);
+  requireTaskAttachmentDirectory(dir, userLocalRoot(uid));
+  return dir;
+}
+
+async function _clearEditDirectory(dir: string): Promise<void> {
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  await fs.promises.rmdir(path.dirname(dir)).catch(() => {}); // Another editor may still be active.
+}
+
+export function discardAttachmentDraft(uid: string, taskId: string, draftId: string): Promise<void> {
+  return _runExclusive(uid, () => _clearEditDirectory(_editDirectory(uid, taskId, draftId)));
+}
+
+/** Only the editor supplies this delta. Keep the persisted task format and
+ * non-editor attachment consumers independent of local drafts. */
+async function _commitAttachmentEdit(
+  uid: string, cur: AutoTask | undefined, next: AutoTask, edit: NonNullable<TaskUpdatePatch['attachmentEdit']>,
+): Promise<void> {
+  const scratch = _editDirectory(uid, next.id, edit.draftId);
+  const before = new Set(cur?.attachments);
+  const after = new Set(next.attachments);
+  const valid = (names: string[]) => Array.isArray(names) && names.every(name =>
+    typeof name === 'string' && !!name && !name.includes('\0') && _sanitiseFilename(name) === name);
+  if (!valid(edit.added) || !valid(edit.removed)) throw new Error('invalid attachment edit');
+  const added = new Set(edit.added);
+  const removed = new Set(edit.removed);
+  if (edit.added.some(name => !after.has(name)) || edit.removed.some(name => !before.has(name) || after.has(name))
+      || [...after].some(name => !before.has(name) && !added.has(name))
+      || [...before].some(name => !after.has(name) && !removed.has(name))) {
+    throw new Error('attachment list changed');
+  }
+  const target = autoTaskLocationForTask(uid, next.id, next.project_id);
+  const source = cur ? autoTaskLocationForTask(uid, cur.id, cur.project_id) : target;
+  // Keep the existing strict archive-before-delete contract. Missing synced
+  // inputs have no local bytes to archive but can still be detached.
+  requireTaskAttachmentDirectory(source.attachmentsDir, userCloudRoot(uid));
+  const archive = [...removed].filter(name => fs.existsSync(path.join(source.attachmentsDir, name)))
+    .map(name => `${source.attachmentsRelBase}/${name}`);
+  const recycle = archive.length ? await import('./recycle_bin') : undefined;
+  const batch = await recycle?.createAppRecycleBatch(uid, archive, { kind: 'attachment', strict: true });
+  try {
+    await withLocalImportLock(source.attachmentsDir, () =>
+      commitAttachmentFiles(uid, source.attachmentsDir, scratch,
+        { draftId: edit.draftId, added: [...added], removed: [...removed] }, () => _writeOne(uid, next)));
+  } catch (error) {
+    if (batch && recycle) await recycle.deleteRecycleBatch(uid, batch.id).catch(() => log.warn('attachment archive cleanup failed'));
+    throw error;
+  }
+  if (added.size) _inputsReplaced(uid, next);
+  await _clearEditDirectory(scratch).catch(() => log.warn('automation attachment draft cleanup failed'));
+}
 
 export async function listAttachments(uid: string, taskId: string): Promise<string[]> {
   if (!_isValidTaskId(taskId)) return [];
@@ -1407,11 +1666,21 @@ export async function listAttachments(uid: string, taskId: string): Promise<stri
 }
 
 export async function uploadAttachment(
-  uid: string, taskId: string, name: string, buf: Buffer,
+  uid: string, taskId: string, name: string, buf: Buffer, draftId?: string,
 ): Promise<{ ok: true; name: string } | { ok: false; error: string }> {
   if (!_isValidTaskId(taskId)) return { ok: false, error: 'invalid_task_id' };
   const safe = _sanitiseFilename(name);
-  if (!safe) return { ok: false, error: 'invalid_name' };
+  if (!safe || safe.includes('\0')) return { ok: false, error: 'invalid_name' };
+  if (draftId !== undefined) {
+    const draft = _editDirectory(uid, taskId, draftId);
+    try {
+      await writeBytesAtomic(path.join(draft, safe), buf);
+      return { ok: true, name: safe };
+    } catch (error) {
+      log.warn('automation attachment staging failed', logErrorSummary(error));
+      return { ok: false, error: 'upload_failed' };
+    }
+  }
   const loc = findAutoTaskLocation(uid, taskId) || globalAutoTaskLocation(uid, taskId);
   const dir = loc.attachmentsDir;
   try {
@@ -1440,17 +1709,11 @@ export async function deleteAttachment(uid: string, taskId: string, name: string
   }
 }
 
-function _sanitiseFilename(name: string): string {
-  if (typeof name !== 'string') return '';
-  // Attachment names can cross OS boundaries through IPC and cloud-synced
-  // task configs. Treat both separator styles as directory boundaries before
-  // taking the basename so the persisted name is host-independent.
-  const normalized = name.replace(/\\/g, '/');
-  const base = path.posix.basename(normalized).trim();
-  if (!base || base === '.' || base === '..') return '';
-  if (base.startsWith('.')) return '';
-  return base.length > 200 ? base.slice(0, 200) : base;
-}
+const { safeName: _sanitiseFilename, plan: planAttachmentNames } = require('../../renderer/shared/auto-attachment-names.js') as {
+  safeName: (name: string) => string;
+  plan: (names: string[], reserved?: string[]) => string[];
+};
+export { planAttachmentNames };
 
 // ── Due-time computation ────────────────────────────────────────────────
 
@@ -1589,18 +1852,33 @@ function _latestOccurrenceAtOrBefore(task: AutoTask, now: Date): Date | null {
   return null;
 }
 
-/** The occurrence a wake or startup should run late, if any: the most recent
- *  boundary at most `CATCH_UP_WINDOW_MS` old that falls after the last run,
- *  creation, and latest edit, is still allowed by the end condition, and
- *  belongs to this device. An edit or re-enable never scheduled the earlier
- *  boundary, so a restart must not resurrect it. */
-function _catchUpBoundary(task: AutoTask, now: Date): Date | null {
+function _catchUpSince(task: AutoTask): string {
+  // Older clients may copy the marker through a schedule edit. Only trust it
+  // for the definition that wrote it. Unknown history keeps the old cutoff.
+  const revision = task.definition_updated_at ?? task.updated_at;
+  const since = task.catch_up_since;
+  if (since?.definition_at === revision && recordRevision(since.at)) return since.at;
+  return task.enabled_change ? revision : task.updated_at;
+}
+
+function _updateCatchUpSince(current: AutoTask, next: AutoTask): void {
+  if (!_schedulesEqual(current.schedule, next.schedule) || current.device_id !== next.device_id
+    || !isDeepStrictEqual(current.end_condition, next.end_condition)) {
+    delete next.catch_up_since;
+  } else {
+    next.catch_up_since = { at: _catchUpSince(current), definition_at: next.updated_at };
+  }
+}
+
+/** Select the latest miss through the end of loading. Measure its age at
+ *  wake/startup so disk I/O and the settling delay cannot shorten the window. */
+function _catchUpBoundary(task: AutoTask, now: Date, restoredAt = now): Date | null {
   if (!task.enabled) return null;
   if (task.device_id && task.device_id !== getCurrentDevice().id) return null;
   const boundary = _latestOccurrenceAtOrBefore(task, now);
   if (!boundary) return null;
-  if (now.getTime() - boundary.getTime() > CATCH_UP_WINDOW_MS) return null;
-  for (const covered of [task.last_run_at, task.schedule_anchor_at, task.created_at, task.updated_at]) {
+  if (restoredAt.getTime() - boundary.getTime() > CATCH_UP_WINDOW_MS) return null;
+  for (const covered of [task.last_run_at, task.schedule_anchor_at, task.created_at, _catchUpSince(task), task.enabled_change?.at]) {
     const coveredMs = covered ? new Date(covered).getTime() : NaN;
     if (!Number.isNaN(coveredMs) && coveredMs >= boundary.getTime()) return null;
   }
@@ -1730,10 +2008,11 @@ function _buildSeedText(task: AutoTask): string {
   const messageParts = task.message_parts
     ? _normaliseMessageParts(task.message_parts)
     : null;
-  let text = messageParts
-    ? _messagePartsSeedText(messageParts)
-    : (task.content || '').trim();
-  if (!messageParts) {
+  let text: string;
+  if (Array.isArray(messageParts)) {
+    text = _messagePartsSeedText(messageParts);
+  } else {
+    text = (task.content || '').trim();
     if (task.skill && task.skill.name) {
       const name = task.skill.name;
       text = _formatSeedPrefix(
@@ -1817,7 +2096,7 @@ function _buildFireTitle(task: AutoTask, catchUp = false): string {
 
 type FireTaskResult =
   | { ok: true; cid: string }
-  | { ok: false; error: 'conv_create_failed' | 'attachments_unavailable' | 'send_not_ok' | 'send_threw' };
+  | { ok: false; error: 'conv_create_failed' | 'attachments_unavailable' | 'send_not_ok' | 'send_threw'; reason?: LaunchFailureReason };
 
 export type AutoFireSource = 'scheduled' | 'manual';
 export type AutoFireErrorCode =
@@ -1841,7 +2120,82 @@ type ScheduledFire = {
   catchUp: boolean;
 };
 
-const _launches = new Map<string, Promise<FireTaskResult>>();
+// Track same-name attachment replacements only while a launch is in flight.
+const _launches = new Map<string, { tail: Promise<FireTaskResult>; inputsChangedAt?: string }>();
+
+function _inputsReplaced(uid: string, task: AutoTask): void {
+  const launch = _launches.get(JSON.stringify([uid, task.id]));
+  if (launch) launch.inputsChangedAt = task.updated_at;
+}
+
+function _inputsReplacedSince(uid: string, task: AutoTask): boolean {
+  const changed = _launches.get(JSON.stringify([uid, task.id]))?.inputsChangedAt;
+  return !!changed && recordRevision(changed) > recordRevision(task.updated_at);
+}
+
+function _sameLaunchDefinition(current: AutoTask, original: AutoTask): boolean {
+  if (!isDeepStrictEqual(automationEnableChoice(current), automationEnableChoice(original))) return false;
+  if (current.updated_at === original.updated_at && current.definition_updated_at === original.definition_updated_at) return true;
+  if (current.title === original.title) return false;
+  // Allow only a label change. A rename also advances catch-up bookkeeping.
+  const execution = (task: AutoTask) => {
+    const definition = recordDefinition(task, 'automation');
+    delete definition.title;
+    delete definition.catch_up_since;
+    return definition;
+  };
+  return isDeepStrictEqual(execution(current), execution(original));
+}
+
+function _claimIsCurrent(current: AutoTask, requested: AutoTask, scheduled?: ScheduledFire): boolean {
+  return !scheduled || (
+    current.last_run_at === scheduled.admittedAt.toISOString()
+    && current.enabled === (requested.schedule.type !== 'one_time')
+    && _sameLaunchDefinition(current, requested) && current.project_id === requested.project_id
+    && current.device_id === requested.device_id && _schedulesEqual(current.schedule, requested.schedule)
+    && !_schedulerSuspended
+  );
+}
+
+async function _recordLaunchFailure(
+  uid: string, task: AutoTask, atMs: number, reason: LaunchFailureReason, epoch: number | undefined,
+  scheduled?: ScheduledFire,
+): Promise<void> {
+  const active = () => schedulerEpochIsCurrent(epoch) && !_schedulerSuspended && (!hasActiveUser() || isActiveUser(uid));
+  if (!active()) return;
+  try {
+    const saved = await _runExclusive(uid, async () => {
+      // Missing means deleted. A repeated I/O fault can still be recorded
+      // against the verified task snapshot. Display requires the same creation.
+      const current = await _readOne(uid, task.id, undefined, true).catch(error => {
+        log.warn('automation history revalidation unavailable', logErrorSummary(error));
+        return undefined;
+      });
+      if (current === null || !active()) return false;
+      if (current) {
+        if (current.created_at !== task.created_at) return false;
+        if (scheduled && !_claimIsCurrent(current, task, scheduled)) return false;
+        if (!scheduled && (!current.enabled || _scheduleStateKey(current) !== _scheduleStateKey(task))) return false;
+      }
+      if (task.device_id && task.device_id !== getCurrentDevice().id) return false;
+      if (scheduled && recordRevision((current ?? task).last_run?.started_at) >= atMs) return false;
+      const rows = await _launchReceipts(uid);
+      const createdAtMs = recordRevision(task.created_at);
+      if (!active() || rows.some(row => row.taskId === task.id && row.createdAtMs === createdAtMs && row.atMs === atMs)) return false;
+      rows.push({ taskId: task.id, createdAtMs, atMs, reason });
+      rows.sort((a, b) => b.atMs - a.atMs);
+      await writeJson(userAutomationLaunchFailuresFile(uid), rows.slice(0, MAX_LAUNCH_RECEIPTS));
+      return true;
+    });
+    // Normal launch failures already refresh the UI through fire_failed.
+    // Expiring a retry is a history change, not another dispatch attempt.
+    if (saved && reason === 'schedule_failed' && active()) {
+      _emitFire({ type: 'launch_missed', user_id: uid, task_id: task.id });
+    }
+  } catch (error) {
+    log.warn('automation launch history write failed', logErrorSummary(error));
+  }
+}
 
 async function _fireTask(
   uid: string,
@@ -1855,11 +2209,11 @@ async function _fireTask(
   const previous = _launches.get(key);
   // Both trigger sources share conversation selection and admission. The
   // promise ends when send acknowledges admission, before the Agent finishes.
-  const launch = (previous?.catch(() => {}) ?? Promise.resolve()).then(() =>
+  const launch = (previous?.tail.catch(() => {}) ?? Promise.resolve()).then(() =>
     _launchTask(uid, task, source, startedAt, fireEpoch, scheduled));
-  _launches.set(key, launch);
+  _launches.set(key, { tail: launch, inputsChangedAt: previous?.inputsChangedAt });
   try { return await launch; }
-  finally { if (_launches.get(key) === launch) _launches.delete(key); }
+  finally { if (_launches.get(key)?.tail === launch) _launches.delete(key); }
 }
 
 async function _launchTask(
@@ -1869,7 +2223,15 @@ async function _launchTask(
   const catchUp = scheduled?.catchUp ?? false;
   const catchUpMark = catchUp ? { catch_up: true as const } : {};
   let cid = '';
-  const emitFailure = (errorCode: AutoFireErrorCode): void => {
+  const task = await _readOne(uid, requested.id, undefined, !!scheduled);
+  const claimIsCurrent = (current: AutoTask) => _claimIsCurrent(current, requested, scheduled);
+  const launchIsCurrent = () => (!hasActiveUser() || isActiveUser(uid))
+    && (!scheduled || schedulerEpochIsCurrent(fireEpoch));
+  let preparingRun: Promise<void> | undefined;
+  const fail = async (errorCode: Extract<FireTaskResult, { ok: false }>['error'], reason?: LaunchFailureReason): Promise<FireTaskResult> => {
+    if (scheduled && reason && !preparingRun) {
+      await _recordLaunchFailure(uid, requested, startedAt, reason, fireEpoch, scheduled);
+    }
     _emitFire({
       type: 'fire_failed',
       source,
@@ -1880,23 +2242,11 @@ async function _launchTask(
       error_code: errorCode,
       duration_ms: Math.max(0, Date.now() - startedAt),
     });
+    return { ok: false, error: errorCode, ...(reason && reason !== errorCode ? { reason } : {}) };
   };
-  const task = await _readOne(uid, requested.id);
-  // A one-time occurrence legitimately disables its task when it is claimed.
-  // Use that occurrence's receipt as well as the task version.
-  const claimIsCurrent = (current: AutoTask) => !scheduled || (
-    current.last_run_at === scheduled.admittedAt.toISOString()
-    && current.enabled === (requested.schedule.type !== 'one_time')
-    && current.updated_at === requested.updated_at && current.project_id === requested.project_id
-    && current.device_id === requested.device_id && _schedulesEqual(current.schedule, requested.schedule)
-    && !_schedulerSuspended
-  );
-  const launchIsCurrent = () => (!hasActiveUser() || isActiveUser(uid))
-    && (!scheduled || schedulerEpochIsCurrent(fireEpoch));
   if (!task || task.created_at !== requested.created_at || !launchIsCurrent()
       || !claimIsCurrent(task)) {
-    emitFailure('send_not_ok');
-    return { ok: false, error: 'send_not_ok' };
+    return fail('send_not_ok');
   }
   let retries = 0;
   let retryDeadline = startedAt + 10_000;
@@ -1911,7 +2261,7 @@ async function _launchTask(
     if (!retryContextActive()) return false;
     const current = await _readOne(uid, task.id);
     if (!retryContextActive() || !current || current.created_at !== task.created_at
-      || current.updated_at !== task.updated_at || current.project_id !== task.project_id
+      || !_sameLaunchDefinition(current, task) || current.project_id !== task.project_id
       || current.device_id !== task.device_id || !_schedulesEqual(task.schedule, current.schedule)) return false;
     if (await _validateProjectScope(uid, current).catch(() => 'unavailable') || !retryContextActive()) return false;
     if (!scheduled) return current.enabled === task.enabled;
@@ -1948,13 +2298,11 @@ async function _launchTask(
       if (conversation) cid = boundCid;
     } catch (error) {
       log.warn(`fire conversation lookup failed uid=${maskId(uid)} id=${task.id}`, logErrorSummary(error));
-      emitFailure('send_not_ok');
-      return { ok: false, error: 'send_not_ok' };
+      return fail('send_not_ok', 'not_sent');
     }
   }
   if (!launchIsCurrent() || (retriedLookup && !await retryStillAllowed())) {
-    emitFailure('send_not_ok');
-    return { ok: false, error: 'send_not_ok' };
+    return fail('send_not_ok', 'not_sent');
   }
   const reused = !!cid;
   if (!reused) {
@@ -1975,8 +2323,7 @@ async function _launchTask(
       } catch (error) {
         if (await retryCreation(error)) continue;
         log.error(`fire conv-create failed uid=${maskId(uid)} id=${task.id}`, logErrorSummary(error));
-        emitFailure('conv_create_failed');
-        return { ok: false, error: 'conv_create_failed' };
+        return fail('conv_create_failed', 'create_failed');
       }
     }
   }
@@ -2001,7 +2348,7 @@ async function _launchTask(
     }
     catch (e) { log.warn(`fire rollback failed uid=${maskId(uid)} id=${task.id} cid=${maskId(cid)} reason=${reason}`, logErrorSummary(e)); }
   };
-  let attachmentNames: string[];
+  let attachmentNames: string[] | null;
   try {
     attachmentNames = await _copyAttachmentsForFire(uid, task, cid);
   } catch (err) {
@@ -2009,8 +2356,11 @@ async function _launchTask(
       user_id: maskId(uid), task_id: maskId(task.id), error: logErrorSummary(err),
     });
     await rollbackEmptyConv('attachments_unavailable');
-    emitFailure('attachments_unavailable');
-    return { ok: false, error: 'attachments_unavailable' };
+    return fail('attachments_unavailable', 'attachments_unavailable');
+  }
+  if (!attachmentNames) {
+    await rollbackEmptyConv('trigger_changed_before_copy');
+    return fail('send_not_ok', 'not_sent');
   }
   // Grant handoff access after the inputs for this run have been prepared.
   await _grantHandoffRoot(uid, task, cid);
@@ -2021,16 +2371,19 @@ async function _launchTask(
   await _bindTaskBrowserWindow(uid, cid, task.id);
   if (!launchIsCurrent() || ((retries || retriedLookup) && !await retryStillAllowed())) {
     await rollbackEmptyConv('trigger_changed_during_creation');
-    emitFailure('send_not_ok');
-    return { ok: false, error: 'send_not_ok' };
+    return fail('send_not_ok', 'not_sent');
   }
+  // Compare the saved enable choice. A concurrent one-time claim can turn
+  // enabled off without changing that choice or invalidating a manual run.
+  const sameTask = (current: AutoTask) => current.created_at === task.created_at && current.project_id === task.project_id;
+  const matchesLaunch = (current: AutoTask) => sameTask(current) && launchIsCurrent() && claimIsCurrent(current)
+    && (scheduled !== undefined || _sameLaunchDefinition(current, task))
+    && !_inputsReplacedSince(uid, task);
   if (!reused) {
     try {
       bindingWritten = await _runExclusive(uid, async () => {
         const current = await _readOne(uid, task.id);
-        if (!current || current.created_at !== task.created_at || current.updated_at !== task.updated_at
-            || current.project_id !== task.project_id || current.conversation_id !== task.conversation_id
-            || !launchIsCurrent() || !claimIsCurrent(current)) return false;
+        if (!current || !matchesLaunch(current) || current.conversation_id !== task.conversation_id) return false;
         await _writeOne(uid, { ...current, conversation_id: cid });
         return true;
       });
@@ -2039,23 +2392,35 @@ async function _launchTask(
     }
     if (!bindingWritten || !launchIsCurrent()) {
       await rollbackEmptyConv('binding_failed');
-      emitFailure('send_not_ok');
-      return { ok: false, error: 'send_not_ok' };
+      return fail('send_not_ok', 'not_sent');
     }
   }
+  const sameConversation = (current: AutoTask) => current.conversation_id === (reused ? task.conversation_id : cid);
+  const stillBound = (current: AutoTask) => matchesLaunch(current) && sameConversation(current);
+  const rejectChangedLaunch = async () => {
+    await rollbackEmptyConv('trigger_changed_before_dispatch');
+    return fail('send_not_ok', 'not_sent');
+  };
+  const latest = reused ? await _readOne(uid, task.id) : undefined;
+  if ((reused && (!latest || !stillBound(latest))) || !launchIsCurrent()) return rejectChangedLaunch();
+  let superseded = false;
   const terminal = _watchRunTerminal(uid, task.id, cid);
-  let preparingRun: Promise<void> | undefined;
   const prepareRun = (run?: { runId: string; directMessageId?: string }): Promise<void> => preparingRun ||= (async () => {
     // The accepted send prepares its facts before recipient work is queued:
     // native and CLI context assembly can both run before send() returns.
     if (run?.runId) terminal.join(run);
     const runStartedAt = new Date(startedAt).toISOString();
     try {
-      const runCount = await recordRunStart(uid, task.id, cid, runStartedAt);
+      // The send itself may await work. Recheck under the start write lock,
+      // before the bus queues work, without holding a lock across the send.
+      // A late acknowledgement without a dispatch callback has already been
+      // accepted. A scheduler restart must not erase its run facts.
+      const runCount = await recordRunStart(uid, task.id, cid, runStartedAt,
+        run ? stillBound : current => sameTask(current) && sameConversation(current));
       if (runCount !== undefined) terminal.admit(runStartedAt, runCount);
-      else terminal.cancel();
+      else superseded = !!run;
     } catch (err) {
-      terminal.cancel();
+      await terminal.cancel();
       log.warn(`run start record failed uid=${maskId(uid)} id=${task.id}`, logErrorSummary(err));
     }
   })();
@@ -2066,24 +2431,26 @@ async function _launchTask(
       beforeDispatch: async run => {
         if (retries && !await retryStillAllowed()) throw new Error('automation trigger no longer current');
         await prepareRun(run);
+        if (superseded) throw new Error('Automation changed before dispatch');
       },
       retryBeforeEnqueue: retryCreation,
       automationRecipient: { id: seed.recipientId, initializeReplyTarget: !reused },
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
     });
     if (!res.ok) {
-      terminal.cancel();
+      await terminal.cancel();
       log.warn(`fire send failed uid=${maskId(uid)} id=${task.id} cid=${maskId(cid)}`, logErrorSummary(res.error || 'unknown'));
+      if (superseded) return rejectChangedLaunch();
       if (res.admission_rejected) await rollbackEmptyConv('send_not_ok');
-      emitFailure('send_not_ok');
-      return { ok: false, error: 'send_not_ok' };
+      return fail('send_not_ok', !res.admission_rejected ? 'unconfirmed'
+        : res.rejection_code === 'agent_disabled' ? 'agent_disabled' : 'not_sent');
     }
     log.info(`fired uid=${maskId(uid)} id=${task.id} cid=${maskId(cid)} project=${task.project_id || '-'} reused=${reused ? 1 : 0} attachments=${attachmentNames.length}${catchUp ? ' catch_up=1' : ''}`);
     // A successful send without recipient dispatch still counts as before.
     // The shared promise prevents recording an ordinary dispatch twice.
     await prepareRun();
     // Without dispatch no bus run was named, so no terminal can close it.
-    if (!terminal.joined()) terminal.cancel();
+    if (!terminal.joined()) await terminal.cancel();
     _emitFire({
       type: 'conv_created',
       source,
@@ -2095,10 +2462,10 @@ async function _launchTask(
     });
     return { ok: true, cid };
   } catch (err) {
-    terminal.cancel();
+    await terminal.cancel();
+    if (superseded) return rejectChangedLaunch();
     log.error(`fire send threw uid=${maskId(uid)} id=${task.id} cid=${maskId(cid)}`, logErrorSummary(err));
-    emitFailure('send_threw');
-    return { ok: false, error: 'send_threw' };
+    return fail('send_threw', 'unconfirmed');
   }
 }
 
@@ -2132,13 +2499,24 @@ export async function runTaskNow(
   return _fireTask(uid, task, 'manual');
 }
 
-async function _copyAttachmentsForFire(uid: string, task: AutoTask, cid: string): Promise<string[]> {
+async function _copyAttachmentsForFire(uid: string, task: AutoTask, cid: string): Promise<string[] | null> {
   const want = Array.isArray(task.attachments) ? task.attachments.map(_sanitiseFilename) : [];
   if (!want.length) return [];
   if (want.includes('') || !_isValidTaskId(task.id)) throw new Error('invalid automation attachment');
-  const srcDir = autoTaskLocationForTask(uid, task.id, task.project_id).attachmentsDir;
-  const destDir = chatAttachmentDirForConversation(uid, cid, task.project_id);
-  return copyConversationAttachments(srcDir, destDir, userCloudRoot(uid), want);
+  const loc = autoTaskLocationForTask(uid, task.id, task.project_id);
+  // Serialize against edits of this task without blocking unrelated tasks
+  // while a large input is copied into the execution conversation.
+  return withLocalImportLock(loc.attachmentsDir, async () => {
+    const current = await _readOne(uid, task.id, loc);
+    if (!current || _inputsReplacedSince(uid, task) || !isDeepStrictEqual(current.attachments, task.attachments)) {
+      throw new Error('automation inputs changed');
+    }
+    if (!_sameLaunchDefinition(current, task)
+        || current.created_at !== task.created_at
+        || current.project_id !== task.project_id) return null;
+    const destDir = chatAttachmentDirForConversation(uid, cid, task.project_id);
+    return copyConversationAttachments(loc.attachmentsDir, destDir, userCloudRoot(uid), want);
+  });
 }
 
 // ── Fire pub/sub (renderer-side refresh hook) ───────────────────────────
@@ -2165,12 +2543,20 @@ export type AutoFireEvent =
       duration_ms?: number;
     };
 
+export type AutoTaskEvent = AutoFireEvent | { type: 'launch_missed'; user_id: string; task_id: string };
 type FireListener = (ev: AutoFireEvent) => void;
-const _fireListeners = new Set<FireListener>();
+const _fireListeners = new Set<(ev: AutoTaskEvent) => void>();
+
+export function subscribeAutoTaskEventsForUser(uid: string, fn: (ev: AutoTaskEvent) => void): () => void {
+  const listener = (ev: AutoTaskEvent) => { if (ev.user_id === uid) fn(ev); };
+  _fireListeners.add(listener);
+  return () => { _fireListeners.delete(listener); };
+}
 
 export function subscribeFires(fn: FireListener): () => void {
-  _fireListeners.add(fn);
-  return () => { _fireListeners.delete(fn); };
+  const listener = (ev: AutoTaskEvent) => { if (ev.type !== 'launch_missed') fn(ev); };
+  _fireListeners.add(listener);
+  return () => { _fireListeners.delete(listener); };
 }
 
 export function subscribeFiresForUser(uid: string, fn: FireListener): () => void {
@@ -2179,7 +2565,7 @@ export function subscribeFiresForUser(uid: string, fn: FireListener): () => void
   });
 }
 
-function _emitFire(ev: AutoFireEvent): void {
+function _emitFire(ev: AutoTaskEvent): void {
   for (const fn of _fireListeners) {
     try { fn(ev); }
     catch (err) { log.warn(`fire listener threw`, logErrorSummary(err)); }
@@ -2191,8 +2577,8 @@ function _emitFire(ev: AutoFireEvent): void {
 // Per-task setTimeout, no polling. Each enabled own-device task gets a
 // single timer set for its next due time (capped at MAX_TIMEOUT_MS so
 // system sleep/wake self-corrects within an hour). When the timer fires,
-// the task is re-read (config may have changed), `isDue` is re-checked
-// against the current wall clock, and if due, fired; then a fresh timer
+// the task is re-read (config may have changed), and the occurrence is
+// revalidated before firing; then a fresh timer
 // is registered for the next occurrence. CRUD operations explicitly
 // cancel + re-register the affected task's timer so changes apply
 // immediately without waiting for any tick.
@@ -2219,16 +2605,17 @@ const CATCH_UP_DELAY_MS = 60 * 1000;
 export const AUTO_TASK_CATCH_UP_DELAY_MS = CATCH_UP_DELAY_MS;
 export const AUTO_TASK_CATCH_UP_WINDOW_MS = CATCH_UP_WINDOW_MS;
 
-type ArmedTimer = {
-  handle: NodeJS.Timeout;
-  /** Actual schedule boundary, not the capped one-hour wake-up time. */
+type TimerSchedule = {
+  /** Callback time before the one-hour cap is applied. */
   dueAtMs: number;
   /** Only scheduling inputs. Content-only syncs may preserve the timer, while
    *  schedule, run-state, end-condition, or device changes must rebuild it. */
   scheduleStateKey: string;
-  /** Missed boundary this timer runs late; absent for on-time timers. */
-  catchUpBoundaryMs?: number;
+  readRetry?: { firstDueAtMs: number; delayMs: number; refreshOnly: boolean };
+  occurrence?: { kind: 'calendar' | 'catch_up'; atMs: number }
+    | { kind: 'admission_retry'; atMs: number; catchUp: boolean };
 };
+type ArmedTimer = TimerSchedule & { handle: NodeJS.Timeout };
 
 type SchedulerPowerMonitor = {
   on: (event: 'suspend' | 'resume', listener: () => void) => unknown;
@@ -2428,18 +2815,29 @@ function _scheduleStateKey(task: AutoTask): string {
   ].join('\u0000');
 }
 
-/** Arm one capped wait toward an already-computed schedule boundary. A
- *  `catchUpBoundaryMs` marks the wait as a late run of that missed boundary. */
-function _armTimerAt(
-  uid: string,
-  taskId: string,
-  dueAtMs: number,
-  scheduleStateKey: string,
-  catchUpBoundaryMs?: number,
-): void {
+function _timerBoundary(task: AutoTask, now: Date, timer?: TimerSchedule): Date | null {
+  const occurrence = timer?.occurrence;
+  const baseline = _scheduleBaseline(task);
+  if (!occurrence) return _dueBoundary(task, now, baseline);
+  const delay = now.getTime() - occurrence.atMs;
+  // A wake/startup catch-up qualified before the settling delay. Suspend
+  // discards that timer, so the next wake evaluates a fresh window.
+  if (delay < 0 || (occurrence.kind !== 'catch_up' && delay > CATCH_UP_WINDOW_MS)
+    || timer.scheduleStateKey !== _scheduleStateKey(task)) return null;
+  // Wake already selected the missed occurrence. Revalidate that exact
+  // boundary without treating subsequent content edits as schedule changes.
+  // A delayed callback can cross midnight or skip hourly intervals.
+  const original = new Date(occurrence.atMs);
+  const due = _dueBoundary(task, original, baseline);
+  const boundary = due && task.schedule.type === 'hourly' ? _latestOccurrenceAtOrBefore(task, original) : due;
+  return boundary?.getTime() === occurrence.atMs ? boundary : null;
+}
+
+/** Arm one capped wait toward the callback while retaining its occurrence. */
+function _armTimerAt(uid: string, taskId: string, timer: TimerSchedule): void {
   if (_schedulerSuspended) return;
   const now = new Date();
-  const wait = dueAtMs - now.getTime();
+  const wait = timer.dueAtMs - now.getTime();
   const delay = Math.max(0, Math.min(wait, MAX_TIMEOUT_MS));
   const schedulerEpoch = _schedulerEpoch;
   let handle: NodeJS.Timeout;
@@ -2447,16 +2845,11 @@ function _armTimerAt(
     // A CRUD or sync reschedule may replace this timer after its callback is
     // already queued. Only the currently armed handle may advance the task.
     if (_timers.get(taskId)?.handle !== handle) return;
-    _onTimerFire(uid, taskId, dueAtMs, scheduleStateKey, schedulerEpoch, catchUpBoundaryMs)
+    _onTimerFire(uid, taskId, timer, schedulerEpoch)
       .catch((err) => log.warn(`timer fire threw id=${taskId}`, logErrorSummary(err)));
   }, delay);
   if (typeof (handle as any).unref === 'function') (handle as any).unref();
-  _timers.set(taskId, {
-    handle,
-    dueAtMs,
-    scheduleStateKey,
-    ...(catchUpBoundaryMs !== undefined ? { catchUpBoundaryMs } : {}),
-  });
+  _timers.set(taskId, { ...timer, handle });
 }
 
 /** Register / refresh the timer for a single task. Idempotent: existing
@@ -2466,6 +2859,19 @@ function _scheduleTask(uid: string, task: AutoTask, baselineOverride?: Date | nu
   // scheduler is running, only the active account may touch the process-wide
   // timer map. Different accounts may legitimately contain the same task id.
   if (_started && !isActiveUser(uid)) return;
+  const prior = _timers.get(task.id);
+  // As in live sync, last_run_at cannot reconstruct a restored hourly wait
+  // or a pending wake-up. Admission will read the latest saved content.
+  const scheduleStateKey = _scheduleStateKey(task);
+  if (prior && prior.scheduleStateKey === scheduleStateKey) {
+    const now = Date.now();
+    if (prior.dueAtMs < now) {
+      // A queued callback may already be due. Keep its original occurrence.
+      _cancelTimer(task.id);
+      _armTimerAt(uid, task.id, { dueAtMs: now, scheduleStateKey, occurrence: prior.occurrence, readRetry: prior.readRetry });
+    }
+    return;
+  }
   _cancelTimer(task.id);
   if (_schedulerSuspended) return;
   if (!task.enabled) return;
@@ -2474,7 +2880,13 @@ function _scheduleTask(uid: string, task: AutoTask, baselineOverride?: Date | nu
   const lastRun = baselineOverride === undefined ? _scheduleBaseline(task) : baselineOverride;
   const nextDue = _nextDueAt(task, now, lastRun);
   if (!nextDue) return;
-  _armTimerAt(uid, task.id, nextDue.getTime(), _scheduleStateKey(task));
+  const type = task.schedule.type;
+  const calendar = type === 'daily' || type === 'weekly' || type === 'monthly';
+  const boundary = calendar ? _dueBoundary(task, nextDue, lastRun) : null;
+  _armTimerAt(uid, task.id, {
+    dueAtMs: nextDue.getTime(), scheduleStateKey,
+    ...(boundary ? { occurrence: { kind: 'calendar', atMs: boundary.getTime() } } : {}),
+  });
 }
 
 /** Fire handler: re-read the task (may have been edited since scheduled),
@@ -2482,30 +2894,70 @@ function _scheduleTask(uid: string, task: AutoTask, baselineOverride?: Date | nu
 async function _onTimerFire(
   uid: string,
   taskId: string,
-  expectedDueAtMs?: number,
-  expectedScheduleStateKey?: string,
+  timer?: TimerSchedule,
   schedulerEpoch?: number,
-  catchUpBoundaryMs?: number,
 ): Promise<void> {
   _timers.delete(taskId);
   if (!schedulerEpochIsCurrent(schedulerEpoch)) return;
   const now = new Date();
-  if (expectedDueAtMs !== undefined && now.getTime() < expectedDueAtMs) {
+  if (timer && now.getTime() < timer.dueAtMs) {
     // MAX_TIMEOUT_MS is only a checkpoint for long waits. Keep the original
     // schedule boundary intact and do not re-run due logic against persisted
     // last_run_at, which may intentionally predate a skipped occurrence.
-    _armTimerAt(uid, taskId, expectedDueAtMs, expectedScheduleStateKey || '', catchUpBoundaryMs);
+    _armTimerAt(uid, taskId, timer);
     return;
   }
-  const task = await _readOne(uid, taskId);
+  // Reuse the task's single timer. Never replace a newer edit, sync or
+  // account's timer while the read was in flight.
+  const readForTimer = async (refreshOnly: boolean): Promise<AutoTask | null> => {
+    try {
+      return await _readOne(uid, taskId, undefined, true);
+    } catch (err) {
+      if (!timer || !schedulerEpochIsCurrent(schedulerEpoch) || _schedulerSuspended
+        || (_started && !isActiveUser(uid)) || _timers.has(taskId)) return null;
+      const prior = timer.readRetry;
+      const delayMs = prior ? Math.min(MAX_TIMEOUT_MS, prior.delayMs * 2) : CATCH_UP_DELAY_MS;
+      if (!prior) log.warn('scheduled config read failed, retrying', logErrorSummary(err));
+      _armTimerAt(uid, taskId, {
+        ...timer, dueAtMs: Date.now() + delayMs,
+        readRetry: { firstDueAtMs: prior?.firstDueAtMs ?? timer.dueAtMs, delayMs, refreshOnly },
+      });
+      return null;
+    }
+  };
+  const task = await readForTimer(timer?.readRetry?.refreshOnly ?? false);
   if (!schedulerEpochIsCurrent(schedulerEpoch)) return;
   if (!task) return;
-  const catchUp = catchUpBoundaryMs !== undefined;
-  // A late run re-checks its occurrence now: a run, edit, disable, or another
-  // scheduler's claim since arming means nothing is missed any more.
-  const dueBoundary = catchUp
-    ? _catchUpBoundary(task, now)
-    : _dueBoundary(task, now, _scheduleBaseline(task));
+  // An unreadable config can leave an older live timer in place. Recheck
+  // one-time and hourly schedules too, even without a calendar occurrence.
+  if (timer && timer.scheduleStateKey !== _scheduleStateKey(task)) {
+    if (!_timers.has(taskId)) _scheduleTask(uid, task, _baselineWithoutBackfill(task, now));
+    return;
+  }
+  const occurrence = timer?.occurrence;
+  const retryStart = occurrence?.kind === 'admission_retry' ? occurrence.atMs : timer?.readRetry?.firstDueAtMs;
+  if (timer && retryStart !== undefined) {
+    if (_timers.has(taskId)) return;
+    const retry = timer.readRetry;
+    // An admission retry may itself have failed to read. Preserve the
+    // original occurrence across both delays. A refresh never runs a task.
+    const atMs = occurrence?.atMs ?? retryStart;
+    const expired = now.getTime() - retryStart > CATCH_UP_WINDOW_MS
+      || (occurrence?.kind === 'calendar' && now.getTime() - atMs > CATCH_UP_WINDOW_MS);
+    if (retry?.refreshOnly || expired) {
+      // A slow history write must not delay or overwrite the next timer.
+      _scheduleTask(uid, task, _baselineWithoutBackfill(task, now));
+      if (expired && !retry?.refreshOnly) {
+        await _recordLaunchFailure(uid, task, atMs, 'schedule_failed', schedulerEpoch);
+      }
+      return;
+    }
+  }
+  const dueBoundary = _timerBoundary(task, now, timer);
+  const fixedOccurrence = occurrence !== undefined;
+  const catchUp = occurrence?.kind === 'catch_up'
+    || (occurrence?.kind === 'admission_retry' && occurrence.catchUp)
+    || Boolean(fixedOccurrence && dueBoundary && _localDateKey(dueBoundary) !== _localDateKey(now));
   let claimedElsewhereBoundary: Date | null = null;
   const canFireHere = !_schedulerSuspended
     && task.enabled
@@ -2522,12 +2974,12 @@ async function _onTimerFire(
       try {
         // Stamp last_run_at FIRST (and disable on one_time) so a slow fire
         // can't get re-picked by a future re-schedule.
-        admitted = await _markRan(uid, taskId, now, dueBoundary, catchUp, schedulerEpoch);
+        admitted = await _markRan(uid, taskId, now, dueBoundary, timer, schedulerEpoch);
         if (!admitted) {
           _releaseFireBoundaryClaim(uid, task, dueBoundary);
-          const fresh = await _readOne(uid, taskId);
-          if (fresh && schedulerEpochIsCurrent(schedulerEpoch)) {
-            _scheduleTask(uid, fresh, catchUp ? _baselineWithoutBackfill(fresh, new Date()) : undefined);
+          const fresh = await readForTimer(true);
+          if (fresh && schedulerEpochIsCurrent(schedulerEpoch) && !(fixedOccurrence && _timers.has(taskId))) {
+            _scheduleTask(uid, fresh, catchUp || fixedOccurrence ? _baselineWithoutBackfill(fresh, new Date()) : undefined);
           }
           return;
         }
@@ -2544,24 +2996,28 @@ async function _onTimerFire(
           error_code: 'mark_ran_failed',
           duration_ms: Math.max(0, Date.now() - markStartedAt),
         });
-        const fresh = await _readOne(uid, taskId);
-        if (!schedulerEpochIsCurrent(schedulerEpoch)) return;
-        if (fresh && catchUp) {
-          // Retry the same late run after the settle delay; an on-time timer
-          // could not find a boundary that is already in the past. Like
-          // `_scheduleTask`, never re-arm across a suspend or account switch.
-          if (_started && !isActiveUser(uid)) return;
-          _cancelTimer(taskId);
-          _armTimerAt(uid, taskId, Date.now() + CATCH_UP_DELAY_MS, _scheduleStateKey(fresh), dueBoundary.getTime());
-        } else if (fresh) {
-          _scheduleTask(uid, fresh);
+        const fresh = await readForTimer(false);
+        if (!fresh || !schedulerEpochIsCurrent(schedulerEpoch) || (_started && !isActiveUser(uid)) || _timers.has(taskId)) return;
+        const scheduleStateKey = _scheduleStateKey(task);
+        if (_scheduleStateKey(fresh) !== scheduleStateKey) {
+          _scheduleTask(uid, fresh, _baselineWithoutBackfill(fresh, new Date()));
+          return;
         }
+        // Retry this uncommitted occurrence after the usual settle delay.
+        // Recomputing the next time immediately would select the overdue run again.
+        _armTimerAt(uid, taskId, {
+          dueAtMs: Date.now() + CATCH_UP_DELAY_MS,
+          scheduleStateKey,
+          occurrence: { kind: 'admission_retry', atMs: dueBoundary.getTime(), catchUp },
+        });
         return;
       }
+      const scheduled = { admittedAt: now, boundary: dueBoundary, epoch: schedulerEpoch, catchUp };
       try {
-        await _fireTask(uid, admitted, 'scheduled', { admittedAt: now, boundary: dueBoundary, epoch: schedulerEpoch, catchUp });
+        await _fireTask(uid, admitted, 'scheduled', scheduled);
       } catch (err) {
         log.warn(`fire failed id=${taskId}`, logErrorSummary(err));
+        await _recordLaunchFailure(uid, admitted, now.getTime(), 'schedule_failed', schedulerEpoch, scheduled);
       }
     }
   }
@@ -2569,16 +3025,16 @@ async function _onTimerFire(
   // is what makes the cap (MAX_TIMEOUT_MS) self-correcting — if the
   // capped timer fired before the actual due time, no fire happens but a
   // new timer goes in for the remaining gap (or up to another MAX cap).
-  const fresh = await _readOne(uid, taskId);
-  if (!fresh || !schedulerEpochIsCurrent(schedulerEpoch)) return;
-  // A late run that is no longer owed must not fall back to back-filling.
+  const fresh = await readForTimer(true);
+  if (!fresh || !schedulerEpochIsCurrent(schedulerEpoch) || (fixedOccurrence && !canFireHere && _timers.has(taskId))) return;
+  // An expired or superseded occurrence must not be armed again.
   const baseline = claimedElsewhereBoundary
-    || (catchUp && !canFireHere ? _baselineWithoutBackfill(fresh, new Date()) : undefined);
+    || ((catchUp || fixedOccurrence) && !canFireHere ? _baselineWithoutBackfill(fresh, new Date()) : undefined);
   _scheduleTask(uid, fresh, baseline);
 }
 
 export function _onTimerFireForTest(uid: string, taskId: string): Promise<void> {
-  return _onTimerFire(uid, taskId, undefined, undefined, _schedulerEpoch);
+  return _onTimerFire(uid, taskId, undefined, _schedulerEpoch);
 }
 
 function _baselineWithoutBackfill(task: AutoTask, now: Date): Date | null {
@@ -2610,29 +3066,37 @@ async function _rescheduleAll(
   // for unchanged scheduling state whether it is future or already runnable;
   // newly synced or materially changed overdue tasks still use restore
   // semantics and never backfill.
-  const armedTimers = mode === 'live_sync'
-    ? new Map(Array.from(_timers, ([id, timer]) => [id, {
-        dueAtMs: timer.dueAtMs,
-        scheduleStateKey: timer.scheduleStateKey,
-        catchUpBoundaryMs: timer.catchUpBoundaryMs,
-      }]))
-    : new Map<string, { dueAtMs: number; scheduleStateKey: string; catchUpBoundaryMs?: number }>();
-  _cancelAllTimers();
-  const tasks = await listTasks(uid);
+  const restoredAt = new Date();
+  const recovery = { unreadable: new Set<string>(), scanFailed: false };
+  const tasks = await _runExclusive(uid, async () =>
+    _migrateLegacyDeviceBindingsIfOwned(uid, await _readAll(uid, false, undefined, recovery)));
   if (!schedulerEpochIsCurrent(schedulerEpoch)) return;
+  // Snapshot only after I/O so a completed callback is never resurrected.
+  const armedTimers = mode === 'live_sync' ? new Map(_timers) : undefined;
+  _cancelAllTimers();
+  if (armedTimers && (recovery.scanFailed || recovery.unreadable.size)) {
+    const loaded = new Set(tasks.map(task => task.id));
+    for (const [id, timer] of armedTimers) {
+      if (!loaded.has(id) && (recovery.scanFailed || recovery.unreadable.has(id))) _armTimerAt(uid, id, timer);
+    }
+  }
   const now = new Date();
   let catchUps = 0;
   for (const t of tasks) {
     if (!schedulerEpochIsCurrent(schedulerEpoch)) return;
-    const priorTimer = armedTimers.get(t.id);
+    const priorTimer = armedTimers?.get(t.id);
     const currentScheduleStateKey = _scheduleStateKey(t);
     if (priorTimer && priorTimer.scheduleStateKey === currentScheduleStateKey) {
-      _armTimerAt(uid, t.id, priorTimer.dueAtMs, currentScheduleStateKey, priorTimer.catchUpBoundaryMs);
+      _armTimerAt(uid, t.id, priorTimer);
       continue;
     }
-    const missed = catchUp && (!_started || isActiveUser(uid)) ? _catchUpBoundary(t, now) : null;
+    const missed = catchUp && (!_started || isActiveUser(uid)) ? _catchUpBoundary(t, now, restoredAt) : null;
     if (missed) {
-      _armTimerAt(uid, t.id, now.getTime() + CATCH_UP_DELAY_MS, currentScheduleStateKey, missed.getTime());
+      _armTimerAt(uid, t.id, {
+        dueAtMs: now.getTime() + CATCH_UP_DELAY_MS,
+        scheduleStateKey: currentScheduleStateKey,
+        occurrence: { kind: 'catch_up', atMs: missed.getTime() },
+      });
       catchUps += 1;
       log.info(`catch-up armed id=${t.id} boundary=${missed.toISOString()}`);
       continue;

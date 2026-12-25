@@ -3,6 +3,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
 
+const rendererEnglish: Record<string, string> = JSON.parse(
+  fs.readFileSync(path.join(__dirname, '../../src/renderer/locales/en.json'), 'utf8'),
+);
+
 type RenderFilesResult = {
   html: string;
   counts: {
@@ -133,8 +137,9 @@ describe('ConversationInfo files tab', () => {
       type Lookup = { ok: true; path: string } | { ok: false; error: string };
       let finishFirst!: (value: Lookup) => void;
       const first = new Promise<Lookup>(resolve => { finishFirst = resolve; });
-      context.window.orkas = { invoke: vi.fn(async (): Promise<Lookup> => ({ ok: true, path: '/workspace/notes.txt' }))
-        .mockReturnValueOnce(first) };
+      context.window.orkas = {};
+      context.window.orkas.invoke = vi.fn(async (): Promise<Lookup> => ({ ok: true, path: '/workspace/notes.txt' }))
+        .mockReturnValueOnce(first);
       context.openChatFileViewer = vi.fn();
       context.uiToast = vi.fn();
       const clickAttachment = () => context.document.getElementById('conversation-info-body').onclick({
@@ -438,6 +443,8 @@ describe('ConversationInfo files tab', () => {
     const root = '/tmp/report-workspace';
     const item = (name: string) => ({ name, relPath: name, path: root + '/' + name, bytes: 4 });
     await renderFilesResult({ history: [], files: { root, items: [item('previous.txt')] } }, async context => {
+      // The notice copy comes from the locale table, not an inline fallback.
+      context.t = (key: string) => rendererEnglish[key] ?? key;
       const info = context.window.ConversationInfo;
       const body = context.document.getElementById('conversation-info-body');
       const originalFetch = context.apiFetch;

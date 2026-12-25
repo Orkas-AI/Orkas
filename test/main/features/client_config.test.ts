@@ -478,6 +478,7 @@ describe('client_config', () => {
 
   it('ships the synchronized public model catalog with compatibility metadata', () => {
     expect(DEFAULT_PROVIDER_MODELS['openai-codex']).toEqual([
+      { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', maxTokens: 128000, maxInputImages: 20 },
       { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', maxTokens: 128000, maxInputImages: 20 },
       { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', maxTokens: 64000, maxInputImages: 20 },
       { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', maxTokens: 64000, maxInputImages: 20 },

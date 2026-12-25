@@ -206,8 +206,10 @@ export function initLogger(): void {
     const transport = (message: LogMessage) => {
       if (!delivery.canAccept(message.level)) { delivery.noteDrop(); return; }
       try {
+        const scope = typeof message.scope === 'string' ? sanitizeLogTextForUpload(message.scope.slice(0, 128)) : '';
         delivery.send({
-          level: message.level, scope: typeof message.scope === 'string' ? sanitizeLogTextForUpload(message.scope.slice(0, 128)) : '',
+          level: message.level,
+          scope,
           date: message.date,
           data: redact(message.data.slice(0, 16), new WeakSet(), { nodes: 0, chars: 0 }, 0, true),
         });
