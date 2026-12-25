@@ -10,7 +10,7 @@ import { conversationLayout, conversationMessageReadFile } from '../../util/proj
 import { fileEditLock } from '../../util/locks';
 import { loadSourceDraft, prepareSourceBatch, validateRegionSourceConversation, assertRegionSourceExecution, ensureSourceSnapshot } from './region-question-source';
 import * as store from './region-question-store';
-import { RegionStateError, canLocateRegion, type RegionBatch, type RegionSource } from './region-question-state';
+import { RegionStateError, canLocateRegion, type RegionBatch, type RegionItemResult, type RegionSource } from './region-question-state';
 import type { GroupMessage } from './visibility';
 import { cropRegionPage } from './region-question-document';
 import * as bus from './bus';
@@ -110,49 +110,84 @@ async function reconcile(uid: string, source: RegionSource, original: RegionBatc
   }
   if (!canonical && (page.nextCursor !== null || (batch.acceptance.status === 'accepted'
     && (!batch.acceptance.recipientId || batch.items.some(item => item.attempts > 0))))) fail('acceptance_unconfirmed');
-  if (!hasRegionBatchWork(uid, source.conversationId, batch.id)) {
+  const active = hasRegionBatchWork(uid, source.conversationId, batch.id);
+  if (!active && batch.items.some(item => item.status === 'running')) {
     batch = await store.recoverStoredBatch(uid, source.conversationId, batch.id);
-    for (const item of batch.items.filter(i => i.status === 'uncertain')) {
-      const replies = page.records.filter(msg => msg.region_item?.batchId === batch.id
-        && msg.region_item.regionId === item.region.id && msg.region_item.attemptId === item.attemptId
-        && msg.turn_end && msg.from !== 'user' && !msg.deleted_at);
+  }
+  const candidates = batch.items.filter(item => item.status === 'failed' || item.status === 'waiting_input'
+    || (!active && item.status === 'uncertain'));
+  if (canonical && candidates.length) {
+    const board = await import('./task_board');
+    const recipient = canonical.to[0];
+    const tasks = (await board.listTasks(uid, source.conversationId)).filter(task => task.cid === source.conversationId
+      && task.created_by === 'user' && task.source_msg_id === batch.id && task.assignee === recipient);
+    const batchReplies = page.records.filter(msg => msg.region_item?.batchId === batch.id
+      && msg.turn_end && msg.from === recipient && !msg.deleted_at);
+    for (const item of candidates) {
+      const attemptId = item.attemptId!;
+      const turnId = item.execution?.turnId ?? attemptId;
+      const matches = tasks.filter(task => task.turn_id === attemptId
+        && (!item.execution || task.task_id === item.execution.taskId));
+      if (matches.length > 1) fail('receipt_conflict');
+      let task = matches.find(row => (row.region_turn_id ?? row.turn_id) === turnId);
+      const replies = batchReplies.filter(msg => msg.region_item?.regionId === item.region.id
+        && msg.region_item.attemptId === attemptId
+        && (msg.turn_id === turnId || (!item.execution && !msg.turn_id))
+        && (!item.execution || msg.task_id === item.execution.taskId));
       if (replies.length > 1) fail('receipt_conflict');
       const reply = replies[0];
-      if (reply?.region_item?.status) batch = await store.settleBatchItem(uid, source.conversationId, batch.id, item.region.id, item.attemptId!,
-        reply.region_item.status === 'failed' ? { status: 'failed', errorCode: 'execution_failed', replyMessageId: reply.id }
-          : { status: 'completed', replyMessageId: reply.id });
-    }
-  }
-  // Older clients treated a completed turn without a final bubble as a failure.
-  // Only the exact item's task receipt can repair that record, never a sibling's success.
-  const candidates = batch.items.filter(item => !item.replyMessageId && (item.status === 'uncertain'
-    || (item.status === 'failed' && item.errorCode === 'execution_failed')));
-  if (canonical && candidates.length) {
-    const { listTasks } = await import('./task_board');
-    const tasks = (await listTasks(uid, source.conversationId)).filter(task => task.cid === source.conversationId
-      && task.created_by === 'user' && task.source_msg_id === batch.id);
-    for (const item of candidates) {
-      const matches = tasks.filter(task => task.turn_id === item.attemptId);
-      if (matches.length === 1 && matches[0].status === 'done') {
-        batch = await store.settleBatchItem(uid, source.conversationId, batch.id, item.region.id, item.attemptId!,
-          { status: 'completed', completedTaskId: matches[0].task_id });
+      const ref = reply?.region_item;
+      const taskId = task?.task_id ?? item.execution?.taskId ?? reply?.task_id;
+      const execution = taskId ? { taskId, turnId } : undefined;
+      const waitingReceipt = ref?.terminal === 'waiting_input' || item.status === 'waiting_input';
+      if (!active && !batch.cancelled && task?.region_interrupted && waitingReceipt) {
+        task = await board.restoreRegionWaitingTask(uid, source.conversationId, task, reply?.id ?? item.replyMessageId,
+          reply?.form?.form_id) ?? task;
       }
+      let result: RegionItemResult | undefined;
+      if (task?.status === 'waiting_input' && item.status !== 'waiting_input') {
+        // Old clients wrote failed receipts for input requests. The exact parked
+        // task, including its round, is stronger evidence than that old receipt.
+        result = { status: 'waiting_input', replyMessageId: task.result_msg_id ?? reply?.id };
+      } else if (task?.status === 'stopped' || (task?.status === 'cancelled' && !task.region_interrupted)) {
+        result = { status: task.status, replyMessageId: item.replyMessageId };
+      } else if (item.status === 'waiting_input' && !active && task?.status !== 'waiting_input') {
+        result = { status: 'uncertain', replyMessageId: item.replyMessageId };
+      } else if (item.status !== 'waiting_input') {
+        if (reply && ref?.terminal && ref.terminal !== 'waiting_input') {
+          result = { status: ref.terminal, replyMessageId: reply.id };
+        } else if (reply && ref?.status === 'completed') {
+          result = { status: 'completed', replyMessageId: reply.id };
+        } else if (task?.status === 'done') {
+          result = { status: 'completed', completedTaskId: task.task_id };
+        } else if (item.status === 'uncertain' && reply && ref?.status === 'failed'
+          && (item.execution || task?.status === 'failed' || reply.failure_kind)) {
+          result = { status: 'failed', errorCode: 'execution_failed', replyMessageId: reply.id };
+        } else if (item.status === 'failed' && ((matches.length !== 0 && task?.status !== 'failed' && !task?.region_interrupted)
+          || (item.errorCode === 'execution_failed' && !task && !item.execution && !reply?.failure_kind))) {
+          result = { status: 'uncertain' };
+        }
+      }
+      if (result) batch = await store.settleBatchItem(uid, source.conversationId, batch.id, item.region.id,
+        attemptId, result, execution, true);
     }
   }
   return { batch, canonical };
 }
-async function admit(uid: string, source: RegionSource, original: RegionBatch, explicitRetry = false): Promise<RegionBatch> {
+async function admit(uid: string, source: RegionSource, original: RegionBatch, retryRegionId?: string): Promise<RegionBatch> {
   await assertRegionSourceExecution(uid, source.conversationId);
   await ensureSourceSnapshot(uid, source);
   let { batch, canonical } = await reconcile(uid, source, original);
-  if ((!explicitRetry && bus.hasRegionBatchWork(uid, source.conversationId, batch.id))
-    || !batch.items.some(item => item.status === 'queued') || batch.cancelled) return batch;
+  if ((!retryRegionId && bus.hasRegionBatchWork(uid, source.conversationId, batch.id))
+    || !batch.items.some(item => item.status === 'queued' && (!retryRegionId || item.region.id === retryRegionId))
+    || batch.cancelled) return batch;
   // An unknown result with no canonical row is still the same intent. The
   // caller holds the same source-generation lock, not a regenerated send ID.
   try {
     await bus.enqueue({ uid, cid: source.conversationId, fromActorId: 'user',
       text: batch.items.map((item, index) => `${index + 1}. ${item.region.question}`).join('\n\n'),
       regionBatch: batch, ...(canonical ? { regionResumeMessage: canonical, forceTo: canonical.to } : {}),
+      ...(retryRegionId ? { retryRegionId } : {}),
       ...(!canonical && batch.acceptance.status === 'accepted' && batch.acceptance.recipientId
         ? { forceTo: [batch.acceptance.recipientId] } : {}),
       beforeDispatch: async run => {
@@ -222,9 +257,14 @@ export async function abandonSourceBatch(uid: string, source: RegionSource, batc
     const original = await store.loadBatch(uid, source.conversationId, batchId);
     if (!canLocateRegion(original.source, source)) throw new RegionStateError('source_mismatch');
     if (!canAbandonSourceBatch(uid, source.conversationId, batchId)) throw new RegionStateError('batch_live');
-    await reconcile(uid, source, original);
+    const { batch } = await reconcile(uid, source, original);
     if (!canAbandonSourceBatch(uid, source.conversationId, batchId)) throw new RegionStateError('batch_live');
     await store.cancelStoredBatch(uid, source.conversationId, batchId);
+    for (const item of batch.items) {
+      if (item.status === 'waiting_input' && item.execution) {
+        await bus.cancelConversationTask(uid, source.conversationId, item.execution.taskId);
+      }
+    }
   });
 }
 async function batchView(uid: string, source: RegionSource, batchId: string) {
@@ -239,8 +279,8 @@ async function batchView(uid: string, source: RegionSource, batchId: string) {
 export async function inspectSourceBatchView(uid: string, source: RegionSource, batchId: string) {
   return exclusive(uid, source, () => batchView(uid, source, batchId));
 }
-/** Conversation history can show durable status without opening the original
- * document. Never return questions, evidence, source paths or receipts here. */
+/** Conversation history needs only status and the opaque identities used for
+ * retry/reply. Keep the source and its evidence out of this response. */
 export async function inspectSourceBatchStatus(uid: string, source: RegionSource, batchId: string) {
   return exclusive(uid, source, async () => {
     const { batch, messageReady, canResume } = await batchView(uid, source, batchId);
@@ -249,6 +289,8 @@ export async function inspectSourceBatchStatus(uid: string, source: RegionSource
       items: batch.items.map(item => ({
         region: { id: item.region.id, page: item.region.page, hasText: !!item.region.evidence.text },
         status: item.status, errorCode: item.errorCode,
+        ...(item.status === 'failed' ? { failedAttemptId: item.attemptId } : {}),
+        ...(item.status === 'waiting_input' ? { replyMessageId: item.replyMessageId } : {}),
       })),
     } };
   }, true);
@@ -256,12 +298,14 @@ export async function inspectSourceBatchStatus(uid: string, source: RegionSource
 export async function resumeSourceBatch(uid: string, source: RegionSource, batchId: string): Promise<RegionBatch> {
   return exclusive(uid, source, async () => admit(uid, source, await batchForSource(uid, source, batchId)));
 }
-export async function retrySourceBatchItem(uid: string, source: RegionSource, batchId: string, regionId: string): Promise<RegionBatch> {
+export async function retrySourceBatchItem(
+  uid: string, source: RegionSource, batchId: string, regionId: string, failedAttemptId: string,
+): Promise<RegionBatch> {
   return exclusive(uid, source, async () => {
     await assertRegionSourceExecution(uid, source.conversationId);
     const { batch } = await reconcile(uid, source, await batchForSource(uid, source, batchId));
     // The state owner rejects successful, uncertain, running and cancelled items.
-    const next = await store.retryBatchItem(uid, source.conversationId, batch.id, regionId);
-    return admit(uid, source, next, true);
+    const next = await store.retryBatchItem(uid, source.conversationId, batch.id, regionId, failedAttemptId);
+    return admit(uid, source, next, regionId);
   });
 }

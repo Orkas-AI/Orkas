@@ -1,0 +1,109 @@
+{
+  "assets": [
+    {
+      "id": "open",
+      "label": "Show the can and open the tab",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/open.mp4"
+    },
+    {
+      "id": "tilt",
+      "label": "Tilt the drink",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/tilt.mp4"
+    },
+    {
+      "id": "contact",
+      "label": "First splash on the ice",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/contact.mp4"
+    },
+    {
+      "id": "fill",
+      "label": "Pour to the rim",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/fill.mp4"
+    },
+    {
+      "id": "bubbles",
+      "label": "Bubbles at half speed",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/bubbles.mp4"
+    },
+    {
+      "id": "serve",
+      "label": "Set down the can",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/serve.mp4"
+    },
+    {
+      "id": "sound",
+      "kind": "audio",
+      "label": "The tab, the pour and the fizz",
+      "path": "sound/fizz.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Cozy Puzzle In-Game 2 · MintoDog · CC0 1.0",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "frame-01",
+      "label": "Meet the can",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    },
+    {
+      "id": "frame-02",
+      "label": "Pop the tab",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/02.jpg"
+    },
+    {
+      "id": "frame-03",
+      "label": "Pour over ice",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/03.jpg"
+    },
+    {
+      "id": "frame-04",
+      "label": "Fill the glass",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/04.jpg"
+    },
+    {
+      "id": "frame-05",
+      "label": "Replay the bubbles",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/05.jpg"
+    },
+    {
+      "id": "frame-06",
+      "label": "Offer a glass",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/06.jpg"
+    },
+    {
+      "kind": "image",
+      "id": "frame-s03",
+      "origin": "edited",
+      "label": "Pour over ice",
+      "path": "media/frame-s03.png"
+    }
+  ]
+}

@@ -280,6 +280,23 @@ class ConsoleExportFileTest(unittest.TestCase):
         cannibal = next(o for o in got["opportunities"] if o["type"] == "cannibalization")
         self.assertEqual(cannibal["target_page_url"], "https://orkas.ai/x")
 
+    def test_an_unreadable_number_is_missing_for_its_row_only(self):
+        """2026-12-11 review: one cell such as N/A, <0.1% or 1.2K made the
+        whole export unreadable, and diagnose then produced no report."""
+        path = self.write("queries.csv", "query,impressions,clicks,ctr,position\n"
+                          "ai agent platform,1200,N/A,<0.1%,9.4\n"
+                          "orkas desktop,1.2K,4,0.5%,3\n"
+                          "agent workflow builder,900,9,1.0%,n/a\n")
+        rows = load_input("--gsc", path)["rows"]
+        self.assertEqual(rows[0], {"query": "ai agent platform", "impressions": 1200.0, "position": 9.4})
+        self.assertNotIn("impressions", rows[1])
+        self.assertEqual(rows[1]["clicks"], 4.0)
+        self.assertNotIn("position", rows[2])
+        got = build_opportunities(CRAWL, gsc={"rows": rows})
+        measured = {o["query"] for o in got["opportunities"] if o["source"] == "gsc"}
+        self.assertIn("ai agent platform", measured)
+        self.assertNotIn("orkas desktop", measured)
+
     def test_missing_clicks_and_ctr_are_not_a_measured_zero(self):
         path = self.write("queries.csv", "query,impressions,clicks,position\n"
                           "unknown,500,,\nranked,500,,9\nzero,500,0,\n")

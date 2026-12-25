@@ -1,9 +1,27 @@
 import { afterEach, expect, it } from 'vitest';
+import AdmZip from 'adm-zip';
 import { extractOffice, closeOfficeExtraction } from '../../../src/main/util/office-extract';
 import { xlsxBufferToMarkdown, xlsxBufferToHtml, pptxBufferToMarkdown, pptxBufferToHtml } from '../../../src/main/util/extract-office';
 import { makeSparseXlsx, makeReorderedPptx, makeMinimalXlsx } from '../../fixtures/make-minimal-office';
 
 afterEach(closeOfficeExtraction);
+
+it('refuses a disguised archive, declarations and excessive ODT expansions without returning XML or stale text', async () => {
+  const odt = (body: string, type = 'text', prefix = '') => {
+    const zip = new AdmZip();
+    zip.addFile('mimetype', Buffer.from('application/vnd.oasis.opendocument.' + type));
+    zip.addFile('content.xml', Buffer.from(prefix + '<document-content><body><text>' + body + '</text></body></document-content>'));
+    return zip.toBuffer();
+  };
+  for (const bytes of [
+    odt('<p>secret</p>', 'spreadsheet'),
+    odt('<p>&x;</p>', 'text', '<!DOCTYPE document-content [<!ENTITY x "secret">]>'),
+    odt('<p><s c="999999999"/></p>'),
+    odt('<table-row number-rows-repeated="60000"><table-cell number-columns-repeated="1000"><p>secret</p></table-cell></table-row>'),
+    odt('<p>broken'),
+  ]) await expect(extractOffice('odt-text', bytes)).rejects.toThrow(/ODT.*DOCX/);
+  expect(await extractOffice('odt-text', odt('<p>Recovered</p>'))).toBe('Recovered');
+});
 
 it('keeps exact extracted content, escaping and caller-owned source bytes', async () => {
   const xlsx = makeSparseXlsx(), pptx = makeReorderedPptx();

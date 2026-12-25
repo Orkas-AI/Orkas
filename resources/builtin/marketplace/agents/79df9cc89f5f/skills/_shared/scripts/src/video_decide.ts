@@ -237,16 +237,18 @@ function untranscribedPhrases(words: Word[], quiet: Span[]): Array<Word & { revi
   return candidates;
 }
 
-const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const LEADING_PUNCT = /^[\p{P}\p{S}]/u;
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+// Closing brackets and quotes and sentence punctuation attach to the word
+// before; an opening bracket or quote, a currency sign or # @ starts a word.
+const CLOSING_PUNCT = /^[\p{Pe}\p{Pf}.,;:!?%…·、。，；：！？]/u;
 
 export function joinTokens(left: string, right: string): string {
   if (!left) return right;
   const a = left[left.length - 1];
   const b = right[0];
-  // Chinese, Japanese and Korean run together, and punctuation attaches to the
-  // word before it; other words are spaced.
-  return CJK_CHAR.test(a) || CJK_CHAR.test(b) || LEADING_PUNCT.test(right) ? `${left}${right}` : `${left} ${right}`;
+  // Chinese and Japanese run together; Korean, like Latin text, is spaced by
+  // word; closing punctuation attaches to the word before it.
+  return CJK_CHAR.test(a) || CJK_CHAR.test(b) || CLOSING_PUNCT.test(right) ? `${left}${right}` : `${left} ${right}`;
 }
 
 /**

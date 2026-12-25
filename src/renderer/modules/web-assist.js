@@ -60,6 +60,7 @@
   let layoutRevision = 0;
   let overlaySubscription = null;
   let panelOpen = false;
+  let panelCid = '';
   let panelTab = 'files';
   let activeView = typeof currentView === 'string' ? currentView : '';
   let activeCid = typeof currentCid === 'string' ? currentCid : '';
@@ -69,7 +70,7 @@
   let activityMeasureFrame = 0;
   let activityMeasuredWidth = 0;
   let currentState = null;
-  let activationInFlight = '';
+  let activationInFlight = null;
   let renderedTabId = '';
   let revealedTabKey = '';
   let addressDirty = false;
@@ -1179,16 +1180,18 @@
     if (!windowPresented) return;
     const tab = selectedTab();
     if (tab?.suspended && tab.error_code && !retry) return;
-    if (!tab || (currentState?.active_tab_id === tab.tab_id && !tab.suspended) || activationInFlight === tab.tab_id) return;
+    if (!tab || (currentState?.active_tab_id === tab.tab_id && !tab.suspended) || activationInFlight?.tabId === tab.tab_id) return;
     if (!(panelOpen && panelTab === 'browser' && activeView === 'conversation')) return;
-    activationInFlight = tab.tab_id;
+    const request = { tabId: tab.tab_id };
+    activationInFlight = request;
     window.orkas.invoke('webAssist.activateTab', { tabId: tab.tab_id }).then((result) => {
-      if (result?.ok && result.state) renderState(result.state);
+      if (activationInFlight === request && result?.ok && result.state) renderState(result.state);
     }).catch((error) => {
       log.warn('tab activation failed', { error: (error && error.message) || String(error) });
     }).finally(() => {
-      activationInFlight = '';
-      syncVisibility();
+      // A newer selection owns presentation. A deferred wake is retried by the
+      // native exit/window event, never by spinning on a suspended snapshot.
+      if (activationInFlight === request) activationInFlight = null;
     });
   }
 
@@ -1593,10 +1596,12 @@
     const cid = activeCid;
     if (!cid || activeView !== 'conversation' || !tab?.tab_id) return;
     const session = { cid, tabId: tab.tab_id, number: nextAnnotationNumber(cid) };
-    annotating = session;
-    renderState(currentState);
+    const finish = _chatAttachBeginOperation(cid);
+    if (!finish) { uiToast(t('chat.attach_send_in_progress'), { variant: 'warning' }); return; }
     try {
-      const result = await window.orkas.invoke('webAssist.annotate', { conversationId: cid, tabId: session.tabId, number: session.number });
+      annotating = session;
+      renderState(currentState);
+      const result = await window.orkas.invoke('webAssist.annotate', { conversationId: cid, tabId: session.tabId, number: session.number, ..._queueAttachmentOptions(cid) });
       if (!result?.ok) {
 
         captureFailed(result);
@@ -1610,6 +1615,7 @@
       captureFailed(null);
       log.warn('browser annotation failed', { error: (error && error.message) || String(error) });
     } finally {
+      finish();
       if (annotating === session) annotating = null;
       renderState(currentState);
     }
@@ -1619,9 +1625,11 @@
     const tab = selectedTab();
     const cid = activeCid;
     if (!cid || activeView !== 'conversation' || !tab?.tab_id || annotating) return;
+    const finish = _chatAttachBeginOperation(cid);
+    if (!finish) { uiToast(t('chat.attach_send_in_progress'), { variant: 'warning' }); return; }
     addToChatBtn.disabled = true;
     try {
-      const result = await window.orkas.invoke('webAssist.addPageToChat', { conversationId: cid, tabId: tab.tab_id });
+      const result = await window.orkas.invoke('webAssist.addPageToChat', { conversationId: cid, tabId: tab.tab_id, ..._queueAttachmentOptions(cid) });
       if (!result?.ok) {
 
         captureFailed(result);
@@ -1634,6 +1642,7 @@
       captureFailed(null);
       log.warn('browser page capture failed', { error: (error && error.message) || String(error) });
     } finally {
+      finish();
       renderState(currentState);
     }
   }
@@ -1903,13 +1912,13 @@
 
   /** A local HTML page the user opened from its preview, in this task's
    * browser. Resolves false when it could not be shown; the caller reports it. */
-  async function openLocalPage(filePath) {
-    const pagePath = String(filePath || '');
-    if (!pagePath || !activeCid || activeView !== 'conversation') return false;
+  async function openLocalPage(page) {
+    const source = typeof page === 'string' ? { path: page } : { artifactId: page?.artifactId };
+    if ((!source.path && !source.artifactId) || !activeCid || activeView !== 'conversation') return false;
     const cid = activeCid;
     const epoch = contextEpoch;
     try {
-      const result = await window.orkas.invoke('webAssist.openLocalPage', { path: pagePath, conversationId: cid });
+      const result = await window.orkas.invoke('webAssist.openLocalPage', { ...source, conversationId: cid });
       if (!result?.ok) throw new Error(result?.code || 'open failed');
       if (result.tab_id) activeTabByCid.set(cid, result.tab_id);
       if (epoch !== contextEpoch) return true;
@@ -1965,6 +1974,10 @@
     cancelAnnotation();
     closeFind();
     // A panel that appears because the user returned to a task or view resumes it.
+    activationInFlight = null;
+    // setView publishes the task before its saved drawer arrives. Never use the
+    // previous task's open Browser panel to activate the new task's selection.
+    if (nextView === 'conversation' && panelOpen && panelCid !== nextCid) panelOpen = false;
     activeView = nextView;
     activeCid = nextCid;
     contextEpoch += 1;
@@ -1994,9 +2007,11 @@
   }
 
   function setPanelState(open, tab, cid, reason) {
+    panelCid = cid || activeCid;
     panelOpen = !!open;
     panelTab = tab || 'files';
     if (!panelOpen || panelTab !== 'browser') {
+      activationInFlight = null;
       setActivityOpen(false);
       setExpanded(false);
       // A page the user can no longer see cannot be pointed at or searched.

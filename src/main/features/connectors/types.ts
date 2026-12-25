@@ -90,6 +90,7 @@ export type ConnectorStatus =
    *  began again from zero. These two fields are persisted precisely so a cooldown survives restart. */
   | {
     kind: 'degraded';
+    diagnostic_code?: string;
     /** Closed diagnostic only; older clients ignore this additive metadata. */
     message: string;
     at: number;
@@ -100,7 +101,23 @@ export type ConnectorStatus =
      *  User-initiated retries deliberately ignore this. */
     retry_after?: number;
   }
-  | { kind: 'error'; message: string; at: number };
+  | { kind: 'error'; message: string; at: number; diagnostic_code?: string };
+
+const PUBLIC_CONNECTOR_DIAGNOSTIC_CODES = new Set([
+  'E_TOOL_CALL_AUTH', 'E_TOOL_CALL_CANCELLED', 'E_TOOL_CALL_FAILED', 'E_TOOL_CALL_NETWORK',
+  'E_TOOL_CALL_RATE_LIMIT', 'E_TOOL_CALL_TIMEOUT', 'E_TOOL_CALL_UPSTREAM',
+  'E_CONNECTOR_COOLDOWN', 'E_CONNECTOR_SECRETS_UNAVAILABLE',
+]);
+
+export function isPublicConnectorDiagnosticCode(code: unknown): code is string {
+  return typeof code === 'string' && PUBLIC_CONNECTOR_DIAGNOSTIC_CODES.has(code);
+}
+
+export function publicConnectorDiagnosticCode(error: unknown): string | undefined {
+  const info = error as { orkasErrorCode?: unknown; code?: unknown } | null;
+  const code = info?.orkasErrorCode ?? info?.code;
+  return isPublicConnectorDiagnosticCode(code) ? code : undefined;
+}
 
 /** Should this connector still be routed to the LLM and retried on use?
  *  `degraded` stays usable on purpose: the next tool call is what heals it. */

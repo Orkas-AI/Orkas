@@ -244,11 +244,13 @@ function installLongRunningSkill(skillName: string): string {
   return pidFile;
 }
 
-async function startLifecycleBridge(label: string, projectId?: string, cli: 'claude' | 'codex' | 'opencode' | 'hermes' | 'openclaw' = 'codex') {
+async function startLifecycleBridge(label: string, projectId?: string, cli: 'claude' | 'codex' | 'opencode' | 'hermes' | 'openclaw' = 'codex',
+  onSubmitHandoff?: (input: unknown) => Promise<string>) {
   const { startBridge } = await import('../../../../src/main/features/local_agents/bridge');
   return startBridge({
     uid: TEST_UID,
     cid: `c-${label}`,
+    onSubmitHandoff,
     projectId,
     agentId: `a-${label}`,
     agentName: 'Lifecycle Agent',
@@ -353,6 +355,42 @@ it('checks field budgets without tool-name or wording exemptions', async () => {
 
 describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio e2e', era => {
   beforeEach(() => { protocolEra = era; });
+  it.each([true, false])('exposes submit_handoff only for a planned producer (enabled=%s)', async enabled => {
+    const submit = vi.fn(async (input: unknown) => {
+      if (submit.mock.calls.length > 1) throw new Error('Already submitted');
+      return 'Staged';
+    });
+    const bridge = await startLifecycleBridge('submission', undefined, 'codex', enabled ? submit : undefined);
+    const client = new McpStdioClient(bridge.serverEnv);
+    try {
+      await client.request(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'submission', version: '1' } });
+      client.notify('notifications/initialized');
+      const list = await client.request(2, 'tools/list', {});
+      const tool = list.result.tools.find((entry: any) => entry.name === 'submit_handoff');
+      expect(!!tool).toBe(enabled);
+      if (tool) {
+        expect(Object.keys(tool.inputSchema.properties).sort()).toEqual(['files', 'summary']);
+        expect(tool.description).toContain('without submitting');
+        expect(tool.description).toContain('End the turn after success');
+      }
+      const args = { summary: 'Quarterly total', files: ['total.csv'] };
+      const call = { name: 'submit_handoff', arguments: args };
+      const first = await client.request(3, 'tools/call', call);
+      if (enabled) {
+        expect(first.result.content[0].text).toContain('Staged');
+        expect(submit).toHaveBeenCalledWith(args);
+        expect((await client.request(4, 'tools/call', call)).result.isError).toBe(true);
+      } else {
+        expect(first.error || first.result.isError).toBeTruthy();
+        expect(submit).not.toHaveBeenCalled();
+      }
+    } finally {
+      client.kill();
+      await client.waitForExit();
+      await bridge.close();
+    }
+  });
+
   it.each([false, true])('keeps failed connector results failed through stdio and retained reads (large=%s)', async large => {
     bridgeConnectorMock.resolveVisibleConnectors.mockResolvedValue([{
       instance: { id: 'custom-errors', origin: 'custom', display_name: 'Error fixture', transport: { kind: 'stdio' } },
@@ -479,8 +517,10 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       expect(await call({ connector_id: instance.id, limit: 50, offset: 0 })).toMatchObject({ mode: 'full', schemas_included: true, total: 1 });
       scoped[0].tools = [];
       expect((await call({ query: 'overdue invoices' })).tools).toEqual([]);
+      expect(await call({ connector_id: instance.id, query: 'overdue invoices' })).toMatchObject({ action_catalog: 'not_loaded', total: 0, tools: [] });
       const denied = await client.request(++id, 'tools/call', { name: 'orkas_list_connector_tools', arguments: { connector_id: instance.id, tool_name: target.name } });
       expect(denied.result.isError).toBe(true);
+      expect(denied.result.content[0].text).toContain('E_TOOL_NOT_AVAILABLE');
       expect(bridgeConnectorMock.callTool).toHaveBeenCalledOnce();
     } finally {
       client.kill(); await client.waitForExit(); await bridge.close(); actionConfirm._setBroadcastForTest(null);
@@ -970,6 +1010,13 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
         const beforeOverride = await autoTasks.getTask(TEST_UID, automationId);
         const override = await client.request(25, 'tools/call', { name: 'auto_tasks', arguments: { action: 'update', task_id: automationId, project_id: null, title: 'Must not be written' } });
         expect(override.result?.isError || override.error).toBeTruthy();
+        expect(await autoTasks.getTask(TEST_UID, automationId)).toEqual(beforeOverride);
+        const extra = await client.request(302, 'tools/call', { name: 'auto_tasks', arguments: {
+          action: 'disable', task_id: automationId, enabled: false,
+        } });
+        expect(extra.result.isError).toBe(true);
+        expect(extra.result.content[0].text).toContain('Unrelated fields: enabled');
+        expect(extra.result.content[0].text).toContain('Allowed for disable: action, task_id');
         expect(await autoTasks.getTask(TEST_UID, automationId)).toEqual(beforeOverride);
         const disabled = await client.request(26, 'tools/call', { name: 'auto_tasks', arguments: { action: 'disable', task_id: automationId } });
         expect(disabled.result.isError).toBeFalsy();
@@ -1556,7 +1603,8 @@ describe.each(['legacy', 'modern'] as const)('orkas-bridge.cjs › %s MCP stdio 
       expect(listed.entries.map((e: any) => e.summary)).toEqual(['CLI memory survives future runs']);
       expect(JSON.parse((await call({ action: 'read', id: receipt.entry.id })).result.content[0].text))
         .toEqual({ ok: true, entry: { id: receipt.entry.id, text: 'CLI memory survives future runs' } });
-      expect(JSON.parse((await call({ action: 'search', query: 'future runs' })).result.content[0].text)).toMatchObject({ ok: true, total: 1 });
+      expect(JSON.parse((await call({ action: 'search', query: 'future runs' })).result.content[0].text))
+        .toMatchObject({ ok: true, total: 1, total_matched: 1, hits: [{ id: receipt.entry.id }] });
 
       expect((await call({ action: 'replace', id: receipt.entry.id, content: 'CLI memory was corrected' })).result.isError).not.toBe(true);
       expect(texts()).toEqual(['CLI memory was corrected']);

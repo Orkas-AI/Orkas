@@ -21,6 +21,7 @@ import { listOpenImageGenCandidates } from './image_gen';
 import { imageSizeForAspect } from './image_size';
 import {
   applyVideoCanvasEdit,
+  cardOfAsset,
   locateProduction,
   pictureShape,
   readProductionLedger,
@@ -30,6 +31,7 @@ import {
   videoUpToDate,
   type VideoCanvasDraftMethod,
   type VideoCanvasDraftSource,
+  type VideoCanvasVideoCard,
   type VideoCanvasRefusal,
   type VideoCanvasTakeParams,
   VIDEO_RESOLUTIONS,
@@ -56,7 +58,7 @@ export type VideoCanvasJobContext = {
   conversationTitle?: string;
 };
 
-export type VideoCanvasJobPhase = 'queue' | 'render' | 'deliver' | 'generate';
+export type VideoCanvasJobPhase = 'queue' | 'render' | 'deliver' | 'package' | 'generate';
 
 /** What the user changed for a new take: its words, its service, both or neither. */
 export type VideoCanvasRedoChanges = 'none' | 'prompt' | 'model' | 'both';
@@ -87,6 +89,8 @@ export type VideoCanvasJobEvent = Omit<VideoCanvasJobState, 'status'> & {
   status: VideoCanvasJobState['status'] | 'done' | 'stopped';
   /** The version a finished render delivered. */
   version?: string;
+  bundle?: { base: string; revision: string };
+  bundleIssue?: 'mismatch' | 'changed' | 'failed';
   /** A finished take, and whether the videos that showed its shot now show it. */
   asset_id?: string;
   swapped?: boolean;
@@ -97,8 +101,11 @@ export type VideoCanvasJobEvent = Omit<VideoCanvasJobState, 'status'> & {
 let jobListener: ((event: VideoCanvasJobEvent) => void) | null = null;
 export function onVideoCanvasJob(next: typeof jobListener): void { jobListener = next; }
 
+type DeliveryPlan = { base: string; previous?: string; current: () => Promise<boolean> };
+
 type RenderJob = {
   ctx: VideoCanvasJobContext;
+  plan?: DeliveryPlan;
   video: string;
   state: VideoCanvasJobState;
   timer?: NodeJS.Timeout;
@@ -116,6 +123,7 @@ type RedoJob = { ctx: VideoCanvasJobContext; state: VideoCanvasJobState; control
 
 const renders = new Map<string, RenderJob>();
 const redos = new Map<string, RedoJob>();
+const packages = new Map<string, AbortController>();
 /** Renders and takes still running, so a quit can wait for them to let go of FFmpeg and partial files. */
 const unwinding = new Set<Promise<void>>();
 const QUIT_UNWIND_MS = 5_000;
@@ -127,6 +135,8 @@ function track(work: Promise<void>): void {
 }
 
 function abortAllJobs(): void {
+  for (const controller of packages.values()) controller.abort();
+  packages.clear();
   for (const job of renders.values()) {
     job.cancelled = true;
     job.again = false;
@@ -156,6 +166,9 @@ export async function stopVideoCanvasJobsForQuit(): Promise<void> {
 }
 
 registerUserSwitchHook('video-canvas-jobs', (previousUid) => {
+  for (const [key, controller] of packages) {
+    if (key.startsWith(previousUid + '\0')) controller.abort();
+  }
   for (const [key, job] of renders) {
     if (job.ctx.uid !== previousUid) continue;
     job.cancelled = true;
@@ -223,9 +236,10 @@ export function videoCanvasJobs(uid: string, cid: string, options: { busy: boole
 
 /** Render a video for the user's Update. Another Update while it renders starts it over, once
  *  the one in progress has let go. */
-export function scheduleVideoCanvasRender(ctx: VideoCanvasJobContext, video: string, options: { delayMs?: number } = {}): void {
+export function scheduleVideoCanvasRender(ctx: VideoCanvasJobContext, video: string, options: { delayMs?: number; plan?: DeliveryPlan } = {}): void {
   if (!ownsActiveAccount(ctx)) return;
   const key = jobKey(ctx, video);
+  packages.get(key)?.abort();
   const job: RenderJob = renders.get(key) ?? {
     ctx,
     video,
@@ -237,6 +251,7 @@ export function scheduleVideoCanvasRender(ctx: VideoCanvasJobContext, video: str
   };
   renders.set(key, job);
   job.ctx = ctx;
+  job.plan = options.plan;
   job.stopped = false;
   job.state = { dir: ctx.dir, video_id: video, kind: 'render', status: 'running', phase: 'queue' };
   emit(ctx, job.state);
@@ -252,22 +267,72 @@ export function scheduleVideoCanvasRender(ctx: VideoCanvasJobContext, video: str
   }, options.delayMs ?? 0);
 }
 
+/** Note which videos their last version still shows as they are, for the canvas to say what an
+ *  Update would do. */
+export async function noteCurrentVideos(ctx: VideoCanvasJobContext, videos: readonly VideoCanvasVideoCard[]): Promise<void> {
+  const made = videos.filter((video) => video.id && video.versions.length);
+  const located = made.length ? await locateProduction(ctx.uid, ctx.cid, ctx.dir) : null;
+  if (!located) return;
+  const { allowedRoots } = await import('../model/core-agent/video-studio-tool');
+  const roots = allowedRoots({ userId: ctx.uid, cid: ctx.cid, projectId: ctx.projectId });
+  for (const video of made) video.current = await videoUpToDate(located.productionAbs, video.id, roots);
+}
+
 /**
  * The user's Update (decided 2026-11-11): a video whose timeline has not changed since its last
  * version renders nothing; any other one renders as before. Product facts changed since its
  * delivery go to the Agent from the canvas before this is asked.
  */
-export async function updateVideoCanvasVideo(ctx: VideoCanvasJobContext, video: string): Promise<{ ok: true; unchanged?: true } | VideoCanvasRefusal> {
+export async function updateVideoCanvasVideo(ctx: VideoCanvasJobContext, video: string, current?: () => Promise<boolean>): Promise<{ ok: true; unchanged?: true } | VideoCanvasRefusal> {
   if (!ownsActiveAccount(ctx)) return { ok: false, code: 'not_found' };
   const located = await locateProduction(ctx.uid, ctx.cid, ctx.dir);
   if (!located || !videoDirIn(located.productionAbs, video) || !ownsActiveAccount(ctx)) return { ok: false, code: 'not_found' };
   const { allowedRoots } = await import('../model/core-agent/video-studio-tool');
   if (!ownsActiveAccount(ctx)) return { ok: false, code: 'not_found' };
+  let plan: DeliveryPlan | undefined;
+  const { readDirectionSnapshot } = await import('./video_shot_plan');
+  // The user asked for this video as its timeline stands, so no storyboard state holds it back.
+  // A storyboard in production also gets its creative package made with the new version.
+  const snapshot = await readDirectionSnapshot(located.productionAbs, video).catch(() => undefined);
+  if (snapshot && snapshot.data.output !== 'video') return { ok: false, code: 'changed' };
+  if (current && snapshot && !('pendingImport' in snapshot)) {
+    const { canvasDeliveryPlan } = await import('./video_canvas_board');
+    const approved = canvasDeliveryPlan(snapshot.data, video);
+    if (approved) plan = { base: snapshot.revision, previous: approved.delivery?.id, current };
+  }
   const unchanged = await videoUpToDate(located.productionAbs, video, allowedRoots({ userId: ctx.uid, cid: ctx.cid, projectId: ctx.projectId }));
   if (!ownsActiveAccount(ctx)) return { ok: false, code: 'not_found' };
+  if (current && !await current()) return { ok: false, code: 'changed' };
+  if (!ownsActiveAccount(ctx)) return { ok: false, code: 'not_found' };
   if (unchanged) return { ok: true, unchanged: true };
-  scheduleVideoCanvasRender(ctx, video, { delayMs: 0 });
+  scheduleVideoCanvasRender(ctx, video, { delayMs: 0, plan });
   return { ok: true };
+}
+
+/** Rebuild the local bundle of a movie already shipped by this timeline. */
+export async function packageVideoCanvasBoard(ctx: VideoCanvasJobContext, video: string, base: string,
+  version: string, { isBusy, current, signal }: { isBusy: () => boolean; current: () => Promise<boolean>; signal?: AbortSignal }) {
+  const key = jobKey(ctx, video);
+  if (signal?.aborted || !ownsActiveAccount(ctx)) return { ok: false, code: 'changed' };
+  if (isBusy() || packages.has(key) || renders.get(key)?.state.status === 'running' ||
+      renders.get(key)?.state.status === 'review') return { ok: false, code: 'busy' };
+  const controller = new AbortController();
+  packages.set(key, controller);
+  const run = async () => {
+    const location = await locateProduction(ctx.uid, ctx.cid, ctx.dir);
+    if (!location || !videoDirIn(location.productionAbs, video)) return { ok: false, code: 'changed' };
+    const { allowedRoots } = await import('../model/core-agent/video-studio-tool');
+    const { publishCanvasDelivery } = await import('./video_canvas_delivery');
+    return publishCanvasDelivery({ root: location.productionAbs, video, base, version,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+      allowedRoots: allowedRoots({ userId: ctx.uid, cid: ctx.cid, projectId: ctx.projectId }),
+      isCurrent: async () => (await locateProduction(ctx.uid, ctx.cid, ctx.dir))?.productionAbs === location.productionAbs &&
+        await current() && ownsActiveAccount(ctx) && !isBusy(),
+    });
+  };
+  const result = run().finally(() => { if (packages.get(key) === controller) packages.delete(key); });
+  track(result.then(() => {}));
+  return result;
 }
 
 /** Resolves one review owned by the current account and canvas job. */
@@ -294,6 +359,7 @@ export function resolveVideoCanvasDelivery(
  *  failure the change may have fixed: the card offers the Update again. */
 export function stopVideoCanvasRender(ctx: VideoCanvasJobContext, video: string): void {
   const key = jobKey(ctx, video);
+  packages.get(key)?.abort();
   const job = renders.get(key);
   if (!job) return;
   if (job.timer) clearTimeout(job.timer);
@@ -357,7 +423,7 @@ function renderProgress(job: RenderJob): VideoProgress {
 }
 
 async function renderOnce(job: RenderJob): Promise<void> {
-  const { ctx, video } = job;
+  const { ctx, video, plan } = job;
   const located = await locateProduction(ctx.uid, ctx.cid, ctx.dir);
   if (job.cancelled || job.stopped) return;
   const videoDirAbs = located ? videoDirIn(located.productionAbs, video) : null;
@@ -440,7 +506,28 @@ async function renderOnce(job: RenderJob): Promise<void> {
     fail(job, code);
     return;
   }
-  emit(ctx, { dir: ctx.dir, video_id: video, kind: 'render', status: 'done' }, { version: (shipped.version as VideoVersion).id });
+  const version = (shipped.version as VideoVersion).id;
+  const extra: Partial<VideoCanvasJobEvent> = { version };
+  // Shipping is final. A stale plan or a full disk must never turn this into
+  // a failed render, invoke a model, or send the movie through ship again.
+  if (plan && plan.previous !== version && ownsActiveAccount(ctx)) {
+    job.state = { ...job.state, phase: 'package' };
+    emit(ctx, job.state, { version });
+    try {
+      const { publishCanvasDelivery } = await import('./video_canvas_delivery');
+      const result = await publishCanvasDelivery({ root: located.productionAbs, video, base: plan.base, version,
+        allowedRoots: roots, signal: controller.signal, isCurrent: async () =>
+          (await locateProduction(ctx.uid, ctx.cid, ctx.dir))?.productionAbs === located.productionAbs &&
+          await plan.current() && !superseded() && ownsActiveAccount(ctx),
+      });
+      if (result.ok === false) extra.bundleIssue = result.code;
+      else extra.bundle = { base: plan.base, revision: result.revision };
+    } catch {
+      extra.bundleIssue = 'failed';
+    }
+    if (superseded() || !ownsActiveAccount(ctx)) return;
+  }
+  emit(ctx, { dir: ctx.dir, video_id: video, kind: 'render', status: 'done' }, extra);
 }
 
 type RedoSource = {
@@ -627,7 +714,7 @@ type VideoOffer = Pick<VideoCanvasRedoChoice, 'ratios' | 'resolutions' | 'durati
 type Shape = { width: number; height: number } | null;
 
 const SETTING_RATIOS: readonly string[] = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive'];
-const MAX_SETTING_SECONDS = 30;
+const MAX_SETTING_SECONDS = 45;
 
 /** The settings the panel sent, or why they cannot be read. */
 function askedSettings(value: unknown): VideoCanvasSettings | VideoCanvasRefusal {
@@ -685,7 +772,8 @@ function settingsOn(
   shape: Shape,
   defaultShape = false,
 ): { request: Record<string, unknown>; offer: VideoOffer; params: VideoCanvasTakeParams } {
-  const envelope = videoModelSpec(profile.provider, profile.model) ?? ENVELOPE_WITHOUT_SPEC;
+  const model = videoModelSpec(profile.provider, profile.model);
+  const envelope = model ?? ENVELOPE_WITHOUT_SPEC;
   const framed = !!(frameOf(call.first_frame).url || frameOf(call.first_frame).path);
   const edit = call.operation === 'edit';
   const request: Record<string, unknown> = { ...call };
@@ -695,9 +783,9 @@ function settingsOn(
   if (asked.audio !== undefined) request.generate_audio = asked.audio;
   const makes = (next: Record<string, unknown>) => !videoGenerationInputError(generationInputOf(next), profile);
 
-  // Sound and resolution first: they depend on nothing else.
+  // Framed HappyWan shots cannot use the Prime 4K tier.
   if (request.generate_audio === false && !envelope.silent) request.generate_audio = true;
-  const resolutions = [...envelope.resolutions];
+  const resolutions = envelope.resolutions.filter(value => !(framed && model?.happyWan && value === '4k'));
   if (typeof request.resolution === 'string') request.resolution = fitVideoResolution(request.resolution, resolutions);
 
   let ratios: string[] = [];
@@ -800,6 +888,14 @@ function serviceRoutes<C extends VideoCanvasRedoChoice>(
   });
 }
 
+/** Public model labels and opaque configured profile IDs only. */
+export function reviewModels() {
+  return serviceRoutes(entry => {
+    const { request, ...choice } = routeOf({}, entry);
+    return { request, choice: { frames: videoFrameSupport(entry.provider, entry.model).frames, ...choice } };
+  }).map(({ profileId: id, choice: { name } }) => ({ id, name }));
+}
+
 /** The services a video take can be made on again, in the order configured, at the settings the
  *  user picked. */
 function routesFor(row: RedoSource['row'], plan: InputPlan, settings: VideoCanvasSettings = {}): Route[] {
@@ -830,7 +926,7 @@ function currentRoute(row: RedoSource['row'], routes: readonly Route[]): Route |
 type CallInput = { kind: 'image' | 'video'; path?: string; url?: string };
 
 /** What the panel changed about a take's inputs, checked against the production. */
-type AskedInputs = { method?: VideoCanvasInputMethod; added: CallInput[] };
+type AskedInputs = { method?: VideoCanvasInputMethod; added: CallInput[]; removed: Set<string> };
 
 /** A video take is made from references or on frames; a still and an edit have no choice. */
 function offersMethod(row: RedoSource['row']): boolean {
@@ -848,14 +944,18 @@ async function isFile(fileAbs: string): Promise<boolean> {
 
 /** The panel's change to a take's inputs (decided 2026-11-10), or why it cannot be made:
  *  footage that is not this production's, sound, a video for a still, or frames for a take with
- *  no choice of method. */
+ *  no choice of method. What it takes out is named by its card, as the take's own footage is. */
 async function askedInputs(value: unknown, { row, located, ledger }: RedoSource): Promise<AskedInputs | VideoCanvasRefusal> {
-  if (value === undefined || value === null) return { added: [] };
+  if (value === undefined || value === null) return { added: [], removed: new Set() };
   if (typeof value !== 'object' || Array.isArray(value)) return { ok: false, code: 'invalid' };
-  const { method, added } = value as { method?: unknown; added?: unknown };
+  const { method, added, removed } = value as { method?: unknown; added?: unknown; removed?: unknown };
   if (method !== undefined && method !== 'references' && method !== 'frames') return { ok: false, code: 'invalid' };
   if (method === 'frames' && !offersMethod(row)) return { ok: false, code: 'invalid' };
   if (added !== undefined && (!Array.isArray(added) || added.length > MAX_ADDED_INPUTS)) return { ok: false, code: 'invalid' };
+  // An edit is of the video it names, so nothing can be taken out of one.
+  if (removed !== undefined && (!Array.isArray(removed) || removed.length > MAX_ADDED_INPUTS || (row.kind === 'video' && !offersMethod(row)))) {
+    return { ok: false, code: 'invalid' };
+  }
   const inputs: CallInput[] = [];
   for (const id of (added as unknown[] | undefined) ?? []) {
     const source = typeof id === 'string' ? ledger.find((entry) => entry.id === id) : undefined;
@@ -864,7 +964,12 @@ async function askedInputs(value: unknown, { row, located, ledger }: RedoSource)
     if (!isPathAllowed(fileAbs, [located.productionAbs]) || !await isFile(fileAbs)) return { ok: false, code: 'invalid' };
     inputs.push({ kind: source.kind, path: fileAbs });
   }
-  return { ...(method ? { method: method as VideoCanvasInputMethod } : {}), added: inputs };
+  const out = new Set((removed as unknown[] | undefined) ?? []);
+  return {
+    ...(method ? { method: method as VideoCanvasInputMethod } : {}),
+    added: inputs,
+    removed: new Set(ledger.filter((entry) => out.has(cardOfAsset(entry))).map((entry) => path.resolve(located.productionAbs, entry.path))),
+  };
 }
 
 /** A call's inputs in the order it names them: the opening frame, the references, the closing frame. */
@@ -912,17 +1017,24 @@ function videoCallWith(request: Record<string, unknown>, inputs: readonly CallIn
   return next;
 }
 
-/** A still's call with images added after its own. The roles count local images before links, so
- *  each link's role moves past the new images and keeps meaning the same picture. */
-function stillCallWith(request: Record<string, unknown>, added: readonly CallInput[]): Record<string, unknown> {
+/** A still's call without the images taken out, and with others added after its own. The roles count
+ *  local images before links, so each picture's role moves with it and one taken out loses its. */
+function stillCallWith(request: Record<string, unknown>, added: readonly CallInput[], isOut: (file: string) => boolean): Record<string, unknown> {
   const own = stringsOf(request.reference_images);
+  const places = new Map(own.flatMap((file, index) => (isOut(file) ? [] : [index])).map((index, place) => [index, place]));
+  const images = [...own.filter((_file, index) => places.has(index)), ...added.map((input) => input.path)];
   const bindings = Array.isArray(request.reference_bindings)
-    ? request.reference_bindings.map((binding: unknown) => {
+    ? request.reference_bindings.flatMap((binding: unknown) => {
       const index = binding && typeof binding === 'object' ? (binding as { index?: unknown }).index : undefined;
-      return typeof index === 'number' && index >= own.length ? { ...(binding as object), index: index + added.length } : binding;
+      if (typeof index !== 'number') return [binding];
+      const place = index < own.length ? places.get(index) : index - own.length + images.length;
+      return place === undefined ? [] : [place === index ? binding : { ...(binding as object), index: place }];
     })
-    : undefined;
-  return { ...request, reference_images: [...own, ...added.map((input) => input.path)], ...(bindings ? { reference_bindings: bindings } : {}) };
+    : [];
+  const next = { ...request };
+  delete next.reference_images;
+  delete next.reference_bindings;
+  return { ...next, ...(images.length ? { reference_images: images } : {}), ...(bindings.length ? { reference_bindings: bindings } : {}) };
 }
 
 type InputPlan = {
@@ -948,12 +1060,15 @@ async function frameShapeOf(request: Record<string, unknown>, workspaceAbs: stri
   return isPathAllowed(fileAbs, [workspaceAbs]) ? pictureShape(fileAbs) : null;
 }
 
-/** The take's call with the panel's inputs: its own and the added ones, in order, as references or
- *  as frames. Unchanged when nothing changed, so a take made again as it was asks the same. */
+/** The take's call with the panel's inputs: its own without those taken out, then the added ones, as
+ *  references or as frames. Unchanged when nothing changed, so a take made again as it was asks the
+ *  same. */
 async function planInputs({ row, located }: RedoSource, asked: AskedInputs): Promise<InputPlan> {
   const { request } = row;
-  const own = recordedInputs(row.kind, request);
-  const identity = (input: CallInput) => input.url ?? path.resolve(located.workspaceAbs, input.path as string);
+  const fileOf = (file: string) => path.resolve(located.workspaceAbs, file);
+  const identity = (input: CallInput) => input.url ?? fileOf(input.path as string);
+  const recordedAll = recordedInputs(row.kind, request);
+  const own = recordedAll.filter((input) => !asked.removed.has(identity(input)));
   const seen = new Set(own.map(identity));
   const added: CallInput[] = [];
   for (const input of asked.added) {
@@ -963,10 +1078,13 @@ async function planInputs({ row, located }: RedoSource, asked: AskedInputs): Pro
   }
   const all = [...own, ...added];
   const recorded = offersMethod(row) ? methodOf(request) : 'references';
-  const method = offersMethod(row) ? asked.method ?? recorded : 'references';
+  // With its last frame taken out, a video is made from its words alone.
+  const emptied = !all.length && recordedAll.length > 0;
+  const method = offersMethod(row) && !emptied ? asked.method ?? recorded : 'references';
   const framesFit = all.length <= 2 && all.every((input) => input.kind === 'image');
-  const unchanged = !added.length && method === recorded;
-  const planned = unchanged ? request : row.kind === 'image' ? stillCallWith(request, added) : videoCallWith(request, all, method);
+  const unchanged = !added.length && own.length === recordedAll.length && method === recorded;
+  const planned = unchanged ? request
+    : row.kind === 'image' ? stillCallWith(request, added, (file) => asked.removed.has(fileOf(file))) : videoCallWith(request, all, method);
   return {
     request: planned,
     method,
@@ -1248,7 +1366,7 @@ export async function startVideoCanvasRedo(input: {
 // ── New shots drawn from footage (decided 2026-11-10, plan 27.20) ─────────────────────────────
 
 /** The lengths offered for a new shot, within what each service makes. */
-const DURATION_STEPS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30];
+const DURATION_STEPS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 45];
 const DEFAULT_SECONDS = 5;
 const VEO_DEFAULT_SECONDS = 8;
 const DEFAULT_RESOLUTION = '720p';
@@ -1299,12 +1417,13 @@ function draftDurations(profile: VideoProfile, envelope: { minDuration: number; 
 
 /** The new shot has a stable output identity; unresolved requests are never replayed. */
 function draftCall({ id, draft, inputs, located, shape }: DraftSource): Record<string, unknown> {
+  const words = Array.from(draft.prompt.replace(/\s+/g, ' ').trim());
   const call: Record<string, unknown> = {
     prompt: draft.prompt.trim(),
     output_path: path.join(located.productionAbs, 'shots', `${id}.${draft.kind === 'video' ? 'mp4' : 'png'}`),
     production_dir: located.productionAbs,
     shot: id,
-    label: Array.from(draft.prompt.replace(/\s+/g, ' ').trim()).slice(0, LABEL_CHARS).join('').trim(),
+    label: words.length > LABEL_CHARS ? words.slice(0, LABEL_CHARS).join('').trim() + '…' : words.join(''),
   };
   if (draft.kind === 'image') {
     const size = stillSize(shape, inputs.length > 0);
@@ -1488,6 +1607,7 @@ async function runCanvasJob(input: {
       cid: ctx.cid,
       agentId: VIDEO_STUDIO_AGENT_ID,
       agentName: 'VideoStudio',
+      canvasGeneration: true,
       ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
       ...(ctx.conversationTitle ? { conversationTitle: ctx.conversationTitle } : {}),
     };

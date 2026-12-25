@@ -91,6 +91,44 @@ function _exchangeHttpCode(status: number): string {
   return _isRetryableBridgeStatus(status) ? 'exchange_http_5xx' : 'exchange_http_4xx';
 }
 
+// The manager broadcasts rejected flow messages to renderer windows. Preserve the
+// recovery markers understood there, never a bridge body or JSON parser excerpt.
+function exchangeMarker(body: unknown): string {
+  if (!body || typeof body !== 'object') return '';
+  const { msg, error } = body as { msg?: unknown; error?: { code?: unknown } };
+  for (const value of [error?.code, msg]) {
+    if (value === 'connector_reconnect_required' || value === 'oauth_code_invalid'
+        || value === 'refresh_failed' || value === 'missing_required_scopes' || value === 'invalid_grant') {
+      return ': ' + value;
+    }
+  }
+  return '';
+}
+
+function exchangeHttpError(status: number, text: string): Error {
+  let marker = '';
+  try {
+    if (text.length <= 4096) marker = exchangeMarker(JSON.parse(text));
+  } catch { /* HTTP status alone is sufficient for an unrecognized body. */ }
+  return _flowError(`exchange HTTP ${status}${marker}`, _exchangeHttpCode(status));
+}
+
+type ComposioExchangeReason = 'param_missing' | 'exchange_code_missing' | 'exchange_code_expired' | 'unknown';
+
+function _composioExchangeReason(status: number, text: string): ComposioExchangeReason {
+  if (status !== 400 || text.length > 4096) return 'unknown';
+  try {
+    const body: unknown = JSON.parse(text);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return 'unknown';
+    const { code, msg } = body as { code?: unknown; msg?: unknown };
+    if (code === 1 && (msg === 'param_missing' || msg === 'exchange_code_missing' || msg === 'exchange_code_expired')) {
+      // The last reason also covers missing or already-consumed codes; it does not prove expiry.
+      return msg;
+    }
+  } catch { /* Unrecognized response bodies carry no diagnostic reason. */ }
+  return 'unknown';
+}
+
 function _parseJsonObject(raw: string): Record<string, any> {
   if (!raw) return {};
   try {
@@ -403,6 +441,7 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
   }
 
   let exchangeResponse: { kind: PendingFlow['kind']; api_result: 'success' | 'rejected' | 'invalid'; required_fields_present: boolean } | undefined;
+  let exchangeHttp: { kind: 'composio'; http_status: number; reason: ComposioExchangeReason } | undefined;
   try {
     if (pending.kind === 'composio') {
       const res = await postConnectorBridgeJson(
@@ -420,10 +459,10 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
           api_result: body.code === 0 ? 'success' : typeof body.code === 'number' ? 'rejected' : 'invalid',
           required_fields_present: !!(body.connection_id && body.toolkit && body.auth_config_id),
         };
-        throw _flowError(
-          String(body.msg || `Composio exchange HTTP ${res.status}`),
-          _exchangeHttpCode(res.status),
-        );
+        if (Number.isInteger(res.status) && res.status >= 400 && res.status <= 599) {
+          exchangeHttp = { kind: 'composio', http_status: res.status, reason: _composioExchangeReason(res.status, raw) };
+        }
+        throw exchangeHttpError(res.status, raw);
       }
       const connectionId = String(body.connection_id || '');
       const connectionToken = typeof body.connection_token === 'string' ? body.connection_token : '';
@@ -461,7 +500,7 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
     );
     if (!res.ok) {
       const text = await res.text();
-      throw _flowError(`exchange HTTP ${res.status}: ${text}`, _exchangeHttpCode(res.status));
+      throw exchangeHttpError(res.status, text);
     }
     // Server's `api/response.py::json_response(code, msg, data)` **spreads** the data dict into
     // the top-level body (see Web/CLAUDE.md §3 "Read res.code, not res.data.code"); the payload
@@ -488,7 +527,7 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
         api_result: body.code === 0 ? 'success' : typeof body.code === 'number' ? 'rejected' : 'invalid',
         required_fields_present: !!body.access_token,
       };
-      throw _flowError(body.msg || 'invalid exchange response', 'invalid_exchange_response');
+      throw _flowError('invalid exchange response' + exchangeMarker(body), 'invalid_exchange_response');
     }
     const expires_at = typeof body.expires_in === 'number' ? Date.now() + body.expires_in * 1000 : null;
     const scopes = body.scope ? body.scope.split(/[\s,]+/).filter(Boolean) : [];
@@ -536,13 +575,14 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
     log.warn('connector OAuth exchange failed', {
       error: logErrorSummary(err),
       ...(exchangeResponse ? { exchange_response: exchangeResponse } : {}),
+      ...(exchangeHttp ? { exchange_http: exchangeHttp } : {}),
     });
     const code = (err as { code?: unknown }).code;
     // A thrown network/timeout error carries no code of its own — still tag the stage so these do
     // not fall into the untyped bucket. The renderer's error_type derives network/timeout from the
     // message, so `exchange_failed` + error_type is enough to tell them apart.
     _cancelPending(
-      `exchange failed: ${(err as Error).message}`,
+      err instanceof SyntaxError ? 'exchange failed: malformed response' : `exchange failed: ${(err as Error).message}`,
       typeof code === 'string' && code ? code : 'exchange_failed',
     );
   }

@@ -15,7 +15,7 @@
  * entry write the same file. A deletion leaves a `<id>.removed` marker so the
  * old file cannot bring the entry back. The old files are never rewritten.
  *
- * Personal entries store the current author alongside the edit time.
+ * Personal and project entries store the current author alongside the edit time.
  */
 
 import { logErrorSummary } from '../util/log-redact';
@@ -243,13 +243,14 @@ function writeEntryFile(uid: string, ref: StoreRef, id: string, text: string, up
   const dir = storeDir(uid, ref);
   fs.mkdirSync(dir, { recursive: true });
   fs.rmSync(path.join(dir, `${id}.removed`), { force: true });
-  const entry = { id, text, updatedAt, ...(ref.kind === 'user' ? { author } : {}) };
+  const entry = { id, text, updatedAt, author };
   writeTextAtomicSync(path.join(dir, `${id}.md`), serializeEntry(entry));
   dirCache.delete(dir);
   return entry;
 }
 
-function fullStoreError(): StoreWriteResult {
+function fullStoreError(meta: WriteMeta): StoreWriteResult {
+  if (meta.author === 'reflection') return { ok: false, error: 'Memory full. Skip the new entry.' };
   return { ok: false, error: `memory full: memory holds ${STORE_FILE_LIMIT} entries; remove obsolete entries first` };
 }
 
@@ -270,7 +271,7 @@ export function createEntry(uid: string, ref: StoreRef, content: string, meta: W
   const entries = readStore(uid, ref, now);
   const duplicate = entries.find((entry) => entry.text === text);
   if (duplicate) return { ok: true, changed: false, entry: duplicate };
-  if (entries.length >= STORE_FILE_LIMIT) return fullStoreError();
+  if (entries.length >= STORE_FILE_LIMIT) return fullStoreError(meta);
   let id = entryId(text);
   // A different text with the same short id (or an updated entry that kept
   // its original id) must not be overwritten.
@@ -422,6 +423,11 @@ export interface SearchHit {
   snippet: string;
 }
 
+interface SearchPage {
+  hits: SearchHit[];
+  totalMatched: number;
+}
+
 /** Keyword search (requester-confirmed 2026-11-27). An entry matching any
  *  term is a candidate; it scores the rarity of the terms it contains, so a
  *  word few entries hold outweighs one most entries share. Models write
@@ -454,18 +460,18 @@ function segmentedTerms(terms: readonly string[], queryLength: number): string[]
   return [...result];
 }
 
-export function searchEntries(entries: readonly StoredEntry[], query: string, limit = 10): SearchHit[] {
+export function searchEntries(entries: readonly StoredEntry[], query: string, limit = 10): SearchPage {
   const terms = [...new Set(query.toLowerCase().split(TERM_SEPARATORS)
     .map((term) => term.replace(TERM_EDGES, '')).filter(Boolean))];
-  if (!terms.length || !entries.length || limit <= 0) return [];
+  if (!terms.length || !entries.length) return { hits: [], totalMatched: 0 };
   const lowered = entries.map((entry) => entry.text.toLowerCase());
   const exact = rankSearchEntries(entries, lowered, terms, limit);
-  if (exact.length) return exact;
+  if (exact.totalMatched) return exact;
   const fallback = segmentedTerms(terms, query.length);
-  return fallback.length ? rankSearchEntries(entries, lowered, fallback, limit) : [];
+  return fallback.length ? rankSearchEntries(entries, lowered, fallback, limit) : exact;
 }
 
-function rankSearchEntries(entries: readonly StoredEntry[], lowered: readonly string[], terms: readonly string[], limit: number): SearchHit[] {
+function rankSearchEntries(entries: readonly StoredEntry[], lowered: readonly string[], terms: readonly string[], limit: number): SearchPage {
   const weight = new Map(terms.map((term) => {
     const df = lowered.filter((text) => text.includes(term)).length;
     return [term, df ? Math.log(1 + entries.length / df) : 0] as const;
@@ -473,7 +479,7 @@ function rankSearchEntries(entries: readonly StoredEntry[], lowered: readonly st
   // Already-proven absent terms cannot affect ranking; skip the second scan
   // for them, particularly for a long segmented query against a large store.
   const matchingTerms = terms.filter(term => weight.get(term)! > 0);
-  if (!matchingTerms.length) return [];
+  if (!matchingTerms.length) return { hits: [], totalMatched: 0 };
   const scored: Array<{ index: number; score: number; anchor: string }> = [];
   lowered.forEach((text, index) => {
     const matched = matchingTerms.filter((term) => text.includes(term));
@@ -482,7 +488,7 @@ function rankSearchEntries(entries: readonly StoredEntry[], lowered: readonly st
     scored.push({ index, score: matched.reduce((sum, term) => sum + weight.get(term)!, 0), anchor });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
-  return scored.slice(0, Math.max(0, limit)).map(({ index, anchor }) => {
+  const hits = scored.slice(0, Math.max(0, limit)).map(({ index, anchor }) => {
     const entry = entries[index];
     const at = lowered[index].indexOf(anchor);
     const start = Math.max(0, at - 60);
@@ -493,6 +499,7 @@ function rankSearchEntries(entries: readonly StoredEntry[], lowered: readonly st
       snippet: `${start > 0 ? '…' : ''}${entry.text.slice(start, end).replace(/\s+/g, ' ')}${end < entry.text.length ? '…' : ''}`,
     };
   });
+  return { hits, totalMatched: scored.length };
 }
 
 // Read existing journals for author labels on pre-upgrade entries, and honor
@@ -513,13 +520,13 @@ function readLegacyHistory(uid: string, ref: StoreRef): { id: string; at: number
   });
 }
 
-export function withLegacyEntryAuthors(uid: string, entries: StoredEntry[], now = Date.now()): StoredEntry[] {
+export function withLegacyEntryAuthors<T extends StoredEntry>(uid: string, ref: StoreRef, entries: T[], now = Date.now()): T[] {
   const missing = new Map(entries.filter((entry) => !entry.author && now - entry.updatedAt <= LEGACY_AUTHOR_RETENTION_MS)
     .map((entry) => [entry.id, entry.updatedAt]));
   if (!missing.size) return entries;
   const authors = new Map<string, EntryAuthor>();
   try {
-    for (const record of readLegacyHistory(uid, { kind: 'user' })) {
+    for (const record of readLegacyHistory(uid, ref)) {
       const author = parseAuthor(record.author);
       if (author && missing.get(record.id) === record.at) authors.set(record.id, author);
     }

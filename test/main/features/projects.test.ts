@@ -37,7 +37,7 @@ afterEach(async () => {
   await drainMainRuntimeForTest();
   await closeLogWorkers();
   process.env.ORKAS_WORKSPACE_ROOT = prevWs;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 async function loadProjects() {
@@ -954,6 +954,8 @@ describe('projects › instructions', () => {
     await projects.writeProjectInstructions(TEST_UID, pid, 'All copy in English.');
     const block = projects.formatProjectInstructionsForSystemPrompt(TEST_UID, pid);
     expect(block).toContain('## Project instructions (user-authored)');
+    expect(block).toContain("These are the project's standing instructions (its rules).");
+    expect(block).not.toMatch(/goal/i);
     expect(block).toContain('All copy in English.');
   });
 

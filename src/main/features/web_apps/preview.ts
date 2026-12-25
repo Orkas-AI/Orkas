@@ -11,7 +11,8 @@ import { serveFileRange } from '../../util/http-range';
 import { isPathAllowed } from '../../util/path-sandbox';
 import { mimeFor } from '../chat_artifacts';
 import { bundleRevision } from './bundle-revision';
-import { MANIFEST_FILE, SDK_PATH, manifestSchema } from './catalog';
+import { MANIFEST_FILE, MAX_MANIFEST_BYTES, SDK_PATH, isAppDataDefinitionMissing, manifestSchema } from './catalog';
+import { declarationError, describeDeclarationIssues } from './manifest-diagnostics';
 import { AppError, WebAppRuntime, type Bundle } from './runtime';
 import { normalizeAppType } from './data-contract';
 import { appResource } from './resources';
@@ -25,6 +26,13 @@ export interface PreviewSdkEvidence {
   calls: Array<{ method: string; code: string }>;
 }
 
+export class PreviewManifestError extends AppError {
+  constructor(detail: string) {
+    super('E_MANIFEST');
+    this.message = `E_MANIFEST: ${declarationError(detail)}. See @skill/web-app-sdk.`;
+  }
+}
+
 /** Absence preserves legacy HTML; an invalid opt-in must never downgrade. */
 export async function previewBundle(entry: string): Promise<Bundle | null> {
   const root = path.dirname(entry);
@@ -33,11 +41,18 @@ export async function previewBundle(entry: string): Promise<Bundle | null> {
   let stat: fs.Stats;
   try { stat = fs.lstatSync(manifestPath); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
-  if (!stat.isFile() || stat.size > 64 * 1024) throw new AppError('E_MANIFEST');
-  let manifest: unknown;
+  if (!stat.isFile()) throw new PreviewManifestError('must be a regular file');
+  if (stat.size > MAX_MANIFEST_BYTES) throw new PreviewManifestError(`must be at most ${MAX_MANIFEST_BYTES} bytes`);
   let manifestBytes: Buffer;
-  try { manifestBytes = fs.readFileSync(manifestPath); manifest = manifestSchema.parse(JSON.parse(manifestBytes.toString('utf8'))); }
-  catch { throw new AppError('E_MANIFEST'); }
+  try { manifestBytes = fs.readFileSync(manifestPath); }
+  catch { throw new PreviewManifestError('could not read the file'); }
+  let declaration: unknown;
+  try { declaration = JSON.parse(manifestBytes.toString('utf8')); }
+  catch { throw new PreviewManifestError('content must be valid JSON'); }
+  const parsed = manifestSchema.safeParse(declaration, { reportInput: true });
+  if (!parsed.success) throw new PreviewManifestError(describeDeclarationIssues(parsed.error.issues));
+  const manifest = parsed.data;
+  if (isAppDataDefinitionMissing(manifest)) throw new PreviewManifestError('data definition is required when capabilities includes data');
   let revision: Awaited<ReturnType<typeof bundleRevision>>;
   try { revision = await bundleRevision(root, [entry, manifestPath], new Map([[manifestPath, manifestBytes]])); }
   catch { throw new AppError('E_BUNDLE'); }

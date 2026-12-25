@@ -40,6 +40,7 @@ import { resolveBackgroundNodeRuntime, withBackgroundNodeEnv } from '../../util/
 import { fetchAndReadWithTimeout, fetchWithTimeout } from '../../util/abort';
 import { commonHeaders, withCommonHeaders } from '../api_common';
 import { accountApiBase, tokenStore } from './_server_bridge';
+import { publicConnectorDiagnosticCode } from './types';
 import { connectorApiKeyHeaders } from './api-key';
 import { preflightConnectorCredits } from './usage-metering';
 import { registerUserSwitchHook } from '../user-switch-hooks';
@@ -129,14 +130,56 @@ function _assertRuntimeEpoch(epoch: number): void {
   if (epoch !== _runtimeEpoch) throw _accountChangedError();
 }
 
-async function _publishConnection(
+function _publishConnection(
   uid: string,
   id: string,
   conn: McpConnection,
   epoch: number,
-): Promise<void> {
+  batch?: StatusPatchCollector,
+): void {
   _assertRuntimeEpoch(epoch);
-  _conns.set(_runtimeKey(uid, id), conn);
+  if (!conn.isConnected) throw new Error('MCP connection closed during discovery');
+  const key = _runtimeKey(uid, id);
+  const previous = _conns.get(key);
+  _conns.set(key, conn);
+  if (previous && previous !== conn) void previous.close().catch(() => {});
+  const current = () => epoch === _runtimeEpoch && _conns.get(key) === conn;
+  const disconnected = () => {
+    if (!current()) return;
+    // Idle EOF is not a failed reconnect. Keep the last verified tools
+    // usable and let the next caller reconnect without a cooldown or replay.
+    void registry.update(uid, id, cur => {
+      if (!current() || cur.status.kind !== 'connected') return cur;
+      return { ...cur, updated_at: _nowIso(), status: {
+        kind: 'degraded', at: _now(), last_verified_at: cur.status.since, message: 'MCP connection closed',
+      } };
+    }).catch(error => {
+      log.warn('failed to record MCP disconnect', { error: logErrorSummary(error, { closed: true }) });
+    }).finally(() => { if (current()) _conns.delete(key); });
+  };
+  const watch = () => {
+    if (!current()) return;
+    if (!conn.isConnected) return disconnected();
+    conn.onDisconnect = disconnected;
+    conn.onToolsChanged = async () => {
+      if (!current()) return;
+      const listed = await conn.listTools();
+      if (!current() || !conn.isConnected) return;
+      const latest = registry.load(uid).connections[id];
+      if (!latest || !isConnectorUsable(latest.status) || _isOAuthDisconnectPending(latest)) return;
+      const tools = _applyCatalogToolPolicy(id, listed, latest.oauth_grant ?? null);
+      if (isDeepStrictEqual(latest.tools_cache, tools)) return;
+      await registry.update(uid, id, cur => {
+        if (!current() || !conn.isConnected || !isConnectorUsable(cur.status) || _isOAuthDisconnectPending(cur)
+            || !isDeepStrictEqual(latest.oauth_grant?.scopes, cur.oauth_grant?.scopes)) return cur;
+        return { ...cur, tools_cache: tools, tools_cached_at: _now(), updated_at: _nowIso() };
+      });
+    };
+  };
+  // A late startup batch must never restore the original list or mark an
+  // already closed peer connected over a newer lifecycle event.
+  if (batch) batch.afterFlush.push(watch);
+  else watch();
 }
 
 function _detachConnectorRuntime(): McpConnection[] {
@@ -179,7 +222,9 @@ const COMPOSIO_CALL_TOOL_TIMEOUT_MS = 110 * 1000;
 const LOCAL_CLI_IDLE_TIMEOUT_MS = 90 * 1000;
 const LOCAL_CLI_TOTAL_TIMEOUT_MS = 13 * 60 * 1000;
 
-type StatusPatchCollector = Map<string, registry.ConnectorInstancePatch[]>;
+class StatusPatchCollector extends Map<string, registry.ConnectorInstancePatch[]> {
+  readonly afterFlush: Array<() => void> = [];
+}
 
 async function _runBounded<T>(
   items: readonly T[],
@@ -680,7 +725,9 @@ async function _markDegradedOnTransientFailure(
   const current = registry.load(uid).connections[inst.id] || inst;
   return _patchStatus(uid, current, (cur) => {
     const degraded = _asDegradedFromCache(cur, message);
+    const code = publicConnectorDiagnosticCode(err);
     return { ...degraded,
+      ...(code ? { status: { ...degraded.status, diagnostic_code: code } } : {}),
       updated_at: _nowIso(),
     };
   }, statusPatches);
@@ -1118,7 +1165,7 @@ async function _connectAndCacheToolsOnce(
     _assertRuntimeEpoch(runtimeEpoch);
     const tools = _applyCatalogToolPolicy(inst.id, await conn.listTools(), activeGrant);
     const toolsCacheKey = _catalogToolsCacheKey(inst.id);
-    await _publishConnection(uid, inst.id, conn, runtimeEpoch);
+    _publishConnection(uid, inst.id, conn, runtimeEpoch, statusPatches);
     return _patchStatus(uid, inst, (cur) => ({
       ...cur,
       transport: _transportForPersistence(entry, cur.transport, transport),
@@ -1146,7 +1193,7 @@ async function _connectAndCacheToolsOnce(
         _assertRuntimeEpoch(runtimeEpoch);
         const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools(), activeGrant);
         const toolsCacheKey = _catalogToolsCacheKey(inst.id);
-        await _publishConnection(uid, inst.id, retryConn, runtimeEpoch);
+        _publishConnection(uid, inst.id, retryConn, runtimeEpoch, statusPatches);
         return _patchStatus(uid, inst, (cur) => ({
           ...cur,
           transport: _transportForPersistence(entry, cur.transport, transport),
@@ -1180,7 +1227,7 @@ async function _connectAndCacheToolsOnce(
         _assertRuntimeEpoch(runtimeEpoch);
         const tools = _applyCatalogToolPolicy(inst.id, await retryConn.listTools(), grant);
         const toolsCacheKey = _catalogToolsCacheKey(inst.id);
-        await _publishConnection(uid, inst.id, retryConn, runtimeEpoch);
+        _publishConnection(uid, inst.id, retryConn, runtimeEpoch, statusPatches);
         return _patchStatus(uid, inst, (cur) => ({
           ...cur,
           transport: retryTransport,
@@ -1413,13 +1460,14 @@ export async function bootstrap(uid: string): Promise<void> {
     if (_isInRetryCooldown(inst)) continue;
     connectCandidates.push(inst);
   }
-  const statusPatches: StatusPatchCollector = new Map();
+  const statusPatches = new StatusPatchCollector();
   _assertRuntimeEpoch(runtimeEpoch);
   await _runBounded(connectCandidates, BOOTSTRAP_CONNECT_CONCURRENCY, async (inst) => {
     await _connectAndCacheTools(uid, inst, statusPatches, runtimeEpoch).catch(() => {});
   });
   _assertRuntimeEpoch(runtimeEpoch);
-  await registry.updateMany(uid, statusPatches);
+  try { await registry.updateMany(uid, statusPatches); }
+  finally { for (const watch of statusPatches.afterFlush) watch(); }
   if (cleanupIds.length) {
     const latest = registry.load(uid).connections;
     for (const id of cleanupIds) {
@@ -1646,12 +1694,13 @@ export async function connectViaOAuth(
     }
   } else {
     if (!entry.oauth) throw new Error(`'${catalogId}' has no oauth config`);
-    // GitHub App installation and user authorization are separate flows. First-time connects must
-    // start at the App install URL so the user picks repositories. Once this catalog has ever been
-    // authorized on this device, follow-up connects use the user-authorization URL; if the remote
-    // App was later uninstalled, Server detects that and bounces the browser back to install.
-    const existing = registry.load(uid).connections[catalogId] || null;
-    const reauthorize = _isGitHubEntry(entry) && (!!existing || registry.shouldReauthorize(uid, catalogId));
+    // GitHub App installation and user authorization are separate flows. Opening the App install
+    // URL for an App that is already installed shows only the installation's settings page, which
+    // never returns to Orkas. This device cannot know whether the App was installed by an
+    // unfinished first connect, before a local disconnect, or from another device or account, so
+    // every GitHub connect starts at user authorization. Server checks the installation on the
+    // callback and sends the browser to the install page when the user has none.
+    const reauthorize = _isGitHubEntry(entry);
     try {
       grant = await startOAuth(uid, entry, {
         reauthorize,

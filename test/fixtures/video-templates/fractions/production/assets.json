@@ -1,0 +1,95 @@
+{
+  "assets": [
+    {
+      "id": "voice-s01",
+      "kind": "audio",
+      "label": "定义整体 · 中文旁白",
+      "path": "sound/s01.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "voice-s02",
+      "kind": "audio",
+      "label": "标一半 · 中文旁白",
+      "path": "sound/s02.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "voice-s03",
+      "kind": "audio",
+      "label": "把每份再平分 · 中文旁白",
+      "path": "sound/s03.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "voice-s04",
+      "kind": "audio",
+      "label": "写分数 · 中文旁白",
+      "path": "sound/s04.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "voice-s05",
+      "kind": "audio",
+      "label": "展示等量 · 中文旁白",
+      "path": "sound/s05.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "pencil-cues",
+      "kind": "audio",
+      "label": "画笔、木琴敲击与延音",
+      "path": "sound/cues.wav",
+      "origin": "generated"
+    },
+    {
+      "id": "narration",
+      "kind": "audio",
+      "label": "完整中文口播 · 练习不旁读",
+      "path": "sound/narration.wav",
+      "origin": "edited"
+    },
+    {
+      "id": "frame-s01",
+      "kind": "image",
+      "label": "认识整体 frame",
+      "path": "stills/s01.jpg",
+      "origin": "page"
+    },
+    {
+      "id": "frame-s02",
+      "kind": "image",
+      "label": "给一半涂色 frame",
+      "path": "stills/s02.jpg",
+      "origin": "page"
+    },
+    {
+      "id": "frame-s03",
+      "kind": "image",
+      "label": "分成四格 frame",
+      "path": "stills/s03.jpg",
+      "origin": "page"
+    },
+    {
+      "id": "frame-s04",
+      "kind": "image",
+      "label": "数蓝色格子 frame",
+      "path": "stills/s04.jpg",
+      "origin": "page"
+    },
+    {
+      "id": "frame-s05",
+      "kind": "image",
+      "label": "比较两个分数 frame",
+      "path": "stills/s05.jpg",
+      "origin": "page"
+    },
+    {
+      "id": "frame-s06",
+      "kind": "image",
+      "label": "换边练习 frame",
+      "path": "stills/s06.jpg",
+      "origin": "page"
+    }
+  ]
+}

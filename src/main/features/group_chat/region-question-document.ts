@@ -8,7 +8,6 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import AdmZip from 'adm-zip';
 import type { Metadata } from 'sharp';
 import { createLogger } from '../../logger';
@@ -16,6 +15,7 @@ import { encodeImage, imageMetadata } from '../../util/sharp-runtime';
 import { renderOfficePageToPng } from '../office/office_page_renderer';
 import { closeOfficeFile } from '../office/office_engine';
 import type { RegionSource } from './region-question-state';
+import { tmpdir } from 'node:os';
 
 export const REGION_DOCUMENT_RENDERER = 'region-raster-v1';
 export const REGION_DOCUMENT_MAX_BYTES = 25 * 1024 * 1024;
@@ -102,7 +102,7 @@ export async function renderRegionOfficePage(bytes: Buffer, page: number,
   let root: string | undefined;
   let file: string | undefined;
   try {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'orkas-word-region-'));
+    const directory = await fs.mkdtemp(path.join(tmpdir(), 'orkas-word-region-'));
     root = directory;
     // Match the ordinary preview's standard-extension, non-executing copy.
     const extension = format.startsWith('doc') ? 'docx' : format.startsWith('xls') ? 'xlsx' : 'pptx';

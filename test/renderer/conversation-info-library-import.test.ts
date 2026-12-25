@@ -213,6 +213,23 @@ function createHarness(options: {
 }
 
 describe('ConversationInfo produced-file Library import', () => {
+  it('keeps the newest app options after selecting the same file again', async () => {
+    const harness = createHarness({ importResult: { ok: true, scope: 'global' } });
+    const original = '/workspace/summary.txt';
+    let deliverOldInspection!: (result: { ok: true; canSave: true }) => void;
+    harness.invoke.mockImplementationOnce(() => new Promise(resolve => { deliverOldInspection = resolve; }));
+
+    const oldest = harness.openFileMenu(original);
+    await harness.openFileMenu('/workspace/other.txt');
+    const latest = await harness.openFileMenu(original);
+    expect(latest.actions).toContain('add-to-library');
+    expect(latest.actions).not.toContain('save-as-app');
+    deliverOldInspection({ ok: true, canSave: true });
+    expect((await oldest).actions).toEqual(latest.actions);
+    await latest.click('add-to-library');
+    expect(harness.invoke).toHaveBeenCalledWith('library.importProduced', { cid: 'conversation-1', path: original });
+  });
+
   it('reports the authoritative Project Library destination after a successful import', async () => {
     const harness = createHarness({
       projectId: 'project-1',

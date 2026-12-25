@@ -34,6 +34,8 @@ export interface ProjectTaskView {
   is_current_run?: boolean;
   owner_agent?: string;
   depends_on?: string[];
+  /** Scheduler verdict for project Commander. Does not approve the current task. */
+  dependency_check?: string;
   attachments?: string[];
   origin_cid?: string;
   created_by?: string;

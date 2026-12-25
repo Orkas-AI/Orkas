@@ -8,6 +8,9 @@
 
 const RUNTIME_MARKER = '## Runtime injection';
 
+export const SOURCE_REUSE_GUIDANCE =
+  'Extract what you need from images, files and web pages on the first read. Reuse it and re-read only changed, missing or unclear parts.';
+
 export function splitVolatilePromptTail(prompt: string | undefined): {
   stable: string;
   volatileTail: string;
@@ -106,7 +109,7 @@ export function composeChatPrompt(input: {
   languageDirective: string;
   runtimeDatetimeBlock: string;
 }): string {
-  const withStableFragments = (input.stableFragments ?? [])
+  const withStableFragments = [...(input.stableFragments ?? []), SOURCE_REUSE_GUIDANCE]
     .reduce((prompt, fragment) => insertStablePromptFragment(prompt, fragment), input.main);
   // Keep the response-language contract after the English-authored role,
   // workflow, runtime, and skill context. This makes the user's selected

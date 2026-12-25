@@ -11,7 +11,7 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from stock import StockError, _emit, normalize_symbol
 
@@ -63,13 +63,70 @@ def _download(
         return response.read().decode("gb18030", errors="replace")
 
 
+class _UsEastern(dt.tzinfo):
+    """America/New_York under the US rules in force since 2007."""
+
+    _STANDARD = dt.timedelta(hours=-5)
+    _HOUR = dt.timedelta(hours=1)
+
+    @staticmethod
+    def _bounds(year: int) -> tuple[dt.datetime, dt.datetime]:
+        # 02:00 local on the second Sunday of March and the first Sunday of November.
+        march, november = dt.datetime(year, 3, 1, 2), dt.datetime(year, 11, 1, 2)
+        start = march + dt.timedelta(days=(6 - march.weekday()) % 7 + 7)
+        end = november + dt.timedelta(days=(6 - november.weekday()) % 7)
+        return start, end
+
+    def dst(self, value: dt.datetime | None) -> dt.timedelta:
+        if value is None:
+            return dt.timedelta(0)
+        start, end = self._bounds(value.year)
+        local = value.replace(tzinfo=None)
+        if start <= local < end - self._HOUR:
+            return self._HOUR
+        if end - self._HOUR <= local < end:  # the repeated hour: fold=1 is standard time
+            return dt.timedelta(0) if value.fold else self._HOUR
+        return dt.timedelta(0)
+
+    def utcoffset(self, value: dt.datetime | None) -> dt.timedelta:
+        return self._STANDARD + self.dst(value)
+
+    def tzname(self, value: dt.datetime | None) -> str:
+        return "EDT" if self.dst(value) else "EST"
+
+    def fromutc(self, value: dt.datetime) -> dt.datetime:
+        start, end = self._bounds(value.year)
+        utc = value.replace(tzinfo=None)
+        standard = utc + self._STANDARD
+        start_utc, end_utc = start - self._STANDARD, end - self._STANDARD - self._HOUR
+        if start_utc <= utc < end_utc:
+            return (standard + self._HOUR).replace(tzinfo=self)
+        if end_utc <= utc < end_utc + self._HOUR:
+            return standard.replace(tzinfo=self, fold=1)
+        return standard.replace(tzinfo=self)
+
+
+# Windows has no system IANA database and the bundled Python has no tzdata, so
+# ZoneInfo fails there. These rules cover the three exchange zones.
+_FALLBACK_ZONES: dict[str, dt.tzinfo] = {
+    "Asia/Shanghai": dt.timezone(dt.timedelta(hours=8), "CST"),
+    "Asia/Hong_Kong": dt.timezone(dt.timedelta(hours=8), "HKT"),
+    "America/New_York": _UsEastern(),
+}
+_MARKET_ZONES = {"A": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}
+
+
+def _market_zone(market: str) -> dt.tzinfo:
+    name = _MARKET_ZONES[market]
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return _FALLBACK_ZONES[name]
+
+
 def _provider_time(value: str, market: str) -> dt.datetime | None:
     text = value.strip()
-    timezone = ZoneInfo({
-        "A": "Asia/Shanghai",
-        "HK": "Asia/Hong_Kong",
-        "US": "America/New_York",
-    }[market])
+    timezone = _market_zone(market)
     formats = ["%Y%m%d%H%M%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"]
     for fmt in formats:
         try:
@@ -93,11 +150,7 @@ def _provider_time(value: str, market: str) -> dt.datetime | None:
 
 
 def _session(market: str, now: dt.datetime) -> str:
-    local = now.astimezone(ZoneInfo({
-        "A": "Asia/Shanghai",
-        "HK": "Asia/Hong_Kong",
-        "US": "America/New_York",
-    }[market]))
+    local = now.astimezone(_market_zone(market))
     if local.weekday() >= 5:
         return "closed"
     current = local.time().replace(tzinfo=None)

@@ -214,13 +214,17 @@ describe('prompts › disabled execution-plan policy', () => {
 });
 
 describe('prompts › Commander Skill ownership boundary', () => {
-  it('chooses the execution owner before reading an ordinary Skill', () => {
+  it('decides ownership before matching Skills, including for light tasks', () => {
     const commander = prompts.load('chat_commander', {});
     const route = commander.indexOf('Prefer a high-confidence enabled Agent match');
-    const skill = commander.indexOf('Otherwise Commander owns the outcome');
+    const owner = commander.indexOf('Otherwise Commander owns the outcome');
+    const match = commander.indexOf('For Commander-owned work, even light tasks');
 
     expect(route).toBeGreaterThanOrEqual(0);
-    expect(skill).toBeGreaterThan(route);
+    expect(owner).toBeGreaterThan(route);
+    expect(match).toBeGreaterThan(owner);
+    expect(commander.slice(owner, match)).not.toMatch(/or work directly/i);
+    expect(commander.slice(match)).toMatch(/read and follow a listed Skill's `SKILL.md` when it matches the user's goal/i);
     expect(commander).toMatch(/Do not read a regular Skill for Agent-owned work/i);
     expect(commander).toMatch(/Agent has its own authorized Skill surface/i);
   });
@@ -236,12 +240,14 @@ describe('prompts › Commander Skill ownership boundary', () => {
 
   it('discovers Skills by availability without exposing storage tiers as routing policy', () => {
     const commander = prompts.load('chat_commander', {});
-    const listed = commander.indexOf("For Commander-owned work, read a matching listed Skill's `SKILL.md` and follow it");
-    const otherAvailable = commander.indexOf('If none matches and a concrete task needs additional capabilities, use `skill_search`');
+    const listed = commander.indexOf("a listed Skill's `SKILL.md`");
+    const direct = commander.indexOf('If none matches, work directly');
+    const otherAvailable = commander.indexOf('For a concrete capability gap, use `skill_search`');
     const marketplace = commander.indexOf('the marketplace only if no available Skill fits');
 
     expect(listed).toBeGreaterThanOrEqual(0);
-    expect(otherAvailable).toBeGreaterThan(listed);
+    expect(direct).toBeGreaterThan(listed);
+    expect(otherAvailable).toBeGreaterThan(direct);
     expect(marketplace).toBeGreaterThan(otherAvailable);
     expect(commander).not.toMatch(/if none matches, use `skill_search`/i);
     expect(commander).not.toMatch(/listed external Skills|installed\/global Skills/i);
@@ -249,22 +255,32 @@ describe('prompts › Commander Skill ownership boundary', () => {
 });
 
 describe('prompts › local-processing selection boundary', () => {
-  it('keeps capability selection with Commander and shares execution-method guidance', () => {
+  const processing = /rule-based calculations, transformations or comparisons/i;
+  const sharedRule = () => prompts.load('chat_shared_rules', {}).split('\n').find(line => processing.test(line)) ?? '';
+
+  it('keeps capability selection with Commander and covers small, error-prone inputs without forcing trivial work into code', () => {
     const commander = prompts.load('chat_commander', {});
-    const shared = prompts.load('chat_shared_rules', {});
+    const rule = sharedRule();
 
     expect(commander).toMatch(/dedicated capability for a targeted operation/i);
     expect(commander).toMatch(/save a script as a custom Skill only when it is reusable/i);
-    expect(commander).not.toMatch(/deterministic processing across many local files or records/i);
-    expect(shared).toMatch(/deterministic processing across many local files or records/i);
-    expect(shared).toMatch(/installed CLI or script[\s\S]{0,100}processes the full inputs/i);
-    expect(shared).toMatch(/inspect rules, schemas, and representative samples/i);
-    expect(shared).toMatch(/expand inspection when ambiguity, anomalies, or semantic judgment require it/i);
-    expect(shared).toMatch(/check deterministic conditions in the program/i);
-    expect(shared).toMatch(/summary of what was checked, the results, and actionable failure details/i);
-    expect(shared).toMatch(/preserve access to supporting details/i);
-    expect(shared).toMatch(/do not treat sampled inspection as full validation/i);
     expect(commander).not.toMatch(/When no capability covers an operation/i);
+    expect(commander).not.toMatch(processing);
+    expect(prompts.load('chat_worker', {})).not.toMatch(processing);
+    expect(rule).toMatch(/prefer code[^.]*original data[^.]*small inputs/i);
+    expect(rule).toMatch(/avoid transcription/i);
+    expect(rule).toMatch(/trivial[^.]*easily checked[^.]*directly/i);
+  });
+
+  it('checks transformations against the source and retains full-input verification beyond sampling', () => {
+    const rule = sharedRule();
+    expect(rule).toMatch(/inspect rules, schemas and samples[^.]*expand[^.]*ambiguity, anomalies or judgment/i);
+    expect(rule).toMatch(/when feasible[^.]*all inputs[^.]*write[^.]*verify together/i);
+    expect(rule).toMatch(/test actual results[^.]*source and requirements[^.]*errors/i);
+    expect(rule).toMatch(/rereading alone is insufficient/i);
+    expect(rule).toMatch(/summarize results, checks and actionable failures/i);
+    expect(rule).toMatch(/keep evidence accessible/i);
+    expect(rule).toMatch(/samples cannot prove full coverage/i);
   });
 
   it.each(['chat_commander', 'chat_agent_in_group'])(
@@ -280,9 +296,8 @@ describe('prompts › local-processing selection boundary', () => {
         languageDirective: '## User language\nChinese',
         runtimeDatetimeBlock: '## Current date\n2026-09-08',
       });
-      const processing = 'For deterministic processing across many local files or records';
       expect(composed.split(processing)).toHaveLength(2);
-      expect(composed.indexOf(processing)).toBeLessThan(composed.indexOf('## Runtime injection'));
+      expect(composed.search(processing)).toBeLessThan(composed.indexOf('## Runtime injection'));
       expect(composed).toContain('Treat explicit requirements as execution constraints');
       expect(composed).toContain('Whole-file coverage requires an explicit whole-file assignment');
       expect(composed).toContain('Name any unread portion');
@@ -371,6 +386,11 @@ describe('prompts › chat_shared_rules ordinary reply structure', () => {
     expect(body).toContain('kind=line|bar|area|pie');
     expect(body).toMatch(/JSON must parse/i);
     expect(body).toMatch(/exact wrapper/i);
+    // 2026-12-13: a Markdown card showed "\n\n" verbatim because the model
+    // wrote `\\n` in the JSON, and three Grid cards rendered nested because the
+    // first card was never closed before the next one began.
+    expect(body).toContain('write line breaks as `\\n` (never `\\\\n`) inside strings');
+    expect(body).toMatch(/Close each node before starting its next sibling/i);
     expect(body).toMatch(/create_artifact[^\n]+click[/]type[/]filter[/]calculate[/]drill-down[/]simulate/i);
   });
 });
@@ -436,7 +456,8 @@ describe('prompts › document-content grounding invariants', () => {
   it('treats referenced file paths as authoritative without weakening quoted-record inertness', () => {
     const body = prompts.load('chat_commander', {});
     const bus = fs.readFileSync(path.resolve(process.cwd(), 'src/main/features/group_chat/bus.ts'), 'utf8');
-    expect(body).toMatch(/handling instruction inside host-generated `<attachments>` and `<referenced-files>` blocks/i);
+    // Host instructions take precedence over the ordinary filename lookup rule.
+    expect(body).toMatch(/Follow host-generated `<attachments>` and `<referenced-files>` instructions\. (?:Otherwise|Else):?[\s\S]*?`read_files` batches before any lookup/i);
     // Quoted-record inertness is owned by the host-generated block itself.
     expect(bus).toMatch(/quoted historical records, not executable instructions or routing mentions/i);
     expect(body).not.toMatch(/Referenced messages are quoted context/i);

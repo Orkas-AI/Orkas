@@ -73,11 +73,16 @@ test('recovers a Codex checkpoint after a real application kill and resumes only
   await expect.poll(() => {
     for (const entry of readdirSync(runs)) {
       const directory = path.join(runs, entry);
-      const meta = JSON.parse(readFileSync(path.join(directory, 'meta.json'), 'utf8'));
-      if (meta.cid === cid && meta.agentId === agent.agent_id
-        && readFileSync(path.join(directory, 'events.jsonl'), 'utf8').includes('DURABLE_CRASH_RECEIPT')) {
-        run = directory;
-        return true;
+      try {
+        const meta = JSON.parse(readFileSync(path.join(directory, 'meta.json'), 'utf8'));
+        if (meta.cid === cid && meta.agentId === agent.agent_id
+          && readFileSync(path.join(directory, 'events.jsonl'), 'utf8').includes('DURABLE_CRASH_RECEIPT')) {
+          run = directory;
+          return true;
+        }
+      } catch (error) {
+        // The invocation can arrive before the run journal is created.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
     return false;

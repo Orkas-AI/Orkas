@@ -302,7 +302,7 @@ function verifyOnnxRuntimePackage(pkgDir, targetPlatform, targetArch, verified) 
       `onnxruntime ${targetPlatform}/${targetArch} binding`,
       path.join(platformDir, targetArch, 'onnxruntime_binding.node'),
     );
-    verified.push(`${path.relative(pkgDir, path.join(platformDir, targetArch))}`);
+    verified.push(path.relative(pkgDir, path.join(platformDir, targetArch)).split(path.sep).join('/'));
   }
 }
 
@@ -723,4 +723,5 @@ module.exports.__test = {
   pruneBetterSqlite3BuildArtifacts,
   pruneEsbuildPackage,
   pruneOnnxRuntimePackage,
+  verifyOnnxRuntimePackage,
 };

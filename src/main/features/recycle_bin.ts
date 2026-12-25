@@ -2034,6 +2034,11 @@ export function withEditSnapshotRetention<T>(uid: string, action: () => Promise<
 /** Strict ownership inventory: a partial or unreadable archive postpones cleanup. */
 export async function retainedEditConversationIds(uid: string): Promise<Set<string>> {
   await migrateLegacySyncRecycle(uid);
+  return readRetainedConversationIds(uid);
+}
+
+/** The history worker only observes ownership. Leave all migrations to the main process. */
+export async function readRetainedConversationIds(uid: string, observe?: (file: string) => void): Promise<Set<string>> {
   try {
     const legacy = await fsp.readdir(userSyncRecycleDir(uid), { withFileTypes: true });
     if (legacy.some(entry => entry.isDirectory() || entry.isSymbolicLink())) throw new Error('pending recycle migration');
@@ -2046,6 +2051,7 @@ export async function retainedEditConversationIds(uid: string): Promise<Set<stri
     if (entry.isSymbolicLink()) throw new Error('unsafe recycle entry');
     if (!entry.isDirectory()) continue;
     const file = batchMetaFile(uid, entry.name);
+    observe?.(file);
     await assertLocalImportTarget(userRecycleDir(uid), file);
     const raw = JSON.parse(await fsp.readFile(file, 'utf8'));
     const batch = normalizeBatch(raw);
@@ -2077,6 +2083,13 @@ export async function deleteRecycleBatch(uid: string, batchId: string): Promise<
   try {
     await withEditSnapshotRetention(uid, () => fsp.rm(batchDir(uid, batchId), { recursive: true, force: true }));
     await (await import('./saved_apps')).cleanupEditSnapshots(uid);
+    if (batch.metadata?.chat_index_rows?.length || batch.items.some(item => chatCidFromRelPath(item.path))) {
+      try {
+        (await import('./conversation-history-maintenance')).queueDeletedCliArchiveCleanup(uid);
+      } catch (error) {
+        log.warn('CLI archive cleanup not scheduled', { error: logRecycleErrorRef(error) });
+      }
+    }
     log.info('deleted recycle batch', {
       user_id: maskId(uid),
       ...logRecycleBatchRef(batch),

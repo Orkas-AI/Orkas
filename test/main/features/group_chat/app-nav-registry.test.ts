@@ -7,6 +7,7 @@ import { SUPPORTED_LANGS } from '../../../../src/main/i18n';
 
 import {
   APP_NAV_ACTIONS,
+  APP_NAV_ACTION_DESCRIPTION,
   APP_NAV_SURFACES,
   appNavSurfaceDescription,
   findAppNavSurface,
@@ -17,6 +18,11 @@ import { SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS } from '../../../../src/core-agen
 const RENDERER_CONVERSATION = path.join(
   __dirname, '..', '..', '..', '..', 'src', 'renderer', 'modules', 'conversation.js',
 );
+
+it('advertises the project list and individual-project distinction in the offered schema', () => {
+  expect(APP_NAV_ACTION_DESCRIPTION).toMatch(/open shows a list/);
+  expect(APP_NAV_ACTION_DESCRIPTION).toMatch(/specific project use configure, not open/);
+});
 const RENDERER_CONNECTORS = path.join(
   __dirname, '..', '..', '..', '..', 'src', 'renderer', 'modules', 'connectors.js',
 );
@@ -326,7 +332,27 @@ describe('group_chat app_nav registry', () => {
     const schemaDescription = appNavSurfaceDescription();
     expect(estimateTextTokens(schemaDescription)).toBeLessThanOrEqual(SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS);
     expect(schemaDescription).toContain('All support open');
-    for (const surface of APP_NAV_SURFACES.filter(item => item.actions.length > 1)) expect(schemaDescription).toContain(surface.id);
+    for (const surface of APP_NAV_SURFACES.filter(item => item.actions.length > 1)) {
+      const actionRow = APP_NAV_ACTION_DESCRIPTION.split(/[; ]/)
+        .find(part => part.split('=')[0].split(',').includes(surface.id));
+      expect(actionRow?.split('=')[1]?.replace(/\.$/, '').split('|'))
+        .toEqual(surface.actions.filter(action => action !== 'open'));
+    }
+  });
+
+  it('distinguishes settings pages from individual controls in the offered destinations', () => {
+    const html = fs.readFileSync(path.join(path.dirname(RENDERER_CONVERSATION), '..', 'index.html'), 'utf8');
+    const pane = (id: string) => html.split(`data-settings-pane="${id}"`)[1].split('data-settings-pane=')[0];
+    expect(pane('general')).toContain('id="settings-localexec-modes"');
+    expect(pane('data')).not.toContain('id="settings-localexec-modes"');
+    expect(pane('data')).toContain('id="memory-entry-card"');
+    expect(appNavSurfaceDescription()).toMatch(/settings\.general:[^.]*language[^.]*permissions/i);
+    expect(appNavSurfaceDescription()).toMatch(/settings\.data:[^.]*memory[^.]*local data/i);
+    expect(validateAppNavRequest({ surface_id: 'settings.appearance' })).toMatchObject({ ok: false });
+    expect(validateAppNavRequest({ surface_id: 'settings.general', target_id: 'dark_mode' })).toMatchObject({ ok: false });
+    expect(validateAppNavRequest({ surface_id: 'settings.general' })).toEqual({
+      ok: true, request: { surface_id: 'settings.general', action: 'open' },
+    });
   });
 
   it('carries app_nav_requests through the renderer legacy conversion', () => {

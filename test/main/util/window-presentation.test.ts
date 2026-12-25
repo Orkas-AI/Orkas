@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { installWindowPresentationEvents } from '../../../src/main/util/window-presentation';
+import { getWindowHiddenSince, installWindowPresentationEvents, reconcileVisibleWindow } from '../../../src/main/util/window-presentation';
 
 function windowFixture() {
   const window = new EventEmitter();
@@ -11,6 +11,25 @@ function windowFixture() {
 }
 
 describe('native window presentation for task transcripts', () => {
+  it('resumes a stale hide only when the capture owner really is visible after panel teardown', () => {
+    const { win, states } = windowFixture();
+    const owner = Object.assign(win, {
+      isVisible: vi.fn(() => false), isMinimized: vi.fn(() => false),
+    });
+    win.emit('hide');
+    reconcileVisibleWindow(owner);
+    owner.isVisible.mockReturnValue(true);
+    owner.isMinimized.mockReturnValue(true);
+    reconcileVisibleWindow(owner);
+    expect(states()).toEqual([{ active: false }]);
+    expect(getWindowHiddenSince(owner)).toBeDefined();
+    owner.isMinimized.mockReturnValue(false);
+    reconcileVisibleWindow(owner);
+    reconcileVisibleWindow(owner);
+    expect(getWindowHiddenSince(owner)).toBeUndefined();
+    expect(states()).toEqual([{ active: false }, { active: true }]);
+  });
+
   it.each([['hide', 'show'], ['minimize', 'restore']])(
     'suspends on %s and resumes on %s independently of Chromium visibility', (background, foreground) => {
       const { win, contents, states } = windowFixture();

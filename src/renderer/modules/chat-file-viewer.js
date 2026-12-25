@@ -36,12 +36,14 @@
 //     which validates an existing absolute path without granting read access.
 //
 // Usage:
-//   openChatFileViewer(absPath, displayName?, opts?)
+//   openChatFileViewer(absPath, displayName?, opts?, isPreviewCurrent?)
 //     opts.cid — pass through when the file is a per-conv attachment, so
 //                main can include the cid's attachment dir in the read scope.
 //                Workspace-only paths can omit it.
 //     opts.projectId — pass through when the file belongs to a project file
 //                pool so text preview can include that scope.
+//     isPreviewCurrent — caller's selection check when the open starts
+//                before the path is resolved.
 
 let _viewerEl = null;
 let _viewerBody = null;
@@ -524,7 +526,6 @@ function _ensureViewer() {
   root.setAttribute('aria-hidden', 'true');
   const closeLabel = _viewerLabel('chat.preview_close_title', 'Close');
   const revealLabel = _viewerLabel('chat.preview_reveal_title', 'Open in folder');
-  const openBrowserLabel = _viewerLabel('chat.preview_open_browser_title', 'Open in Orkas browser');
   const addLibraryLabel = _viewerLabel('chat.preview_add_library_title', 'Add to Library');
   const saveAppLabel = _viewerLabel('apps.save_from_file_action', 'Save as app');
   const folderIcon = _viewerUiIconHtml('folder', 'chat-file-viewer-folder-icon');
@@ -546,9 +547,6 @@ function _ensureViewer() {
           </button>
           <button data-action-tooltip type="button" class="chat-file-viewer-save-new-app" hidden>
             ${_viewerSaveAppButtonHtml('', 'plus')}
-          </button>
-          <button data-action-tooltip type="button" class="chat-file-viewer-open-browser" aria-label="${openBrowserLabel}" hidden>
-            ${_viewerUiIconHtml('globe', 'chat-file-viewer-open-browser-icon')}
           </button>
           <button data-action-tooltip type="button" class="chat-file-viewer-reveal" aria-label="${revealLabel}">${folderIcon}</button>
           <button data-action-tooltip type="button" class="modal-close-btn chat-file-viewer-close" aria-label="${closeLabel}">${_viewerUiIconHtml('x', 'modal-close-icon')}</button>
@@ -580,7 +578,7 @@ function _ensureViewer() {
   _viewerBody = root.querySelector('.chat-file-viewer-body');
   _viewerTitle = root.querySelector('.chat-file-viewer-title');
   _viewerRevealBtn = root.querySelector('.chat-file-viewer-reveal');
-  _viewerOpenBrowserBtn = root.querySelector('.chat-file-viewer-open-browser');
+  _viewerOpenBrowserBtn = _insertViewerOpenBrowserButton(_viewerRevealBtn);
   _viewerAddLibraryBtn = root.querySelector('.chat-file-viewer-add-library');
   _viewerSaveAppBtn = root.querySelector('.chat-file-viewer-save-app');
   _viewerSaveNewAppBtn = root.querySelector('.chat-file-viewer-save-new-app');
@@ -604,7 +602,6 @@ function _ensureViewer() {
     _setViewerButtonLabel(_viewerSaveNewAppBtn, _viewerLabel('apps.save_new', 'Save new app'));
     _setViewerButtonLabel(c, cl);
     _setViewerButtonLabel(r, rl);
-    _setViewerButtonLabel(_viewerOpenBrowserBtn, _viewerLabel('chat.preview_open_browser_title', 'Open in Orkas browser'));
     if (a) {
       _setViewerButtonLabel(a, al);
       if (!a.disabled) a.innerHTML = _viewerAddLibraryButtonHtml(al);
@@ -617,7 +614,6 @@ function _ensureViewer() {
 
   root.querySelector('.chat-file-viewer-close').addEventListener('click', closeChatFileViewer);
   _viewerRevealBtn.addEventListener('click', _onRevealClick);
-  _viewerOpenBrowserBtn.addEventListener('click', _onOpenBrowserClick);
   _viewerAddLibraryBtn.addEventListener('click', _onAddLibraryClick);
   _viewerSaveAppBtn.addEventListener('click', () => _onSaveAppClick());
 
@@ -715,15 +711,30 @@ async function _onRevealClick() {
   }
 }
 
-/** Preview windows only: an HTML file from a task moves to that task's
- * browser in the main window; this preview stays open. */
+/** The task browser opens in the main window while the preview stays open. */
 function _viewerCanOpenInBrowser(kind, cid, previewHost) {
   return kind === 'html' && !!cid && typeof previewHost?.openInBrowser === 'function';
 }
 
-async function _onOpenBrowserClick() {
-  const btn = _viewerOpenBrowserBtn;
-  if (!btn || btn.disabled || !_viewerCurrentPath) return;
+/** Both singleton preview toolbars use the same action and translated tooltip. */
+function _insertViewerOpenBrowserButton(nextAction) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'chat-file-viewer-open-browser';
+  btn.setAttribute('data-action-tooltip', '');
+  btn.hidden = true;
+  btn.innerHTML = _viewerUiIconHtml('globe', 'chat-file-viewer-open-browser-icon');
+  const updateLabel = () => _setViewerButtonLabel(btn, _viewerLabel('chat.preview_open_browser_title', 'Open in Orkas browser'));
+  updateLabel();
+  window.addEventListener('i18n-change', updateLabel);
+  btn.addEventListener('click', _onOpenBrowserClick);
+  nextAction.before(btn);
+  return btn;
+}
+
+async function _onOpenBrowserClick(event) {
+  const btn = event.currentTarget;
+  if (btn.hidden || btn.disabled || !window.OrkasPreviewHost?.openInBrowser) return;
   btn.disabled = true;
   try {
     const opened = await window.OrkasPreviewHost.openInBrowser();
@@ -813,9 +824,7 @@ function _viewerFileActionPayload(path) {
 
 async function _refreshSaveAppButton(path) {
   const seq = _viewerRenderSeq;
-  if (!_viewerSaveAppBtn) return;
-  _setSaveAppVisible(false);
-  if (!path) return;
+  if (!_viewerSaveAppBtn || !path) return;
   try {
     const inspected = await window.orkas.invoke('savedApps.inspectBundleFromPath', _viewerFileActionPayload(path));
     if (seq !== _viewerRenderSeq || !_isViewerOpen() || _viewerCurrentPath !== path) return;
@@ -843,12 +852,9 @@ async function _onSaveAppClick(mode = 'auto') {
   const label = _viewerLabel('apps.save_from_file_action', 'Save as app');
   const doneLabel = _viewerLabel('apps.saved_toast', 'Saved to Apps');
   const original = _viewerSaveAppButtonHtml(label);
-  try { _setSaveAppVisible(false); } catch (_) {
-    _viewerLogFailure('file_preview_save_app_presentation', {
-      error_type: 'presentation',
-      error_code: 'file_viewer_presentation_failed',
-    });
-  }
+  // Keep the toolbar in place so an adjacent tooltip cannot appear under the click.
+  _viewerSaveAppBtn.disabled = true;
+  if (_viewerSaveNewAppBtn) _viewerSaveNewAppBtn.disabled = true;
   let res;
   try {
     res = await window.OrkasAppSave.save('savedApps.saveFromPath', {..._viewerFileActionPayload(p), ...(mode === 'new' ? {mode} : {})}, _viewerLabel);
@@ -867,11 +873,12 @@ async function _onSaveAppClick(mode = 'auto') {
   if (!res || res.ok === false) {
     const failure = _viewerStableFailure(res, 'saved_app_save_failed', 'operation');
     _viewerLogFailure('file_preview_save_app', failure);
-    // Raw errors may hold local paths; the failure is logged by code only.
-    const message = res?.error === 'app_bundle_root'
-      ? _viewerLabel('apps.save_root_folder_required', 'Move the HTML and its resources into a separate folder, then save as an app again.')
-      : _viewerLabel('apps.save_failed', 'Could not save the app');
-    await _viewerShowAlert(message, 'file_preview_save_app_presentation');
+    if (!window.OrkasAppSave.showValidationError(res, _viewerLabelVars)) {
+      const message = res?.error === 'app_bundle_root'
+        ? _viewerLabel('apps.save_root_folder_required', 'Move the HTML and its resources into a separate folder, then save as an app again.')
+        : _viewerLabel('apps.save_failed', 'Could not save the app');
+      await _viewerShowAlert(message, 'file_preview_save_app_presentation');
+    }
     _scheduleSaveAppButtonRestore(p, original, seq);
     return;
   }
@@ -919,6 +926,7 @@ async function _openViewerShell(displayName, opts) {
     });
   }
   if (_viewerSaveAppBtn) _viewerSaveAppBtn.innerHTML = _viewerSaveAppButtonHtml(_viewerLabel('apps.save_from_file_action', 'Save as app'));
+  _setSaveAppVisible(false);
   void _refreshSaveAppButton(_viewerCurrentPath);
   _viewerTitle.textContent = displayName || '';
   // `is-markdown` / `is-text` switch the body to a flex column so an editor
@@ -1265,6 +1273,89 @@ async function _renderVideoBody(absPath, displayName, cid, projectId, playbackOp
   return openChatVideoUrlViewer(_chatMediaLocalUrl(absPath), displayName, { ...playbackOpts, absPath, cid, projectId });
 }
 
+/** Plays one part of a longer film as if that part were all there is, with controls of its own:
+ *  the native ones show the whole film. */
+function _viewerPlayPart(video, { from, to }) {
+  const row = document.createElement('div');
+  row.className = 'video-canvas-controls';
+  row.innerHTML = '<button type="button"></button><time></time>'
+    + '<div class="video-canvas-seek" role="slider" tabindex="0" aria-valuemin="0"><i><u></u></i></div><button type="button"></button>';
+  const [play, time, seek, mute] = row.children;
+  // A frame before its end: at the end itself stands the first frame of the next shot.
+  const last = () => Math.max(from, Math.min(to, video.duration || to) - 0.05);
+  const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+  const moveTo = at => { video.currentTime = Math.max(from, Math.min(last(), at)); };
+  const done = () => video.ended || video.currentTime >= last() - 0.01;
+  const start = () => {
+    if (done()) moveTo(from);
+    // A press can be too long ago by the time the file is here. Without sound it may still play.
+    video.play().catch(err => {
+      if (err.name !== 'NotAllowedError' || video.muted) return;
+      video.muted = true;
+      video.play().catch(() => {});
+    });
+  };
+  const toggle = () => (video.paused ? start() : video.pause());
+  let frame = 0;
+  function draw() {
+    cancelAnimationFrame(frame);
+    if (!video.paused && done()) {
+      video.pause();
+      moveTo(last());
+    }
+    const length = to - from;
+    const part = Math.max(0, Math.min(1, (video.currentTime - from) / Math.max(0.05, last() - from)));
+    time.textContent = `${clock(part * length)} / ${clock(length)}`;
+    seek.firstChild.firstChild.style.width = `${part * 100}%`;
+    seek.setAttribute('aria-valuemax', String(Math.round(length)));
+    seek.setAttribute('aria-valuenow', String(Math.round(part * length)));
+    seek.setAttribute('aria-valuetext', clock(part * length));
+    const state = `${video.paused}|${video.muted}`;
+    if (row.dataset.state !== state) {
+      row.dataset.state = state;
+      play.innerHTML = window.uiIconHtml(video.paused ? 'play-triangle' : 'pause');
+      play.setAttribute('aria-label', t(video.paused ? 'video_canvas.player.play' : 'video_canvas.player.pause'));
+      mute.innerHTML = window.uiIconHtml(video.muted ? 'volume-off' : 'volume');
+      mute.setAttribute('aria-label', t(video.muted ? 'video_canvas.player.unmute' : 'video_canvas.player.mute'));
+    }
+    if (!video.paused && video.isConnected) frame = requestAnimationFrame(draw);
+  }
+  seek.setAttribute('aria-label', t('video_canvas.player.position'));
+  seek.onpointerdown = event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    seek.focus({ preventScroll: true });
+    seek.setPointerCapture(event.pointerId);
+    const playing = !video.paused;
+    const follow = move => {
+      const { left, width } = seek.getBoundingClientRect();
+      moveTo(from + Math.max(0, Math.min(1, (move.clientX - left) / width)) * (last() - from));
+    };
+    video.pause();
+    follow(event);
+    seek.onpointermove = follow;
+    seek.onpointerup = seek.onpointercancel = () => {
+      seek.onpointermove = seek.onpointerup = seek.onpointercancel = null;
+      if (playing && !done()) start();
+    };
+  };
+  seek.onkeydown = event => {
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowDown: -1, ArrowUp: 1 }[event.key];
+    if (!step && event.key !== 'Home' && event.key !== 'End') return;
+    event.preventDefault();
+    moveTo(event.key === 'Home' ? from : event.key === 'End' ? to : video.currentTime + step);
+  };
+  play.onclick = video.onclick = toggle;
+  mute.onclick = () => { video.muted = !video.muted; };
+  const redrawEvents = ['loadedmetadata', 'play', 'pause', 'ended', 'seeked', 'timeupdate', 'volumechange'];
+  for (const name of redrawEvents) video.addEventListener(name, draw);
+  draw();
+  return { row, dispose() {
+    cancelAnimationFrame(frame);
+    for (const name of redrawEvents) video.removeEventListener(name, draw);
+  } };
+}
+
 async function openChatVideoUrlViewer(src, displayName, opts, fileInfo) {
   const url = String(src || '').trim();
   if (!url) return;
@@ -1289,14 +1380,21 @@ async function openChatVideoUrlViewer(src, displayName, opts, fileInfo) {
   wrap.className = 'chat-file-viewer-video-wrap';
   wrap.dataset.chatVideoPlaybackSurface = 'floating_player';
   const video = document.createElement('video');
+  const from = opts?.startTime ?? 0, to = opts?.endTime;
+  const part = Number.isFinite(from) && from >= 0 && Number.isFinite(to) && to > from ? { from, to } : null;
   video.className = 'chat-file-viewer-video';
-  video.controls = true;
+  video.controls = !part;
   video.setAttribute('controlslist', 'nodownload nofullscreen noremoteplayback');
   video.setAttribute('disablepictureinpicture', '');
   video.setAttribute('disableremoteplayback', '');
   video.setAttribute('playsinline', '');
   video.preload = 'metadata';
   wrap.appendChild(video);
+  const partControls = part ? _viewerPlayPart(video, part) : null;
+  if (partControls) {
+    wrap.classList.add('is-part');
+    wrap.appendChild(partControls.row);
+  }
   const finish = () => {
     if (seq === _viewerRenderSeq) _viewerFinishLoading(wrap);
   };
@@ -1312,6 +1410,7 @@ async function openChatVideoUrlViewer(src, displayName, opts, fileInfo) {
     video.removeEventListener('loadedmetadata', finish);
     video.removeEventListener('error', finish);
     cancelPlayback?.();
+    partControls?.dispose();
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -1521,10 +1620,11 @@ async function _statViewerFile(absPath, cid, projectId) {
   return window.orkas.invoke('workspace.statPath', payload);
 }
 
-async function _ensureViewerFileExists(absPath, cid, projectId) {
+async function _ensureViewerFileExists(absPath, cid, projectId, isPreviewCurrent) {
   if (!window.orkas || typeof window.orkas.invoke !== 'function') return {};
   try {
     const res = await _statViewerFile(absPath, cid, projectId);
+    if (!isPreviewCurrent()) return false;
     if (res && res.ok && res.exists) return { readOnly: res.readOnly === true, fileRevision: res.fileRevision };
     const name = String(absPath || '').split(/[\\/]/).pop() || String(absPath || '');
     if (!res || !res.ok) {
@@ -1544,6 +1644,7 @@ async function _ensureViewerFileExists(absPath, cid, projectId) {
     else if (typeof uiAlert === 'function') await uiAlert(message);
     return false;
   } catch {
+    if (!isPreviewCurrent()) return false;
     _viewerLog.warn('statPath failed', { error_code: 'stat_failed' });
     return {};
   }
@@ -1551,17 +1652,22 @@ async function _ensureViewerFileExists(absPath, cid, projectId) {
 
 // ── Public entry point ───────────────────────────────────────────────────
 
-async function openChatFileViewer(absPath, displayName, opts) {
+async function openChatFileViewer(absPath, displayName, opts, isPreviewCurrent = () => true) {
   if (!absPath) return;
   const cid = (opts && opts.cid) || null;
   const projectId = (opts && opts.projectId) || null;
   const name = displayName || (absPath.split(/[\\/]/).pop() || absPath);
-  const exists = await _ensureViewerFileExists(absPath, cid, projectId);
-  if (!exists) return;
+  const exists = await _ensureViewerFileExists(absPath, cid, projectId, isPreviewCurrent);
+  if (!exists || !isPreviewCurrent()) return;
   // Main's write boundary is authoritative; a caller may request stricter
   // read-only behavior, but cannot re-enable editing for an external file.
   if (exists.readOnly) opts = { ...opts, readOnly: true };
   const kind = _kindOf(absPath);
+  // Only a board verified against this conversation can select the canvas.
+  if (kind === 'html' && cid && !opts?.readOnly && !opts?.standaloneBoard &&
+      /[/\\]storyboard\.html$/.test(absPath) && window.VideoCanvas?.openStoryboard) {
+    if (await window.VideoCanvas.openStoryboard(cid, absPath, isPreviewCurrent) || !isPreviewCurrent()) return;
+  }
   // Unsupported files need only the owner dialog, never a preview window.
   if (kind === 'unsupported') return _showUnsupportedDialog(absPath, cid, projectId, {});
   if (window.OrkasPreviewWindows) {

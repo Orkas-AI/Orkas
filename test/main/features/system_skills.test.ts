@@ -600,10 +600,12 @@ describe('system skill contracts', () => {
     expect(frontmatterOf(guide)).toMatch(/not task ownership or operation authori(?:zation|ty)/);
     expect(guide).toContain('## Choose the support shape');
     expect(guide).toContain('[file-inputs.md](references/file-inputs.md)');
-    expect(fileInputs).toMatch(/ZIP attachments are only for importing Skills; they cannot be read as ordinary documents/);
+    expect(fileInputs).toMatch(/attach a 3D model[\s\S]*\.blend[\s\S]*\.glb[\s\S]*200 MiB/);
+    expect(fileInputs).toMatch(/ZIP attachments have an \*\*8 MiB\*\* limit.*list and read supported files.*without installing packages or running scripts/);
     expect(fileInputs).toMatch(/attach it in\s+\*\*Commander\*\*/);
     expect(fileInputs).toContain('Library or Project Library does not');
-    expect(fileInputs).toMatch(/extract (?:the archive|ordinary archives?).*(?:device|outside\s+Orkas)/is);
+    expect(fileInputs).toMatch(/encrypted, damaged, too large or unsupported, attach the relevant files separately/);
+    expect(fileInputs).not.toMatch(/ask the user to extract|dedicated setup flow for\s+an Agent/i);
     expect(fileInputs).toContain('Use the **Workspace** chip');
     expect(settings).toContain('To use OpenAI or another model provider, add it in **Account settings > Models**');
     expect(settings).toContain('Account settings > Models');

@@ -27,6 +27,11 @@ const outputs = [
     entry: path.join(scriptCoreSrcDir, 'video_analyze.ts'),
     outfile: path.join(agentSkillsDir, 'stage-edit', 'scripts', 'lib', 'video_analyze_core.cjs'),
   },
+  {
+    entry: path.join(pcDir, 'src/main/features/video_storyboard_view.ts'),
+    outfile: path.join(agentSkillsDir, 'video-studio', 'scripts', 'lib', 'direction-timeline.cjs'),
+    standalone: true,
+  },
 ];
 
 const aliasMainLogger = {
@@ -47,7 +52,8 @@ const bannedRuntimeDeps = [
 
 async function buildOne(item, outfile = item.outfile) {
   fs.mkdirSync(path.dirname(outfile), { recursive: true });
-  await esbuild.build({
+  const result = await esbuild.build({
+    ...(item.standalone && { absWorkingDir: path.dirname(item.entry), metafile: true }),
     entryPoints: [item.entry],
     outfile,
     bundle: true,
@@ -62,6 +68,10 @@ async function buildOne(item, outfile = item.outfile) {
     logLevel: 'silent',
   });
 
+  if (item.standalone && (Object.keys(result.metafile.inputs).some(file => file !== path.basename(item.entry))
+    || Object.values(result.metafile.outputs).some(o => o.imports.some(i => !i.path.startsWith('node:'))))) {
+    throw new Error('Unexpected VideoStudio editor dependency');
+  }
   const text = fs.readFileSync(outfile, 'utf8');
   const banned = bannedRuntimeDeps.find((needle) => text.includes(needle));
   if (banned) {

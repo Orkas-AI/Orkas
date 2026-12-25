@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   entries: [] as any[],
   projectDir: null as any,
   detectAll: vi.fn(),
+  resolveCli: vi.fn(),
+  additional: vi.fn(),
   getAgent: vi.fn(),
   getProjectDir: vi.fn(),
   getRuntimeOptions: vi.fn(),
@@ -22,6 +24,8 @@ vi.mock('../../../src/main/features/agents', () => ({
 vi.mock('../../../src/main/features/local_agents/registry', () => ({
   LOCAL_CLI_TYPES: ['claude', 'codex', 'openclaw', 'opencode', 'hermes'],
   detectAll: (...args: unknown[]) => mocks.detectAll(...args),
+  resolveCli: (...args: unknown[]) => mocks.resolveCli(...args),
+  findAdditionalInstalled: (...args: unknown[]) => mocks.additional(...args),
   detectOne: vi.fn(),
   findAllInstalled: vi.fn(),
   invalidateCache: vi.fn(),
@@ -52,6 +56,7 @@ beforeEach(() => {
   mocks.entries = [];
   mocks.projectDir = null;
   mocks.detectAll.mockImplementation(async () => mocks.entries);
+  mocks.resolveCli.mockImplementation(async type => mocks.entries.find(entry => entry.type === type));
   mocks.getAgent.mockImplementation(async () => mocks.agent);
   mocks.getProjectDir.mockImplementation(async () => mocks.projectDir);
   mocks.getResolvedModel.mockReturnValue(null);
@@ -63,6 +68,14 @@ beforeEach(() => {
 });
 
 describe('ipc/localAgents.runtimeOptions', () => {
+  it('deduplicates requested CLI types and rejects arbitrary search paths', async () => {
+    const list = invokeHandlers['localAgents.list'];
+    mocks.additional.mockResolvedValue([]);
+    await expect(list({ validate: false, additional: ['codex', 'codex'] })).resolves.toEqual({ entries: [] });
+    expect(mocks.additional).toHaveBeenCalledWith(['codex']);
+    await expect(list({ validate: false, additional: ['/tmp/bin'] })).rejects.toThrow('invalid additional');
+    expect(mocks.additional).toHaveBeenCalledTimes(1);
+  });
   it('scopes allowance queries to the selected Agent and caller account', async () => {
     const usageHandler = invokeHandlers['localAgents.accountUsage'] as RuntimeOptionsHandler;
     await expect(usageHandler({ agent_id: '../bad' }, { userId: 'u1' })).rejects.toThrow('invalid agent_id');
@@ -71,6 +84,8 @@ describe('ipc/localAgents.runtimeOptions', () => {
     mocks.projectDir = { effective_path: '/trusted/project' };
     mocks.getAccountUsage.mockResolvedValue({ status: 'unavailable', windows: [] });
     await usageHandler({ agent_id: 'agent_1', path: '/untrusted', cwd: '/untrusted', force: true }, { userId: 'u1' });
+    expect(mocks.resolveCli).toHaveBeenCalledWith('codex');
+    expect(mocks.detectAll).not.toHaveBeenCalled();
     expect(mocks.getAccountUsage).toHaveBeenCalledWith('u1', mocks.entries[0], '/trusted/project', { force: true, customArgs: [] });
   });
   it('rejects malformed ids before discovery or Agent lookup', async () => {
@@ -140,7 +155,8 @@ describe('ipc/localAgents.runtimeOptions', () => {
     expect(mocks.getAgent).toHaveBeenCalledWith('agent_1');
     expect(mocks.getProjectDir).toHaveBeenCalledWith('u1', 'agent_1');
     expect(mocks.getResolvedModel).toHaveBeenCalledWith('u1', 'agent_1');
-    expect(mocks.detectAll).toHaveBeenCalledWith();
+    expect(mocks.resolveCli).toHaveBeenCalledWith('codex');
+    expect(mocks.detectAll).not.toHaveBeenCalled();
     expect(mocks.getRuntimeOptions).toHaveBeenCalledWith(
       trustedEntry,
       '/trusted/project',

@@ -394,7 +394,13 @@ require('node:fs').writeFileSync(${JSON.stringify(taskProof)}, 'hooks started');
 process.exit(2);
 `);
     const options = await getLocalCliRuntimeOptions({ ...entry('claude', fake), version }, dir);
-    expect(options.models.map(model => model.id)).toEqual(['sonnet', 'opus', 'haiku']);
+    expect(options).toMatchObject({
+      status: 'partial',
+      models: [],
+      default_model: null,
+      can_select_model: true,
+      allow_custom_model: true,
+    });
     expect(options.can_select_thinking).toBe(false);
     expect(fs.existsSync(taskProof)).toBe(false);
   });
@@ -512,7 +518,7 @@ process.stdin.on('data', chunk => {
     expect(requests.map(row => row.method).sort()).toEqual(['config/read', 'initialize', 'initialized', 'model/list']);
     expect(fs.existsSync(path.join(dir, 'task-started'))).toBe(false);
   });
-  it.each(['chatgpt', 'apiKey', 'custom'])('lists version-compatible defaults without restricting the %s provider', async account => {
+  it.each(['openai', 'custom'])('keeps the CLI catalog and configured default for %s', async provider => {
     const dir = makeTempDir();
     const trace = path.join(dir, 'catalog-probe.jsonl');
     const fake = writeFakeCli(dir, `
@@ -520,18 +526,18 @@ const fs = require('node:fs');
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
   fs.appendFileSync(${JSON.stringify(trace)}, m.method + '\\n');
-  const result = m.method === 'config/read' ? { config: { model: 'gpt-6.1-sol', model_provider: '${account === 'custom' ? 'custom' : 'openai'}' } }
-    : m.method === 'account/read' ? { account: { type: '${account}' } }
+  const result = m.method === 'config/read' ? { config: { model: 'gpt-6.1-sol', model_provider: '${provider}' } }
+    : m.method === 'account/read' ? { account: { type: 'chatgpt' } }
     : m.method === 'model/list' ? { data: [{ id: 'gpt-6.1-sol', isDefault: true }, { id: 'gpt-6-sol', defaultReasoningEffort: 'low' }] }
     : {};
   if (m.id !== undefined) process.stdout.write(JSON.stringify({ id: m.id, result }) + '\\n');
 });`);
     const options = await getLocalCliRuntimeOptions({ ...entry('codex', fake), version: '0.156.1' }, dir);
-    expect(options.default_model).toBe(account === 'chatgpt' ? 'gpt-6-sol' : 'gpt-6.1-sol');
-    expect(options.models.map(model => model.id)).toEqual(account === 'chatgpt' ? ['gpt-6-sol'] : ['gpt-6.1-sol', 'gpt-6-sol']);
+    expect(options.default_model).toBe('gpt-6.1-sol');
+    expect(options.models.map(model => model.id)).toEqual(['gpt-6.1-sol', 'gpt-6-sol']);
     expect(options.models.find(model => model.is_default)?.id).toBe(options.default_model);
     const methods = fs.readFileSync(trace, 'utf8').trim().split('\n');
-    expect(methods.includes('account/read')).toBe(account !== 'custom');
+    expect(methods).not.toContain('account/read');
     expect(methods.filter(method => ['thread/start', 'thread/resume', 'turn/start'].includes(method))).toEqual([]);
   });
   it.each(['claude', 'codex'] as const)('accepts an unsupported %s model probe closing without killing its stale PID', async cli => {
@@ -541,8 +547,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     try {
       const result = await getLocalCliRuntimeOptions(entry(cli, fake), dir, { force: true });
       expect(result.status).toBe('partial');
-      if (cli === 'claude') expect(result.models.length).toBeGreaterThan(0);
-      else expect(result.models).toEqual([]);
+      expect(result.models).toEqual([]);
       expect(kill).not.toHaveBeenCalled();
     } finally { kill.mockRestore(); }
   });
@@ -588,7 +593,7 @@ process.exit(2);
     );
 
     expect(first).toMatchObject({
-      status: 'ready',
+      status: 'partial',
       can_select_model: true,
       can_select_thinking: true,
       thinking_kind: 'effort',
@@ -596,12 +601,8 @@ process.exit(2);
       can_select_permission: true,
       fixed_permission_policy: null,
     });
-    // This build answers no model list, so the documented aliases stand in.
-    expect(first.models).toEqual([
-      { id: 'sonnet', label: 'Sonnet', is_alias: true },
-      { id: 'opus', label: 'Opus', is_alias: true },
-      { id: 'haiku', label: 'Haiku', is_alias: true },
-    ]);
+    expect(first.models).toEqual([]);
+    expect(first.allow_custom_model).toBe(true);
     expect(first.thinking_levels.map(level => level.id))
       .toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
     expect(second).toBe(first);

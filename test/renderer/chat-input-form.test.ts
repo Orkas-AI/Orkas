@@ -79,11 +79,12 @@ class FakeElement {
   }
 
   querySelectorAll(selector: string): FakeElement[] {
-    const tags = new Set(selector.split(',').map((s) => s.trim().toUpperCase()));
+    const selectors = selector.split(',').map((s) => s.trim());
     const out: FakeElement[] = [];
     const visit = (el: FakeElement) => {
       for (const child of el.children) {
-        if (tags.has(child.tagName)) out.push(child);
+        if (selectors.some(part => part.startsWith('.') ? child.className.split(/\s+/).includes(part.slice(1))
+          : child.tagName === part.toUpperCase())) out.push(child);
         visit(child);
       }
     };
@@ -175,6 +176,18 @@ describe('chat input form widget', () => {
     expect(buttons.map(button => button.textContent)).toContain('Submit');
     await buttons.find(button => button.textContent === 'Submit')!.dispatch('click');
     expect(submissions).toEqual([{ choice: 'b' }]);
+  });
+
+  it('keeps a form closed by a formal chat reply read-only without claiming submission', () => {
+    const context = loadFormModule();
+    const container = new FakeElement('div');
+    const onSubmit = () => { throw new Error('A closed form cannot submit'); };
+    context.window.renderChatInputForm(container, { form: { ...baseMessage.form,
+      submitted: false, closed_by_reply: 'formal-user-reply' } }, { cid: 'c1', onSubmit });
+    expect(container.querySelectorAll('input,textarea,select,button').every(el => el.disabled)).toBe(true);
+    expect(container.querySelectorAll('.form-actions')).toHaveLength(0);
+    expect(container.classList.contains('is-submitted')).toBe(false);
+    expect(container.querySelectorAll('.form-title')[0]?.textContent).toBe('chat.form.closed_title');
   });
 
   it('preserves selection order across file fields, upload completion and draft rerender', async () => {

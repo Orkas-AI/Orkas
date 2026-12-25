@@ -18,6 +18,38 @@ const effect = (tracker: ProgressEvidence, change: FileChangeObservation) => tra
 });
 
 describe("progress evidence: information available to the executor", () => {
+  it("advises once on exact text reuse across mixed batches and resets on version or context changes", () => {
+    const tracker = new ProgressEvidence();
+    const batch = (...fileReads: FileReadObservation[]) => {
+      tracker.observe("read_files", { result: { content: "batch", observations: { fileReads } } });
+      return tracker.takeRereadAdvisory();
+    };
+    const other = source({ path: "/other" });
+    expect(batch(source(), other)).toBe(false);
+    expect(batch(source({ charRange: [0, 50] }))).toBe(false);
+    expect(batch(other, source(), source({ path: "/new" }))).toBe(true);
+    expect(batch(source(), other)).toBe(false);
+    expect(batch(source({ hash: "version-2" }))).toBe(false);
+    expect(batch(source())).toBe(false);
+    expect(batch(source())).toBe(true);
+    tracker.reset();
+    expect(batch(source())).toBe(false);
+  });
+
+  it("does not count errors, deferred images or spilled reads as delivered source content", () => {
+    const tracker = new ProgressEvidence();
+    const observations = { fileReads: [source()], imageReads: [{ path: "/chart", hash: "v1" }] };
+    const result: ToolResult = { content: "inline", images: [{ data: "a", mediaType: "image/jpeg" }], observations };
+    tracker.observe("read_files", { result: { ...result, isError: true } });
+    tracker.observe("read_files", { result: { ...result, persistedOutput: { path: "private", size: 500, ref: "ref" } } });
+    tracker.observe("read_files", { result: { content: "deferred", observations: { imageReads: observations.imageReads } } });
+    tracker.observe("read_files", { result });
+    expect(tracker.takeRereadAdvisory()).toBe(false);
+    tracker.observe("read_files", { result });
+    expect(tracker.takeRereadAdvisory()).toBe(true);
+    expect(tracker.takeRereadAdvisory()).toBe(false);
+  });
+
   it("distinguishes a new source, exact reread, partial overlap, and changed version", () => {
     const tracker = new ProgressEvidence();
     expect(read(tracker)).toBe("discovery");

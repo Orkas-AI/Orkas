@@ -76,8 +76,9 @@ async function makePng(): Promise<Buffer> {
   return await img.getBuffer('image/png');
 }
 
-describe('file_indexer › opaque media', () => {
+describe('file_indexer › non-text sources', () => {
   it.each([
+    ['ZIP', 'archive'],
     ['MP4', 'video'], ['webm', 'video'], ['mov', 'video'], ['m4v', 'video'], ['ogv', 'video'],
     ['mp3', 'audio'], ['wav', 'audio'], ['ogg', 'audio'], ['opus', 'audio'],
     ['m4a', 'audio'], ['aac', 'audio'], ['flac', 'audio'],
@@ -845,6 +846,24 @@ describe('file_indexer › non-UTF-8 text', () => {
 });
 
 describe('file_indexer › readRange on pdf/docx', () => {
+  it('rejects an old plain-text ODT cache and replaces it only with the new extraction', async () => {
+    const m = await loadMod();
+    const zip = new AdmZip();
+    zip.addFile('mimetype', Buffer.from('application/vnd.oasis.opendocument.text'));
+    zip.addFile('content.xml', Buffer.from('<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>Cliffs</text:p></office:text></office:body></office:document-content>'));
+    const file = writeWorkspaceFile('notes.odt', zip.toBuffer());
+    await m.statFile(UID, file);
+    const metaFile = path.join(userFileCacheRoot(), crypto.createHash('sha1').update(file).digest('hex').slice(0,16), 'meta.json');
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, kind:'text', ctime:fs.statSync(file).ctimeMs, totalChars:999 }));
+    expect(m.getCachedMeta(UID, file)).toBeNull();
+    expect(await m.statFile(UID,file)).toMatchObject({kind:'odt', totalChars:6});
+    expect((await m.readRange(UID,file,{charStart:1,charEnd:4})).content).toBe('lif');
+    fs.writeFileSync(file, 'not an ODT');
+    await expect(m.statFile(UID,file)).rejects.toThrow(/ODT/);
+    expect(m.getCachedMeta(UID,file)).toBeNull();
+  });
+
   it('throws NeedStatError when pdf cache is missing', async () => {
     const m = await loadMod();
     const abs = writeWorkspaceFile('fresh.pdf', makeMinimalPdf(['Alpha']));
@@ -927,6 +946,22 @@ describe('file_indexer › rich-document source revisions', () => {
   function cacheDir(abs: string) {
     return path.join(userFileCacheRoot(), crypto.createHash('sha1').update(abs).digest('hex').slice(0, 16));
   }
+  it.each([undefined, 1])('replaces unchanged workbook caches missing sheet facts (revision %s)', async version => {
+    const m = await loadMod();
+    const abs = writeWorkspaceFile('rows.xlsx', fixture('xlsx', 'Alpha'));
+    await m.statFile(UID, abs);
+    const file = path.join(cacheDir(abs), 'meta.json');
+    const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+    meta.spreadsheetExtractionVersion = version;
+    fs.writeFileSync(file, JSON.stringify(meta));
+    fs.writeFileSync(path.join(cacheDir(abs), 'text.md'), version ? 'A1=Alpha' : 'Row 1: Alpha');
+    expect(m.getCachedMeta(UID, abs)).toBeNull();
+    await m.statFile(UID, abs);
+    const refreshed = (await m.readRange(UID, abs)).content;
+    expect(refreshed).toContain('A1=Alpha');
+    expect(refreshed).toContain('[Formula cells 0]');
+    expect(m.getCachedMeta(UID, abs)).not.toBeNull();
+  });
   it.each(formats)('refreshes %s after an equal-size edit preserving mtime and reuses unchanged content', async ext => {
     const m = await loadMod();
     const old = fixture(ext, 'Alpha'), current = fixture(ext, 'Bravo');

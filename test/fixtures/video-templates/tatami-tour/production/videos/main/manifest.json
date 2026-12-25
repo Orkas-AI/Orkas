@@ -1,0 +1,227 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "A Quiet Room at the End of the Hall",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01-1",
+          "asset": "tour",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "The entrance"
+        }
+      },
+      "design": {
+        "action": "Advance past the low shoe cupboard on the left.",
+        "camera": "Eye-level steady push.",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "The entrance",
+        "scene": "At a small recessed entry. Advance past the low shoe cupboard on the left. The wood floor opens ahead.",
+        "start": "At a small recessed entry.",
+        "end": "The wood floor opens ahead.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Two soft footsteps.",
+        "accept": "Keep the interior direction clear.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s02",
+      "clips": [
+        {
+          "id": "v-s02-1",
+          "asset": "tour",
+          "in": 3,
+          "dur": 2
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Along the hall"
+        }
+      },
+      "design": {
+        "action": "Pass the open sliding door.",
+        "camera": "Continue at the same height.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "The hallway",
+        "scene": "A cedar passage. Pass the open sliding door. A green-edged mat comes into view.",
+        "start": "A cedar passage.",
+        "end": "A green-edged mat comes into view.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Soft wood creak.",
+        "bridge": "Match the floorboards exactly.",
+        "accept": "Check the vertical frame.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-02",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s03",
+      "clips": [
+        {
+          "id": "v-s03-1",
+          "asset": "tour",
+          "in": 5,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "The tatami room"
+        }
+      },
+      "design": {
+        "action": "Cross to the woven flooring by the low table.",
+        "camera": "Advance toward the low table.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "The tatami room",
+        "scene": "The threshold fills the frame. Cross to the woven flooring by the low table. Tatami and window appear together.",
+        "start": "The threshold fills the frame.",
+        "end": "Tatami and window appear together.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Dampen the footsteps.",
+        "bridge": "Cross the doorway without jumping.",
+        "accept": "Keep the mat lines straight.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-03",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s04",
+      "clips": [
+        {
+          "id": "v-s04-1",
+          "asset": "tour",
+          "in": 9,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "A seat by the garden"
+        }
+      },
+      "design": {
+        "action": "Settle into a quiet view of the greenery beyond.",
+        "camera": "Slow gently to a stop.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Garden view",
+        "scene": "A table faces the garden. Settle into a quiet view of the greenery beyond. The room holds in daylight.",
+        "start": "A table faces the garden.",
+        "end": "The room holds in daylight.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A breeze at the window.",
+        "bridge": "Keep the same view.",
+        "accept": "Leave the garden visible.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-04",
+        "use_source": true,
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "sound",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "b7a46bc904ef14487432a32a43bea4ddc4c83dc864d66188c9e317b797654cbf",
+    "title": "A Quiet Room at the End of the Hall",
+    "language": "en",
+    "aspect": "16:9",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "Woven straw and cedar",
+        "light": "Filtered daylight through white paper moving toward an open garden view.",
+        "palette": [
+          "#28281F",
+          "#DBB074",
+          "#FBF6E4",
+          "#4F5C40",
+          "#999475"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "obj1",
+        "kind": "product",
+        "look": "One fictional Japanese home. Honey cedar woodwork, white walls, a low entrance cabinet, straw tatami with dark green borders, a low dark wood table with two cushions and a leafy garden framed by open shoji screens. No people.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Let a viewer follow a legible continuous path from the entrance to a window seat.",
+      "audience": "English-speaking viewers interested in interior walkthrough.",
+      "concept": "A Quiet Room at the End of the Hall · Interior walkthrough.",
+      "story": "Advance past the low shoe cupboard on the left. Pass the open sliding door. Cross to the woven flooring by the low table. Settle into a quiet view of the greenery beyond.",
+      "art": "Filtered daylight through white paper moving toward an open garden view. One fictional Japanese home. Honey cedar woodwork, white walls, a low entrance cabinet, straw tatami with dark green borders, a low dark wood table with two cushions and a leafy garden framed by open shoji screens. No people.",
+      "music": "Sparse, quiet instrumental phrases with very soft footsteps on wood.",
+      "voice": "Short English location labels. No speech.",
+      "materials": "1 generated video source. Picture, music, sound effects and English text are separate. No speech is required.",
+      "edit": "Keep the entire walkthrough in order with invisible cuts at each threshold. Add four short room labels as the camera moves.",
+      "notes": "This is a fictional interior for a design walkthrough. Keep all four cuts on a single continuous path, with the daylight and door positions consistent. Replace the footage before describing an actual property."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

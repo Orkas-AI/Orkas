@@ -47,6 +47,7 @@ const commonSuites = [
   'test/main/features/group_chat/region-question-document.test.ts',
   'test/main/features/office/office_engine.test.ts',
   'test/main/features/notification_permissions.test.ts',
+  'test/main/features/github_star.test.ts',
   'test/main/features/connectors/mcp-client.test.ts',
   'test/main/util/shutdown.test.ts',
   'test/main/features/desktop_background.test.ts',
@@ -58,6 +59,7 @@ const commonSuites = [
   'test/main/index-process.test.ts',
   'test/main/features/local_agents/base.test.ts',
   'test/main/features/local_agents/bridge_skill_runner.test.ts',
+  'test/main/features/local_agents/registry.test.ts',
   'test/main/features/local_agents/spawn-command.test.ts',
   'test/main/features/local_agents/version.test.ts',
   'test/main/features/local_agents/upgrade.test.ts',
@@ -65,10 +67,12 @@ const commonSuites = [
   'test/main/util/run-skill.test.ts',
   'test/main/util/orkas-pkg.test.ts',
   'test/main/util/sharp-runtime.test.ts',
+  'test/main/util/pdf-worker.test.ts',
   'test/main/features/packages.test.ts',
   'test/main/util/extract-xls.test.ts',
   'test/main/util/media_probe.test.ts',
   'test/main/util/tts-audio.test.ts',
+  'test/main/features/video_blender.test.ts',
   'test/main/features/video_studio_native_qa.test.ts',
   'test/main/features/video_studio_delivery.test.ts',
   'test/main/paths.test.ts',
@@ -96,7 +100,6 @@ const platformSuites = process.platform === 'win32'
     : [
         'test/main/util/linux-source-dependencies.test.ts',
         'test/main/util/officecli-fetch.test.ts',
-        'test/main/util/ensure-dev-dependencies.test.ts',
       ];
 
 console.log(`[platform-native-tests] host=${process.platform}; suites=${commonSuites.length + platformSuites.length}`);

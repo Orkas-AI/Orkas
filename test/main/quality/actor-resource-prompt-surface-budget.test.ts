@@ -3,8 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 const PROMPTS = path.join(__dirname, '..', '..', '..', 'src', 'main', 'prompts');
-// The shared history rule and adjacent Library section own the removed copies.
-const COMMANDER_RESOURCE_CEILING = 1_100;
+const COMMANDER_CALL_MECHANICS = /\b(?:charStart|charEnd|E_NEED_STAT|stat_file)\b|\b(?:page mode|before paging)\b/i;
 // 2026-11-19: its line repeating the Core task input pointer was removed
 // (67 characters); the ceiling keeps the same headroom.
 const AGENT_CONTEXT_CEILING = 933;
@@ -20,13 +19,20 @@ function section(file: string, heading: string): string {
 describe('actor resource-policy prompt surfaces', () => {
   it('keeps Commander resource selection resident without tool call manuals', () => {
     const body = section('chat_commander.md', 'Resources you can use');
-    expect(body.length).toBeLessThanOrEqual(COMMANDER_RESOURCE_CEILING);
+    for (const tool of ['library', 'chat_history', 'read_files', 'run_program']) {
+      expect(body).toContain('`' + tool + '`');
+    }
+    // The scoped runner exposes tool_load alongside the generated group directory.
+    expect(body).not.toContain('`tool_load`');
+    expect(body).not.toMatch(COMMANDER_CALL_MECHANICS);
   });
 
-  it('rejects re-adding Commander file/history call mechanics', () => {
+  it.each([
+    'Use charStart/charEnd for ranges. On E_NEED_STAT call stat_file.',
+    'Search history with a discriminative query, otherwise read page mode latest at count 10 and follow before paging.',
+  ])('detects schema-owned mechanics added to the Commander resources section: %s', mechanics => {
     const body = section('chat_commander.md', 'Resources you can use');
-    const regrown = `${body}\nUse charStart/charEnd for ranges. On E_NEED_STAT call stat_file. Search history with a discriminative query; otherwise read page mode latest at count 10 and follow before paging.`;
-    expect(regrown.length).toBeGreaterThan(COMMANDER_RESOURCE_CEILING);
+    expect(`${body}\n${mechanics}`).toMatch(COMMANDER_CALL_MECHANICS);
   });
 
   it('keeps Agent context lookup policy compact', () => {

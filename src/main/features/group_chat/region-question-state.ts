@@ -33,12 +33,17 @@ export interface RegionDraft {
   items: Region[];
   sealed?: RegionBatch;
 }
-export type RegionItemStatus = 'queued' | 'running' | 'completed' | 'failed' | 'uncertain' | 'cancelled';
+export type RegionItemStatus = 'queued' | 'running' | 'waiting_input' | 'completed' | 'failed' | 'stopped' | 'uncertain' | 'cancelled';
+export interface RegionExecution {
+  taskId: string;
+  turnId: string;
+}
 export interface RegionBatchItem {
   region: Region;
   status: RegionItemStatus;
   attempts: number;
   attemptId?: string;
+  execution?: RegionExecution;
   replyMessageId?: string;
   completedTaskId?: string;
   errorCode?: RegionFailureCode;
@@ -57,10 +62,11 @@ export interface RegionBatch {
 }
 export type RegionItemResult = { status: 'completed'; replyMessageId: string; completedTaskId?: never }
   | { status: 'completed'; completedTaskId: string; replyMessageId?: never }
-  | { status: 'failed'; errorCode: RegionFailureCode; replyMessageId?: string };
+  | { status: 'failed'; errorCode: RegionFailureCode; replyMessageId?: string }
+  | { status: 'waiting_input' | 'stopped' | 'cancelled' | 'uncertain'; replyMessageId?: string };
 
 const failures = new Set<RegionFailureCode>(['provider_error', 'permission_denied', 'source_unavailable', 'unsupported_image', 'cancelled', 'execution_failed']);
-const statuses = new Set<RegionItemStatus>(['queued', 'running', 'completed', 'failed', 'uncertain', 'cancelled']);
+const statuses = new Set<RegionItemStatus>(['queued', 'running', 'waiting_input', 'completed', 'failed', 'stopped', 'uncertain', 'cancelled']);
 function fail(code: string): never { throw new RegionStateError(code); }
 function id(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value);
@@ -156,7 +162,7 @@ function findItem(batch: RegionBatch, regionId: string): RegionBatchItem {
   const item = batch.items.find(x => x.region.id === regionId);
   return item ?? fail('region_not_found');
 }
-export function claimItem(batch: RegionBatch, regionId: string, attemptId: string): RegionBatch {
+export function claimItem(batch: RegionBatch, regionId: string, attemptId: string, taskId?: string): RegionBatch {
   if (batch.cancelled) fail('batch_cancelled');
   if (batch.acceptance.status !== 'accepted') fail('acceptance_unconfirmed');
   if (!id(attemptId) || batch.items.some(x => x.attemptId === attemptId)) fail('invalid_attempt');
@@ -166,35 +172,67 @@ export function claimItem(batch: RegionBatch, regionId: string, attemptId: strin
   item.status = 'running';
   item.attempts++;
   item.attemptId = attemptId;
+  if (taskId) item.execution = { taskId, turnId: attemptId };
+  else delete item.execution;
   delete item.errorCode;
   delete item.replyMessageId;
   return next;
 }
-export function settleItem(batch: RegionBatch, regionId: string, attemptId: string, result: RegionItemResult): RegionBatch {
+export function continueItem(
+  batch: RegionBatch, regionId: string, attemptId: string, previous: RegionExecution, turnId: string,
+): RegionBatch {
+  if (batch.cancelled) fail('batch_cancelled');
+  if (batch.acceptance.status !== 'accepted') fail('acceptance_unconfirmed');
+  if (!id(turnId) || turnId === previous.turnId) fail('invalid_attempt');
+  const next = copy(batch);
+  const item = findItem(next, regionId);
+  // The caller must hold the exact task-board waiting claim for this round.
+  // A half-written settlement or a legacy false failure can still be resumed.
+  if (!['waiting_input', 'running', 'uncertain', 'failed'].includes(item.status)
+    || item.attemptId !== attemptId || (item.execution?.turnId ?? attemptId) !== previous.turnId
+    || (item.execution && item.execution.taskId !== previous.taskId)) fail('stale_attempt');
+  item.status = 'running';
+  item.execution = { taskId: previous.taskId, turnId };
+  delete item.replyMessageId;
+  delete item.errorCode;
+  return next;
+}
+export function settleItem(
+  batch: RegionBatch, regionId: string, attemptId: string, result: RegionItemResult,
+  execution?: RegionExecution, reconcile = false,
+): RegionBatch {
   const next = copy(batch);
   const item = findItem(next, regionId);
   const legacyTaskReceipt = item.status === 'failed' && item.errorCode === 'execution_failed' && !item.replyMessageId
     && result.status === 'completed' && id(result.completedTaskId);
-  if ((!legacyTaskReceipt && !['running', 'uncertain'].includes(item.status)) || item.attemptId !== attemptId) fail('stale_attempt');
+  const repairable = reconcile && (item.status === 'failed' || item.status === 'waiting_input');
+  if ((!legacyTaskReceipt && !repairable && !['running', 'uncertain'].includes(item.status)) || item.attemptId !== attemptId
+    || (item.execution?.turnId ?? attemptId) !== (execution?.turnId ?? attemptId)
+    || (execution && item.execution && item.execution.taskId !== execution.taskId)) fail('stale_attempt');
+  if (execution) item.execution = execution;
+  delete item.replyMessageId;
+  delete item.errorCode;
+  if (result.replyMessageId !== undefined) {
+    if (!id(result.replyMessageId)) fail('invalid_receipt');
+    item.replyMessageId = result.replyMessageId;
+  }
   if (result.status === 'completed') {
-    if (id(result.replyMessageId)) item.replyMessageId = result.replyMessageId;
-    else if (id(result.completedTaskId)) item.completedTaskId = result.completedTaskId;
-    else fail('invalid_receipt');
-    delete item.errorCode;
-  } else if (result.status === 'failed' && failures.has(result.errorCode)) {
-    if (result.replyMessageId !== undefined && !id(result.replyMessageId)) fail('invalid_receipt');
+    if (id(result.completedTaskId)) item.completedTaskId = result.completedTaskId;
+    else if (!item.replyMessageId) fail('invalid_receipt');
+  } else if (result.status === 'failed') {
+    if (!failures.has(result.errorCode)) fail('invalid_result');
     item.errorCode = result.errorCode;
-    if (result.replyMessageId) item.replyMessageId = result.replyMessageId;
-  } else fail('invalid_result');
+  } else if (result.status === 'waiting_input' && !item.execution) fail('invalid_receipt');
   item.status = result.status === 'failed' && result.errorCode === 'cancelled' ? 'cancelled' : result.status;
   return next;
 }
-export function retryItem(batch: RegionBatch, regionId: string): RegionBatch {
+export function retryItem(batch: RegionBatch, regionId: string, failedAttemptId: string): RegionBatch {
   if (batch.cancelled) fail('batch_cancelled');
   if (batch.acceptance.status !== 'accepted') fail('acceptance_unconfirmed');
   const next = copy(batch);
   const item = findItem(next, regionId);
   if (item.status !== 'failed' || item.errorCode === 'cancelled') fail('item_not_failed');
+  if (item.attemptId !== failedAttemptId) fail('stale_attempt');
   item.status = 'queued';
   // Keep the attempt and its reply until the new claim is durably admitted.
   return next;
@@ -207,7 +245,7 @@ export function recoverBatch(batch: RegionBatch): RegionBatch {
 export function cancelBatch(batch: RegionBatch): RegionBatch {
   const next = recoverBatch(batch);
   next.cancelled = true;
-  for (const item of next.items) if (item.status === 'queued') item.status = 'cancelled';
+  for (const item of next.items) if (item.status === 'queued' || item.status === 'waiting_input') item.status = 'cancelled';
   return next;
 }
 export function cancelQueuedItem(batch: RegionBatch, regionId: string): RegionBatch {
@@ -225,9 +263,17 @@ export function canLocateRegion(original: RegionSource, current: RegionSource): 
     && original.contentHash === current.contentHash && original.layoutHash === current.layoutHash
     && original.rendererVersion === current.rendererVersion && original.format === current.format;
 }
-/** A v1 reader without task receipts can reopen the batch but cannot retry this attempt. */
+/** Keep new results readable and non-retryable for v1 readers. */
 export function batchForStorage(batch: RegionBatch) {
   return { ...batch, items: batch.items.map(item => {
+    if (item.status === 'waiting_input' || item.status === 'stopped') {
+      const { status, ...rest } = item;
+      // A v1 reader consults old failure bubbles for uncertain rows. A
+      // cancelled fallback also protects waits repaired from those bubbles.
+      return { ...rest, status: 'cancelled', regionTurnStatus: {
+        attemptId: item.attemptId, turnId: item.execution?.turnId ?? item.attemptId, status,
+      } };
+    }
     if (item.status !== 'completed' || !item.completedTaskId || item.replyMessageId) return item;
     const { completedTaskId, ...rest } = item;
     return { ...rest, status: 'uncertain', taskCompletionReceipt: { attemptId: item.attemptId, taskId: completedTaskId } };
@@ -250,7 +296,9 @@ export function readBatch(raw: unknown): RegionBatch {
       if (ids.has(item.region.id) || !statuses.has(item.status) || !Number.isSafeInteger(item.attempts)
         || item.attempts < 0 || (item.attemptId !== undefined && (!id(item.attemptId) || attempts.has(item.attemptId)))
         || (item.attempts > 0 && !id(item.attemptId)) || (item.attempts === 0 && item.attemptId !== undefined)
-        || (['running', 'completed', 'failed', 'uncertain'].includes(item.status) && item.attempts === 0)
+        || (['running', 'waiting_input', 'completed', 'failed', 'stopped', 'uncertain'].includes(item.status) && item.attempts === 0)
+        || (item.execution !== undefined && (!item.attemptId || !id(item.execution?.taskId) || !id(item.execution?.turnId)))
+        || (item.status === 'waiting_input' && !item.execution)
         || (item.status === 'completed' && !id(item.replyMessageId) && !id(item.completedTaskId))
         || (item.completedTaskId !== undefined && (item.status !== 'completed' || !id(item.completedTaskId)))
         || (item.replyMessageId !== undefined && !id(item.replyMessageId))
@@ -262,7 +310,20 @@ export function readBatch(raw: unknown): RegionBatch {
     }
     const batch = copy(b);
     for (const item of batch.items) {
-      const stored = item as RegionBatchItem & { taskCompletionReceipt?: { attemptId: string; taskId: string } };
+      const stored = item as RegionBatchItem & {
+        taskCompletionReceipt?: { attemptId: string; taskId: string };
+        regionTurnStatus?: { attemptId: string; turnId: string; status: 'waiting_input' | 'stopped' };
+      };
+      const turn = stored.regionTurnStatus;
+      if (turn !== undefined) {
+        if (!turn || !id(turn.attemptId) || !id(turn.turnId) || !['waiting_input', 'stopped'].includes(turn.status)) fail('invalid_record');
+        if (!batch.cancelled && item.status === 'cancelled' && item.attemptId === turn.attemptId
+          && (item.execution?.turnId ?? item.attemptId) === turn.turnId) {
+          if (turn.status === 'waiting_input' && !item.execution) fail('invalid_record');
+          item.status = turn.status;
+        }
+        delete stored.regionTurnStatus;
+      }
       const receipt = stored.taskCompletionReceipt;
       if (receipt === undefined) continue;
       if (!receipt || !id(receipt.attemptId) || !id(receipt.taskId)) fail('invalid_record');

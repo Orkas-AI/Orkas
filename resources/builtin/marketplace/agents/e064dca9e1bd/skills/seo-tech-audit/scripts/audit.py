@@ -131,12 +131,54 @@ def _robots_disallowing_rule(text: str, agent: str, path: str) -> str | None:
     return best[2] if best and best[2].startswith("Disallow") else None
 
 
-def _same_text(a: str, b: str) -> bool:
-    """Whether two short texts say the same thing: equal, or one contains the
-    other, ignoring case, spaces and punctuation."""
+def _repeats_title(desc: str, title: str) -> bool:
+    """Whether a description says nothing beyond its title, ignoring case,
+    spaces and punctuation: it equals the title, is a part of it, or is the
+    title plus a few characters. A sentence that merely names the title, as a
+    homepage with a brand-only title does, is a description."""
     norm = lambda v: re.sub(r"[\W_]+", "", (v or "").casefold())
-    x, y = norm(a), norm(b)
-    return bool(x) and bool(y) and min(len(x), len(y)) >= 10 and (x in y or y in x)
+    d, t = norm(desc), norm(title)
+    if min(len(d), len(t)) < 10:
+        return False
+    return d in t or (t in d and len(d) <= len(t) * 1.25)
+
+
+_WORD_RE = re.compile(r"\b[\w'-]+\b", re.UNICODE)
+_CJK_CHAR_RE = re.compile("[぀-ヿ㐀-䶿一-鿿가-힣豈-﫿]")
+
+
+def _word_count(text: str) -> int:
+    """Latin words plus CJK characters at two per word (seo-crawl's count)."""
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    return len(_WORD_RE.findall(_CJK_CHAR_RE.sub(" ", text))) + (cjk + 1) // 2
+
+
+def _h1_repetition(h1s: list[str]) -> str:
+    """Evidence that H1 text is duplicated within the page, or "": one H1
+    whose text is the same heading two or more times over (responsive or
+    animated variants left in the served HTML), or the same text in more
+    than one H1. Spacing and case are ignored. A repeated unit of fewer than
+    three words is a name or an exclamation ("Walla Walla"), not a duplicate."""
+    for text in h1s:
+        squeezed = "".join(text.split()).casefold()
+        if not squeezed:
+            continue
+        period = (squeezed + squeezed).find(squeezed, 1)
+        times = len(squeezed) // period
+        if times >= 2 and _word_count(text) / times >= 3:
+            shown = " ".join(text.split())
+            return "the h1 {!r} repeats the same text {} times".format(
+                shown if len(shown) <= 160 else shown[:159] + "…", times)
+    seen: dict[str, int] = {}
+    for text in h1s:
+        key = " ".join(text.split()).casefold()
+        if key:
+            seen[key] = seen.get(key, 0) + 1
+    for text in h1s:
+        count = seen.get(" ".join(text.split()).casefold(), 0)
+        if count >= 2:
+            return "{} h1 elements carry the same text {!r}".format(count, " ".join(text.split())[:160])
+    return ""
 
 
 def _page_of(crawl_obj: dict) -> tuple[dict, dict]:
@@ -262,7 +304,7 @@ def audit(crawl_obj: dict) -> dict:
             "meta description present; SERP CTR for the page improves",
             "recrawl still missing, or CTR unchanged after 4 weeks")
     else:
-        if title and _same_text(desc, title):
+        if title and _repeats_title(desc, title):
             add("meta_desc_repeats_title", "content_meta", "medium", "Meta description repeats the title",
                 "title={!r}; description={!r}".format(title, desc),
                 "Write a description that summarizes the page in a sentence or two instead of repeating the title.",
@@ -292,6 +334,20 @@ def audit(crawl_obj: dict) -> dict:
         add("h1_multiple", "structure", "medium", "Multiple H1 headings",
             "{} h1 elements".format(h1c), "Use one H1; demote the rest to H2/H3.",
             "exactly one H1 on recrawl", "recrawl still has >1 H1")
+    h1_texts = [text for text in page.get("h1s") or [] if isinstance(text, str)]
+    empty_h1 = [text for text in h1_texts if not text.strip()]
+    if empty_h1:
+        # Only empty H1s: the page has no heading text at all, as with no H1.
+        add("h1_empty", "structure", "high" if len(empty_h1) == len(h1_texts) else "medium", "H1 has no text",
+            "{} of {} h1 elements have no text".format(len(empty_h1), len(h1_texts)),
+            "Put the page topic in the H1 as text; an H1 that is empty or holds only an image gives crawlers no heading text.",
+            "every H1 carries text on recrawl", "recrawl still has an H1 without text")
+    repetition = _h1_repetition(h1_texts)
+    if repetition:
+        add("h1_repeated_text", "structure", "medium", "H1 text is repeated",
+            repetition,
+            "Keep one copy of the heading text in the H1; render responsive or animated variants outside it.",
+            "the recrawled H1 text appears once", "recrawl still repeats the H1 text")
     prev = 0
     for lvl in order:
         if prev and lvl - prev > 1:

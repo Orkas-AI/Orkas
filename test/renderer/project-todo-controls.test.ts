@@ -14,7 +14,7 @@ const rendererDir = path.join(__dirname, '../../src/renderer');
 const conversation = ts.createSourceFile('conversation.js', fs.readFileSync(path.join(rendererDir, 'modules/conversation.js'), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const sendNames = new Set(['_composerSendIsEmpty', '_resolvedMentionSpans', '_quotedLineRanges', '_buildMentionRe', '_escapeForRegex',
-  '_COMMANDER', '_composerAgentScopes', '_MENTION_FALLBACK_CLASS']);
+  '_quoteSendSelection', '_composerProjectId', '_COMMANDER', '_composerAgentScopes', '_MENTION_FALLBACK_CLASS']);
 const sendSource = conversation.statements.filter(node =>
   ts.isFunctionDeclaration(node) ? sendNames.has(node.name?.text || '') : ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => ts.isIdentifier(declaration.name) && sendNames.has(declaration.name.text)))
@@ -519,8 +519,8 @@ describe('project to-do controls', () => {
     const status = (card: any) => cardNodes(card).find((child: any) => child.dataset.action === 'todo-status');
     const project = status(context._renderTodoCard(task, vm.runInContext('_projectTodoContext()', context)));
     expect(project.className).toBe('btn btn-sm project-todo-status-select is-' + stage);
-    expect(project.innerHTML).toBe('<span class="project-todo-status-label">project.todo.move</span>');
-    expect(project.title).toBe('project.todo.move · project.todo.status_' + stage);
+    expect(project.innerHTML).toBe('<span class="project-todo-status-label">todo.status</span>');
+    expect(project.title).toBe('todo.status · project.todo.status_' + stage);
     expect(project.attributes['aria-haspopup']).toBe('menu');
     const account = status(context._renderTodoCard(task, { global: true, pid: '', tasks: [task], agents: [] }));
     expect(account.className).toBe(project.className);
@@ -540,6 +540,76 @@ describe('project to-do controls', () => {
       expect(top.children.filter((child: any) => child.dataset.action).map((child: any) => child.dataset.action))
         .toEqual(['todo-status', 'todo-menu']);
     }
+  });
+
+  it('shows the creation day on local project and global cards', () => {
+    const element = (tag: string): any => {
+      const node: any = { tag, children: [] as any[], dataset: {}, className: '', attributes: {},
+        appendChild(child: any) { this.children.push(child); return child; },
+        setAttribute(key: string, value: string) { this.attributes[key] = value; },
+      };
+      node.classList = { add(name: string) { node.className += ` ${name}`; } };
+      return node;
+    };
+    const context = vm.createContext({
+      currentUserId: 'me', createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {}, createElement: element },
+      window: { addEventListener() {} }, escapeHtml: String, setTimeout, clearTimeout, Intl, Date,
+      t: (key: string, params?: Record<string, string>) => params ? `${key}:${JSON.stringify(params)}` : key,
+    });
+    vm.runInContext(composerAccessorSource, context);
+    vm.runInContext(source, context);
+    vm.runInContext(conversation.statements.filter(node => ts.isFunctionDeclaration(node)
+      && node.name?.text === '_todoCardDateLabel').map(node => node.getText(conversation)).join('\n'), context);
+    const createdAt = '2024-03-05T08:00:00.000Z';
+    const day = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+      .format(new Date(createdAt));
+    const task = { id: 't_one', content: 'Review', status: 'todo', created_at: createdAt };
+    for (const scope of [vm.runInContext('_projectTodoContext()', context), { global: true, pid: '', tasks: [task], agents: [] }]) {
+      const footer = context._renderTodoCard(task, scope).children
+        .find((child: any) => child.className === 'todo-card-meta');
+      const classes = footer.children.map((child: any) => child.className.trim());
+      expect(classes.at(-1)).toBe('todo-card-created');
+      const created = footer.children.at(-1);
+      expect(created.textContent).toBe(`project.todo.created_on:${JSON.stringify({ date: day })}`);
+      expect(created.title).toBe(created.textContent);
+      const undated = context._renderTodoCard({ ...task, created_at: undefined }, scope).children
+        .find((child: any) => child.className === 'todo-card-meta');
+      expect(undated.children.some((child: any) => child.className === 'todo-card-created')).toBe(false);
+    }
+  });
+
+  it.each(['private', 'global'])('forwards a %s to-do from the card menu with what the card shows', (kind) => {
+    let items: any[] = [];
+    const openTodoForwardPicker = vi.fn();
+    const task = { id: 't_aaaaaaaaaaaa', content: 'Review <release>\n\nBody', status: 'review',
+      created_at: '2026-12-01T02:00:00.000Z', due_at: '2026-12-20', owner_agent_id: 'a_one',
+      attachments: [{ id: 'x' }, { id: 'y' }] };
+    const scope = { pid: kind === 'global' ? '' : 'p_one', global: kind === 'global', tasks: [task],
+      project: kind === 'global' ? null : { name: 'Launch' },
+      agents: [{ agent_id: 'a_one', name: 'Writer' }] };
+    const context = vm.createContext({ currentUserId: 'me',
+      createLogger: () => ({ warn() {}, info() {}, error() {} }),
+      document: { readyState: 'loading', addEventListener() {}, getElementById() { return null; } },
+      window: { addEventListener() {}, openTodoForwardPicker },
+      showContextMenu(_event: any, next: any[]) { items = next; },
+      t: (key: string) => key, setTimeout, clearTimeout,
+    });
+    vm.runInContext(source, context);
+    context._openTodoRowMenu({}, task.id, scope);
+    const labels = items.map(item => item.label);
+    expect(labels.slice(labels.indexOf('project.todo.edit')))
+      .toEqual(['project.todo.edit', 'project.todo.forward', 'project.todo.delete']);
+    items.find(item => item.label === 'project.todo.forward').onClick();
+    expect(openTodoForwardPicker.mock.calls).toEqual([[{
+      project_id: kind === 'global' ? '' : 'p_one', task_id: task.id, content: task.content, status: 'review',
+      created_at: task.created_at, due_at: task.due_at, owner_agent: 'Writer', owner_agent_id: 'a_one',
+      attachment_count: 2, project_name: kind === 'global' ? undefined : 'Launch',
+    }]]);
+
+    delete context.window.openTodoForwardPicker;
+    context._openTodoRowMenu({}, task.id, scope);
+    expect(items.map(item => item.label)).not.toContain('project.todo.forward');
   });
 
   it('shows only the active tab\'s tools on the project tab row', () => {
@@ -1797,7 +1867,7 @@ describe('project to-do controls', () => {
       t: (key: string, params: Record<string, unknown> = {}) => String(messages[key] || key)
         .replace(/\{(\w+)\}/g, (_: string, name: string) => String(params[name] ?? `{${name}}`)),
       ensureModelConfigured: () => true,
-      _getQuotes: () => [{ id: 'quote-1' }],
+      _getQuotes: () => [{ sourceCid: 'source', sourceTitle: 'Review source', msgId: 'quote-1' }],
       _referenceSnapshotsForQuotes: () => [],
       getChatUseSelections: () => [{ kind: 'skill', id: 'review' }],
       consumeChatUseSelections: () => { consumedSelections += 1; return []; },

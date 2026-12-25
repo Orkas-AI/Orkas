@@ -103,8 +103,56 @@ describe('Commander application save contract', () => {
     expect(fs.readFileSync(path.join(appDir(created.app.id), 'style.css'), 'utf8')).toBe('h1{color:blue}');
   });
 
+  it('keeps the saved entry for folder updates and rejects an explicitly different entry before saving', async () => {
+    const { call, inspect, saved } = await setup();
+    const folder = path.join(workspace, 'quote'); fs.mkdirSync(folder);
+    const original = path.join(folder, 'quote.html');
+    const alternate = { path: 'quote/index.html' };
+    fs.writeFileSync(original, '<h1>Original quote</h1>');
+    const created = await call({ path: 'quote' });
+    const appId = created.app.id;
+    const revision = await inspect({ path: 'quote' });
+    fs.writeFileSync(path.join(folder, 'index.html'), '<h1>New page</h1>');
+    fs.writeFileSync(original, '<h1>Updated quote</h1>');
+
+    expect(await call({ ...alternate, action: 'inspect' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(await call({ ...alternate, mode: 'update', ...revision })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(await call({ ...alternate, ...revision })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_mismatch' });
+    expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Original quote</h1>');
+    expect(await call({ path: 'quote', mode: 'update', ...revision })).toMatchObject({ action: 'updated', app: { id: appId } });
+    expect(saved.resolveSavedAppIndex(uid, appId)).toMatchObject({ ok: true, absPath: path.join(appDir(appId), 'quote.html') });
+    expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Updated quote</h1>');
+
+    const copy = await call({ ...alternate, mode: 'new' });
+    expect(copy).toMatchObject({ status: 'saved', action: 'created' });
+    expect(copy.app.id).not.toBe(appId);
+    expect(saved.resolveSavedAppIndex(uid, copy.app.id)).toMatchObject({ ok: true, absPath: path.join(appDir(copy.app.id), 'index.html') });
+  });
+
+  it('reports a missing saved entry during inspection and save even when the folder has no other HTML', async () => {
+    const { call, inspect, saved } = await setup();
+    const folder = path.join(workspace, 'quote'); fs.mkdirSync(folder);
+    const html = path.join(folder, 'quote.html');
+    const source = { path: 'quote' };
+    fs.writeFileSync(html, '<h1>Original quote</h1>');
+    const appId = (await call(source)).app.id;
+    const revision = await inspect(source);
+    const other = path.join(folder, 'about.html');
+    fs.renameSync(html, other);
+
+    for (const hasOtherHtml of [true, false]) {
+      if (!hasOtherHtml) fs.unlinkSync(other);
+      expect.soft(await call({ ...source, action: 'inspect' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_missing' });
+      expect.soft(await call({ ...source, ...revision, mode: 'update' })).toMatchObject({ status: 'blocked', code: 'app_edit_entry_missing' });
+      expect.soft(await saved.saveFromPath(uid, folder, { sourceCid: cid, mode: 'auto', fenceRoots: [workspace] }))
+        .toEqual({ ok: false, error: 'app_edit_entry_missing' });
+      expect(fs.readFileSync(path.join(appDir(appId), 'quote.html'), 'utf8')).toBe('<h1>Original quote</h1>');
+      expect(saved.listSavedApps(uid).map(app => app.id)).toEqual([appId]);
+    }
+  });
+
   it('rejects invalid declared SDK manifests before saving either source, then accepts the corrected bundle', async () => {
-    const { artifacts, call, saved } = await setup();
+    const { artifacts, call, saved, tool } = await setup();
     const folder = path.join(workspace, 'equipment'); fs.mkdirSync(folder);
     const html = '<h1>Equipment</h1>';
     const manifest = (type: string) => JSON.stringify({ sdkVersion: 1, capabilities: ['data'], data: {
@@ -122,15 +170,23 @@ describe('Commander application save contract', () => {
     // historical artifact that was persisted before that validation existed.
     const historical = artifacts.resolveArtifactDir(uid, cid, source.artifactId);
     if (!historical.ok) throw new Error('Historical artifact unavailable');
-    fs.writeFileSync(path.join(historical.dirPath, 'orkas-app.json'), manifest('text'));
-    for (const input of [{ path: 'equipment' }, { artifact_id: source.artifactId }]) {
-      const failed = await call(input);
-      expect(failed).toMatchObject({ ok: false, status: 'blocked', code: 'app_invalid_manifest',
-        manifestIssues: [{ path: ['data', 'tables', 0, 'fields', 0, 'type'], message: expect.stringContaining('string') }] });
-      expect(failed.message).toContain('orkas-app.json');
-      expect(failed).not.toHaveProperty('app');
-      expect(saved.listSavedApps(uid)).toEqual([]);
-      expect(await call({ ...input, action: 'inspect' })).toMatchObject({ target: null });
+    const invalidDeclarations = [
+      { content: manifest('text'), issue: { path: ['data', 'tables', 0, 'fields', 0, 'type'], message: expect.stringContaining('string') } },
+      { content: JSON.stringify({ sdkVersion: 1, capabilities: ['data'] }), issue: { path: ['data'], message: expect.stringContaining('capabilities') } },
+    ];
+    for (const { content, issue } of invalidDeclarations) {
+      fs.writeFileSync(file, content);
+      fs.writeFileSync(path.join(historical.dirPath, 'orkas-app.json'), content);
+      for (const input of [{ path: 'equipment' }, { artifact_id: source.artifactId }]) {
+        const result = await tool.execute(input, { signal: new AbortController().signal } as any);
+        expect(result.isError).toBe(true);
+        const failed = JSON.parse(result.content);
+        expect(failed).toMatchObject({ ok: false, status: 'blocked', code: 'app_invalid_manifest', manifestIssues: [issue] });
+        expect(failed.message).toContain('orkas-app.json');
+        expect(failed).not.toHaveProperty('app');
+        expect(saved.listSavedApps(uid)).toEqual([]);
+        expect(await call({ ...input, action: 'inspect' })).toMatchObject({ target: null });
+      }
     }
     for (const invalid of ['{', JSON.stringify({ sdkVersion: 1, capabilities: [] }).padEnd(65537, ' ')]) {
       fs.writeFileSync(file, invalid);

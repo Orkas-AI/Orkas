@@ -11,10 +11,11 @@ const locales = Object.fromEntries(['en', 'zh'].map(locale => [locale,
 function memoryAction(action: 'remove', options: { locale?: 'en' | 'zh'; commander?: boolean } = {}) {
   const locale = options.locale || 'en';
   let click: ((event: any) => Promise<void>) | undefined;
+  let removeAttribute = JSON.stringify('Synthetic saved fact');
   const alerts: string[] = [], warnings: any[] = [], events: any[] = [];
   const invoke = vi.fn<(channel: string, payload?: any) => Promise<any>>(async () => ({ ok: true }));
-  const host = { querySelectorAll: (selector: string) => selector === `[data-agent-memory-${action}]` ? [{
-    getAttribute: () => 'Synthetic saved fact',
+  const host = { innerHTML: '', querySelectorAll: (selector: string) => selector === `[data-agent-memory-${action}]` ? [{
+    getAttribute: () => removeAttribute,
     addEventListener: (_type: string, listener: any) => { click = listener; },
   }] : [] };
   const context: any = {
@@ -31,16 +32,50 @@ function memoryAction(action: 'remove', options: { locale?: 'en' | 'zh'; command
   };
   context.Monitor = context.window.Monitor;
   vm.createContext(context); vm.runInContext(source, context, { filename: 'agents.js' });
+  const utils = readFileSync(path.join(renderer, 'modules/utils.js'), 'utf8');
+  vm.runInContext(utils.slice(utils.indexOf('function normalizeDisplayText'), utils.indexOf('function pickLocalizedField')), context);
   const refresh = vi.fn(async () => {});
   context.loadAgents = refresh; context._refreshAgentDetail = vi.fn(async () => {});
   context.host = host; context.agent = { agent_id: options.commander ? 'commander' : 'fixture-agent', source: 'custom' };
   vm.runInContext('_wireAgentMemoryControls(host, agent)', context);
   if (!click) throw new Error('Memory action was not wired');
   return { context, invoke, alerts, warnings, events, refresh, run: () => click!({ preventDefault() {} }),
+    prepareMemory: async (raw: string) => {
+      if (options.commander) {
+        invoke.mockResolvedValue({ entries: [raw] });
+        await vm.runInContext('_refreshCommanderAgentState()', context);
+        context.agent = vm.runInContext('_buildCommanderAgent()', context);
+      } else context.agent.profile = { memory: [{ title: raw, source: 'agent_memory' }] };
+      context.escapeHtml = (value: string) => String(value).replace(/[&<>"']/g, ch =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+      const section = { style: {}, querySelectorAll: host.querySelectorAll };
+      context.document.getElementById = (id: string) => id === 'agents-detail-memory' ? host
+        : id === 'agents-detail-memory-section' ? section : null;
+      vm.runInContext('_renderAgentDetailMemory(agent, true)', context);
+      const attribute = host.innerHTML.match(/data-agent-memory-remove="([^"]*)"/);
+      if (!attribute) throw new Error('Memory remove control missing');
+      // HTML's standard attribute entity decoding; the native case exercises
+      // the browser parser and the real stored-entry deletion independently.
+      removeAttribute = attribute[1].replace(/&(?:amp|lt|gt|quot|#39);/g, entity =>
+        ({ '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" })[entity]!);
+      invoke.mockClear(); invoke.mockResolvedValue({ ok: true });
+    },
     failureText: locales[locale]['memory.error_generic'], fullText: locales[locale]['memory.error_full'] };
 }
 
 describe('Agent memory action outcomes', () => {
+  for (const commander of [false, true]) {
+    it.each(['First line\n  Second line', String.raw`Keep C:\\work\\file, "quoted" & 100% 中文`])
+    (`removes the original stored entry without normalizing its selector (commander=${commander}, %j)`, async raw => {
+      const h = memoryAction('remove', { commander });
+      await h.prepareMemory(raw); await h.run();
+      expect(h.invoke).toHaveBeenCalledExactlyOnceWith(commander ? 'memory.remove' : 'agents.memory.remove',
+        commander ? { target: 'agent', agentId: 'commander', oldText: raw }
+          : { agent_id: 'fixture-agent', old_text: raw });
+      expect(h.alerts).toEqual([]);
+    });
+  }
+
   it('has the shared recovery message in every registered locale', () => {
     const supported = vm.runInNewContext(readFileSync(path.join(renderer, 'modules/i18n.js'), 'utf8')
       + '; getSupportedLanguages()', { createLogger: () => ({ warn() {} }), window: {} }) as Array<{ code:string }>;

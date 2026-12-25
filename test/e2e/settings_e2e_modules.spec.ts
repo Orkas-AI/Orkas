@@ -1,4 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
+import type { Page } from '@playwright/test';
+import sharp from 'sharp';
 import { expect, test } from './fixtures/orkas';
 
 declare const _settingsState: {
@@ -162,16 +164,17 @@ test.describe('settings modules and model guard', () => {
     expect(recycleLayout.overflowY).toBe('auto');
     expect(recycleLayout.maxHeight).toBeGreaterThan(0);
     expect(recycleLayout.maxHeight).toBeLessThanOrEqual(320);
-    const clear = appPage.locator('#settings-recycle-body [data-recycle-clear]');
+    const clear = appPage.locator('#settings-recycle-group .settings-recycle-heading [data-recycle-clear]');
     for (const [language, width] of [['en', 1280], ['zh', 620]] as const) {
       await appPage.setViewportSize({ width, height: 900 });
       await appPage.evaluate(async language => { await (window as any).setLang(language); }, language);
       await expect(clear).toBeVisible();
       await expect(clear).toBeDisabled();
+      await expect(clear).toHaveText(language === 'en' ? 'Empty' : '清空');
       expect(await clear.evaluate(element => {
         const button = element.getBoundingClientRect();
-        const toolbar = element.closest('.settings-recycle-toolbar')!.getBoundingClientRect();
-        return Math.abs(toolbar.right - button.right) <= 1 && button.left >= toolbar.left;
+        const title = element.parentElement!.querySelector('h2')!.getBoundingClientRect();
+        return button.left >= title.right && button.top < title.bottom;
       })).toBe(true);
       await appPage.locator('#settings-recycle-group').screenshot({ path: testInfo.outputPath(`recycle-clear-${language}-${width}.png`) });
     }
@@ -210,6 +213,75 @@ test.describe('settings modules and model guard', () => {
       'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6 Luna', 'GPT-5.6 Sol', 'GPT-5.6 Terra', 'GPT-5.6 Luna',
     ]);
     await testInfo.attach('settings-model-order', { body: await popover.screenshot(), contentType: 'image/png' });
+  });
+
+  test('drops a model on the indicated side of the target row', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    for (const [label, model] of [['Reorder first', 'e2e-order-first'], ['Reorder second', 'e2e-order-second']]) {
+      const entry = await orkas.invoke('auth.addCustomModelEntry', {
+        label, model, baseUrl: 'https://model-order-fixture.invalid/v1',
+        apiKey: 'synthetic-reorder-key', contextWindow: 32000, maxTokens: 8192,
+      });
+      expect(entry).toMatchObject({ entryId: expect.any(String) });
+    }
+    await openSettingsTab(page, 'credentials');
+    const rows = (page: Page) => page.locator('#settings-entries .entry-row[draggable="true"]');
+    const firstId = await rows(page).nth(0).getAttribute('data-entry-id');
+    const secondId = await rows(page).nth(1).getAttribute('data-entry-id');
+    const rowOrder = (page: Page) => rows(page).evaluateAll(
+      (entries) => entries.slice(0, 2).map((entry) => entry.getAttribute('data-entry-id')),
+    );
+
+    async function dragFirstModel(page: Page, side: 'before' | 'after') {
+      const source = rows(page).and(page.locator(`[data-entry-id="${firstId}"]`));
+      const target = rows(page).and(page.locator(`[data-entry-id="${secondId}"]`));
+      const handle = (await source.locator('.entry-drag-handle').boundingBox())!;
+      const bounds = (await target.boundingBox())!;
+      const x = bounds.x + bounds.width / 2;
+      const y = bounds.y + bounds.height * (side === 'before' ? 0.25 : 0.75);
+      const primary = await target.evaluate((row) => getComputedStyle(row).getPropertyValue('--primary').trim());
+      const markerColor = await sharp({ create: { width: 1, height: 1, channels: 3, background: primary } })
+        .raw().toBuffer();
+
+      await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x, y, { steps: 8 });
+      await page.mouse.move(x + 1, y);
+      try {
+        await expect.poll(async () => {
+          // A locator crop can lose Chromium's display profile. Let Sharp
+          // convert the intact viewport to sRGB before sampling the row.
+          const rect = (await target.boundingBox())!;
+          const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+          const { data, info } = await sharp(await page.screenshot()).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const column = Math.floor((rect.x + rect.width / 2) * info.width / viewport.width);
+          const scale = info.height / viewport.height;
+          const top = Math.floor(rect.y * scale);
+          const bottom = Math.ceil((rect.y + rect.height) * scale);
+          const hasMarker = (edge: number[]) => edge.some((line) => {
+            const start = (line * info.width + column) * info.channels;
+            return markerColor.every((channel, index) => Math.abs(data[start + index] - channel) <= 5);
+          });
+          return {
+            top: hasMarker([0, 1, 2, 3].map(offset => top + Math.round(offset * scale))),
+            bottom: hasMarker([0, 1, 2, 3].map(offset => bottom - 1 - Math.round(offset * scale))),
+          };
+        }, { timeout: 3000 }).toEqual({ top: side === 'before', bottom: side === 'after' });
+      } finally {
+        await testInfo.attach(`drop-${side}`, { body: await page.screenshot(), contentType: 'image/png' });
+        await page.mouse.up();
+      }
+    }
+
+    await dragFirstModel(page, 'after');
+    await expect.poll(() => rowOrder(page)).toEqual([secondId, firstId]);
+    const reopened = await orkas.relaunch();
+    await reopened.setViewportSize({ width: 960, height: 720 });
+    await reopened.evaluate(() => (window as any).setLang('zh'));
+    await openSettingsTab(reopened, 'credentials');
+    await expect.poll(() => rowOrder(reopened)).toEqual([secondId, firstId]);
+    await dragFirstModel(reopened, 'before');
+    await expect.poll(() => rowOrder(reopened)).toEqual([firstId, secondId]);
   });
 
   test('persists a masked model credential entry and removes it from the UI', async ({ orkas }) => {

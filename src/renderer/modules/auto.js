@@ -32,6 +32,7 @@ const _AUTO_STABLE_FAILURE_CODES = new Set([
   'conv_create_failed',
   'create_failed',
   'delete_failed',
+  'edit_conflict',
   'file_prepare_failed',
   'invalid_connector',
   'invalid_content',
@@ -140,6 +141,10 @@ function _autoAttachDisplayName(item) {
 
 let _autoTasks = [];           // last fetched global list
 let _autoLoadedOnce = false;
+let _autoListIssue = '';
+let _autoListAccount = null;
+let _autoLoadSeq = 0;
+let _projectAutoLoadSeq = 0;
 // Presentation-only: preserve the selected scope across list refreshes.
 let _autoActiveScope = null;
 const _autoExpandedRows = new Set();
@@ -161,16 +166,56 @@ async function _ensureAutoCurrentDevice() {
   return _autoCurrentDevice;
 }
 let _autoCurrentRecipient = { kind: 'commander' };
+let _autoAgentNames = new Map();
+let _autoAgentNamesRevision = 0;
 let _autoRecipientValidationSeq = 0;
 // Skill / connector pinned to this draft. Mirrors the commander composer's
 // single-chip slot: setting one clears the other (matches the bus-side
 // invariant that a single message can't pin both). Either may be null/empty.
-// Pre-allocated id used for attachments uploaded BEFORE the task record
-// exists. On submit, `autoTasks.create` adopts this id so the
-// already-uploaded files live under the right per-task dir from the start.
-// Allocated lazily on first attach + on edit-mode entry (= task.id).
+// Allocate the task id lazily on first attach. The draft id isolates each
+// opening of the editor, including late writes after cancellation.
 let _autoCurrentTaskId = '';
 let _autoCurrentAttachments = []; // [{ name, displayName?, kind?, bytes?, status? }]
+let _autoAttachmentEdit = null;
+
+function _autoBeginAttachmentEdit() {
+  return _autoAttachmentEdit ||= {
+    taskId: _autoCurrentTaskId, draftId: crypto.randomUUID(), pending: 0, allocating: null,
+    original: _autoEditingTaskId ? _autoCurrentAttachments.map(item => item.name) : [],
+    staged: new Set(),
+  };
+}
+
+function _autoDiscardAttachmentEdit(edit) {
+  const { taskId, draftId } = edit;
+  if (!taskId || !draftId) return;
+  window.orkas.invoke('autoTasks.attachments.discardDraft', { taskId, draftId })
+    .catch(() => _autoLog.warn('automation draft cleanup failed'));
+}
+
+function _autoEndAttachmentEdit() {
+  const edit = _autoAttachmentEdit;
+  _autoAttachmentEdit = null;
+  if (edit && !edit.pending) _autoDiscardAttachmentEdit(edit);
+}
+
+async function _autoChangeAttachments(change) {
+  if (_autoEditor.saving) return false;
+  const edit = _autoBeginAttachmentEdit();
+  edit.pending++;
+  try { return await change(edit); }
+  finally {
+    edit.pending--;
+    if (!edit.pending && edit !== _autoAttachmentEdit) _autoDiscardAttachmentEdit(edit);
+  }
+}
+
+async function _autoWriteAttachment(edit, channel, input) {
+  const result = await window.orkas.invoke(channel, { ...input, draftId: edit.draftId });
+  if (result?.name) edit.staged.add(result.name);
+  for (const name of result?.items || []) edit.staged.add(name);
+  return result;
+}
 
 // Execution-history data is paged independently from the sidebar's bounded
 // startup conversation cache. Counts are loaded in one batch for every
@@ -189,13 +234,12 @@ let _autoProjectSel = null;
 let _autoRunDeviceSel = null;
 let _autoDatePicker = null;
 let _autoEndDatePicker = null;
-// Set by `openAutoTaskDialog({projectId})` from the project-detail entry —
-// the task gets bound to this project on save. Global-tab opens omit it,
-// producing a project-less task. (No project picker inside the modal; the
-// project a task lives under is determined by where it was created from.)
+// Project detail pins the picker. On edit, keep the draft independent of
+// the sidebar cache so a missing option cannot be mistaken for Global.
 let _autoLockedProjectId = '';
 let _autoEditingProjectId = '';
-let _autoEditingDeviceTask = null;
+let _autoOriginalTask = null;
+let _autoEditor = { saving: false };
 // Optional callback the dialog opener can pass to be notified after a
 // successful save. Used by project-detail's auto tab to refresh its list.
 let _autoOnSaved = null;
@@ -373,7 +417,50 @@ function _autoTaskMessagePreviewHtml(task, maxLength = 160) {
   return `${html}${truncated ? '…' : ''}`;
 }
 
+function _autoRecipientName(id, savedName) {
+  return _autoAgentNames.get(id) || savedName || id;
+}
+
+function _autoRefreshRecipientNames(agents) {
+  ++_autoAgentNamesRevision;
+  _autoAgentNames = new Map(agents.map((agent) => [agent.agent_id, agent.name]));
+  for (const chip of document.querySelectorAll('.auto-row-chip[data-recipient-agent-id]')) {
+    const name = _autoRecipientName(chip.dataset.recipientAgentId, chip.dataset.savedName);
+    if (chip.title === name) continue;
+    chip.title = name;
+    chip.querySelector('.auto-row-chip-label').textContent = name;
+  }
+  if (_autoCurrentRecipient.kind === 'agent' && document.getElementById('auto-task-dialog-overlay')?.classList.contains('open')) {
+    _paintAutoRecipientName();
+  }
+}
+
+async function _autoLoadRecipientNames(tasks) {
+  if (!tasks.some((task) => task?.recipient?.kind === 'agent')) return;
+  // A catalog refresh can arrive while a list read is in flight.
+  const revision = ++_autoAgentNamesRevision;
+  try {
+    const res = await window.orkas.invoke('agents.list', { summary: true });
+    if (revision === _autoAgentNamesRevision && res?.ok && Array.isArray(res.agents)) {
+      _autoRefreshRecipientNames(res.agents);
+    }
+  } catch (_) {
+    // The saved label is still usable when the Agent catalog is unavailable.
+  }
+}
+
 // ─── Row rendering (shared between global tab and project-detail card) ──
+
+function _autoLaunchHistory(failures) {
+  if (!failures.length) return '';
+  const time = new Intl.DateTimeFormat(getLocaleMeta(getLang()).intlLocale, { dateStyle: 'short', timeStyle: 'short' });
+  return '<div class="auto-launch-history">' + failures.map(({ atMs, reason }) =>
+    `<div class="auto-launch-failure">
+      <time class="muted">${escapeHtml(time.format(atMs))}</time>
+      <span class="auto-launch-status">${escapeHtml(t('chat.task_status_failed'))}</span>
+      <span>${escapeHtml(_automationLaunchFailureText(reason))}</span>
+    </div>`).join('') + '</div>';
+}
 
 function _autoRenderRow(task, opts) {
   // opts: { expanded?: boolean, onEdit: (task) => void, afterChange: () => void }
@@ -396,9 +483,11 @@ function _autoRenderRow(task, opts) {
   // Metadata chip row — skill and connector belong to the message preview
   // above, matching the current chat composer instead of forming a second row.
   const chips = [];
-  if (task.recipient && task.recipient.kind === 'agent' && task.recipient.name) {
-    chips.push(`<span class="auto-row-chip is-agent" title="${escapeHtml(task.recipient.name)}">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${escapeHtml(task.recipient.name)}</span></span>`);
-  } else if (!task.recipient || task.recipient.kind !== 'agent') {
+  if (task.recipient?.kind === 'agent') {
+    const { id, name: savedName } = task.recipient;
+    const name = escapeHtml(_autoRecipientName(id, savedName));
+    chips.push(`<span class="auto-row-chip is-agent" data-recipient-agent-id="${escapeHtml(id)}" data-saved-name="${escapeHtml(savedName || '')}" title="${name}">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${name}</span></span>`);
+  } else {
     chips.push(`<span class="auto-row-chip is-agent">${_autoUiIcon('user', 'auto-row-meta-icon')}<span class="auto-row-chip-label">${escapeHtml(t('chat.recipient_commander'))}</span></span>`);
   }
   // Device chip — always shown so the user can tell at a glance which
@@ -430,7 +519,9 @@ function _autoRenderRow(task, opts) {
 
   // Conversation count labels the row's optional execution-history disclosure.
   // The row itself is the disclosure surface, with no extra chevron.
-  const convCount = _autoCountConvsForTask(task.id);
+  const failures = task.launchFailures || [];
+  const convCount = _autoCountConvsForTask(task.id) + failures.length;
+  const hasLaterRun = task.last_run && Date.parse(task.last_run.started_at) >= failures[0]?.atMs;
 
   row.innerHTML = `
     <div class="auto-row-head">
@@ -449,7 +540,9 @@ function _autoRenderRow(task, opts) {
     </div>
     <div class="auto-row-convs" hidden>
       <div class="auto-row-convs-head muted">${escapeHtml(t('auto.task_convs', { n: convCount }))}</div>
+      ${hasLaterRun ? '' : _autoLaunchHistory(failures)}
       <div class="auto-row-convs-list"></div>
+      ${hasLaterRun ? _autoLaunchHistory(failures) : ''}
     </div>
   `;
   row.tabIndex = 0;
@@ -613,7 +706,7 @@ function _autoRefreshTaskConvsChrome(taskId, container) {
   if (!container) return;
   const row = container.closest('.auto-row');
   if (!row) return;
-  const count = _autoCountConvsForTask(taskId);
+  const count = _autoCountConvsForTask(taskId) + row.querySelectorAll('.auto-launch-failure').length;
   const label = t('auto.task_convs', { n: count });
   const head = row.querySelector('.auto-row-convs-head');
   if (head) head.textContent = label;
@@ -642,7 +735,8 @@ function _autoRenderTaskConvs(taskId, container) {
   }
   const matches = page.items;
   if (!matches.length) {
-    container.innerHTML = `<div class="muted auto-row-convs-empty">${escapeHtml(t('auto.no_convs'))}</div>`;
+    container.innerHTML = container.closest('.auto-row')?.querySelector('.auto-launch-failure') ? ''
+      : `<div class="muted auto-row-convs-empty">${escapeHtml(t('auto.no_convs'))}</div>`;
     return;
   }
   let html = (typeof _renderConversationTimeBucketList === 'function')
@@ -663,15 +757,6 @@ function _autoRenderTaskConvs(taskId, container) {
   if (typeof _bindConversationSidebarItems === 'function') {
     _bindConversationSidebarItems(container, {
       selector: '.conv-item',
-      async afterSave(updated) {
-        if (!updated || !updated.conversation_id) return;
-        page.items = page.items.map((item) => (
-          item && item.conversation_id === updated.conversation_id
-            ? { ...item, ...updated }
-            : item
-        ));
-        _autoRenderTaskConvs(taskId, container);
-      },
       async afterDelete(cid) {
         const previousLength = page.items.length;
         page.items = page.items.filter((item) => item && item.conversation_id !== cid);
@@ -715,6 +800,14 @@ function _refreshAutoExpandedTaskConvs() {
     const taskId = row.dataset.taskId;
     const list = row.querySelector('.auto-row-convs-list');
     if (taskId && list) _autoRenderTaskConvs(taskId, list);
+  }
+}
+
+function _autoUpdateCachedConversation(updated) {
+  if (!updated?.conversation_id) return;
+  for (const page of _autoTaskConversationPages.values()) {
+    const index = page.items.findIndex(item => item.conversation_id === updated.conversation_id);
+    if (index >= 0) page.items[index] = { ...page.items[index], ...updated };
   }
 }
 
@@ -815,6 +908,10 @@ function _openAutoRowMenu(anchorBtn, task, opts) {
             uiToast(t('auto.run_attachments_unavailable'), { variant: 'error' });
             return;
           }
+          if (res?.ok === false && res.reason) {
+            await uiAlert(_automationLaunchFailureText(res.reason));
+            return;
+          }
           const cid = res && res.cid;
           if (!cid) throw new Error('manual run did not return a conversation id');
           setView('conversation', cid, { entryPoint: 'auto_task_run_now' });
@@ -824,35 +921,40 @@ function _openAutoRowMenu(anchorBtn, task, opts) {
         }
       } else if (action === 'toggle-enabled') {
         const next = !task.enabled;
+        let res;
         try {
-          const res = await window.orkas.invoke('autoTasks.setEnabled', { taskId: task.id, enabled: next });
-          if (res && res.ok && res.task) {
-            Object.assign(task, res.task);
-            const row = document.querySelector(`.auto-row[data-task-id="${task.id}"]`);
-            if (row) row.classList.toggle('is-disabled', !next);
-            if (opts && typeof opts.afterChange === 'function') opts.afterChange();
-          } else {
-            _autoLogActionFailure('toggle', 'update_failed');
-          }
-        } catch (err) {
+          res = await window.orkas.invoke('autoTasks.setEnabled', { taskId: task.id, enabled: next });
+        } catch {
           _autoLogActionFailure('toggle', 'invoke_failed');
-          _autoLog.warn('toggle failed', err);
         }
+        if (!res?.ok || !res.task) {
+          if (res) _autoLogActionFailure('toggle', 'update_failed');
+          uiToast(t(next ? 'auto.enable_failed' : 'auto.disable_failed'), { variant: 'error' });
+          return;
+        }
+        Object.assign(task, res.task);
+        const cached = _autoTasks.find(item => item.id === task.id);
+        if (cached && cached !== task) Object.assign(cached, res.task);
+        anchorBtn.closest('.auto-row')?.classList.toggle('is-disabled', !res.task.enabled);
+        opts?.afterChange?.();
       } else if (action === 'edit') {
         if (opts && typeof opts.onEdit === 'function') opts.onEdit(task);
       } else if (action === 'delete') {
         if (!(await uiConfirm(t('auto.delete_confirm')))) return;
+        let res;
         try {
-          const res = await window.orkas.invoke('autoTasks.delete', { taskId: task.id });
-          if (res && res.deleted) {
-            if (opts && typeof opts.afterChange === 'function') opts.afterChange();
-          } else {
-            _autoLogActionFailure('delete', 'delete_failed');
-          }
-        } catch (err) {
+          res = await window.orkas.invoke('autoTasks.delete', { taskId: task.id });
+        } catch {
           _autoLogActionFailure('delete', 'invoke_failed');
-          await uiAlert(t('auto.delete_failed', { reason: (err && err.message) || err }));
         }
+        if (res?.ok === false || !res?.deleted) {
+          if (res) _autoLogActionFailure('delete', 'delete_failed');
+          uiToast(t('auto.delete_failed'), { variant: 'error' });
+          return;
+        }
+        _autoTasks = _autoTasks.filter(item => item.id !== task.id);
+        anchorBtn.closest('.auto-row')?.remove();
+        opts?.afterChange?.();
       }
     });
   }
@@ -872,9 +974,52 @@ function _openAutoRowMenu(anchorBtn, task, opts) {
 
 // ─── Global auto tab — list rendering + form wiring ────────────────
 
+async function _autoReadList(params) {
+  try {
+    const res = await window.orkas.invoke('autoTasks.list', params);
+    if (res?.ok !== false && Array.isArray(res?.tasks) && (!res.partial || res.tasks.length)) return res;
+  } catch {
+    _autoLog.warn('automation list unavailable');
+  }
+  return null;
+}
+
+function _autoListError(issue, retry) {
+  const notice = document.createElement('div');
+  notice.className = 'todo-load-error auto-list-error';
+  notice.setAttribute('role', 'status');
+  const label = document.createElement('span');
+  label.textContent = t(issue);
+  notice.appendChild(label);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn btn-sm';
+  button.textContent = t('chat.retry_btn');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await retry(); }
+    finally { button.disabled = false; }
+  });
+  notice.appendChild(button);
+  return notice;
+}
+
 async function loadAutoList(force) {
-  if (!document.getElementById('auto-list')) return;
-  if (_autoLoadedOnce && !force) { _autoRenderList(); return; }
+  const listEl = document.getElementById('auto-list');
+  if (!listEl) return false;
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
+  if (_autoListAccount !== null && _autoListAccount !== account) {
+    listEl.innerHTML = '';
+    _autoTasks = [];
+    _autoLoadedOnce = false;
+    _autoListIssue = '';
+    _autoTaskConversationPages.clear();
+    _autoTaskConversationCounts.clear();
+  }
+  _autoListAccount = account;
+  if (_autoLoadedOnce && !force) { _autoRenderList(); return !_autoListIssue; }
+  const seq = ++_autoLoadSeq;
+  const isCurrent = () => seq === _autoLoadSeq && account === (typeof currentUserId === 'string' ? currentUserId : '');
   // Resolve the shared project metadata and device identity before grouping.
   // The sidebar's project cache is the grouping authority; ask it to load only
   // while nothing is cached yet, because even a warm `loadProjects()` repaints
@@ -884,20 +1029,24 @@ async function loadAutoList(force) {
     _ensureAutoCurrentDevice(),
     typeof loadProjects === 'function' && !projectsCached ? loadProjects() : Promise.resolve(),
   ]);
-  try {
-    const res = await window.orkas.invoke('autoTasks.list', {});
-    _autoTasks = (res && Array.isArray(res.tasks)) ? res.tasks : [];
-    await _autoLoadTaskConversationCounts(_autoTasks.map((task) => task && task.id));
-  } catch (err) {
-    _autoTasks = [];
-    _autoLog.warn('list failed', err);
-    if (typeof uiAlert === 'function') uiAlert(t('auto.load_failed', { reason: (err && err.message) || err }));
+  if (!isCurrent()) return false;
+  const result = await _autoReadList({});
+  if (!isCurrent()) return false;
+  if (result) {
+    await Promise.all([
+      _autoLoadTaskConversationCounts(result.tasks.map(task => task.id)),
+      _autoLoadRecipientNames(result.tasks),
+    ]);
+    if (!isCurrent()) return false;
+    _autoTasks = result.tasks;
   }
+  _autoListIssue = !result ? 'auto.list_failed' : result.partial ? 'auto.list_partial' : '';
   _autoLoadedOnce = true;
   _autoRenderList();
+  return !!result;
 }
 
-function _autoRenderList() {
+function _autoRenderList(expandTaskId) {
   const listEl = document.getElementById('auto-list');
   const emptyEl = document.getElementById('auto-empty');
   if (!listEl || !_autoLoadedOnce) return;
@@ -909,15 +1058,17 @@ function _autoRenderList() {
     if (row.classList.contains('is-expanded')) _autoExpandedRows.add(row.dataset.taskId);
     else _autoExpandedRows.delete(row.dataset.taskId);
   }
+  if (typeof expandTaskId === 'string') _autoExpandedRows.add(expandTaskId);
   const taskIds = new Set(_autoTasks.map((task) => task.id));
   for (const id of _autoExpandedRows) if (!taskIds.has(id)) _autoExpandedRows.delete(id);
   _closeAutoRowMenu();
   listEl.innerHTML = '';
   const headerCount = document.getElementById('auto-header-count');
   const n = _autoTasks.length;
-  if (headerCount) headerCount.textContent = n > 0 ? String(n) : '';
+  if (headerCount) headerCount.textContent = n > 0 && !_autoListIssue ? String(n) : '';
+  if (_autoListIssue) listEl.appendChild(_autoListError(_autoListIssue, () => loadAutoList(true)));
   if (!_autoTasks.length) {
-    if (emptyEl) emptyEl.style.display = '';
+    if (emptyEl) emptyEl.style.display = _autoListIssue ? 'none' : '';
     return;
   }
   if (emptyEl) emptyEl.style.display = 'none';
@@ -975,27 +1126,46 @@ function _autoRenderList() {
 // ─── Project-detail card ─────────────────────────────────────────────────
 
 async function loadProjectAutoList(projectId) {
+  const loadSeq = _projectDetailLoadSeq;
+  const account = currentUserId;
+  if (projectId !== _projectDetailPid) return;
+  const seq = ++_projectAutoLoadSeq;
+  const isCurrent = () => seq === _projectAutoLoadSeq && projectId === _projectDetailPid
+    && loadSeq === _projectDetailLoadSeq && account === currentUserId;
   const listEl = document.getElementById('project-auto-list');
   const emptyEl = document.getElementById('project-auto-empty');
   const countEl = document.getElementById('project-auto-tab-count');
   if (!listEl) return;
   await _ensureAutoCurrentDevice();
+  if (!isCurrent()) return;
   if (!projectId) {
     listEl.innerHTML = '';
     if (emptyEl) emptyEl.style.display = '';
     if (countEl) countEl.textContent = '0';
     return;
   }
-  let tasks = [];
-  try {
-    const res = await window.orkas.invoke('autoTasks.list', { projectId });
-    tasks = (res && Array.isArray(res.tasks)) ? res.tasks : [];
-    await _autoLoadTaskConversationCounts(tasks.map((task) => task && task.id));
-  } catch (err) {
-    _autoLog.warn('project list failed', err);
+  const result = await _autoReadList({ projectId });
+  if (!isCurrent()) return;
+  const retry = () => loadProjectAutoList(projectId);
+  if (!result) {
+    // Project navigation clears this shared panel. Keep only this project's
+    // existing cards on a failed refresh, including their expansion state.
+    listEl.querySelector('.auto-list-error')?.remove();
+    listEl.prepend(_autoListError('auto.list_failed', retry));
+    if (emptyEl) emptyEl.style.display = 'none';
+    if (countEl && !listEl.querySelector('.auto-row')) countEl.textContent = '';
+    return;
   }
+  const { tasks } = result;
+  await Promise.all([
+    _autoLoadTaskConversationCounts(tasks.map(task => task.id)),
+    _autoLoadRecipientNames(tasks),
+  ]);
+  if (!isCurrent()) return;
+  const expanded = new Set(Array.from(listEl.querySelectorAll('.auto-row.is-expanded'), row => row.dataset.taskId));
   listEl.innerHTML = '';
-  if (countEl) countEl.textContent = String(tasks.length);
+  if (result.partial) listEl.appendChild(_autoListError('auto.list_partial', retry));
+  if (countEl) countEl.textContent = result.partial ? '' : String(tasks.length);
   if (!tasks.length) {
     if (emptyEl) emptyEl.style.display = '';
     return;
@@ -1014,6 +1184,7 @@ async function loadProjectAutoList(projectId) {
   };
   for (const task of tasks) {
     listEl.appendChild(_autoRenderRow(task, {
+      expanded: expanded.has(task.id),
       onEdit,
       afterChange,
     }));
@@ -1087,20 +1258,13 @@ function _autoValidProjectId(projectId) {
   return pid && _autoProjectExists(pid) ? pid : '';
 }
 
-function _autoHasProjects() {
-  try {
-    return typeof _projectsCache !== 'undefined'
-      && Array.isArray(_projectsCache)
-      && _projectsCache.some((p) => p && p.project_id);
-  } catch (_) { return false; }
-}
-
 function _autoSelectedProjectId() {
+  if (_autoEditingTaskId) return _autoEditingProjectId;
   if (_autoLockedProjectId) return _autoValidProjectId(_autoLockedProjectId);
   const projectRow = document.getElementById('auto-row-project');
   const projectRowVisible = projectRow && !projectRow.hidden;
   if (projectRowVisible && _autoProjectSel) return _autoValidProjectId(_autoProjectSel.getValue() || '');
-  return _autoEditingTaskId ? _autoValidProjectId(_autoEditingProjectId || '') : '';
+  return '';
 }
 
 function _autoRefreshProjectScopedPicker() {
@@ -1113,18 +1277,21 @@ function _autoRefreshProjectOptions(removedProjectId = '') {
   const removedPid = String(removedProjectId || '');
   if (removedPid && _autoLockedProjectId === removedPid) _autoLockedProjectId = '';
   if (_autoLockedProjectId && !_autoProjectExists(_autoLockedProjectId)) _autoLockedProjectId = '';
-  if (removedPid && _autoEditingProjectId === removedPid) _autoEditingProjectId = '';
-  if (_autoEditingProjectId && !_autoProjectExists(_autoEditingProjectId)) _autoEditingProjectId = '';
+  if (removedPid && _autoEditingProjectId === removedPid) {
+    _autoEditingProjectId = _autoOriginalTask?.project_id || '';
+  }
 
+  const options = _autoProjectOptions();
+  const retained = _autoEditingProjectId || _autoOriginalTask?.project_id;
+  if (retained && !options.some(option => option.value === retained)) {
+    options.push({ value: retained, label: t('auto.project_unavailable'), iconName: 'folder' });
+  }
   const projectRow = document.getElementById('auto-row-project');
-  const showProjectRow = !_autoLockedProjectId && _autoHasProjects();
+  const showProjectRow = !_autoLockedProjectId && options.length > 1;
   if (projectRow) projectRow.hidden = !showProjectRow;
   if (_autoProjectSel) {
-    const current = _autoProjectSel.getValue() || '';
-    _autoProjectSel.setOptions(_autoProjectOptions(), { value: current });
-    if (!showProjectRow || !_autoValidProjectId(_autoProjectSel.getValue() || '')) {
-      _autoProjectSel.setValue('');
-    }
+    const current = _autoEditingTaskId ? _autoEditingProjectId : _autoValidProjectId(_autoProjectSel.getValue());
+    _autoProjectSel.setOptions(options, { value: showProjectRow ? current : '' });
   }
   _autoRefreshProjectScopedPicker();
   if (removedPid && _autoLoadedOnce) loadAutoList(true).catch(() => {});
@@ -1253,6 +1420,7 @@ function _mountAutoForm() {
   // 'auto-recipient-chip'. Skills/connectors use the shared inline
   // chat-use token path, so they render inside the composer like Commander.
   window._autoOnRecipientPicked = (rec) => {
+    if (_autoEditor.saving) return;
     _autoCurrentRecipient = rec && rec.kind ? rec : { kind: 'commander' };
     _repaintAutoRecipientChip();
   };
@@ -1308,7 +1476,8 @@ function _mountAutoForm() {
     _autoProjectSel = _aiSelectMount(projectMount, {
       options: _autoProjectOptions(),
       value: '',
-      onChange: () => {
+      onChange: (value) => {
+        if (_autoEditingTaskId) _autoEditingProjectId = value;
         _autoRefreshProjectScopedPicker();
         _autoClearRecipientIfOutsideProject().catch(() => {});
       },
@@ -1365,7 +1534,10 @@ function _mountAutoForm() {
   }
 
   // Keep i18n labels updating on lang switch.
-  window.addEventListener('i18n-change', _autoRepaintLabels);
+  window.addEventListener('i18n-change', () => {
+    _autoRepaintLabels();
+    _autoRefreshProjectOptions();
+  });
 
   _bindAutoTitleNameLimit();
   _autoFormMounted = true;
@@ -1376,17 +1548,21 @@ function _mountAutoForm() {
 
 // ── Attachment helpers ─────────────────────────────────────────────────
 
-async function _ensureAutoDraftId() {
+async function _ensureAutoDraftId(edit) {
   if (_autoCurrentTaskId) return _autoCurrentTaskId;
-  try {
-    const res = await window.orkas.invoke('autoTasks.allocateDraftId');
-    if (res && typeof res.id === 'string' && res.id) {
-      _autoCurrentTaskId = res.id;
-    }
-  } catch (err) {
-    _autoLog.warn('allocate draft id failed', err);
-  }
-  return _autoCurrentTaskId;
+  // Overlapping selections must write to the same directory even before
+  // the first allocation returns. A failed allocation leaves retry available.
+  return edit.allocating ||= window.orkas.invoke('autoTasks.allocateDraftId')
+    .then(res => {
+      if (edit !== _autoAttachmentEdit || typeof res?.id !== 'string') return '';
+      edit.taskId = _autoCurrentTaskId = res.id;
+      return res.id;
+    })
+    .catch(() => {
+      _autoLog.warn('allocate draft id failed');
+      return '';
+    })
+    .finally(() => { edit.allocating = null; });
 }
 
 let _autoAttachmentSelectionSequence = 0;
@@ -1436,11 +1612,12 @@ async function _autoAlertAttachmentFailures(rejected) {
   await uiAlert(t('chat.attach_rejected_prefix', { list: rejected.join('\n') }));
 }
 
-async function _autoPrepareUploadFiles(fileList) {
+async function _autoPrepareUploadFiles(edit, fileList) {
   const files = Array.from(fileList || []).filter(Boolean);
   const rejected = [];
   const prepared = [];
   for (const file of files) {
+    if (edit !== _autoAttachmentEdit) break;
     const name = file && file.name ? file.name : '';
     const ext = _autoAttachExtOf(name);
     if (!AUTO_ATTACH_ACCEPT.includes(ext)) {
@@ -1462,27 +1639,34 @@ async function _autoPrepareUploadFiles(fileList) {
   return { prepared, rejected };
 }
 
-async function _autoUploadFiles(files, source = 'drop') {
+function _autoUploadFiles(files, source = 'drop') {
+  return _autoChangeAttachments(edit => _autoUploadSelection(edit, files, source));
+}
+
+async function _autoUploadSelection(edit, files, source) {
   const selectionBatch = ++_autoAttachmentSelectionSequence;
   const list = Array.from(files || []);
   if (!list.length) return;
-  const taskId = await _ensureAutoDraftId();
+  const taskId = await _ensureAutoDraftId(edit);
+  if (edit !== _autoAttachmentEdit) return;
   if (!taskId) {
     await uiAlert(t('auto.save_failed', { reason: 'no_draft_id' }));
     return;
   }
-  const { prepared, rejected } = await _autoPrepareUploadFiles(list);
+  const { prepared, rejected } = await _autoPrepareUploadFiles(edit, list);
+  if (edit !== _autoAttachmentEdit) return;
   if (!prepared.length) {
-    if (rejected.length) await _autoAlertAttachmentFailures(rejected);
+    if (edit === _autoAttachmentEdit && rejected.length) await _autoAlertAttachmentFailures(rejected);
     return;
   }
 
   const placeholders = [];
   const current = _autoCurrentAttachments.slice();
+  const names = window.autoAttachmentNames.plan(prepared.map(item => item.file.name), current.map(item => item.name));
   for (const item of prepared) {
     const { file, ext } = item;
     const tempId = _autoAttachTempId();
-    const displayName = file.name;
+    const displayName = names[placeholders.length];
     const kind = _autoAttachKindFromExt(ext);
     current.push({
       selectionBatch, selectionIndex: placeholders.length,
@@ -1500,15 +1684,15 @@ async function _autoUploadFiles(files, source = 'drop') {
   await Promise.all(placeholders.map(async (ph) => {
     try {
       const dataBase64 = _arrayBufferToBase64(ph.buf);
-      const res = await window.orkas.invoke('autoTasks.attachments.upload', {
+      const res = await _autoWriteAttachment(edit, 'autoTasks.attachments.upload', {
         taskId,
-        name: ph.file.name,
+        name: ph.displayName,
         dataBase64,
       });
       if (res && res.name) {
         _autoReplaceAttachmentByTempId(ph.tempId, {
           name: res.name,
-          displayName: ph.displayName,
+          displayName: res.name,
           kind: _autoAttachKindForName(res.name, ph.kind),
           bytes: ph.file.size || 0,
           status: 'ready',
@@ -1531,7 +1715,7 @@ async function _autoUploadFiles(files, source = 'drop') {
       }));
     }
   }));
-  if (rejected.length) await _autoAlertAttachmentFailures(rejected);
+  if (edit === _autoAttachmentEdit && rejected.length) await _autoAlertAttachmentFailures(rejected);
 }
 
 function _bindAutoDropAttach() {
@@ -1572,11 +1756,16 @@ function _bindAutoDropAttach() {
   area.dataset.autoDropBound = '1';
 }
 
-async function _autoImportPaths(entries, source = 'internal_drop') {
+function _autoImportPaths(entries, source = 'internal_drop') {
+  return _autoChangeAttachments(edit => _autoImportSelection(edit, entries, source));
+}
+
+async function _autoImportSelection(edit, entries, source) {
   const selectionBatch = ++_autoAttachmentSelectionSequence;
   const files = Array.isArray(entries) ? entries.filter((it) => it && it.path) : [];
   if (!files.length) return;
-  const taskId = await _ensureAutoDraftId();
+  const taskId = await _ensureAutoDraftId(edit);
+  if (edit !== _autoAttachmentEdit) return;
   if (!taskId) {
     await uiAlert(t('auto.save_failed', { reason: 'no_draft_id' }));
     return;
@@ -1585,8 +1774,11 @@ async function _autoImportPaths(entries, source = 'internal_drop') {
   const rejected = [];
   const placeholders = [];
   const current = _autoCurrentAttachments.slice();
-  for (const item of files) {
-    const displayName = item.name || _autoAttachBaseName(item.path);
+  const names = window.autoAttachmentNames.plan(
+    files.map(item => item.name || _autoAttachBaseName(item.path)), current.map(item => item.name),
+  );
+  for (const [index, item] of files.entries()) {
+    const displayName = names[index];
     const ext = _autoAttachExtOf(displayName);
     if (!AUTO_ATTACH_ACCEPT.includes(ext)) {
       rejected.push(t('chat.attach_unsupported', { name: displayName || item.path }));
@@ -1608,7 +1800,7 @@ async function _autoImportPaths(entries, source = 'internal_drop') {
 
   await Promise.all(placeholders.map(async (ph) => {
     try {
-      const data = await window.orkas.invoke('autoTasks.attachments.import', {
+      const data = await _autoWriteAttachment(edit, 'autoTasks.attachments.import', {
         taskId,
         path: ph.path,
         name: ph.name,
@@ -1632,10 +1824,14 @@ async function _autoImportPaths(entries, source = 'internal_drop') {
       }));
     }
   }));
-  if (rejected.length) await _autoAlertAttachmentFailures(rejected);
+  if (edit === _autoAttachmentEdit && rejected.length) await _autoAlertAttachmentFailures(rejected);
 }
 
-async function _autoAttachLibraryFile(ref) {
+function _autoAttachLibraryFile(ref) {
+  return _autoChangeAttachments(edit => _autoAttachLibrarySelection(edit, ref));
+}
+
+async function _autoAttachLibrarySelection(edit, ref) {
   const selectionBatch = ++_autoAttachmentSelectionSequence;
   const scope = ref && ref.scope === 'project' ? 'project' : 'global';
   const rel = String(ref && ref.rel || '');
@@ -1650,7 +1846,8 @@ async function _autoAttachLibraryFile(ref) {
   const tempId = _autoAttachTempId();
   let attachedName = '';
   try {
-    const taskId = await _ensureAutoDraftId();
+    const taskId = await _ensureAutoDraftId(edit);
+    if (edit !== _autoAttachmentEdit) return false;
     if (!taskId) throw new Error('no_draft_id');
     if (scope === 'project' && !projectId) throw new Error('project_not_found');
     _autoSetAttachmentItems([
@@ -1674,16 +1871,18 @@ async function _autoAttachLibraryFile(ref) {
     const channel = scope === 'project'
       ? 'autoTasks.attachments.attachProjectFile'
       : 'autoTasks.attachments.attachContext';
-    const data = await window.orkas.invoke(channel, payload);
+    const data = await _autoWriteAttachment(edit, channel, payload);
     const name = data && data.name;
     if (!name) throw new Error((data && data.error) || 'attach_failed');
     attachedName = name;
   } catch (err) {
     const failure = _autoResultFailure(err, 'library_attach_failed');
     _autoLogFailure('auto_library_attach', { ...operationContext, ...failure });
+    if (edit !== _autoAttachmentEdit) return false;
     try { _autoReplaceAttachmentByTempId(tempId, null); } catch (_) {}
     throw err;
   }
+  if (edit !== _autoAttachmentEdit) return false;
   try {
     _autoReplaceAttachmentByTempId(tempId, {
       name: attachedName,
@@ -1697,17 +1896,25 @@ async function _autoAttachLibraryFile(ref) {
   }
 }
 
-async function _autoPickAndUploadFiles() {
+function _autoPickAndUploadFiles() {
+  return _autoChangeAttachments(edit => _autoPickSelection(edit));
+}
+
+async function _autoPickSelection(edit) {
   const selectionBatch = ++_autoAttachmentSelectionSequence;
-  const taskId = await _ensureAutoDraftId();
+  const taskId = await _ensureAutoDraftId(edit);
+  if (edit !== _autoAttachmentEdit) return;
   if (!taskId) {
     await uiAlert(t('auto.save_failed', { reason: 'no_draft_id' }));
     return;
   }
   let data;
   try {
-    data = await window.orkas.invoke('autoTasks.attachments.pickAndUpload', { taskId });
+    data = await _autoWriteAttachment(edit, 'autoTasks.attachments.pickAndUpload', {
+      taskId, reservedNames: _autoCurrentAttachments.map(item => item.name),
+    });
   } catch (err) {
+    if (edit !== _autoAttachmentEdit) return;
     _autoLog.warn('native picker upload failed', err);
     await uiAlert(t('chat.attach_upload_fail', {
       name: '',
@@ -1715,7 +1922,7 @@ async function _autoPickAndUploadFiles() {
     }));
     return;
   }
-  if (data && data.cancelled === true) {
+  if (edit !== _autoAttachmentEdit || (data && data.cancelled === true)) {
     return;
   }
   const names = Array.isArray(data && data.items) ? data.items : [];
@@ -1763,29 +1970,30 @@ function _renderAutoAttachmentChips() {
     const remove = chip.querySelector('.chat-attach-remove');
     if (!remove) continue;
     remove.addEventListener('click', async () => {
+      if (_autoEditor.saving) return;
       const idx = Number(remove.dataset.idx);
       const item = _autoCurrentAttachments[idx];
       const name = item && item.name;
       if (!name || !_autoCurrentTaskId) return;
-      try {
-        await window.orkas.invoke('autoTasks.attachments.delete', {
-          taskId: _autoCurrentTaskId, name,
-        });
-      } catch (err) {
-        _autoLog.warn('delete attachment failed', err);
-      }
-      const next = _autoCurrentAttachments.slice();
-      next.splice(idx, 1);
-      _autoSetAttachmentItems(next);
+      _autoBeginAttachmentEdit();
+      _autoSetAttachmentItems(_autoCurrentAttachments.filter(entry => entry !== item));
     });
   }
+}
+
+// Leave Cancel outside the inert body. The same DOM is reused across drafts.
+function _autoSetSaving(saving) {
+  _autoEditor.saving = saving;
+  const body = document.getElementById('auto-task-dialog-overlay')?.querySelector?.('.auto-task-dialog-body');
+  if (body) body.inert = saving;
+  _autoSyncCalendarSelection();
 }
 
 function _autoSyncCalendarSelection() {
   const type = _autoFreqSel?.getValue();
   const picker = type === 'weekly' ? _autoWeekdaySel : type === 'monthly' ? _autoMonthlyDaySel : null;
   const button = document.getElementById('auto-submit-btn');
-  if (button) button.disabled = !!picker && !picker.getValues().length;
+  if (button) button.disabled = _autoEditor.saving || (!!picker && !picker.getValues().length);
 }
 
 function _autoSyncFreqRows(type) {
@@ -1819,18 +2027,21 @@ function _autoSyncEndRows(type) {
   if ((oneTime || type !== 'date') && _autoEndDatePicker) _autoEndDatePicker.close();
 }
 
-function _repaintAutoRecipientChip() {
+function _paintAutoRecipientName() {
   const nameEl = document.getElementById('auto-recipient-name');
   const rec = _autoCurrentRecipient;
-  if (nameEl) {
-    if (!rec || rec.kind === 'commander' || !rec.id) {
-      nameEl.textContent = t('chat.recipient_commander');
-      nameEl.setAttribute('data-i18n', 'chat.recipient_commander');
-    } else {
-      nameEl.removeAttribute('data-i18n');
-      nameEl.textContent = rec.name || rec.id;
-    }
+  if (!nameEl) return;
+  if (!rec || rec.kind !== 'agent' || !rec.id) {
+    nameEl.textContent = t('chat.recipient_commander');
+    nameEl.setAttribute('data-i18n', 'chat.recipient_commander');
+  } else {
+    nameEl.removeAttribute('data-i18n');
+    nameEl.textContent = _autoRecipientName(rec.id, rec.name);
   }
+}
+
+function _repaintAutoRecipientChip() {
+  _paintAutoRecipientName();
   if (typeof _syncComposerModelChipAvailability === 'function') {
     _syncComposerModelChipAvailability('auto');
   }
@@ -1838,7 +2049,7 @@ function _repaintAutoRecipientChip() {
 
 function _autoRefreshRunDevicePicker(resetValue = false) {
   const row = document.getElementById('auto-row-run-device');
-  const options = _autoRunDeviceOptions(_autoEditingDeviceTask);
+  const options = _autoRunDeviceOptions(_autoOriginalTask);
   const visible = options.length > 0;
   if (row) row.hidden = !visible;
   if (!_autoRunDeviceSel) return;
@@ -1885,10 +2096,11 @@ function _autoRepaintLabels() {
 }
 
 function _autoResetForm() {
+  _autoEndAttachmentEdit();
   composerBindOwner('auto-task-input', {});
   _autoEditingTaskId = null;
   _autoEditingProjectId = '';
-  _autoEditingDeviceTask = null;
+  _autoOriginalTask = null;
   _autoCurrentRecipient = { kind: 'commander' };
   _autoCurrentTaskId = '';
   _autoCurrentAttachments = [];
@@ -1930,24 +2142,17 @@ function _autoResetForm() {
  *  opts.onSaved?   — callback (task) => void, fired after a successful save.
  *                    Project-detail uses this to refresh its list. */
 function openAutoTaskDialog(opts = {}) {
+  _autoEditor = { saving: false };
+  _autoSetSaving(false);
   ++_autoRecipientValidationSeq;
   if (!_autoFormMounted) _mountAutoForm();
   const task = opts.task || null;
   _autoLockedProjectId = _autoValidProjectId((opts.projectId && typeof opts.projectId === 'string') ? opts.projectId : '');
   _autoOnSaved = (typeof opts.onSaved === 'function') ? opts.onSaved : null;
 
-  // Project picker visibility:
-  //   - hidden when the host already pinned a project (project-detail entry)
-  //   - hidden when the user has zero projects (default = none is automatic)
-  //   - otherwise visible, options refreshed from `_projectsCache` so newly
-  //     created projects show up without a reload
-  const projectRow = document.getElementById('auto-row-project');
-  const showProjectRow = !_autoLockedProjectId && _autoHasProjects();
-  if (projectRow) projectRow.hidden = !showProjectRow;
-  if (showProjectRow && _autoProjectSel) {
+  if (!task && _autoProjectSel) {
     _autoProjectSel.setOptions(_autoProjectOptions());
-    // Editing keeps the task's scope; group creation starts in that group.
-    _autoProjectSel.setValue(_autoValidProjectId(task ? task.project_id : opts.initialProjectId));
+    _autoProjectSel.setValue(_autoValidProjectId(opts.initialProjectId));
   }
 
   if (task) _autoFillForm(task);
@@ -1979,6 +2184,9 @@ function _showAutoDialog() {
 }
 
 function _hideAutoDialog() {
+  _autoEditor = { saving: false };
+  _autoSetSaving(false);
+  _autoEndAttachmentEdit();
   ++_autoRecipientValidationSeq;
   window.VoiceInput?.cancel();
   if (_autoDatePicker) _autoDatePicker.close();
@@ -1994,10 +2202,11 @@ function _hideAutoDialog() {
 
 /** Hydrate the form fields from an existing task — used by edit mode. */
 function _autoFillForm(task) {
+  _autoEndAttachmentEdit();
   composerBindOwner('auto-task-input', {});
   _autoEditingTaskId = task.id;
   _autoEditingProjectId = task.project_id || '';
-  _autoEditingDeviceTask = task;
+  _autoOriginalTask = task;
   _autoCurrentTaskId = task.id;
   _autoCurrentAttachments = (Array.isArray(task.attachments) ? task.attachments : [])
     .map((name) => ({
@@ -2010,6 +2219,8 @@ function _autoFillForm(task) {
     ? task.recipient
     : { kind: 'commander' };
   _autoSetComposerValue(_autoComposerValueForTask(task));
+  const composer = document.getElementById('auto-task-input');
+  _autoEditor.rawContent = composer ? (composerText(composer) || '').trim() : '';
   const titleInput = document.getElementById('auto-title-input');
   if (titleInput) {
     titleInput.value = task.title || '';
@@ -2067,7 +2278,58 @@ function _autoFillForm(task) {
   _renderAutoAttachmentChips();
 }
 
+// Compare what the controls displayed, not serialized storage. The clock
+// only displays minutes and the composer can expand legacy resource chips.
+function _autoEditorPatch(payload, rawContent, editor) {
+  const task = _autoOriginalTask;
+  if (!task) return payload;
+  const updates = {};
+  const editorBase = { created_at: task.created_at };
+  const include = (key) => {
+    updates[key] = payload[key];
+    editorBase[key] = task[key];
+  };
+  if (payload.title !== _autoNormaliseTitle(task.title)) include('title');
+  if (payload.enabled !== (task.enabled !== false)) include('enabled');
+  if (payload.recipient.id !== task.recipient?.id) include('recipient');
+  if (payload.project_id !== undefined) include('project_id');
+  if (payload.run_on_current_device) {
+    updates.run_on_current_device = true;
+    editorBase.device_id = task.device_id;
+  }
+  if (rawContent !== editor.rawContent) {
+    for (const key of ['content', 'message_parts', 'skill', 'connector']) include(key);
+  }
+  if (payload.attachmentEdit || JSON.stringify(payload.attachments) !== JSON.stringify(task.attachments || [])) {
+    include('attachments');
+    if (payload.attachmentEdit) updates.attachmentEdit = payload.attachmentEdit;
+  }
+  const next = payload.schedule;
+  const old = task.schedule;
+  const sameTime = next.type === 'one_time' && old?.type === 'one_time'
+    ? _autoLocalDateInputValue(next.at) === _autoLocalDateInputValue(old.at)
+      && new Date(next.at).getHours() === new Date(old.at).getHours()
+      && new Date(next.at).getMinutes() === new Date(old.at).getMinutes()
+    : Object.keys(next).every(key => {
+        const value = next[key];
+        const previous = old?.[key];
+        // Calendar pickers sort the selected dates. The saved order is immaterial.
+        if (!Array.isArray(value)) return value === previous;
+        return Array.isArray(previous) && value.length === previous.length
+          && value.every(day => previous.includes(day));
+      });
+  if (!sameTime) include('schedule');
+  const end = payload.end_condition;
+  const previous = task.end_condition;
+  if (end?.type !== previous?.type || end?.date !== previous?.date || end?.max_runs !== previous?.max_runs) {
+    include('end_condition');
+  }
+  return { ...updates, editorBase };
+}
+
 async function _autoSubmitForm() {
+  const editor = _autoEditor;
+  if (editor.saving) return;
   const submitBtn = document.getElementById('auto-submit-btn');
   const ta = document.getElementById('auto-task-input');
   const titleInput = document.getElementById('auto-title-input');
@@ -2177,19 +2439,20 @@ async function _autoSubmitForm() {
     endCondition = { type: 'count', max_runs: maxRuns };
   }
 
-  if (_autoCurrentAttachments.some((a) => a && a.status === 'uploading')) {
+  if (_autoAttachmentEdit?.pending || _autoCurrentAttachments.some((a) => a && a.status === 'uploading')) {
     await blockSave('attachment_uploading', 'chat.attach_still_uploading');
     return;
   }
 
-  submitBtn.disabled = true;
+  let focusContent = false;
+  _autoSetSaving(true);
   try {
     const attachmentNames = readyAttachments.map((a) => a.name);
     const recipientField = _autoCurrentRecipient.kind === 'agent'
       ? {
           kind: 'agent',
           id: _autoCurrentRecipient.id,
-          name: _autoCurrentRecipient.name || _autoCurrentRecipient.id,
+          name: _autoRecipientName(_autoCurrentRecipient.id, _autoCurrentRecipient.name),
         }
       : { kind: 'commander' };
     const payload = {
@@ -2210,19 +2473,25 @@ async function _autoSubmitForm() {
       // Send `null` to clear an existing chip on update; omit on create.
       ...(skillField ? { skill: skillField } : (_autoEditingTaskId ? { skill: null } : {})),
       ...(connectorField ? { connector: connectorField } : (_autoEditingTaskId ? { connector: null } : {})),
-      ...(projectId ? { project_id: projectId } : (_autoEditingTaskId ? { project_id: null } : {})),
+      // Omit unchanged scope. Only an explicit move to Global sends null.
+      ...(projectId !== (_autoOriginalTask?.project_id || '') ? { project_id: projectId || null } : {}),
       ...(attachmentNames.length ? { attachments: attachmentNames } : (_autoEditingTaskId ? { attachments: [] } : {})),
-      // Carry the pre-allocated draft id (or current task id when editing) so
-      // the backend adopts it — the already-uploaded files live under
-      // auto_attachments/<this_id>/ and we don't want to relocate them.
+      // Use the task id reserved when the editor staged its first file.
       ...(!_autoEditingTaskId && _autoCurrentTaskId ? { id: _autoCurrentTaskId } : {}),
     };
     let res;
+    const edit = _autoAttachmentEdit;
+    if (edit?.draftId) {
+      const selected = new Set(attachmentNames);
+      const added = isUpdate ? attachmentNames.filter(name => edit.staged.has(name)) : attachmentNames;
+      const removed = edit.original.filter(name => !selected.has(name));
+      if (added.length || removed.length) payload.attachmentEdit = { draftId: edit.draftId, added, removed };
+    }
     try {
       if (_autoEditingTaskId) {
         res = await window.orkas.invoke('autoTasks.update', {
           taskId: _autoEditingTaskId,
-          updates: payload,
+          updates: _autoEditorPatch(payload, rawContent, editor),
         });
       } else {
         res = await window.orkas.invoke('autoTasks.create', payload);
@@ -2230,7 +2499,20 @@ async function _autoSubmitForm() {
     } catch (err) {
       const failure = _autoResultFailure(err, 'invoke_failed', 'ipc');
       _autoLogFailure(isUpdate ? 'auto_task_update' : 'auto_task_create', failure);
-      await uiAlert(t('auto.save_failed', { reason: (err && err.message) || err }));
+      if (editor === _autoEditor) await uiAlert(t('auto.save_failed', { reason: (err && err.message) || err }));
+      return;
+    }
+    if (editor !== _autoEditor) {
+      if (res?.task) await loadAutoList(true);
+      return;
+    }
+    if (res?.code === 'edit_conflict') {
+      await blockSave('edit_conflict', 'auto.edit_conflict');
+      return;
+    }
+    if (res?.code === 'content_too_long') {
+      await uiAlert(t('auto.content_too_long', { limit: res.limit }));
+      focusContent = true;
       return;
     }
     if (!res || !res.task) {
@@ -2242,6 +2524,8 @@ async function _autoSubmitForm() {
     }
     const savedTask = res.task;
     operationCompleted = true;
+    if (edit !== _autoAttachmentEdit) return;
+    if (payload.attachmentEdit) _autoAttachmentEdit = null; // Main consumed the draft.
     const savedCb = _autoOnSaved;
     try { _hideAutoDialog(); } catch (err) { _autoLog.warn('close after automation save failed', err); }
     try { _autoResetForm(); } catch (err) { _autoLog.warn('reset after automation save failed', err); }
@@ -2256,6 +2540,7 @@ async function _autoSubmitForm() {
       try { savedCb(savedTask); } catch (_) { /* ignore */ }
     }
   } catch (err) {
+    if (editor !== _autoEditor) return;
     if (!operationCompleted) {
       const fallback = isUpdate ? 'update_failed' : 'create_failed';
       const failure = _autoResultFailure(err, fallback, 'operation');
@@ -2265,7 +2550,10 @@ async function _autoSubmitForm() {
       _autoLog.warn('presentation after automation save failed', err);
     }
   } finally {
-    submitBtn.disabled = false;
+    if (editor === _autoEditor) {
+      _autoSetSaving(false);
+      if (focusContent) ta.focus();
+    }
   }
 }
 
@@ -2273,31 +2561,33 @@ async function _autoSubmitForm() {
 
 if (typeof window !== 'undefined') {
   window.loadAutoList = loadAutoList;
+  window.refreshAutoRecipientNames = _autoRefreshRecipientNames;
   window.refreshAutoProjectGroups = _autoRenderList;
   window.loadProjectAutoList = loadProjectAutoList;
   window.openAutoTaskDialog = openAutoTaskDialog;
   // Saved-task shortcuts reveal the current list entry; editing is explicit.
-  window.focusAutoTaskById = async function focusAutoTaskById(taskId) {
+  window.focusAutoTaskById = async function focusAutoTaskById(taskId, { expand = false } = {}) {
     const id = String(taskId || '').trim();
     if (!id) return false;
     const generation = ++_autoFocusGeneration;
     const navigationEpoch = typeof _composerNavigationEpoch === 'number' ? _composerNavigationEpoch : null;
-    await loadAutoList(true);
+    const loaded = await loadAutoList(true);
     // A newer shortcut or navigation consumed this action. Do not turn a safe
     // no-op into app navigation's unavailable-target failure.
     if (generation !== _autoFocusGeneration
         || (navigationEpoch !== null && navigationEpoch !== _composerNavigationEpoch)) return true;
-    if (typeof currentView !== 'undefined' && currentView !== 'auto') return false;
+    if (!loaded || (typeof currentView !== 'undefined' && currentView !== 'auto')) return false;
     const task = _autoTasks.find((candidate) => candidate && candidate.id === id);
     if (!task) return false;
     _autoActiveScope = task.project_id || '';
     _autoHighlightedTaskId = id;
     clearTimeout(_autoHighlightTimer);
-    _autoRenderList();
+    _autoRenderList(expand ? id : undefined);
     const list = document.getElementById('auto-list');
     const row = Array.from(list?.querySelectorAll('.auto-row') || [])
       .find((candidate) => candidate.dataset.taskId === id);
-    row?.scrollIntoView({ block: 'center' });
+    const target = (expand && row?.querySelector('.auto-launch-failure')) || row;
+    target?.scrollIntoView({ block: 'center' });
     _autoHighlightTimer = setTimeout(() => {
       _autoHighlightedTaskId = '';
       _autoHighlightTimer = null;
@@ -2309,7 +2599,7 @@ if (typeof window !== 'undefined') {
   window.openAutoTaskById = async function openAutoTaskById(taskId) {
     const id = String(taskId || '').trim();
     if (!id) return false;
-    await loadAutoList(true);
+    if (!await loadAutoList(true)) return false;
     const task = _autoTasks.find((candidate) => candidate && candidate.id === id);
     if (!task) return false;
     _autoActiveScope = task.project_id || '';

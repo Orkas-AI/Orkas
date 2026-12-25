@@ -87,6 +87,7 @@
   let _viewerEl = null;
   let _viewerFrame = null;
   let _viewerTitle = null;
+  let _viewerBrowserButton = null;
   let _viewerKeyHandler = null;
 
   function _clampHeight(px) {
@@ -226,6 +227,8 @@
     _viewerEl = el;
     _viewerFrame = el.querySelector('.chat-artifact-viewer-frame');
     _viewerTitle = el.querySelector('.chat-artifact-viewer-title');
+    const close = el.querySelector('.chat-artifact-viewer-close');
+    _viewerBrowserButton = _insertViewerOpenBrowserButton(close);
     const updateLabels = () => {
       for (const [action, key, fallback] of [
         ['save', el.dataset.hasSaveTarget === 'true' ? 'apps.update_original' : 'artifact.menu_save', 'Save as app'],
@@ -240,7 +243,7 @@
     el._updateSaveLabels = updateLabels;
     updateLabels();
     window.addEventListener('i18n-change', updateLabels);
-    el.querySelector('.chat-artifact-viewer-close')?.addEventListener('click', _closeViewer);
+    close.addEventListener('click', _closeViewer);
     for (const action of ['save', 'save-new']) {
       el.querySelector('.chat-artifact-viewer-' + action).addEventListener('click', async () => {
         const save = el.querySelector('.chat-artifact-viewer-save');
@@ -288,6 +291,7 @@
       _viewerFrame.dataset.artifactAgent = String(ctx.agentId || '');
       _viewerFrame.dataset.artifactTitle = title;
       _viewerFrame.dataset.appType = '';
+      _viewerBrowserButton.hidden = true;
       _viewerFrame.setAttribute('title', title);
       window.OrkasWebAppHost.open(_viewerFrame, { cid: ctx.cid, artifactId: ctx.artifactId });
       _checkArtifactAvailability(_viewerFrame, ctx);
@@ -417,6 +421,7 @@
 
   function _showArtifactUnavailable(frame, reason, retry) {
     if (!frame || !frame.parentNode) return;
+    if (frame === _viewerFrame) _viewerBrowserButton.hidden = true;
     let panel = frame._orkasUnavailablePanel;
     if (!panel) {
       panel = document.createElement('div');
@@ -476,6 +481,9 @@
         _showArtifactUnavailable(frame, r.reason || '');
       } else if (r && r.ok === true && r.status === 'ok') {
         frame.dataset.appType = r.appType || '';
+        if (frame === _viewerFrame) {
+          _viewerBrowserButton.hidden = !_viewerCanOpenInBrowser('html', expectedCid, window.OrkasPreviewHost);
+        }
         _clearArtifactUnavailable(frame);
         _updateAppTypeTag(frame.parentNode?.querySelector('.chat-app-type-tag'), r.appType);
       }
@@ -538,6 +546,7 @@
       const failure = _artifactSaveFailure(r, 'operation');
 
       _logArtifactSaveFailure(failure);
+      if (window.OrkasAppSave.showValidationError(r, _t)) return;
       const recovery = r?.code === 'app_type_mismatch'
         ? _t('apps.save_type_mismatch', 'This version is a different app type from the original app, so it can’t replace it. Save it as a new app instead.')
         : r?.code === 'app_edit_conflict' || r?.code === 'app_edit_target_missing'

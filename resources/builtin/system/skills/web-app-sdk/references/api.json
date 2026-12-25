@@ -699,7 +699,7 @@
     {
       "name": "tasks.get",
       "capability": "tasks",
-      "description": "Read app-owned status, final reply and immutable saved output descriptors (path is a cloud appFiles path). Saving is a nonterminal state. Only retained sessions and historical interactive receipts expose forms or permission interactions; use tasks.respond for those. New one-shot runs never expose a reply channel. Unknown is not success.",
+      "description": "Read app-owned status, final reply and immutable saved output descriptors (path is a cloud appFiles path). Failed tasks may provide replyText (including an empty reply) and a separate public error.message; text remains for compatibility. Saving is a nonterminal state. Only retained sessions and historical interactive receipts expose forms or permission interactions; use tasks.respond for those. New one-shot runs never expose a reply channel. Unknown is not success.",
       "appTypes": [
         "local"
       ],
@@ -722,7 +722,7 @@
         ],
         "additionalProperties": false
       },
-      "result": "{requestId,status,text,files:[{id,name,bytes,version?,path?,published?}],saved?,sessionId?,inputId?,interactions?,form?,storageError?,error?:{code}}",
+      "result": "{requestId,status,text,replyText?,files:[{id,name,bytes,version?,path?,published?}],saved?,sessionId?,inputId?,interactions?,form?,storageError?,error?:{code,message?}}",
       "example": {
         "requestId": "draft-1"
       }

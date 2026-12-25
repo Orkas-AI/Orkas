@@ -235,18 +235,23 @@ describe('add a user-selected local file to conversation attachments', () => {
     const directory = path.join(path.dirname(unsupported), 'folder.mp3');
     fs.mkdirSync(directory);
     const oversized = sourceFile('oversized.mp3', '');
-    fs.truncateSync(oversized, 50 * 1024 * 1024 + 1);
+    const audioLimit = 200 * 1024 * 1024;
+    fs.truncateSync(oversized, audioLimit + 1);
     const missing = path.join(path.dirname(unsupported), 'missing.mp3');
     for (const target of [unsupported, directory, oversized, missing]) {
       const result = await invoke('conversations.attachments.import', { cid: CID, path: target, name: 'audio.mp3' });
-      expect(result).toMatchObject({ ok: false });
+      expect(result, path.basename(target)).toMatchObject({ ok: false });
+      if (target === oversized) expect(result.error_code).toBe('file_too_large');
       expect(result.error).toBeTruthy();
     }
     expect(fs.existsSync(attachmentDir())).toBe(false);
+    fs.truncateSync(oversized, audioLimit);
+    await expect(invoke('conversations.attachments.import', { cid: CID, path: oversized }))
+      .resolves.toMatchObject({ ok: true, info: { kind: 'audio', bytes: audioLimit } });
     fs.writeFileSync(missing, 'available again');
     await expect(invoke('conversations.attachments.import', { cid: CID, path: missing }))
       .resolves.toMatchObject({ ok: true, info: { kind: 'audio' } });
-  });
+  }, 90_000); // Real copy and hash at the file size limit.
 });
 
 describe('external attachment lifecycle and entry-point parity', () => {
@@ -277,6 +282,30 @@ describe('external attachment lifecycle and entry-point parity', () => {
       .resolves.toMatchObject({ ok: true, info: { name: 'brief.txt' } });
     expect(fs.readFileSync(path.join(attachmentDir(), 'brief.txt'), 'utf8')).toBe(content);
     expect(fs.readFileSync(abs, 'utf8')).toBe(content);
+  });
+
+  it.each(['picker', 'drop', 'bytes', 'menu'])('isolates an edited queue selection from the displaced draft via %s', async route => {
+    const data = Buffer.from('sample').toString('base64');
+    const abs = sourceFile('public.txt', 'sample');
+    await expect(invoke('conversations.attachments.upload', { cid: CID, name: 'private.txt', data }))
+      .resolves.toMatchObject({ ok: true, info: { name: 'private.txt' } });
+    const target = { cid: CID, displacedNames: ['private.txt'] };
+    const info = { name: 'public.txt' };
+    if (route === 'picker') {
+      const { dialog } = await import('electron');
+      vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [abs] });
+      expect(await invoke('conversations.attachments.pickAndUpload', target)).toMatchObject({ items: [{ info }] });
+    } else if (route === 'drop') {
+      expect(await importLocalFiles({ ...target, scope: 'conversation', entries: [{ path: abs, name: info.name }] }))
+        .toMatchObject({ files: [{ info }] });
+    } else if (route === 'bytes') {
+      expect(await invoke('conversations.attachments.upload', { ...target, name: info.name, data })).toMatchObject({ info });
+    } else {
+      expect(await invoke('conversations.attachments.import', { ...target, path: abs })).toMatchObject({ info });
+    }
+    expect(await invoke('conversations.attachments.upload', { ...target, name: 'again.txt', data }))
+      .toMatchObject({ reused: true, info });
+    for (const name of ['public.txt', 'private.txt']) expect(fs.readFileSync(path.join(attachmentDir(), name), 'utf8')).toBe('sample');
   });
 
   it('reuses one pending attachment across menu, picker, drop and clipboard byte upload', async () => {
@@ -456,6 +485,21 @@ describe('orkas.importLocalFiles › conversation scope', () => {
       index: 0, ok: true, reused: true, info: expect.objectContaining({ name: 'first.txt' }),
     })]);
     expect(fs.existsSync(path.join(attachmentDir(), 'second.txt'))).toBe(false);
+  });
+
+  it('lists 3D extensions in the native picker and keeps a selected Blender file byte-for-byte', async () => {
+    const { dialog } = await import('electron');
+    const bytes = Buffer.from('BLENDER-v500');
+    const abs = sourceFile('Display.BLEND', bytes);
+    vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [abs] });
+    await expect(invoke('conversations.attachments.pickAndUpload', { cid: CID })).resolves.toMatchObject({
+      items: [{ info: { name: 'Display.BLEND', kind: 'model' } }], failed: [],
+    });
+    const options = vi.mocked(dialog.showOpenDialog).mock.calls.at(-1)?.at(-1);
+    expect(options).toMatchObject({ filters: [{ extensions: expect.arrayContaining([
+      'blend', 'glb', 'gltf', 'obj', 'fbx', 'stl', 'ply', 'usd', 'usda', 'usdc', 'usdz', 'zip',
+    ]) }] });
+    expect(fs.readFileSync(path.join(attachmentDir(), 'Display.BLEND'))).toEqual(bytes);
   });
 
   it('enforces the same per-kind cap as the byte upload with the same user-facing reason', async () => {

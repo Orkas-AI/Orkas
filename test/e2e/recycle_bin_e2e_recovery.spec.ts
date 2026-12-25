@@ -4,6 +4,43 @@ import path from 'node:path';
 import { expect, test } from './fixtures/orkas';
 
 test.describe('recycle-bin recovery', () => {
+  test('cancels Empty by keyboard, keeps header focus, and clears only the recycle copies', async ({ orkas, appPage }) => {
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Recycle copy' });
+    await orkas.invoke('projects.delete', { projectId: project.project_id });
+    const { batches } = await orkas.invoke<{ batches: Array<{ id: string }> }>('recycle.list');
+    expect(batches).toHaveLength(1);
+    await orkas.invoke('recycle.restore', { id: batches[0].id });
+    await appPage.evaluate(async () => { await (window as any).setLang('en'); });
+    await appPage.locator('#settings-btn').click();
+    await appPage.locator('[data-settings-tab="data"]').click();
+    const recycle = appPage.locator('#settings-recycle-group');
+    const clear = recycle.locator('.settings-recycle-heading [data-recycle-clear]');
+    await appPage.setViewportSize({ width: 1000, height: 900 });
+    await appPage.evaluate(async () => { await (window as any).setLang('zh'); });
+    await expect(clear).toHaveText('清空');
+    await appPage.setViewportSize({ width: 620, height: 900 });
+    await appPage.evaluate(async () => { await (window as any).setLang('en'); });
+    await expect(clear).toHaveText('Empty');
+    const title = recycle.locator('.settings-recycle-heading').getByRole('heading');
+    const titleBounds = (await title.boundingBox())!;
+    const clearBounds = (await clear.boundingBox())!;
+    expect(clearBounds.x).toBeGreaterThanOrEqual(titleBounds.x + titleBounds.width);
+    expect(clearBounds.y).toBeLessThan(titleBounds.y + titleBounds.height);
+    const confirm = appPage.locator('.ui-dialog-overlay:visible');
+    await clear.focus();
+    await appPage.keyboard.press('Enter');
+    await expect(confirm).toContainText(/1 records? in Recycle Bin/i);
+    await appPage.keyboard.press('Escape');
+    await expect(clear).toBeFocused();
+    expect(await orkas.invoke('recycle.list')).toMatchObject({ batches: [expect.objectContaining({ id: batches[0].id })] });
+
+    await clear.click();
+    await confirm.locator('[data-act="ok"]').click();
+    await expect(clear).toBeDisabled();
+    expect(await orkas.invoke('recycle.list')).toMatchObject({ batches: [] });
+    expect(await orkas.invoke('projects.list')).toMatchObject({ projects: expect.arrayContaining([expect.objectContaining({ project_id: project.project_id })]) });
+  });
+
   test('shows legacy automation names in a compact batch on wide and narrow windows', async ({ orkas, appPage }, testInfo) => {
     const batchId = 'legacy-automation-display';
     const batchDir = path.join(orkas.workspaceRoot, 'account-e2e', 'local', 'recycle', batchId);
@@ -81,10 +118,29 @@ test.describe('recycle-bin recovery', () => {
     await appPage.locator('#settings-btn').click();
     await appPage.locator('[data-settings-tab="data"]').click();
     await appPage.locator(`[data-recycle-restore="${batch.id}"]`).click();
-    await appPage.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
-    const notice = appPage.locator('.ui-toast-message').filter({ hasText: /^(Restored \d+ files|Nothing was restored)/ });
-    await expect(notice).toBeVisible();
-    expect.soft(await notice.innerText()).toMatch(/^Nothing was restored/);
+    // Observe the visible toast in the renderer even if the host is late to poll.
+    const notice = await appPage.evaluateHandle(() => {
+      const result = { text: '' };
+      const observer = new MutationObserver(() => {
+        for (const node of document.querySelectorAll('.ui-toast.is-warning.is-visible .ui-toast-message')) {
+          const text = node.textContent?.trim() ?? '';
+          if (text.startsWith('Nothing was restored.') && node.getClientRects().length && getComputedStyle(node).visibility === 'visible') {
+            result.text = text;
+            observer.disconnect();
+          }
+        }
+      });
+      observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+      return { result, observer };
+    });
+    try {
+      await appPage.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
+      await expect.configure({ soft: true }).poll(() => notice.evaluate(({ result }) => result.text))
+        .toMatch(/^Nothing was restored\./);
+    } finally {
+      await notice.evaluate(({ observer }) => observer.disconnect());
+      await notice.dispose();
+    }
     const { projects } = await orkas.invoke<{
       projects: Array<{ project_id: string; name: string }>;
     }>('projects.list');

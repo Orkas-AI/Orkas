@@ -150,11 +150,11 @@ describe('conversation cross-task message reference UI', () => {
   });
 
   it('sends references as structured sidecar data and persists them with drafts', () => {
-    expect(conversationSource).toContain('const references = _referenceSnapshotsForQuotes(quotes)');
+    expect(conversationSource).toContain('const references = quoteSelection.references');
     expect(conversationSource).toContain('...(references.length ? { references } : {})');
     expect(conversationSource).toMatch(/const titleText = \(typeof transformChatUseTokens === 'function'\)[\s\S]*?transformChatUseTokens\(titleSeed\)/);
     expect(conversationSource).toContain('if (titleText) conv.title = _autoTitle(titleText)');
-    expect(projectDetailSource).toContain('const references = (typeof _referenceSnapshotsForQuotes === \'function\')');
+    expect(projectDetailSource).toContain('const references = quoteSelection.references');
     expect(projectDetailSource).toContain('...(references.length ? { references } : {})');
     expect(projectDetailSource).toMatch(/const titleText = \(typeof transformChatUseTokens === 'function'\)[\s\S]*?transformChatUseTokens\(titleSeed\)/);
     expect(projectDetailSource).toMatch(/if \(titleText\) \{[^}]*conv\.title = \(typeof _autoTitle === 'function'\) \? _autoTitle\(titleText\) : titleText;/);
@@ -166,8 +166,12 @@ describe('conversation cross-task message reference UI', () => {
     expect(draftSource).toContain('_quotesByCid.set(cid, references)');
   });
 
+  it('toasts the actual saved name after saving a message to the Library', () => {
+    expect(conversationSource).toContain("uiToast(t('chat.archive_saved_named', { name: data.path.split('/').pop() }), { variant: 'success' })");
+  });
+
   it('flattens nested references and retains attachment locators in the draft bundle', () => {
-    expect(conversationSource).toContain('for (const nested of quote.references || []) push(nested)');
+    expect(conversationSource).toContain('for (const nested of entry.quote.references || [])');
     expect(conversationSource).toContain('...(quote.attachments?.length ? { attachments: quote.attachments.slice() } : {})');
     expect(conversationSource).toContain('msgDiv.dataset.references = JSON.stringify(message.references.slice(0, 20))');
     expect(conversationSource).toContain(".chat-reference-file.is-attachment[data-attach-name][data-attach-cid]");

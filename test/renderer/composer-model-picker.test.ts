@@ -20,6 +20,44 @@ function extractFunction(source: string, name: string): string {
 }
 
 describe('open-source composer model picker', () => {
+
+  it('keeps an Agent menu across a repeated catalog push but closes it for changed choices', async () => {
+    const source = fs.readFileSync(path.join(rendererRoot, 'modules', 'composer-model-picker.js'), 'utf8');
+    let ready!: () => void;
+    let change!: (event: { keys: string[] }) => Promise<void>;
+    let closes = 0;
+    let entries = [{ entryId: 'e1', provider: 'openai', model: 'gpt-5' }];
+    let models = [{ id: 'gpt-5' }];
+    const ctx = vm.createContext({
+      createLogger: () => ({}),
+      document: { addEventListener: (_: string, fn: typeof ready) => { ready = fn; } },
+      window: {
+        addEventListener: () => {},
+        orkas: {
+          onPushEvent: (key: string, fn: typeof change) => { if (key === 'client-config:changed') change = fn; },
+          invoke: async (key: string) => key === 'auth.listModels' ? { ok: true, models } : { ok: true, entries },
+        },
+      },
+      closed: () => { closes++; },
+    });
+    vm.runInContext(source + `
+      _mountComposerModelChips = _refreshAgentModelChip = _renderComposerModelChips = () => {};
+      _closeComposerModelMenu = closed;
+      _composerModelMenu = { anchor: { dataset: { modelAgentId: 'writer' } } };
+      _composerModelOptionsByProvider = new Map([['openai', [{ id: 'gpt-5' }]]]);
+    `, ctx);
+    ready();
+    await vm.runInContext('_refreshComposerModelEntries()', ctx);
+    await change({ keys: ['model_catalog'] });
+    expect(closes).toBe(0);
+    models = [...models, { id: 'next' }];
+    await change({ keys: ['model_catalog'] });
+    expect(closes).toBe(1);
+    entries = [];
+    await change({ keys: ['model_catalog'] });
+    expect(closes).toBe(2);
+  });
+
   it('loads on every composer after dropdown placement support', () => {
     const html = fs.readFileSync(path.join(rendererRoot, 'index.html'), 'utf8');
     const placement = html.indexOf('./modules/dropdown-placement.js');
@@ -62,7 +100,18 @@ describe('open-source composer model picker', () => {
       children: Element[] = [];
       attributes = new Map<string, string>();
       listeners = new Map<string, () => unknown>();
-      classList = { add: (name: string) => { this.className += ` ${name}`; } };
+      classList = {
+        add: (name: string) => { this.className += ` ${name}`; },
+        toggle: (name: string, enabled: boolean) => {
+          const names = new Set(this.className.split(/\s+/));
+          if (enabled) names.add(name);
+          else names.delete(name);
+          this.className = [...names].join(' ');
+        },
+      };
+      querySelector(selector: string) {
+        return this.children.find(child => child.className.split(/\s+/).includes(selector.slice(1)));
+      }
       setAttribute(name: string, value: string) { this.attributes.set(name, value); }
       appendChild(child: Element) { this.children.push(child); return child; }
       addEventListener(name: string, handler: () => unknown) { this.listeners.set(name, handler); }
@@ -84,6 +133,7 @@ describe('open-source composer model picker', () => {
       extractFunction(source, '_composerModelEntryLabel'),
       extractFunction(source, '_composerModelOfficialIncludedBody'),
       extractFunction(source, '_composerModelOfficialDescription'),
+      extractFunction(source, '_setComposerModelItemActive'),
       extractFunction(source, '_buildComposerModelMenuItem'),
     ].join('\n'), context);
 
@@ -126,12 +176,15 @@ describe('open-source composer model picker', () => {
     expect(title.children[1].className).toBe('composer-model-menu-recommended');
     expect(title.children[1].textContent).toBe('推荐 · 较厂商 API 最高省 50%');
     expect(item.children[0].children[0].children[1].textContent).toBe(
-      '适合问答、写作、办公等日常任务。包含：DeepSeek V4.1 Flash · GPT-6 Luna · Claude-Sonnet-5 · Gemini-3.8 Flash',
+      '适合问答、写作、办公等日常任务。包含 DeepSeek V4.1 Flash · GPT-6 Luna · Claude-Sonnet-5 · Gemini-3.8 Flash。',
     );
     expect(context._composerModelOfficialDescription(pro)).toBe(
-      '适合研究、视频、研发等复杂任务。包含：GPT-6.1 Sol · Claude Opus 5.5 · Kimi K3',
+      '适合资料研究、数据分析等中复杂任务。包含 GPT-6.1 Sol · Claude Opus 5.5 · Kimi K3。',
     );
-    const proItem = context._buildComposerModelMenuItem(pro, '', {});
+    expect(context._composerModelOfficialDescription({
+      ...pro, model: 'orkas-llm-1.5-max', includedModels: ['GPT-6.3 Astra', 'Claude Opus 5.6', 'Gemini 4 Carbon'],
+    })).toBe('适合项目研发、视频制作等高复杂任务。包含 GPT-6.3 Astra · Claude Opus 5.6 · Gemini 4 Carbon。');
+    const proItem = context._buildComposerModelMenuItem(pro, '', { dataset: {} });
     expect(proItem.children[0].children[0].children[0].children).toHaveLength(1);
     expect(style).toMatch(/\.composer-model-menu-group \+ \.composer-model-menu-group\s*\{[^}]*border-top:\s*1px solid var\(--border\)/s);
   });

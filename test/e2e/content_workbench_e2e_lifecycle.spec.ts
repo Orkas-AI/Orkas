@@ -658,9 +658,9 @@ test('settles an unexpected one-shot input form as a failure without exposing Co
  const started=orkas.modelRequests.length;await refreshRecord(frame);expect(orkas.modelRequests).toHaveLength(started);await orkas.closePreview(preview);
 });
 
-for(const[kind,agentId]of [['image','814b61b027f0'],['video','79df9cc89f5f'],['audio','5f890bd72ac4']]as const)test(`submits the exact ${kind} request and rejects a text-only media result honestly`,async({modelOrkas:orkas})=>{
+for(const[kind,agentId]of [['image','814b61b027f0'],['video','79df9cc89f5f'],['audio','5f890bd72ac4']]as const)test(`submits the exact ${kind} request and rejects a text-only media result honestly`,async({modelOrkas:orkas},info)=>{
  const{preview,frame}=await open(orkas);await frame.locator('#nav-'+kind).click();const text='这是用户原文。\n不要改写这段需求。';await frame.locator('#brief').fill(text);
- const reply={image:'图片已完成。',video:'没收到要剪辑的视频，请重新添加 <素材 A & B>。',audio:'请补充旁白内容。'}[kind];
+ const reply={image:'HTML 示例：\n\n<span style="color:var(--danger)">示例提示。</span>\n\n这段结论应保留。',video:'没收到要剪辑的视频，请重新添加 <素材 A & B>。',audio:'请补充旁白内容。'}[kind];
  const missingOutput={image:'未生成图片。',video:'未生成视频。',audio:'未生成音频。'}[kind];
  await orkas.electronApp!.evaluate(async(_electron,module)=>{const runtime=((globalThis as any).__contentOutputFixture?.load(module)||(process as any).mainModule.require(module)).runtime,original=runtime.execute;(globalThis as any).__contentStarts=[];runtime.execute=async function(...args:any[]){if(args[1]==='tasks.start')(globalThis as any).__contentStarts.push(args[2]);return original.apply(this,args);};},path.resolve(__dirname,'../../src/main/features/web_apps/host.ts'));
  orkas.setModelTextReplies([reply]);await frame.locator('#submit').click();await expect(frame.locator('#job-status')).toHaveText('失败',{timeout:60000});const starts=await orkas.electronApp!.evaluate(()=>(globalThis as any).__contentStarts);expect(starts).toHaveLength(1);expect(starts[0]).toMatchObject({agentId,prompt:text});
@@ -673,8 +673,41 @@ for(const[kind,agentId]of [['image','814b61b027f0'],['video','79df9cc89f5f'],['a
  await expect(frame.locator('#record-reply-text')).toHaveText(reply);
  await recordMenu(frame);await expect(frame.locator('#record-menu').getByRole('menuitem',{name:'继续',exact:true})).toBeDisabled();const visible=await orkas.page!.evaluate(async()=>(await (await (window as any).apiFetch('/api/conversations/list')).json()).conversations);expect(visible.some((row:any)=>row.kind==='app_task'||row.conversation_id?.startsWith('app_'))).toBe(false);await orkas.closePreview(preview);expect(orkas.modelRequests.length).toBeGreaterThan(0);
  const requests=orkas.modelRequests.length,reopened=await open(orkas);await reopened.frame.locator('#nav-'+kind).click();
+ await expect(reopened.frame.locator('#brief')).toBeEnabled();
  await expect(reopened.frame.locator('.record-failure-summary').first()).toContainText(reply);
+ await expandRecord(reopened.frame);
+ await expect(reopened.frame.locator('#record-reply-text')).toHaveText(reply);
+ await expect(reopened.frame.locator('#record-error')).toHaveText(missingOutput);
+ if(kind==='image')await reopened.preview.screenshot({path:info.outputPath('reopened-reply-with-example.png')});
  expect(orkas.modelRequests).toHaveLength(requests);await orkas.closePreview(reopened.preview);
+});
+
+test('keeps a public stream failure visible with no confirmed reply after reopening',async({modelOrkas:orkas},info)=>{
+ const draft='HTML 示例：\n\n<span style="color:var(--danger)">示例提示。</span>\n\n这段草稿未确认。';
+ const{preview,frame}=await open(orkas);
+ orkas.setModelRequestScript(()=>({text:draft,truncated:true}));
+ await frame.locator('#brief').fill('Give an HTML example for an image caption.');
+ await frame.locator('#submit').click();
+ await expect(frame.locator('#job-status')).toHaveText('失败',{timeout:60000});
+ const id=(await index(frame)).works[0].id;
+ const {requestId}=(await work(frame,id)).jobs[0];
+ const result=await frame.locator('body').evaluate(async(_el,id)=>(window as any).orkasApp.tasks.get({requestId:id}),requestId);
+ expect(result).toMatchObject({status:'failed',saved:true,replyText:'',error:{message:expect.any(String)}});
+ expect(result.text).not.toContain('这段草稿未确认');
+ expect(result.error.message).toBeTruthy();
+ expect(result.error.message).not.toContain('示例提示');
+ await expandRecord(frame);
+ await expect(frame.locator('#record-reply')).toBeHidden();
+ await expect(frame.locator('#record-error')).toHaveText(result.error.message);
+ const requests=orkas.modelRequests.length;
+ await orkas.closePreview(preview);
+ const reopened=await open(orkas);
+ await expandRecord(reopened.frame);
+ await expect(reopened.frame.locator('#record-reply')).toBeHidden();
+ await expect(reopened.frame.locator('#record-error')).toHaveText(result.error.message);
+ await reopened.preview.screenshot({path:info.outputPath('saved-failure.png')});
+ expect(orkas.modelRequests).toHaveLength(requests);
+ await orkas.closePreview(reopened.preview);
 });
 
 test('keeps immutable outputs from separate runs and previews compact saved files',async({modelOrkas:orkas},info)=>{

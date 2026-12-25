@@ -88,6 +88,7 @@ export class ChatRebuildWorker {
   invalidate(cid?: string): Promise<void> { return this.request({ kind: 'invalidate', cid }); }
   deleteConversation(cid: string): Promise<void> { return this.request({ kind: 'delete', cid }); }
   compact(): Promise<void> { return this.request({ kind: 'compact' }); }
+  maintain(): Promise<boolean> { return this.request({ kind: 'maintain' }); }
   markComplete(stamp: string): Promise<void> { return this.request({ kind: 'complete', stamp }); }
 
   rebuildBatch(file: ChatRebuildFile): Promise<ChatRebuildBatch> {

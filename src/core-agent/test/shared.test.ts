@@ -22,6 +22,7 @@ import {
   formatError,
   providerHttpStatusOf,
 } from "../src/shared/errors.js";
+import { providerCredentialFailure } from "../src/shared/provider-error-facts.js";
 import { createLogger } from "../src/shared/logger.js";
 
 afterEach(() => {
@@ -297,6 +298,17 @@ describe("Errors", () => {
       expect(isRetryableError(new ProviderError("400", "test", 400))).toBe(true);
       expect(isRetryableError(new TypeError("invalid argument"))).toBe(true);
       expect(getRetryErrorPolicy().permanent_statuses).toEqual([]);
+    });
+
+    it.each([
+      ["PROVIDER_RETRIES_EXHAUSTED", 503, "rate_limit_error", null],
+      ["PROVIDER_RATE_LIMIT_EXHAUSTED", 429, "insufficient_quota", "rate_limit"],
+      ["PROVIDER_AUTH_EXHAUSTED", 401, "permission_denied", "auth"],
+      ["PROVIDER_PERMISSION_EXHAUSTED", 403, "invalid_api_key", "permission"],
+    ] as const)("keeps the rotation decision %s through Runner and serialized display", (code, status, vendorCode, kind) => {
+      const error = { code, cause: { status, error: { code: vendorCode } } };
+      expect(providerCredentialFailure(error, false)).toBe(kind);
+      expect(providerCredentialFailure({ code, statusCode: status, message: JSON.stringify(error.cause) })).toBe(kind);
     });
 
     it("never retries rotating-provider terminal outcomes", () => {

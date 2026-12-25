@@ -137,6 +137,24 @@ describe('browser model tool', () => {
     expect(observe).not.toHaveBeenCalled();
   });
 
+  it('reads the documented default frame name as the main frame and passes real frame ids through', async () => {
+    const observe = vi.fn(async () => ({ ok: true }));
+    const screenshot = vi.fn(async () => ({ content: '{}' }));
+    const tool = buildBrowserTool(callbacks({ observe, screenshot }));
+    // "default main" in the contract led a model to send frame_id "main", which
+    // matched no Chromium frame id and failed every observation (unknown_frame).
+    for (const frame_id of ['main', 'Main', ' main ']) {
+      await run(tool, { operation: 'observe', frame_id });
+      expect(observe).toHaveBeenLastCalledWith(undefined, 'full', { tokenBudget: 10_000 }, expect.any(Function));
+      await tool.execute({ operation: 'screenshot', frame_id }, {} as never);
+      expect(screenshot).toHaveBeenLastCalledWith({}, undefined);
+    }
+    await run(tool, { operation: 'observe', frame_id: '8F1C2A0B9D7E4C3B' });
+    expect(observe).toHaveBeenLastCalledWith(undefined, 'full', { frameId: '8F1C2A0B9D7E4C3B', tokenBudget: 10_000 }, expect.any(Function));
+    await tool.execute({ operation: 'screenshot', frame_id: '8F1C2A0B9D7E4C3B' }, {} as never);
+    expect(screenshot).toHaveBeenLastCalledWith({ frameId: '8F1C2A0B9D7E4C3B' }, undefined);
+  });
+
   it('rejects an unknown observe scope instead of silently reading the whole page', async () => {
     const observe = vi.fn(async () => ({ ok: true }));
     const tool = buildBrowserTool(callbacks({ observe }));
@@ -191,7 +209,7 @@ describe('browser model tool', () => {
       properties: {
         operation: { enum: ['tabs', 'open', 'navigate', 'observe', 'read_value', 'options', 'screenshot', 'choose_files', 'act', 'wait', 'close', 'retain'] },
         retention: { enum: ['deliverable', 'handoff', 'temporary'] },
-        navigation: { enum: ['goto', 'back', 'forward', 'reload'] },
+        navigation: { enum: ['goto', 'back', 'forward', 'reload'], description: expect.stringMatching(/required.*navigate.*goto.*url/i) },
         page_action: { enum: ['click', 'fill', 'select', 'check', 'uncheck', 'scroll', 'drag', 'upload', 'press', 'hover', 'double_click', 'right_click'] },
         timeout_ms: { minimum: 250, maximum: 15000 },
       },
@@ -252,6 +270,7 @@ describe('browser model tool', () => {
     ['pointer act without a target', { operation: 'act', page_id: 'p1', page_action: 'click' }, ['element_ref'], /observe.*screenshot/],
     ['act without page_action', { operation: 'act', page_id: 'p1', element_ref: 'e1' }, ['page_action'], /click.*fill/],
     ['read_value without its ref', { operation: 'read_value' }, ['element_ref'], /latest observe/],
+    ['options without its ref', { operation: 'options' }, ['element_ref'], /required for options/],
     ['close without tab_id', { operation: 'close' }, ['tab_id'], /tabs|open/],
     ['drag without movement', { operation: 'act', page_id: 'p1', element_ref: 'e1', page_action: 'drag' }, ['drag_delta_x', 'drag_delta_y'], /nonzero/],
   ] as const)('names the missing field and its source for %s without dispatching', async (_name, input, fields, expected) => {

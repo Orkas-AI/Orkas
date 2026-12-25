@@ -14,6 +14,86 @@ import { toToolDefinition } from '../../../../src/core-agent/src/tools/base';
 const namedAgentGroups = ['workspace.read', 'library'] as const;
 
 describe('tool-surface', () => {
+  it('advertises only incremental named Agent fallback while preserving partial groups and atomic loads', () => {
+    const availableToolNames = ['read_files', 'library', 'write_file', 'append_file', 'web_search', 'tool_load'];
+    const surface = createToolSurfaceController({
+      availableToolNames, configuredGroups: ['workspace.read', 'library'], hostRequiredToolNames: ['write_file'],
+      scopedEligible: true, dynamicLoadPolicy: 'agent-dependency', allowLegacyAll: false,
+    });
+    const offered = surface.loadableGroups();
+    expect(offered).toEqual(['workspace.write.output', 'web']);
+    expect((createToolLoadTool(surface).inputSchema as any).properties.groups.items.enum).toEqual(offered);
+    const directory = getLoadableToolGroupsSystemPromptBlock({
+      availableToolNames, initialActiveToolNames: surface.activeToolNames(), allowedGroupIds: offered, purpose: 'agent-runtime',
+    });
+    expect([...directory.matchAll(/^- `([^`]+)`/gm)].map(match => match[1])).toEqual(offered);
+    expect(directory).toContain('`append_file`');
+    expect(directory).not.toContain('`write_file`');
+    expect(surface.loadableGroupsForTool('write_file')).toEqual([]);
+    expect(surface.loadableGroupsForTool('append_file')).toEqual(['workspace.write.output']);
+    expect(surface.load(['web', 'library']).isError).toBe(true);
+    expect(surface.isActive('web_search')).toBe(false);
+    expect(surface.isActive('library')).toBe(true);
+    expect(JSON.parse(surface.load(['web']).content).newly_activated_tools).toEqual(['web_search']);
+    expect(surface.loadableGroupsForTool('web_search')).toEqual([]);
+    expect(JSON.parse(surface.load(['web']).content).already_loaded).toEqual(['web']);
+    expect(surface.loadableGroups()).toEqual(offered);
+  });
+
+  it('keeps active connectors loadable only for missing host context, never for dormant executors', async () => {
+    const availableToolNames = ['list_connector_tools', 'call_connector_tool', 'tool_load'];
+    const input = {
+      availableToolNames, configuredGroups: ['connectors'], scopedEligible: true,
+      dynamicLoadPolicy: 'agent-dependency' as const, allowLegacyAll: false,
+    };
+    const contextByGroup = { connectors: 'Connected service directory' };
+    const surface = createToolSurfaceController({ ...input, contextByGroup });
+    expect(surface.loadableGroups()).toEqual(['connectors']);
+    const directory = getLoadableToolGroupsSystemPromptBlock({
+      availableToolNames, initialActiveToolNames: surface.activeToolNames(),
+      allowedGroupIds: surface.loadableGroups(), purpose: 'agent-runtime',
+    });
+    expect(directory).toContain('`connectors`');
+    expect(directory).not.toContain('`list_connector_tools`');
+    const receipt = await createToolLoadTool(surface).execute({ groups: ['connectors'] }, { state: {} });
+    expect(JSON.parse(receipt.content)).toMatchObject({
+      loaded_group_context: contextByGroup, already_loaded: ['connectors'], newly_activated_tools: [],
+    });
+    const full = createToolSurfaceController({ ...input, contextByGroup: { connectors: '  ' } });
+    expect(full.dynamicLoading).toBe(false);
+    expect(full.isActive('tool_load')).toBe(false);
+    expect(createToolSurfaceController({ ...input, contextByGroup, dynamicLoadableToolNames: [] }).loadableGroups()).toEqual([]);
+  });
+
+  it('offers only incremental Commander groups and keeps partially active parents usable', () => {
+    const availableToolNames = ['read_files', 'bash', 'process_session', 'interactive_cli', 'write_file', 'append_file', 'web_search'];
+    const surface = createToolSurfaceController({
+      availableToolNames, hostPreloadGroups: ['workspace.read', 'workspace.execute.command', 'web'],
+      hostRequiredToolNames: ['write_file'], scopedEligible: true, allowLegacyAll: false,
+    });
+    const offered = surface.loadableGroups();
+    const directory = getLoadableToolGroupsSystemPromptBlock({
+      availableToolNames, initialActiveToolNames: surface.activeToolNames(), allowedGroupIds: offered,
+    });
+    expect(offered).toEqual(['workspace', 'workspace.write', 'workspace.write.output', 'workspace.execute', 'workspace.execute.session']);
+    expect((createToolLoadTool(surface).inputSchema as any).properties.groups.items.enum).toEqual(offered);
+    for (const id of offered) expect(directory).toContain('`' + id + '`');
+    for (const id of ['workspace.read', 'workspace.execute.command', 'web']) {
+      expect(directory).not.toContain('`' + id + '`');
+    }
+    expect(directory).toContain('`interactive_cli`');
+    expect(directory).toContain('`append_file`');
+    expect(surface.loadableGroupsForTool('bash')).toEqual([]);
+    expect(surface.loadableGroupsForTool('interactive_cli')).toEqual(['workspace.execute.session']);
+    expect(surface.load(['workspace.execute', 'web']).isError).toBe(true);
+    expect(surface.isActive('interactive_cli')).toBe(false);
+    expect(surface.isActive('bash')).toBe(true);
+    expect(JSON.parse(surface.load(['workspace.execute']).content)).toMatchObject({ newly_activated_tools: ['interactive_cli'] });
+    expect(surface.isActive('append_file')).toBe(false);
+    expect(surface.loadableGroups()).toEqual(offered);
+    expect(JSON.parse(surface.load(['workspace.execute']).content).already_loaded).toEqual(['workspace.execute']);
+  });
+
   it.each(['scoped', 'legacy'] as const)('exposes only apply_patch for text editing in %s mode', (mode) => {
     process.env.ORKAS_TOOL_LOADING_MODE = mode;
     const surface = createToolSurfaceController({
@@ -66,9 +146,10 @@ describe('tool-surface', () => {
     });
     expect(surface.isActive('todo_tasks')).toBe(true);
     expect(surface.isActive('project_setup')).toBe(false);
-    expect(surface.loadableGroups()).toEqual(['management.todos']);
     expect(surface.loadedGroups()).toEqual(['management.todos']);
-    expect(surface.loadableGroupsForTool('todo_tasks')).toEqual(['management.todos']);
+    expect(surface.loadableGroups()).toEqual([]);
+    expect(surface.loadableGroupsForTool('todo_tasks')).toEqual([]);
+    expect(surface.load(['management.todos']).isError).toBe(true);
   });
 
   it('rejects retired Agent load aliases atomically while accepting the current dependency id', () => {
@@ -384,7 +465,7 @@ describe('tool-surface', () => {
     expect(directory).toMatch(/`connector_setup`[^\n]*Setup\/reconnect any built-in/);
     expect(directory).not.toContain('`list_connector_tools`');
     expect(directory).not.toContain('`call_connector_tool`');
-    expect(directory).toContain('`connectors` — Connectors.');
+    expect(directory).toContain('- `connectors`\n');
   });
 
   it('activates configured leaves plus host-managed and required tools', () => {
@@ -425,12 +506,10 @@ describe('tool-surface', () => {
     expect(surface.isActive('web_search')).toBe(true);
     expect(states.at(-1)?.loadedGroups).toEqual([]);
 
-    const redundantLoad = JSON.parse(surface.load(['web', 'workspace.read']).content);
-    expect(redundantLoad).toMatchObject({
-      ok: true,
-      newly_loaded: [],
-      already_loaded: ['workspace.read', 'web'],
-    });
+    expect(surface.loadableGroups()).toEqual([]);
+    expect(surface.dynamicLoading).toBe(false);
+    expect(surface.load(['web', 'workspace.read']).isError).toBe(true);
+    expect(surface.loadedGroups()).toEqual(['workspace.read', 'web']);
     expect(states.at(-1)?.loadedGroups).toEqual([]);
   });
 
@@ -491,10 +570,9 @@ describe('tool-surface', () => {
       scopedEligible: true,
       dynamicLoadPolicy: 'agent-dependency',
       allowLegacyAll: false,
-    });
-    const load = createToolLoadTool(surface, {
       contextByGroup: { connectors: '## Connectors\n\n- **notion** — Notion' },
     });
+    const load = createToolLoadTool(surface);
 
     const unrelated = JSON.parse((await load.execute(
       { groups: ['web'] },
@@ -768,11 +846,11 @@ describe('tool-surface', () => {
       allowedGroupIds: surface.loadableGroups(),
     });
 
-    expect(block).toContain('`workspace.read`');
+    expect(block).not.toContain('`workspace.read`');
     expect(block).toContain('`workspace.write`');
     expect(block).toContain('`office`');
-    expect(block).toContain('`web`');
-    expect(block).toContain('`management` — Management.');
+    expect(block).not.toContain('`web`');
+    expect(block).toContain('- `management`\n');
     expect(block).toContain('smallest sufficient groups');
     expect(block).toContain('a parent includes all child groups');
     // The directory owns hierarchy/discovery; the active tool definition
@@ -880,9 +958,9 @@ describe('tool-surface', () => {
     expect(first.newly_activated_tools).toEqual(['write_file', 'library']);
     expect(first.activated_tools).toBe(surface.activeToolNames().length);
     grants.push('web');
-    const repeated = JSON.parse(surface.load(['workspace.read', 'library']).content);
+    const repeated = JSON.parse(surface.load(['workspace', 'library']).content);
     expect(repeated.newly_activated_tools).toEqual([]);
-    expect(repeated.already_loaded).toEqual(['workspace.read', 'library']);
+    expect(repeated.already_loaded).toEqual(['workspace', 'library']);
     expect(surface.runtimeStats().newlyActivatedToolNames).not.toContain('web_search');
   });
 

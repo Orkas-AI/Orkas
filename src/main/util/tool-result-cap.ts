@@ -26,7 +26,7 @@ import {
   estimateBudgetTokenQuarters,
   type TokenBudgetScanState,
 } from './token-estimate';
-import { logErrorRef, logPathRef, maskId } from './log-redact';
+import { logErrorRef, logErrorSummary, logPathRef, maskId } from './log-redact';
 import { describeToolResultData, type ToolResultDataDescriptor } from './tool-result-data';
 
 const log = createLogger('util/tool-result-cap');
@@ -102,12 +102,15 @@ const RESULT_SAVE_RETRY_DELAYS_MS = [200, 1_000, 3_000];
 export async function capToolResultWithRetry(
   toolName: string, result: ToolResult, ctx: ToolContext, opts: WrapOpts,
 ): Promise<ToolResult> {
+  ctx.signal?.throwIfAborted();
+  const prepared = prepareTextResult(toolName, result, ctx, opts);
   let textResult: ToolResult | undefined;
   for (let attempt = 0; ; attempt++) {
     ctx.signal?.throwIfAborted();
     try {
-      textResult ??= capToolResult(toolName, result, ctx, opts);
-      return await capToolResultImages(toolName, textResult, ctx, opts.toolResultsDir);
+      const retryImageSave = textResult !== undefined;
+      textResult ??= typeof prepared === 'function' ? prepared() : prepared;
+      return await capToolResultImages(toolName, textResult, ctx, opts.toolResultsDir, retryImageSave);
     } catch (err) {
       if (!(err instanceof ToolResultPersistenceError) || attempt >= RESULT_SAVE_RETRY_DELAYS_MS.length) throw err;
       await new Promise<void>((resolve) => {
@@ -133,15 +136,23 @@ const IMAGE_RESULT_REF = /^image_result\.[a-f0-9]{64}$/;
 const imageResultRef = (content: string): string => `image_result.${createHash('sha256').update(content).digest('hex')}`;
 export const TOOL_RESULT_IMAGE_CAPACITY_ERROR = '<tool-error code="E_RESULT_IMAGE_CAPACITY">This image cannot fit the current request. Keep its reference and continue with other available evidence or a model with a larger context window.</tool-error>';
 
-async function capToolResultImages(toolName: string, result: ToolResult, ctx: ToolContext, directory: string): Promise<ToolResult> {
+async function capToolResultImages(toolName: string, result: ToolResult, ctx: ToolContext, directory: string, retrySave: boolean): Promise<ToolResult> {
   const { images, imageRetention, ...rest } = result;
   if (!images?.length) return result;
   const ledger = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY] as ToolResultInlineLedger | undefined;
   if (!ledger?.toolImageAdmission) return result;
-  const tokens = ledger.toolImageAdmission(images, true);
-  if (tokens !== undefined) {
-    ledger.remainingTokens = Math.max(0, ledger.remainingTokens - tokens);
-    return result;
+  if (!retrySave) {
+    try {
+      const tokens = ledger.toolImageAdmission(images, true);
+      if (tokens !== undefined) {
+        ledger.remainingTokens = Math.max(0, ledger.remainingTokens - tokens);
+        return result;
+      }
+    } catch (err) {
+      ctx.signal?.throwIfAborted();
+      log.warn('tool image admission failed', logErrorSummary(err, { closed: true }));
+      // Unknown capacity cannot authorize inlining. Use the existing deferred reader.
+    }
   }
   // Another result can use the remaining capacity between the read and commit.
   // The existing ref is still valid, so return the same bounded failure.
@@ -317,109 +328,106 @@ export function capToolResult(
   ctx: ToolContext,
   opts: WrapOpts,
 ): ToolResult {
+  const prepared = prepareTextResult(toolName, result, ctx, opts);
+  return typeof prepared === 'function' ? prepared() : prepared;
+}
+
+// Decide admission once. Only a spill needs a retryable storage operation.
+function prepareTextResult(
+  toolName: string, result: ToolResult, ctx: ToolContext, opts: WrapOpts,
+): ToolResult | (() => ToolResult) {
   const receipt = retrievalReceipts.get(result);
   if (receipt && receipt.ledger === ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY]
     && receipt.content === result.content && !result.streamedOutput) return result;
   if (result.streamedOutput) {
-    const { streamedOutput, ...resultWithoutStreamPath } = result;
-    // Concurrent process readers can hold the same pending spool. Adoption
-    // and its acknowledgement are synchronous, so only one moves the file.
-    if (streamedOutput.adoption?.persisted) return capToolResult(toolName, resultWithoutStreamPath, ctx, opts);
-    const sid = path.basename(opts.toolResultsDir);
-    try {
-      const persisted = persistStreamedToolResult(
-        opts.toolResultsDir,
-        toolName,
-        streamedOutput.path,
-      );
+    const { streamedOutput, ...rest } = result;
+    return () => {
+      // Another reader may have adopted the spool during storage backoff.
+      if (streamedOutput.adoption?.persisted) return capToolResult(toolName, rest, ctx, opts);
+      let saved: ReturnType<typeof persistStreamedToolResult>;
+      try {
+        saved = persistStreamedToolResult(opts.toolResultsDir, toolName, streamedOutput.path);
+      } catch (err) {
+        log.warn('streamed tool result adoption failed', {
+          tool: toolName, session_id: maskId(path.basename(opts.toolResultsDir)),
+          size_bytes: streamedOutput.size, error: logErrorSummary(err, { closed: true }),
+        });
+        throw new ToolResultPersistenceError();
+      }
       if (streamedOutput.adoption) streamedOutput.adoption.persisted = true;
       log.info('streamed tool result adopted', {
-        tool: toolName,
-        session_id: maskId(sid),
-        size: persisted.chars,
-        size_bytes: persisted.bytes,
-        estimated_tokens: persisted.estimatedTokens,
-        source_truncated: !!streamedOutput.sourceTruncated,
-        is_error: !!result.isError,
-        path: logPathRef(persisted.path),
+        tool: toolName, session_id: maskId(path.basename(opts.toolResultsDir)),
+        size: saved.chars, size_bytes: saved.bytes, estimated_tokens: saved.estimatedTokens,
+        source_truncated: !!streamedOutput.sourceTruncated, is_error: !!result.isError,
+        path: logPathRef(saved.path),
       });
-      return {
-        ...resultWithoutStreamPath,
-        ...withoutInlineReadPagination(result),
-        content: buildPersistedOutputMarkerFromPreview(
-          persisted.path,
-          toolName,
-          result.content,
-          {
-            sizeChars: persisted.chars,
-            estimatedTokens: persisted.estimatedTokens,
-            isError: !!result.isError,
-            sourceTruncated: !!streamedOutput.sourceTruncated,
-          },
-        ),
-        persistedOutput: {
-          path: persisted.path,
-          size: persisted.chars,
-          ref: toolResultRefForPath(persisted.path),
-        },
-      };
-    } catch (err) {
-      log.warn('streamed tool result adoption failed', {
-        tool: toolName,
-        session_id: maskId(sid),
-        size_bytes: streamedOutput.size,
-        error: logErrorRef(err),
-      });
-      throw new ToolResultPersistenceError();
-    }
+      return savedTextResult(toolName, rest, saved.path, saved.chars, saved.estimatedTokens, !!streamedOutput.sourceTruncated);
+    };
   }
 
   const content = result.content || '';
-  const len = content.length;
-  const estimatedTokens = estimateToolResultTokens(content);
-  const perResultBudget = resolvePerResultBudget(ctx, opts, !!result.verbatimDocument);
-  const exceedsPerResultBudget = estimatedTokens > perResultBudget;
-  const exceedsRoundBudget = !exceedsPerResultBudget && !claimRoundInlineBudget(ctx, estimatedTokens);
-  if (!exceedsPerResultBudget && !exceedsRoundBudget) return result;
-  // A result the persisted marker would carry whole (≤ preview budget) only
-  // grows when wrapped: the marker repeats the content plus refs and hints and
-  // is itself not charged to the ledger. Keep it inline unchanged.
-  if (exceedsRoundBudget && estimatedTokens <= PERSISTED_PREVIEW_TOKENS) return result;
-
-  const sid = path.basename(opts.toolResultsDir);
+  let estimatedTokens: number | undefined;
+  let perResultBudget: number | undefined;
+  let spillReason: 'per_result_limit' | 'round_limit' | 'processing';
   try {
-    const absPath = persistToolResult(opts.toolResultsDir, toolName, content);
-    log.info('tool result persisted', {
-      tool: toolName,
-      session_id: maskId(sid),
-      size: len,
-      estimated_tokens: estimatedTokens,
-      inline_budget_tokens: perResultBudget,
-      spill_reason: exceedsPerResultBudget ? 'per_result_limit' : 'round_limit',
-      is_error: !!result.isError,
-      path: logPathRef(absPath),
-    });
-    return {
-      ...result,
-      ...withoutInlineReadPagination(result),
-      content: buildPersistedOutputMarkerFromPreview(absPath, toolName, content, {
-        sizeChars: len, estimatedTokens, isError: !!result.isError, sourceTruncated: false,
-      }),
-      persistedOutput: {
-        path: absPath,
-        size: content.length,
-        ref: toolResultRefForPath(absPath),
-      },
-    };
+    estimatedTokens = estimateToolResultTokens(content);
+    perResultBudget = resolvePerResultBudget(ctx, opts, !!result.verbatimDocument);
+    if (estimatedTokens <= perResultBudget) {
+      // A marker that repeats the whole preview would only grow the result.
+      if (claimRoundInlineBudget(ctx, estimatedTokens) || estimatedTokens <= PERSISTED_PREVIEW_TOKENS) return result;
+      spillReason = 'round_limit';
+    } else {
+      spillReason = 'per_result_limit';
+    }
   } catch (err) {
-    log.warn('tool result persist failed', {
-      tool: toolName,
-      session_id: maskId(sid),
-      size: len,
-      error: logErrorRef(err),
-    });
-    throw new ToolResultPersistenceError();
+    ctx.signal?.throwIfAborted();
+    // Only retain the already model-facing text. Never spill a retrieval wrapper.
+    if (receipt || toolName === 'tool_result' || toolName === 'chat_history'
+        || result.persistedOutput || typeof result.content !== 'string' || !content) throw err;
+    log.warn('tool result admission failed', logErrorSummary(err, { closed: true }));
+    spillReason = 'processing';
   }
+
+  return () => {
+    let absPath: string;
+    try {
+      absPath = persistToolResult(opts.toolResultsDir, toolName, content);
+    } catch (err) {
+      log.warn('tool result persist failed', {
+        tool: toolName, session_id: maskId(path.basename(opts.toolResultsDir)),
+        size: content.length, error: logErrorSummary(err, { closed: true }),
+      });
+      throw new ToolResultPersistenceError();
+    }
+    log.info('tool result persisted', {
+      tool: toolName, session_id: maskId(path.basename(opts.toolResultsDir)),
+      size: content.length, estimated_tokens: estimatedTokens, inline_budget_tokens: perResultBudget,
+      spill_reason: spillReason, is_error: !!result.isError, path: logPathRef(absPath),
+    });
+    return savedTextResult(toolName, result, absPath, content.length, spillReason === 'processing' ? undefined : estimatedTokens, false);
+  };
+}
+
+function savedTextResult(
+  toolName: string, result: ToolResult, file: string, size: number,
+  estimatedTokens: number | undefined, sourceTruncated: boolean,
+): ToolResult {
+  const ref = toolResultRefForPath(file);
+  let content: string | undefined;
+  if (estimatedTokens !== undefined) {
+    try {
+      content = buildPersistedOutputMarkerFromPreview(file, toolName, result.content, {
+        sizeChars: size, estimatedTokens, isError: !!result.isError, sourceTruncated,
+      });
+    } catch (err) {
+      log.warn('tool result preview failed', logErrorSummary(err, { closed: true }));
+    }
+  }
+  // The write is committed. This receipt must not depend on parsing or estimating the output.
+  content ??= `<persisted-output ref="${ref}" tool="${escapeAttr(toolName)}" size="${size}" status="${result.isError ? 'error' : 'success'}" source_truncated="${sourceTruncated}" actions="read">\n`
+    + `Preview unavailable. ${sourceTruncated ? 'Only the truncated prefix' : 'Full content'} is stored under result ref ${ref}. `
+    + 'Use tool_result action="read" with this ref and cursor 0 instead of rerunning the tool.\n</persisted-output>';
+  return { ...result, ...withoutInlineReadPagination(result), content, persistedOutput: { path: file, size, ref } };
 }
 
 export function wrapToolWithCap(tool: AgentTool, opts: WrapOpts): AgentTool {

@@ -13,6 +13,15 @@ export function getWindowHiddenSince(win: PresentationWindow): number | undefine
   return hiddenSince.get(win);
 }
 
+// A transient capture window can cause a native hide notification while
+// the owner remains visible. Recheck after teardown, without raising or
+// restoring any window the user actually hid.
+export function reconcileVisibleWindow(win: PresentationWindow & { isVisible(): boolean; isMinimized(): boolean }): void {
+  if (!hiddenSince.has(win) || win.webContents.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+  hiddenSince.delete(win);
+  win.webContents.send('conversations:window-visibility', { active: true });
+}
+
 /** Native presentation signals complement Page Visibility: embedded views or
  * a hidden-at-launch window can keep Chromium's document state visible.
  * This channel changes rendering only; no task or persistence handle travels.

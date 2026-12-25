@@ -95,7 +95,9 @@ export function officeCliAvailable(): boolean {
   const bin = officeCliBinaryPath();
   const ok = !!bin && fs.existsSync(bin);
   if (ok) availableCache = true;
-  else log.warn('OfficeCLI binary unavailable', { platform: process.platform, arch: process.arch });
+  else {
+    log.warn('OfficeCLI binary unavailable', { platform: process.platform, arch: process.arch });
+  }
   return ok;
 }
 

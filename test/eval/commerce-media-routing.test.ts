@@ -19,7 +19,7 @@ describe('commerce resource routing and fallback owners',()=>{
     const main = read('79df9cc89f5f', 'video-studio/SKILL.md');
     const fallback = main.split('## Material fallback')[1]?.split('\n## ')[0] || '';
     expect(fallback).toMatch(/accepted.*alternative/i);
-    expect(fallback).toMatch(/static.*zoom/i);
+    expect(fallback).toMatch(/\b(?:still|static)(?:-image)? zooms? cannot (?:silently )?replace required (?:product )?motion\b/i);
     expect(read('79df9cc89f5f', 'video-studio/references/generation.md')).toContain('../SKILL.md#material-fallback');
     expect(read('79df9cc89f5f', 'video-studio/references/product-fidelity.md')).toContain('../SKILL.md#material-fallback');
   });

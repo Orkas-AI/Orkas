@@ -110,14 +110,15 @@ describe('native search eligibility for the actual request model', () => {
 
 describe('native search review for bundled model catalog changes', () => {
   it.each([
-    ['openai', 'openai-responses'],
-    ['openai-codex', 'openai-codex-responses'],
-    ['google', 'google-generative-ai'],
-  ])('requires a native-search decision for each %s catalog model', (provider, api) => {
+    // Keep Orkas search for Astra until its provider-hosted tool is validated.
+    ['openai', 'openai-responses', ['gpt-6.3-astra']],
+    ['openai-codex', 'openai-codex-responses', ['gpt-6.3-astra']],
+    ['google', 'google-generative-ai', []],
+  ] as const)('requires a native-search decision for each %s catalog model', (provider, api, orkasSearchModels) => {
     const actual = PUBLIC_PROVIDER_MODELS[provider]
       .filter(({ id }) => !nativeSearchToolForModel({ provider, api, id }, {}))
       .map(({ id }) => id);
-    expect(actual.sort()).toEqual([]);
+    expect(actual.sort()).toEqual(orkasSearchModels);
   });
 });
 

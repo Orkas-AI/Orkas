@@ -241,12 +241,15 @@ function buildResult(userId: string, target: MemoryScope, ok: boolean, error?: s
 
 // ── `§` store writes (legacy agent notes) ─────────────────
 
-function capacityError(backend: Extract<Backend, { type: 'sections' }>, before: readonly string[], after: readonly string[]): string | null {
+function capacityError(backend: Extract<Backend, { type: 'sections' }>, before: readonly string[], after: readonly string[], meta: WriteMeta): string | null {
   const beforeChars = before.join(ENTRY_SEPARATOR).length;
   const afterChars = after.join(ENTRY_SEPARATOR).length;
   const entriesOver = after.length > backend.entryLimit && after.length > before.length;
   const charsOver = afterChars > backend.charLimit && afterChars > beforeChars;
   if (!entriesOver && !charsOver) return null;
+  if (meta.author === 'reflection') {
+    return 'Memory full. Preserve valid facts. Use list and batch to shorten existing entries if possible. Skip any new fact that cannot fit.';
+  }
   return `memory full: the ${backend.name} store would hold ${after.length}/${backend.entryLimit} entries and `
     + `${afterChars}/${backend.charLimit} characters. Remove obsolete or non-durable entries; preserve valid durable facts. Use batch with this revision to merge/remove/add together; only the final state must fit. If it still cannot fit, skip the new fact and report it unsaved.`;
 }
@@ -265,13 +268,16 @@ function newestUnique(texts: readonly string[]): string[] {
 /** The single synchronous commit for a `§` store: no await separates the
  *  read from the write, so concurrent host writers cannot interleave. */
 function commitSectionTexts(userId: string, target: MemoryScope, backend: Extract<Backend, { type: 'sections' }>,
-  before: readonly string[], candidate: readonly string[], touched?: string): MemoryOpResult {
+  before: readonly string[], candidate: readonly string[], touched?: string, meta: WriteMeta = DEFAULT_META): MemoryOpResult {
   const after = newestUnique(candidate);
   const entry = touched !== undefined ? sectionViews([touched])[0] : undefined;
   if (after.length === before.length && after.every((text, i) => text === before[i])) {
     return buildResult(userId, target, true, undefined, false, entry);
   }
-  const full = capacityError(backend, before, after);
+  if (meta.author === 'reflection' && after.length < before.length) {
+    return buildResult(userId, target, false, 'Review updates must preserve distinct entries');
+  }
+  const full = capacityError(backend, before, after, meta);
   if (full) return buildResult(userId, target, false, full);
   saveEntries(backend.file, after.map(text => ({ text })));
   return buildResult(userId, target, true, undefined, true, entry);
@@ -392,7 +398,7 @@ export function addEntry(userId: string, target: MemoryScope, content: string, m
     return buildResult(userId, target, saved.ok, saved.error, saved.changed, saved.entry);
   }
   const before = readSectionTexts(backend.file);
-  return commitSectionTexts(userId, target, backend, before, [...before, trimmed], trimmed);
+  return commitSectionTexts(userId, target, backend, before, [...before, trimmed], trimmed, meta);
 }
 
 /** Replace the entry identified by id or `old_text`. */
@@ -412,12 +418,13 @@ export function replaceEntry(userId: string, target: MemoryScope, selector: stri
   const before = items.map((e) => e.text);
   const candidate = [...before];
   candidate[match.index] = trimmed;
-  return commitSectionTexts(userId, target, backend, before, candidate, trimmed);
+  return commitSectionTexts(userId, target, backend, before, candidate, trimmed, meta);
 }
 
 /** Remove the entry identified by id or `old_text`. A user's removal of a
  *  one-file entry also erases any legacy snapshots. */
 export function removeEntry(userId: string, target: MemoryScope, selector: string, meta: WriteMeta = DEFAULT_META): MemoryOpResult {
+  if (meta.author === 'reflection') return buildResult(userId, target, false, 'reflection adds and updates only');
   const items = readViews(userId, target);
   const match = resolveSelector(items, selector);
   if (match.ok === false) return resultFor(userId, target, items, false, { error: match.error });
@@ -441,14 +448,14 @@ export function readEntry(userId: string, target: MemoryScope, id: string): Memo
 
 /** Keyword search over full entry texts, entries holding rarer words first. */
 export function searchMemoryEntries(userId: string, target: MemoryScope, query: string, limit = 10): {
-  ok: boolean; error?: string; hits: store.SearchHit[]; total: number;
+  ok: boolean; error?: string; hits: store.SearchHit[]; total: number; total_matched: number;
 } {
   const q = String(query || '').trim();
-  if (!q) return { ok: false, error: 'query is required', hits: [], total: 0 };
+  if (!q) return { ok: false, error: 'query is required', hits: [], total: 0, total_matched: 0 };
   const items = readViews(userId, target);
   const ordered = usesEntryFiles(userId, target) ? items : [...items].reverse();
-  const hits = store.searchEntries(ordered as StoredEntry[], q, Math.max(1, Math.min(20, limit)));
-  return { ok: true, hits, total: ordered.length };
+  const { hits, totalMatched } = store.searchEntries(ordered as StoredEntry[], q, Math.max(1, Math.min(20, limit)));
+  return { ok: true, hits, total: ordered.length, total_matched: totalMatched };
 }
 
 export function addAgentEntry(userId: string, agentId: string, content: string): MemoryOpResult {
@@ -481,7 +488,7 @@ export function applyMemoryBatch(
   shouldCommit: () => boolean = () => true, meta: WriteMeta = DEFAULT_META,
 ): MemoryOpResult {
   const backend = backendFor(userId, target);
-  if (backend.type === 'sections') return applySectionBatch(userId, target, backend, expectedRevision, operations, shouldCommit);
+  if (backend.type === 'sections') return applySectionBatch(userId, target, backend, expectedRevision, operations, shouldCommit, meta);
   const before = readViews(userId, target);
   const fail = (error: string) => resultFor(userId, target, before, false, { error });
   if (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision)) {
@@ -496,8 +503,11 @@ export function applyMemoryBatch(
     const op = operation as Record<string, unknown>;
     const allowed = op.action === 'add' ? ['action', 'content']
       : op.action === 'replace' ? ['action', 'old_text', 'id', 'content']
-      : op.action === 'remove' ? ['action', 'old_text', 'id'] : null;
+      : op.action === 'remove' && meta.author !== 'reflection' ? ['action', 'old_text', 'id'] : null;
     if (!allowed || Object.keys(op).some(key => !allowed.includes(key))) return fail('invalid batch operation fields');
+    if (typeof op.id === 'string' && op.id.trim() && typeof op.old_text === 'string' && op.old_text.trim()) {
+      return fail('batch id and old_text are mutually exclusive');
+    }
     let text = '';
     if (op.action !== 'remove') {
       if (typeof op.content !== 'string') return fail('batch content is required');
@@ -507,11 +517,11 @@ export function applyMemoryBatch(
       if (invalid) return fail(invalid);
     }
     if (op.action === 'add') { planned.push({ op: 'add', text }); continue; }
-    const selector = typeof op.id === 'string' && op.id.trim() ? op.id.trim()
-      : typeof op.old_text === 'string' ? op.old_text : '';
-    if (!selector.trim()) return fail('batch id or old_text is required');
-    const index = store.isEntryId(selector) ? before.findIndex((e) => e.id === selector)
-      : before.flatMap((e, i) => e.text === selector ? [i] : []).length === 1 ? before.findIndex((e) => e.text === selector) : -1;
+    // A literal entry may itself look like another entry's id.
+    const byId = typeof op.id === 'string' ? op.id.trim() : '';
+    if (!byId && (typeof op.old_text !== 'string' || !op.old_text.trim())) return fail('batch id or old_text is required');
+    const matches = before.flatMap((entry, i) => (byId ? entry.id === byId : entry.text === op.old_text) ? [i] : []);
+    const index = matches.length === 1 ? matches[0] : -1;
     if (index < 0) return fail('batch id or old_text must identify one original entry');
     const id = before[index].id;
     if (touched.has(id)) return fail('batch cannot edit the same original entry twice');
@@ -520,7 +530,9 @@ export function applyMemoryBatch(
   }
   const adds = planned.filter((p) => p.op === 'add').length;
   const removes = planned.filter((p) => p.op === 'remove').length;
-  if (before.length + adds - removes > store.STORE_FILE_LIMIT) return fail(`memory holds at most ${store.STORE_FILE_LIMIT} entries`);
+  if (before.length + adds - removes > store.STORE_FILE_LIMIT) {
+    return fail(meta.author === 'reflection' ? 'Memory full. Skip the new entry.' : `memory holds at most ${store.STORE_FILE_LIMIT} entries`);
+  }
   if (!shouldCommit()) return fail('memory write cancelled');
   if (revisionFor(userId, target, readViews(userId, target)) !== expectedRevision) {
     return resultFor(userId, target, readViews(userId, target), false, { error: 'memory revision conflict; list current entries before editing' });
@@ -533,7 +545,7 @@ export function applyMemoryBatch(
 /** `§` store batch: atomic, and the final state must fit the store's limits. */
 function applySectionBatch(
   userId: string, target: MemoryScope, backend: Extract<Backend, { type: 'sections' }>, expectedRevision: unknown, operations: unknown,
-  shouldCommit: () => boolean,
+  shouldCommit: () => boolean, meta: WriteMeta,
 ): MemoryOpResult {
   const file = backend.file;
   const readStrict = (): string[] => {
@@ -562,8 +574,11 @@ function applySectionBatch(
     const op = operation as Record<string, unknown>;
     const allowed = op.action === 'add' ? ['action', 'content']
       : op.action === 'replace' ? ['action', 'old_text', 'id', 'content']
-      : op.action === 'remove' ? ['action', 'old_text', 'id'] : null;
+      : op.action === 'remove' && meta.author !== 'reflection' ? ['action', 'old_text', 'id'] : null;
     if (!allowed || Object.keys(op).some(key => !allowed.includes(key))) return fail('invalid batch operation fields');
+    if (typeof op.id === 'string' && op.id.trim() && typeof op.old_text === 'string' && op.old_text.trim()) {
+      return fail('batch id and old_text are mutually exclusive');
+    }
     let text = '';
     if (op.action !== 'remove') {
       if (typeof op.content !== 'string') return fail('batch content is required');
@@ -585,9 +600,12 @@ function applySectionBatch(
     ...before.flatMap((text, index) => edits.has(index) ? edits.get(index) === null ? [] : [edits.get(index)!] : [text]),
     ...additions,
   ]);
+  if (meta.author === 'reflection' && after.length < before.length + additions.length) {
+    return fail('Review updates must preserve distinct entries');
+  }
   if (after.length > backend.entryLimit || after.join(ENTRY_SEPARATOR).length > backend.charLimit) {
     // Unlike single edits, a batch must finish within both limits.
-    return fail(capacityError(backend, [], after)!);
+    return fail(capacityError(backend, [], after, meta)!);
   }
   let refusal = 'memory write cancelled';
   const guard = () => {
@@ -838,6 +856,6 @@ export function toolReadReceipt(userId: string, target: MemoryScope, id: string)
 }
 
 export function toolSearchReceipt(userId: string, target: MemoryScope, query: string): Record<string, unknown> & { ok: boolean } {
-  const result = searchMemoryEntries(userId, target, query);
-  return result.ok ? { ok: true, hits: result.hits, total: result.total } : { ok: false, error: result.error };
+  const { ok, hits, total, total_matched, error } = searchMemoryEntries(userId, target, query);
+  return ok ? { ok: true, hits, total, total_matched } : { ok: false, error };
 }

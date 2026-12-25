@@ -132,6 +132,11 @@ describe('PPTX deterministic contrast audit', () => {
     ['readable on the slide background', [{ ...layeredText, format: { ...layeredText.format, color: '#FFFFFF' } }, panel(10, { width: '3in' })]],
     ['a layer with unknown bounds', [layeredText, panel(10, { width: '3in' }), { type: 'group', path: '/slide[1]/group[1]', format: { zorder: 12 } }]],
     ['a lower panel covering the whole frame', [panel(5), layeredText, panel(10, { width: '3in' })]],
+    // Review 2026-12-11: two panels that cover the frame only together were read as
+    // leaving part of it on the slide background and reported a 1.00:1 ratio.
+    ['two panels that cover the frame together', [layeredText, panel(10, { width: '3in' }), panel(11, { x: '4in', width: '3in' })]],
+    ['three strips that cover the frame together', [layeredText, panel(10, { height: '1.1in' }), panel(11, { y: '2.1in', height: '1in' }),
+      panel(12, { y: '1.5in', height: '1in', x: '2in' })]],
   ])('keeps the general reminder without a ratio for %s', (_label, objects) => {
     const result = auditPptxContrast({ issues: [] }, layeredSlide(...objects as Array<Record<string, unknown>>));
     const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
@@ -175,6 +180,13 @@ describe('PPTX deterministic contrast audit', () => {
     }));
     expect(issues[2]).not.toHaveProperty('path');
     expect(result.findingCount).toBe(2);
+  });
+
+  it('still measures the strip of slide background two panels leave between them', () => {
+    const result = auditPptxContrast({ issues: [] }, layeredSlide(layeredText, panel(10, { width: '3in' }), panel(11, { x: '4.5in', width: '3in' })));
+    const issues = (result.issues as { issues: Array<Record<string, unknown>> }).issues;
+    expect(issues).toEqual([expect.objectContaining({ subtype: 'low_contrast', severity: 'warning', contrast_ratio: 1,
+      message: expect.stringContaining('Part of this text frame sits directly on the slide background') })]);
   });
 
   it('leaves the slide background authoritative when the nearby panel is outside the text bounds', () => {

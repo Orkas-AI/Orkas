@@ -75,6 +75,7 @@ describe.skipIf(!bins.ffmpeg || !bins.ffprobe)('picture timing and explicit phra
     expect(mixed.status, mixed.stderr).toBe(0);
     const result = JSON.parse(mixed.stdout);
     expect(result.text).toContain('Contains 2 burned captions');
+    expect(result.cover).toBe('0.7,1');
     expect(result.caption_cues).toEqual([
       { start_sec: 1, end_sec: 2.3, text: 'Second take' },
       { start_sec: 6, end_sec: 7.1, text: 'First take' },

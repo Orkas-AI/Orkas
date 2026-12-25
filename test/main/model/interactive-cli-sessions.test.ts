@@ -5,6 +5,14 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
+const diagnosticRows = vi.hoisted(() => [] as Array<Record<string, any>>);
+vi.mock('../../../src/main/logger', () => ({
+  createLogger: () => Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level =>
+    [level, (message: string, data: Record<string, unknown>) => {
+      if (message === 'interactive CLI diagnostic') diagnosticRows.push({ level, ...data });
+    }])),
+}));
+
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
@@ -26,12 +34,14 @@ import {
   startInteractiveCliSession,
   waitInteractiveCliSession,
 } from '../../../src/main/model/core-agent/interactive-cli-sessions';
+import * as interactiveSessions from '../../../src/main/model/core-agent/interactive-cli-sessions';
 
 const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 const tempRoots: string[] = [];
 
 afterEach(() => {
   _resetInteractiveCliSessionsForTest();
+  diagnosticRows.length = 0;
   for (const root of tempRoots.splice(0)) {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -60,6 +70,121 @@ async function eventually<T>(
 }
 
 describe('interactive CLI session privacy boundary', () => {
+  it('retains correlated lifecycle facts without private command, output, identifiers or input', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cli-diagnostics-'));
+    tempRoots.push(cwd);
+    _setInteractiveCliBroadcastForTest((_channel, event: any) => {
+      if (event.type === 'panel_state_request') reportInteractiveCliPanelState(
+        'private-account', 'private-task', event.session_id, event.request_id, 'available');
+    });
+    const session = startInteractiveCliSession({ uid: 'private-account', cid: 'private-task',
+      presentation: 'agent_terminal', cwd, command: TEST_NODE,
+      args: ['-e', "process.stdout.write('Enter password: private-output'); process.stdin.once('data', () => process.exit(7));"] });
+    await eventually(() => readInteractiveCliSession('private-account', session.session_id), v => !!v.prompt_kind);
+    await readInteractiveCliPanelState('private-account', 'private-task', session.session_id);
+    await readInteractiveCliPanelState('private-account', 'private-task', session.session_id);
+    sendInteractiveCliInput('private-account', session.session_id, 'private-input', { sensitive: true });
+    await waitInteractiveCliSession('private-account', session.session_id);
+    expect(diagnosticRows.map(r => r.phase)).toEqual(expect.arrayContaining([
+      'created', 'spawned', 'waiting_input', 'panel', 'input_queued', 'input_written', 'terminal',
+    ]));
+    expect(diagnosticRows.filter(r => r.phase === 'panel')).toHaveLength(1);
+    expect(new Set(diagnosticRows.map(r => r.diagnostic_ref)).size).toBe(1);
+    expect(diagnosticRows.at(-1)).toMatchObject({ session_created: true, process_started: true,
+      status: 'error', exit_code: 7, input_attempts: 1, input_failures: 0 });
+    const encoded = JSON.stringify(diagnosticRows);
+    for (const value of ['private-account', 'private-task', 'private-output', 'private-input', session.session_id, cwd, TEST_NODE]) {
+      expect(encoded).not.toContain(value);
+    }
+    expect(diagnosticRows.every(r => r.elapsed_ms >= 0 && r.elapsed_ms <= 7_200_000)).toBe(true);
+  });
+
+  it('distinguishes a created session from an executable that never started', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cli-spawn-diagnostic-'));
+    tempRoots.push(cwd);
+    _setInteractiveCliBroadcastForTest(() => {});
+    const session = startInteractiveCliSession({ uid: 'account-a', cwd,
+      command: path.join(cwd, 'missing-private-executable'), args: [] });
+    await waitInteractiveCliSession('account-a', session.session_id);
+    expect(diagnosticRows.at(-1)).toMatchObject({ phase: 'terminal', status: 'error',
+      session_created: true, process_started: false, error_code: 'ENOENT', exit_code: null });
+    expect(JSON.stringify(diagnosticRows)).not.toContain('missing-private-executable');
+  });
+
+  it('records asynchronous input failure and retains the terminal even after the diagnostic cap', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cli-input-diagnostic-'));
+    tempRoots.push(cwd);
+    _setInteractiveCliBroadcastForTest(() => {});
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill: vi.fn(),
+    });
+    const write = vi.spyOn(child.stdin, 'write').mockImplementation(((_data: unknown, _encoding: unknown, callback: any) => {
+      if (typeof callback === 'function') queueMicrotask(() => callback(Object.assign(new Error('private-input-failure'), { code: 'EPIPE' })));
+      return false; // Backpressure alone must not be interpreted as a failed write.
+    }) as any);
+    vi.mocked(spawn).mockReturnValueOnce(child as any);
+    const session = startInteractiveCliSession({ uid: 'account-a', cid: 'task-a',
+      presentation: 'agent_terminal', cwd, command: 'private-command' });
+    child.emit('spawn');
+    for (let i = 0; i < 40; i++) sendInteractiveCliInput('account-a', session.session_id, 'private-input');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(readInteractiveCliSession('account-a', session.session_id).status).toBe('running');
+    expect(write).toHaveBeenCalledTimes(40); // No automatic replay.
+    child.emit('close', 2, null);
+    expect(diagnosticRows.length).toBeLessThanOrEqual(33);
+    expect(diagnosticRows.at(-1)).toMatchObject({ phase: 'terminal', exit_code: 2,
+      input_attempts: 40, input_failures: 40, error_code: 'EPIPE', omitted_records: expect.any(Number) });
+    expect(diagnosticRows.at(-1)!.omitted_records).toBeGreaterThan(0);
+    expect(JSON.stringify(diagnosticRows)).not.toMatch(/private-input|private-command/);
+    write.mockRestore();
+  });
+
+  it('keeps an unknown synchronous input error private and does not retry it', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cli-unknown-diagnostic-'));
+    tempRoots.push(cwd);
+    _setInteractiveCliBroadcastForTest(() => {});
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill: vi.fn(),
+    });
+    vi.mocked(spawn).mockReturnValueOnce(child as any);
+    const session = startInteractiveCliSession({ uid: 'account-a', cwd, command: 'private-command' });
+    const write = vi.spyOn(child.stdin, 'write').mockImplementation(() => {
+      throw Object.assign(new Error('private-message'), { code: 'private-error-code' });
+    });
+    expect(() => sendInteractiveCliInput('account-a', session.session_id, 'private-input')).toThrow('failed to write stdin');
+    expect(write).toHaveBeenCalledOnce();
+    expect(diagnosticRows.at(-1)).toMatchObject({ phase: 'input_failed', error_code: 'unknown', input_failures: 1 });
+    expect(JSON.stringify(diagnosticRows)).not.toMatch(/private-/);
+    write.mockRestore();
+    child.emit('close', 0, null);
+  });
+
+  it('restores only live task-owned input panels without commands, foreign accounts or connector authorization', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-panel-restore-'));
+    tempRoots.push(cwd);
+    _setInteractiveCliBroadcastForTest(() => {});
+    const start = (uid: string, cid: string | undefined, presentation?: 'agent_terminal' | 'browser_auth') =>
+      startInteractiveCliSession({ uid, cid, presentation, cwd,
+        command: TEST_NODE, args: ['-e', "process.stdout.write('Enter password: '); process.stdin.resume();"] });
+    const own = start('account-a', 'task-a', 'agent_terminal');
+    start('account-b', 'task-b', 'agent_terminal');
+    start('account-a', undefined, 'agent_terminal');
+    start('account-a', 'task-a', 'browser_auth');
+    const closed = start('account-a', 'task-a', 'agent_terminal');
+    closeInteractiveCliSession('account-a', closed.session_id);
+    await eventually(() => readInteractiveCliSession('account-a', own.session_id), view => view.prompt_kind === 'secret');
+    const restore = (interactiveSessions as any).listInteractiveCliPanelSnapshots;
+    expect(restore).toEqual(expect.any(Function));
+    const snapshots = restore('account-a');
+    expect(snapshots).toEqual([expect.objectContaining({ session_id: own.session_id,
+      user_id: 'account-a', conversation_id: 'task-a', presentation: 'agent_terminal',
+      status: 'running', prompt_kind: 'secret', sensitive_hint: true })]);
+    expect(snapshots[0]).not.toHaveProperty('command');
+    expect(snapshots[0]).not.toHaveProperty('cwd');
+    expect(restore('account-c')).toEqual([]);
+    expect(listInteractiveCliSessions('account-a')).toHaveLength(4);
+  });
+
   it('requires a current renderer reply for the owning conversation to report panel availability', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-panel-state-'));
     tempRoots.push(cwd);

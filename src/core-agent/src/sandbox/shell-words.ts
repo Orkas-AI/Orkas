@@ -116,7 +116,16 @@ export function literalPosixTokens(input: string): Tok[] | null {
   return scanWords(input, true);
 }
 
-type WordToken = Tok & { quoted?: boolean };
+type WordToken = Tok & { quoted?: boolean; expandedFile?: true };
+
+/** Parse a separate admission view of fully quoted file operands. The caller
+ * still has to prove the role and authorization of every expanded word. */
+export function posixFileOperandTokens(input: string, variables: Readonly<Record<string, string>>): WordToken[] | null {
+  if (input.length > 65_536 || input.includes('\r')) return null;
+  return scanWords(input, true, false, false, variables);
+}
+
+const QUOTED_FILE_PATH = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(\/[^"$`{}\\\r\n]+)$/;
 
 /** Admit only a single cat-to-file receiver, with one quoted heredoc. A pipe,
  * interpreter, extra argument or redirection cannot establish literal data. */
@@ -144,7 +153,8 @@ function literalFileHeredoc(tokens: WordToken[]): { delimiter: string; stripTabs
   return file ? heredoc : null;
 }
 
-function scanWords(input: string, literal: boolean, powershellStructure = false, commandGroups = false): Tok[] | null {
+function scanWords(input: string, literal: boolean, powershellStructure = false, commandGroups = false,
+  fileVariables?: Readonly<Record<string, string>>): WordToken[] | null {
   const toks: WordToken[] = [];
   let cur = '';
   let hasCur = false;
@@ -193,6 +203,19 @@ function scanWords(input: string, literal: boolean, powershellStructure = false,
       cur += input.slice(i + 1, end); hasCur = true; i = end + 1; continue;
     }
     if (c === '"') {
+      if (fileVariables && !hasCur && input[i + 1] === '$') {
+        const end = input.indexOf('"', i + 1);
+        const match = end > i && QUOTED_FILE_PATH.exec(input.slice(i + 1, end));
+        if (!match || (end + 1 < n && !/[ \t\n;|&<>]/.test(input[end + 1]))) return null;
+        const key = match[1] || match[2];
+        const base = Object.hasOwn(fileVariables, key) ? fileVariables[key] : undefined;
+        const suffix = match[3];
+        if (typeof base !== 'string' || !base.startsWith('/')
+          || suffix.slice(1).split('/').some(part => !part || part === '.' || part === '..')) return null;
+        toks.push({ type: 'word', value: base + suffix, quoted: true, expandedFile: true });
+        i = end + 1;
+        continue;
+      }
       quoted = true;
       let j = i + 1; let buf = '';
       while (j < n && input[j] !== '"') {

@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from 'vitest';
 // to delete or edit entries to make room.
 const rendererRoot = path.join(__dirname, '../../src/renderer');
 const memorySource = fs.readFileSync(path.join(rendererRoot, 'modules/memory.js'), 'utf8');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const metaSource = String(require('../../src/renderer/modules/utils.js').memoryEntryMetaText);
 const projectSource = fs.readFileSync(path.join(rendererRoot, 'modules/project-detail.js'), 'utf8');
 const html = fs.readFileSync(path.join(rendererRoot, 'index.html'), 'utf8');
 const localeDir = path.join(rendererRoot, 'locales');
@@ -26,6 +28,7 @@ function memoryContext() {
     setTimeout, clearTimeout,
     t: (key: string) => key,
   });
+  vm.runInContext(metaSource, context, { filename: 'utils.js' });
   vm.runInContext(memorySource, context, { filename: 'memory.js' });
   return context;
 }
@@ -102,6 +105,42 @@ describe('project memory full notice', () => {
     expect(nodes['project-memory-full'].hidden).toBe(false);
     vm.runInContext('_projectMemoryFull = false; _renderProjectMemoryList()', context);
     expect(nodes['project-memory-full'].hidden).toBe(true);
+  });
+
+  it('shows who wrote each project entry and when, and nothing on a row the list no longer matches', () => {
+    const { context, nodes } = projectContext();
+    const element = () => {
+      const node: any = { children: [], className: '', dataset: {}, style: {}, textContent: '', innerHTML: '',
+        setAttribute() {}, addEventListener() {}, appendChild(child: any) { node.children.push(child); return child; } };
+      return node;
+    };
+    const rows: any[] = [];
+    context.document.createElement = element;
+    nodes['project-memory-list'].appendChild = (row: any) => { rows.push(row); return row; };
+    context.formatTime = (iso: string) => String(iso).slice(0, 10);
+    vm.runInContext(metaSource, context, { filename: 'utils.js' });
+    vm.runInContext(`_projectMemory = ['Commander fact', 'Typed fact', 'Reflection fact', 'Agent fact', 'Older fact', 'Edited elsewhere'];
+      _projectMemoryItems = [
+        { text: 'Commander fact', author: 'commander', updatedAt: Date.parse('2026-12-14T09:00:00Z') },
+        { text: 'Typed fact', author: 'user', updatedAt: Date.parse('2026-12-13T09:00:00Z') },
+        { text: 'Reflection fact', author: 'reflection', updatedAt: Date.parse('2026-12-13T10:00:00Z') },
+        { text: 'Agent fact', author: 'agent', updatedAt: Date.parse('2026-12-12T09:00:00Z') },
+        { text: 'Older fact', updatedAt: 0 },
+        { text: 'Edited before the list refreshed', author: 'user', updatedAt: Date.parse('2026-12-11T09:00:00Z') },
+      ];
+      _renderProjectMemoryList()`, context);
+    const nodesOf = (node: any): any[] => [node, ...(node.children || []).flatMap(nodesOf)];
+    const meta = rows.map(row => nodesOf(row).find(node => String(node.className).includes('project-memory-item-meta'))?.textContent ?? null);
+    expect(rows.map(row => nodesOf(row).find(node => node.className === 'project-memory-item-text')?.textContent))
+      .toEqual(['Commander fact', 'Typed fact', 'Reflection fact', 'Agent fact', 'Older fact', 'Edited elsewhere']);
+    expect(meta).toEqual([
+      'chat.recipient_commander · 2026-12-14',
+      'memory.author_user · 2026-12-13',
+      'memory.author_reflection · 2026-12-13',
+      'memory.author_agent · 2026-12-12',
+      null,
+      null,
+    ]);
   });
 
   it.each([

@@ -7,7 +7,7 @@ description_en: Visual direction for page-rendered video: design presets, type, 
 
 # frontend-design
 
-Choose a look before writing `index.html`, and put the decisions straight into its CSS. Do not write a design document.
+Choose a look before writing `index.html`. Use it in the video’s motion design where applicable, then implement it in CSS.
 
 - **A concrete reference exists** (the user's brand, a reference video, a product site you captured): take palette, type and layout from what you actually see. Use the real logo and real screens at hero size, never a redrawn placeholder.
 - **No reference:** read [references/design-presets.md](references/design-presets.md), pick the one preset that fits the product, read only that preset's file, and remap it onto the brand's colors.

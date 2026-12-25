@@ -179,6 +179,21 @@ describe("run_program", () => {
     expect(result.imageRetention).toBeUndefined();
   });
 
+  it("identifies the available output helpers before a sandbox call", async () => {
+    const program = tool();
+    const definition = toToolDefinition(program);
+    const code = (definition.inputSchema.properties as Record<string, { description: string }>).code.description;
+    for (const source of ["console.log(7)", "print(7)"]) {
+      const failed = await program.execute({ code: source }, ctx());
+      expect(failed.isError).toBe(true);
+      expect(incomplete(failed).message).toContain("is not defined");
+      expect(incomplete(failed).attempted_calls).toBe(0);
+    }
+    expect((await program.execute({ code: "text('ready')" }, ctx())).content).toContain("ready");
+    expect(code).toContain("text(value) or json(value)");
+    expect(definition.description).toContain("No console/print");
+  });
+
   it("advertises string child content and conditional JSON parsing at the code parameter", () => {
     const definition = toToolDefinition(tool());
     const code = (definition.inputSchema.properties as Record<string, { description: string }>).code.description;

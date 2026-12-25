@@ -55,6 +55,30 @@ export function videoProductionQuotePayloadSegments(intents: VideoProductionGene
     return { ...common, ...(segment.operation ? { operation: segment.operation } : {}), ...(segment.ratio ? { ratio: segment.ratio } : {}), ...(typeof segment.duration === 'number' ? { duration: segment.duration } : {}), ...(segment.resolution ? { resolution: segment.resolution } : {}), ...(typeof segment.generate_audio === 'boolean' ? { generate_audio: segment.generate_audio } : {}), ...((segment.reference_video_urls?.length || segment.reference_video_paths?.length) ? { reference_video_urls: ['reference-video-present'] } : {}) };
   });
 }
+/** The specific local provider profile and billable controls of a confirmed
+ * request. Keep credentials, prompts and media locations out of the offer. */
+export function configuredProductionRoute(
+  intent: VideoProductionGenerationIntent, route?: string,
+): { id: string; parameters: string } | undefined {
+  const imageCount = (intent.reference_images?.length ?? 0)
+    + (intent.reference_image_urls?.length ?? 0) + (intent.reference_image_paths?.length ?? 0);
+  const image = intent.kind === 'image' ? listOpenImageGenCandidates().find(candidate =>
+    (!route || candidate.entry.entryId === route) && (!imageCount || candidate.capability.supportsEdit)) : undefined;
+  const video = intent.kind === 'video' ? videoGenCandidatesForCall(route)[0] : undefined;
+  const id = image?.entry.entryId ?? video?.entry.id;
+  if (!id) return;
+  const planned = video
+    ? { ...intent, operation: intent.operation ?? 'generate' as const, generate_audio: intent.generate_audio !== false }
+    : intent;
+  const [settings] = videoProductionQuotePayloadSegments([planned], image ? [image] : [], video ? [video] : []);
+  if (settings?.billing_mode !== 'external') return;
+  const { segment_id, billing_mode, ...quoted } = settings;
+  return { id, parameters: JSON.stringify({
+    ...quoted, model: image?.capability.model ?? video?.entry.model,
+    ...(video && intent.quality ? { quality: intent.quality } : {}),
+  }) };
+}
+
 export async function checkVideoProductionServices(intents: VideoProductionGenerationIntent[], signal?: AbortSignal, videoProfileId?: string, imageProfileId?: string): Promise<VideoProductionServiceAvailability> {
   throwIfAborted(signal);
   const videos = videoProfileId ? videoGenCandidatesForCall(videoProfileId) : listVideoGenCandidates();

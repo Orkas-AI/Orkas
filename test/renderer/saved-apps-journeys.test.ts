@@ -19,6 +19,25 @@ async function openPanel(invoke: Invoke, lang: 'zh' | 'en' = 'zh') {
 }
 
 describe('My Apps list refresh', () => {
+  it('keeps readable apps and exact navigation when another app cannot be listed', async () => {
+    const other = { ...budget, id: 'other-app' };
+    let result = { apps: [budget], unavailableAppIds: [other.id] };
+    const h = await openPanel(() => result);
+    expect(h.cards()).toEqual([budget.id]);
+    expect(h.$('#apps-list-warning')?.textContent).toBe('部分应用暂时无法加载。');
+    expect(h.$('#apps-page-header-count')?.textContent).toBe('');
+    expect(await h.window.loadSavedAppNavTarget(budget.id)).toEqual({ name: 'Budget' });
+    expect(await h.window.loadSavedAppNavTarget('Budget')).toBeNull();
+    result = { apps: [], unavailableAppIds: [budget.id, other.id] };
+    await h.window.loadSavedApps(true);
+    expect(h.$('#apps-empty')?.style.display).toBe('none');
+    result = { apps: [budget, other], unavailableAppIds: [] };
+    await h.window.loadSavedApps(true);
+    expect(h.cards()).toEqual([budget.id, other.id]);
+    expect(h.$('#apps-list-warning')?.hidden).toBe(true);
+    expect(h.$('#apps-page-header-count')?.textContent).toBe('2');
+  });
+
   it('localizes cached built-in content metadata in the renderer without changing custom app names', async () => {
     const h = await openPanel(() => ({ apps: [budget], builtinApps: [{
       id: 'builtin-content-workbench', source: 'builtin', title: 'Content workspace',

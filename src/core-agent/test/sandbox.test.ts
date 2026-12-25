@@ -735,6 +735,29 @@ describe("augmentPath", () => {
   });
 });
 
+describe("Windows output with an explicit Cyrillic code page", () => {
+  it.each([
+    ["ru_RU.CP866", "8fe0aea2a5e0aaa0"],
+    ["Russian_Russia.1251", "cff0eee2e5f0eae0"],
+  ])("decodes %s consistently across pipe boundaries and still prefers UTF-8", (LANG, hex) => {
+    const env = { LANG, ORKAS_UI_LANG: "zh" };
+    const expected = "Проверка 2026.xlsx";
+    for (const bytes of [Buffer.from(hex + "20323032362e786c7378", "hex"), Buffer.from(expected)]) {
+      expect(decodeProcessOutput(bytes, "win32", env)).toBe(expected);
+      const pipe = createProcessOutputDecoder("win32", env);
+      expect([...bytes].map(byte => pipe.write(Buffer.from([byte]))).join("") + pipe.end()).toBe(expected);
+      for (let split = 1; split < bytes.length; split++) {
+        const stream = createProcessOutputDecoder("win32", env);
+        expect(stream.write(bytes.subarray(0, split)) + stream.write(bytes.subarray(split)) + stream.end()).toBe(expected);
+      }
+    }
+  });
+  it("does not reinterpret valid UTF-8 containing replacement or accented characters", () => {
+    const text = "äö �";
+    expect(decodeProcessOutput(Buffer.from(text), "win32", { LC_ALL: "ru_RU.CP1251" })).toBe(text);
+  });
+});
+
 describe("decodeProcessOutput", () => {
   it.each(["darwin", "win32"] as const)("preserves UTF-8 at every split boundary on %s", platform => {
     const text = "中文 café 😀\n";

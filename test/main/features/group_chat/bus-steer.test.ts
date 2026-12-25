@@ -518,6 +518,22 @@ describe('group_chat bus › drainSteerInto (interrupt-steer)', () => {
 });
 
 describe('group_chat bus › native CLI interrupt-steer', () => {
+  it('only submits a pending correction to the original CLI turn of the same Agent', async () => {
+    const note = item({ actor: agentX, fromActorId: 'user', llmPayload: 'Report correction',
+      sourceMessage: { send_now: { target_turn_id: 'report' } } });
+    const ingress = { submit: vi.fn(async () => ({ mode: 'steered' as const })) };
+    const w = fakeW([note]);
+    w.currentTurnIngress = ingress;
+    w.currentTurnId = 'invitation';
+    expect(await drainCliSteerInto(w, agentX as any, ingress)).toBe(0);
+    expect(ingress.submit).not.toHaveBeenCalled();
+    expect(w.queue).toEqual([note]);
+    w.currentTurnId = 'report';
+    expect(await drainCliSteerInto(w, agentX as any, ingress)).toBe(1);
+    expect(ingress.submit).toHaveBeenCalledTimes(1);
+    expect(w.queue).toHaveLength(0);
+  });
+
   it('leaves an ordinary user message in FIFO without calling native ingress', async () => {
     const queued = item({
       actor: agentX,

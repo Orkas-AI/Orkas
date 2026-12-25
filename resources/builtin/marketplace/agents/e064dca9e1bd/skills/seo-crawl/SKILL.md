@@ -105,11 +105,11 @@ JSON on stdout. Success:
     "title": "...", "title_length": 0, "meta_description": "...", "meta_robots": null, "canonical": "...",
     "og_title": "...", "og_description": "...", "og_image": "...", "twitter_card": "...", "viewport": "...",
     "h1s": ["..."], "h1_count": 1, "h2_count": 0, "heading_order": [1,2,2,3],
-    "word_count": 0, "images_total": 0, "images_missing_alt": 0, "images": [{"src":"...","alt":null}],
+    "word_count": 0, "images_total": 0, "images_missing_alt": 0, "images_empty_alt": 0, "images": [{"src":"...","alt":null}],
     "internal_link_count": 0, "external_link_count": 0, "internal_links": ["..."], "internal_link_labels": {"...": ["Anchor text"]}, "external_links": ["..."],
     "has_structured_data": true, "structured_data_types": ["Organization"], "structured_data": [ {} ],
     "hreflang_tags": [ {"hreflang":"zh","href":"..."} ],
-    "is_indexable": true, "noindex": false, "first_paragraph": "..."
+    "is_indexable": true, "noindex": false, "opening_found": true, "first_paragraph": "..."
   } ]
 } }
 ```

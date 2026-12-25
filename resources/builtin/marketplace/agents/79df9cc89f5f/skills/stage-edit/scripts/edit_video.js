@@ -3,8 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const OPS = new Set(['probe', 'trim', 'concat', 'burnsubs', 'captions', 'overlay', 'extract_frame', 'loudness', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
-const OUTPUT_OPS = new Set(['trim', 'concat', 'burnsubs', 'captions', 'overlay', 'extract_frame', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
+const OPS = new Set(['probe', 'trim', 'concat', 'burnsubs', 'cutaways', 'captions', 'overlay', 'extract_frame', 'loudness', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
+const OUTPUT_OPS = new Set(['trim', 'concat', 'burnsubs', 'cutaways', 'captions', 'overlay', 'extract_frame', 'normalize_loudness', 'mix', 'trim_silence', 'remove_fillers', 'reframe']);
 // The ops that read --start and --duration; every other op works on the whole input.
 const START_OPS = new Set(['trim', 'extract_frame', 'mix']);
 const DURATION_OPS = new Set(['trim']);
@@ -48,6 +48,14 @@ function parseList(raw, label) {
     }
   }
   return text.split(',').map((x) => x.trim()).filter(Boolean);
+}
+
+/** Highlight terms: like a list, but a comma between digits (1,000) stays
+ *  inside its term, and Chinese commas and 、 separate terms too. */
+function parseTerms(raw, label) {
+  const text = String(raw || '').trim();
+  if (text.startsWith('[')) return parseList(text, label);
+  return text.split(/(?<!\d),|,(?!\d)|[，、]/u).map((x) => x.trim()).filter(Boolean);
 }
 
 function parseJsonOrFile(raw, label) {
@@ -126,6 +134,8 @@ function parseArgs(args) {
     else if (a === '--audio' || a === '--audio-path') { out.audioPath = nextValue(args, i, a); i += 1; }
     else if (a.startsWith('--audio=')) out.audioPath = a.slice('--audio='.length);
     else if (a.startsWith('--audio-path=')) out.audioPath = a.slice('--audio-path='.length);
+    else if (a === '--inserts') { out.inserts = parseJsonOrFile(nextValue(args, i, a), a); i += 1; }
+    else if (a.startsWith('--inserts=')) out.inserts = parseJsonOrFile(a.slice('--inserts='.length), '--inserts');
     else if (a === '--audio-segments') { out.audioSegments = parseJsonOrFile(nextValue(args, i, a), a); i += 1; }
     else if (a.startsWith('--audio-segments=')) out.audioSegments = parseJsonOrFile(a.slice('--audio-segments='.length), '--audio-segments');
     else if (a === '--subtitles' || a === '--subtitles-path') { out.subtitlesPath = nextValue(args, i, a); i += 1; }
@@ -163,8 +173,8 @@ function parseArgs(args) {
     else if (a.startsWith('--fixes=')) out.fixes = parseJsonOrFile(a.slice('--fixes='.length), '--fixes');
     else if (a === '--headings') { out.headings = parseJsonOrFile(nextValue(args, i, a), a); i += 1; }
     else if (a.startsWith('--headings=')) out.headings = parseJsonOrFile(a.slice('--headings='.length), '--headings');
-    else if (a === '--emphasis') { out.emphasis = parseList(nextValue(args, i, a), a); i += 1; }
-    else if (a.startsWith('--emphasis=')) out.emphasis = parseList(a.slice('--emphasis='.length), '--emphasis');
+    else if (a === '--emphasis') { out.emphasis = parseTerms(nextValue(args, i, a), a); i += 1; }
+    else if (a.startsWith('--emphasis=')) out.emphasis = parseTerms(a.slice('--emphasis='.length), '--emphasis');
     else if (a === '--fillers') { out.fillers.push(...parseList(nextValue(args, i, a), a)); i += 1; }
     else if (a.startsWith('--fillers=')) out.fillers.push(...parseList(a.slice('--fillers='.length), '--fillers'));
     else if (a === '--aspect') { out.aspect = nextValue(args, i, a); i += 1; }
@@ -256,7 +266,7 @@ function normalizeAudioSegments(raw) {
 function normalizeEditFailure(opts, result) {
   const message = String(result && result.message || '');
   if (
-    (opts.op === 'burnsubs' || (opts.op === 'mix' && Array.isArray(opts.audioSegments) && opts.audioSegments.some(line => line?.caption !== undefined)))
+    (opts.op === 'burnsubs' || opts.op === 'cutaways' || (opts.op === 'mix' && Array.isArray(opts.audioSegments) && opts.audioSegments.some(line => line?.caption !== undefined)))
     && /No such filter:\s*'subtitles'|No such filter:\s*"subtitles"|not found.*subtitles|subtitles.*not found/i.test(message)
   ) {
     return {
@@ -304,6 +314,23 @@ module.exports = async function editVideoScript({ args }) {
     params.inputAbsPath = inputFile(opts.inputPath, 'input');
   }
 
+  if (opts.op === 'cutaways') {
+    if (opts.duck || opts.onExistingAudio !== undefined || opts.audioSegments !== undefined || opts.cover !== undefined || opts.overlayPath !== undefined) {
+      fail('E_ARGS', 'cutaways accepts --inserts, optional --subtitles and optional --audio for music under the recording');
+    }
+    if (!Array.isArray(opts.inserts) || !opts.inserts.length || opts.inserts.length > 12) {
+      fail('E_ARGS', 'cutaways needs --inserts as an array of 1 to 12 {path,start,end} pictures in timeline order');
+    }
+    params.inserts = opts.inserts.map((item, index) => {
+      if (typeof item?.path !== 'string' || !/\.(png|jpe?g|webp)$/i.test(item.path)
+          || Object.keys(item).some(key => !['path', 'start', 'end'].includes(key))) {
+        fail('E_ARGS', `inserts[${index}] needs a PNG, JPEG or WebP path and start and end in seconds`);
+      }
+      return { path: inputFile(item.path, `inserts[${index}].path`), start: item.start, end: item.end };
+    });
+    if (opts.subtitlesPath !== undefined) params.subtitlesAbsPath = inputFile(opts.subtitlesPath, 'subtitles');
+    if (opts.audioPath !== undefined) params.audioAbsPath = inputFile(opts.audioPath, 'audio');
+  } else if (opts.inserts !== undefined) fail('E_ARGS', '--inserts requires --op cutaways');
   if (opts.op === 'burnsubs') {
     if (!opts.subtitlesPath) fail('E_ARGS', 'burnsubs requires --subtitles');
     params.subtitlesAbsPath = inputFile(opts.subtitlesPath, 'subtitles');
@@ -323,14 +350,14 @@ module.exports = async function editVideoScript({ args }) {
     if (opts.fixes !== undefined) {
       const fixes = opts.fixes;
       if (!fixes || typeof fixes !== 'object' || Array.isArray(fixes) || Object.values(fixes).some((v) => typeof v !== 'string')) {
-        fail('E_ARGS', `--fixes takes a JSON object from what the transcript heard to what was said, for example '{"康":"坑"}'.`);
+        fail('E_ARGS', `--fixes takes a JSON object from what the transcript heard to what was said, for example '{"龟背住":"龟背竹"}'.`);
       }
       params.fixes = fixes;
     }
     if (opts.headings !== undefined) {
       const headings = opts.headings;
       if (!headings || typeof headings !== 'object' || Array.isArray(headings) || Object.values(headings).some((v) => typeof v !== 'string')) {
-        fail('E_ARGS', `--headings takes a JSON object from the words said to the heading shown from then on, for example '{"第一个坑":"坑一：规则太复杂"}'.`);
+        fail('E_ARGS', `--headings takes a JSON object from the words said to the heading shown from then on, for example '{"再说换盆":"换盆：只大一圈"}'.`);
       }
       params.headings = headings;
     }
@@ -403,6 +430,12 @@ module.exports = async function editVideoScript({ args }) {
   }
 
   const payload = { ok: true, op: opts.op, ...result };
+  if (result.changed === false) {
+    const match = opts.op === 'remove_fillers' ? 'matching filler words in the transcript' : 'silence eligible for trimming';
+    payload.text = `No ${match}. No output written. Continue with the current input and verify the cut.`;
+    return payload;
+  }
+  if (editParams.cover) payload.cover = [editParams.cover.top, editParams.cover.bottom].join(',');
   if (opts.op === 'probe') payload.text = 'probe metadata is available in probe.';
   else if (opts.op === 'loudness') payload.text = 'loudness measurement is available in loudness.';
   else if (opts.op === 'normalize_loudness') {
@@ -425,3 +458,6 @@ module.exports = async function editVideoScript({ args }) {
   }
   return payload;
 };
+
+// Argument parsing is pure; exposed for tests of the accepted forms.
+module.exports.parseArgs = parseArgs;

@@ -2,12 +2,15 @@ import { expect, it, vi } from 'vitest';
 import { zcodeBackend } from '../../../../src/main/features/local_agents/backends/zcode';
 import type { LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
+const startup = vi.hoisted(() => ({ timeoutMs: undefined as number | undefined }));
 vi.mock('../../../../src/main/features/local_agents/backends/base', async importOriginal => {
   const real = await importOriginal<typeof import('../../../../src/main/features/local_agents/backends/base')>();
   return {
     ...real,
     spawnCli: (script: string, args: string[], cwd: string) =>
       real.spawnCli(process.env.ORKAS_TEST_NODE || process.execPath, ['-e', script, '--', ...args], cwd),
+    armCliStartupTimeout: (opts: Parameters<typeof real.armCliStartupTimeout>[0], expire: () => void) =>
+      real.armCliStartupTimeout(opts, expire, startup.timeoutMs),
   };
 });
 
@@ -54,10 +57,14 @@ it.each(['fresh', 'resume', 'unsafe-mode', 'reject', 'failed', 'failed-without-d
         }});
       } else if (id === 'permission') {
         assert.deepEqual(result,{decision:mode === 'reject' ? 'deny' : 'allow'});
-        event(16,'model.streaming',{kind:'text_delta',delta:'Provisional result'});
-        if (mode === 'failed') event(17,'turn.failed',{error:{type:'execution',message:'Native turn error',stack:'Private stack'},turnPhase:'execution'});
-        else if (mode === 'failed-without-detail') event(17,'turn.failed',{});
-        else event(17,'turn.completed',{resultType:'success',response:'Current answer'});
+        if (mode === 'reject') {
+          event(16,'tool.updated',{kind:'started',toolCallId:'edit',toolName:'Write',input:{path:'old.txt'}});
+          event(17,'tool.updated',{kind:'error',toolCallId:'edit',error:{message:'Declined',stack:'Private stack'}});
+        }
+        event(18,'model.streaming',{kind:'text_delta',delta:'Provisional result'});
+        if (mode === 'failed') event(19,'turn.failed',{error:{type:'execution',message:'Native turn error',stack:'Private stack'},turnPhase:'execution'});
+        else if (mode === 'failed-without-detail') event(19,'turn.failed',{});
+        else event(19,'turn.completed',{resultType:'success',response:'Current answer'});
       }
     });
   `;
@@ -79,6 +86,11 @@ it.each(['fresh', 'resume', 'unsafe-mode', 'reject', 'failed', 'failed-without-d
     expect(events.at(-1)).toMatchObject({ status: 'failed', nativeError: 'Native ' + mode });
   } else {
     expect(requestPermission).toHaveBeenCalledWith(expect.objectContaining({ tool: 'Write' }));
+    if (mode === 'reject') {
+      expect(events.filter(e => e.type === 'tool-event' && e.phase === 'result')).toMatchObject([
+        { callId: 'read', output: 'Workspace read' }, { callId: 'edit', tool: 'Write', isError: true },
+      ]);
+    }
     expect(events.filter(event => event.type === 'text-delta')).toMatchObject([
       { text: 'Read the workspace', phase: 'pending' }, { text: 'Provisional result', phase: 'pending' },
     ]);
@@ -96,6 +108,45 @@ it.each(['fresh', 'resume', 'unsafe-mode', 'reject', 'failed', 'failed-without-d
   expect(events.some(event => event.type === 'stderr-line' || event.type === 'raw-line')).toBe(false);
   if (events.at(-1)?.status === 'failed') expect(events.at(-1)?.stderrTail).toContain('ZCode diagnostic only');
   else expect(events.at(-1)).not.toHaveProperty('stderrTail');
+});
+
+it.each(['session', 'ack', 'started'] as const)('settles the ZCode startup deadline according to the %s stage', async stage => {
+  const events: LocalEvent[] = [];
+  const program = String.raw`
+    const stage = ${JSON.stringify(stage)};
+    const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id, method, params} = JSON.parse(line);
+      if (method === 'session/create' && stage !== 'session') {
+        send({id,result:{protocol:{name:'ZCode Protocol',version:1},session:{sessionId:'fixture'},projection:{mode:'build'}}});
+      } else if (method === 'session/subscribe') {
+        send({id,result:{sessionId:'fixture',eventSeq:0}});
+      } else if (method === 'session/send' && stage === 'started') {
+        const event = (seq,type,payload) => send({method:'session/event',params:{seq,type,payload,sessionId:'fixture',turnId:'current'}});
+        event(1,'turn.started',{inputId:params.inputId});
+        setTimeout(() => event(2,'turn.completed',{resultType:'success',response:'Completed after startup deadline'}), 1300);
+      }
+    });
+  `;
+  startup.timeoutMs = 1000;
+  try {
+    await zcodeBackend.run({ binPath: program, cwd: process.cwd(), prompt: 'Run once',
+      signal: new AbortController().signal, timeoutMs: 3000, onEvent: event => events.push(event) });
+  } finally { startup.timeoutMs = undefined; }
+  const done = events.filter(event => event.type === 'done');
+  expect(done).toHaveLength(1);
+  if (stage === 'started') {
+    expect(done[0]).toMatchObject({ status: 'completed', output: 'Completed after startup deadline' });
+  } else if (stage === 'session') {
+    expect(done[0]).toMatchObject({ status: 'timeout', timeoutKind: 'session_start', executionNotStarted: true,
+      startupStage: 'session/create', startupElapsedMs: { 'session/create': expect.any(Number) } });
+  } else {
+    expect(done[0]).toMatchObject({ status: 'timeout', timeoutKind: 'request_ack',
+      startupStage: 'session/send', startupElapsedMs: { 'session/create': expect.any(Number),
+        'session/subscribe': expect.any(Number), 'session/send': expect.any(Number) } });
+    expect(done[0]).not.toHaveProperty('executionNotStarted');
+    expect(done[0]).not.toHaveProperty('retrySafe');
+  }
 });
 
 it('preserves the actual exit code and bounded diagnostic when ZCode crashes without a protocol result', async () => {

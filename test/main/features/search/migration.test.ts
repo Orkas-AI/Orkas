@@ -280,3 +280,76 @@ it('does not certify a source replaced after its read but before its final batch
   expect(store.postingsFor('u1', 'oldsourceword')).toHaveLength(0);
   expect(store.postingsFor('u1', 'replacementword')).toHaveLength(1);
 });
+
+it('defers cleanup while busy, preserves search trust and resumes after a clean restart', async () => {
+  const { default: Database } = await import('better-sqlite3');
+  const ix = await import('../../../../src/main/features/search/indexer');
+  const search = await import('../../../../src/main/features/search');
+  const store = await import('../../../../src/main/features/search/chat_store');
+  const boot = await import('../../../../src/main/util/boot_init');
+  let busy = true;
+  boot.configureBootAdmission({ isRuntimeBusy: () => busy });
+  write('keep', 'sharedmarker');
+  write('remove', 'sharedmarker orphanmarker');
+  await ix.reconcileChatsIndex('u1');
+  fs.unlinkSync(path.join(root, 'u1/cloud/chats/remove.jsonl'));
+  await ix.dropChatConversation('u1', 'remove');
+  const db = new Database(store.chatStorePath('u1'));
+  const terms = () => db.prepare('SELECT term FROM chat_terms ORDER BY term').pluck().all();
+  try {
+    expect(terms()).toEqual(['orphanmarker', 'sharedmarker']);
+    const before = await search.searchChatsWithStatus('u1', 'sharedmarker');
+    expect(before.indexComplete).toBe(true);
+    expect(before.results.map(row => row.cid)).toEqual(['keep']);
+    await search.flushAll();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await search.reconcileActive();
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(terms()).toEqual(['orphanmarker', 'sharedmarker']);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => expect(terms()).toEqual(['sharedmarker']), { timeout: 5000 });
+    expect(await search.searchChatsWithStatus('u1', 'sharedmarker')).toEqual(before);
+  } finally { db.close(); }
+});
+
+it('yields between cleanup batches to a live search and an append that reuses a retired term', async () => {
+  const { default: Database } = await import('better-sqlite3');
+  const ix = await import('../../../../src/main/features/search/indexer');
+  const store = await import('../../../../src/main/features/search/chat_store');
+  const { ChatRebuildWorker } = await import('../../../../src/main/features/search/chat-rebuild');
+  write('keep', 'liveword');
+  write('gone', Array.from({ length: 3000 }, (_, i) => 'word' + i).join(' '));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await ix.reconcileChatsIndex('u1');
+  fs.unlinkSync(path.join(root, 'u1/cloud/chats/gone.jsonl'));
+  await ix.dropChatConversation('u1', 'gone');
+  const db = new Database(store.chatStorePath('u1'));
+  const count = () => db.prepare('SELECT COUNT(*) FROM chat_terms').pluck().get() as number;
+  const real = ChatRebuildWorker.prototype.maintain;
+  let finish: () => void;
+  let ready: () => void;
+  const admitted = new Promise<void>(resolve => { ready = resolve; });
+  vi.spyOn(ChatRebuildWorker.prototype, 'maintain').mockImplementationOnce(async function() {
+    const more = await real.call(this);
+    finish = ix.beginChatSearch();
+    ready();
+    return more;
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(15_000);
+    await admitted;
+    const partial = count();
+    expect(partial).toBeGreaterThan(1);
+    expect(partial).toBeLessThan(3001);
+    write('new', 'word2999');
+    await ix.indexChatMessage('u1', 'new', 0, { role: 'user', content: 'word2999', time: 't' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(count()).toBe(partial);
+    finish();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => expect(count()).toBe(2), { timeout: 5000 });
+    expect(store.postingsFor('u1', 'word2999')).toHaveLength(1);
+    expect(ix.isChatsIndexTrusted('u1')).toBe(true);
+  } finally { db.close(); }
+});

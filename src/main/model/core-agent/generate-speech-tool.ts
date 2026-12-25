@@ -38,6 +38,7 @@ export interface GenerateSpeechToolOpts {
   conversationTitleUpdatedAt?: number;
   turnId?: string;
   agentId?: string;
+  requireCanvas?: boolean;
   agentName?: string;
   projectId?: string;
   onFileWritten?: (absPath: string, info?: ProducedFileWriteInfo) => void | Promise<void>;
@@ -149,7 +150,8 @@ async function ledgerVideoStudioVoice(
         },
       },
     });
-    return `asset_id: ${assetId}, already in assets.json with this voice.`;
+    return `asset_id: ${assetId}, already in assets.json with this voice.`
+      + '\nIn manifest.json, set narration.asset to this asset_id or use a narration track for a whole cut.';
   } catch (err) {
     log.warn('voice not added to the asset ledger', { error: logErrorSummary(err) });
     return 'asset_id: none. assets.json could not be read, so this file was not added to it. Add it yourself, with its voice in "request".';
@@ -279,6 +281,23 @@ export function createGenerateSpeechTool(opts: GenerateSpeechToolOpts): AgentToo
     },
     async execute(input, ctx) {
       const action = input.action ?? 'generate';
+      if (action === 'generate' && opts.requireCanvas) {
+        const output = typeof input.output_path === 'string' ? input.output_path : '';
+        const roots = allowedRoots(opts);
+        const outputAbs = output ? resolveOutputAbs(ctx, opts, output, roots) : '';
+        const workspace = ctx.workingDir || getWorkspacePath(opts.userId, opts.projectId, opts.cid);
+        const { productionHolding } = await import('../../features/video_timeline_ship');
+        const production = workspace && outputAbs && isPathAllowed(outputAbs, roots)
+          ? await productionHolding(outputAbs, workspace).catch(() => null) : null;
+        const { hasConfiguredNarration } = await import('../../features/video_production_budget');
+        const allowed = production && opts.cid && opts.turnId && await hasConfiguredNarration({
+          userId: opts.userId, scope: opts.cid, root: production, turnId: opts.turnId,
+        }).catch(() => false);
+        if (!allowed) return {
+          isError: true,
+          content: 'E_SHOT_PLAN: Check narration in video.request_budget for the current saved cut before using its configured voice. No request was sent.',
+        };
+      }
       if (action !== 'generate' && action !== 'capabilities' && action !== 'preflight') {
         return parameterError('action must be generate, capabilities or preflight', ['action'], 'invalid_value');
       }

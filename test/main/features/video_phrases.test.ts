@@ -24,7 +24,7 @@ describe('phrase view: host and skill bundle agree', () => {
   function cases(): Array<{ words: ReturnType<typeof w>[]; silences: Array<{ startSec: number; endSec: number }> }> {
     let seed = 7;
     const next = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
-    const tokens = ['我们', 'the', '店', 'price,', '。', 'went', '涨', 'up'];
+    const tokens = ['我们', 'the', '店', 'price,', '。', 'went', '涨', 'up', '회원', '카드', '$19', '(new)', '!'];
     return Array.from({ length: 40 }, () => {
       let t = 0;
       const words = Array.from({ length: 12 }, () => {
@@ -51,6 +51,15 @@ describe('phrase view: host and skill bundle agree', () => {
     }
     expect(host.PHRASE_BREAK_SEC).toBe(skill.PHRASE_BREAK_SEC);
     expect(host.PHRASE_MIN_PAUSE_SEC).toBe(skill.PHRASE_MIN_PAUSE_SEC);
+  });
+
+  it('spaces Korean words and keeps an opening sign with the word after it, in both copies', () => {
+    const line = (texts: string[]) => texts.map((text, i) => w(text, i * 0.3, i * 0.3 + 0.25));
+    for (const impl of [host, skill]) {
+      expect(impl.packTranscriptPhrases(line(['회원', '카드', '이야기를', '할게요.']), []).map((l) => l.text).join(' ')).toBe('회원 카드 이야기를 할게요.');
+      expect(impl.packTranscriptPhrases(line(['only', '$19', '(new)', 'today', '!']), []).map((l) => l.text).join(' ')).toBe('only $19 (new) today!');
+      expect(impl.packTranscriptPhrases(line(['今天', '给', '大家', '。']), []).map((l) => l.text).join(' ')).toBe('今天给大家。');
+    }
   });
 
   it('puts the restart on its own line from the measured pauses', () => {
@@ -262,19 +271,23 @@ describe('placing recognized words in the speech they were spoken in', () => {
 describe('phraseFrameSamples', () => {
   const line = (startSec: number, endSec: number, text = 'x') => ({ startSec, endSec, text, pauseAfterSec: null });
 
-  it('takes each phrase in its middle and labels it with the start the phrase view shows', () => {
+  it('pairs each midpoint frame with the full range shown in the transcript', () => {
     expect(host.phraseFrameSamples([line(3, 4.52, '小周，合同呢？'), line(22.36, 24, '录音被删了。')], 26.16)).toEqual([
-      { atSec: 3.76, label: '[3.00]', startSec: 3 },
-      { atSec: 23.18, label: '[22.36]', startSec: 22.36 },
+      { atSec: 3.76, label: '[3.00–4.52]', startSec: 3 },
+      { atSec: 23.18, label: '[22.36–24.00]', startSec: 22.36 },
     ]);
   });
 
   it('keeps the first and last of many phrases and spreads the rest evenly', () => {
-    const many = Array.from({ length: 40 }, (_item, index) => line(index, index + 0.5));
+    const many = Array.from({ length: 40 }, (_item, index) => line(index, index + 0.5, `phrase ${index}`));
     const samples = host.phraseFrameSamples(many, 41);
     expect(samples).toHaveLength(host.PHRASE_FRAMES_MAX);
     expect(samples[0].startSec).toBe(0);
     expect(samples.at(-1)!.startSec).toBe(39);
+    const transcript = host.formatPhraseLines(many);
+    for (const { label, startSec } of samples) {
+      expect(transcript).toContain(`${label} ${many[startSec].text}`);
+    }
     const gaps = samples.slice(1).map((sample, index) => sample.startSec - samples[index].startSec);
     expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThanOrEqual(1);
   });

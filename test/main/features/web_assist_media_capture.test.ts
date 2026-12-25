@@ -14,7 +14,7 @@ function fakeSession() {
       },
     },
   };
-  const respond = (details: Partial<{ url: string; webContentsId: number; statusCode: number; responseHeaders: Record<string, string[]> }>) =>
+  const respond = (details: Partial<{ url: string; webContentsId: number; statusCode: number; resourceType: string; responseHeaders: Record<string, string[]> }>) =>
     slot.listener?.({ url: 'https://cdn.test/a', webContentsId: 7, statusCode: 206, responseHeaders: {}, ...details });
   return { ses: ses as any, slot, respond };
 }
@@ -52,6 +52,20 @@ describe('task browser media capture', () => {
     const again = armWebAssistMediaCapture(ses);
     expect(slot.registrations).toBe(2);
     expect(again.media(7)).toEqual([]);
+    again.release();
+  });
+
+  it('remembers the status of a page\'s own document, not of what it loads, until the last save ends', () => {
+    const { ses, respond } = fakeSession();
+    const capture = armWebAssistMediaCapture(ses);
+    expect(capture.documentStatus(7)).toBeNull();
+    respond({ resourceType: 'mainFrame', statusCode: 404 });
+    respond({ resourceType: 'subFrame', statusCode: 200 });
+    respond({ resourceType: 'mainFrame', statusCode: 200, webContentsId: 8 });
+    expect([capture.documentStatus(7), capture.documentStatus(8)]).toEqual([404, 200]);
+    capture.release();
+    const again = armWebAssistMediaCapture(ses);
+    expect(again.documentStatus(7)).toBeNull();
     again.release();
   });
 

@@ -163,7 +163,7 @@ async function _refreshCommanderAgentState() {
     ]);
     if (memoryRes.status === 'fulfilled') {
       _commanderAgentMemoryEntries = Array.isArray(memoryRes.value?.entries)
-        ? memoryRes.value.entries.map(normalizeDisplayText).filter(Boolean)
+        ? memoryRes.value.entries.map(value => String(value ?? '').trim()).filter(Boolean)
         : [];
     }
     if (avatarRes.status === 'fulfilled' && avatarRes.value?.avatar) {
@@ -265,7 +265,17 @@ function _agentWorkflowSteps(agent) {
 
 function _agentMemoryEntries(agent) {
   if (!_agentSupportsMemory(agent)) return [];
-  return _agentProfileEntries(_agentProfile(agent).memory);
+  const memory = _agentProfile(agent).memory;
+  if (!Array.isArray(memory)) return [];
+  return memory.flatMap(item => {
+    const entry = _agentProfileEntries([item])[0];
+    if (!entry) return [];
+    // Display formatting must never become the identity of a stored entry.
+    const raw = typeof item === 'object'
+      ? (entry.title ? item.title || item.name || item.t : item.description || item.d)
+      : item;
+    return [{ ...entry, selector: String(raw ?? '').trim() }];
+  });
 }
 
 function _agentKnownSkillRows() {
@@ -548,6 +558,7 @@ async function loadAgents(forceRefresh, opts = {}) {
           return ka < kb ? -1 : ka > kb ? 1 : 0;
         });
         _agentsCache = sortedAgents;
+        window.refreshAutoRecipientNames?.(sortedAgents);
         if (typeof refreshAllChatComposers === 'function') refreshAllChatComposers();
         _agentsCacheIsSummary = summary;
         if (typeof _renderRecipientChip === 'function') {
@@ -1403,14 +1414,14 @@ function _agentDetailListIconHtml(kind) {
 
 // The per-Agent memory is read-only to the model since the 2026-11-26 memory
 // redesign; the user may still remove an entry, but no longer adds or edits.
-function _agentMemoryListItemHtml(text, removable) {
+function _agentMemoryListItemHtml(text, removable, selector = text) {
   if (!text) return '';
   const removeTitle = _agentLabel('agents.memory_remove', '删除记忆', 'Remove memory', 'メモリを削除');
   return `
     <div class="agents-detail-list-item">
       <span class="agents-detail-list-icon is-memory" aria-hidden="true">${_agentDetailListIconHtml('memory')}</span>
       <span class="agents-detail-list-text">${escapeHtml(text)}</span>
-      ${removable ? `<button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(text)}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
+      ${removable ? `<button data-action-tooltip type="button" class="agents-memory-chip-remove" data-agent-memory-remove="${escapeHtml(JSON.stringify(selector))}" aria-label="${escapeHtml(removeTitle)}">×</button>` : ''}
     </div>
   `;
 }
@@ -1648,13 +1659,11 @@ function _renderAgentDetailMemory(agent, editing = false) {
   const section = document.getElementById('agents-detail-memory-section');
   const host = document.getElementById('agents-detail-memory');
   if (!section || !host) return;
-  const memoryTags = _agentMemoryEntries(agent)
-    .map((entry) => entry.title || entry.description)
-    .filter(Boolean)
-    .slice(0, 20);
+  const memoryEntries = _agentMemoryEntries(agent).slice(0, 20);
   const canEditMemory = !!editing && _canEditAgentMemory(agent);
-  section.style.display = memoryTags.length ? '' : 'none';
-  host.innerHTML = memoryTags.map((tag) => _agentMemoryListItemHtml(tag, canEditMemory)).join('');
+  section.style.display = memoryEntries.length ? '' : 'none';
+  host.innerHTML = memoryEntries.map(entry => _agentMemoryListItemHtml(
+    entry.title || entry.description, canEditMemory, entry.selector)).join('');
   if (canEditMemory) _wireAgentMemoryControls(section, agent);
 }
 
@@ -1698,7 +1707,7 @@ function _wireAgentMemoryControls(host, agent) {
   host.querySelectorAll('[data-agent-memory-remove]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.preventDefault();
-      const text = btn.getAttribute('data-agent-memory-remove') || '';
+      const text = JSON.parse(btn.getAttribute('data-agent-memory-remove') || '""');
       if (!text) return;
       const confirmText = _agentLabel('agents.memory_remove_confirm', '确认删除这条记忆？', 'Remove this memory?', 'このメモリを削除しますか？');
       const ok = typeof uiConfirm === 'function'
@@ -1756,6 +1765,12 @@ function _renderAgentDetail(agent, editing, { refreshCliOptions = false } = {}) 
   // an always-editable dropdown so the user can flip Orkas ↔ local CLI
   // without entering edit mode. The header chip was removed because
   // it duplicated information the dropdown already exposes.
+  const modelSection = document.getElementById('agents-detail-model-section');
+  if (modelSection) {
+    const id = isCommander ? _COMMANDER_AGENT_ID : agent.agent_id;
+    modelSection.hidden = !id || agent.runtime?.kind === 'cli' || _isAgentProfileMock(id);
+    _mountAgentModelChip(document.getElementById('agents-detail-model'), modelSection.hidden ? null : id);
+  }
   _renderAgentDetailRuntime(agent);
   _renderAgentDetailCliSettings(agent, { refresh: refreshCliOptions });
   void renderCliAccountUsage(agent);
@@ -2396,6 +2411,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         <div class="ai-select agents-detail-cli-select" data-role="permission"></div>
       </div>`}
     </div>
+    <div class="agents-detail-cli-note" id="agents-detail-cli-model-update-hint">${escapeHtml(t('agents.cli_model_update_hint', { action: t('cli_upgrade.action') }))}</div>
     ${profileMissing || profileUnavailable ? `<div class="agents-detail-cli-note is-warning" role="status">
       ${escapeHtml(t(profileMissing ? 'agents.cli_profile_missing' : 'agents.cli_profile_unavailable', { profile }))}
       ${canEdit && !showProfileSelector ? `<button type="button" class="btn btn-sm" data-role="profile-reset">${escapeHtml(t('agents.cli_profile_reset'))}</button>` : ''}
@@ -2415,13 +2431,9 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
   };
   const saveRuntime = async (patch, options = {}) => {
     try {
-      const nextRuntime = { ...runtime, ...patch };
-      if (!nextRuntime.model_override) delete nextRuntime.model_override;
-      if (!nextRuntime.thinking_level) delete nextRuntime.thinking_level;
-      if (!nextRuntime.permission_policy) delete nextRuntime.permission_policy;
       const saved = await window.orkas.invoke('agents.update', {
         agent_id: agent.agent_id,
-        updates: { runtime: nextRuntime },
+        updates: { cli_runtime_patch: { ...patch, cli: runtime.cli } },
       });
       if (!saved?.agent) throw new Error(saved?.code || t('agents.update_failed'));
       if (!_mergeAgentIntoCache(saved.agent)) {
@@ -2435,7 +2447,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         await _renderAgentDetailCliSettings({ ...agent, runtime: saved.agent.runtime }, options);
       }
     } catch (error) {
-      throw error;
+      throw new Error(t('agents.update_failed'));
     }
   };
 
@@ -2494,15 +2506,14 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         }
       }
       try {
-        // Thinking levels are often model-specific; reset to that model's CLI
-        // default rather than carrying an incompatible value across models.
-        await saveRuntime({ model_override: next, thinking_level: undefined });
+        await saveRuntime({ model_override: next });
       } catch (err) {
         modelApi.setValue(selectedModelValue);
         await uiAlert((err && err.message) || t('agents.update_failed'));
       }
     },
   });
+  modelMount.querySelector('.ai-select-trigger')?.setAttribute('aria-describedby', 'agents-detail-cli-model-update-hint');
   // A persisted override must remain clearable after a CLI downgrade or
   // temporary discovery failure, even when new selections are unavailable.
   disableSelect(modelMount, !canEdit || (!info.can_select_model && !currentModel));
@@ -2527,7 +2538,7 @@ async function _renderAgentDetailCliSettings(agent, { refresh = false, cacheOnly
         }
       }
       try {
-        await saveRuntime({ thinking_level: next });
+        await saveRuntime({ thinking_level: next, expected_model: currentModel });
       } catch (err) {
         thinkingApi.setValue(selectedThinkingValue);
         await uiAlert((err && err.message) || t('agents.update_failed'));
@@ -3684,6 +3695,7 @@ if (typeof window !== 'undefined') {
 // Set on every `_openAgentPicker`; consumed by `_renderAgentPickerList` and
 // the search-input change handler so live filtering stays scoped.
 let _pickerBoundAgentIds = null;
+let _pickerProjectAccount = '';
 let _pickerProjectId = '';
 let _pickerLibraryRows = null;
 let _pickerLibraryLoading = null;
@@ -3863,15 +3875,13 @@ function _resolveActiveProjectId(anchorId) {
     return '';
   }
   if (anchorId === 'project-chat-recipient-chip') {
-    return _agentPickerValidProjectId(
-      (typeof _projectDetailPid !== 'undefined') ? (_projectDetailPid || '') : '',
-    );
+    return typeof _projectDetailPid !== 'undefined' ? _projectDetailPid || '' : '';
   }
   if (anchorId === 'chat-recipient-chip') {
     if (typeof currentCid !== 'undefined' && currentCid
         && typeof conversations !== 'undefined' && Array.isArray(conversations)) {
       const conv = conversations.find((c) => c && c.conversation_id === currentCid);
-      return _agentPickerValidProjectId((conv && conv.project_id) || '');
+      return conv?.project_id || '';
     }
   }
   if (anchorId === 'auto-recipient-chip') {
@@ -3887,27 +3897,33 @@ function _resolveActiveProjectId(anchorId) {
 
 async function _refreshAgentPickerProjectContext(anchorId) {
   const refreshSeq = ++_pickerProjectContextSeq;
-  _pickerBoundAgentIds = null;
-  _pickerProjectId = _resolveActiveProjectId(anchorId) || '';
-  _pickerProjectContextLoading = !!_pickerProjectId;
+  const pid = _resolveActiveProjectId(anchorId);
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
+  _pickerProjectId = pid;
+  _pickerProjectAccount = account;
+  _pickerBoundAgentIds = pid ? new Set() : null;
+  _pickerProjectContextLoading = !!pid;
   _pickerLibraryRows = null;
   _pickerLibraryLoading = null;
   _pickerLibraryRenderSeq += 1;
-  if (_pickerProjectId) {
-    try {
-      const res = await window.orkas.invoke('projects.bindings.list', { projectId: _pickerProjectId });
-      if (refreshSeq === _pickerProjectContextSeq && res?.ok) {
-        // Added Agents plus every built-in: built-ins work in every project.
-        _pickerBoundAgentIds = new Set(projectAvailableAgentIds(res));
-        const target = _targetFromPickerAnchor(anchorId);
-        if (target !== 'auto' && typeof validateRecipientAgainstProject === 'function') {
-          await validateRecipientAgainstProject(target, _pickerProjectId, [..._pickerBoundAgentIds]);
-        }
-      }
-    } catch (_) { /* keep Library project scope; backend/file-tree handles stale ids */ }
-    finally {
-      if (refreshSeq === _pickerProjectContextSeq) _pickerProjectContextLoading = false;
+  if (!pid) return;
+  const target = _targetFromPickerAnchor(anchorId);
+  const cid = target === 'conversation' ? currentCid : '';
+  const isCurrent = () => refreshSeq === _pickerProjectContextSeq
+    && pid === _resolveActiveProjectId(anchorId)
+    && account === (typeof currentUserId === 'string' ? currentUserId : '')
+    && (target !== 'conversation' || currentCid === cid);
+  try {
+    const res = await window.orkas.invoke('projects.bindings.list', { projectId: pid });
+    if (!isCurrent() || !res?.ok) return;
+    const ids = projectAvailableAgentIds(res);
+    if (target !== 'auto' && typeof validateRecipientAgainstProject === 'function') {
+      await validateRecipientAgainstProject(target, pid, ids);
     }
+    if (isCurrent()) _pickerBoundAgentIds = new Set(ids);
+  } catch (_) { /* A failed project load leaves the picker scoped and empty. */ }
+  finally {
+    if (refreshSeq === _pickerProjectContextSeq) _pickerProjectContextLoading = false;
   }
 }
 
@@ -4031,10 +4047,10 @@ function _renderAgentPickerListRows(filterText) {
     return;
   }
   let agents = (_agentsCache || []).filter((a) => a.enabled !== false);
-  // Project scope: only show agents bound to the active context's project.
-  // Applied AFTER the enabled filter (per CLAUDE.md §6 outer-intersection
-  // rule). `null` = no project scope, full listing.
-  if (_pickerBoundAgentIds) {
+  if (_pickerProjectId !== _resolveActiveProjectId(anchorId)
+      || _pickerProjectAccount !== (typeof currentUserId === 'string' ? currentUserId : '')) {
+    agents = [];
+  } else if (_pickerBoundAgentIds) {
     agents = agents.filter((a) => _pickerBoundAgentIds.has(a.agent_id));
   }
   const q = (filterText || '').toLowerCase();
@@ -4671,7 +4687,8 @@ async function _triggerLibraryFile(dataset, anchorId) {
   if (target === 'auto') {
     try {
       if (typeof window._autoAttachLibraryFile !== 'function') throw new Error('auto_attach_unavailable');
-      await window._autoAttachLibraryFile({ scope, rel, projectId });
+      const attached = await window._autoAttachLibraryFile({ scope, rel, projectId });
+      if (attached === false) return; // The original automation dialog was closed.
       _consumeAtKeyChar();
       _focusInput(document.getElementById('auto-task-input'));
     } catch (err) {
@@ -4808,14 +4825,12 @@ function _focusInput(input) {
   }, 0);
 }
 
-// Recipient chip + composer textarea anchor pairs. Three sticky composers
-// (commander conversation, new-chat landing, project detail) get bound at
-// boot from this table; the auto modal calls `bindRecipientAnchor`
-// directly when it mounts so its DOM ID joins the wiring on the fly.
+// The sticky composers bind at boot; the automation dialog also binds when it mounts.
 const _RECIPIENT_ANCHOR_PAIRS = [
   { chip: 'chat-recipient-chip',         input: 'chat-input' },
   { chip: 'new-chat-recipient-chip',     input: 'new-chat-input' },
   { chip: 'project-chat-recipient-chip', input: 'project-chat-input' },
+  { chip: 'auto-recipient-chip',         input: 'auto-task-input' },
 ];
 
 function _recipientTextareaFromEventTarget(target) {
@@ -4944,7 +4959,14 @@ function bindAgentPickers() {
     // composed; without this early-return, pressing Enter to commit an
     // English candidate would also fire our select-active-item handler.
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') { _atKeyMark = null; _closeAgentPicker(); e.preventDefault(); return; }
+    if (e.key === 'Escape') {
+      const anchorId = document.getElementById('agent-picker')?.dataset.anchorId;
+      const anchor = _RECIPIENT_ANCHOR_PAIRS.find(({ chip }) => chip === anchorId);
+      _closeAgentPicker();
+      if (anchor) _focusInput(document.getElementById(anchor.input));
+      e.preventDefault();
+      return;
+    }
     if ((e.key === 'Backspace' || e.key === 'Delete') && !searchInput.value && _atKeyMark) {
       const input = _consumeAtKeyChar();
       _closeAgentPicker();
@@ -5012,7 +5034,10 @@ window.addEventListener('local-cli-upgraded', async (event) => {
     const response = await window.orkas.invoke('agents.get', { agent_id: id });
     const agent = response?.agent;
     if (_selectedAgent?.id !== id || agent?.runtime?.cli !== event.detail?.type) return;
-    await loadLocalCliEntries({ force: true });
+    const verified = event.detail?.entry;
+    if (verified?.available !== true || verified.type !== agent.runtime.cli) {
+      await loadLocalCliEntries({ force: true });
+    }
     if (_selectedAgent?.id !== id) return;
     void _renderAgentDetailRuntime(agent);
     void _renderAgentDetailCliSettings(agent, { refresh: true });

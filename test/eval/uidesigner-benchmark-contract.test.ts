@@ -185,6 +185,31 @@ it('keeps only UIDesigner routing boundaries resident and delegates source mecha
     expect(skillBody('ui-design-source')).toMatch(/A requested layout redesign puts widths, grouping, density/i);
   });
 
+  it('keeps options structural, sees named references, covers stages, and repairs only on a finding', () => {
+    const ordinary = skillBody('ui-design-executor');
+    const section = ordinary.split('## Redesigns And Options')[1].split('## Existing-Product Extension Gate')[0];
+    expect(ordinary).toMatch(/several options, or a redesign that spans several screens, is not fast-path work/i);
+    expect(ordinary).toMatch(/or asks to redesign or improve one, a diagnosis: at most three concrete causes/i);
+    expect(section).toMatch(/differ only in color, type, or proportions are a single option with palette variants/i);
+    expect(section).toMatch(/Asking for options puts the layout layer in scope/i);
+    expect(section).toMatch(/fetched page text is not the interface/i);
+    expect(section).toMatch(/`open` the product in `inner_browser`, and `screenshot` the screens/i);
+    expect(section).toMatch(/When the browser cannot open it, read its public pages as text instead and say the interface itself was not seen/i);
+    expect(section).toMatch(/One stage alone does not show a redesigned workflow screen/i);
+    expect(section).toMatch(/primary path as numbered steps from entry to result/i);
+    expect(section).toMatch(/An interaction the source does not have[^.]*needs the cause it answers/i);
+
+    expect(ordinary).toMatch(/A design prototype is plain local HTML, not an app/i);
+    expect(ordinary).toMatch(/`html_preview` cannot run `steps` against one/i);
+    expect(ordinary).toMatch(/Body and control text is 13px or larger/i);
+    expect(ordinary).toMatch(/never shrink text to clear it/i);
+    // Rework follows a finding. A clean review must not trigger a repair pass.
+    expect(ordinary).toMatch(/repair only an option whose review found a problem; a clean review means no rework/i);
+    expect(ordinary).not.toMatch(/at least one (?:repair|rework) round/i);
+    expect(ordinary).toMatch(/the current problems, each option and which problems it answers, how the options differ, then the recommendation/i);
+    expect(ordinary).toMatch(/viewing a reference product the user named in `inner_browser` is not covered by this limit/i);
+  });
+
   it('retains shipped conditional completion, recovery and format contracts through actual runtime guidance', async () => {
     const agents = await import('../../src/main/features/agents');
     const bus = await import('../../src/main/features/group_chat/bus');

@@ -23,6 +23,22 @@ describe('preview source opt-in and revision isolation', () => {
       manifest(text); await expect(previewBundle(entry)).rejects.toThrow('E_MANIFEST');
     }
   });
+  it('explains invalid declarations without echoing their values or private keys', async () => {
+    const privateText = '/private/rejected-manifest-content';
+    manifest(JSON.stringify({ name: privateText, version: '1.0', entrypoint: 'index.html', [privateText]: true }));
+    const error = await previewBundle(entry).catch(value => value);
+    expect(error).toMatchObject({ code: 'E_MANIFEST' });
+    expect(error.message).toContain('orkas-app.json');
+    expect(error.message).toMatch(/sdkVersion.*capabilities.*required/);
+    expect(error.message).toMatch(/unsupported field.*name, version, entrypoint/);
+    expect(error.message).not.toContain(privateText);
+    expect(error.message.length).toBeLessThanOrEqual(640);
+
+    manifest('{"sdkVersion":1,"capabilities":["data"]}');
+    await expect(previewBundle(entry)).rejects.toThrow(/data definition is required/);
+    manifest();
+    await expect(previewBundle(entry)).resolves.toMatchObject({ manifest: { sdkVersion: 1, capabilities: ['storage'] } });
+  });
   it('rejects entry replacement while collecting the launch inventory', async () => {
     manifest();
     const opening = previewBundle(entry);

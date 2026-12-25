@@ -98,12 +98,12 @@ for a pure capability handoff or a no-source abstention that invokes no operatio
 
 ### Durable resume, scope revision, or post-compaction recovery
 
-When durable research files already exist, pending sources are fixed, the user
-changes scope, or actual context compaction occurred, read
+When durable research files already exist, the user changes scope, or actual
+context compaction occurred, read
 [resume-and-ledgers.md](references/resume-and-ledgers.md) before any new network
-call. That reference owns pending-source ceilings, stale-append recovery,
-cumulative accounting, deduplication, and ledger schemas. Do not also follow the
-fresh-task setup branch.
+call. That reference owns stale-append recovery, cumulative accounting,
+deduplication, and ledger schemas. Do not also follow the fresh-task setup
+branch.
 
 ### Compact low-risk product landscape
 
@@ -142,8 +142,7 @@ question; never reuse a report filename that already exists in the workspace,
 because a later research run is a new report, not a revision of an earlier one.
 The script assembles your analysis and citation tables from that compact state;
 do not transform ledgers, read its full audit, or assemble the report with shell
-code. Then
-emit the final plan update and publication together; add final caps
+code. Then publish the report; add final caps
 accounting only when a user, cost, resume, or task budget applies.
 On other paths, keep the equivalent known writes and deterministic command
 batched.

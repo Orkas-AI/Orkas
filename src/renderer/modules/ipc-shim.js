@@ -382,6 +382,9 @@ function apiFetch(url, options) {
   // invoke; path params (e.g. `cid`) are merged into the payload.
   if (channel && typeof channel === 'object' && channel.upload) {
     const uploadChannel = typeof channel.upload === 'string' ? channel.upload : 'contexts.upload';
+    if (uploadChannel === 'conversations.attachments.upload' && options.displacedNames) {
+      params.displacedNames = options.displacedNames;
+    }
     return _uploadBinary(uploadChannel, options, params).catch(() => _mockErrorResponse('ipc upload failed', 500));
   }
 

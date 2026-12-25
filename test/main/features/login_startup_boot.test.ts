@@ -42,6 +42,7 @@ function boot(options: { platform?: string; packaged?: boolean; smoke?: boolean;
     IS_PACKAGED_LAUNCH_SMOKE: options.smoke ?? false, E2E_HIDE_WINDOW: options.e2e ?? false,
     createLoginStartup, shouldHideStartupWindow, setLoginStartup: install,
     users: { getActiveUserId: () => 'actual-account' }, autoTasks: { listTasks: tasks },
+    installCaptureWindows: vi.fn(), mainWindows: new Set(), registerImmediate: vi.fn(),
     readDesktopPreferences: background, createWindow, createAppTray: vi.fn(), appTray: options.tray ?? true,
     showMainWindow, log: { warn } };
   vm.runInNewContext(ts.transpileModule(block, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, sandbox);

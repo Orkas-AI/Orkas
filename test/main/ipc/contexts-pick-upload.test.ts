@@ -184,6 +184,26 @@ describe('projects.files.pickAndUpload', () => {
 });
 
 describe('autoTasks.attachments.pickAndUpload', () => {
+  it('preserves both selected files without overwriting a numbered attachment', async () => {
+    const taskId = 'at_12345678';
+    const { autoTaskAttachmentsDir } = await import('../../../src/main/paths');
+    const dir = autoTaskAttachmentsDir(TEST_UID, taskId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'report (2).txt'), 'previous');
+    const filePaths = ['first', 'second'].map(body => {
+      const file = path.join(tmpDir, body, 'report.txt');
+      fs.mkdirSync(path.dirname(file));
+      fs.writeFileSync(file, body);
+      return file;
+    });
+    const { dialog } = await import('electron');
+    vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths });
+    const res = await invoke('autoTasks.attachments.pickAndUpload', { taskId, reservedNames: ['report (2).txt'] });
+    expect(res).toMatchObject({ ok: true, failed: [], items: ['report.txt', 'report (3).txt'] });
+    expect(res.items.map((name: string) => fs.readFileSync(path.join(dir, name), 'utf8'))).toEqual(['first', 'second']);
+    expect(fs.readFileSync(path.join(dir, 'report (2).txt'), 'utf8')).toBe('previous');
+  });
+
   it('returns an explicit cancelled outcome when the native picker closes', async () => {
     const res = await invoke('autoTasks.attachments.pickAndUpload', {
       taskId: 'at_picker_cancel',

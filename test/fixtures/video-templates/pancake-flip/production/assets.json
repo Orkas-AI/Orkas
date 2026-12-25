@@ -1,0 +1,123 @@
+{
+  "assets": [
+    {
+      "id": "teaser",
+      "label": "The flip in two seconds",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/teaser.mp4"
+    },
+    {
+      "id": "pour",
+      "label": "Batter meets the pan",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/pour.mp4"
+    },
+    {
+      "id": "slide",
+      "label": "A flat turner under the pancake",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/slide.mp4"
+    },
+    {
+      "id": "turn",
+      "label": "The turn at natural speed",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/turn.mp4"
+    },
+    {
+      "id": "replay",
+      "label": "Two seconds played back at half speed",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/replay.mp4"
+    },
+    {
+      "id": "stack",
+      "label": "The stack on the plate",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/stack.mp4"
+    },
+    {
+      "id": "sound",
+      "kind": "audio",
+      "label": "Pour, slide and griddle tap",
+      "path": "sound/room.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Swinging Sweet · hernandack · CC0 1.0",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "voice-s02",
+      "kind": "audio",
+      "label": "Pour the batter into the center. · English",
+      "origin": "generated",
+      "path": "sound/voice-s02.flac"
+    },
+    {
+      "id": "voice-s03",
+      "kind": "audio",
+      "label": "Slide the spatula under the middle. · English",
+      "origin": "generated",
+      "path": "sound/voice-s03.flac"
+    },
+    {
+      "id": "voice-s05",
+      "kind": "audio",
+      "label": "Lift, turn, and let it land. · English",
+      "origin": "generated",
+      "path": "sound/voice-s05.flac"
+    },
+    {
+      "id": "frame-01",
+      "label": "The flip",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    },
+    {
+      "id": "frame-02",
+      "label": "Pour the batter",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/02.jpg"
+    },
+    {
+      "id": "frame-03",
+      "label": "Slide the spatula",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/03.jpg"
+    },
+    {
+      "id": "frame-04",
+      "label": "Real time",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/04.jpg"
+    },
+    {
+      "id": "frame-05",
+      "label": "Half-speed replay",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/05.jpg"
+    },
+    {
+      "id": "frame-06",
+      "label": "Stack and serve",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/06.jpg"
+    }
+  ]
+}

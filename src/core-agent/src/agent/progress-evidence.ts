@@ -7,6 +7,15 @@ const MAX_SOURCES = 512;
 const MAX_RANGES = 128;
 const MAX_ID_LENGTH = 8192;
 
+function readRange(read: FileReadObservation): Range | undefined {
+  const bounds = read.charRange ?? read.lineRange;
+  const chars = Boolean(read.charRange);
+  if (!bounds || bounds.length !== 2 || !bounds.every(Number.isSafeInteger)
+      || bounds[0] < (chars ? 0 : 1) || bounds[1] < bounds[0]) return;
+  const end = bounds[1] + (chars ? 0 : 1);
+  if (Number.isSafeInteger(end) && bounds[0] < end) return [bounds[0], end];
+}
+
 /** Committed effects, not the success flag or an interpretation of output prose. */
 function changeProgress(change: FileChangeObservation): ToolRoundProgress {
   if (change.beforeExists !== change.afterExists) return "productive";
@@ -30,6 +39,10 @@ function changeProgress(change: FileChangeObservation): ToolRoundProgress {
  */
 export class ProgressEvidence {
   private reads = new Map<string, Range[]>();
+  // Exact requests stay separate from merged coverage: a narrower inspection
+  // is legitimate. Neither previews nor a reminder can authorize a loop stop.
+  private exactReads = new Map<string, { version: string; parts: Set<string>; advised: boolean }>();
+  private rereadPending = false;
   private continuations = new Set<string>();
   private browser?: { target: string; fingerprint: string; repeats: number };
   private browserObservedThisRound = false;
@@ -37,12 +50,36 @@ export class ProgressEvidence {
 
   reset(): void {
     this.reads.clear();
+    this.exactReads.clear();
+    this.rereadPending = false;
     this.continuations.clear();
     this.browser = undefined;
     this.browserObservedThisRound = false;
   }
 
   get browserAdvisorySent(): boolean { return this.browserAdvised; }
+
+  takeRereadAdvisory(): boolean {
+    const pending = this.rereadPending;
+    this.rereadPending = false;
+    return pending;
+  }
+
+  private rememberPart(path: string, version: string, part: string): void {
+    if (!path || !version || path.length + version.length + part.length > MAX_ID_LENGTH) return;
+    let file = this.exactReads.get(path);
+    if (!file && this.exactReads.size >= MAX_SOURCES) return;
+    if (file?.version !== version) {
+      file = { version, parts: new Set(), advised: false };
+      this.exactReads.set(path, file);
+    }
+    if (file.advised) return;
+    if (file.parts.has(part)) {
+      this.rereadPending = true;
+      file.advised = true;
+      file.parts.clear();
+    } else if (file.parts.size < MAX_RANGES) file.parts.add(part);
+  }
 
   takeBrowserAdvisory(otherProgress: ToolRoundProgress, endingTools: boolean): number | undefined {
     if (otherProgress === "productive" || otherProgress === "discovery" || endingTools) {
@@ -65,6 +102,18 @@ export class ProgressEvidence {
     if (!failed && (name === "manage_execution_plan" || name === "tool_load")) return "neutral";
     let progress: ToolRoundProgress = "neutral";
     const observations = result.observations;
+    if (name === "read_files" && !failed && !result.persistedOutput && !observations?.programExecution) {
+      for (const read of observations?.fileReads ?? []) {
+        const range = readRange(read);
+        const version = read.hash || read.pagination?.sourceVersion;
+        if (version && range) this.rememberPart(read.path, version,
+          JSON.stringify([read.charRange ? "chars" : "lines", ...range, read.pagination?.encoding]));
+      }
+      // A deferred preview has a receipt but no inline pixels.
+      if (result.images?.length) {
+        for (const image of observations?.imageReads ?? []) this.rememberPart(image.path, image.hash, "image");
+      }
+    }
     if (name === "inner_browser") {
       const snapshot = observations?.browserObservation;
       if (failed || result.persistedOutput || snapshot === "reset") {
@@ -132,14 +181,10 @@ export class ProgressEvidence {
   }
 
   private observeRead(read: FileReadObservation): ToolRoundProgress {
-    const bounds = read.charRange ?? read.lineRange;
+    const range = readRange(read);
     const chars = Boolean(read.charRange);
-    if (!read.path || !read.hash || !bounds || bounds.length !== 2
-        || !bounds.every(Number.isSafeInteger)
-        || bounds[0] < (chars ? 0 : 1) || bounds[1] < bounds[0]) return "unknown";
-    const start = bounds[0];
-    const end = bounds[1] + (chars ? 0 : 1);
-    if (!Number.isSafeInteger(end) || start === end) return "unknown";
+    if (!read.path || !read.hash || !range) return "unknown";
+    const [start, end] = range;
     const key = JSON.stringify([read.path, read.hash, chars ? "chars" : "lines"]);
     if (key.length > MAX_ID_LENGTH) return "unknown";
     const previous = this.reads.get(key);

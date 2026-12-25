@@ -4,7 +4,7 @@ Run this checklist when the Office agent, Office skills, built-in Office tools, 
 
 ## Dependency Contract
 
-- `OfficeWorker` and its five shared knowledge skills are platform-builtin resources compatible with Orkas 1.6.1 or later. They are not Resource marketplace overlays.
+- `OfficeWorker`, its five shared Skills and `PptMaker` require Orkas 1.6.6. Check that 1.6.5 skips these updates and 1.6.6 accepts them. The 1.6.6 builds introduced the combined `office_review`, batch `office_read.targets`, artifact receipts and `create_pdf` used by these routes. These packages are platform built-ins.
 - The shared skills cover Word, Excel, PowerPoint, WPS compatibility, and PDF editing. They contain preservation/QA guidance, not duplicate runtimes.
 - Resource-to-builtin takeover removes files tracked by the old Resource manifest that are absent from the packaged builtin, while preserving unmanaged local runtime files.
 - Office file execution uses bundled tools backed by the checksum-pinned OfficeCLI binary. Users and agents do not install or invoke the binary directly.
@@ -20,7 +20,7 @@ Run this checklist when the Office agent, Office skills, built-in Office tools, 
 - File-bearing edit properties are sandboxed before OfficeCLI runs. Local paths
   outside the workspace/attachment roots and URI-based media sources are
   rejected.
-- PDF inputs are limited to 128 MiB and 2,000 pages; PDF rendering is capped at
+- PDF inputs are limited to 200 MiB (combined for merges) and 2,000 pages. PDF rendering is capped at
   4,096 pixels per dimension and roughly 8 million pixels total.
 
 ### Initial creation recovery
@@ -139,7 +139,10 @@ blank sheets, identical contents at different positions, out-of-range rejection
 and a subsequent valid render. The pinned XLSX HTML defaults to its first
 worksheet despite `--page`; the embedded renderer must select the requested
 zero-based `data-sheet` before capture. Duplicate image hashes alone are not
-an error. Word pagination and PowerPoint rendering retain their existing checks.
+an error. The Word scenario covers genuine overflow across two rendered pages
+and `office_review count_pages` on both that document and a 53-page fixture.
+The long fixture verifies that an open resident holding older bytes cannot
+affect the count and that the reviewed file is preserved.
 
 
 `office_read` default DOCX text returns scoped JSON sections for `/body`,
@@ -239,7 +242,7 @@ The focused Office tool suite must prove all of the following independently:
 4. Fill text and checkbox form fields.
 5. Render every changed page through `pdf_render` and inspect for missing CJK glyphs, clipping, wrong rotation, and misplaced overlays.
 6. Confirm source-overwrite and delete-all-pages requests fail without changing the input.
-7. Confirm a sparse file over 128 MiB and a PDF over 2,000 pages fail without an
+7. Confirm a single PDF or merge over 200 MiB and a PDF over 2,000 pages fail without an
    output, and a pathological square page is reduced below both render budgets.
 
 ### Ambiguous resident delivery during creation

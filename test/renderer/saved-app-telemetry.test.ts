@@ -230,8 +230,10 @@ describe('saved app recovery and privacy', () => {
     expect(canceled.loadSavedApps).not.toHaveBeenCalled(); expect(canceled._notifyFail).not.toHaveBeenCalled();
     const rejected = await run(async () => ({ ok: false, code: 'app_type_mismatch', error: 'Private message' }));
     expect(rejected.loadSavedApps).not.toHaveBeenCalled(); expect(rejected._notifyFail).toHaveBeenCalledOnce();
-    const invalidManifest = await run(async () => ({ ok: false, code: 'app_invalid_manifest' }));
-    expect(invalidManifest._notifyFail).toHaveBeenCalledOnce();
+    const invalidManifest = await run(async () => ({ ok: false, code: 'app_invalid_manifest', manifestField: 'data' }));
+    expect(invalidManifest._notifyFail).not.toHaveBeenCalled();
+    expect(invalidManifest.uiToast).toHaveBeenCalledExactlyOnceWith(
+      'App not saved. Check data in orkas-app.json and try again.', { variant: 'error' });
     expect(invalidManifest.loadSavedApps).not.toHaveBeenCalled();
   });
 
@@ -275,6 +277,7 @@ describe('saved app recovery and privacy', () => {
       _viewerCurrentCid: 'private-cid',
       _viewerCurrentProjectId: null,
       _viewerSaveAppBtn: { disabled: false, innerHTML: '' },
+      _viewerSaveNewAppBtn: { disabled: false },
       _viewerDirty: false,
       _kindOf: () => 'html',
       _viewerLogFailure: (name: string, payload: any) => warnings.push({ name, payload }),
@@ -294,6 +297,7 @@ describe('saved app recovery and privacy', () => {
     vm.runInContext([
       extractFunction(fileViewerSource, '_viewerStableFailure'),
       extractFunction(fileViewerSource, '_viewerDurationSince'),
+      extractFunction(fileViewerSource, '_viewerLabelVars'),
       extractFunction(fileViewerSource, '_onSaveAppClick'),
     ].join('\n'), context);
 
@@ -405,6 +409,7 @@ describe('Save-as-App failure alerts', () => {
       _viewerRenderSeq: 1,
       _viewerCurrentPath: '/Users/test/private/project/app.html',
       _viewerSaveAppBtn: { disabled: false, innerHTML: '' },
+      _viewerSaveNewAppBtn: { disabled: false },
       _viewerDirty: false,
       _kindOf: () => 'html',
       _viewerLogFailure: (name: string, payload: any) => warnings.push({ name, payload }),
@@ -421,6 +426,7 @@ describe('Save-as-App failure alerts', () => {
       extractFunction(fileViewerSource, '_viewerLabel'),
       extractFunction(fileViewerSource, '_viewerStableFailure'),
       extractFunction(fileViewerSource, '_viewerDurationSince'),
+      extractFunction(fileViewerSource, '_viewerLabelVars'),
       extractFunction(fileViewerSource, '_onSaveAppClick'),
     ].join('\n'), context);
 

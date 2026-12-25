@@ -236,15 +236,9 @@ function _memRenderInto(host) {
   _memBindPage(host);
 }
 
-function _memAuthorLabel(author) {
-  if (author === 'commander') return t('chat.recipient_commander');
-  return t(`memory.author_${author}`);
-}
-
 function _memMetaLine(item) {
-  const when = item.updatedAt ? formatTime(new Date(item.updatedAt).toISOString()) : '';
-  const parts = [item.author ? _memAuthorLabel(item.author) : '', when].filter(Boolean);
-  return parts.length ? `<span class="memory-entry-meta muted">${escapeHtml(parts.join(' · '))}</span>` : '';
+  const meta = memoryEntryMetaText(item);
+  return meta ? `<span class="memory-entry-meta muted">${escapeHtml(meta)}</span>` : '';
 }
 
 // Keep the reading area above a single row of actions in both states.

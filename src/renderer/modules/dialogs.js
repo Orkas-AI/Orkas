@@ -131,7 +131,7 @@ function _uiKeepDialogFocus(overlay, preferredFocus) {
   return () => document.removeEventListener('focusin', onFocusIn, true);
 }
 
-function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, cancelLabel, signal, onConfirm }) {
+function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, cancelLabel, secondaryLabel, signal, onConfirm, onSecondary }) {
   return new Promise((resolve) => {
     if (signal && signal.aborted) {
       resolve(false);
@@ -161,6 +161,7 @@ function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, can
         <div class="modal-body ui-dialog-message" id="${messageId}">${msgHtml}</div>
         <div class="modal-actions">
           ${showCancel && !header ? `<button class="btn" data-act="cancel">${cancelText}</button>` : ''}
+          ${header && secondaryLabel ? `<button class="btn" data-act="secondary">${escapeHtml(secondaryLabel)}</button>` : ''}
           <button class="btn btn-primary" data-act="ok">${okText}</button>
         </div>
       </div>
@@ -170,6 +171,8 @@ function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, can
 
     const okBtn = overlay.querySelector('[data-act="ok"]');
     const cancelBtn = overlay.querySelector('[data-act="cancel"]');
+    const secondaryBtn = overlay.querySelector('[data-act="secondary"]');
+    const controls = [okBtn, cancelBtn, secondaryBtn].filter(Boolean);
     const initialFocus = header ? cancelBtn : okBtn;
     const releaseFocusGuard = _uiKeepDialogFocus(overlay, initialFocus);
     let finished = false;
@@ -208,29 +211,29 @@ function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, can
       resolve(val);
     };
     const onAbort = () => finish(false);
-    const confirm = async () => {
+    const run = async (button, action, value) => {
       if (finished || busy) return;
-      if (typeof onConfirm !== 'function') { finish(true); return; }
+      if (typeof action !== 'function') { finish(value); return; }
       busy = true;
-      okBtn.disabled = true;
-      okBtn.classList.add('is-loading');
-      okBtn.setAttribute('aria-busy', 'true');
-      if (cancelBtn) cancelBtn.disabled = true;
+      for (const control of controls) control.disabled = true;
+      button.classList.add('is-loading');
+      button.setAttribute('aria-busy', 'true');
       try {
         // The action owns failure feedback; false keeps the dialog retryable.
-        if (await onConfirm() !== false) finish(true);
+        if (await action() !== false) finish(value);
       } catch (_) { /* Restore the action after an unexpected rejection. */ }
       finally {
         busy = false;
-        okBtn.disabled = false;
-        okBtn.classList.remove('is-loading');
-        okBtn.removeAttribute('aria-busy');
-        if (cancelBtn) cancelBtn.disabled = false;
-        if (!finished) okBtn.focus();
+        for (const control of controls) control.disabled = false;
+        button.classList.remove('is-loading');
+        button.removeAttribute('aria-busy');
+        if (!finished) button.focus();
       }
     };
+    const confirm = () => run(okBtn, onConfirm, true);
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     okBtn.addEventListener('click', confirm);
+    if (secondaryBtn) secondaryBtn.addEventListener('click', () => run(secondaryBtn, onSecondary, 'secondary'));
     if (cancelBtn) cancelBtn.addEventListener('click', () => { if (!busy) finish(false); });
     document.addEventListener('keydown', onKey, true);
     setTimeout(() => {
@@ -244,9 +247,10 @@ function _uiShowDialog({ message, context, headerTitle, showCancel, okLabel, can
 // the action wants a more specific verb (e.g. "Open Folder" for the
 // preview-fallback dialog) — avoids forking a near-duplicate confirm
 // helper per CLAUDE.md §"Reuse UI components".
-// A headerTitle is for information dialogs with a header Close action.
-// Optional onConfirm keeps the action loading until it resolves; return false
-// after showing failure feedback to leave the dialog available for retry.
+// A headerTitle is for information dialogs with a header Close action; such a
+// dialog may add a secondaryLabel action before OK, which resolves 'secondary'.
+// Optional onConfirm / onSecondary keep their action loading until it resolves;
+// return false after showing failure feedback to leave the dialog for retry.
 function uiConfirm(arg) {
   if (arg && typeof arg === 'object') {
     return _uiShowDialog({
@@ -256,8 +260,10 @@ function uiConfirm(arg) {
       showCancel: true,
       okLabel: arg.okLabel,
       cancelLabel: arg.cancelLabel,
+      secondaryLabel: arg.secondaryLabel,
       signal: arg.signal,
       onConfirm: arg.onConfirm,
+      onSecondary: arg.onSecondary,
     });
   }
   return _uiShowDialog({ message: arg, showCancel: true });

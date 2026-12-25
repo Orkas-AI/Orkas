@@ -180,14 +180,14 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'html_preview', loadGroups: ['workspace.artifact'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Preview local HTML or a current-conversation app and report browser observations.' },
 
   { name: 'create_pdf', loadGroups: ['office.pdf'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Create a PDF from Markdown or HTML.' },
-  { name: 'edit_pdf', loadGroups: ['office.pdf'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Edit PDF pages, overlays, watermarks, and forms.' },
+  { name: 'edit_pdf', loadGroups: ['office.pdf'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Reorder or impose original PDF pages, add overlays or watermarks, and fill forms.' },
   { name: 'pdf_render', loadGroups: ['office.pdf'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Render a PDF page for visual review.' },
   { name: 'create_docx', loadGroups: ['office.word'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Create a Word document.' },
   { name: 'create_xlsx', loadGroups: ['office.spreadsheet'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Create an Excel workbook.' },
   { name: 'create_pptx', loadGroups: ['office.presentation'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Create a PowerPoint deck.' },
   { name: 'office_read', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Inspect an Office document with editable paths.' },
   { name: 'edit_office', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'allow' }, summary: 'Edit an existing Word, Excel, or PowerPoint file; optionally returns a first-page PNG with preview:true.' },
-  { name: 'office_review', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Validate or render an Office file, or verify Excel append recalculation.' },
+  { name: 'office_review', loadGroups: ['office.word', 'office.spreadsheet', 'office.presentation'], permission: 'localExec', programmatic: { mode: 'conditional', policy: 'workspace-read' }, summary: 'Validate or render Office files, count Word pages, or verify Excel append recalculation.' },
 
   { name: 'library', loadGroups: ['library'], programmatic: { mode: 'allow' }, summary: 'List, search, or read the user Library.' },
   { name: 'research_verify_citations', loadGroups: ['web'], ownerAgent: [...DEEP_RESEARCH_AGENT_IDS], programmatic: { mode: 'conditional', policy: 'network-read' }, summary: 'Verify research claims against fetched source text.' },
@@ -198,6 +198,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'generate_image', loadGroups: ['media.image'], permission: 'localExec', summary: 'Generate an image into the workspace.' },
   { name: 'image_studio', loadGroups: ['media.image'], permission: 'localExec', ownerAgent: IMAGE_STUDIO_AGENT_ID, summary: 'ImageStudio-owned QA and export runtime.' },
   { name: 'generate_video', loadGroups: ['media.video'], permission: 'localExec', summary: 'Generate or edit a video into the workspace.' },
+  { name: 'screen_capture', loadGroups: ['media.video'], permission: 'localExec', ownerAgent: VIDEO_STUDIO_AGENT_ID, summary: 'Screenshot or record one user-selected window on the desktop.' },
   { name: 'video_studio', loadGroups: ['media.video'], permission: 'localExec', ownerAgent: VIDEO_STUDIO_AGENT_ID, summary: 'VideoStudio-owned production runtime.' },
   { name: 'generate_speech', loadGroups: ['media.speech'], permission: 'localExec', summary: 'Generate speech audio.' },
 
@@ -219,6 +220,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 
   { name: 'dispatch_to', loadGroups: ['orchestration'], summary: 'Delegate visible work and continue the commander turn.' },
   { name: 'hand_off_to', loadGroups: ['orchestration'], summary: 'Transfer terminal ownership to another Agent.' },
+  { name: 'submit_handoff', loadGroups: ['orchestration'], summary: 'Submit an assigned result to planned successors.' },
   { name: 'manage_dispatched_task', loadGroups: ['orchestration'], summary: 'Change or cancel a task the commander dispatched.' },
   { name: 'run_worker', loadGroups: ['orchestration'], summary: 'Run an anonymous private worker.' },
 
@@ -231,7 +233,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
   { name: 'open_app_view', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Stage a click-to-open navigation card to an app surface.' },
   { name: 'list_apps', loadGroups: ['apps'], agentAssignable: false, summary: 'Discover built-in and saved applications with exact per-app navigation targets.' },
   { name: 'save_app', loadGroups: ['apps'], agentAssignable: false, summary: 'Inspect a task application destination; save, update, or copy it without publishing.' },
-  { name: 'app_health', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Read-only Orkas diagnosis: saved model configs, connectors, knowledge base, running conversation status, and external Agent status.' },
+  { name: 'app_health', loadGroups: ['management.app'], programmatic: { mode: 'allow' }, summary: 'Read-only Orkas diagnosis: permission mode, saved model configs, connectors, knowledge base, running conversation status, and external Agent status.' },
 
   { name: 'tool_load', loadGroups: ['runtime'], summary: 'Activate one or more loadable tool groups.' },
   { name: 'tool_result', loadGroups: ['runtime'], programmatic: { mode: 'allow' }, summary: 'Search, aggregate, page, or materialize a persisted oversized tool result.' },
@@ -268,6 +270,8 @@ export function toolExecutionFactKind(name: string): ToolExecutionFactKind | und
 }
 
 export function isToolVisibleToAgent(name: string, agentId: string): boolean {
+  // The desktop runner also verifies the session kind and executor identity.
+  if (name === 'screen_capture' && agentId === '') return true;
   const entry = CATALOG_BY_NAME.get(name);
   if (agentId && entry?.agentAssignable === false) return false;
   const owner = entry?.ownerAgent;
@@ -424,7 +428,11 @@ export function getLoadableToolGroupsSystemPromptBlock(input: {
   const toolAllowedForPurpose = (entry: ToolCatalogEntry): boolean => purpose === 'runtime'
     || entry.agentAssignable !== false;
   const groupHasAvailableTool = (id: ToolGroupId): boolean => TOOL_CATALOG.some(
-    (entry) => toolAllowedForPurpose(entry) && available.has(entry.name) && entry.loadGroups?.includes(id),
+    (entry) => toolAllowedForPurpose(entry) && available.has(entry.name)
+      // Explicit Agent groups come from the controller and may supply context alone.
+      && (purpose === 'agent-authoring' || !initiallyActive.has(entry.name)
+        || (purpose === 'agent-runtime' && input.allowedGroupIds?.includes(id)))
+      && entry.loadGroups?.includes(id),
   );
   const groupAllowedForPurpose = (group: ToolGroupEntry): boolean => (
     purpose === 'runtime' ? group.activation === 'loadable' : group.agentDependency
@@ -460,12 +468,14 @@ export function getLoadableToolGroupsSystemPromptBlock(input: {
         .filter((entry) => (
           entry.agentAssignable !== false
           && available.has(entry.name)
+          && (purpose === 'agent-authoring' || !initiallyActive.has(entry.name))
           && entry.loadGroups?.includes(group.id)
         ))
         .map((entry) => `\`${entry.name}\``)
       : [];
     if (purpose === 'agent-runtime') {
-      lines.push(`- \`${group.id}\` — ${group.title}. Tools: ${directTools.join(', ')}.`);
+      const detail = directTools.length ? 'Tools: ' + directTools.join(', ') : 'Additional context';
+      lines.push(`- \`${group.id}\` — ${group.title}. ${detail}.`);
       continue;
     }
     let depth = 0;
@@ -476,7 +486,8 @@ export function getLoadableToolGroupsSystemPromptBlock(input: {
     }
     const indent = '  '.repeat(depth);
     if (purpose === 'runtime') {
-      lines.push(`${indent}- \`${group.id}\` — ${group.title}.`);
+      const title = group.id.replaceAll('.', ' ') === group.title.toLowerCase() ? '' : ` — ${group.title}.`;
+      lines.push(`${indent}- \`${group.id}\`${title}`);
       const alsoLoads: string[] = [];
       for (const entry of TOOL_CATALOG) {
         if (available.has(entry.name)

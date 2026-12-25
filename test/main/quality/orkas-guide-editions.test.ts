@@ -90,7 +90,8 @@ it('documents same-turn project scope and the public reviewed cleanup path', () 
   expect(guide).toContain('later to-do operations in the same reply default to that new Project');
   expect(guide).toContain('explicitly request global to-dos for global work');
   expect(guide).toMatch(/another Project is going.*to-dos.*saved goal/);
-  expect(guide).toMatch(/Use the Project's \*\*Goal\*\* tab to save its goal and success criteria/);
+  expect(guide).toMatch(/include the rules, goal, success criteria and initial to-dos the user stated or agreed to/);
+  expect(guide).toMatch(/Review the saved rules and goal on the Project page/);
   expect(guide).toContain('Open a conversation in that Project to add or update its to-dos');
   const cleanup = guide.split('## Clean up to-dos')[1]?.split('## Schedule')[0] || '';
   for (const fact of ['**To-do > Clean up**', '7/14/30/60/90/180', '30 days', 'linked conversations', 'changed work is skipped', '**Stop**', 'deleted/skipped/failed', 'open-source']) expect(cleanup, fact).toContain(fact);
@@ -108,8 +109,10 @@ it('describes guarded Commander saving separately from manual save and publicati
 });
 it('explains recurring conversation reuse and scope/deletion recovery', () => {
   const projects = read('references/projects-and-automation.md').replace(/\s+/g, ' ');
-  for (const fact of ['created in chat runs in that conversation', 'first run and reuses it',
-    "latest run's conversation", 'conversation was deleted', "Project scope", 'busy conversation queues'])
+  for (const fact of ['An automation created in chat runs in that conversation',
+    'one created in Auto opens a conversation on its first run and reuses it', 'already has a run conversation continues there',
+    "deleted or moved outside the automation's Project scope", 'the next run opens a new one and reuses it',
+    'queues the scheduled message behind its current work', 'Use **Runs** to open the conversation an automation runs in.'])
     expect(projects, fact).toContain(fact);
   expect(read('references/getting-started.md')).toContain("Runs continue in the automation's conversation");
 });

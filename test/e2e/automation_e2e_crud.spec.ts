@@ -1,7 +1,9 @@
-import { unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
 import { openSidebarEntry, expect, OrkasTestApp, test as base } from './fixtures/orkas';
+
+const { collectLogFiles } = require('./fixtures/electron-log-files.cjs') as { collectLogFiles: (root: string) => string };
 
 const test = base.extend<{ cliModelOrkas: OrkasTestApp }>({
   cliModelOrkas: async ({}, use, testInfo) => {
@@ -170,6 +172,126 @@ test.describe('automation', () => {
     });
   });
 
+  test('refreshes bound Agent names in automation cards and an open editor', async ({ orkas }, testInfo) => {
+    const oldName = 'OriginalAutomationReviewer';
+    const newName = '自动化发布审核助手';
+    const { agent } = await orkas.invoke<{ agent: { agent_id: string } }>('agents.create', {
+      name: oldName, description: 'Review release status', category: 'general',
+    });
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', {
+      name: 'Automation rename project',
+    });
+    await orkas.invoke('projects.bindings.add', { projectId: project.project_id, kind: 'agent', id: agent.agent_id });
+    const input = {
+      content: 'Review the release status', enabled: false,
+      schedule: { type: 'daily', hour: 9, minute: 0 },
+      recipient: { kind: 'agent', id: agent.agent_id, name: oldName },
+    };
+    const { task: globalTask } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      ...input, title: 'Global release review',
+    });
+    const { task: projectTask } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      ...input, title: 'Project release review', project_id: project.project_id,
+    });
+    const page = await orkas.relaunch();
+    await openAutomation(page);
+    const globalChip = page.locator(`#auto-list [data-task-id="${globalTask.id}"] .is-agent`);
+    await expect(globalChip).toHaveText(oldName);
+
+    await openSidebarEntry(page, '#agents-btn');
+    await page.locator(`.agent-card[data-id="${agent.agent_id}"]`).click();
+    await page.locator('#agent-edit-btn').click();
+    await page.locator('#agents-detail-name-input').fill(newName);
+    await page.locator('#agent-edit-btn').click();
+    await expect(page.locator('#agents-detail-name')).toHaveText(newName);
+    await openAutomation(page);
+    await expect(globalChip).toHaveText(newName);
+    await expect(globalChip).toHaveAttribute('title', newName);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.screenshot({ path: testInfo.outputPath('automation-renamed-global.png') });
+
+    await page.locator(`#projects-list .project-row[data-pid="${project.project_id}"]`).click();
+    await page.locator('[data-project-tab="auto"]').click();
+    const projectRow = page.locator(`#project-auto-list [data-task-id="${projectTask.id}"]`);
+    const projectChip = projectRow.locator('.is-agent');
+    await expect(projectChip).toHaveText(newName);
+    await projectRow.hover();
+    await projectRow.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="edit"]').click();
+    await expect(page.locator('#auto-recipient-name')).toHaveText(newName);
+    const draft = page.locator('#auto-task-input');
+    await draft.fill('Review the release status and remaining checks');
+
+    // Refresh the Agent catalog while an edit is in progress, as after a sync pull.
+    const nextName = 'ReleaseReviewAutomationLongName';
+    await orkas.invoke('agents.update', { agent_id: agent.agent_id, updates: { name: nextName } });
+    await page.evaluate(() => (window as any).loadAgents(true, { summary: true }));
+    await expect(projectChip).toHaveText(nextName);
+    await expect(page.locator('#auto-recipient-name')).toHaveText(nextName);
+    await expect(draft).toHaveText('Review the release status and remaining checks');
+    await expect(draft).toBeFocused();
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await page.screenshot({ path: testInfo.outputPath('automation-renamed-editor-narrow.png') });
+    await page.locator('#auto-dialog-cancel-btn').click();
+
+    const { tasks } = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list');
+    expect(tasks).toEqual(expect.arrayContaining([globalTask, projectTask].map(task => expect.objectContaining({
+      id: task.id, content: input.content, recipient: input.recipient,
+    }))));
+  });
+
+  test('keeps the automation project on rename when the sidebar list is stale', async ({ orkas }, testInfo) => {
+    const page = orkas.page!;
+    await openAutomation(page);
+    // Populate the automation list before the sidebar learns of the new project.
+    await page.evaluate(() => (window as any).loadAutoList(true));
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Release' });
+    const projectId = project.project_id;
+    const { task } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      title: 'Original', content: 'Check the release plan', project_id: projectId,
+      schedule: { type: 'daily', hour: 9, minute: 0 }, enabled: false,
+    });
+    await page.evaluate(() => (window as any).loadAutoList(true));
+    const scope = page.locator(`#auto-list .todo-scope-chip[data-project-id="${projectId}"]`);
+    await expect(scope).toContainText('Project unavailable');
+    await scope.click();
+    const row = page.locator(`#auto-list .auto-row[data-task-id="${task.id}"]`);
+    const edit = async () => {
+      await row.hover();
+      await row.locator('.auto-row-more').click();
+      await page.locator('.auto-row-menu [data-action="edit"]').click();
+    };
+    const save = async () => {
+      await page.locator('#auto-submit-btn').click();
+      await expect(page.locator('#auto-task-dialog-overlay')).toBeHidden();
+    };
+    await edit();
+    const title = 'Review release readiness and update the project checklist';
+    await page.locator('#auto-title-input').fill(title);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator('.auto-task-dialog').screenshot({ path: testInfo.outputPath('missing-project-en.png') });
+    await save();
+    const listed = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list', { projectId });
+    expect(listed.tasks).toEqual([expect.objectContaining({ id: task.id, project_id: projectId, title, enabled: false })]);
+
+    await edit();
+    const trigger = page.locator('#auto-project-select .ai-select-trigger');
+    await expect(trigger).toContainText('Project unavailable');
+    await trigger.click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#auto-project-select-listbox')).toBeHidden();
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await page.setViewportSize({ width: 800, height: 600 });
+    await expect(page.locator('#auto-project-select')).toContainText('项目不可用');
+    await page.locator('.auto-task-dialog').screenshot({ path: testInfo.outputPath('missing-project-zh.png') });
+    await selectAiOption(page, '#auto-project-select', '全局');
+    await save();
+    const global = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list', { projectId: null });
+    expect(global.tasks.map(item => item.id)).toEqual([task.id]);
+    expect(global.tasks[0].project_id).toBeUndefined();
+  });
+
   test('switches automation projects and keeps the selected scope through project renames', async ({ orkas }, testInfo) => {
     if (!orkas.page) throw new Error('Orkas renderer is unavailable');
     const project10 = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Automation 10' });
@@ -307,6 +429,29 @@ test.describe('automation', () => {
     expect(projectFirst).not.toBeNull();
     expect(projectSecond).not.toBeNull();
     expect(projectSecond!.y - (projectFirst!.y + projectFirst!.height)).toBeGreaterThanOrEqual(10);
+
+    // The project panel must retire both the cards and their menu
+    // before the next project's automation tab is even opened.
+    await projectCards.first().hover();
+    await projectCards.first().locator('.auto-row-more').click();
+    const menu = page.locator('#auto-row-menu-popover');
+    await expect(menu).toBeVisible();
+    await sidebar10.click();
+    await expect(menu).toBeHidden();
+    await expect(projectCards).toHaveCount(0);
+    await page.locator('[data-project-tab="auto"]').click();
+    await expect(projectCards).toHaveCount(1);
+    await expect(projectCards).toHaveAttribute('data-task-id', task10.task.id);
+    await page.setViewportSize({ width: 800, height: 720 });
+    await projectCards.focus();
+    await projectCards.locator('.auto-row-more').press('Enter');
+    await expect(menu).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('project-automation-menu-zh.png') });
+    await menu.locator('[data-action="toggle-enabled"]').click();
+    await expect(projectCards).toHaveClass(/is-disabled/);
+    const saved = await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list', {});
+    expect(saved.tasks.find(task => task.id === task10.task.id)?.enabled).toBe(false);
+    expect(saved.tasks.find(task => task.id === task2.task.id)?.enabled).toBe(true);
   });
 
   test('leaves retired container markup inert and keeps a saved automation across relaunch', async ({ modelOrkas }) => {
@@ -519,13 +664,178 @@ test.describe('automation', () => {
   });
 
   test.describe('attachment availability', () => {
+    test('keeps new automation inputs staged and clears local files on cancel', async ({ modelOrkas: app }) => {
+      const page = app.page!;
+      await openAutomation(page);
+      await page.locator('#auto-add-btn').click();
+      await page.evaluate(async () => {
+        await (window as any)._autoUploadFilesFromComposer([new File(['input'], 'private.txt')], 'paste');
+      });
+      await expect(page.locator('#auto-task-attachments [data-name="private.txt"]:not(.is-uploading)')).toBeVisible();
+      const root = path.join(app.workspaceRoot, 'account-e2e');
+      const hasInput = (dir: string) => existsSync(dir) &&
+        readdirSync(dir, { recursive: true }).some(file => path.basename(String(file)) === 'private.txt');
+      const committed = path.join(root, 'cloud', 'auto_tasks');
+      const local = path.join(root, 'local', 'automation-attachment-edits');
+      expect(hasInput(committed)).toBe(false);
+      expect(hasInput(local)).toBe(true);
+      await page.locator('#auto-dialog-cancel-btn').click();
+      await expect.poll(() => hasInput(local)).toBe(false);
+      expect(hasInput(committed)).toBe(false);
+      expect(await app.invoke('autoTasks.list')).toMatchObject({ tasks: [] });
+    });
 
+    test('waits for overlapping drops and delivers both files on the first run', async ({ modelOrkas: app }, info) => {
+      const page = app.page!;
+      await page.evaluate(async () => { await (window as any).setLang('en'); });
+      await openAutomation(page);
+      await page.locator('#auto-add-btn').click();
+      const input = page.locator('#auto-task-input');
+      await input.fill('Compare both inputs');
+      await page.locator('#auto-enabled-input').uncheck();
+      await input.evaluate(el => {
+        // Hold only the first read, before its upload chip exists.
+        const read = File.prototype.arrayBuffer;
+        File.prototype.arrayBuffer = async function () {
+          if (this.name === 'first.txt') {
+            File.prototype.arrayBuffer = read;
+            await new Promise<void>(resolve => { (window as any).releaseFirstRead = resolve; });
+          }
+          return read.call(this);
+        };
+        for (const name of ['first.txt', 'second.txt']) {
+          const dataTransfer = new DataTransfer();
+          dataTransfer.items.add(new File(['Contents of ' + name], name, { type: 'text/plain' }));
+          el.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+        }
+      });
+      await page.waitForFunction(() => typeof (window as any).releaseFirstRead === 'function');
+      await expect(page.locator('#auto-task-attachments [data-name="second.txt"]:not(.is-uploading)')).toBeVisible();
+      const list = async () => (await app.invoke<{ tasks: Array<{ id: string; attachments: string[] }> }>('autoTasks.list')).tasks;
+      const save = page.locator('#auto-submit-btn');
+      await save.click();
+      const alert = page.getByRole('alertdialog');
+      await expect(alert).toContainText(/attachments.*uploading/i);
+      expect(await list()).toEqual([]);
+      await page.screenshot({ path: info.outputPath('attachment-pending.png') });
+      await alert.locator('[data-act="ok"]').click();
+      await page.evaluate(() => (window as any).releaseFirstRead());
+      await expect(page.locator('#auto-task-attachments .chat-attach-chip:not(.is-uploading)')).toHaveCount(2);
+      await save.click();
+      await expect(input).toBeHidden();
+      const tasks = await list();
+      expect(tasks).toHaveLength(1);
+      const [{ id, attachments }] = tasks;
+      expect(attachments).toEqual(['first.txt', 'second.txt']);
+      for (const name of attachments) {
+        const file = path.join(app.workspaceRoot, 'account-e2e', 'cloud', 'auto_tasks', id, 'attachments', name);
+        expect(readFileSync(file, 'utf8')).toBe('Contents of ' + name);
+      }
+      app.setModelTextReplies(['Received both inputs.']);
+      const row = page.locator(`.auto-row[data-task-id="${id}"]`);
+      await row.hover();
+      await row.locator('.auto-row-more').click();
+      await page.locator('.auto-row-menu [data-action="run-now"]').click();
+      await expect(page.locator('#chat-history .chat-message.assistant[data-finalized="1"]')).toContainText('Received both inputs.');
+      expect(app.modelRequests).toHaveLength(1);
+      for (const name of attachments) expect(JSON.stringify(app.modelRequests[0])).toContain(name);
+    });
+
+    test('delivers both same-name files from a single drop in selection order', async ({ modelOrkas: app }) => {
+      const page = app.page!;
+      await openAutomation(page);
+      await page.locator('#auto-add-btn').click();
+      const input = page.locator('#auto-task-input');
+      await input.fill('Compare the two reports');
+      await page.locator('#auto-enabled-input').uncheck();
+      await input.evaluate(el => {
+        const dataTransfer = new DataTransfer();
+        for (const body of ['first', 'second']) {
+          dataTransfer.items.add(new File([body], 'report.txt', { type: 'text/plain' }));
+        }
+        el.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+      });
+      const names = ['report.txt', 'report (2).txt'];
+      const chips = page.locator('#auto-task-attachments .chat-attach-chip:not(.is-uploading)');
+      await expect(chips).toHaveCount(2);
+      expect(await chips.evaluateAll(nodes => nodes.map(n => n.getAttribute('data-name')))).toEqual(names);
+      await page.locator('#auto-submit-btn').click();
+      await expect(input).toBeHidden();
+      const list = async () => (await app.invoke<{ tasks: Array<{ id: string; attachments: string[]; conversation_id: string }> }>('autoTasks.list')).tasks;
+      const [saved] = await list();
+      expect(saved.attachments).toEqual(names);
+      app.setModelTextReplies(['Compared both reports.']);
+      const row = page.locator(`.auto-row[data-task-id="${saved.id}"]`);
+      await row.hover();
+      await row.locator('.auto-row-more').click();
+      await page.locator('.auto-row-menu [data-action="run-now"]').click();
+      await expect(page.locator('#chat-history .chat-message.assistant[data-finalized="1"]')).toContainText('Compared both reports.');
+      const [run] = await list();
+      const dir = path.join(app.workspaceRoot, 'account-e2e', 'cloud', 'chat_attachments', run.conversation_id);
+      expect(names.map(name => readFileSync(path.join(dir, name), 'utf8'))).toEqual(['first', 'second']);
+    });
+
+    test('keeps saved automation files until a replacement and a removal are submitted together', async ({ modelOrkas: app }) => {
+      const page = app.page!;
+      const { id } = await app.invoke<{ id: string }>('autoTasks.allocateDraftId');
+      const attachments = ['report.txt', 'notes.txt'];
+      for (const name of attachments) {
+        await app.invoke('autoTasks.attachments.upload', { taskId: id, name, dataBase64: Buffer.from('original').toString('base64') });
+      }
+      await app.invoke('autoTasks.create', {
+        id, content: 'Review both inputs', attachments, enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 },
+      });
+      const file = (name: string) => path.join(app.workspaceRoot, 'account-e2e', 'cloud', 'auto_tasks', id, 'attachments', name);
+      const draftRoot = path.join(app.workspaceRoot, 'account-e2e', 'local', 'automation-attachment-edits', id);
+      const saved = async () => (await app.invoke<{ tasks: Array<{ id: string; attachments: string[] }> }>('autoTasks.list'))
+        .tasks.find(task => task.id === id)?.attachments;
+      const edit = async () => {
+        const row = page.locator(`.auto-row[data-task-id="${id}"]`);
+        await row.hover();
+        await row.locator('.auto-row-more').click();
+        await page.locator('.auto-row-menu [data-action="edit"]').click();
+        await page.locator('#auto-task-attachments [data-name="notes.txt"] .chat-attach-remove').click();
+        await expect(page.locator('#auto-task-attachments .chat-attach-chip')).toHaveCount(1);
+        await page.evaluate(async () => {
+          await (window as any)._autoUploadFilesFromComposer([new File(['revised'], 'report.txt')], 'paste');
+        });
+      };
+      await openAutomation(page);
+      await edit();
+      expect(existsSync(draftRoot)).toBe(true);
+      await page.locator('#auto-dialog-cancel-btn').click();
+      await expect.poll(() => existsSync(draftRoot)).toBe(false);
+      expect(await saved()).toEqual(attachments);
+      for (const name of attachments) expect(readFileSync(file(name), 'utf8')).toBe('original');
+      await edit();
+      await page.locator('#auto-task-input').fill('x'.repeat(8001));
+      await page.locator('#auto-submit-btn').click();
+      await page.getByRole('alertdialog').locator('[data-act="ok"]').click();
+      for (const name of attachments) expect(readFileSync(file(name), 'utf8')).toBe('original');
+      const input = page.locator('#auto-task-input');
+      await input.press('ControlOrMeta+a');
+      await input.press('Backspace');
+      await page.keyboard.insertText('Read the revised report');
+      await expect(input).toHaveText('Read the revised report');
+      await page.locator('#auto-submit-btn').click();
+      await expect(page.locator('#auto-task-input')).toBeHidden();
+      expect(await saved()).toEqual(['report.txt']);
+      expect(readFileSync(file('report.txt'), 'utf8')).toBe('revised');
+      expect(existsSync(file('notes.txt'))).toBe(false);
+      expect(existsSync(draftRoot)).toBe(false);
+    });
 
     for (const source of ['manual', 'scheduled'] as const) {
       test(`reports a missing input at ${source} trigger and can run after the input returns`, async ({ modelOrkas }, info) => {
         const page = modelOrkas.page!;
         await page.evaluate(async () => { await (window as any).setLang('en'); });
         const { id } = await modelOrkas.invoke<{ id: string }>('autoTasks.allocateDraftId');
+        // This case exercises an on-time trigger. Deferred boot can otherwise
+        // start after the deadline and schedule a separate one-minute catch-up.
+        if (source === 'scheduled') await modelOrkas.electronApp!.evaluate(() => {
+          const auto = (process as any).mainModule.require('./src/main/features/auto_tasks.ts');
+          auto.startScheduler();
+        });
         const names = ['current.md', 'baseline.md'];
         const upload = (name: string) => modelOrkas.invoke('autoTasks.attachments.upload', {
           taskId: id, name, dataBase64: Buffer.from(`Fixture input for ${name}`).toString('base64'),
@@ -556,6 +866,11 @@ test.describe('automation', () => {
         const conversations = await modelOrkas.invoke<{ conversations: Array<{ origin_auto_task_id?: string }> }>('conversations.list');
         expect(conversations.conversations.filter(item => item.origin_auto_task_id === id)).toHaveLength(0);
 
+        const launchReminders = async () => {
+          const feed = await modelOrkas.invoke<{ attention: Array<{ id: string; launchFailure?: string }> }>('projects.updates.list');
+          return feed.attention.filter(item => item.id === id && item.launchFailure);
+        };
+        expect(await launchReminders()).toHaveLength(source === 'scheduled' ? 1 : 0);
         expect(await upload(names[1])).toMatchObject({ ok: true, name: names[1] });
         modelOrkas.setModelTextReplies(['Received both inputs.']);
         await runFromMenu();
@@ -565,6 +880,12 @@ test.describe('automation', () => {
         for (const name of names) await expect(delivered.filter({ hasText: name })).toBeVisible();
         expect(modelOrkas.modelRequests).toHaveLength(1);
         for (const name of names) expect(JSON.stringify(modelOrkas.modelRequests[0])).toContain(name);
+        expect(await launchReminders()).toEqual([]);
+        await openAutomation(page);
+        await row.click();
+        await expect(row.locator('.auto-launch-failure')).toHaveCount(source === 'scheduled' ? 1 : 0);
+        await expect(row.locator('.auto-row-convs-head')).toHaveText(source === 'scheduled' ? 'Runs (2)' : 'Runs (1)');
+        await expect(row.locator('.conv-item')).toHaveCount(1);
       });
     }
   });
@@ -602,6 +923,102 @@ test.describe('automation', () => {
 
   test.describe('queued automation run facts', () => {
 
+    async function startReport(app: OrkasTestApp) {
+      const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
+        title: 'Weekly report', content: 'Compare orders with the previous week.', enabled: false,
+        schedule: { type: 'one_time', at: '2099-12-31T09:00:00.000Z' },
+      });
+      const launch = () => app.invoke<{ cid: string }>('autoTasks.runNow', { taskId: task.id });
+      app.setModelMode('controlled-slow');
+      const { cid } = await launch();
+      await expect.poll(() => app.modelRequests.length).toBe(1);
+      type Row = { task_id: string; status: string; turn_id: string; absorbed_into_turn_id?: string };
+      const board = async () => (await app.invoke<{ tasks: Row[] }>('groupChat.tasks.list', { cid })).tasks;
+      return { task, cid, launch, board };
+    }
+
+    function finishReport(app: OrkasTestApp) {
+      app.setModelMode('success');
+      app.releaseControlledModelChunk();
+      app.finishControlledModelStream();
+    }
+
+    test('keeps a live correction in the report and its handoff note out of an independent queued question', async ({ modelOrkas: app }) => {
+      const { task, cid, board } = await startReport(app);
+      const correction = 'Include the new shipping totals.';
+      const question = 'Separately check the support desk hours.';
+      const marker = 'Weekly orders reference 738103';
+      try {
+        expect(JSON.stringify(app.modelRequests[0])).toContain('## This automation run');
+        await app.electronApp!.evaluate((_, { task, marker }) => {
+          const load = (process as any).mainModule.require.bind((process as any).mainModule);
+          const uid = load('./src/main/features/users.ts').getActiveUserId();
+          const note = load('./src/main/features/auto_tasks.ts').handoffNotePath(uid, task);
+          load('node:fs').writeFileSync(note, marker);
+        }, { task, marker });
+        expect(await app.invoke('groupChat.send', { cid, content: correction })).toMatchObject({ ok: true });
+        const queued = (await board()).find(row => row.status === 'queued')!;
+        expect(await app.invoke('groupChat.tasks.sendNow', { cid, task_id: queued.task_id })).toMatchObject({ ok: true });
+        expect(await app.invoke('groupChat.send', { cid, content: question })).toMatchObject({ ok: true });
+      } finally {
+        finishReport(app);
+      }
+      await expect.poll(async () => (await board()).filter(row => row.status === 'done').length).toBe(3);
+      const rows = await board();
+      expect(rows[1].absorbed_into_turn_id).toBe(rows[0].turn_id);
+      expect(rows[2].absorbed_into_turn_id).toBeUndefined();
+      const requests = app.modelRequests.map(request => JSON.stringify(request));
+      expect(requests[1]).toContain(correction);
+      expect(requests[1]).not.toContain(question);
+      const independent = requests.at(-1)!;
+      expect(independent).toContain(question);
+      expect(independent).not.toContain(marker);
+      expect(independent).not.toContain('## This automation run');
+    });
+
+    test('keeps a completed report when an independent queued question fails', async ({ modelOrkas: app }) => {
+      const { task, cid, launch, board } = await startReport(app);
+      try {
+        expect(await app.invoke('groupChat.send', { cid, content: 'How many vowels are in spring?' })).toMatchObject({ ok: true });
+      } finally {
+        app.setModelMode('http-error');
+        app.releaseControlledModelChunk();
+        app.finishControlledModelStream();
+      }
+      await expect.poll(async () => (await board()).map(row => row.status), { timeout: 45000 }).toEqual(['done', 'failed']);
+      const count = app.modelRequests.length;
+      expect(count).toBeGreaterThan(1);
+      for (let i = 1; i < count; i++) app.expectApiFailure('POST', '/api/v1/chat/completions', 500);
+      type Facts = AutoTask & { last_run?: { status: string } };
+      const saved = async () => (await app.invoke<{ tasks: Facts[] }>('autoTasks.list')).tasks.find(row => row.id === task.id);
+      await expect.poll(saved).toMatchObject({ last_run: { status: 'completed' } });
+      app.setModelMode('success');
+      await launch();
+      await expect.poll(() => app.modelRequests.length).toBeGreaterThan(count);
+      expect(JSON.stringify(app.modelRequests[count])).toContain('ended with status completed.');
+      await expect.poll(saved).toMatchObject({ last_run: { status: 'completed' } });
+    });
+
+    test('records cancellation of a queued run even when the running report succeeds', async ({ modelOrkas: app }) => {
+      const { task, cid, launch, board } = await startReport(app);
+      try {
+        expect(await launch()).toMatchObject({ ok: true, cid });
+        const queued = (await board()).find(row => row.status === 'queued')!;
+        expect(await app.invoke('groupChat.tasks.cancel', { cid, task_id: queued.task_id }))
+          .toMatchObject({ ok: true, scope: 'queued' });
+      } finally {
+        finishReport(app);
+      }
+      await expect.poll(async () => (await board()).map(row => row.status)).toEqual(['done', 'cancelled']);
+      type Facts = AutoTask & { previous_run?: { status: string }; last_run?: { status: string } };
+      const saved = async () => (await app.invoke<{ tasks: Facts[] }>('autoTasks.list')).tasks.find(row => row.id === task.id);
+      await expect.poll(saved).toMatchObject({ previous_run: { status: 'completed' }, last_run: { status: 'cancelled' } });
+      expect(app.modelRequests).toHaveLength(1);
+      expect(await launch()).toMatchObject({ ok: true, cid });
+      await expect.poll(() => app.modelRequests.length).toBe(2);
+      expect(JSON.stringify(app.modelRequests[1])).toContain('ended with status cancelled.');
+      await expect.poll(saved).toMatchObject({ last_run: { status: 'completed' } });
+    });
 
     test('gives the next run the prior run’s own completed result while continuing in the same conversation', async ({ modelOrkas: app }) => {
       const { task } = await app.invoke<{ task: AutoTask }>('autoTasks.create', {
@@ -639,12 +1056,20 @@ test.describe('automation', () => {
         run_count: 2, last_run: { cid: first.cid, status: 'completed' },
         previous_run: { cid: first.cid, started_at: firstStarted, status: 'completed', ended_at: expect.any(String) },
       });
+      const unread = () => app.page!.evaluate(cid => (window as any).TaskUnread.list()
+        .find((row: { cid: string }) => row.cid === cid)?.finishedAt as number | undefined, first.cid);
+      await expect.poll(unread).toBeGreaterThan(0);
+      const at = (await unread())!;
+      const recent = async (time: number) => (await app.invoke<{ recent: Array<{ id: string }> }>(
+        'projects.updates.list', { unreadRuns: [[first.cid, time]] },
+      )).recent.filter(row => row.id === first.cid);
+      expect(await recent(at)).toEqual([expect.objectContaining({ kind: 'automation', status: 'completed', at })]);
+      expect(await recent(at - 1)).toEqual([]);
       expect(app.modelRequests).toHaveLength(2);
     });
   });
 
   test.describe('bound conversation lookup', () => {
-
 
     test('reuses the bound conversation after a read fault and replaces it only after deletion', async ({ modelOrkas: app }) => {
       const uid = 'account-e2e';
@@ -1091,6 +1516,301 @@ test.describe('automation', () => {
       projectId: null,
     });
     expect(persistedGlobal.tasks[0].project_id).toBeUndefined();
+  });
+
+  test('enables a paused one-time automation silently without replaying the past date after restart', async ({ modelOrkas }) => {
+    const page = modelOrkas.page!;
+    const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Review the report', enabled: false,
+      schedule: { type: 'one_time', at: new Date(Date.now() - 3600_000).toISOString() },
+    });
+    const state = async () => (await modelOrkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list'))
+      .tasks.find(item => item.id === task.id);
+    await openAutomation(page);
+    const row = page.locator(`.auto-row[data-task-id="${task.id}"]`);
+    await expect(row).toHaveClass(/\bis-disabled\b/);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="toggle-enabled"]').click();
+    await expect(row).not.toHaveClass(/\bis-disabled\b/);
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect.poll(async () => (await state())?.enabled).toBe(true);
+    const relaunched = await modelOrkas.relaunch();
+    await openAutomation(relaunched);
+    const saved = await state();
+    expect(saved).toMatchObject({ enabled: true, schedule: task.schedule });
+    expect(saved?.last_run_at).toBeUndefined();
+    expect(modelOrkas.modelRequests).toHaveLength(0);
+  });
+
+  test('enables a paused hourly automation without running the missed intervals', async ({ modelOrkas }) => {
+    const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Review inventory on the next interval', enabled: false,
+      schedule: { type: 'hourly', interval_hours: 1 },
+      end_condition: { type: 'count', max_runs: 1 },
+    });
+    const fixture = { main: path.resolve(__dirname, '../../src/main'), taskId: task.id };
+    await modelOrkas.electronApp!.evaluate(async (_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const userId = require(path.join(main, 'features/users.ts')).getActiveUserId();
+      const configPath = require(path.join(main, 'paths.ts')).autoTaskConfigFile(userId, taskId);
+      const { readJson, writeJson } = require(path.join(main, 'storage.ts'));
+      const config = await readJson(configPath);
+      const old = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+      await writeJson(configPath, { ...config, created_at: old, updated_at: old,
+        definition_updated_at: old, scheduled_count_started_at: old, enabled_change: { at: old, enabled: false } });
+    }, fixture);
+    const scheduleState = () => modelOrkas.electronApp!.evaluate(async (_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const userId = require(path.join(main, 'features/users.ts')).getActiveUserId();
+      const auto = require(path.join(main, 'features/auto_tasks.ts'));
+      const task = await auto.getTask(userId, taskId);
+      return { dueAt: auto.armedDueAtForTest(taskId), enabledAt: Date.parse(task.enabled_change.at),
+        count: task.scheduled_run_count, lastRun: task.last_run_at ?? null };
+    }, fixture);
+
+    const rowOn = (page: Page) => page.locator(`.auto-row[data-task-id="${task.id}"]`);
+    const page = modelOrkas.page!;
+    await openAutomation(page);
+    const row = rowOn(page);
+    await expect(row).toHaveClass(/\bis-disabled\b/);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="toggle-enabled"]').click();
+    await expect(row).not.toHaveClass(/\bis-disabled\b/);
+    const enabled = await scheduleState();
+    expect(enabled).toMatchObject({ dueAt: enabled.enabledAt + 60 * 60 * 1000, count: 0, lastRun: null });
+
+    const relaunched = await modelOrkas.relaunch();
+    await openAutomation(relaunched);
+    await expect(rowOn(relaunched)).toBeVisible();
+    await expect(rowOn(relaunched)).not.toHaveClass(/\bis-disabled\b/);
+    await expect.poll(scheduleState, { timeout: 25_000 }).toEqual(enabled);
+    expect(modelOrkas.modelRequests).toHaveLength(0);
+  });
+
+  test('preserves the scheduled time when editing a restored hourly task in the dialog', async ({ modelOrkas }) => {
+    // Startup catch-up and an explicit restore use different deadlines. Let
+    // startup finish before introducing a missed interval for this test.
+    await expect.poll(() => collectLogFiles(modelOrkas.root).includes('rescheduler ran timers='), {
+      timeout: 30_000,
+    }).toBe(true);
+    const { task } = await modelOrkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      title: 'Inventory', content: 'Review inventory', schedule: { type: 'hourly', interval_hours: 6 },
+    });
+    const fixture = { main: path.resolve(__dirname, '../../src/main'), taskId: task.id };
+    // Simulate an account returning after the first interval has elapsed.
+    const due = await modelOrkas.electronApp!.evaluate(async (_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const path = require('node:path');
+      const uid = require(path.join(main, 'features/users.ts')).getActiveUserId();
+      const file = require(path.join(main, 'paths.ts')).autoTaskConfigFile(uid, taskId);
+      const { readJson, writeJson } = require(path.join(main, 'storage.ts'));
+      const auto = require(path.join(main, 'features/auto_tasks.ts'));
+      const old = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+      await writeJson(file, { ...await readJson(file), created_at: old, updated_at: old,
+        definition_updated_at: old, enabled_change: { at: old, enabled: true } });
+      await auto.rescheduleAllForTest(uid);
+      return auto.armedDueAtForTest(taskId);
+    }, fixture);
+    expect(due).toBeGreaterThan(Date.now() + 5 * 60 * 60 * 1000);
+
+    const page = modelOrkas.page!;
+    await openAutomation(page);
+    const row = page.locator(`.auto-row[data-task-id="${task.id}"]`);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="edit"]').click();
+    await page.locator('#auto-title-input').fill('Stock check');
+    await page.locator('#auto-task-input').fill('Review current stock');
+    await page.locator('#auto-submit-btn').click();
+    await expect(row).toContainText('Review current stock');
+    const saved = await modelOrkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list');
+    expect(saved.tasks.find(item => item.id === task.id)).toMatchObject({
+      title: 'Stock check', content: 'Review current stock', schedule: task.schedule, enabled: true,
+    });
+    expect(await modelOrkas.electronApp!.evaluate((_electron, { main, taskId }) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      return require(require('node:path').join(main, 'features/auto_tasks.ts')).armedDueAtForTest(taskId);
+    }, fixture)).toBe(due);
+    expect(modelOrkas.modelRequests).toHaveLength(0);
+  });
+
+  test('keeps overlong instructions editable and saves only the corrected create and update', async ({ orkas }, info) => {
+    if (!orkas.page) throw new Error('Orkas renderer is unavailable');
+    const page = orkas.page;
+    await openAutomation(page);
+    const editor = page.locator('#auto-task-input');
+    const submit = page.locator('#auto-submit-btn');
+    const list = async () => (await orkas.invoke<{ tasks: AutoTask[] }>('autoTasks.list')).tasks;
+    const draft = 'x'.repeat(7999) + '📌';
+    const checkRejection = async (lang: 'en' | 'zh') => {
+      await editor.fill(draft);
+      await submit.click();
+      const alert = page.getByRole('alertdialog');
+      await expect(alert).toBeVisible();
+      await expect(alert).toContainText(lang === 'zh' ? /8000 个字符/ : /8000 characters/);
+      await expect(alert.locator('[data-act="ok"]')).toBeFocused();
+      await page.screenshot({ path: info.outputPath(`overlong-${lang}.png`) });
+      await page.keyboard.press('Enter');
+      await expect(alert).toBeHidden();
+      await expect(editor).toBeFocused();
+      await expect(editor).toHaveText(draft);
+      await expect(submit).toBeEnabled();
+    };
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(() => (window as any).setLang('en'));
+    await page.locator('#auto-add-btn').click();
+    await page.locator('#auto-enabled-input').uncheck();
+    await checkRejection('en');
+    expect(await list()).toEqual([]);
+    await editor.fill('Original instructions');
+    await submit.click();
+    await expect(editor).toBeHidden();
+    const before = await list();
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ content: 'Original instructions', enabled: false });
+
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    const row = page.locator(`.auto-row[data-task-id="${before[0].id}"]`);
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="edit"]').click();
+    await checkRejection('zh');
+    expect(await list()).toEqual(before);
+    const corrected = draft.slice(1);
+    await editor.fill(corrected);
+    await submit.click();
+    await expect(editor).toBeHidden();
+    expect(await list()).toEqual([expect.objectContaining({ id: before[0].id, content: corrected })]);
+  });
+
+  test('keeps an uncertain manual launch and incomplete project deletion actionable', async ({ orkas }, info) => {
+    const page = orkas.page!;
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: '月报' });
+    const { task } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      project_id: project.project_id, content: '汇总上月数据', enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    await page.evaluate(async () => { await (window as any).setLang('zh'); await (window as any).loadProjects(true); });
+    await openAutomation(page);
+    await page.locator('#auto-list .todo-scope-chip[data-project-id="' + project.project_id + '"]').click();
+    const row = page.locator('#auto-list .auto-row[data-task-id="' + task.id + '"]');
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await orkas.electronApp!.evaluate(({ ipcMain }, projectId) => {
+      const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', async (event, packet) => {
+        if (packet.channel === 'autoTasks.runNow') return { ok: false, reason: 'unconfirmed' };
+        if (packet.channel === 'autoTasks.list' && packet.payload?.projectId === projectId) {
+          return { ok: true, tasks: [], partial: true };
+        }
+        return original(event, packet);
+      });
+    }, project.project_id);
+    await page.locator('.auto-row-menu [data-action="run-now"]').click();
+    const alert = page.getByRole('alertdialog');
+    await expect(alert).toContainText(/检查会话.*避免重复/);
+    await alert.screenshot({ path: info.outputPath('uncertain.png') });
+    await alert.locator('[data-act="ok"]').click();
+    await page.evaluate(id => { void (window as any)._confirmDeleteProject(id); }, project.project_id);
+    await expect(alert).toContainText(/所有自动化任务.*删除/);
+    await alert.screenshot({ path: info.outputPath('partial.png') });
+    await alert.locator('[data-act="cancel"]').click();
+    await expect(row).toBeVisible();
+  });
+
+  test('automation recovery shows one action error and retains the list until retry', async ({ orkas }, info) => {
+    const page = orkas.page!;
+    const { task } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: '汇总本周工作', title: '周报', enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    await page.evaluate(() => (window as any).setLang('zh'));
+    await openAutomation(page);
+    const row = page.locator(`#auto-list .auto-row[data-task-id="${task.id}"]`);
+    await expect(row).toBeVisible();
+    const failOnce = (channel: string) => orkas.electronApp!.evaluate(({ ipcMain }, target) => {
+      const original = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', async (event, packet) => {
+        if (packet.channel !== target) return original(event, packet);
+        ipcMain.removeHandler('orkas.invoke');
+        ipcMain.handle('orkas.invoke', original);
+        return { ok: false, error: 'private-diagnostic' };
+      });
+    }, channel);
+    const toggle = async () => {
+      await row.hover();
+      await row.locator('.auto-row-more').click();
+      await page.locator('.auto-row-menu [data-action="toggle-enabled"]').click();
+    };
+    await failOnce('autoTasks.setEnabled');
+    await toggle();
+    const toast = page.locator('.ui-toast.is-error');
+    await expect(toast).toHaveText(/启用失败/);
+    await expect(toast).not.toContainText('private-diagnostic');
+    await expect(row).toHaveClass(/is-disabled/);
+    const captureFailure = async (name: string) => {
+      await expect(toast).toHaveClass(/\bis-visible\b/);
+      await page.screenshot({ path: info.outputPath(name) });
+      await expect(toast).toHaveCount(0);
+    };
+    await captureFailure('enable-failure.png');
+    await toggle();
+    await expect(row).not.toHaveClass(/is-disabled/);
+    await expect(toast).toHaveCount(0);
+    await failOnce('autoTasks.setEnabled');
+    await toggle();
+    await expect(toast).toHaveText(/停用失败/);
+    await expect(row).not.toHaveClass(/is-disabled/);
+    await captureFailure('disable-failure.png');
+    await failOnce('autoTasks.delete');
+    await row.hover();
+    await row.locator('.auto-row-more').click();
+    await page.locator('.auto-row-menu [data-action="delete"]').click();
+    await page.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
+    await expect(toast).toHaveText(/删除失败/);
+    await expect(row).toBeVisible();
+    await captureFailure('delete-failure.png');
+    await failOnce('autoTasks.list');
+    await page.evaluate(() => (window as any).loadAutoList(true));
+    await expect(row).toBeVisible();
+    const retry = page.locator('#auto-list').getByRole('button', { name: '重试' });
+    await expect(retry).toBeVisible();
+    await page.screenshot({ path: info.outputPath('list-retry.png') });
+    await retry.click();
+    await expect(retry).toHaveCount(0);
+    await expect(row).toBeVisible();
+  });
+
+  test('automation recovery retains the renamed conversation in previously expanded history', async ({ orkas }) => {
+    const page = orkas.page!;
+    const { task } = await orkas.invoke<{ task: AutoTask }>('autoTasks.create', {
+      content: 'Prepare report', enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 },
+    });
+    await orkas.electronApp!.evaluate(async (_electron, { main, id }) => {
+      const req = (process as any).mainModule.require.bind((process as any).mainModule);
+      const uid = req(main + '/features/users.ts').getActiveUserId();
+      await req(main + '/features/chats.ts').createConversation(uid, { title: 'Old report', originAutoTaskId: id });
+    }, { main: path.resolve(__dirname, '../../src/main'), id: task.id });
+    await openAutomation(page);
+    const row = page.locator(`#auto-list .auto-row[data-task-id="${task.id}"]`);
+    await row.click();
+    const history = row.locator('.conv-item');
+    await expect(history).toContainText('Old report');
+    await history.click();
+    await page.locator('#chat-header-menu-btn').click();
+    await page.locator('#conversation-action-menu [data-action="rename"]').click();
+    const field = page.locator('#chat-header-title-input');
+    await field.fill('Revised report');
+    await field.press('Enter');
+    await expect(page.locator('#chat-header-title')).toHaveText('Revised report');
+    await openAutomation(page);
+    await expect(history).toContainText('Revised report');
   });
 
   test('creates, edits, disables, persists, and deletes an automatic task', async ({ orkas }) => {

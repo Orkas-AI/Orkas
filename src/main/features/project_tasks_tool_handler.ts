@@ -1,11 +1,19 @@
 /** Host-bound backlog operations shared by the in-process runtime and CLI bridge. */
 import * as projectTasks from './project_tasks';
-import type { ProjectTaskNoteInput, ProjectTasksToolHandler } from '../../core-agent/src/tools/project-tasks-tool';
+import type { ProjectTaskNoteInput, ProjectTaskView, ProjectTasksToolHandler } from '../../core-agent/src/tools/project-tasks-tool';
 import { backlogExecutionSnapshot, type BacklogRunIdentity } from './group_chat/task_board';
 import { taskSummaryPage } from './task_query';
 import { getActiveUserId } from './users';
 import { isCommanderTaskOwner } from './project_task_record';
 import { getToolCatalogEntry, isLoadableToolGroup } from '../model/core-agent/tool-catalog';
+
+// The scheduler resolves deleted prerequisites and blocks unreadable ones.
+function dependencyCheckText(satisfied: boolean): string {
+  return satisfied
+    ? "Satisfied. All existing prerequisites are done, including any required reviews. This task's own requirements still apply."
+    : 'Blocked. At least one prerequisite is unfinished or unavailable.';
+}
+
 
 const PROJECT_SETUP_GROUP = (getToolCatalogEntry('project_setup')?.loadGroups || []).find(isLoadableToolGroup);
 const ADD_AGENT_PATH = 'Commander adds an existing Agent to this Project with project_setup action add_agents'
@@ -25,6 +33,7 @@ export function createProjectTasksHandler(
   signal?: AbortSignal,
   scopeGuard?: () => void,
 ): ProjectTasksToolHandler {
+  const showDependencies = !!pid && execution.actorId === 'commander';
   const requiresReview = (taskId: string) => execution.automaticTodoTarget?.project_id === pid
     && execution.automaticTodoTarget.task_id === taskId;
   const reviewRequired = {
@@ -36,11 +45,19 @@ export function createProjectTasksHandler(
     if (signal?.aborted) throw new Error('E_BRIDGE_CALL_CANCELLED: the caller stopped waiting for this task operation');
     scopeGuard?.();
   };
-  const toView = (task: projectTasks.ProjectTask) => ({
-    ...projectTasks.taskView(task),
-    ...(backlogExecutionSnapshot(uid, pid, cid, execution).get(task.id)
-      || { is_running: null, is_current_run: false }),
-  });
+  // Include the same dependency verdict on the saved task used for closeout.
+  const toView = async (task: projectTasks.ProjectTask): Promise<ProjectTaskView> => {
+    const view: ProjectTaskView = {
+      ...projectTasks.taskView(task),
+      ...(backlogExecutionSnapshot(uid, pid, cid, execution).get(task.id)
+        || { is_running: null, is_current_run: false }),
+    };
+    if (showDependencies && task.depends_on?.length) {
+      const satisfied = projectTasks.createTaskDependencyCheck(uid, pid, []);
+      view.dependency_check = dependencyCheckText(await satisfied(task));
+    }
+    return view;
+  };
   const savedView = (task: projectTasks.ProjectTask) => {
     try { onSaved?.(task.id, pid, task.content); } catch { /* A navigation offer cannot fail a saved operation. */ }
     return toView(task);
@@ -139,24 +156,33 @@ export function createProjectTasksHandler(
       const { addTaskAttachmentFromPath } = await import('./project_task_attachment_tool');
       beforeWrite();
       const result = await addTaskAttachmentFromPath(uid, pid, cid, taskId, sourcePath, { ...files, beforeWrite });
-      return result.ok ? { ok: true, task: savedView(result.task) } : result;
+      return result.ok ? { ok: true, task: await savedView(result.task) } : result;
     },
     list: async (query = {}) => {
       const tasks = await projectTasks.listTasks(uid, pid);
       const executions = backlogExecutionSnapshot(uid, pid, cid, execution);
-      const summaries = tasks.filter((task) => query.status === undefined || task.status === query.status).map((task) => {
+      const summaries: ProjectTaskView[] = tasks.filter((task) => query.status === undefined || task.status === query.status).map((task) => {
         const summary = projectTasks.taskView(task);
         return { ...summary, ...(executions.get(task.id) || { is_running: null, is_current_run: false }) };
       });
+      const { offset = 0, limit = 20 } = query;
+      if (showDependencies) {
+        // Check only page candidates, against the unfiltered backlog. Include the
+        // extra field before applying the serialized page size limit.
+        const satisfied = projectTasks.createTaskDependencyCheck(uid, pid, tasks);
+        for (const item of summaries.slice(offset, offset + limit)) {
+          if (item.depends_on?.length) item.dependency_check = dependencyCheckText(await satisfied(item));
+        }
+      }
       return {
         ok: true,
-        ...taskSummaryPage(summaries, query.offset, query.limit),
+        ...taskSummaryPage(summaries, offset, limit),
         progress: projectTasks.computeProgress(tasks),
       };
     },
     get: async (taskId) => {
       const task = await projectTasks.getTask(uid, pid, taskId);
-      return task ? { ok: true, task: toView(task) } : { ok: false, error: 'task_not_found' };
+      return task ? { ok: true, task: await toView(task) } : { ok: false, error: 'task_not_found' };
     },
     create: async (input: projectTasks.TaskContentInput & { owner?: string; status?: projectTasks.TaskStatus; due_at?: string; depends_on?: string[] }) => {
       let ownerFields: { owner_agent?: string; owner_agent_id?: string } = {};
@@ -193,7 +219,7 @@ export function createProjectTasksHandler(
         const error = (r as { error: string }).error;
         return { ok: false, error, ...(error === 'owner_not_bound' ? { hint: OWNER_NOT_ADDED_HINT } : {}) };
       }
-      return { ok: true, task: savedView(r.task), alreadyExists: r.alreadyExists };
+      return { ok: true, task: await savedView(r.task), alreadyExists: r.alreadyExists };
     },
     update: async (taskId: string, patch: projectTasks.TaskContentInput & ProjectTaskNoteInput & { status?: projectTasks.TaskStatus; owner?: string; due_at?: string; depends_on?: string[] }) => {
       if (patch.status === 'done' && requiresReview(taskId)) return reviewRequired;
@@ -226,7 +252,7 @@ export function createProjectTasksHandler(
         ...(patch.note_kind !== undefined ? { note_kind: patch.note_kind } : {}),
         ...(cid ? { change_cid: cid } : {}),
       }, beforeWrite);
-      return r.ok === true ? { ok: true, task: savedView(r.task) } : {
+      return r.ok === true ? { ok: true, task: await savedView(r.task) } : {
         ok: false,
         error: r.error === 'content_required_for_update'
           ? 'This task uses content; title/detail updates are not supported. The content field requires the complete replacement.'
@@ -242,7 +268,7 @@ export function createProjectTasksHandler(
         ...extras,
         ...(cid ? { change_cid: cid } : {}),
       }, { beforeWrite });
-      return r.ok ? { ok: true, task: savedView(r.task) } : { ok: false, error: (r as { error: string }).error };
+      return r.ok ? { ok: true, task: await savedView(r.task) } : { ok: false, error: (r as { error: string }).error };
     },
   };
 }

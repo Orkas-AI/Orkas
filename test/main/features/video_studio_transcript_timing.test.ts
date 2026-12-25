@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { WORD_PLACEMENT_MAX_SPANS, buildSpeechTranscribeArgs, chineseTranscriptPrompt, dropSegmentsHeardInSilence, retimeInvertedWords, transcribeSpeech } from '../../../src/main/features/video_studio';
+import { WORD_PLACEMENT_MAX_SPANS, buildSpeechTranscribeArgs, normalizeWhisperTranscript, chineseTranscriptPrompt, dropSegmentsHeardInSilence, retimeInvertedWords, transcribeSpeech } from '../../../src/main/features/video_studio';
 import { getCurrentLang, setCurrentLang } from '../../../src/main/i18n';
 import { bundledRuntimeEnv } from '../../../src/main/util/bundled-runtime';
 import { finalizeProducedFile } from '../../../src/main/features/produced_output_hooks';
@@ -112,6 +112,21 @@ describe.skipIf(process.platform === 'win32')('native transcript timing and reco
     expect(result).toMatchObject({ ok: true, summary: { text: '今天光、非常柔和适現在只要走', words: expected } });
     expect(result).toHaveProperty('phrases');
     expect(JSON.parse(await fs.readFile(output, 'utf8')).words).toEqual(expected);
+  });
+
+  it('groups Korean subwords into spaced words and starts a word at a spaced currency sign or opening quote', () => {
+    const words = (tokens: Array<[string, number, number]>) => (normalizeWhisperTranscript({ transcription: [{
+      text: tokens.map(([text]) => text).join(''), offsets: { from: 0, to: 4000 },
+      tokens: tokens.map(([text, from, to]) => ({ text, offsets: { from, to } })),
+    }] }, 'word') as { words: Array<{ text: string }> }).words.map((word) => word.text);
+    expect(words([[' 안녕', 0, 300], ['하세요', 300, 700], [' 여러분', 800, 1200], [',', 1200, 1250], [' 오늘은', 1300, 1700]]))
+      .toEqual(['안녕하세요', '여러분,', '오늘은']);
+    expect(words([[' only', 0, 300], [' $', 300, 350], ['19', 350, 700], [' a', 700, 800], [' month', 800, 1200], ['.', 1200, 1250]]))
+      .toEqual(['only', '$19', 'a', 'month.']);
+    expect(words([[' he', 0, 200], [' said', 200, 500], [' "', 500, 550], ['hello', 550, 900], ['"', 900, 950]]))
+      .toEqual(['he', 'said', '"hello"']);
+    // Chinese and Japanese characters stay one word each.
+    expect(words([['今天', 0, 300], ['给', 300, 400], ['大家', 400, 700], ['。', 700, 750]])).toEqual(['今天', '给', '大家。']);
   });
 
   it('retains valid punctuation, subword merging, millisecond precision and empty recognition', async () => {

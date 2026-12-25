@@ -68,6 +68,50 @@ async function call(cid: string, input: unknown, projectId: string | null = null
   return { raw: result, body: JSON.parse(result.content as string) };
 }
 
+describe('project creation shortcuts', () => {
+  it.each([false, true])('reports the saved project identity without navigating (file conversation: %s)', async archive => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const { createProjectSetupTool } = await import('../../../src/main/features/project_setup_tool');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const created = vi.fn();
+    const executor = createProjectSetupTool({ userId: UID, cid, onCreated: created });
+    const result = await executor.execute({ action: 'create', name: 'Launch', archive_current_task: archive }, {} as never);
+    const body = JSON.parse(result.content as string);
+    expect(body.ok).toBe(true);
+    expect((await projects.getProject(UID, body.project_id))?.name).toBe('Launch');
+    expect(created.mock.calls).toEqual([[body.project_id]]);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBeFalsy();
+  });
+
+  it('does not announce a failed project creation', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const { createProjectSetupTool } = await import('../../../src/main/features/project_setup_tool');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const created = vi.fn();
+    const executor = createProjectSetupTool({ userId: UID, cid, onCreated: created });
+    const result = await executor.execute({ action: 'create', name: '' }, {} as never);
+    expect(result.isError).toBe(true);
+    expect(created).not.toHaveBeenCalled();
+    expect(await projects.listProjects(UID)).toEqual([]);
+  });
+
+  it('keeps a saved project when its optional shortcut observer fails', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const { createProjectSetupTool } = await import('../../../src/main/features/project_setup_tool');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const created = vi.fn(() => { throw new Error('synthetic shortcut failure'); });
+    const executor = createProjectSetupTool({ userId: UID, cid, onCreated: created });
+    const result = await executor.execute({ action: 'create', name: 'Saved launch' }, {} as never);
+    const body = JSON.parse(result.content as string);
+    expect(created).toHaveBeenCalledOnce();
+    expect(body.ok).toBe(true);
+    expect((await projects.getProject(UID, body.project_id))?.name).toBe('Saved launch');
+  });
+});
+
 describe('project_setup › add_agents', () => {
   it('adds one existing Agent to the current project and preserves the same membership on a repeat', async () => {
     const projects = await import('../../../src/main/features/projects');
@@ -125,6 +169,28 @@ describe('project_setup › add_agents', () => {
 
   // Commander's project directory names these (2026-12-02); each must be
   // one this action adds, and nothing it would refuse or skip.
+  it('ignores filler from a model that fills every optional field, and still refuses a different name', async () => {
+    const projects = await import('../../../src/main/features/projects');
+    const chats = await import('../../../src/main/features/chats');
+    const project = await projects.createProject(UID, 'Launch');
+    if (!project.ok) throw new Error('project fixture failed');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    // Observed shape: every optional field present, unused ones blank or
+    // restating the destination's own name.
+    const filled = { action: 'add_agents', agents: ['Review Agent'], target_project: 'Launch', name: 'Launch',
+      todos: [], instructions: '', goal: '', success_criteria: [], status: null, archive_current_task: false };
+    const { body } = await call(cid, filled);
+    expect(body).toMatchObject({ ok: true, results: [{ status: 'added', agent_id: 'review-fixture' }] });
+    expect([...body.ignored_fields].sort()).toEqual(
+      ['archive_current_task', 'goal', 'instructions', 'name', 'status', 'success_criteria', 'todos']);
+    const renamed = await call(cid, { ...filled, agents: ['Draft Agent'], name: 'placeholder' });
+    expect(renamed.raw.isError).toBe(true);
+    expect(renamed.body).toMatchObject({ ok: false, error: 'add_agents accepts only agents and target_project', ignored_fields: ['name'] });
+    expect((await call(cid, { ...filled, agents: ['Draft Agent'], todos: ['Write it'] })).raw.isError).toBe(true);
+    expect((await projects.getBindings(UID, project.project.project_id)).agents).toEqual(['review-fixture']);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBeFalsy();
+  });
+
   it('names exactly the Agents add_agents would add, in a local project', async () => {
     const projects = await import('../../../src/main/features/projects');
     const chats = await import('../../../src/main/features/chats');
@@ -466,6 +532,23 @@ describe('project_setup › remove_conversation', () => {
     expect(filing.hasPendingConversationFiling(UID, conv.conversation_id)).toBe(false);
   });
 
+  it.each([['blank', ''], ['null', null], ['placeholder', '__omit__'], ['its own new name', 'Harvest plan']] as const)(
+    'creates the project when target_project is %s and names no existing project', async (_kind, target) => {
+      const chats = await import('../../../src/main/features/chats');
+      const projects = await import('../../../src/main/features/projects');
+      const tasks = await import('../../../src/main/features/project_tasks');
+      const existing = await projects.createProject(UID, 'Existing');
+      if (!existing.ok) throw new Error('project fixture failed');
+      const cid = (await chats.createConversation(UID, {})).conversation_id;
+      const { body } = await call(cid, { action: 'create', name: 'Harvest plan', target_project: target,
+        todos: ['List this week\'s harvest'], agents: [], status: null });
+      expect(body).toMatchObject({ ok: true, project_name: 'Harvest plan', todos_created: 1 });
+      expect([...body.ignored_fields].sort()).toEqual(['agents', 'status', 'target_project']);
+      expect((await tasks.listTasks(UID, body.project_id)).map(task => task.content)).toEqual(['List this week\'s harvest']);
+      expect((await projects.listProjects(UID)).map(project => project.name).sort()).toEqual(['Existing', 'Harvest plan']);
+      expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBeFalsy();
+    });
+
   it('reports the create-only fields it ignored', async () => {
     const chats = await import('../../../src/main/features/chats');
     const projects = await import('../../../src/main/features/projects');
@@ -491,6 +574,20 @@ describe('project_setup › move_conversation', () => {
     const conv = await chats.createConversation(UID, { title: 'Existing project target' });
     return { projects, chats, filing, pid: created.project.project_id, cid: conv.conversation_id };
   }
+
+  it('distinguishes a deferred move from a newly created project before editing a goal', async () => {
+    const { filing, pid, cid } = await fixture();
+    const schema = (await tool(cid)).inputSchema as any;
+    const goal = { action: 'set_goal', goal: 'Deliver the release' };
+    const move = await call(cid, { action: 'move_conversation', target_project: pid });
+    expect(move.body.applies).toBe('when_this_turn_ends');
+    expect((await call(cid, goal)).body).toMatchObject({ ok: false, error: 'not_in_project' });
+    await filing.drainConversationFiling(UID, cid);
+    expect((await call(cid, goal, pid)).body).toMatchObject({ ok: true, project_id: pid });
+    const guidance = schema.properties.action.description;
+    expect(guidance).toContain('created with archive_current_task=true');
+    expect(guidance).toMatch(/move_conversation.*after the move succeeds/);
+  });
 
   it.each(['name', 'id'])('moves the same conversation and bytes into an existing project by %s without modifying its resources', async selector => {
     const { projects, chats, filing, pid, cid } = await fixture();
@@ -807,5 +904,142 @@ describe('project_setup › project goal', () => {
     expect(await readGoal(pid)).toBeNull();
     const loose = await chats.createConversation(UID, { title: 'outside' });
     expect((await call(loose.conversation_id, { action: 'set_goal', goal: '随便一个目标' })).raw.isError).toBe(true);
+  });
+});
+
+describe('project_setup › initial rules and goal', () => {
+  it.each([false, true])('saves rules, goal, criteria and backlog together (archive=%s), available to a later project conversation', async archive => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const goals = await import('../../../src/main/features/project_goal');
+    const tasks = await import('../../../src/main/features/project_tasks');
+    const filing = await import('../../../src/main/features/conversation_filing');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const rules = 'Use approved terminology.\nKeep source citations.';
+    const executor = await tool(cid);
+    const { toToolDefinition } = await import('../../../src/core-agent/src/tools');
+    const { projectToolInput } = await import('../../../bin/tool-input-compat.cjs');
+    const definition = toToolDefinition(executor);
+    const { input } = projectToolInput({
+      action: 'create', name: 'Launch context', archive_current_task: archive,
+      instructions: rules, goal: 'Publish the launch kit', success_criteria: ['Three assets approved'],
+      todos: ['Draft the brief'],
+    }, Object.keys((definition.inputSchema as { properties: object }).properties));
+    const body = JSON.parse((await executor.execute(input, {} as never)).content);
+    expect(body).toMatchObject({
+      ok: true, instructions_saved: true, goal_saved: true, todos_created: 1,
+      applies: archive ? 'when_this_turn_ends' : 'now',
+    });
+    const pid = body.project_id;
+    expect(await projects.readProjectInstructions(UID, pid)).toMatchObject({ content: rules });
+    expect(await goals.readProjectGoal(UID, pid)).toMatchObject({
+      goal: 'Publish the launch kit', success_criteria: ['Three assets approved'], status: 'active',
+    });
+    expect((await tasks.listTasks(UID, pid)).map(task => task.content)).toEqual(['Draft the brief']);
+    expect((await tasks.listTasks(UID, '__global__')).length).toBe(0);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBeFalsy();
+    await filing.drainConversationFiling(UID, cid);
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id || null).toBe(archive ? pid : null);
+    const later = await chats.createConversation(UID, { projectId: pid });
+    expect((await chats.getConversationMetadata(UID, later.conversation_id))?.project_id).toBe(pid);
+    // These are the owning readers used by the next runner's stable prefix.
+    expect(projects.formatProjectInstructionsForSystemPrompt(UID, pid)).toContain(rules);
+    expect(goals.formatProjectGoalForSystemPrompt(UID, pid, { usage: true })).toContain('Publish the launch kit');
+  });
+
+  it('keeps existing-project and concurrently saved rules when creating another independent project', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const original = await projects.createProject(UID, 'Existing context');
+    if (!original.ok) throw new Error('project fixture failed');
+    const originalId = original.project.project_id;
+    await projects.writeProjectInstructions(UID, originalId, 'Keep original rules');
+    const cid = (await chats.createConversation(UID, { projectId: originalId })).conversation_id;
+    const edit = projects.editProjectInstructions;
+    vi.spyOn(projects, 'editProjectInstructions').mockImplementationOnce(async (uid, pid, oldText, text) => {
+      await projects.writeProjectInstructions(uid, pid, 'Rule saved during creation');
+      return edit(uid, pid, oldText, text);
+    });
+    const { body } = await call(cid, { action: 'create', name: 'New context', instructions: 'Requested rule' }, originalId);
+    expect(body).toMatchObject({ ok: true, instructions_saved: true });
+    expect(await projects.readProjectInstructions(UID, body.project_id))
+      .toMatchObject({ content: 'Rule saved during creation\nRequested rule' });
+    expect(await projects.readProjectInstructions(UID, originalId)).toMatchObject({ content: 'Keep original rules' });
+    expect((await chats.getConversationMetadata(UID, cid))?.project_id).toBe(originalId);
+  });
+
+  it.each(['refused', 'throws'])('retains the project, goal and backlog when rules saving %s, without replay or raw errors', async failure => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const goals = await import('../../../src/main/features/project_goal');
+    const tasks = await import('../../../src/main/features/project_tasks');
+    const writer = vi.spyOn(projects, 'editProjectInstructions');
+    if (failure === 'refused') writer.mockResolvedValue({ ok: false, error: 'read_failed' });
+    else writer.mockRejectedValue(new Error('private injected path and content'));
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const { body } = await call(cid, {
+      action: 'create', name: 'Partial context', instructions: 'Keep citations',
+      goal: 'Publish kit', todos: ['Draft brief'],
+    });
+    expect(body).toMatchObject({ ok: true, instructions_saved: false, goal_saved: true, todos_created: 1 });
+    expect(body.instructions_error).toBe(failure === 'refused' ? 'read_failed' : 'write_failed');
+    expect(JSON.stringify(body)).not.toContain('private injected');
+    expect(writer).toHaveBeenCalledTimes(1);
+    expect(await projects.listProjects(UID)).toHaveLength(1);
+    expect(await projects.readProjectInstructions(UID, body.project_id)).toMatchObject({ content: '' });
+    expect(await goals.readProjectGoal(UID, body.project_id)).toMatchObject({ goal: 'Publish kit' });
+    expect(await tasks.listTasks(UID, body.project_id)).toHaveLength(1);
+  });
+
+  it('reports goal failure separately while keeping saved rules and to-dos', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const goals = await import('../../../src/main/features/project_goal');
+    const tasks = await import('../../../src/main/features/project_tasks');
+    vi.spyOn(goals, 'saveProjectGoal').mockResolvedValue({ ok: false, error: 'write_failed' });
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    const { body } = await call(cid, {
+      action: 'create', name: 'Partial goal', instructions: 'Keep citations', goal: 'Publish kit', todos: ['Draft brief'],
+    });
+    expect(body).toMatchObject({ ok: true, instructions_saved: true, goal_saved: false, todos_created: 1 });
+    expect(await projects.readProjectInstructions(UID, body.project_id)).toMatchObject({ content: 'Keep citations' });
+    expect(await goals.readProjectGoal(UID, body.project_id)).toBeNull();
+    expect(await tasks.listTasks(UID, body.project_id)).toHaveLength(1);
+  });
+
+  it('uses the existing UTF-16 bound without clipping and refuses oversized rules before creating or filing', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const filing = await import('../../../src/main/features/conversation_filing');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    for (const instructions of ['x'.repeat(3999), '𠮷'.repeat(2000)]) {
+      const { body } = await call(cid, { action: 'create', name: 'Bounded rules', instructions });
+      expect(body).toMatchObject({ ok: true, instructions_saved: true });
+      expect(await projects.readProjectInstructions(UID, body.project_id)).toMatchObject({ content: instructions });
+    }
+    const before = await projects.listProjects(UID);
+    const refused = await call(cid, { action: 'create', archive_current_task: true, name: 'Oversized rules', instructions: '𠮷'.repeat(2000) + 'x' });
+    expect(refused.raw.isError).toBe(true);
+    expect(refused.body.error).toContain('instructions');
+    expect(await projects.listProjects(UID)).toHaveLength(before.length);
+    expect(filing.hasPendingConversationFiling(UID, cid)).toBe(false);
+  });
+
+  it('keeps old calls compatible, treats blank rules as absent, and does not edit rules on other actions', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const projects = await import('../../../src/main/features/projects');
+    const cid = (await chats.createConversation(UID, {})).conversation_id;
+    for (const extra of [{}, { instructions: '' }, { instructions: ' \n ' }]) {
+      const { body } = await call(cid, { action: 'create', name: 'Plain context', ...extra });
+      expect(body.ok).toBe(true);
+      expect(body).not.toHaveProperty('instructions_saved');
+      expect(body).not.toHaveProperty('goal_saved');
+      expect(await projects.readProjectInstructions(UID, body.project_id)).toMatchObject({ content: '' });
+    }
+    const pid = (await projects.listProjects(UID))[0].project_id;
+    const inside = (await chats.createConversation(UID, { projectId: pid })).conversation_id;
+    const changed = await call(inside, { action: 'set_goal', goal: 'Ship kit', instructions: 'Unused rule' }, pid);
+    expect(changed.body).toMatchObject({ ok: true, ignored_fields: ['instructions'] });
+    expect(await projects.readProjectInstructions(UID, pid)).toMatchObject({ content: '' });
   });
 });

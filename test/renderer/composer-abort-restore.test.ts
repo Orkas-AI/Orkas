@@ -241,7 +241,10 @@ describe('composer restore after a user stop', () => {
     expect(context._restoreSentComposerSnapshot('conv-background')).toBe(true);
 
     expect(input.value).toBe('');
-    expect(attachmentsByCid.has('conv-background')).toBe(false);
+    expect(attachmentsByCid.get('conv-background')).toEqual([
+      expect.objectContaining({ name: 'brief.png', status: 'ready', reused: true }),
+    ]);
+    expect(attachmentsByCid.get('conv-open')).toEqual([{ name: 'other-task-notes.md', status: 'ready' }]);
     expect(JSON.parse(stored.get('draft:conv-background')!)).toMatchObject({
       text: 'tighten the intro [skill:writer]',
     });

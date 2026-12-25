@@ -176,6 +176,28 @@ describe('inline history cleanup', () => {
     });
     expect(h.manageLog.info).not.toHaveBeenCalled();
   });
+  it('marks only the removing account and task, and stops polling only after deletion', async () => {
+    const h = harness();
+    const original = h.invoke.getMockImplementation()!;
+    const stop = h.scope.stopPolling = vi.fn();
+    const seen: boolean[] = [];
+    const removing = h.scope.window.TaskCleanupNavigation.isRemoving;
+    h.invoke.mockImplementation(async (channel, payload) => {
+      if (channel.endsWith('remove')) {
+        seen.push(removing(payload.cid), removing('other'));
+        h.scope.currentUserId = 'other';
+        seen.push(removing(payload.cid));
+        h.scope.currentUserId = 'u1';
+        if (payload.cid === 'two') throw new Error('backup unavailable');
+      }
+      return original(channel, payload);
+    });
+    await h.show(); await h.check(null, true); await h.click('prepare'); await h.click('confirm');
+    expect(seen).toEqual([true, false, false, true, false, false]);
+    expect(stop.mock.calls).toEqual([['one']]);
+    expect(removing('one')).toBe(false);
+    expect(removing('two')).toBe(false);
+  });
   it('retries only failed tasks after a partial success', async () => {
     const h = harness(); await h.show(); await h.check(null, true);
     const original = h.invoke.getMockImplementation()!;

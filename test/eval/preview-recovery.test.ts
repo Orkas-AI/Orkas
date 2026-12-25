@@ -204,3 +204,17 @@ describe('case-owned Electron navigation failures', () => {
     expect(analyzeWebAppLogs(log + '[main:stderr] unexpected native error', [receipt]).passed).toBe(false);
   });
 });
+
+it('acknowledges only the exact case-owned context failure while retaining other errors', () => {
+  const line = '[12:00:00.001] [error] [ (console)] [agent-runner] context overflow with nothing to recover {';
+  const log = `[main:stderr] ${line}\n  phase: 'context_overflow'\n}\n=== app log ===\n${line.replace('[12:', '[2026-12-12 12:')}\n  phase: 'context_overflow'\n}\n`;
+  const receipt = { start: 1, end: 1, diagnosticIndex: 0, reason: 'expected-context-overflow' as const,
+    messageHash: createHash('sha256').update(line).digest('hex') };
+  expect(analyzeWebAppLogs(log).passed).toBe(false);
+  expect(analyzeWebAppLogs(log, [receipt])).toMatchObject({ passed: true, coveragePassed: true,
+    expectedContextOverflowCount: 1, originalLevelCounts: { error: 2 } });
+  expect(() => analyzeWebAppLogs(log.replaceAll('nothing to recover', 'unrelated failure'), [receipt])).toThrow();
+  expect(analyzeWebAppLogs(log + `[main:stderr] ${line.replace('12:00:00.001', '12:00:00.002')}\n`, [receipt]).passed).toBe(false);
+  expect(() => analyzeWebAppLogs(log, [{ ...receipt, messageHash: '0'.repeat(64) }])).toThrow();
+  expect(() => analyzeWebAppLogs(log.split('===')[0], [receipt])).toThrow();
+});

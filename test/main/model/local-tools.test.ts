@@ -426,6 +426,28 @@ describe('local-tools › identity', () => {
 });
 
 describe('local-tools › publish_outputs', () => {
+  it('describes the path array without changing the published selection on malformed input', async () => {
+    const { lt } = await loadModules();
+    const published: string[][] = [];
+    const publish = lt.createLocalTools({ onOutputsPublished: paths => {
+      published.push(paths);
+      return paths;
+    } }).find(tool => tool.name === 'publish_outputs')!;
+    const ctx = makeCtx();
+    const paths = [path.join(tmpDir, 'report.txt')];
+    await publish.execute({ paths }, ctx);
+    for (const input of [{}, { paths: 'report.txt' }]) {
+      const result = await publish.execute(input, ctx);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content)).toMatchObject({
+        code: 'E_BAD_INPUT', issues: [{ field: 'paths', expected: expect.stringContaining('array of file path strings') }],
+      });
+    }
+    expect(published).toEqual([paths]);
+    await publish.execute({ paths: [] }, ctx);
+    expect(published).toEqual([paths, []]);
+  });
+
   it('rejects an oversized final selection before replacing any published files', async () => {
     const { lt } = await loadModules();
     let published: string[] = [];
@@ -565,7 +587,7 @@ describe('local-tools › publish_outputs', () => {
     }, makeCtx());
 
     expect(res.isError).toBeFalsy();
-    expect(onOutputsPublished).toHaveBeenCalledWith([
+    expect(onOutputsPublished.mock.calls[0][0]).toEqual([
       path.join(tmpDir, 'out', 'report.pdf'),
       path.join(tmpDir, 'deck.pptx'),
     ]);
@@ -586,9 +608,9 @@ describe('local-tools › publish_outputs', () => {
 
     expect(res.isError).toBeFalsy();
     expect(JSON.parse(res.content)).toMatchObject({ published: 0, requested: 1, outputs: [], status: 'incomplete',
-      next_action: expect.stringMatching(/check.*paths/i) });
+      rejected: [{ index: 0, reason: 'not_eligible' }] });
     expect(onOutputsPublished).toHaveBeenCalledTimes(1);
-    expect(onOutputsPublished).toHaveBeenCalledWith([path.join(tmpDir, 'not-eligible.xlsx')]);
+    expect(onOutputsPublished).toHaveBeenCalledWith([path.join(tmpDir, 'not-eligible.xlsx')], expect.any(Object));
   });
 
   it('returns usable references only for requested files accepted by the host', async () => {
@@ -3182,7 +3204,10 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
       const { lt, perm, bashPerms } = await loadWithBashPerms();
       const bin = path.join(tmpDir, 'git-fixture-bin');
       const marker = path.join(tmpDir, 'git-push.txt');
-      writeFakeCommand(bin, 'git', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '));`);
+      // The host reads the target repository's push configuration before a
+      // Trusted push (1216-S1-26); this fixture has none, like a missing key.
+      writeFakeCommand(bin, 'git', `const args = process.argv.slice(2); if (args.includes('config')) process.exit(1);
+require('node:fs').appendFileSync(${JSON.stringify(marker)}, args.join(' '));`);
       const ctx = makeCtx({ ORKAS_PATH_PREPEND: `${bin}${path.delimiter}${path.dirname(TEST_NODE)}` });
       const tool = lt.createLocalTools(OPTS).find((item) => item.name === toolName)!;
       let prompted: any = null;
@@ -3214,9 +3239,150 @@ describe('local-tools › bash sensitive approval modes (e2e)', () => {
         expect(prompted).toBeNull();
         expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
 
+        for (const command of ['git push --force-with-lease origin main', 'git push origin :old',
+          'git -c remote.origin.mirror=true push origin', 'git -c remote.origin.push=+HEAD:main push origin']) {
+          prompted = null;
+          expect((await invoke(command)).content).toContain('E_BASH_RISK_DENIED');
+          expect(prompted?.reasons).toEqual(expect.arrayContaining(['external_mutation', 'destructive']));
+          expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
+        }
+
+        // 1216-S1-2: Git configuration set in the shell is not visible in the push itself.
+        prompted = null;
+        const configured = process.platform === 'win32'
+          ? "$env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'remote.origin.mirror'; $env:GIT_CONFIG_VALUE_0 = 'true'; git push origin"
+          : 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.mirror GIT_CONFIG_VALUE_0=true git push origin';
+        expect((await invoke(configured)).content).toContain('E_BASH_RISK_DENIED');
+        expect(prompted?.reasons).toContain('external_mutation');
+        expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
+
         expect((await invoke('git push origin main; docker push example.invalid/image')).content).toContain('E_BASH_RISK_DENIED');
         expect(prompted?.external_mutations).toEqual([{ kind: 'remote_publish', action: 'push image' }]);
         expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main');
+        if (toolName === 'bash') {
+          // Configuration that cannot make the push destructive keeps it ordinary.
+          prompted = null;
+          const ordinary = await invoke('git -c user.name=fixture push origin main');
+          expect(ordinary.isError, ordinary.content).toBeFalsy();
+          expect(prompted).toBeNull();
+          expect(fs.readFileSync(marker, 'utf8')).toBe('push origin main-c user.name=fixture push origin main');
+        }
+      } finally {
+        bashPerms._setBroadcastForTest(null);
+        if (sessionId) await tool.execute({ action: 'close', session_id: sessionId }, ctx);
+      }
+    },
+  );
+  // A host that refuses to start processes cannot read Git
+  // configuration: the read is unknown, as for an unresolved repository, and
+  // the command is classified, not crashed.
+  it.runIf(process.platform !== 'win32')('treats a refused Git configuration read as unknown configuration', async () => {
+    const { lt, perm, bashPerms } = await loadWithBashPerms();
+    const childProcess = await import('node:child_process');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const real = childProcess.default.execFile;
+    const prompts: any[] = [];
+    bashPerms._setBroadcastForTest((_ch: string, info: any) => {
+      prompts.push(info);
+      bashPerms.respond(info.request_id, 'deny');
+    });
+    childProcess.default.execFile = (() => {
+      throw Object.assign(new Error('process launch is not available'), { code: 'E_HOST_UNSUPPORTED' });
+    }) as any;
+    syncBuiltinESMExports();
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'repo'));
+      perm.setLocalExecMode('all_files_auto');
+      const tool = lt.createLocalTools(OPTS).find((item) => item.name === 'bash')!;
+      const result = await tool.execute({ command: 'git -C repo push origin HEAD:refs/heads/elsewhere' }, makeCtx());
+      expect(result.content).toContain('E_BASH_RISK_DENIED');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].reasons).toContain('external_mutation');
+    } finally {
+      childProcess.default.execFile = real;
+      syncBuiltinESMExports();
+      bashPerms._setBroadcastForTest(null);
+    }
+  });
+
+  // 1216-S1-26: configuration persisted by an earlier call can make a plain
+  // push mirror, forced or deleting, and a persisted alias can run a push.
+  // The host reads the target repository's effective configuration with Git.
+  it.runIf(process.platform !== 'win32').each(['interactive_cli', 'bash'])(
+    'reads persisted Git configuration before %s pushes in Trusted mode',
+    async (toolName) => {
+      const { lt, perm, bashPerms } = await loadWithBashPerms();
+      const { execFileSync } = await import('node:child_process');
+      const home = path.join(tmpDir, 'home');
+      fs.mkdirSync(home);
+      const isolated = { HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', args, {
+        cwd, env: { ...process.env, ...isolated }, stdio: ['ignore', 'pipe', 'pipe'],
+      }).toString();
+      const remote = path.join(tmpDir, 'remote.git');
+      git(tmpDir, 'init', '-q', '--bare', remote);
+      const repo = (name: string, ...settings: string[][]) => {
+        const dir = path.join(tmpDir, name);
+        git(tmpDir, 'init', '-q', dir);
+        git(dir, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', name);
+        git(dir, 'remote', 'add', 'origin', remote);
+        for (const setting of settings) git(dir, 'config', ...setting);
+        return dir;
+      };
+      const plain = repo('plain');
+      git(plain, 'push', '-q', 'origin', 'HEAD:refs/heads/keep');
+      repo('mirror', ['remote.origin.mirror', 'true']);
+      repo('forced', ['remote.origin.push', '+HEAD:refs/heads/keep']);
+      repo('deleting', ['--add', 'remote.origin.push', ':refs/heads/keep']);
+      repo('aliased', ['alias.publish', 'push --mirror']);
+      const refs = () => git(tmpDir, 'ls-remote', remote);
+      const before = refs();
+      const ctx = makeCtx(isolated);
+      const tool = lt.createLocalTools(OPTS).find((item) => item.name === toolName)!;
+      const prompts: any[] = [];
+      let sessionId: string | undefined;
+      bashPerms._setBroadcastForTest((_ch: string, info: any) => {
+        prompts.push(info);
+        bashPerms.respond(info.request_id, 'deny');
+      });
+      try {
+        const invoke = (command: string) => tool.execute({ action: 'start', command }, ctx);
+        perm.setLocalExecMode('all_files_auto');
+        for (const [command, destructive] of [
+          ['git -C mirror push origin', false], ['cd forced && git push origin', false],
+          ['git --git-dir=deleting/.git push origin', false], ['git -C aliased publish origin', true],
+          ['cd "$UNKNOWN_REPO" && git push origin HEAD:refs/heads/elsewhere', false],
+        ] as const) {
+          prompts.length = 0;
+          const denied = await invoke(command);
+          expect(denied.content, command).toContain('E_BASH_RISK_DENIED');
+          expect(prompts, command).toHaveLength(1);
+          expect(prompts[0].reasons, command).toContain('external_mutation');
+          if (destructive) expect(prompts[0].reasons, command).toContain('destructive');
+          expect(refs(), command).toBe(before);
+        }
+
+        // A persisted alias is classified in the approval modes too.
+        perm.setLocalExecMode('all_files_approval');
+        prompts.length = 0;
+        expect((await invoke('git -C aliased publish origin')).content).toContain('E_BASH_RISK_DENIED');
+        expect(prompts[0]?.reasons).toEqual(expect.arrayContaining(['external_mutation', 'destructive']));
+        expect(refs()).toBe(before);
+
+        // A repository without such configuration keeps an ordinary push.
+        perm.setLocalExecMode('all_files_auto');
+        prompts.length = 0;
+        const started = await invoke('git -C plain push -q origin HEAD:refs/heads/plain');
+        expect(started.isError, started.content).toBeFalsy();
+        if (toolName === 'interactive_cli') {
+          sessionId = JSON.parse(started.content).session_id;
+          await vi.waitFor(async () => {
+            const observed = await tool.execute({ action: 'read', session_id: sessionId }, ctx);
+            expect(JSON.parse(observed.content)).toMatchObject({ status: 'exited', exit_code: 0 });
+          }, { timeout: 10_000 });
+        }
+        expect(prompts).toEqual([]);
+        expect(refs()).toContain('refs/heads/plain');
       } finally {
         bashPerms._setBroadcastForTest(null);
         if (sessionId) await tool.execute({ action: 'close', session_id: sessionId }, ctx);
@@ -4527,6 +4693,280 @@ async function bashRiskGate(mode: 'workspace_approval' | 'all_files_approval' | 
   return { bash, prompts, reset: () => bashPerms._setBroadcastForTest(null) };
 }
 
+it('lets Trusted check a remote service repeatedly but asks before changing it', async () => {
+  const { bash, prompts, reset } = await bashRiskGate('all_files_auto');
+  const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+  const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'active' });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const read = await bash.execute({ command: 'ssh example.invalid "systemctl status demo"' }, makeCtx());
+      expect(read.isError).toBeFalsy();
+    }
+    expect(prompts).toEqual([]);
+    const write = await bash.execute({ command: 'ssh example.invalid "systemctl restart demo"' }, makeCtx());
+    expect(write.content).toContain('E_BASH_RISK_DENIED');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].reasons).toContain('external_mutation');
+    expect(execute).toHaveBeenCalledTimes(2);
+  } finally {
+    execute.mockRestore();
+    reset();
+  }
+});
+
+it.each(['workspace_approval', 'all_files_approval', 'all_files_auto'] as const)(
+  'checks query and multi-page navigation decisions before dispatch in %s', async mode => {
+    const { bash, prompts, reset } = await bashRiskGate(mode, 'darwin');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'ok' });
+    const page = 'https://example.invalid/a';
+    const pages = `open ${page} "https://example.invalid/b%20c"`;
+    try {
+      for (const command of [
+        `curl -D - ${page}`, `curl -G --data-urlencode "q=one two" ${page}`,
+        `curl --get -d q=demo ${page}`, `curl.exe --get -d q=demo ${page}`, pages,
+        `curl -H "Accept: application/json" -G -d q=demo ${page}`,
+      ]) {
+        const result = await bash.execute({ command }, makeCtx());
+        if (mode === 'all_files_auto') {
+          expect(result.isError, command).toBeFalsy();
+          expect(execute).toHaveBeenCalledTimes(1);
+          expect(prompts).toHaveLength(0);
+        } else {
+          expect(result.content, command).toContain('E_BASH_RISK_DENIED');
+          expect(execute).not.toHaveBeenCalled();
+          expect(prompts).toHaveLength(1);
+        }
+        prompts.length = 0;
+        execute.mockClear();
+      }
+      for (const command of [
+        `${pages} mailto:team@example.invalid`, `${pages} run.command`,
+        `open -a Safari ${page} ${page}`, `open ${page} https://user@example.invalid`,
+        `${pages}; curl -d q=demo ${page}`, `curl -D - -X PUT ${page}`,
+        `curl -H "Accept: application/json" -d q=demo ${page}`,
+      ]) {
+        const denied = await bash.execute({ command }, makeCtx());
+        expect(denied.content, command).toContain('E_BASH_RISK_DENIED');
+        expect(prompts).toHaveLength(1);
+        expect(execute).not.toHaveBeenCalled();
+        prompts.length = 0;
+      }
+    } finally {
+      execute.mockRestore();
+      reset();
+    }
+  });
+
+it('checks the header output path before a curl read in Cautious', async () => {
+  const { bash, prompts, reset } = await bashRiskGate('workspace_approval');
+  try {
+    const outside = path.join(path.dirname(tmpDir), 'headers.txt');
+    const result = await bash.execute({ command: `curl -D "${outside}" https://example.invalid` }, makeCtx());
+    expect(result.content).toContain('E_BASH_PATH_OUT_OF_SCOPE');
+    expect(prompts).toHaveLength(0);
+  } finally { reset(); }
+});
+
+it.each(['workspace_approval', 'all_files_approval', 'all_files_auto'] as const)(
+  'limits ordinary external operations to Trusted before dispatch in %s', async mode => {
+    const { bash, prompts, reset } = await bashRiskGate(mode, 'darwin');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'ok' });
+    const calendar = 'https://www.googleapis.com/calendar/v3/freeBusy';
+    const gmail = 'https://gmail.googleapis.com/gmail/v1/users/me';
+    const search = `curl -q -sS --json '{"requests":[]}' https://graph.microsoft.com/v1.0/search/query`;
+    const pg = 'psql -X -h /tmp -d postgres -c';
+    const create = 'CREATE TEMP TABLE notes (id int, value text);';
+    const batch = `"${create} INSERT INTO pg_temp.notes VALUES (1, 'a')"`;
+    const query = '-G -d q=docs https://example.invalid';
+    const allowed = [
+      search,
+      `curl -q --max-time 20 ${query}`, `curl -q --connect-timeout 5 ${query}`, `curl -q -m 20 ${query}`,
+      'curl -q -D - --max-time 10 https://example.invalid',
+      search.replace('-sS', '--max-time 20'),
+      search.replace('-sS', '-X POST -H "Content-Type: application/json; charset=utf-8"'),
+      'open -g https://example.invalid https://example.org', 'open --background https://example.invalid',
+      `psql -X -q -h /tmp -d postgres -c ${batch}`, `psql -X -d postgres -h /tmp -c ${batch}`,
+      `psql -X -v ON_ERROR_STOP=1 -h /tmp -d postgres -c ${batch}`,
+      `psql -h /tmp -d postgres -XqAtc ${batch}`, `curl -q -sSm 10 ${query}`,
+      `curl -X POST -H "Content-Type: application/json" -d '{"items":[]}' ${calendar}`,
+      `curl --json '{"message":{"raw":"QQ=="}}' ${gmail}/drafts`,
+      `curl --json '{"name":"Work"}' ${gmail}/labels`,
+      `${pg} "${create} INSERT INTO pg_temp.notes VALUES (1, 'a'); UPDATE pg_temp.notes SET value = 'b' WHERE id = 1; SELECT * FROM pg_temp.notes"`,
+    ];
+    const held = [
+      `curl -q --max-time 20 ${query} -X POST`, `curl -q -m 5 ${query} --next -d a=b https://example.invalid`,
+      `curl -q --max-time 20 --json '{}' ${gmail}/drafts/send`,
+      'open -g https://example.invalid mailto:team@example.invalid', 'open -g -a Safari https://example.invalid',
+      `psql -X -h /tmp -d postgres -q -c ${batch.replace('pg_temp.', 'public.')}`,
+      `psql -X -h /tmp -d postgres -e -c "UPDATE notes SET id = 1"`,
+      `psql -X -h /tmp -d postgres -q -c ${batch} -c "DELETE FROM notes"`,
+      `psql -X -h /tmp -d postgres -qAtc ${batch.replace('pg_temp.', 'public.')}`,
+      `${search}; curl -X DELETE https://example.invalid`, `ssh host "${search}"`,
+      `curl --json '{}' ${gmail}/drafts/send`, `curl --json '{}' ${gmail}/messages/send`,
+      `curl --json '{}' ${calendar} --next -d a=1 https://example.invalid`,
+      `curl -L -d '{}' ${calendar}`, `curl --json @private.json ${calendar}`,
+      `${pg} "UPDATE notes SET value = 'b' WHERE id = 1"`,
+      `${pg} "${create} INSERT INTO notes VALUES (1, 'a')"`,
+      `${pg} "${create} INSERT INTO public.notes VALUES (1, 'a')"`,
+      'scp report.txt host:reports/', 'ssh host "mv a b"', 'systemctl restart demo',
+    ];
+    try {
+      for (const command of [...allowed, ...held]) {
+        const result = await bash.execute({ command }, makeCtx({ HOME: tmpDir }));
+        if (mode === 'all_files_auto' && allowed.includes(command)) {
+          expect(result.isError, command).toBeFalsy();
+          expect(execute, command).toHaveBeenCalledOnce();
+          expect(prompts, command).toHaveLength(0);
+        } else {
+          expect(result.content, command).toContain('E_BASH_RISK_DENIED');
+          expect(prompts, command).toHaveLength(1);
+          expect(execute, command).not.toHaveBeenCalled();
+        }
+        prompts.length = 0;
+        execute.mockClear();
+      }
+    } finally { execute.mockRestore(); reset(); }
+  });
+
+it.each(['workspace_approval', 'all_files_approval', 'all_files_auto'] as const)(
+  'Trusted reads and scoped package changes respect the active mode in %s', async mode => {
+    const { bash, prompts, reset } = await bashRiskGate(mode, 'darwin');
+    const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+    const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'ok' });
+    const alias = path.join(tmpDir, 'alias');
+    // 1216-S1-5: a local service read has no finding in any mode.
+    const reads = ['systemctl status restart', 'pm2 logs start --lines 5', 'systemctl --lines 5 status restart',
+      'systemctl show stop -pActiveState'];
+    const eligible = ['brew tap', 'cargo install --root=./tools ripgrep', 'conda create --prefix=./env python',
+      'ssh host "ls -l /tmp 2>/dev/null"',
+      'ssh host "systemctl is-active web > /dev/null 2>&1"',
+      'ssh host "systemctl status restart"', 'ssh user@host "systemctl status restart 2>/dev/null"',
+      'ssh user@host systemctl --no-pager status restart', 'ssh -p 2222 host "pm2 logs start --nostream"',
+      'ssh -T -p2222 host "git status --short >/dev/null"',
+      'psql -X -c "EXPLAIN VERBOSE INSERT INTO notes (id) VALUES (1)"',
+      'curl -q -G -d id=1 -w "%{http_code}\\n" -A "Test/2.0 (macOS)" https://example.invalid',
+      'ssh host "curl -q -G -d page=1 https://example.invalid"',
+      'curl -q -G -d q=one --retry 2 https://example.invalid',
+      'psql -c "EXPLAIN UPDATE notes SET value=1"', 'psql -XqAtc "EXPLAIN (ANALYZE FALSE) DELETE FROM notes"',
+      'curl -q -D - -o /dev/null -w "%{http_code}" https://example.invalid',
+      'curl -q -G -d x=1 --no-progress-meter --url https://example.invalid'];
+    const held = ['brew tap foo/bar', 'cargo install --root=../tools ripgrep', 'conda create --prefix=../env python',
+      'systemctl restart web', 'pm2 restart start', 'ssh host "systemctl restart web >/dev/null"',
+      'ssh -T -p2222 host "systemctl restart web"', 'systemctl --lines 5 restart web',
+      'psql -X -c "EXPLAIN ANALYZE INSERT INTO notes (id) VALUES (1)"',
+      'curl -q -d id=1 -w "%{http_code}\\n" -A "Test/2.0 (macOS)" https://example.invalid',
+      'ssh host "systemctl status restart > file"', 'ssh host "systemctl status restart; pm2 start app"',
+      'psql -c "EXPLAIN ANALYZE UPDATE notes SET value=1"', 'psql -c "EXPLAIN DELETE FROM notes; DELETE FROM notes"',
+      'ssh user@host systemctl --no-pager restart web', 'curl -q -d q=one --retry 2 https://example.invalid',
+      'ssh host "ls > report 2>/dev/null"', 'curl -q -i -d x=1 https://example.invalid',
+      'curl -q -D - --max-time 5 -o report https://example.invalid'];
+    try {
+      fs.symlinkSync(path.dirname(tmpDir), alias, process.platform === 'win32' ? 'junction' : 'dir');
+      held.push('cargo install --root=./alias/tools pkg', 'conda create --prefix=./alias/../env python');
+      for (const command of [...reads, ...eligible, ...held]) {
+        const result = await bash.execute({ command }, makeCtx({ HOME: tmpDir }));
+        const allow = reads.includes(command) || (mode === 'all_files_auto' && eligible.includes(command));
+        const outside = mode === 'workspace_approval' && command.includes('-o /dev/null');
+        expect(prompts, command).toHaveLength(allow || outside ? 0 : 1);
+        expect(execute, command).toHaveBeenCalledTimes(allow ? 1 : 0);
+        if (!allow) expect(result.content, command).toContain(outside ? 'E_BASH_PATH_OUT_OF_SCOPE' : 'E_BASH_RISK_DENIED');
+        prompts.length = 0;
+        execute.mockClear();
+      }
+    } finally {
+      execute.mockRestore();
+      reset();
+      // Remove the link itself before recursive cleanup of the temporary workspace.
+      if (fs.lstatSync(alias, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(alias);
+    }
+  });
+
+describe('compound shell approval', () => {
+  const check = 'systemctl status restart';
+  const change = 'systemctl restart demo';
+  const plan = 'psql -X -c "EXPLAIN DELETE FROM notes"';
+  const query = 'curl -q -G -d page=1 --retry 2 https://example.invalid';
+  const remote = 'ssh -T host "systemctl status stop"';
+
+  it.each(['workspace_approval', 'all_files_approval', 'all_files_auto'] as const)(
+    'keeps both entrances consistent for reads and changes in %s', async mode => {
+      const { bash, prompts, reset } = await bashRiskGate(mode, 'darwin');
+      const { createLocalTools } = await import('../../../src/main/model/core-agent/local-tools');
+      const cli = createLocalTools({ userId: 'u1', cid: 'c1', agentId: 'a1', hostPlatform: 'darwin' })
+        .find(t => t.name === 'interactive_cli')!;
+      const backend = await import('../../../src/main/model/core-agent/interactive-cli-sessions');
+      const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+      const view = { session_id: 'test', status: 'exited', exit_code: 0, urls: [], output: 'ok' } as any;
+      const start = vi.spyOn(backend, 'startInteractiveCliSession').mockReturnValue(view);
+      const read = vi.spyOn(backend, 'readInteractiveCliSession').mockReturnValue(view);
+      const run = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'ok' });
+      // 1216-S1-5: service reads alone have no finding in any mode.
+      const serviceReads = [check + ' && systemctl status stop', 'systemctl status demo && ' + check];
+      const reads = [...serviceReads, plan + ' || ' + query, remote + '; ' + check, query + ' && ' + plan + ' && ' + remote];
+      const mixed = [check + ' && ' + change, change + ' && ' + check, plan + '; ' + change,
+        query + ' && ' + change, remote + ' || ' + change];
+      try {
+        for (const tool of [bash, cli]) {
+          for (const command of [...reads, ...mixed]) {
+            const result = await tool.execute(tool === bash ? { command } : { action: 'start', command }, makeCtx({ HOME: tmpDir }));
+            const allow = serviceReads.includes(command) || (reads.includes(command) && mode === 'all_files_auto');
+            expect.soft(prompts.length, command).toBe(allow ? 0 : 1);
+            expect.soft(run.mock.calls.length + start.mock.calls.length, command).toBe(allow ? 1 : 0);
+            if (!allow) expect.soft(result.content, command).toContain('E_BASH_RISK_DENIED');
+            if (mode === 'all_files_auto' && !allow) {
+              expect.soft(prompts[0]?.external_mutations, command).toEqual([
+                { kind: 'service_change', action: 'restart', target: 'demo' },
+              ]);
+              const risks = prompts[0]?.key_facts?.filter((fact: any) => fact.reason === 'external_mutation');
+              expect.soft(risks?.map((fact: any) => fact.detail), command).toEqual(['"systemctl" "restart" "demo"']);
+            }
+            prompts.length = 0;
+            run.mockClear();
+            start.mockClear();
+          }
+        }
+      } finally { run.mockRestore(); start.mockRestore(); read.mockRestore(); reset(); }
+    });
+
+  it('shows both changes and runs no part of a rejected list', async () => {
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto', 'darwin');
+    try {
+      const command = 'echo ran > marker; false && systemctl restart demo && systemctl stop second';
+      const result = await bash.execute({ command }, makeCtx());
+      expect(result.content).toContain('E_BASH_RISK_DENIED');
+      expect(fs.existsSync(path.join(tmpDir, 'marker'))).toBe(false);
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].external_mutations).toEqual([
+        { kind: 'service_change', action: 'restart', target: 'demo' },
+        { kind: 'service_change', action: 'stop', target: 'second' },
+      ]);
+    } finally { reset(); }
+  });
+});
+
+it('lets Trusted check a remote service repeatedly but asks before changing it', async () => {
+  const { bash, prompts, reset } = await bashRiskGate('all_files_auto');
+  const { bashTool } = await import('../../../src/core-agent/src/tools/builtin');
+  const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: 'active' });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const read = await bash.execute({ command: 'ssh example.invalid "systemctl status demo"' }, makeCtx());
+      expect(read.isError).toBeFalsy();
+    }
+    expect(prompts).toEqual([]);
+    const write = await bash.execute({ command: 'ssh example.invalid "systemctl restart demo"' }, makeCtx());
+    expect(write.content).toContain('E_BASH_RISK_DENIED');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].reasons).toContain('external_mutation');
+    expect(execute).toHaveBeenCalledTimes(2);
+  } finally {
+    execute.mockRestore();
+    reset();
+  }
+});
+
 describe('local-tools › bash commands inside control flow', () => {
   // 2026-12-03 review (1203-S1-13): the risk classifier and the path guard
   // took the first word of each segment as the program, so a delete after
@@ -4656,6 +5096,30 @@ describe('local-tools › commands the risk check reaches through a launcher or 
   // Windows PowerShell can continue after a failed cd followed by a semicolon.
   const canFallThrough = process.platform === 'win32';
   const then = canFallThrough ? ';' : '&&';
+
+  it.each(['darwin', 'win32'] as const)('checks HTTP directory preview scope before dispatch on %s in Trusted', async platform => {
+    const { bash, prompts, reset } = await bashRiskGate('all_files_auto', platform);
+    try {
+      await withExecutor(async execute => {
+        const launchers = [(args: string) => `python -m http.server ${args}`];
+        if (platform === 'win32') launchers.push(args => `Start-Process python -ArgumentList "-m http.server ${args}"`);
+        for (const launch of launchers) {
+          prompts.length = 0;
+          execute.mockClear();
+          const denied = await bash.execute({ command: launch('8000 --bind 0.0.0.0 --directory .') }, makeCtx());
+          expect(denied.content).toContain('E_BASH_RISK_DENIED');
+          expect(prompts).toHaveLength(1);
+          expect(prompts[0].external_mutations).toEqual([expect.objectContaining({ kind: 'external_launch' })]);
+          expect(execute).not.toHaveBeenCalled();
+
+          const local = await bash.execute({ command: launch('8000 --bind 127.0.0.1 --directory .') }, makeCtx());
+          expect(local.content).toBe('ran');
+          expect(prompts).toHaveLength(1);
+          expect(execute).toHaveBeenCalledTimes(1);
+        }
+      });
+    } finally { reset(); }
+  });
 
   it('asks in trusted mode before a package install started through Start-Process, and still opens a document without asking', async () => {
     const { bash, prompts, reset } = await bashRiskGate('all_files_auto', 'win32');

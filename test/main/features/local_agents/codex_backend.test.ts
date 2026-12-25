@@ -12,6 +12,7 @@ import {
   codexBackend,
 } from '../../../../src/main/features/local_agents/backends/codex';
 import * as userInput from '../../../../src/main/features/local_agents/cli_user_input';
+import type { LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -128,6 +129,23 @@ setTimeout(() => process.exit(0), 20000);
   }
 }, 15000);
 
+it('reports a spawn failure for a missing working directory without blaming the executable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-missing-directory-'));
+  const events: any[] = [];
+  try {
+    await codexBackend.run({
+      binPath: process.execPath, prompt: 'never starts', cwd: path.join(dir, 'missing'),
+      signal: new AbortController().signal, timeoutMs: 3000, onEvent: event => events.push(event),
+    });
+    expect(events.filter(event => event.type === 'done')).toEqual([
+      expect.objectContaining({ status: 'failed', failureKind: 'cli_spawn', error: expect.stringMatching(/ENOENT|not found/i), retrySafe: true }),
+    ]);
+    expect(events.at(-1)).not.toHaveProperty('exitCode');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describePosix('local_agents/backends/codex process lifecycle', () => {
   let tempDir = '';
   let fakeCodexPath = '';
@@ -138,16 +156,29 @@ describePosix('local_agents/backends/codex process lifecycle', () => {
     fs.writeFileSync(fakeCodexPath, `#!/usr/bin/env node
 const fs = require('node:fs');
 const specialScenarios = [
+  'turn-error',
   'eof-completed', 'eof-failed', 'eof-interrupted', 'eof-answer', 'eof-truncated',
   'exit-with-child',
+  'exit-initialize',
+  'exit-turn-start',
   'bootstrap-hang',
   'resume-hang',
+  'thread-start-hang',
+  'resume-unavailable',
   'turn-start-hang',
   'protocol-failure',
   'fatal-lingers',
   'success-lingers',
+  'late-answer',
   'interrupted-lingers',
   'idle-lingers',
+  'idle-then-failed',
+  'idle-then-closed',
+  'idle-then-exit',
+  'idle-then-interrupted',
+  'idle-then-active',
+  'idle-then-retrying',
+  'idle-then-system-error',
   'system-error-lingers',
   'system-error-then-failed',
   'thread-closed',
@@ -164,6 +195,8 @@ const specialScenarios = [
   'user-input-146',
   'user-input-151',
   'async-question',
+  'v2-usage',
+  'delta-activity',
   'mcp-elicitation-form',
   'mcp-elicitation-started',
   'mcp-elicitation',
@@ -228,25 +261,25 @@ process.stdin.on('data', (chunk) => {
     const message = JSON.parse(line);
     record(message);
     if (message.method === 'initialize') {
+      if (scenario === 'exit-initialize') process.exit(0);
       experimentalApiEnabled = message.params?.capabilities?.experimentalApi === true;
       if (scenario === 'protocol-failure') {
         send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'unsupported protocol' } });
       } else {
         send({ jsonrpc: '2.0', id: message.id, result: { userAgent: 'fake-codex' } });
       }
-    } else if (message.method === 'model/list') {
-      send({ id: message.id, result: { data: [{ id: 'gpt-6-sol', model: 'gpt-6-sol', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }] } });
     } else if (message.method === 'config/read') {
-      const flag = process.argv.indexOf('--configured-model');
-      const provider = process.argv.indexOf('--configured-provider');
-      send({ id: message.id, result: { config: {
-        model: flag >= 0 ? process.argv[flag + 1] : 'gpt-6.1-sol',
-        model_provider: provider >= 0 ? process.argv[provider + 1] : 'openai',
-      } } });
+      send({ id: message.id, result: { config: { model_provider: 'openai' } } });
     } else if (message.method === 'account/read') {
-      send({ id: message.id, result: { account: { type: process.argv.includes('--api-account') ? 'apiKey' : 'chatgpt' } } });
+      send({ id: message.id, error: { code: -32603, message: 'workspace routing discovery timed out' } });
+    } else if (message.method === 'model/list') {
+      send({ id: message.id, error: { code: -32603, message: 'catalog unavailable' } });
     } else if (message.method === 'thread/resume') {
       if (scenario === 'resume-hang') continue;
+      if (scenario === 'resume-unavailable') {
+        send({ id: message.id, error: { code: -32603, message: 'thread store temporarily unavailable' } });
+        continue;
+      }
       if (rejectUnnegotiatedPermissions(message)) continue;
       if (process.argv.includes('--metadata-only-resume')) {
         // The native 0.145.0 contract can resume without returning its stored
@@ -258,9 +291,16 @@ process.stdin.on('data', (chunk) => {
         }
         continue;
       }
-      send({ jsonrpc: '2.0', id: message.id, error: { code: -32001, message: 'thread expired' } });
+      send({ jsonrpc: '2.0', id: message.id, error: {
+        code: -32600, message: 'no rollout found for thread id ' + message.params.threadId,
+      } });
     } else if (message.method === 'thread/start') {
+      if (scenario === 'thread-start-hang') continue;
       if (rejectUnnegotiatedPermissions(message)) continue;
+      if (message.params.model === 'vendor/unavailable') {
+        send({ id: message.id, error: { code: -32602, message: 'model unavailable' } });
+        continue;
+      }
       // Real 0.146.0 and 0.159.3 schemas omit these retired fields. An
       // adapter must not depend on unknown-field tolerance in a future CLI.
       if (['compactPrompt', 'includeApplyPatchTool', 'persistExtendedHistory'].some(key => key in message.params)) {
@@ -273,7 +313,12 @@ process.stdin.on('data', (chunk) => {
       send({ id: message.id, result: {} });
       send({ method: 'turn/completed', params: { threadId: 'fresh-thread', turn: { id: 'turn-1', status: 'interrupted' } } });
     } else if (message.method === 'turn/start') {
+      if (scenario === 'exit-turn-start') process.exit(7);
       if (scenario === 'turn-start-hang') continue;
+      if (process.argv.includes('--reject-effort') && message.params.effort === 'ultra') {
+        send({ id: message.id, error: { code: -32602, message: 'Unsupported reasoning effort: ultra' } });
+        continue;
+      }
       if (rejectUnnegotiatedPermissions(message)) continue;
       send({ jsonrpc: '2.0', id: message.id, result: { turn: { id: 'turn-1' } } });
       if (scenario === 'exit-with-child') {
@@ -287,6 +332,33 @@ process.stdin.on('data', (chunk) => {
         continue;
       }
       if (scenario !== 'resume-fallback') {
+        if (scenario === 'turn-error') {
+          const { method, error } = JSON.parse(process.argv[process.argv.indexOf('--failure') + 1]);
+          const notify = (method, params) => send({ method, params: { threadId: 'fresh-thread', turnId: 'turn-1', ...params } });
+          notify('error', { willRetry: true, error: { message: 'Temporary', codexErrorInfo: 'unauthorized' } });
+          if (method === 'error') notify(method, { willRetry: false, error });
+          else notify(method, { turn: { id: 'turn-1', status: 'failed', error } });
+          continue;
+        }
+        if (scenario === 'delta-activity') {
+          const notify = (method, params) => send({ method, params: { threadId: 'fresh-thread', turnId: 'turn-1', ...params } });
+          for (const method of ['item/commandExecution/outputDelta', 'item/reasoning/textDelta', 'item/reasoning/summaryTextDelta']) {
+            for (const delta of ['', undefined, null]) notify(method, { itemId: 'empty', delta });
+          }
+          notify('item/commandExecution/outputDelta', { itemId: 'command', delta: '\\n' });
+          notify('item/reasoning/textDelta', { itemId: 'thinking', delta: 'x' });
+          notify('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+          continue;
+        }
+        if (scenario === 'v2-usage') {
+          const last = { inputTokens: 30, outputTokens: 2, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 32 };
+          const total = { inputTokens: 130, outputTokens: 22, cachedInputTokens: 20, cacheWriteInputTokens: 5, reasoningOutputTokens: 3, totalTokens: 152 };
+          const usage = { threadId: 'fresh-thread', turnId: 'turn-1', tokenUsage: { total, last, modelContextWindow: 128000 } };
+          send({ method: 'thread/tokenUsage/updated', params: usage });
+          send({ method: 'thread/tokenUsage/updated', params: usage });
+          send({ method: 'turn/completed', params: { threadId: 'fresh-thread', turn: { id: 'turn-1', status: 'completed' } } });
+          continue;
+        }
         if (scenario === 'legacy-complete' || scenario === 'legacy-abort') {
           send({ jsonrpc: '2.0', method: 'codex/event', params: {
             type: 'task_started',
@@ -302,6 +374,7 @@ process.stdin.on('data', (chunk) => {
             type: 'exec_command_end',
             call_id: 'legacy-exec',
             output: 'legacy output',
+            ...(scenario === 'legacy-complete' ? { exit_code: 2 } : {}),
           } });
           send({ jsonrpc: '2.0', method: 'codex/event', params: {
             type: 'patch_apply_begin',
@@ -309,6 +382,7 @@ process.stdin.on('data', (chunk) => {
           } });
           send({ jsonrpc: '2.0', method: 'codex/event', params: {
             type: 'patch_apply_end',
+            ...(scenario === 'legacy-complete' ? { success: false } : {}),
             call_id: 'legacy-patch',
           } });
           if (scenario === 'legacy-complete') {
@@ -352,6 +426,13 @@ process.stdin.on('data', (chunk) => {
             willRetry: false,
             error: { message: 'network retry limit reached' },
           } });
+        } else if (scenario === 'late-answer') {
+          const notify = (method, params) => send({ method, params: { threadId: 'fresh-thread', ...params } });
+          notify('item/completed', { item: { type: 'agentMessage', id: 'work', phase: 'commentary', text: 'Checking…' } });
+          notify('item/agentMessage/delta', { itemId: 'answer', delta: 'Do not ' });
+          notify('item/agentMessage/delta', { itemId: 'answer', delta: 'release.' });
+          notify('item/completed', { item: { type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'Do not release.' } });
+          notify('turn/completed', { turn: { id: 'turn-1', status: 'failed' } });
         } else if (scenario === 'success-lingers' || scenario === 'idle-lingers') {
           send({ jsonrpc: '2.0', method: 'item/started', params: {
             threadId: 'fresh-thread',
@@ -368,6 +449,37 @@ process.stdin.on('data', (chunk) => {
             send({ jsonrpc: '2.0', method: 'thread/status/changed', params: {
               threadId: 'fresh-thread', status: { type: 'idle' },
             } });
+          }
+        } else if (scenario.startsWith('idle-then-')) {
+          const status = type => send({ method: 'thread/status/changed', params: {
+            threadId: 'fresh-thread', status: { type },
+          } });
+          if (scenario === 'idle-then-exit') {
+            status('idle');
+            process.stdout.end(() => process.exit(0));
+            continue;
+          }
+          send({ method: 'item/agentMessage/delta', params: {
+            threadId: 'fresh-thread', itemId: 'answer', delta: 'partial',
+          } });
+          status('idle');
+          if (scenario === 'idle-then-system-error') {
+            status('systemError');
+          } else {
+            const recovered = scenario === 'idle-then-active' || scenario === 'idle-then-retrying';
+            if (scenario === 'idle-then-closed') send({ method: 'thread/closed', params: {
+              threadId: 'fresh-thread',
+            } });
+            if (scenario === 'idle-then-active') status('active');
+            if (scenario === 'idle-then-retrying') send({ method: 'error', params: {
+              threadId: 'fresh-thread', willRetry: true,
+            } });
+            setTimeout(() => send({ method: 'turn/completed', params: {
+              threadId: 'fresh-thread',
+              turn: scenario === 'idle-then-interrupted'
+                ? { id: 'turn-1', status: 'interrupted' }
+                : { id: 'turn-1', status: 'failed', error: { message: 'Fixture failed' } },
+            } }), recovered ? 350 : 10);
           }
         } else if (scenario === 'interrupted-lingers') {
           send({ jsonrpc: '2.0', method: 'turn/completed', params: {
@@ -641,6 +753,10 @@ process.stdin.on('data', (chunk) => {
         threadId: 'fresh-thread', turnId: 'turn-1',
         item: { id: 'patch-1', type: 'fileChange' },
       } });
+      for (const item of [
+        { id: 'denied', type: 'fileChange', status: 'declined' },
+        { id: 'failed', type: 'commandExecution', exitCode: 1 },
+      ]) send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 'fresh-thread', turnId: 'turn-1', item } });
       send({ jsonrpc: '2.0', method: 'item/started', params: {
         threadId: 'fresh-thread', turnId: 'turn-1',
         item: {
@@ -973,48 +1089,168 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
 
 
   it.each([
-    { version: '0.156.1', model: undefined, blocked: false },
-    { version: '0.156.1', model: 'gpt-6.1-sol', blocked: true },
-    { version: '0.159.0', model: 'gpt-6.1-sol', blocked: true },
-    { version: '0.159.1', model: 'gpt-6.1-sol', blocked: false },
-    { version: '0.156.1', model: 'gpt-6.1-sol', extra: ['--api-account'], blocked: false },
-    { version: '0.156.1', model: 'gpt-6.1-sol', extra: ['--configured-provider', 'custom'], blocked: false },
-    { version: '0.156.1', model: 'custom/gpt-6.1-sol', blocked: false },
-  ])('checks native catalog compatibility before task side effects: $version / $model / $blocked', async ({ version, model, extra = [], blocked }) => {
+    { model: undefined },
+    { model: 'gpt-6.1-sol' },
+    { model: 'custom/gpt-6.1-sol' },
+  ])('leaves inherited and explicit model selection to Codex: $model', async ({ model }) => {
     const tracePath = path.join(tempDir, 'compat-trace-' + Math.random() + '.json');
     const events: any[] = [];
-    await codexBackend.run({ binPath: fakeCodexPath, cliVersion: version, modelOverride: model,
-      resumeSessionId: 'existing-native-session', prompt: 'must not execute if incompatible',
-      customArgs: ['--trace', tracePath, ...extra], cwd: process.cwd(),
+    await codexBackend.run({ binPath: fakeCodexPath, cliVersion: '0.156.1', modelOverride: model,
+      resumeSessionId: 'existing-native-session', prompt: 'fixture', resumeFallbackPrompt: 'Fixture history and task',
+      customArgs: ['--trace', tracePath], cwd: process.cwd(),
       signal: new AbortController().signal, timeoutMs: 2000, onEvent: event => events.push(event) });
     const requests = JSON.parse(fs.readFileSync(tracePath, 'utf8'));
     const terminal = events.filter(event => event.type === 'done');
     expect(terminal).toHaveLength(1);
-    if (blocked) {
-      expect(terminal[0]).toMatchObject({ status: 'failed', cliError: 'model_unsupported', retrySafe: false });
-      expect(terminal[0].error).not.toMatch(/upgrade|升级/i);
-      expect(requests.filter((request: any) => ['thread/start', 'thread/resume', 'turn/start'].includes(request.method))).toEqual([]);
-    } else {
-      expect(terminal[0].status).toBe('completed');
-      expect(requests.some((request: any) => request.method === 'turn/start')).toBe(true);
-      if (!model) {
-        expect(requests.find((request: any) => request.method === 'turn/start').params.model).toBe('gpt-6-sol');
-        expect(requests.find((request: any) => request.method === 'thread/start').params.model).toBe('gpt-6-sol');
-      }
+    expect(terminal[0].status).toBe('completed');
+    for (const method of ['thread/resume', 'thread/start', 'turn/start']) {
+      const request = requests.find((entry: any) => entry.method === method);
+      expect(request?.params).toBeDefined();
+      expect(request.params.model).toBe(model);
     }
+    expect(requests.filter((r: any) => ['config/read', 'account/read', 'model/list'].includes(r.method))).toEqual([]);
+    expect(requests.find((r: any) => r.method === 'turn/start').params).not.toHaveProperty('effort');
   });
 
-  it.each(['low', 'max'])('uses the actual native catalog for effort compatibility: %s', async effort => {
-    const tracePath = path.join(tempDir, 'effort-' + effort + '.json'); const events: any[] = [];
-    await codexBackend.run({ binPath: fakeCodexPath, cliVersion: '0.156.1', modelOverride: 'gpt-6-sol', thinkingLevel: effort,
+  it('keeps empty Codex deltas off the idle clock and activity rail while counting real bytes', async () => {
+    const events: LocalEvent[] = [];
+    const onActivity = vi.fn();
+    await codexBackend.run({
+      binPath: fakeCodexPath, cwd: tempDir, prompt: 'review', customArgs: ['--delta-activity'],
+      signal: new AbortController().signal, timeoutMs: 5_000, onActivity, onEvent: e => events.push(e),
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed' });
+    expect(onActivity).toHaveBeenCalledTimes(2);
+    expect(events.some(e => e.itemId === 'empty' || e.callId === 'empty')).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'thinking', itemId: 'thinking', chars: 1 }));
+    expect(events).toContainEqual(expect.objectContaining({ status: 'tool-progress', callId: 'command' }));
+  });
+
+  it('reports v2 usage live and at completion without adding repeated thread snapshots', async () => {
+    const events: any[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, cwd: tempDir, prompt: 'review', customArgs: ['--v2-usage'],
+      signal: new AbortController().signal, timeoutMs: 5_000, onEvent: e => events.push(e),
+    });
+    const usage = { input: 130, output: 22, cacheRead: 20, cacheCreate: 5 };
+    expect(events).toContainEqual({ type: 'status', status: 'usage', usage });
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'completed', usage });
+  });
+
+  it('retains the late answer phase on failure without streaming any text twice', async () => {
+    const events: any[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, cwd: tempDir, prompt: 'review', customArgs: ['--late-answer'],
+      signal: new AbortController().signal, timeoutMs: 5_000, onEvent: e => events.push(e),
+    });
+    expect(events.filter(e => e.type === 'text-delta').map(e => e.text))
+      .toEqual(['Checking…', 'Do not ', 'release.']);
+    expect(events.at(-1)).toMatchObject({
+      type: 'done', status: 'failed', output: 'Do not release.', outputPhase: 'final_answer',
+    });
+  });
+
+  it('surfaces a model rejection from Codex without sending a turn', async () => {
+    const tracePath = path.join(tempDir, 'unavailable-model.json');
+    const events: any[] = [];
+    await codexBackend.run({ binPath: fakeCodexPath, cliVersion: '0.156.1', modelOverride: 'vendor/unavailable',
       prompt: 'fixture', customArgs: ['--trace', tracePath], cwd: process.cwd(),
       signal: new AbortController().signal, timeoutMs: 2000, onEvent: event => events.push(event) });
     const requests = JSON.parse(fs.readFileSync(tracePath, 'utf8'));
-    const turn = requests.find((entry: any) => entry.method === 'turn/start');
-    expect(turn.params.model).toBe('gpt-6-sol');
-    expect(turn.params.effort).toBe(effort === 'low' ? 'low' : undefined);
-    expect(events.filter(event => event.type === 'done')).toHaveLength(1);
-    expect(events.at(-1)).toMatchObject({ status: 'completed' });
+    expect(requests.filter((entry: any) => entry.method === 'thread/start'))
+      .toEqual([expect.objectContaining({ params: expect.objectContaining({ model: 'vendor/unavailable' }) })]);
+    expect(requests.some((entry: any) => entry.method === 'turn/start')).toBe(false);
+    expect(events.filter(event => event.type === 'done')).toEqual([
+      expect.objectContaining({ status: 'failed', failureKind: 'cli_protocol' }),
+    ]);
+  });
+
+  it.each([
+    { method: 'error', info: 'cyberPolicy', message: 'Provider declined.', kind: 'content_refused' },
+    { method: 'turn/completed', info: 'bioPolicy', message: 'Provider declined.', kind: 'content_refused' },
+    { method: 'error', info: 'misalignmentPolicyViolation', message: 'Provider declined.', kind: 'content_refused' },
+    { method: 'turn/completed', info: 'unauthorized', message: 'Sign in again.', kind: 'auth_failed' },
+    { method: 'turn/completed', info: 'usageLimitExceeded', message: 'Try again at 5 pm.', kind: 'quota_exhausted' },
+    { method: 'error', info: 'apiKeySpendLimitExceeded', message: 'Request failed.', kind: 'quota_exhausted' },
+    { method: 'turn/completed', info: 'organizationSpendLimitExceeded', message: 'Request failed.', kind: 'quota_exhausted' },
+    { method: 'error', info: 'rateLimitExceeded', message: 'Request failed.', kind: 'rate_limited' },
+    { method: 'turn/completed', info: 'serverOverloaded', message: 'Request failed.', kind: 'upstream_unavailable' },
+    { method: 'error', info: 'badRequest', message: 'Request failed.', kind: 'request_rejected' },
+    { method: 'error', info: 'futureCode', message: 'Native explanation.', kind: undefined },
+    { method: 'turn/completed', info: { responseStreamDisconnected: { httpStatusCode: 503 } },
+      message: 'Stream ended early.', kind: undefined, status: 503 },
+    { method: 'error', info: 'other', message: 'This content was flagged for possible cybersecurity risk. See details.', kind: 'content_refused' },
+    { method: 'turn/completed', info: null, kind: 'auth_failed',
+      message: 'Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.' },
+    { method: 'error', info: 'policyCapacityUnavailable', message: 'Policy capacity unavailable.', kind: undefined },
+    { method: 'turn/completed', info: null, message: 'Example: This content was flagged for possible cybersecurity risk.', kind: undefined },
+    { method: 'error', info: 'other', message: 'Please sign in again.', kind: undefined },
+  ])('reports only the terminal Codex failure category for $method / $info / $kind', async ({ method, info, message, kind, status }) => {
+    const events: any[] = [];
+    const error = { message, codexErrorInfo: info, additionalDetails: 'private detail' };
+    await codexBackend.run({ binPath: fakeCodexPath, prompt: 'fixture', cwd: tempDir,
+      customArgs: ['--turn-error', '--failure', JSON.stringify({ method, error })],
+      signal: new AbortController().signal, timeoutMs: 3000, onEvent: event => events.push(event) });
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toEqual([expect.objectContaining({ status: 'failed', error: message })]);
+    expect(done[0].upstreamErrorKind).toBe(kind);
+    expect(done[0].upstreamStatus).toBe(status);
+    expect(JSON.stringify(done)).not.toContain('private detail');
+  });
+
+  it.each([
+    { info: { httpConnectionFailed: { httpStatusCode: 503 } }, detail: 'HTTP 503', status: 503 },
+    { info: { responseStreamConnectionFailed: { httpStatusCode: 429 } }, detail: 'HTTP 429', status: 429 },
+    { info: { responseStreamDisconnected: { httpStatusCode: 502 } }, detail: 'HTTP 502', status: 502 },
+    { info: { responseTooManyFailedAttempts: { httpStatusCode: 504 } }, detail: 'HTTP 504', status: 504 },
+    { info: 'projectSpendLimitExceeded', detail: 'projectSpendLimitExceeded', status: undefined },
+    { info: 'contextWindowExceeded', detail: 'contextWindowExceeded', status: undefined },
+    { info: 'private detail', detail: undefined, status: undefined },
+    { info: { unknown: { httpStatusCode: 401 } }, detail: undefined, status: undefined },
+    { info: { httpConnectionFailed: { httpStatusCode: 600 } }, detail: undefined, status: undefined },
+    { info: { httpConnectionFailed: { httpStatusCode: '503' } }, detail: undefined, status: undefined },
+  ])('uses only safe Codex facts when the terminal message is empty: $info', async ({ info, detail, status }) => {
+    const events: any[] = [];
+    const error = { message: ' ', codexErrorInfo: info, additionalDetails: 'private detail' };
+    await codexBackend.run({ binPath: fakeCodexPath, prompt: 'fixture', cwd: tempDir,
+      customArgs: ['--turn-error', '--failure', JSON.stringify({ method: 'error', error })],
+      signal: new AbortController().signal, timeoutMs: 3000, onEvent: event => events.push(event) });
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toEqual([expect.objectContaining({ status: 'failed' })]);
+    expect(done[0].error).toBe(detail);
+    expect(done[0].upstreamStatus).toBe(status);
+    expect(JSON.stringify(done)).not.toContain('private detail');
+  });
+
+  it.each([
+    { effort: 'low', model: 'gpt-6-sol', resume: false, rejected: false },
+    { effort: 'max', model: undefined, resume: true, rejected: false },
+    { effort: 'ultra', model: 'gpt-6-luna', resume: true, rejected: true },
+  ])('submits explicit effort $effort once without depending on account routing', async ({ effort, model, resume, rejected }) => {
+    const tracePath = path.join(tempDir, 'effort-' + effort + '.json');
+    const events: any[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, cliVersion: '0.156.1', modelOverride: model, thinkingLevel: effort,
+      resumeSessionId: resume ? 'fresh-thread' : undefined, prompt: 'fixture', cwd: tempDir,
+      customArgs: ['--metadata-only-resume', '--reject-effort', '--trace', tracePath],
+      signal: new AbortController().signal, timeoutMs: 2000, onEvent: event => events.push(event),
+    });
+    const requests = JSON.parse(fs.readFileSync(tracePath, 'utf8'));
+    const turns = requests.filter((r: any) => r.method === 'turn/start');
+    expect(turns).toHaveLength(1);
+    expect(turns[0].params.effort).toBe(effort);
+    expect(turns[0].params.model).toBe(model);
+    expect(requests.filter((r: any) => ['config/read', 'account/read', 'model/list'].includes(r.method))).toEqual([]);
+    expect(requests.filter((r: any) => r.method.startsWith('thread/')).map((r: any) => r.method))
+      .toEqual([resume ? 'thread/resume' : 'thread/start']);
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toHaveLength(1);
+    if (rejected) {
+      expect(done[0]).toMatchObject({ status: 'failed', retrySafe: false,
+        error: expect.stringContaining('Unsupported reasoning effort: ultra') });
+    } else {
+      expect(done[0].status).toBe('completed');
+    }
   });
   it.each(['completed', 'failed', 'interrupted', 'answer', 'truncated'])('preserves the final stdout record at EOF: %s', async scenario => {
     const events: any[] = [];
@@ -1048,7 +1284,7 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
         ...(fixture.resumed ? { resumeSessionId: 'fresh-thread' } : {}),
         resumeFallbackPrompt: recovery,
         systemPrompt: 'durable Orkas instructions', reuseSessionInstructions: fixture.resumed,
-        customArgs: ['--metadata-only-resume', '--configured-model', 'fixture-model', '--trace', tracePath],
+        customArgs: ['--metadata-only-resume', '--trace', tracePath],
         cwd: tempDir, signal: new AbortController().signal, timeoutMs: 2_000,
         onEvent: event => events.push(event),
       });
@@ -1117,7 +1353,7 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
       resumeFallbackPrompt: 'bounded recovery\n\ncurrent turn',
       systemPrompt: 'durable Orkas instructions',
       reuseSessionInstructions: true,
-      customArgs: ['--configured-model', 'fixture-model', '--trace', tracePath],
+      customArgs: ['--trace', tracePath],
       permissionPolicy: 'ask',
       cwd: process.cwd(),
       signal: new AbortController().signal,
@@ -1332,6 +1568,10 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
     ]) {
       expect(serializedEvents).not.toContain(privateValue);
     }
+    for (const callId of ['denied', 'failed']) {
+      expect(events).toContainEqual(expect.objectContaining({ callId, phase: 'result', isError: true }));
+    }
+
     expect(events.filter(event => (
       event.type === 'tool-event'
       && event.tool === 'patch_apply'
@@ -1405,6 +1645,22 @@ if (scenario.endsWith('-lingers') || scenario === 'hang' || scenario === 'bootst
       output: 'Codex result!',
       usage: { input: 12, output: 3 },
     });
+  });
+
+  it('preserves a native thread and leaves the task unsubmitted when the thread store is temporarily unavailable', async () => {
+    const tracePath = path.join(tempDir, 'resume-unavailable-trace.json');
+    const events: LocalEvent[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, prompt: 'Current task', cwd: tempDir,
+      customArgs: ['--resume-unavailable', '--trace', tracePath],
+      signal: new AbortController().signal, timeoutMs: 5_000,
+      resumeSessionId: 'existing-thread', resumeFallbackPrompt: 'Bounded context and current task',
+      onEvent: event => events.push(event),
+    });
+    const requests = JSON.parse(fs.readFileSync(tracePath, 'utf8'));
+    expect(requests.filter((entry: any) => /^(thread|turn)\//.test(entry.method)).map((entry: any) => entry.method))
+      .toEqual(['thread/resume']);
+    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'failed', retrySafe: false, executionNotStarted: true });
   });
 
   it('bridges app-server command approval without persisting a native session grant', async () => {
@@ -1961,6 +2217,21 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     });
   });
 
+  it.each([
+    ['exit-initialize', true], ['exit-turn-start', false],
+  ] as const)('keeps existing replay safety after a startup exit on %s', async (scenario, retrySafe) => {
+    const events: any[] = [];
+    await codexBackend.run({
+      binPath: fakeCodexPath, prompt: 'startup exit', customArgs: [`--${scenario}`],
+      cwd: tempDir, signal: new AbortController().signal, timeoutMs: 5000, onEvent: event => events.push(event),
+    });
+    const done = events.filter(event => event.type === 'done');
+    expect(done).toEqual([expect.objectContaining({
+      status: 'failed', failureKind: 'cli_spawn', retrySafe,
+    })]);
+    expect(done[0]).not.toHaveProperty('systemCode');
+  });
+
   it('reports a spawn failure as one terminal event', async () => {
     const events: any[] = [];
 
@@ -1980,6 +2251,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       failureKind: 'cli_spawn',
       retrySafe: true,
     });
+    expect(events.at(-1)).not.toHaveProperty('exitCode');
     expect(events.filter(event => event.type === 'done')).toHaveLength(1);
   });
 
@@ -2026,6 +2298,22 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     {
       scenario: 'idle-lingers',
       expected: { status: 'completed', output: 'terminal result' },
+    },
+    {
+      scenario: 'idle-then-exit',
+      expected: { status: 'completed', output: '' },
+    },
+    ...['idle-then-failed', 'idle-then-closed', 'idle-then-active', 'idle-then-retrying'].map(scenario => ({
+      scenario,
+      expected: { status: 'failed', error: 'Fixture failed', output: 'partial' },
+    })),
+    {
+      scenario: 'idle-then-interrupted',
+      expected: { status: 'cancelled', output: 'partial' },
+    },
+    {
+      scenario: 'idle-then-system-error',
+      expected: { status: 'failed', output: 'partial' },
     },
     {
       scenario: 'interrupted-lingers',
@@ -2206,6 +2494,7 @@ setTimeout(() => {
         tool: 'exec_command',
         callId: 'legacy-exec',
         phase: 'result',
+        ...(scenario === 'legacy-complete' ? { isError: true } : {}),
         output: 'legacy output',
       },
     ]);
@@ -2223,6 +2512,7 @@ setTimeout(() => {
         tool: 'patch_apply',
         callId: 'legacy-patch',
         phase: 'result',
+        ...(scenario === 'legacy-complete' ? { isError: true } : {}),
       },
     ]);
     expect(events.at(-1)).toMatchObject({ type: 'done', ...expected });
@@ -2312,7 +2602,9 @@ setTimeout(() => {
       });
 
       const done = events.at(-1);
-      expect(done).toMatchObject({ type: 'done', status: 'failed', failureKind: 'cli_protocol', bootstrapTimeout: true, retrySafe: true });
+      expect(done).toMatchObject({ type: 'done', status: 'failed', failureKind: 'cli_protocol',
+        bootstrapTimeout: true, timeoutKind: 'session_start', retrySafe: true, executionNotStarted: true,
+        startupStage: 'initialize', startupElapsedMs: { initialize: expect.any(Number) } });
       expect(String(done.error)).toMatch(/bootstrap timed out/);
       expect(events.filter(event => event.type === 'done')).toHaveLength(1);
       await expectProcessToExit(pid);
@@ -2325,12 +2617,18 @@ setTimeout(() => {
     }
   });
 
-  it.each(['resume-hang', 'turn-start-hang'])('marks %s recovery safety from task submission, not its acknowledgement', async scenario => {
+  it.each([
+    ['resume-hang', 'thread/resume'],
+    ['thread-start-hang', 'thread/start'],
+    ['turn-start-hang', 'turn/start'],
+  ])('marks %s recovery safety from task submission, not its acknowledgement', async (scenario, stage) => {
     const trace = path.join(tempDir, `${scenario}.json`);
     const events: any[] = [];
     const checkpoint = vi.fn();
     const previous = process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS;
-    process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS = '500';
+    // The child is a real Node process. Let it reach the deliberate hang before
+    // asserting the phase-specific receipt and whether the task was submitted.
+    process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS = '1500';
     try {
       await codexBackend.run({
         binPath: fakeCodexPath, prompt: 'current task', resumeSessionId: 'old-thread',
@@ -2344,8 +2642,12 @@ setTimeout(() => {
         expect(requests.some((request: any) => request.method === 'thread/start')).toBe(false);
       }
       expect(events.filter(event => event.type === 'done')).toEqual([
-        expect.objectContaining({ status: 'failed', bootstrapTimeout: true, retrySafe: scenario === 'resume-hang' }),
+        expect.objectContaining({ status: 'failed', bootstrapTimeout: true,
+          timeoutKind: scenario === 'turn-start-hang' ? 'request_ack' : 'session_start',
+          retrySafe: scenario !== 'turn-start-hang',
+          startupStage: stage, startupElapsedMs: expect.objectContaining({ initialize: expect.any(Number), [stage]: expect.any(Number) }) }),
       ]);
+      if (scenario === 'turn-start-hang') expect(events.at(-1)).not.toHaveProperty('executionNotStarted');
       expect(checkpoint).not.toHaveBeenCalled();
       expect(events.at(-1).sessionId).toBeUndefined();
       await expectProcessToExit(Number(events.find(event => event.type === 'process-info').pid));

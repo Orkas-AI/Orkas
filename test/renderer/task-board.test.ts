@@ -206,6 +206,44 @@ describe('renderer task board › Send now eligibility', () => {
     expect(list.innerHTML.match(/data-act="task-send-now"/g)).toHaveLength(1);
   });
 
+  it('keeps planned assignments out of editing and Send now without hiding an ordinary follow-up', async () => {
+    const { context, list, board } = boardHarness();
+    context._latestActiveTurns = new Map([['c1', [{ actor: 'agentA', steerable: true }]]]);
+    const queued = { assignee: 'agentA', status: 'queued', created_by: 'user' };
+    const key = { key: 'Enter', shiftKey: true };
+    board.onEvent('c1', { task: { ...queued, task_id: 'producer', assignment_context: 'Research', instruction: 'Find facts' } });
+    board.onEvent('c1', { task: { ...queued, task_id: 'consumer', assignee: 'agentB', assignment_context: 'Report',
+      after: ['producer'], instruction: 'Write report' } });
+    expect(list.innerHTML).not.toContain('data-act="task-edit"');
+    expect(list.innerHTML).not.toContain('data-act="task-send-now"');
+    expect(list.innerHTML.match(/data-act="task-cancel"/g)).toHaveLength(2);
+    expect(board.sendNowShortcut('c1', key)).toBe(false);
+    context._startQueueItemEdit = vi.fn();
+    await context._taskBoardEdit('c1', 'producer');
+    expect(context._startQueueItemEdit).not.toHaveBeenCalled();
+    board.onEvent('c1', { task: { ...queued, task_id: 'note', instruction: 'Use April figures' } });
+    expect(list.innerHTML.match(/data-act="task-edit"/g)).toHaveLength(1);
+    expect(list.innerHTML.match(/data-act="task-send-now"/g)).toHaveLength(1);
+    context.apiFetch = vi.fn(async () => ({ json: async () => ({ ok: true }) }));
+    expect(board.sendNowShortcut('c1', key)).toBe(true);
+    expect(JSON.parse(context.apiFetch.mock.calls[0][1].body)).toEqual({ task_id: 'note' });
+  });
+
+  it('skips an independent retry for both Send now and Shift+Enter while keeping the next correction available', async () => {
+    const { context, list, board } = boardHarness();
+    context._latestActiveTurns = new Map([['c1', [{ actor: 'agentA', steerable: true }]]]);
+    const queued = { assignee: 'agentA', status: 'queued', created_by: 'user' };
+    board.onEvent('c1', { task: { ...queued, task_id: 'retry', instruction: 'Continue', send_now_allowed: false } });
+    const key = { key: 'Enter', shiftKey: true };
+    expect(list.innerHTML).not.toContain('data-act="task-send-now"');
+    expect(list.innerHTML).toContain('data-act="task-edit"');
+    expect(board.sendNowShortcut('c1', key)).toBe(false);
+    board.onEvent('c1', { task: { ...queued, task_id: 'note', instruction: 'Use April figures', send_now_allowed: true } });
+    context.apiFetch = vi.fn(async () => ({ json: async () => ({ ok: true }) }));
+    expect(board.sendNowShortcut('c1', key)).toBe(true);
+    expect(JSON.parse(context.apiFetch.mock.calls[0][1].body)).toEqual({ task_id: 'note' });
+  });
+
   it('announces the shortcut without adding the visual hint to the button name', () => {
     const { context, list, board } = boardHarness();
     context._latestActiveTurns = new Map([['c1', [{ actor: 'agentA', steerable: true }]]]);
@@ -415,6 +453,27 @@ describe('renderer task board › assignee label', () => {
     expect(list.innerHTML).not.toContain('chat.task_waiting_on:');
     board.onEvent('c1', { task: original });
     expect(list.innerHTML).not.toContain('chat.task_waiting_on:');
+  });
+
+  it.each([
+    ['published reason', 'blocked', { kind: 'missing_handoff', task_ids: ['intro'] }, 'chat.task_blocked_no_handoff:agentA'],
+    ['several producers', 'blocked', { kind: 'missing_handoff', task_ids: ['intro', 'gone01234567'] }, 'chat.task_blocked_no_handoff:agentA and gone01'],
+    ['real failure', 'blocked', undefined, ''],
+    ['unknown reason', 'blocked', { kind: 'later', task_ids: ['intro'] }, ''],
+    ['stale reason after release', 'queued', { kind: 'missing_handoff', task_ids: ['intro'] }, ''],
+  ] as const)('shows why a blocked row waits only from the host-published reason (%s)', (_name, status, reason, chip) => {
+    // The predecessor looks successful here; the renderer must not re-derive
+    // the receipt rule, so only the main-process reason may explain the block.
+    const html = renderBoardRows([
+      { task_id: 'intro', status: 'done', assignee: 'agentA', instruction: 'Write the intro', created_at: '2026-01-01T00:00:00Z' },
+      { task_id: 'slides', status, assignee: 'agentB', instruction: 'Make the slides', after: ['intro'],
+        created_at: '2026-01-01T00:00:01Z', ...(reason ? { blocked_reason: reason } : {}) },
+    ]);
+    expect(html).toContain('data-task-id="slides"');
+    if (chip) expect(html).toContain(chip);
+    else expect(html).not.toContain('chat.task_blocked_no_handoff');
+    expect(html).not.toContain('chat.task_waiting_on:');
+    expect(html.includes('data-act="task-run-anyway"')).toBe(status === 'blocked');
   });
 
   it('names every unfinished predecessor of a multi-dependency row and drops finished ones (D29)', () => {

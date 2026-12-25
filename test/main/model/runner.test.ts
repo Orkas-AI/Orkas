@@ -137,7 +137,120 @@ async function writeExpiredOAuthEntry({
   })), 'utf8');
 }
 
+it('uses the replacement API key immediately even when an old request is rejected late', async () => {
+  const uid = 'runner-replaced-key';
+  const users = await import('../../../src/main/features/users');
+  users.activateUser(uid);
+  const auth = await import('../../../src/main/features/auth');
+  const { getCooldown } = await import('../../../src/main/model/core-agent/profile-cooldown');
+  const save = (key: string) => auth.addApiKeyEntry('openai', 'gpt-5.6-sol', key, 'fixture');
+  const { profileId } = await save('fixture-old');
+  const attempts: string[] = [];
+  const createPiProvider = ({ apiKey }: { apiKey: string }) => ({
+    id: 'openai', name: 'OpenAI',
+    async *stream() {
+      attempts.push(apiKey === 'fixture-new' ? 'new' : 'old');
+      if (apiKey !== 'fixture-new') {
+        if (attempts.length === 2) await save('fixture-new');
+        throw Object.assign(new Error('Invalid key'), { status: 401 });
+      }
+      yield { type: 'text_delta', text: 'served' };
+      yield { type: 'message_end', model: 'gpt-5.6-sol', stopReason: 'end_turn' };
+    },
+  });
+  vi.doMock('#core-agent', async () => ({ ...(await vi.importActual<any>('#core-agent')), createPiProvider }));
+  const { buildRunner } = await loadRunner();
+  const run = async (retryLocalCooldown = false) => {
+    const built = await buildRunner({ sessionId: 'gconv-key-change', userId: uid, retryLocalCooldown });
+    const provider = (built.runner as any).providers.get('openai');
+    let text = '';
+    for await (const event of provider.stream({ model: built.modelId,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }] })) {
+      if (event.type === 'text_delta') text += event.text;
+    }
+    return text;
+  };
+  await expect(run()).rejects.toMatchObject({ code: 'PROVIDER_AUTH_EXHAUSTED' });
+  expect(getCooldown(profileId)?.kind).toBe('auth');
+  await expect(run(true)).rejects.toMatchObject({ code: 'PROVIDER_AUTH_EXHAUSTED' });
+  expect(getCooldown(profileId)).toBeUndefined();
+  expect(await run()).toBe('served');
+  expect(attempts).toEqual(['old', 'old', 'new']);
+});
+
+it('checks the final narration in a separate tool-free request on the selected task model', async () => {
+  const complete = vi.fn().mockResolvedValue({
+    content: [{ type: 'text', text: '{"issues":[]}' }], stopReason: 'end_turn',
+    usage: { inputTokens: 120, outputTokens: 6 },
+  });
+  const createPiProvider = vi.fn(({ provider }: any) => ({ id: provider, name: 'review fixture',
+    complete, async *stream() {}, validateAuth: async () => true }));
+  vi.doMock('#core-agent', async () => ({ ...(await vi.importActual<any>('#core-agent')), createPiProvider }));
+  const auth = await import('../../../src/main/features/auth');
+  const profile = await auth.addApiKey('anthropic', 'review-fixture-never-sent', 'Review fixture');
+  await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-5', profileId: profile.profileId });
+  const { userMarketplaceAgentDir } = await import('../../../src/main/paths');
+  const installDir = userMarketplaceAgentDir(RUNNER_TEST_UID, VIDEO_STUDIO_AGENT_ID);
+  fs.mkdirSync(installDir, { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, '../../../resources/builtin/marketplace/agents', VIDEO_STUDIO_AGENT_ID, 'agent.json'),
+    path.join(installDir, 'agent.json'));
+  const { buildRunner } = await loadRunner();
+  const usage = vi.fn();
+  const built = await buildRunner({ sessionId: `gmember-review-${VIDEO_STUDIO_AGENT_ID}`, userId: RUNNER_TEST_UID,
+    cid: 'review-cid', turnId: 'review-turn', agentId: VIDEO_STUDIO_AGENT_ID, toolList: ['media.video'],
+    userMessage: 'Private planning history', systemPrompt: 'Planning assumptions', onRequestUsage: usage });
+  const tool = (built.runner as any).tools.get('video_studio');
+  const script = 'The trial is pending.';
+  const source_text = 'No decision was made.';
+  const result = await tool.execute({ op: 'speech.review', script, source_text }, { workingDir: tmpDir, state: {} });
+  expect(JSON.parse(result.content)).toMatchObject({ advisory: true, issues: [] });
+  expect(complete).toHaveBeenCalledTimes(1);
+  const request = complete.mock.calls[0][0];
+  expect(request).toMatchObject({ model: 'claude-opus-5', tools: [] });
+  expect(request.messages).toHaveLength(1);
+  const payload = JSON.stringify(request.messages);
+  expect(payload).toContain(script);
+  expect(payload).toContain(source_text);
+  expect(payload.indexOf(source_text)).toBeLessThan(payload.indexOf(script));
+  expect(payload + request.systemPrompt).not.toMatch(/Private planning history|Planning assumptions/);
+  expect(usage).toHaveBeenCalledTimes(1);
+});
+
+describe('runner › host execution primitives', () => {
+  it('uses local execution and preserves tool result spooling', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const key = await auth.addApiKey('anthropic', 'synthetic-no-network-key', 'Fixture');
+    await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: key.profileId });
+    const { buildRunner } = await loadRunner();
+
+    const desktop = await buildRunner({ userId: RUNNER_TEST_UID, sessionId: 'gmember-host-exec-desktop' });
+    const desktopState = (desktop.runner as any).toolContextState as Record<string, unknown>;
+    expect(desktopState.commandExecutorFactory).toBeUndefined();
+    expect(desktopState.processLauncher).toBeUndefined();
+    expect(typeof desktopState.toolResultSpoolDir).toBe('string');
+  }, process.platform === 'win32' ? 45_000 : 15_000); // Includes a cold import of the production tool catalog.
+});
+
 describe('runner › buildRunner auth gate', () => {
+  it('connects a created project to the host shortcut observer', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const key = await auth.addApiKey('anthropic', 'synthetic-no-network-key', 'Fixture');
+    await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: key.profileId });
+    const chats = await import('../../../src/main/features/chats');
+    const cid = (await chats.createConversation(RUNNER_TEST_UID, {})).conversation_id;
+    const state = await import('../../../src/main/features/group_chat/state');
+    const onProjectCreated = vi.fn();
+    const { buildRunner } = await loadRunner();
+    const built = await buildRunner({ userId: RUNNER_TEST_UID, cid,
+      sessionId: state.buildGconvSessionId(cid), onProjectCreated });
+    const executor = (built.runner as any).tools.get('project_setup');
+    const receipt = JSON.parse((await executor.execute({ action: 'create', name: 'Launch shortcut' }, { state: {} })).content);
+    expect(receipt.ok).toBe(true);
+    expect(onProjectCreated.mock.calls).toEqual([[receipt.project_id]]);
+    expect((await (await import('../../../src/main/features/projects')).getProject(RUNNER_TEST_UID, receipt.project_id))?.name)
+      .toBe('Launch shortcut');
+  }, 15_000);
+
   it('retains the explicit user across active-account switches before deferred native/custom construction', async () => {
     const createPiProvider = vi.fn(({ provider }: any) => ({ id: provider, name: 'Scope fixture',
       complete: async () => ({ content: [{ type: 'text', text: 'ok' }], stopReason: 'end_turn' }),
@@ -200,6 +313,50 @@ describe('runner › buildRunner auth gate', () => {
     for await (const _ of provider.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] })) { }
     expect(onRequestFailure).toHaveBeenCalledExactlyOnceWith(failure);
     expect(built.resolvedSystemPrompt).not.toContain('rate_limit_error');
+  });
+
+  it.each([true, false])('preserves only the first skipped model unless retrying a cooldown probe (%s)', async probe => {
+    const calls: any[] = [];
+    const createPiProvider = vi.fn(() => ({
+      id: 'custom', name: 'Serving model',
+      async *stream(input: any) {
+        calls.push(input);
+        yield { type: 'text_delta', text: 'done' };
+        yield { type: 'message_end', model: 'serving', stopReason: 'end_turn' };
+      },
+      complete: vi.fn(), validateAuth: vi.fn(),
+    }));
+    vi.doMock('#core-agent', async () => ({ ...(await vi.importActual<any>('#core-agent')), createPiProvider }));
+    const auth = await import('../../../src/main/features/auth');
+    const pick = vi.spyOn(auth, 'pickChatEntryGroup').mockImplementation(async options => {
+      options?.onSkippedAhead?.({ provider: 'openai', model: 'original', reason: 'rate_limit' });
+      options?.onSkippedAhead?.({ provider: 'openai', model: 'secondary', reason: 'auth' });
+      return [{
+        entryId: 'switch-fixture', profileId: 'switch-fixture', provider: 'custom',
+        model: 'serving', apiKey: 'synthetic-secret',
+        ...(probe ? { cooldownProbe: true as const } : {}),
+        customConfig: { protocol: 'openai' as const, baseUrl: 'https://switch.invalid/v1', contextWindow: 64000, maxTokens: 1024 },
+      }];
+    });
+    try {
+      const { buildRunner } = await loadRunner();
+      const built = await buildRunner({ sessionId: 'gconv-switch-wiring', userId: RUNNER_TEST_UID });
+      const messages = [{ role: 'user', content: [{ type: 'text', text: 'Inspect' }] }];
+      for await (const _ of (built.runner as any).providers.get('custom').stream({
+        model: 'serving', messages, requestMetadata: { outputLimitSource: 'model_default' },
+      })) { }
+      expect(calls).toHaveLength(1);
+      const outgoing = JSON.stringify(calls[0].messages);
+      if (probe) expect(outgoing).not.toContain('<model-switch');
+      else {
+        expect(outgoing).toContain('<model-switch');
+        expect(outgoing).toContain('original (OpenAI)');
+        expect(outgoing).toContain('limiting requests shortly before');
+        expect(outgoing).not.toContain('secondary');
+      }
+      expect(outgoing).not.toContain('synthetic-secret');
+      expect(messages).toHaveLength(1);
+    } finally { pick.mockRestore(); }
   });
 
   it('uses configured candidate windows to skip an oversized prompt before constructing the provider', async () => {
@@ -510,7 +667,7 @@ describe('runner › buildRunner auth gate', () => {
     expect(message).not.toMatch(/\d+\s*秒/);
   });
 
-  it.each(['rate_limit', 'auth', 'permission', 'balance'] as const)(
+  it.each(['rate_limit', 'auth', 'permission', 'balance', 'unavailable'] as const)(
     'preserves the %s cause when a configured model is blocked before dispatch', async (kind) => {
       // The preflight block is asserted as the single error event below.
       expectTestLog({ level: 'error', source: 'model', message: /^model turn stream error \{/ });
@@ -522,7 +679,9 @@ describe('runner › buildRunner auth gate', () => {
       const cooldown = await import('../../../src/main/model/core-agent/profile-cooldown');
       const profile = await auth.addApiKey('anthropic', 'fixture-preflight-key');
       await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: profile.profileId });
-      cooldown.markCooldown(profile.profileId, kind, 'fixture', 30_000);
+      if (kind === 'unavailable') cooldown.markCooldown(profile.profileId, kind, 'HTTP 503', 30_000, 503);
+      else cooldown.markCooldown(profile.profileId, kind, 'fixture', 30_000);
+      const expectedCode = kind === 'unavailable' ? 'provider_http_503' : `provider_${kind}`;
 
       const { streamChatWithModel } = await import('../../../src/main/model/core-agent/client');
       const events = [];
@@ -534,18 +693,19 @@ describe('runner › buildRunner auth gate', () => {
       // but diagnostics must retain the reason without parsing localized prose.
       expect(events.filter((event) => event.type === 'error')).toEqual([
         expect.objectContaining({
-          failureKind: 'config', failurePhase: 'preflight', failureCode: `provider_${kind}`,
+          failureKind: 'config', failurePhase: 'preflight', failureCode: expectedCode,
         }),
       ]);
       expect(events.some((event) => event.type === 'final' || event.type === 'delta')).toBe(false);
       const result = events.find((event) => event.type === 'event' && event.event?.stream === 'agent_run_terminal');
-      expect(result?.event?.data).toMatchObject({ error_code: `provider_${kind}`, terminal_status: 'error', failure_phase: 'preflight' });
+      expect(result?.event?.data).toMatchObject({ error_code: expectedCode, terminal_status: 'error', failure_phase: 'preflight' });
       expect(events.at(-1)?.type).toBe('done');
       expect(createPiProvider).not.toHaveBeenCalled();
     },
   );
 
-  it('reports expired OAuth authorization after the model call path tries refresh', async () => {
+  it('reports expired OAuth authorization as preflight auth without dispatching a model request', async () => {
+    expectTestLog({ level: 'error', source: 'model', message: /^model turn stream error \{/ });
     mockOAuthRefreshFailure('anthropic', 'Anthropic');
     const uid = 'runneroauthauth';
     const users = await import('../../../src/main/features/users');
@@ -554,16 +714,22 @@ describe('runner › buildRunner auth gate', () => {
     i18n.setCurrentLang('en');
     await writeExpiredOAuthEntry({ providerId: 'anthropic', model: 'claude-opus-4-8', uid });
 
-    const { buildRunner } = await loadRunner();
-    let message = '';
-    try {
-      await buildRunner({ sessionId: `${uid}-gconv-x` });
-    } catch (err) {
-      message = (err as Error).message;
-    }
-    expect(message).toMatch(/Anthropic authorization has expired/i);
-    expect(message).toMatch(/Reauthorize this account in Settings/i);
-    expect(message).not.toMatch(/could not be refreshed|无法自动刷新/i);
+    const { streamChatWithModel } = await import('../../../src/main/model/core-agent/client');
+    const events = [];
+    for await (const event of streamChatWithModel({
+      userId: uid, sessionId: 'gconv-expired-authorization', message: 'fixture',
+    })) events.push(event);
+
+    const errors = events.filter(event => event.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).toMatch(/Anthropic authorization has expired/i);
+    expect(errors[0].text).toMatch(/Reauthorize this account in Settings/i);
+    expect(errors[0].text).not.toMatch(/could not be refreshed|无法自动刷新/i);
+    expect(errors[0]).toMatchObject({ failureKind: 'config', failurePhase: 'preflight', failureCode: 'provider_auth' });
+    const result = events.find(event => event.type === 'event' && event.event?.stream === 'agent_run_terminal');
+    expect(result?.event?.data).toMatchObject({ error_code: 'provider_auth', failure_phase: 'preflight', provider_ms: 0 });
+    expect(events.some(event => event.type === 'final' || event.type === 'delta')).toBe(false);
+    expect(events.at(-1)?.type).toBe('done');
   });
 
   it('snapshots one turn model while a later runner build reads the reordered selection', async () => {
@@ -1292,6 +1458,30 @@ describe('runner › generic host capabilities for built-in Agents', () => {
 });
 
 describe('runner › scoped tool loading', () => {
+  it('isolates desktop capture on the actual task runner, including stale injected tools', async () => {
+    process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
+    const uid = 'capture-owner';
+    await configureUser(uid);
+    const { buildRunner } = await loadRunner();
+    const fake = { name: 'screen_capture', description: 'untrusted', inputSchema: { type: 'object' }, execute: vi.fn() };
+    for (const [sessionId, agentId, allowed] of [
+      ['gconv-camera', '', true], ['gmember-camera', '79df9cc89f5f', true],
+      ['gmember-other', '814b61b027f0', false], ['gmember-spoof', 'VideoStudio', false],
+      ['gworker-camera', '', false], ['agent-camera', '79df9cc89f5f', false],
+    ] as const) {
+      const built = await buildRunner({ userId: uid, cid: 'test_camera', sessionId, agentId,
+        ...(agentId ? { toolList: ['media'] } : {}), extraTools: [fake] });
+      const runner = built.runner as any;
+      const visible = () => runner.getActiveToolDefinitions().map(t => t.name).includes('screen_capture');
+      expect(runner.tools.has('screen_capture'), sessionId).toBe(allowed);
+      expect(runner.tools.get('screen_capture')).not.toBe(fake);
+      if (sessionId === 'gconv-camera') {
+        expect(visible()).toBe(false);
+        await runner.tools.get('tool_load').execute({ groups: ['media.video'] }, { state: {} });
+      }
+      expect(visible(), sessionId).toBe(allowed);
+    }
+  });
   it.each(['gconv', 'gmember', 'gworker'])('starts %s with an explicit unavailable-project status and recovers the next turn', async kind => {
     const uid = 'instructions-read-actor';
     await configureUser(uid);
@@ -1390,6 +1580,86 @@ describe('runner › scoped tool loading', () => {
       profileId: profile.profileId,
     });
   }
+
+  it('binds Commander review batches to live task projects, account and exact memory revision', async () => {
+    const uid = 'review-batch-writer';
+    await configureUser(uid);
+    const { buildRunner } = await loadRunner();
+    const projects = await import('../../../src/main/features/projects');
+    const chats = await import('../../../src/main/features/chats');
+    const memory = await import('../../../src/main/features/memory');
+    const project = await projects.createProject(uid, 'Review');
+    if (!project.ok) throw new Error('missing fixture project');
+    const pid = project.project.project_id;
+    const conv = await chats.createConversation(uid, { projectId: pid, title: 'Discuss' });
+    const { runner } = await buildRunner({ sessionId: 'reflect-batch', userId: uid, agentId: '',
+      reflectionMemoryProjectIds: [pid, 'p_unbound'], reflectionWindows: [
+        { cid: conv.conversation_id, projectId: pid, stamp: '', before: 0 },
+      ] });
+    const tool = (runner as any).tools.get('cross_session_memory');
+    const execute = async (input: object) => tool.execute(input, { state: {} });
+    for (const scope of [{ target: 'user' }, { target: 'project', project_id: pid }]) {
+      const listed = JSON.parse((await execute({ action: 'list', ...scope })).content);
+      expect(listed.revision).toMatch(/^[a-f0-9]{64}$/);
+      const batch = { action: 'batch', ...scope, expected_revision: listed.revision,
+        operations: [{ action: 'add', content: scope.target + ' guidance' }] };
+      expect((await execute(batch)).isError).toBeFalsy();
+      expect((await execute({ ...batch, operations: [{ action: 'add', content: 'stale' }] })).isError).toBe(true);
+      const current = JSON.parse((await execute({ action: 'list', ...scope })).content);
+      expect(current.entries).toHaveLength(1);
+      expect((await execute({ ...batch, expected_revision: current.revision,
+        operations: [{ action: 'replace', id: current.entries[0].id, content: 'updated ' + scope.target },
+          { action: 'add', content: 'second fact' }] })).isError).toBeFalsy();
+    }
+    expect(memory.listEntries(uid, 'user').entries.sort()).toEqual(['second fact', 'updated user']);
+    expect(memory.listEntries(uid, { project: pid }).entries.sort()).toEqual(['second fact', 'updated project']);
+    expect((await execute({ action: 'list', target: 'project', project_id: 'p_unbound' })).isError).toBe(true);
+    expect(await chats.deleteConversation(uid, conv.conversation_id, pid)).toBe(true);
+    expect((await execute({ action: 'list', target: 'project', project_id: pid })).isError).toBe(true);
+    await configureUser('different-review-account');
+    expect((await execute({ action: 'list', target: 'user' })).isError).toBe(true);
+  });
+
+  it('keeps Commander filename discovery focused on task inputs without revoking catalog reads', async () => {
+    const uid = 'runner-discovery';
+    const sessionId = 'gconv-discovery';
+    await configureUser(uid);
+    const paths = await import('../../../src/main/paths');
+    const workspace = await import('../../../src/main/features/user_workspace');
+    const { toolResultsDirForSession } = await import('../../../src/main/model/core-agent/session-store');
+    const cwd = path.join(tmpDir, 'workspace');
+    const ref = path.join(tmpDir, 'reference');
+    const catalogs = [paths.userAgentsDir(uid), paths.userMarketplaceAgentsDir(uid),
+      paths.userSkillsDir(uid), paths.userMarketplaceSkillsDir(uid)];
+    const results = toolResultsDirForSession(uid, sessionId);
+    for (const dir of [cwd, ref, ...catalogs, results]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'receipt.txt'), 'source');
+    }
+    expect(workspace.setWorkspacePath(uid, cwd).ok).toBe(true);
+    const { buildRunner } = await loadRunner();
+    const built = await buildRunner({ userId: uid, sessionId, cid: 'discovery',
+      readOnlyExtraRoots: [...catalogs, ref] });
+    const tools = (built.runner as unknown as { tools: Map<string, import('#core-agent').AgentTool> }).tools;
+    const ctx = { workingDir: cwd, state: {} };
+    const search = tools.get('search_files')!;
+    const found = await search.execute({ query: 'receipt.txt', max_results: 2 }, ctx);
+    expect(found.content).toContain('complete=true');
+    const { roots, files } = JSON.parse(found.content.slice(found.content.indexOf('{'))) as {
+      roots: string[];
+      files: Array<{ root: number; path: string }>;
+    };
+    expect(roots).toHaveLength(2);
+    expect(roots).toEqual(expect.arrayContaining([cwd, ref]));
+    expect(files.map(({ root, path: relativePath }) => [roots[root], relativePath])).toEqual(expect.arrayContaining([
+      [cwd, 'receipt.txt'], [ref, 'receipt.txt'],
+    ]));
+    expect((search.inputSchema as any).properties.root.description).toMatch(/visible task roots/);
+    expect((await search.execute({ root: catalogs[0], query: 'receipt.txt' }, ctx)).content).toContain('receipt.txt');
+    expect((await tools.get('read_files')!.execute({
+      paths: [{ path: path.join(catalogs[0], 'receipt.txt') }],
+    }, ctx)).content).toContain('source');
+  });
 
   it('omits generic file-reading advice for persisted tool results on the real runner surface', async () => {
     const uid = 'runner-protected-result-feedback';
@@ -1721,7 +1991,8 @@ describe('runner › scoped tool loading', () => {
     expect(prompt).not.toContain('before the first tool call');
     expect(prompt).not.toContain('Once you output, your turn is done.');
     expect(prompt).toContain('Resolve inputs before dependent work');
-    expect(prompt).toContain('<handback reason="completed_handoff" />');
+    expect(prompt).toContain('<handback reason="capability_boundary" />');
+    expect(prompt).not.toContain('completed_handoff');
     if (maximal) expect(prompt).toContain('## Available skills (skills)');
     expect(prompt.indexOf('These updates are not final replies')).toBeLessThan(prompt.indexOf('## Runtime injection'));
     expect(prompt.lastIndexOf('## User language')).toBeGreaterThan(prompt.indexOf('## Runtime injection'));
@@ -2005,7 +2276,9 @@ describe('runner › scoped tool loading', () => {
       ok: false, error: 'E_TOOL_GROUP_INVALID', unavailable: ['management.projects'],
     });
     expect(agent.runner.getActiveToolDefinitions().map(tool => tool.name)).toEqual(activeBeforeRetiredLoad);
-    expect((await agentRunner.tools.get('tool_load').execute({ groups: ['management.todos'] }, context)).isError).toBeFalsy();
+    // The bound backlog remains active and cannot be redundantly loaded.
+    expect((await agentRunner.tools.get('tool_load').execute({ groups: ['management.todos'] }, context)).isError).toBe(true);
+    expect(agent.runner.getActiveToolDefinitions().map(tool => tool.name)).toEqual(activeBeforeRetiredLoad);
     const unboundAgent = await buildRunner({ sessionId: 'gmember-unbound-reader', userId: uid, agentId: 'reader', toolList: [] });
     const globalTools = (unboundAgent.runner as any).tools;
     expect((await globalTools.get('tool_load').execute({ groups: ['management.todos', 'management.automation'] }, context)).isError).toBeFalsy();
@@ -2043,6 +2316,59 @@ describe('runner › scoped tool loading', () => {
     const autoStore = await import('../../../src/main/features/auto_tasks');
     expect(await autoStore.getTask(uid, auto.taskId)).not.toHaveProperty('project_id');
 
+  });
+
+  it('learns privately in Commander review and exposes only lookup in later Commander tasks', async () => {
+    const uid = 'commander-learning';
+    await configureUser(uid);
+    const { buildRunner } = await loadRunner();
+    const build = async (sessionId: string, agentId = '', review = false) => {
+      const { runner } = await buildRunner({ sessionId, userId: uid, agentId,
+        ...(review ? { reflectionMemoryProjectIds: ['p_one'], reflectionWindows: [] } : {}) });
+      return runner as any;
+    };
+    const review = await build('reflect-commander', '', true);
+    expect(review.getActiveToolDefinitions().map((tool: any) => tool.name).sort())
+      .toEqual(['chat_history', 'cross_session_memory', 'metacognition', 'skill_manage']);
+    const skill = review.tools.get('skill_manage');
+    expect(skill).toBeDefined();
+    expect(skill.inputSchema.properties.action.enum.sort()).toEqual(['create', 'list', 'patch', 'read']);
+    const invoke = (tool: any, input: object) => tool.execute(input, { state: {} });
+    const id = 'coordinate';
+    expect((await invoke(skill, { action: 'list' })).content).toBe('Private learned skills: 0');
+    const created = await invoke(skill, { action: 'create', id, name: 'Handoff', description: 'When dispatching', body: 'check delivery' });
+    expect(created.content).toContain('Skill created: coordinate');
+    expect((await invoke(skill, { action: 'patch', id, old_string: 'delivery', new_string: 'handoff' })).isError).toBeFalsy();
+    expect((await invoke(skill, { action: 'delete', id })).isError).toBe(true);
+    const task = await build('gconv-commander');
+    expect(task.getActiveToolDefinitions().map((t: any) => t.name)).toContain('skill_manage');
+    const read = task.tools.get('skill_manage');
+    expect((await invoke(read, { action: 'list' })).content).toContain('Private learned skills: 1');
+    expect(Object.keys(read.inputSchema.properties).sort()).toEqual(['action', 'id']);
+    expect((await invoke(read, { action: 'patch', id, old_string: 'check', new_string: 'skip' })).isError).toBe(true);
+    const prompt = await task.buildSystemPromptWithEvolution('base');
+    expect(prompt).toContain('When dispatching');
+    expect(prompt).not.toContain('check handoff');
+    expect((await invoke(read, { action: 'read', id })).content).toContain('check handoff');
+    const components = await import('../../../src/main/features/component_enabled');
+    components.setSkillEnabled(uid, id, false);
+    expect((await invoke(read, { action: 'list' })).content).toBe('Private learned skills: 0');
+    expect((await invoke(read, { action: 'read', id })).isError).toBe(true);
+    expect(await task.buildSystemPromptWithEvolution('base')).not.toContain('When dispatching');
+    components.setSkillEnabled(uid, id, true);
+    const named = await build('reflect-named', 'writer', true);
+    expect((await invoke(named.tools.get('skill_manage'), { action: 'read', id })).isError).toBe(true);
+    const memory = named.tools.get('cross_session_memory');
+    expect(memory.inputSchema.properties.action.enum).toEqual(['read', 'search']);
+    expect((await invoke(memory, { action: 'search', target: 'user', query: 'preferences' })).isError).toBeFalsy();
+    expect((await invoke(memory, { action: 'search', target: 'project', project_id: 'p_one', query: 'secret' })).isError).toBe(true);
+    for (const action of ['add', 'replace', 'remove', 'batch', 'list']) {
+      expect((await invoke(memory, { action, target: 'project', project_id: 'p_one', content: 'forged' })).isError).toBe(true);
+    }
+    expect((await build('gworker-anon')).tools.has('skill_manage')).toBe(false);
+    expect((await build('gmember-reserved', '_default')).tools.has('skill_manage')).toBe(false);
+    await configureUser('another-learning-owner');
+    expect((await invoke(read, { action: 'read', id })).isError).toBe(true);
   });
 
   it('keeps reflection on its fixed tools and skips ordinary Skills even under legacy rollback', async () => {
@@ -2622,6 +2948,12 @@ describe('runner › scoped tool loading', () => {
           async execute() { return { content: JSON.stringify({ ok: true, rows: [] }) }; },
         },
         {
+          name: 'import_skill_package',
+          description: 'Import a selected package.',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          async execute() { throw new Error('Loading a group must not import a package'); },
+        },
+        {
           name: 'marketplace_search',
           description: 'Search marketplace resources.',
           inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -2644,7 +2976,12 @@ describe('runner › scoped tool loading', () => {
 
     const toolNames = commander.toolDefs.map((tool) => tool.name);
     expect(toolNames).toContain('skill_search');
+    expect(toolNames).not.toContain('import_skill_package');
     expect(toolNames).toContain('open_app_view');
+    expect(toolNames).toContain('write_file');
+    for (const name of ['append_file', 'edit_file', 'apply_patch', 'library_save']) {
+      expect(toolNames).not.toContain(name);
+    }
     expect(toolNames).not.toContain('app_health');
     expect(toolNames).toEqual(expect.arrayContaining(['web_search', 'web_fetch']));
     expect(toolNames).toContain('bash');
@@ -2668,10 +3005,17 @@ describe('runner › scoped tool loading', () => {
     expect(commander.resolvedSystemPrompt).toContain('`management.skills`');
     expect(commander.resolvedSystemPrompt).not.toContain('runtime only; not an Agent dependency');
     const directory = commander.resolvedSystemPrompt.split('## Loadable tool groups')[1].split('\n## ')[0];
-    for (const name of ['bash', 'read_files', 'web_search', 'web_fetch', 'open_app_view']) {
+    for (const name of ['bash', 'read_files', 'write_file', 'web_search', 'web_fetch', 'open_app_view']) {
       expect(directory).not.toContain(`- \`${name}\` —`);
     }
+    const offered = commander.toolDefs.find(tool => tool.name === 'tool_load')!.inputSchema as any;
+    for (const group of ['workspace.read', 'workspace.execute.command', 'web']) {
+      expect(directory).not.toContain('`' + group + '`');
+      expect(offered.properties.groups.items.enum).not.toContain(group);
+    }
+    expect(offered.properties.groups.items.enum).toContain('workspace.execute.session');
     expect(directory).toContain('`app_health` —');
+    expect(directory).toContain('`append_file` —');
     expect(directory).not.toContain('`skill_search` —');
     expect(directory).not.toContain('Fallback only');
     expect(commander.toolDefs.find((tool) => tool.name === 'tool_load')?.description)
@@ -2691,9 +3035,11 @@ describe('runner › scoped tool loading', () => {
     expect(JSON.parse(loadResult?.content || '{}')).toMatchObject({
       ok: true,
       newly_loaded: ['management.skills'],
+      newly_activated_tools: ['import_skill_package'],
     });
     const loadedNames = runner.getActiveToolDefinitions().map((tool) => tool.name);
     expect(loadedNames).toContain('skill_search');
+    expect(loadedNames).toContain('import_skill_package');
     expect(loadedNames).not.toContain('marketplace_search');
     expect(loadedNames).not.toContain('app_health');
     const appLoadResult = await runner.tools.get('tool_load')?.execute(
@@ -2733,11 +3079,12 @@ describe('runner › scoped tool loading', () => {
     expect(loaded.isError).toBeFalsy();
     const definition = built.runner.getActiveToolDefinitions().find(tool => tool.name === 'create_artifact')!;
     const schema = definition.inputSchema as { properties: { files: { description: string }; appType: { enum: string[] } } };
+    expect(schema.properties.files.description).toMatch(/@skill\/web-app-sdk.*orkas-app\.json/);
     expect(schema.properties.files.description).toContain('Local apps receive __orkas/bridge.js');
     expect(schema.properties.files.description).toContain('unless provided or self-sizing');
-    expect(schema.properties.files.description).toContain('If supplying a CSP, allow that same-origin script');
-    expect(schema.properties.files.description).toContain('effective script-src/script-src-elem directive');
-    expect(schema.properties.files.description).toContain('retaining other restrictions');
+    expect(schema.properties.files.description).toContain('for send/resize');
+    expect(schema.properties.files.description).toContain('Allow same-origin script-src/script-src-elem');
+    expect(schema.properties.files.description).toContain('keep rest of CSP');
     expect(schema.properties.appType.enum).toEqual(['local', 'web']);
     expect(built.resolvedSystemPrompt).toBe(initialPrompt);
   });
@@ -2843,8 +3190,9 @@ describe('runner › scoped tool loading', () => {
     expect(editor.resolvedSystemPrompt).toContain('exact group ids');
     expect(editor.resolvedSystemPrompt).not.toContain('`management`');
     expect(ordinaryAgent.toolDefs.map((tool) => tool.name)).toContain('bash');
-    expect(ordinaryAgent.toolDefs.map((tool) => tool.name)).toContain('tool_load');
-    expect(ordinaryAgent.resolvedSystemPrompt).toContain('## Loadable tool groups');
+    // Older Agents without metadata start with every available dependency.
+    expect(ordinaryAgent.toolDefs.map((tool) => tool.name)).not.toContain('tool_load');
+    expect(ordinaryAgent.resolvedSystemPrompt).not.toContain('## Loadable tool groups');
   });
 
   it('returns the exact Agent dependency directory only when Commander reads agent-creator', async () => {
@@ -3316,7 +3664,7 @@ describe('runner › scoped tool loading', () => {
 
   });
 
-  it('keeps run_program independent of the directly active tool surface', async () => {
+  it.each(['gconv', 'gmember'])('keeps run_program independent of the directly active tool surface for %s', async kind => {
     process.env.ORKAS_TOOL_LOADING_MODE = 'scoped';
     const uid = 'runner-programmatic-workspace-tools';
     await configureUser(uid);
@@ -3352,8 +3700,9 @@ describe('runner › scoped tool loading', () => {
     fs.writeFileSync(path.join(workspace, 'side-effect-program.js'), sideEffectProgramSource, 'utf8');
     const { buildRunner } = await loadRunner();
     const built = await buildRunner({
-      sessionId: 'gconv-programmatic-workspace-tools',
+      sessionId: `${kind}-programmatic-workspace-tools`,
       userId: uid,
+      ...(kind === 'gmember' ? { agentId: CONTENT_WRITER_AGENT_ID, toolList: ['workspace.read'] } : {}),
     });
     const runner = built.runner as unknown as {
       tools: Map<string, { execute: (input: unknown, ctx: unknown) => Promise<{
@@ -3376,6 +3725,7 @@ describe('runner › scoped tool loading', () => {
         description: string;
         inputSchema: {
           properties?: Record<string, { description?: string }>;
+          oneOf?: Array<{ required: string[] }>;
         };
       }>;
     };
@@ -3431,16 +3781,16 @@ describe('runner › scoped tool loading', () => {
       childCalls: { attempted: 1, succeeded: 1, failed: 0, failedTools: [] },
     });
 
-    expect(runner.getActiveToolDefinitions().map((tool) => tool.name)).not.toContain('write_file');
-    const hiddenSideEffectResult = await runner.tools.get('run_program')?.execute(
+    expect(runner.getActiveToolDefinitions().some(tool => tool.name === 'write_file')).toBe(kind === 'gconv');
+    const sideEffectResult = await runner.tools.get('run_program')?.execute(
       { path: 'side-effect-program.js' },
       { workingDir: workspace, state: {}, signal: undefined },
     );
-    expect(hiddenSideEffectResult?.content)
+    expect(sideEffectResult?.content)
       .toContain('Program completed after 1 tool call with no emitted output.');
-    expect(hiddenSideEffectResult?.content).toContain('Execution receipt:');
-    expect(hiddenSideEffectResult?.content).toContain('"changed_files":{"total":1');
-    expect(hiddenSideEffectResult?.observations?.programExecution).toEqual({
+    expect(sideEffectResult?.content).toContain('Execution receipt:');
+    expect(sideEffectResult?.content).toContain('"changed_files":{"total":1');
+    expect(sideEffectResult?.observations?.programExecution).toEqual({
       sourceKind: 'file',
       sourceSha256: `sha256:${createHash('sha256').update(sideEffectProgramSource).digest('hex')}`,
       childCalls: { attempted: 1, succeeded: 1, failed: 0, failedTools: [] },
@@ -3449,7 +3799,10 @@ describe('runner › scoped tool loading', () => {
       .toBe('side effect complete');
 
     const loadResult = await runner.tools.get('tool_load')?.execute(
-      { groups: ['workspace.write.output', 'workspace.write.edit', 'workspace.execute.command'] },
+      { groups: [
+        'workspace.write.output', 'workspace.write.edit',
+        ...(kind === 'gconv' ? [] : ['workspace.execute.command']),
+      ] },
       { workingDir: tmpDir, state: {}, signal: undefined },
     );
     expect(JSON.parse(loadResult?.content || '{}')).toMatchObject({ ok: true });
@@ -3634,7 +3987,10 @@ describe('runner › scoped tool loading', () => {
     expect(afterNames).toContain('read_files');
     expect(afterNames).not.toContain('web_search');
     expect(after.resolvedSystemPrompt).toContain('## Loadable tool groups');
-    expect(after.resolvedSystemPrompt).toBe(before.resolvedSystemPrompt);
+    const webLine = /^- `web` .*$/m;
+    expect(before.resolvedSystemPrompt).not.toMatch(webLine);
+    expect(after.resolvedSystemPrompt).toMatch(webLine);
+    expect(after.resolvedSystemPrompt.replace(/^- `web` .*\n/m, '')).toBe(before.resolvedSystemPrompt);
     expect(after.turnEphemeral).not.toContain('## Active tool groups');
     expect((await sessions.getSessionForUser(uid, sessionId)).getToolSurfaceState()?.loadedGroups)
       .toEqual([]);
@@ -4423,6 +4779,76 @@ describe('runner › conversation task board turn block (D8/P3)', () => {
 // D29: the planner uses only the user's primary candidate with no retries,
 // because a planning failure falls back to Commander and must never move a
 // bring-your-own-key user onto another provider.
+describe('runner › single-request cache affinity', () => {
+  it.for([
+    ['custom', 'custom-responses', 'responses'],
+    ['custom', 'custom-chat', 'unmarked'],
+    ['moonshot', 'kimi-k3', 'chat'],
+    ['moonshot', 'kimi-k3.1-pro', 'chat'],
+    ['doubao', 'doubao-seed-2-1-pro-260915', 'chat'],
+    ['zai', 'glm-5.2', 'chat'],
+    ['kimi-coding', 'kimi-for-coding', 'chat'],
+    ['openrouter', 'openai/gpt-6.1-sol', 'chat'],
+    ['openrouter', 'openrouter/auto', 'unmarked'],
+    ['deepseek', 'deepseek-v4-flash', 'unmarked'],
+  ])('keeps %s/%s request identity separate from cache scope and lifetime', async ([provider, model, protocol], { signal, onTestFinished }) => {
+    const auth = await import('../../../src/main/features/auth');
+    const users = await import('../../../src/main/features/users');
+    const pick = vi.spyOn(auth, 'pickChatEntryGroup').mockResolvedValue([{
+      provider, model, entryId: 'entry', profileId: 'fixture', cooldownId: 'fixture',
+      apiKey: 'fixture',
+      customConfig: provider === 'custom' ? { protocol: protocol === 'responses' ? 'responses' : 'openai',
+        baseUrl: 'https://fixture.invalid/v1', contextWindow: 128000, maxTokens: 8192 } : undefined,
+    }]);
+    onTestFinished(() => { vi.unstubAllGlobals(); pick.mockRestore(); });
+    const wire: Array<{ body: any; headers: Headers }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input, init) => {
+      const request = new Request(input, init);
+      const bytes = Buffer.from(await request.arrayBuffer());
+      wire.push({ body: JSON.parse(bytes.toString()), headers: request.headers });
+      const item = { type: 'message', id: 'msg_answer', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'Answer', annotations: [] }] };
+      const events = protocol === 'responses'
+        ? [{ type: 'response.output_item.added', output_index: 0, item },
+          { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Answer' },
+          { type: 'response.output_item.done', output_index: 0, item },
+          { type: 'response.completed', response: { id: 'resp_answer', status: 'completed', output: [item],
+            usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 } } }]
+        : [{ choices: [{ index: 0, delta: { role: 'assistant', content: 'Answer' }, finish_reason: 'stop' }] }];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    }));
+    const { completeDispatchPlan, completeSkillCreationCorrection, generateWebAppText } = await loadRunner();
+    const input = { userId: RUNNER_TEST_UID, cid: 'private-task', turnId: 'private-turn', message: 'Plan', signal };
+    expect(await completeDispatchPlan(input)).toBe('Answer');
+    expect(await completeSkillCreationCorrection({ ...input, cid: 'other-task', message: 'Repair' })).toBe('Answer');
+    expect(await generateWebAppText(input.userId, { prompt: 'Generate' }, signal, () => {})).toMatchObject({ text: 'Answer' });
+    users.activateUser('second-owner');
+    expect(await completeDispatchPlan({ ...input, userId: 'second-owner' })).toBe('Answer');
+
+    expect(wire).toHaveLength(4);
+    for (const { body, headers } of wire) {
+      expect(body.prompt_cache_retention).toBeUndefined();
+      expect(body.prompt_cache_options).toBeUndefined();
+      if (protocol === 'responses') expect(headers.get('session-id')).toBe(body.prompt_cache_key);
+    }
+    const keys = wire.map(({ body }) => body.prompt_cache_key);
+    if (protocol === 'unmarked') {
+      expect(keys).toEqual([undefined, undefined, undefined, undefined]);
+      return;
+    }
+    expect(keys[0]).toMatch(/^[a-f0-9]{64}$/);
+    expect(keys.slice(0, 3)).toEqual([keys[0], keys[0], keys[0]]);
+    expect(keys[3]).toMatch(/^[a-f0-9]{64}$/);
+    expect(keys[3]).not.toBe(keys[0]);
+    if (protocol === 'responses') {
+      const ids = wire.map(({ headers }) => headers.get('x-client-request-id'));
+      expect(new Set(ids).size).toBe(4);
+      for (const id of ids) expect(id).toMatch(/^[a-f0-9-]{36}$/);
+    }
+  });
+});
+
 describe('runner › tools-free dispatch planning call', () => {
   async function setup(result: any) {
     const complete = vi.fn(async () => {
@@ -4445,6 +4871,45 @@ describe('runner › tools-free dispatch planning call', () => {
       message: 'Split this message into tasks.', signal: new AbortController().signal };
     return { complete, run: completeDispatchPlan, input };
   }
+
+  it('uses only complete plan text when a provider retains structured thinking', async () => {
+    const answer = '{"tasks":[{"assignee":"a1","part":"Review","after":[]}]}';
+    const content = [
+      { type: 'thinking', thinking: 'PRIVATE_REASONING_SENTINEL', thinkingSignature: 'PRIVATE_SIGNATURE' },
+      { type: 'text', text: answer.slice(0, 15) },
+      { type: 'text', text: answer.slice(15) },
+    ];
+    const original = JSON.stringify(content);
+    const { complete, run, input } = await setup({ content, stopReason: 'end_turn' });
+    expect(await run(input)).toBe(answer);
+    expect(JSON.stringify(content)).toBe(original);
+    expect(complete).toHaveBeenCalledTimes(1);
+    const { validateDispatchPlan } = await import('../../../src/main/features/group_chat/dispatch_planner');
+    expect(validateDispatchPlan(answer, { keyToId: new Map([['a1', 'agent-a']]), mentioned: ['agent-a'] }))
+      .toMatchObject({ ok: true, plan: { tasks: [{ assignee: 'agent-a', part: 'Review' }] } });
+  });
+
+  it.each([
+    ['max_tokens', [{ type: 'text', text: 'PRIVATE_PARTIAL' }, { type: 'thinking', thinking: 'PRIVATE_REASONING' }], 'text|thinking'],
+    ['end_turn', [{ type: 'tool_use', id: 'PRIVATE_ID', name: 'PRIVATE_TOOL', input: {} }], 'tool_use'],
+    ['end_turn', [{ type: 'text', text: '{"tasks":[]}' }, { type: 'image', data: 'PRIVATE_IMAGE' }], 'text|other'],
+  ])('keeps only closed completion facts for rejected output: %s/%s', async (stopReason, content, types) => {
+    const { complete, run, input } = await setup({ content, stopReason });
+    let error: any;
+    try { await run(input); } catch (caught) { error = caught; }
+    expect(error).toMatchObject({ code: 'dispatch_output_incomplete',
+      completion: { stop_reason: stopReason, output_block_types: types } });
+    expect(JSON.stringify(error.completion)).not.toContain('PRIVATE');
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not turn thinking-only output into a plan', async () => {
+    const { complete, run, input } = await setup({
+      content: [{ type: 'thinking', thinking: 'PRIVATE_REASONING_ONLY' }], stopReason: 'end_turn',
+    });
+    await expect(run(input)).rejects.toThrow();
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
 
   it('offers no tools or reasoning, keeps billing attribution and charges the task token backstop', async () => {
     const { complete, run, input } = await setup({
@@ -4482,6 +4947,61 @@ describe('runner › tools-free dispatch planning call', () => {
     expect(complete).toHaveBeenCalledTimes(1);
     expect((complete.mock.calls[0][0] as any).model).toContain('primary-model');
   });
+});
+
+describe('runner › configured connector activity', () => {
+  it.each(['unmarked', 'phased', 'commentary only', 'invalid final'] as const)(
+    'handles %s completion replies without treating commentary as an activity request', async variant => {
+      const wire: string[] = [];
+      const text = (value: string, phase?: 'commentary' | 'final_answer') => ({
+        type: 'text', text: value, ...(phase ? { textSignature: JSON.stringify({ v: 1, phase }) } : {}),
+      });
+      const complete = vi.fn(async (request: { messages: Array<{ content: unknown }> }) => {
+        wire.push(JSON.stringify(request.messages));
+        const lookup = '{"projectIds":["project-one"]}';
+        const first = wire.length === 1;
+        const output = first ? lookup : '{"cards":[]}';
+        let content = [text(output)];
+        if (variant === 'phased') {
+          content = [text('{"projectIds":["project-two"]}', 'commentary'),
+            ...(first ? [text(lookup, 'final_answer')]
+              : [text('{"cards":', 'final_answer'), text('[]}', 'final_answer')])];
+        } else if (variant === 'commentary only') {
+          content = [text(lookup, 'commentary')];
+        } else if (variant === 'invalid final') {
+          content = [text(lookup, 'commentary'), text('{', 'final_answer')];
+        }
+        return { content, stopReason: 'end_turn', model: 'fixture', usage: { inputTokens: 10, outputTokens: 3 } };
+      });
+      vi.doMock('#core-agent', async () => ({
+        ...(await vi.importActual<object>('#core-agent')),
+        createPiProvider: () => ({ id: 'openrouter', name: 'fixture', complete, validateAuth: async () => true }),
+      }));
+      const auth = await import('../../../src/main/features/auth');
+      const profile = await auth.addApiKey('openrouter', 'sk-or-activity-fixture', 'Fixture');
+      await auth.addEntry({ provider: 'openrouter', model: 'future-lab/test-model', profileId: profile.profileId });
+      const { completeConnectorActivity } = await loadRunner();
+      const { runActivityDigest } = await import('../../../src/main/features/connector_activity/model-digest');
+      const { createScopedTaskBudget } = await import('../../../src/main/util/conversation-cost-meter');
+      const signal = new AbortController().signal;
+      const budget = createScopedTaskBudget(1000);
+      const read = vi.fn(async (projectId: string) => ({ projectId, todos: [], automations: [] }));
+      const digest = runActivityDigest('{"items":[]}', new Set(['project-one', 'project-two']), 1, 24_000,
+        input => completeConnectorActivity(RUNNER_TEST_UID, 'Prepare activity cards.', input, signal, budget), read);
+      if (variant === 'commentary only') {
+        await expect(digest).rejects.toThrow('activity_model_incomplete');
+      } else if (variant === 'invalid final') {
+        await expect(digest).rejects.toBeInstanceOf(SyntaxError);
+      } else {
+        await expect(digest).resolves.toBe('{"cards":[]}');
+        expect(read).toHaveBeenCalledExactlyOnceWith('project-one');
+        expect(wire).toHaveLength(2);
+        return;
+      }
+      expect(read).not.toHaveBeenCalled();
+      expect(wire).toHaveLength(1);
+    },
+  );
 });
 
 describe('runner › bounded Skill creation correction', () => {
@@ -4624,4 +5144,45 @@ it('applies the shared retry blacklist on runner load and after immediate config
     await vi.waitFor(() => expect(errors.classifyRetryableError(failure())).not.toBeNull());
     expect(errors.classifyRetryableError(Object.assign(new Error('Controlled request failure'), {status: 400}))).toBeNull();
   } finally { errors.configureRetryErrorPolicy(); }
+});
+
+it.each(['stream', 'complete'] as const)('shares an OAuth renewal across sibling models in %s', async mode => {
+  const profileId = 'anthropic:shared';
+  const models = ['claude-opus-5', 'claude-opus-4-8'];
+  const refreshApiKey = vi.fn(async () => 'renewed');
+  const calls: string[] = [];
+  const createPiProvider = ({ apiKey }: { apiKey: string }) => {
+    const request = (model: string) => {
+      calls.push(model);
+      if (apiKey !== 'renewed') throw Object.assign(new Error('Expired'), { status: 401 });
+      if (model === models[0]) throw Object.assign(new Error('Forbidden'), { status: 403 });
+      return { model, content: [{ type: 'text', text: 'served' }], stopReason: 'end_turn' };
+    };
+    return {
+      id: 'anthropic', name: 'Fixture',
+      complete: async ({ model }: any) => request(model),
+      async *stream({ model }: any) { yield { type: 'message_end', ...request(model) }; },
+    };
+  };
+  vi.doMock('#core-agent', async () => ({ ...(await vi.importActual<any>('#core-agent')), createPiProvider }));
+  const auth = await import('../../../src/main/features/auth');
+  const pick = vi.spyOn(auth, 'pickChatEntryGroup').mockResolvedValue(models.map(model => ({
+    entryId: model, provider: 'anthropic', model, profileId, cooldownId: profileId, apiKey: 'stale', refreshApiKey,
+  })));
+  try {
+    const { buildRunner } = await loadRunner();
+    const { runner } = await buildRunner({ sessionId: 'gconv-sibling', userId: RUNNER_TEST_UID });
+    const provider = (runner as any).providers.get('anthropic');
+    const params = { model: models[0], messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }] };
+    let answer;
+    if (mode === 'complete') answer = await provider.complete(params);
+    else for await (const event of provider.stream(params)) {
+      if (event.type === 'message_end') answer = event;
+    }
+    expect(answer?.content).toEqual([{ type: 'text', text: 'served' }]);
+    expect(calls).toEqual([models[0], ...models]);
+    expect(refreshApiKey).toHaveBeenCalledTimes(1);
+    const { getCooldown } = await import('../../../src/main/model/core-agent/profile-cooldown');
+    expect(getCooldown(profileId)).toBeUndefined();
+  } finally { pick.mockRestore(); }
 });

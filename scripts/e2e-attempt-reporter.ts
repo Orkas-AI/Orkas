@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Reporter, FullConfig, Suite, FullResult } from '@playwright/test/reporter';
+import { pruneSuccessfulRuns } from './e2e-artifact-retention.cjs';
 
 /** Use runner-owned outcomes; omit titles, paths, error bodies and attachments. */
 export function summarizeAttempts(suite: Suite, result: FullResult) {
@@ -29,6 +30,7 @@ export function summarizeAttempts(suite: Suite, result: FullResult) {
 export default class AttemptReporter implements Reporter {
   private suite: Suite;
   private output: string;
+  constructor(private readonly options: { retentionRoot?: string } = {}) {}
   onBegin(config: FullConfig, suite: Suite) {
     this.suite = suite;
     this.output = config.projects[0].outputDir;
@@ -40,5 +42,14 @@ export default class AttemptReporter implements Reporter {
     fs.writeFileSync(path.join(this.output, 'attempt-summary.json'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
     console.log(`[e2e-attempts] first-pass=${report.firstAttemptPassed}/${report.executed} recovered=${report.retryRecovered}`
       + ` final-failed=${report.finalFailed} skipped=${report.skipped} not-run=${report.notRun}`);
+  }
+  async onExit() {
+    if (!this.output || !this.options.retentionRoot) return;
+    try {
+      const count = pruneSuccessfulRuns(this.options.retentionRoot, { currentOutput: this.output });
+      if (count) console.log(`[e2e-attempts] pruned artifacts from ${count} expired successful runs`);
+    } catch {
+      console.warn('[e2e-attempts] Warning: expired artifact cleanup did not complete.');
+    }
   }
 }

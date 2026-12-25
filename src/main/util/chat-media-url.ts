@@ -164,13 +164,50 @@ function _workspaceRelativeMediaPath(raw: string, baseDirAbs: string): string {
   return resolved;
 }
 
-function _normalizeLocalMediaAliasesInMarkdown(text: string, baseDirAbs: string): string {
+// The recorder assigns a fresh UUID to each MP4. An assistant may retype
+// its directory incorrectly. Bind by that exact ID in this reply only,
+// never by the label, by file type alone, or by searching the workspace.
+function _recordingAttachments(produced: readonly string[]): Map<string, string> {
+  const recordings = new Map<string, string>();
+  for (const file of produced) {
+    if (typeof file !== 'string' || !path.isAbsolute(file)) continue;
+    const name = path.basename(file);
+    if (!/^capture-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.mp4$/.test(name)) continue;
+    const previous = recordings.get(name);
+    recordings.set(name, previous === undefined || previous === file ? file : '');
+  }
+  return recordings;
+}
+
+function _normalizeLocalMediaAliasesInMarkdown(text: string, baseDirAbs: string, produced: readonly string[]): string {
   if (!text.includes('](')) return text;
+  // VideoStudio publishes immutable versions. Recover a dropped directory
+  // only for a unique bare filename in this reply, never from render drafts.
+  const versions = new Map<string, string>();
+  for (const file of produced) {
+    if (!baseDirAbs || typeof file !== 'string' || !path.isAbsolute(file)
+      || path.basename(path.dirname(file)) !== 'versions') continue;
+    const name = path.basename(file);
+    if (!/-v[1-9]\d*(?: \(\d+\))?\.mp4$/i.test(name)) continue;
+    const previous = versions.get(name);
+    versions.set(name, previous === undefined || previous === file ? file : '');
+  }
+  const recordings = _recordingAttachments(produced);
   const normalizeSegment = (segment: string): string => segment.split(/([\r\n])/).map((line) => !line.includes('](') ? line : line.replace(
     MARKDOWN_LOCAL_MEDIA_DESTINATION,
     (full, prefix: string, destination: string, suffix: string) => {
       if (!destination) return full;
       let absPath = _localMediaAliasPath(destination);
+      if (recordings.size) {
+        const local = absPath || chatMediaLocalPathFromUrl(destination);
+        const attached = local && recordings.get(path.basename(local));
+        if (attached && attached !== local && !fs.existsSync(local)) {
+          try {
+            const stat = fs.lstatSync(attached);
+            if (stat.isFile() && stat.nlink === 1) return `${prefix}${chatMediaLocalUrl(attached)}${suffix}`;
+          } catch { /* Missing attachment: leave the original reference alone. */ }
+        }
+      }
       if (!absPath) {
         // Reject non-media destinations before any filesystem lookup.
         let decoded = destination;
@@ -178,6 +215,15 @@ function _normalizeLocalMediaAliasesInMarkdown(text: string, baseDirAbs: string)
         catch { /* preserve literal malformed encoding */ }
         if (!_isRenderableLocalMediaPath(decoded)) return full;
         absPath = _workspaceRelativeMediaPath(destination, baseDirAbs);
+        if (!absPath && versions.size && !/[\\/:?#]/.test(decoded)) {
+          const file = versions.get(decoded);
+          if (file) {
+            try {
+              const rel = path.relative(fs.realpathSync(baseDirAbs), fs.realpathSync(file));
+              if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.lstatSync(file).isFile()) absPath = file;
+            } catch { /* Missing or moved: never guess a replacement. */ }
+          }
+        }
       }
       if (!absPath || !_isRenderableLocalMediaPath(absPath)) return full;
       // Use the canonical route even when the file is currently missing. An
@@ -276,13 +322,13 @@ function _normalizeWorkspaceDocumentLinks(text: string, baseDirAbs: string, toke
  */
 export function versionChatMediaLocalUrlsInText(
   text: string, baseDirAbs = '', allowLocalPath?: (file: string) => boolean,
-  relativeMediaBaseDir = baseDirAbs,
+  relativeMediaBaseDir = baseDirAbs, produced: readonly string[] = [],
 ): string {
   // Invocation-local metadata only: repeated references share I/O, while the
   // next render observes file creation, deletion, replacement, and new bytes.
   const tokens = new Map<string, string>();
   const normalized = _normalizeLocalMediaAliasesInMarkdown(
-    _normalizeWorkspaceDocumentLinks(String(text || ''), baseDirAbs, tokens), relativeMediaBaseDir,
+    _normalizeWorkspaceDocumentLinks(String(text || ''), baseDirAbs, tokens), relativeMediaBaseDir, produced,
   );
   const blocked = (url: string): boolean => {
     if (!allowLocalPath) return false;

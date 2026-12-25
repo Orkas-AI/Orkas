@@ -16,7 +16,7 @@ const rect = z.object({ x: z.number().finite(), y: z.number().finite(), width: z
 const request = z.object({ action: z.enum(['open', 'page', 'draft', 'save', 'edit', 'delete', 'submit', 'batch', 'batch_status', 'resume', 'retry', 'locate', 'return', 'has_drafts', 'manage', 'discard', 'abandon', 'view_geometry', 'view_page', 'view_scroll', 'view_source', 'view_wheel', 'view_verify']),
   cid: id.optional(), path: z.string().min(1).max(8192).optional(), source: boundSource.optional(),
   page: z.number().int().min(1).max(250).optional(), revision: z.number().int().nonnegative().optional(),
-  regionId: id.optional(), batchId: id.optional(), question: z.string().max(4000).optional(),
+  regionId: id.optional(), batchId: id.optional(), failedAttemptId: id.optional(), question: z.string().max(4000).optional(),
   pageHash: hash.optional(), rect: rect.optional(),
   textRange: z.object({ start: z.number().int().min(0).max(500000), end: z.number().int().min(1).max(500000) }).strict().optional(),
   dx: z.number().finite().min(-10000).max(10000).optional(), dy: z.number().finite().min(-10000).max(10000).optional(),
@@ -104,7 +104,7 @@ async function executeRequest(payload: unknown, ctx: { userId: string; sender: W
           if (p.action === 'batch') return await session.inspectSourceBatchView(uid, batch.source, batch.id);
           if (p.action === 'batch_status') return await session.inspectSourceBatchStatus(uid, batch.source, batch.id);
           return { batch: p.action === 'resume' ? await session.resumeSourceBatch(uid, batch.source, batch.id)
-              : await session.retrySourceBatchItem(uid, batch.source, batch.id, required(p.regionId)) };
+              : await session.retrySourceBatchItem(uid, batch.source, batch.id, required(p.regionId), required(p.failedAttemptId)) };
         }
         case 'locate': return { location: await source.locateSourceRegion(uid, required(p.cid), required(p.batchId), required(p.regionId)) };
       }

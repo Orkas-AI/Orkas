@@ -67,6 +67,10 @@ export type BinaryFetchLike = (
 
 export interface BinaryDownloadOptions extends BinaryFetchOptions {
   label: string;
+  /** Stock media, previews and remote references only. Paid deliveries have their own limits. */
+  publicAsset?: boolean;
+  /** Provider-listed size, checked before the first byte is requested. */
+  knownBytes?: number;
   retries?: number;
   delaysMs?: number[];
   validate?: (body: Buffer) => void;
@@ -83,6 +87,12 @@ class BinaryFetchSizeError extends Error {
 
 class BinaryDownloadRedirectError extends Error {}
 
+export class AssetDownloadLimitError extends Error {
+  constructor() {
+    super('This file exceeds the remaining daily download allowance. Existing assets remain available. The allowance resets tomorrow.');
+  }
+}
+
 const BINARY_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_BINARY_REDIRECTS = 20;
 
@@ -94,6 +104,28 @@ class BinaryDownloadHttpError extends Error {
     this.name = 'BinaryDownloadHttpError';
     this.status = status;
   }
+}
+
+export type BinaryDownloadFailure = {
+  kind: 'size_limit' | 'redirect' | 'http' | 'timeout' | 'network' | 'unknown';
+  http_status?: number;
+};
+
+/** Safe download facts only; labels, URLs and exception prose stay private. */
+export function binaryDownloadFailure(error: unknown): BinaryDownloadFailure {
+  if (error instanceof BinaryFetchSizeError) return { kind: 'size_limit' };
+  if (error instanceof BinaryDownloadRedirectError) return { kind: 'redirect' };
+  if (error instanceof BinaryDownloadHttpError) return { kind: 'http', http_status: error.status };
+  if (error instanceof DOMException && error.name === 'TimeoutError') return { kind: 'timeout' };
+  // Transport codes may be nested once by fetch; never infer them from prose.
+  for (const value of [error, error instanceof Error ? error.cause : undefined]) {
+    const code = value && typeof value === 'object' ? (value as { code?: unknown }).code : undefined;
+    if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT'
+      || code === 'UND_ERR_BODY_TIMEOUT') return { kind: 'timeout' };
+    if (code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'ENOTFOUND'
+      || code === 'EAI_AGAIN' || code === 'EPIPE' || code === 'UND_ERR_SOCKET') return { kind: 'network' };
+  }
+  return { kind: 'unknown' };
 }
 
 /** Statuses that may be temporary for a newly-published CDN object. */
@@ -1037,6 +1069,7 @@ export async function downloadBinaryWithProxyPolicy(
     isRetriable: (err) => {
       if (options.signal?.aborted) return false;
       if (err instanceof BinaryFetchSizeError || err instanceof BinaryDownloadRedirectError) return false;
+      if (err instanceof AssetDownloadLimitError) return false;
       if (err instanceof BinaryDownloadHttpError) return isRetriableBinaryDownloadStatus(err.status);
       return true;
     },

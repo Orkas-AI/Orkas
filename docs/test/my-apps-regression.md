@@ -244,3 +244,9 @@ explicit execution authority and remain separate from deterministic evidence.
 - A failed history record shows the failure and an excerpt of its saved reply. Opening it shows the full reply as text alongside the failure notice. Reopen in Chinese and English and confirm the original request can still be edited. Missing, unsupported and unreadable Commerce references keep the draft and start no task.
 
 Use `test/main/features/app-agent-sessions.test.ts`, `test/main/features/web-app-tasks.test.ts`, `test/e2e/content_workbench_e2e_lifecycle.spec.ts`, `test/e2e/content_workbench_e2e_media.spec.ts`, `test/e2e/app_output_e2e_commerce.spec.ts` and `test/e2e/builtin_apps_e2e_lifecycle.spec.ts` for the corresponding scenarios.
+
+## Preserve the saved entry when updating
+
+- Save `home.html` as an app. Add an unrelated `index.html` to its dedicated folder, then update from the folder. The saved app still opens `home.html`.
+- Try updating from the alternate HTML file, then try from a folder whose original entry is missing. The desktop and the local save tool report the corresponding validation error and retain the saved version and data.
+- Save the alternate file as a new copy. It opens its own entry and has its own app identity.

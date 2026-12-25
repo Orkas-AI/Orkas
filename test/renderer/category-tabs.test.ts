@@ -195,6 +195,54 @@ describe('Library picker asynchronous placement', () => {
 });
 
 describe('agent and skill category tabs', () => {
+  it.each([
+    ['zh', '通用'], ['en', 'General'], ['ja', '汎用'], ['pt', 'Geral'],
+    ['es', 'General'], ['fr', 'Général'], ['ko', '일반'], ['de', 'Allgemein'],
+    ['ru', 'Общее'], ['it', 'Generale'],
+  ])('keeps category labels localized in %s before cache loads and when lookup fails', async (lang, label) => {
+    const { context, el } = loadCategoryRenderers();
+    const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/renderer/locales', `${lang}.json`), 'utf8'));
+    context.getLang = () => lang;
+    context.t = (key: string) => catalog[key] || key;
+    context._mpCategoriesCache = [];
+
+    context.renderAgentsGrid([{ agent_id: 'a1', name: 'Agent', source: 'custom', category: '' }]);
+    context.renderSkillsGrid([{ id: 's1', name: 'Skill', source: 'custom', category: 'missing' }]);
+    expect(el('agents-categories').innerHTML).toContain(`>${label}</button>`);
+    expect(el('skills-categories').innerHTML).toContain(`>${label}</button>`);
+
+    context.window.orkas.invoke = async () => { throw new Error('Category registry unavailable'); };
+    expect(await context._detailCategoryOptions()).toEqual([{ value: 'general', label }]);
+  });
+
+  it('preserves explicit cached category names over the localized fallback', async () => {
+    const { context, el } = loadCategoryRenderers();
+    context.getLang = () => 'it';
+    context.t = () => 'Generale';
+    context.pickLocalizedName = (category: any, lang: string) => category?.[`name_${lang}`] || '';
+    context._mpCategoriesCache = [{ code: 'general', name_it: 'Categoria condivisa' }];
+    context.renderAgentsGrid([{ agent_id: 'a1', name: 'Agent', source: 'custom', category: '' }]);
+
+    expect(el('agents-categories').innerHTML).toContain('>Categoria condivisa</button>');
+    expect(await context._detailCategoryOptions()).toEqual([{ value: 'general', label: 'Categoria condivisa' }]);
+  });
+
+  it('keeps Commander in direct Agent-grid repaints', () => {
+    const { context, el } = loadCategoryRenderers();
+
+    context.renderAgentsGrid([{
+      agent_id: 'a1',
+      name: 'Data Agent',
+      source: 'custom',
+      category: 'data',
+      enabled: true,
+    }]);
+
+    const html = el('agents-grid').innerHTML;
+    expect(html).toContain('data-id="commander"');
+    expect(html).toContain('data-id="a1"');
+  });
+
   it('maps missing and non-registry agent categories to General instead of Unknown', () => {
     const { context, el } = loadCategoryRenderers();
     const agents = [
@@ -623,6 +671,18 @@ describe('agent and skill category tabs', () => {
     });
 
     expect(calls).toEqual([{ scope: 'global', rel: 'brief.md', projectId: '' }]);
+  });
+
+  it('leaves the current composer untouched when the previous automation Library selection was cancelled', async () => {
+    const { context } = loadCategoryRenderers();
+    context.window._autoAttachLibraryFile = async () => false;
+    const changes: string[] = [];
+    context._consumeAtKeyChar = () => changes.push('consume');
+    context._focusInput = () => changes.push('focus');
+    await context._triggerPickerItem('library', 'library:global:brief.md', 'brief.md', 'auto-recipient-chip', {
+      libraryScope: 'global', libraryRel: 'brief.md',
+    });
+    expect(changes).toEqual([]);
   });
 
   it('routes auto task skill and connector picks through the shared inline chip path', async () => {

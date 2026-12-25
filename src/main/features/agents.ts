@@ -32,6 +32,7 @@ import { chatAttachmentDirForConversation } from '../util/project-layout';
 import { evictSession } from '../model/core-agent/session-store';
 import { getActiveUserId } from './users';
 import { createLogger } from '../logger';
+import { fileEditLock } from '../util/locks';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { t, buildLanguageDirective, descriptionLang } from '../i18n';
 import { SUPPORTED_LANGS, type Lang } from '../i18n';
@@ -60,6 +61,7 @@ import {
   ensureEditChatRuntimeProcessItem,
   isEditChatWaitingForInputEvent,
   normalizeEditChatRuntimeEvent,
+  discardEditChatDraft,
   sanitizeEditChatCommentaryProcessItems,
 } from './edit_chat_runtime';
 
@@ -406,19 +408,25 @@ export type AgentRuntime =
 // backend never duplicate it.
 import * as avatars from './avatars';
 
-type BundledAgentCatalog = { root: string; ids: ReadonlySet<string>; stamp: string };
+type BundledAgentCatalog = { root: string; ids: ReadonlySet<string>; stamp: string; retryAt?: number };
 let bundledAgentCatalog: BundledAgentCatalog | undefined;
 
 function getBundledAgentCatalog(): BundledAgentCatalog {
   const root = packagedBuiltinDir();
-  if (bundledAgentCatalog?.root === root) return bundledAgentCatalog;
+  if (bundledAgentCatalog?.root === root) {
+    const { retryAt } = bundledAgentCatalog;
+    const remaining = retryAt === undefined ? undefined : retryAt - Date.now();
+    if (remaining === undefined || (remaining > 0 && remaining <= AGENT_PARTIAL_CATALOG_TTL_MS)) return bundledAgentCatalog;
+  }
   const manifest = readJsonSync<{ inventory?: { marketplace_agents?: Array<{ id?: unknown }> } }>(
     path.join(root, '_manifest.json'),
   );
   const rows = manifest?.inventory?.marketplace_agents;
   const ids = new Set(Array.isArray(rows) ? rows.map(row => row?.id)
     .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{12}$/.test(id)) : []);
-  bundledAgentCatalog = { root, ids, stamp: [...ids].sort().join(',') };
+  bundledAgentCatalog = Array.isArray(rows)
+    ? { root, ids, stamp: [...ids].sort().join(',') }
+    : { root, ids, stamp: 'unavailable', retryAt: Date.now() + AGENT_PARTIAL_CATALOG_TTL_MS };
   return bundledAgentCatalog;
 }
 
@@ -2141,6 +2149,15 @@ export interface UpdateAgentFields {
    *   omitted      → untouched
    *  Authored by the create modal + edit UI, not the LLM edit prompt. */
   runtime?: AgentRuntime | null;
+  /** CLI settings only. Omit a field to preserve it, or pass an empty value to inherit the default. */
+  cli_runtime_patch?: {
+    cli: string;
+    model_override?: string;
+    expected_model?: string;
+    thinking_level?: string;
+    permission_policy?: LocalCliPermissionPolicy | '';
+    hermes_profile?: string;
+  };
   /** Marketplace category code. Empty string drops the field; omitted = untouched.
    *  Authored by hidden create defaults or by the agent-edit LLM via the `<category>` sub-tag.
    *  Missing model output is repaired to the default category on create. */
@@ -2259,35 +2276,37 @@ export async function updateCustomAgent(
   if (!agentId) return null;
   const userId = getActiveUserId();
   const f = agentDefinitionFile(userId, agentId);
-  if (!fs.existsSync(f)) return null;
-  const data = await readJson<AgentRaw>(f);
-  const oldName = typeof (data as any).name === 'string' ? (data as any).name : '';
-  await _applyAgentUpdates(data, agentId, updates, userId);
+  return fileEditLock(f).runExclusive(async () => {
+    if (!fs.existsSync(f)) return null;
+    const data = await readJson<AgentRaw>(f);
+    const oldName = typeof (data as any).name === 'string' ? (data as any).name : '';
+    await _applyAgentUpdates(data, agentId, updates, userId);
 
-  // Quality gate (same policy as createCustomAgent): EXTREME blocks the
-  // write so the on-disk spec doesn't regress; MEDIUM persists but writes
-  // through.
-  const [report] = await validateWithOperatorPolicy(userId, { kind: 'agent', args: { agentJson: data } });
-  void persistQualityReport({
-    uid: userId, kind: 'agent', id: agentId, report,
+    // Quality gate (same policy as createCustomAgent): EXTREME blocks the
+    // write so the on-disk spec doesn't regress; MEDIUM persists but writes
+    // through.
+    const [report] = await validateWithOperatorPolicy(userId, { kind: 'agent', args: { agentJson: data } });
+    void persistQualityReport({
+      uid: userId, kind: 'agent', id: agentId, report,
+    });
+    if (!report.ok) {
+      throw new Error(_validationErrorMessage(report));
+    }
+
+    await writeJson(f, data);
+    _invalidateAgentListCache({ userId });
+    log.info('custom agent updated', { agent_id: maskId(agentId) });
+    // Propagate a name change into every conversation roster that already
+    // lists this agent. members.json snapshots the name at join time and the
+    // @-router resolves on roster-first, so without this sweep `@<old-name>`
+    // would keep matching in old chats.
+    const newName = typeof (data as any).name === 'string' ? (data as any).name : '';
+    if (newName && newName !== oldName) {
+      try { await renameAgentInMembers(userId, agentId, newName); }
+      catch (err) { log.warn('agent rename roster sweep failed', { agent_id: maskId(agentId), error: logErrorSummary(err) }); }
+    }
+    return normalizeAgent(data, 'custom');
   });
-  if (!report.ok) {
-    throw new Error(_validationErrorMessage(report));
-  }
-
-  await writeJson(f, data);
-  _invalidateAgentListCache({ userId });
-  log.info('custom agent updated', { agent_id: maskId(agentId) });
-  // Propagate a name change into every conversation roster that already
-  // lists this agent. members.json snapshots the name at join time and the
-  // @-router resolves on roster-first, so without this sweep `@<old-name>`
-  // would keep matching in old chats.
-  const newName = typeof (data as any).name === 'string' ? (data as any).name : '';
-  if (newName && newName !== oldName) {
-    try { await renameAgentInMembers(userId, agentId, newName); }
-    catch (err) { log.warn('agent rename roster sweep failed', { agent_id: maskId(agentId), error: logErrorSummary(err) }); }
-  }
-  return normalizeAgent(data, 'custom');
 }
 
 /** Pure mutator: apply `updates` onto a raw agent spec object. Shared by
@@ -2344,6 +2363,24 @@ function _applyLegacyProfileUpdate(data: AgentRaw, value: AgentProfile | null | 
 async function _applyAgentUpdates(
   data: AgentRaw, agentId: string, updates: UpdateAgentFields, userId = getActiveUserId(),
 ): Promise<void> {
+  const patch = updates?.cli_runtime_patch;
+  if (patch) {
+    const runtime = _normalizeRuntime(data.runtime);
+    if (Object.hasOwn(updates, 'runtime') || runtime?.kind !== 'cli' || patch.cli !== runtime.cli
+        || (patch.expected_model !== undefined && patch.expected_model !== (runtime.model_override || ''))) {
+      throw new Error('CLI runtime settings have changed');
+    }
+    const changesModel = typeof patch.model_override === 'string';
+    // A model change and the reset of its previous thinking level are one edit.
+    const next = {
+      ...runtime,
+      ...(changesModel ? { model_override: patch.model_override, thinking_level: '' } : {}),
+      ...(typeof patch.thinking_level === 'string' ? { thinking_level: patch.thinking_level } : {}),
+      ...(typeof patch.permission_policy === 'string' ? { permission_policy: patch.permission_policy } : {}),
+      ...(typeof patch.hermes_profile === 'string' ? { hermes_profile: patch.hermes_profile } : {}),
+    };
+    updates = { ...updates, runtime: _normalizeRuntime(next) };
+  }
   _assertToolListMutationValid(updates);
   if (Object.prototype.hasOwnProperty.call(updates || {}, 'name')) {
     const incomingName = typeof updates.name === 'string' ? updates.name : '';
@@ -2558,10 +2595,10 @@ export function isBuiltinAgent(agentId: string): boolean {
 
 /** Internal: shared apply + cache invalidation for the dev module. */
 export async function _applyAgentUpdatesAndInvalidate(
-  data: AgentRaw, agentId: string, updates: UpdateAgentFields,
+  data: AgentRaw, agentId: string, updates: UpdateAgentFields, userId = getActiveUserId(),
 ): Promise<Agent | null> {
-  await _applyAgentUpdates(data, agentId, updates);
-  _invalidateAgentListCache();
+  await _applyAgentUpdates(data, agentId, updates, userId);
+  _invalidateAgentListCache({ userId });
   return normalizeAgent(data, 'marketplace');
 }
 
@@ -2709,7 +2746,37 @@ export async function deleteCustomAgent(agentId: string): Promise<boolean> {
 // a single placeholder to stream-hide. Shared between agent-edit chat and main-chat
 // quick-create; see the "Create agent" section of
 // `chat_agent_setup.md` / `chat_commander.md`.
-const AGENT_CHILD_RE = (tag: string) => new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`);
+const CLI_AGENT_EDITABLE_KEYS = new Set([
+  'name', 'description', 'description_zh', 'description_en', 'inputs', 'interactive',
+]);
+
+// The protocol is flat. Bodies are opaque Markdown or JSON, including XML
+// examples. Consume a complete child before looking for the next field.
+function agentChildren(inner: string) {
+  const children = new Map<string, string | undefined>();
+  const open = /<([a-zA-Z_][\w.:-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+  let malformed = false;
+  let match: RegExpExecArray | null;
+  while ((match = open.exec(inner))) {
+    const tag = match[1];
+    const close = '</' + tag + '>';
+    const selfClosing = match[0].endsWith('/>');
+    const end = selfClosing ? open.lastIndex : inner.indexOf(close, open.lastIndex);
+    if (end < 0) {
+      malformed = true;
+      break;
+    }
+    // Retain non-protocol tags for feedback, but only a paired, bare tag
+    // supplies a value. In particular, <inputs/> must not erase a form.
+    if (children.has(tag)) {
+      if (tag === 'agent_id' || tag === 'operation' || CLI_AGENT_EDITABLE_KEYS.has(tag)) malformed = true;
+    } else {
+      children.set(tag, match[0] === '<' + tag + '>' ? inner.slice(open.lastIndex, end) : undefined);
+    }
+    if (!selfClosing) open.lastIndex = end + close.length;
+  }
+  return { children, malformed };
+}
 
 const AGENT_CATEGORY_CODE_RE = /^[a-z][a-z0-9_-]{0,79}$/;
 
@@ -2761,63 +2828,33 @@ export interface ExtractedFields {
   category?: string;
 }
 
-function _parseAgentBlock(inner: string): ExtractedFields {
+function _parseAgentBlock(inner: string) {
+  const { children, malformed } = agentChildren(inner);
+  let invalidInputs = false;
   const fields: ExtractedFields = {};
-  const operationM = inner.match(AGENT_CHILD_RE('operation'));
-  if (operationM) {
-    const value = operationM[1].trim().toLowerCase();
-    if (value === 'create' || value === 'edit') fields.operation = value;
-  }
-  const aidM = inner.match(AGENT_CHILD_RE('agent_id'));
-  if (aidM) {
-    const v = aidM[1].trim();
-    if (safeId(v)) fields.agent_id = v;
+  const operation = children.get('operation')?.trim().toLowerCase();
+  if (operation === 'create' || operation === 'edit') fields.operation = operation;
+  const id = children.get('agent_id')?.trim();
+  if (id !== undefined) {
+    if (safeId(id)) fields.agent_id = id;
     else fields.agent_id_invalid = true;
   }
-  const nameM = inner.match(AGENT_CHILD_RE('name'));
-  if (nameM) {
-    const v = nameM[1].trim();
-    if (v) fields.name = v;
+  for (const key of ['name', 'description', 'description_zh', 'description_en', 'workflow'] as const) {
+    const value = children.get(key)?.trim();
+    if (value) fields[key] = value;
   }
-  const descM = inner.match(AGENT_CHILD_RE('description'));
-  if (descM) {
-    const v = descM[1].trim();
-    if (v) fields.description = v;
+  const icon = children.get('icon')?.trim();
+  if (icon && avatars.isKnownIcon(icon) && icon !== avatars.getCatalog().commander_default.icon) {
+    fields.icon = icon;
   }
-  const descZhM = inner.match(AGENT_CHILD_RE('description_zh'));
-  if (descZhM) {
-    const v = descZhM[1].trim();
-    if (v) fields.description_zh = v;
-  }
-  const descEnM = inner.match(AGENT_CHILD_RE('description_en'));
-  if (descEnM) {
-    const v = descEnM[1].trim();
-    if (v) fields.description_en = v;
-  }
-  const iconM = inner.match(AGENT_CHILD_RE('icon'));
-  if (iconM) {
-    const v = iconM[1].trim();
-    if (avatars.isKnownIcon(v) && v !== avatars.getCatalog().commander_default.icon) {
-      fields.icon = v;
-    }
-  }
-  const wfM = inner.match(AGENT_CHILD_RE('workflow'));
-  if (wfM) {
-    const v = wfM[1].trim();
-    if (v) fields.workflow = v;
-  }
-  const profileM = inner.match(AGENT_CHILD_RE('profile'));
-  if (profileM) {
-    const trimmed = profileM[1].trim();
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        const profile = normalizeAgentProfile({ profile: parsed });
-        if (profile?.knowhow) fields.knowhow = profile.knowhow;
-        if (profile?.standards) fields.standards = profile.standards;
-      } catch (err) {
-        log.warn('agent field JSON parse failed', { field: 'profile', error: logErrorSummary(err) });
-      }
+  const profileBody = children.get('profile')?.trim();
+  if (profileBody) {
+    try {
+      const profile = normalizeAgentProfile({ profile: JSON.parse(profileBody) });
+      if (profile?.knowhow) fields.knowhow = profile.knowhow;
+      if (profile?.standards) fields.standards = profile.standards;
+    } catch (err) {
+      log.warn('agent field JSON parse failed', { field: 'profile', error: logErrorSummary(err) });
     }
   }
   const parseTextListBody = (body: string, tag: 'knowhow' | 'standards'): string[] | undefined => {
@@ -2846,30 +2883,24 @@ function _parseAgentBlock(inner: string): ExtractedFields {
     return out.length ? out : undefined;
   };
 
-  const knowhowM = inner.match(AGENT_CHILD_RE('knowhow'));
-  if (knowhowM) {
-    const knowhow = parseTextListBody(knowhowM[1], 'knowhow');
-    if (knowhow) fields.knowhow = knowhow;
-    else if (knowhowM[1].trim() === '' || knowhowM[1].trim() === '[]') fields.knowhow = [];
+  for (const key of ['knowhow', 'standards'] as const) {
+    const body = children.get(key);
+    if (body === undefined) continue;
+    const list = parseTextListBody(body, key);
+    if (list) fields[key] = list;
   }
-  const standardsM = inner.match(AGENT_CHILD_RE('standards'));
-  if (standardsM) {
-    const standards = parseTextListBody(standardsM[1], 'standards');
-    if (standards) fields.standards = standards;
-    else if (standardsM[1].trim() === '' || standardsM[1].trim() === '[]') fields.standards = [];
-  }
-  const skM = inner.match(AGENT_CHILD_RE('skills'));
-  if (skM) {
+  const skillsBody = children.get('skills');
+  if (skillsBody !== undefined) {
     // Preserve submitted names/ids for dependency validation at the save
     // boundary; only blank lines mean no dependency.
-    fields.skill_list = skM[1]
+    fields.skill_list = skillsBody
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
   }
-  const toolsM = inner.match(AGENT_CHILD_RE('tools'));
-  if (toolsM) {
-    const values = toolsM[1]
+  const toolsBody = children.get('tools');
+  if (toolsBody !== undefined) {
+    const values = toolsBody
       .split(/\r?\n/)
       .map((value) => value.trim())
       .filter(Boolean);
@@ -2877,15 +2908,16 @@ function _parseAgentBlock(inner: string): ExtractedFields {
     if (!invalid.length) fields.tool_list = canonicalizeAgentToolGroups(values);
     else fields.tool_list_invalid_refs = invalid;
   }
-  const inM = inner.match(AGENT_CHILD_RE('inputs'));
-  if (inM) {
-    const trimmed = inM[1].trim();
+  const inputsBody = children.get('inputs');
+  if (inputsBody !== undefined) {
+    const trimmed = inputsBody.trim();
     if (trimmed === '' || trimmed === '[]') {
       fields.inputs = [];
     } else {
       try {
         const parsed = JSON.parse(trimmed);
         fields.inputs = validateAgentInputs(parsed);
+        invalidInputs = !Array.isArray(parsed) || fields.inputs.length !== parsed.length;
       } catch (err) {
         log.warn('agent field JSON parse failed', { field: 'inputs', error: logErrorSummary(err) });
         // Leave fields.inputs unset — malformed JSON shouldn't erase the
@@ -2893,19 +2925,30 @@ function _parseAgentBlock(inner: string): ExtractedFields {
       }
     }
   }
-  const itM = inner.match(AGENT_CHILD_RE('interactive'));
-  if (itM) {
-    const v = itM[1].trim().toLowerCase();
-    if (v === 'true') fields.interactive = true;
-    else if (v === 'false') fields.interactive = false;
-    // Any other body → leave key omitted; previous flag survives.
+  const interactive = children.get('interactive')?.trim().toLowerCase();
+  if (interactive === 'true' || interactive === 'false') fields.interactive = interactive === 'true';
+  const category = children.get('category')?.trim().toLowerCase();
+  if (category && AGENT_CATEGORY_CODE_RE.test(category)) fields.category = category;
+  return { fields, tags: [...children.keys()], malformed, invalidInputs };
+}
+
+/** Build a fresh allow-listed patch. A dropped input must never turn a
+ * malformed replacement into an instruction to erase the existing form. */
+export function cliAgentEditPatch(block: ReturnType<typeof _parseAgentBlock>) {
+  const { fields, tags, malformed, invalidInputs } = block;
+  const submitted = tags.filter(tag => tag !== 'operation' && tag !== 'agent_id');
+  const supported = submitted.filter(tag => CLI_AGENT_EDITABLE_KEYS.has(tag));
+  const unsupported = submitted.filter(tag => !CLI_AGENT_EDITABLE_KEYS.has(tag)).sort();
+  const invalid = supported.filter(tag => !Object.hasOwn(fields, tag) || (tag === 'inputs' && invalidInputs));
+  if (malformed || invalid.length || !submitted.length) {
+    throw new Error(invalid.length
+      ? 'Invalid CLI Agent fields: ' + invalid.join(', ') + '. Supply valid values. Use a JSON array for inputs.'
+      : 'Expected distinct, complete fields for this CLI Agent edit.');
   }
-  const catM = inner.match(AGENT_CHILD_RE('category'));
-  if (catM) {
-    const v = catM[1].trim().toLowerCase();
-    if (AGENT_CATEGORY_CODE_RE.test(v)) fields.category = v;
-  }
-  return fields;
+  const patch: UpdateAgentFields = Object.fromEntries(
+    Object.entries(fields).filter(([key]) => CLI_AGENT_EDITABLE_KEYS.has(key)),
+  );
+  return { patch, unsupported };
 }
 
 /**
@@ -2913,13 +2956,11 @@ function _parseAgentBlock(inner: string): ExtractedFields {
  * block is parsed independently; a malformed sub-tag in one block does
  * not affect the others. Returns `blocks: []` when no container exists.
  */
-export function extractAgentFieldBlocks(
-  text: string,
-): { cleanText: string; blocks: ExtractedFields[] } {
+export function extractAgentMutationBlocks(text: string) {
   if (!text || text.indexOf('<agent') < 0) return { cleanText: text, blocks: [] };
   const ranges = findOuterTagRanges(text, 'agent');
   if (!ranges.length) return { cleanText: text, blocks: [] };
-  const blocks: ExtractedFields[] = [];
+  const blocks: ReturnType<typeof _parseAgentBlock>[] = [];
   let cleaned = '';
   let cursor = 0;
   for (const [s, e] of ranges) {
@@ -2937,6 +2978,12 @@ export function extractAgentFieldBlocks(
   cleaned += text.slice(cursor);
   cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim();
   return { cleanText: cleaned, blocks };
+}
+
+/** Bound editors and display-only consumers need only the decoded fields. */
+export function extractAgentFieldBlocks(text: string): { cleanText: string; blocks: ExtractedFields[] } {
+  const { cleanText, blocks } = extractAgentMutationBlocks(text);
+  return { cleanText, blocks: blocks.map(block => block.fields) };
 }
 
 function _visibleAgentEditText(text: string): string {
@@ -3310,6 +3357,7 @@ export async function* streamSendToAgentEditChat(
       event = normalizeEditChatRuntimeEvent(event);
       if (isEditChatWaitingForInputEvent(event)) waitingForInput = true;
       const etype = event.type;
+      if (etype === 'draft-discard') streamingText = discardEditChatDraft(streamingText, event);
       if (etype === 'delta' && typeof event.text === 'string') {
         if (event.phase === 'commentary') {
           appendEditChatCommentaryProcessItem(

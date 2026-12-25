@@ -6,8 +6,13 @@ import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+const interactiveDiagnostics = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 vi.mock('../../../../src/main/logger', () => ({
-  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+  createLogger: () => ({ debug: vi.fn(), info: vi.fn((message, data) => {
+    if (message === 'interactive CLI diagnostic') interactiveDiagnostics.push(data);
+  }), warn: vi.fn((message, data) => {
+    if (message === 'interactive CLI diagnostic') interactiveDiagnostics.push(data);
+  }), error: vi.fn() }),
 }));
 
 import { makeMinimalPdf } from '../../../fixtures/make-minimal-pdf';
@@ -31,6 +36,45 @@ it.each(['apply_patch', 'edit_file'])('advertises the accepted read/write baseli
 
 let tmpDir: string;
 let prevWs: string | undefined;
+
+it('binds the capacity receipt to the host user and conversation and withholds IDs for incomplete bindings', async () => {
+  await allFilesAuto();
+  const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+  const { _resetProcessSessionsForTest } = await import('../../../../src/core-agent/src/tools/process-session');
+  const { startCommandSession } = await import('../../../../src/core-agent/src/tools/command-sessions');
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const executor = { execute: async () => {
+    await pending;
+    return { stdout: '', stderr: '', exitCode: 0, stdoutBytes: 0, stderrBytes: 0,
+      startFailed: false, timedOut: false, outputLimitExceeded: false };
+  } };
+  const seed = async (owner: string) => JSON.parse((await startCommandSession(executor, 'private',
+    { workingDir: tmpDir, state: { processSessionOwner: owner } }, 0, async () => ({ content: 'done' }))).content).session_id;
+  const ctx = { workingDir: tmpDir, state: { commandSessionEnabled: true, processSessionOwner: 'forged' } };
+  try {
+    await seed('forged');
+    await seed(UID + ':other');
+    await seed('other:' + CID);
+    for (const cid of [CID, undefined]) {
+      const ids = await Promise.all(Array.from({ length: 12 }, () => seed(UID + ':' + (cid ?? ''))));
+      const tools = createLocalTools({ userId: UID, cid });
+      const result = await tools.find(t => t.name === 'bash')!.execute({ command: 'echo blocked', yield_time_ms: 0 }, ctx);
+      expect(result.isError).toBe(true);
+      const [message, details] = result.content.split('\n');
+      expect(message).toMatch(/^E_PROCESS_SESSION_LIMIT: at most 12 /);
+      if (!cid) {
+        expect(details).toBeUndefined();
+        continue;
+      }
+      expect(JSON.parse(details)).toEqual({ limit: 12, running_sessions: ids.map(session_id => ({ session_id, status: 'running' })) });
+      const input = { action: 'read', session_id: ids[0], yield_time_ms: 0 };
+      const foreign = createLocalTools({ userId: UID, cid: 'other' }).find(t => t.name === 'process_session')!;
+      expect((await foreign.execute(input, ctx)).isError).toBe(true);
+      expect(JSON.parse((await tools.find(t => t.name === 'process_session')!.execute(input, ctx)).content).status).toBe('running');
+    }
+  } finally { finish(); await _resetProcessSessionsForTest(); }
+});
 
 it('waits for a host-bound command without losing output tracking or conversation isolation', async () => {
   await allFilesAuto();
@@ -593,12 +637,37 @@ describe('local-tools › Windows PowerShell compatibility preflight', () => {
     finally { vi.unstubAllEnvs(); }
   });
 
-  it.each(['bash', 'interactive_cli'])('passes accepted here-string bytes to the command starter once: %s', async name => {
+  it.each([
+    '$body = @{\n  page=1\n  limit=20\n}',
+    '$body = @{\r\n\tpage=1\r\n}',
+    '$body = [ordered]@{\n  date=Get-Date -Format yyyyMMdd\n  path=Join-Path $root "report.txt"\n}',
+    '$body = @{\n  inner=@{\n    key=1\n  }\n  total=1 + 2\n}',
+    '$body = @{\n  page=1 # pagination\n  name="}"\n  date=Get-Date -Format yyyyMMdd\n}',
+  ])('allows compact PowerShell hashtable entries like their spaced equivalents: %s', async command => {
+    const { windowsPowerShellCompatibilityError: check } = await import('../../../../src/main/model/core-agent/local-tools');
+    expect(check(command.replaceAll('=', ' = '), 'win32')).toBeNull();
+    expect(check(command, 'win32')).toBeNull();
+  });
+
+  it.each([
+    '$body = @{\n  page=1\n}\nMODE=test node app.js',
+    '$body = @{\n  run={\n    MODE=test node app.js\n  }\n}',
+    'Write-Output "@{" # @{\nMODE=test node app.js',
+    '$body = @{\n  page=1\n}\nGet-Content report.txt | head -n 1',
+  ])('still rejects POSIX syntax alongside hashtable data: %s', async command => {
+    const { windowsPowerShellCompatibilityError: check } = await import('../../../../src/main/model/core-agent/local-tools');
+    const error = check(command, 'win32');
+    expect(error).toContain('E_SHELL_SYNTAX_MISMATCH');
+    expect(error).toContain(command.includes('MODE=') ? 'POSIX inline environment assignment' : 'Select-Object');
+    expect(check(command, 'darwin')).toBeNull();
+  });
+
+  it.each(['bash', 'interactive_cli'])('passes accepted here-string and hashtable bytes to the command starter once: %s', async name => {
     await allFilesAuto();
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
     const { bashTool } = await import('../../../../src/core-agent/src/tools/builtin');
     const interactive = await import('../../../../src/main/model/core-agent/interactive-cli-sessions');
-    const command = "$s = @'\necho 'left && right'\n'@\nWrite-Output $s";
+    const command = "$s = @'\necho 'left && right'\n'@\n$body = @{\n  page=1\n  value=$s\n}\nWrite-Output $body";
     const execute = vi.spyOn(bashTool, 'execute').mockResolvedValue({ content: JSON.stringify({ status: 'exited', exit_code: 0 }) });
     const view = { session_id: 'fixture-session', status: 'exited', exit_code: 0, output: '', urls: [] } as any;
     const start = vi.spyOn(interactive, 'startInteractiveCliSession').mockReturnValue(view);
@@ -625,7 +694,7 @@ describe('local-tools › Windows PowerShell compatibility preflight', () => {
     const bp = await import('../../../../src/main/model/core-agent/bash-permissions');
     const target = path.join(tmpDir, 'here-string-protected.txt');
     fs.writeFileSync(target, 'keep');
-    const command = `$s = @'\necho 'left && right'\n'@\nRemove-Item '${target.replace(/'/g, "''")}'`;
+    const command = `$s = @'\necho 'left && right'\n'@\n$body = @{\n  page=1\n}\nRemove-Item '${target.replace(/'/g, "''")}'`;
     const requests: any[] = [];
     bp._setBroadcastForTest((_channel, info: any) => { requests.push(info); bp.respond(info.request_id, 'deny'); });
     try {
@@ -922,6 +991,37 @@ async function allFilesApproval() {
 }
 
 describe('ordinary-operation host admission', () => {
+  it.skipIf(process.platform === 'win32').each([false, true])(
+    'writes, appends and reads checked output names through the real sandbox (background=%s)', async background => {
+      await workspaceOnly();
+      const { wsDir } = await buildWriteTool();
+      const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+      const bash = createLocalTools({ userId: UID, cid: CID }).find(tool => tool.name === 'bash')!;
+      const file = '"$ORKAS_OUTPUT_DIR/shutdown-notes.csv"';
+      const ctx = { workingDir: wsDir, state: {} };
+      const result = await bash.execute({
+        command: `printf '%s\\n' first > ${file} && printf '%s\\n' second >> ${file} && cat ${file}`,
+        run_in_background: background,
+      }, ctx);
+      expect(result.isError, result.content).toBeFalsy();
+      if (background) {
+        await expect.poll(() => fs.readdirSync(wsDir).filter(name => name.startsWith('bg-') && name.endsWith('.log'))
+          .some(name => fs.readFileSync(path.join(wsDir, name), 'utf8') === 'first\nsecond\n')).toBe(true);
+      } else expect(result.content).toContain('first\nsecond');
+      expect(fs.readFileSync(path.join(wsDir, 'shutdown-notes.csv'), 'utf8')).toBe('first\nsecond\n');
+
+      const outsideFile = path.join(tmpDir, 'outside.csv');
+      fs.writeFileSync(outsideFile, 'unchanged');
+      fs.symlinkSync(outsideFile, path.join(wsDir, 'shutdown-link.csv'));
+      const denied = await bash.execute({
+        command: `printf replaced > ${file}; printf replaced > "$ORKAS_OUTPUT_DIR/shutdown-link.csv"`, run_in_background: background,
+      }, ctx);
+      expect(denied.isError).toBe(true);
+      expect(denied.content).toContain('E_BASH_PATH_OUT_OF_SCOPE');
+      expect(fs.readFileSync(outsideFile, 'utf8')).toBe('unchanged');
+      expect(fs.readFileSync(path.join(wsDir, 'shutdown-notes.csv'), 'utf8')).toBe('first\nsecond\n');
+    });
+
   it.skipIf(process.platform === 'win32')('writes Dockerfile data through host admission and the real sandbox', async () => {
     await allFilesAuto();
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
@@ -1047,7 +1147,13 @@ describe('ordinary-operation host admission', () => {
       expect((await bash.execute({ command: 'open build/report.pdf' }, ctx)).isError).toBeFalsy();
       expect(requests).toHaveLength(2);
       expect(execute).toHaveBeenCalledOnce();
+
       expect(fs.readFileSync(path.join(tmpDir, 'build', 'report.pdf'), 'utf8')).toBe('%PDF-1.4 replacement contents');
+      fs.writeFileSync(path.join(tmpDir, 'build', 'report.pdf'), 'This replacement is plain text.');
+      execute.mockClear();
+      expect((await bash.execute({ command: 'open build/report.pdf' }, ctx)).isError).toBe(true);
+      expect(requests).toHaveLength(3);
+      expect(execute).not.toHaveBeenCalled();
     } finally { execute.mockRestore(); bp._setBroadcastForTest(null); bp._resetForTest(); }
   });
 });
@@ -1066,6 +1172,20 @@ async function buildBashTool() {
 }
 
 describe('local-tools › interactive CLI action contract', () => {
+  it('retains a content-free rejection when a start creates no session', async () => {
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const sessions = await import('../../../../src/main/model/core-agent/interactive-cli-sessions');
+    const interactive = createLocalTools({ userId: UID, cid: CID }).find(tool => tool.name === 'interactive_cli')!;
+    interactiveDiagnostics.length = 0;
+    const result = await interactive.execute({ action: 'start', command: 'private-command',
+      session_id: 123 }, { workingDir: tmpDir, state: {} } as any);
+    expect(result.isError).toBe(true);
+    expect(sessions.listInteractiveCliSessions(UID)).toHaveLength(0);
+    expect(interactiveDiagnostics).toEqual([expect.objectContaining({ phase: 'start_rejected',
+      error_code: 'invalid_selector', session_created: false, process_started: false })]);
+    expect(JSON.stringify(interactiveDiagnostics)).not.toMatch(/private-command|u-localtools|conv-edit/);
+  });
+
   it.each([
     ['available', true],
     ['input_unavailable', false],
@@ -1911,6 +2031,25 @@ describe('local-tools › bash › run-scoped Skill binding', () => {
     expect(result.content).toContain('"source":"bound"');
     expect(result.content).not.toContain('"source":"rescanned"');
     expect(ctx.state.sandboxEnv).not.toHaveProperty('ORKAS_RUN_SKILL_DIR');
+  });
+
+  it('runs a bound Skill script through the desktop executor', async () => {
+    await allFilesAuto();
+    const root = path.join(tmpDir, 'host-skill');
+    fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'SKILL.md'), '---\nname: host-skill\ndescription: host\n---\n');
+    fs.writeFileSync(path.join(root, 'scripts', 'probe.js'), "module.exports = async () => ({ ran: 'locally' });\n");
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const bash = createLocalTools({ userId: UID, skillRuntimeBindings: new Map([['host-skill', {
+      id: 'host-skill', name: 'host-skill', root, entry: path.join(root, 'SKILL.md'), source: 'global',
+    }]]) }).find((tool) => tool.name === 'bash')!;
+    const sandboxEnv = {
+      ORKAS_NODE: TEST_NODE, ORKAS_PC_DIR: process.cwd(), ORKAS_UID: UID, ORKAS_WORKSPACE_ROOT: tmpDir,
+    };
+    const desktop = await bash.execute({ command: '"$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" host-skill probe', timeoutMs: 10_000 },
+      { workingDir: tmpDir, state: { sandboxEnv: { ...sandboxEnv } } } as any);
+    expect(desktop.isError, desktop.content).toBeFalsy();
+    expect(desktop.content).toContain('"ran":"locally"');
   });
 
   it('exposes host evidence only to the bound Deep Research Skill', async () => {
@@ -4095,6 +4234,23 @@ describe('local-tools › markdown_to_pdf › locked probe+render wiring', () =>
       const ctx = () => ({ workingDir: '.', signal: undefined, state: {} } as any);
       const pdfA = mkTools().find((t) => t.name === 'create_pdf')!;
       const pdfB = mkTools().find((t) => t.name === 'create_pdf')!;
+
+      const customSize = { widthPt: 660, heightPt: 320 };
+      const render = await import('../../../../src/main/util/md-to-pdf');
+      for (const source_type of ['html', 'markdown']) {
+        const file = path.join(wsDir, source_type + '-custom.pdf');
+        const args = { path: file, source_type, content: 'Proof', customSize };
+        for (const bad of [{ pageSize: 'A4' }, { landscape: true }, { customSize: { widthPt: 660 } },
+          { customSize: { ...customSize, widthPt: 0 } }, { customSize: { ...customSize, heightPt: 14401 } },
+          { customSize: { ...customSize, heightPt: NaN } }, { customSize: { ...customSize, width: 30 } }]) {
+          const rejected = await pdfA.execute({ ...args, ...bad }, ctx());
+          expect(rejected.content).toContain('E_BAD_INPUT');
+          expect(fs.existsSync(file)).toBe(false);
+        }
+        expect((await pdfA.execute(args, ctx())).isError).toBeFalsy();
+        expect(source_type === 'html' ? render.htmlToPdf : render.markdownToPdf)
+          .toHaveBeenCalledWith('Proof', file, expect.objectContaining({ customSize }));
+      }
 
       const target = path.join(wsDir, 'summary.pdf');
       const [ra, rb] = await Promise.all([

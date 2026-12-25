@@ -50,15 +50,17 @@ const load = async () => ({
 function deps(over: Partial<{
   now: () => number;
   listTasks: () => Promise<ProjectTask[]>;
+  unavailable: ReadonlySet<string>;
   isQuiescent: () => boolean;
   advance: (uid: string, pid: string, task: ProjectTask) => Promise<{ ok: boolean; cid?: string }>;
 }> = {}) {
+  const { listTasks = async () => [mkTask('t_1', 'todo')], unavailable = new Set<string>(), ...inputs } = over;
   return {
     now: () => NOW,
-    listTasks: async () => [mkTask('t_1', 'todo')],
+    readBacklog: async () => ({ tasks: await listTasks(), unavailable }),
     isQuiescent: () => true,
     advance: vi.fn(async () => ({ ok: true, cid: 'c_new' })),
-    ...over,
+    ...inputs,
   };
 }
 
@@ -177,6 +179,20 @@ describe('project_driver_runner › advanceProjectIfDue', () => {
     expect(advance).toHaveBeenCalledWith(UID, PID, expect.objectContaining({ id: 't_next' }));
     const st = await drv.readState(UID, PID);
     expect(st.lease_task_id).toBe('t_next');
+  });
+
+  it('does not release the current advance lease because its task could not be read', async () => {
+    const { runner, drv } = await load();
+    await drv.writeConfig(UID, PID, { enabled: true });
+    await drv.writeState(UID, PID, { lease_cid: 'c_old', lease_at: new Date(NOW - 1000).toISOString(), lease_task_id: 't_prev' });
+    const advance = vi.fn(async () => ({ ok: true, cid: 'c_new' }));
+    const backlog = deps({ advance, listTasks: async () => [mkTask('t_next', 'todo')], unavailable: new Set(['t_prev']),
+      isQuiescent: () => false });
+    expect(await runner.advanceProjectIfDue(UID, PID, backlog)).toBe('running');
+    expect(advance).not.toHaveBeenCalled();
+    expect((await drv.readState(UID, PID)).lease_task_id).toBe('t_prev');
+    expect(await runner.advanceProjectIfDue(UID, PID, { ...backlog, isQuiescent: () => true })).toBe('advanced');
+    expect(advance).toHaveBeenCalledWith(UID, PID, expect.objectContaining({ id: 't_next' }));
   });
 
   it('skips failed fires without using the daily allowance, retaining the cooldown', async () => {

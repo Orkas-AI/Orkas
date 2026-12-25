@@ -60,6 +60,98 @@ afterAll(() => {
 });
 
 describe('Provider cache and conversation isolation contracts', () => {
+  it.each(['complete', 'stream'] as const)('preserves explicit zero vs absent cache reads through SDK %s', async method => {
+    const model = buildCustomOpenAICompatibleModel('deepseek-v4-flash', config);
+    const provider = createPiProvider({ provider: model.provider, apiKey: 'sk-fixture', customModel: model });
+    const params: CompletionParams = { model: model.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'Check' }] }] };
+    let chunks: unknown[] = [];
+    vi.stubGlobal('fetch', async () => new Response(chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\n\n').join('') +
+      'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }));
+    const read = async () => {
+      if (method === 'complete') return (await provider.complete(params)).usage;
+      for await (const event of provider.stream(params)) {
+        if (event.type === 'error') throw event.error;
+        if (event.type === 'message_end') return event.usage;
+      }
+      throw new Error('missing terminal usage');
+    };
+    const choice = { index: 0, delta: { content: 'ok' }, finish_reason: 'stop' };
+    const counts = { prompt_tokens: 40, completion_tokens: 2, total_tokens: 42 };
+    for (const [fields, expected] of [
+      [{ prompt_cache_hit_tokens: 0 }, 0], [{}, undefined], [{ cached_tokens: 0 }, 0],
+      [{ prompt_tokens_details: { cached_tokens: 0 } }, 0], [{ prompt_cache_hit_tokens: 30 }, 30],
+    ] as const) {
+      chunks = [{ choices: [choice] }, { choices: [], usage: { ...counts, ...fields } }];
+      const usage = await read();
+      expect(usage?.inputTokens).toBe(expected === 30 ? 10 : 40);
+      expect(usage?.cacheReadTokens).toBe(expected);
+    }
+    chunks = [{ choices: [{ ...choice, usage: { ...counts, prompt_cache_hit_tokens: 0 } }] }];
+    expect((await read())?.cacheReadTokens).toBe(0);
+    chunks.push({ choices: [], usage: counts });
+    expect((await read())?.cacheReadTokens).toBeUndefined();
+  });
+
+  it('keeps an Anthropic zero cache read across an output-only usage delta', async () => {
+    const model = buildCustomAnthropicModel('claude-haiku-5-5', config);
+    const provider = createPiProvider({ provider: model.provider, apiKey: 'sk-fixture', customModel: model });
+    const events = [
+      { type: 'message_start', message: { id: 'fixture', usage: { input_tokens: 40, output_tokens: 0, cache_read_input_tokens: 0 } } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ];
+    vi.stubGlobal('fetch', async () => new Response(events.map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join(''),
+      { headers: { 'content-type': 'text/event-stream' } }));
+    const result = await provider.complete({ model: model.id, messages: [] });
+    expect(result.usage).toMatchObject({ inputTokens: 40, outputTokens: 2, cacheReadTokens: 0 });
+  });
+
+  it('uses the terminal Responses usage without treating a missing read count as a miss', async () => {
+    const model = buildCustomResponsesModel('fixture', config);
+    const provider = createPiProvider({ provider: model.provider, apiKey: 'sk-fixture', customModel: model });
+    for (const value of [0, undefined]) {
+      const usage = { input_tokens: 40, output_tokens: 2, input_tokens_details: { cached_tokens: value } };
+      const data = { type: 'response.completed', response: { id: 'fixture', status: 'completed', output: [], usage } };
+      vi.stubGlobal('fetch', async () => new Response('data: ' + JSON.stringify(data) + '\n\n',
+        { headers: { 'content-type': 'text/event-stream' } }));
+      const result = await provider.complete({ model: model.id, messages: [] });
+      expect(result.usage.inputTokens).toBe(40);
+      expect(result.usage.cacheReadTokens).toBe(value);
+    }
+  });
+
+  it.each(['codex', 'openai', 'custom-responses', 'openrouter-openai', 'kimi-coding', 'moonshot',
+    'glm', 'doubao', 'deepseek', 'custom-chat', 'claude'])(
+    'keeps reflection tool rounds cacheable on %s without extending unrelated protocols', async id => {
+      const model = await scenarios.find(([name]) => name === id)![1]();
+      const wire: Array<{ key?: string; sid: string | null; hour: boolean }> = [];
+      vi.stubGlobal('fetch', vi.fn(async (input, init) => {
+        const request = new Request(input, init);
+        const bytes = Buffer.from(await request.arrayBuffer());
+        const body = request.headers.get('content-encoding') === 'zstd' ? zlib.zstdDecompressSync(bytes) : bytes;
+        const payload = JSON.parse(body.toString());
+        wire.push({ key: payload.prompt_cache_key, sid: request.headers.get('session-id'),
+          hour: payload.system?.[0]?.cache_control?.ttl === '1h' });
+        throw new Error('Expected zero-network transport stop');
+      }));
+      const provider = createRotatingProvider({
+        providerId: model.provider, reflectionSessionId: 'batch-fixture', networkRetryAttempts: 0,
+        candidates: [{ profileId: id, providerId: model.provider, modelId: model.id,
+          build: async () => createPiProvider({ provider: model.provider, customModel: model,
+            userCacheKey: 'opaque-user-fixture', apiKey: id === 'codex' ? jwt : 'sk-fixture' }) }],
+      });
+      for (const cacheRetention of [undefined, 'none'] as const) {
+        await expect(provider.complete({ model: model.id, cacheRetention, systemPrompt: 'Review',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'Batch' }] }],
+          onRequestFailure() {},
+        })).rejects.toThrow();
+      }
+      const key = ['deepseek', 'custom-chat', 'claude'].includes(id) ? undefined : 'opaque-user-fixture';
+      const sid = ['codex', 'openai', 'custom-responses'].includes(id) ? 'opaque-user-fixture' : null;
+      expect(wire).toEqual([{ key, sid, hour: false }, { key: undefined, sid: null, hour: false }]);
+    },
+  );
+
   it.each((['complete', 'stream'] as const).flatMap(method =>
     [
       ['anthropic', 'claude-haiku-5-5'],

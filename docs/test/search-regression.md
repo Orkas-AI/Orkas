@@ -52,6 +52,13 @@ npm run test:e2e -- test/e2e/search_e2e_rebuild.spec.ts -g 'searches automations
 4. Repeat the navigation/layout smoke on macOS and Windows release candidates,
    including native keyboard focus and hover titles. An Electron run on one OS
    does not certify the other OS or a packaged release.
+5. Rename a project Library file after its search result is visible. Clicking
+   the old hit leaves search open with the current input and category, shows a
+   missing-file toast, and refreshes the submitted query. A typed draft stays
+   unsubmitted. Searching by the new filename opens the original content in
+   its owning project. Closing search or choosing another result discards the
+   earlier open request's late response.
+
 ### Interactive search latency and recovery
 
 `test/main/features/search/resource-cost.test.ts` protects source I/O and the

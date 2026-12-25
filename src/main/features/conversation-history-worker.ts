@@ -47,8 +47,29 @@ parentPort!.on('message', (command: HistoryCommand & { id: number }) => {
       else if (command.kind === 'window') value = await readConversationHistoryWindow(command.userId, command.sourceFile, command.start!, command.limit, command.after);
       else if (command.kind === 'window-at-message') value = await readConversationHistoryWindowAtMessage(command.userId, command.sourceFile, command.messageId!, command.limit);
       else if (command.kind === 'project') value = projectConversationHistoryRecords(command.userId, command.sourceFile, command.records!);
-      else if (command.kind === 'purge') value = await purgeConversationHistoryCache(command.userId, command.sourceFile);
-      else throw new Error('Unknown history operation');
+      else if (command.kind === 'purge') value = await purgeConversationHistoryCache(command.userId, command.sourceFile,
+        { onlyIfSourceMissing: command.onlyIfSourceMissing });
+      else if (command.kind === 'deleted-cache-candidates') {
+        const { findDeletedConversationHistorySources } = require('./conversation-history-maintenance') as typeof import('./conversation-history-maintenance');
+        value = await findDeletedConversationHistorySources(command.userId);
+      } else if (command.kind === 'cli-deleted-purge') {
+        const { purgeDeletedArchives } = require('./local_agents/deleted-archives') as typeof import('./local_agents/deleted-archives');
+        value = await purgeDeletedArchives(command.userId, command.cliFinished!);
+      } else if (command.kind === 'cli-events-purge') {
+        const { purgeCompletedRunEvents } = require('./local_agents/persist') as typeof import('./local_agents/persist');
+        const { cliTranscript, cliTranscriptIdentity } = command;
+        let sourceUnchanged: (() => boolean) | undefined;
+        if (cliTranscript && cliTranscriptIdentity) {
+          const { cliTranscriptUnchanged } = require('./local_agents/archive-maintenance') as typeof import('./local_agents/archive-maintenance');
+          sourceUnchanged = () => cliTranscriptUnchanged(cliTranscript, cliTranscriptIdentity);
+        }
+        value = await purgeCompletedRunEvents(command.userId, command.cliArchive!, sourceUnchanged);
+      } else if (command.kind === 'cli-archive-inventory' || command.kind === 'cli-archive-batch' || command.kind === 'cli-archive-verify') {
+        const maintenance = require('./local_agents/archive-maintenance') as typeof import('./local_agents/archive-maintenance');
+        if (command.kind === 'cli-archive-inventory') value = await maintenance.listOldCliArchiveInventory(command.userId);
+        else if (command.kind === 'cli-archive-batch') value = await maintenance.readOldCliArchiveBatch(command.userId, command.cliArchiveIds!);
+        else value = await maintenance.verifySettledCliArchives(command.userId, command.cliTranscript!, command.cliArchives!, command.cliReceiptScan);
+      } else throw new Error('Unknown history operation');
       parentPort!.postMessage({ id: command.id, ok: true, value });
     } catch {
       parentPort!.postMessage({ id: command.id, ok: false });

@@ -92,6 +92,52 @@ function loadConversation(overrides: Record<string, any> = {}, surface = 'PC') {
   return { context: proxied, revoked, elements };
 }
 
+describe('local project recipient scope', () => {
+  function localRoster() {
+    const personal = { agent_id: 'personal', name: 'Writer', enabled: true };
+    const bound = { agent_id: 'bound', name: 'Reviewer', enabled: true };
+    const invoke = vi.fn(async (_channel: string, _payload: object): Promise<any> => ({
+      ok: true, availableAgents: [bound],
+    }));
+    const { context } = loadConversation({
+      currentUserId: 'owner',
+      currentCid: 'local-task',
+      conversations: [{ conversation_id: 'local-task', project_id: 'project-a' }],
+      _agentsCache: [personal, bound],
+    });
+    context.window.orkas = { invoke };
+    return { context, invoke, bound, personal };
+  }
+
+  it('uses the task project before the sidebar catches up and hides Agent names on account change', async () => {
+    const { context, invoke } = localRoster();
+    context._projectsCache = [];
+    await context.validateRecipientAgainstProject('conversation', 'project-a');
+    expect(invoke).toHaveBeenCalledWith('projects.bindings.list', { projectId: 'project-a' });
+    expect(context._explicitMentionRecipients('@Reviewer')).toMatchObject([{ id: 'bound' }]);
+    expect(context._explicitMentionRecipients('@Writer')).toEqual([]);
+    context.currentUserId = 'other';
+    expect(context._explicitMentionRecipients('@Reviewer')).toEqual([]);
+  });
+
+  it('never exposes personal Agents on a failed project lookup or accepts late source rows', async () => {
+    const { context, invoke, bound, personal } = localRoster();
+    let settle!: (answer: object) => void;
+    invoke.mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+    const pending = context.validateRecipientAgainstProject('conversation', 'project-a');
+    context.conversations[0].project_id = 'project-b';
+    invoke.mockResolvedValueOnce({ ok: true, availableAgents: [bound] });
+    await context.validateRecipientAgainstProject('conversation', 'project-b');
+    settle({ ok: true, availableAgents: [personal] });
+    await pending;
+    expect(context._explicitMentionRecipients('@Writer')).toEqual([]);
+    expect(context._explicitMentionRecipients('@Reviewer')).toMatchObject([{ id: 'bound' }]);
+    invoke.mockResolvedValueOnce({ ok: false });
+    await context.validateRecipientAgainstProject('conversation', 'project-b');
+    expect(context._explicitMentionRecipients('@Writer @Reviewer')).toEqual([]);
+  });
+});
+
 describe('empty addressed composer requests', () => {
   it.each(['new-chat', 'conversation', 'project'].flatMap((entry) =>
     ['@commander', '@Orkas Codex', '@Orkas Codex @QuoteReviewer'].map((text) => ({ entry, text }))))(
@@ -109,7 +155,7 @@ describe('empty addressed composer requests', () => {
     vm.runInContext("currentCid = 'c_empty'", context);
     context._agentsCache = [{ agent_id: 'codex', name: 'Orkas Codex' }, { agent_id: 'reviewer', name: 'QuoteReviewer' }];
     if (entry === 'project') {
-      vm.runInContext("_composerAgentScopes.set('project', { pid: 'p_empty', ids: new Set(['codex', 'reviewer']) })", context);
+      vm.runInContext("_composerAgentScopes.set('project', { pid: 'p_empty', account: '', ids: new Set(['codex', 'reviewer']) })", context);
     }
     const id = entry === 'conversation' ? 'chat-input' : `${entry}-chat-input`;
     const inputId = entry === 'new-chat' ? 'new-chat-input' : id;
@@ -246,7 +292,7 @@ describe('new-chat submit re-entrancy gate', () => {
       _chatAttachTryBeginSend: () => () => {},
       _chatAttachSnapshotForSend: async () => ({ ok: true, items: [{ name: 'brief.pdf', status: 'ready' }] }),
       _recipientSnapshotForSend: () => ({ kind: 'commander' }),
-      _getQuotes: () => [], _referenceSnapshotsForQuotes: () => [],
+      _getQuotes: () => [],
       transformWithChatUse: (text: string) => text, transformChatUseTokens: (text: string) => text,
       applyRecipientPrefix: (text: string) => text,
       _titleSeedWithoutRoutingMentions: (text: string) => text,
@@ -334,7 +380,6 @@ describe('conversation send ownership across navigation', () => {
     context.ensureModelConfigured = () => true;
     context._isQueueItemEditing = () => false;
     context._getQuotes = () => [];
-    context._referenceSnapshotsForQuotes = () => [];
     context.getChatUseSelections = () => [];
     context._chatModelTelemetryContext = () => ({});
     context._readConversationTemplateAttribution = () => ({});
@@ -528,14 +573,77 @@ describe('composer attachment send lifecycle', () => {
     expect([...bubble.matchAll(/data-attach-name="([^"]+)"/g)].map((m: any) => m[1])).toEqual(expected);
   });
 
+  it('does not silently send just the text when a stopped attachment is missing after restart', async () => {
+    const saved = new Map<string, string>();
+    const cid = 'task';
+    const reload = () => loadConversation({ currentUserId: 'owner', localStorage: {
+      getItem: (key: string) => saved.get(key) || null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    }, apiFetch: async () => ({ json: async () => ({ ok: true, items: [] }) }) }).context;
+    reload()._chatAttachSet(cid, [{ name: 'old.txt', status: 'ready', reused: true }]);
+    const restored = reload();
+    const reading = restored._chatAttachRefreshFromServer(cid);
+    expect((await restored._chatAttachSnapshotForSend(cid)).ok).toBe(false);
+    await reading;
+    expect((await restored._chatAttachSnapshotForSend(cid)).ok).toBe(false);
+    expect(restored._chatAttachList(cid)[0].name).toBe('old.txt');
+    await restored._chatAttachRemove(cid, 0);
+    expect(await restored._chatAttachSnapshotForSend(cid)).toMatchObject({ ok: true, names: [] });
+  });
+
+  it('restores only explicitly reused files for the same account and forgets them on removal', async () => {
+    const saved = new Map<string, string>();
+    const cid = 'task';
+    const old = { name: 'old.txt', status: 'ready', reused: true };
+    const fresh = { name: 'new.txt', status: 'ready' };
+    const unrelated = { name: 'other.txt', status: 'ready' };
+    const reload = (currentUserId = 'owner') => loadConversation({ currentUserId, localStorage: {
+      getItem: (key: string) => saved.get(key) || null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    }, apiFetch: async (url: string) => ({ json: async () => ({ ok: true,
+      items: url.includes('scope=all') ? [unrelated, fresh, { name: old.name }] : [fresh],
+    }) }) }).context;
+    reload()._chatAttachSet(cid, [old, fresh]);
+    const other = reload('other');
+    await other._chatAttachRefreshFromServer(cid);
+    expect(other._chatAttachList(cid).map((item: any) => item.name)).toEqual(['new.txt']);
+    const restored = reload();
+    await restored._chatAttachRefreshFromServer(cid);
+    expect((await restored._chatAttachSnapshotForSend(cid)).names).toEqual(['old.txt', 'new.txt']);
+    expect(restored._chatAttachList(cid)[0].reused).toBe(true);
+    await restored._chatAttachRemove(cid, 0);
+    const retry = reload();
+    await retry._chatAttachRefreshFromServer(cid);
+    expect((await retry._chatAttachSnapshotForSend(cid)).names).toEqual(['new.txt']);
+  });
+
+  it('refreshes only the stopped selection, preserving order without restoring removed or unrelated files', async () => {
+    const { context, cid } = setup('conversation');
+    const old = { name: 'sent.txt', status: 'ready', kind: 'text', bytes: 1, reused: true };
+    const fresh = { name: 'new.txt', status: 'ready', kind: 'text', bytes: 1 };
+    context._chatAttachSet(cid, [old, fresh]);
+    context.apiFetch = async (url: string) => ({ json: async () => ({ ok: true,
+      items: url.includes('scope=all') ? [fresh, old, { ...old, name: 'unrelated.txt' }]
+        : context._chatAttachList(cid).some((item: any) => item.reused) ? [fresh, { ...fresh, name: 'other.txt' }] : [fresh],
+    }) });
+    await context._chatAttachRefreshFromServer(cid);
+    expect((await context._chatAttachSnapshotForSend(cid)).names).toEqual(['sent.txt', 'new.txt']);
+    expect(context._chatAttachList(cid)[0].reused).toBe(true);
+    context._chatAttachSet(cid, [fresh]);
+    await context._chatAttachRefreshFromServer(cid);
+    expect((await context._chatAttachSnapshotForSend(cid)).names).toEqual(['new.txt']);
+  });
+
   it('keeps reused and pending files interleaved on retry and queued-message edits', async () => {
     const { context, cid } = setup('conversation');
     const names = ['z-old.png', 'b-new.png', 'a-old.png', 'c-new.png'];
     const infos = names.map((name, i) => ({ name, kind: 'image', bytes: 1, status: 'ready', reused: i % 2 === 0 }));
     context._chatAttachSet(cid, infos);
     let fail = true;
-    context.apiFetch = async () => ({ json: async () => fail ? { ok: false } : {
-      ok: true, items: [infos[3], infos[1], { name: 'recovered.txt', kind: 'text', bytes: 1 }],
+    context.apiFetch = async (url: string) => ({ json: async () => fail ? { ok: false } : {
+      ok: true, items: url.includes('scope=all') ? [...infos].reverse() : [infos[3], infos[1], { name: 'recovered.txt', kind: 'text', bytes: 1 }],
     } });
     expect((await context._chatAttachSnapshotForSend(cid)).ok).toBe(false);
     expect(context._chatAttachList(cid).map((item: any) => item.name)).toEqual(names);
@@ -663,14 +771,14 @@ describe('composer attachment send lifecycle', () => {
 
   it.each(['new-chat', 'conversation', 'project'])('allows a %s retry after preparation throws with no attachments', async (entry) => {
     const { context, elements, inputId, cid, submit, sends, alerts, requests } = setup(entry);
-    const references = context._referenceSnapshotsForQuotes;
-    context._referenceSnapshotsForQuotes = () => { throw new Error('Preparation interrupted'); };
+    const references = context._quoteSendSelection;
+    context._quoteSendSelection = () => { throw new Error('Preparation interrupted'); };
     await expect(submit()).rejects.toThrow('Preparation interrupted');
     expect(elements[inputId].value).toBe('Send this text');
     expect(sends).toEqual([]);
     expect(requests.some((url) => url.endsWith('/create'))).toBe(false);
     expect(vm.runInContext(`_chatAttachmentSendLocks.has('${cid}')`, context)).toBe(false);
-    context._referenceSnapshotsForQuotes = references;
+    context._quoteSendSelection = references;
     await submit();
     expect(alerts).toEqual([]);
     expect(sends).toHaveLength(1);
@@ -910,7 +1018,6 @@ describe('submitted composer ownership across asynchronous sends', () => {
     context._composerEffectiveDispatchMode = () => null;
     context._applyRecipientPrefixWithSnapshot = (text: string, recipient: any) => `${recipient.id}: ${text}`;
     context.transformWithChatUse = (text: string) => text;
-    context._referenceSnapshotsForQuotes = (quotes: any[]) => quotes;
     context.getChatUseSelections = () => [];
     context.sendInConversation = async (cid: string, content: string, extra: any) => {
       sent.push({ cid, content, ...extra });
@@ -943,7 +1050,7 @@ describe('submitted composer ownership across asynchronous sends', () => {
 
     expect(s.sent).toHaveLength(1);
     expect(s.sent[0]).toMatchObject({ cid: 'c1', content: 'author: First message', attachments: ['brief.pdf'] });
-    expect(s.sent[0].references.map((q: any) => q.msgId)).toEqual(['first']);
+    expect(s.sent[0].references.map((q: any) => q.source_msg_id)).toEqual(['first']);
     expect(s.input.value).toBe('Next message');
     expect(s.context._getQuotes('c1').map((q: any) => q.msgId)).toEqual(['later']);
     expect(s.context._chatAttachList('c1')).toEqual([]);
@@ -958,8 +1065,7 @@ describe('submitted composer ownership across asynchronous sends', () => {
     s.context.currentCid = 'c2';
     s.input.value = 'Other conversation draft';
     s.context._addQuote('c2', s.laterQuote);
-    // Navigation restores reference objects from persisted JSON. Their stable
-    // source/message identities must still belong to the submitted message.
+    // Navigation preserves the submitted quote objects from this draft.
     s.context.currentCid = 'c1';
     s.context._restoreDraft('c1');
     s.context.currentCid = 'c2';
@@ -973,6 +1079,20 @@ describe('submitted composer ownership across asynchronous sends', () => {
     expect(s.context._readDraftData('c2')).toMatchObject({ text: 'Other conversation draft' });
     expect(s.context._readDraftData('c1')).toEqual({});
     expect(s.context._getQuotes('c2').map((q: any) => q.msgId)).toEqual(['later']);
+  });
+
+  it('keeps a quote removed and added again while the original send waits', async () => {
+    const s = loadSender(false, 'attachments');
+    const first = s.context.handleChatSubmit();
+    await s.reachedBoundary;
+    s.context._removeQuoteAt('c1', 0);
+    s.context._addQuote('c1', { sourceCid: 'source', msgId: 'first', text: 'Quoted again' });
+    s.release({ ok: true });
+    await first;
+
+    expect(s.sent[0].references[0]).toMatchObject({ source_msg_id: 'first', text: 'First reference' });
+    expect(s.context._getQuotes('c1')).toEqual([expect.objectContaining({ msgId: 'first', text: 'Quoted again' })]);
+    expect(s.context._readDraftData('c1').references).toEqual([expect.objectContaining({ msgId: 'first', text: 'Quoted again' })]);
   });
 
   it('retains the submitted draft and attachments when the busy send is rejected, then allows retry', async () => {
@@ -992,5 +1112,119 @@ describe('submitted composer ownership across asynchronous sends', () => {
     expect(s.context._chatAttachList('c1')).toEqual([]);
     expect(s.context._readDraftData('c1')).toEqual({});
     expect(s.alerts).toHaveLength(1);
+  });
+});
+
+describe('draft references and queued edits across navigation', () => {
+  const quote = (msgId: string) => ({ sourceCid: 'source', sourceTitle: 'Source', msgId, text: msgId });
+  function open(stored = new Map<string, string>()) {
+    const { context: w, elements } = loadConversation({
+      currentCid: 'A', currentUserId: 'user', _DRAFT_KEY: (cid: string) => 'draft:' + cid,
+      localStorage: { getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) },
+    });
+    vm.runInContext(composerDraftSource, w);
+    const input = elements['chat-input'] = stubEl();
+    const requests: any[] = [];
+    Object.assign(w, {
+      _renderQuotePreview: vi.fn(), _exitMessageSelection: vi.fn(), _updateConvSendUI: vi.fn(),
+      getChatRecipient: () => ({ kind: 'commander' }), getChatUseSelections: () => [],
+      setChatUseSelection: vi.fn(), setChatRecipient: vi.fn(), transformWithChatUse: (text: string) => text,
+      setView: (_view: string, cid: string) => {
+        w._flushDraftSave(w.currentCid);
+        w.currentCid = cid;
+        w._restoreDraft(cid);
+      },
+      apiFetch: async (url: string, options: any) => {
+        if (url.endsWith('/attachments')) return { json: async () => ({ ok: true, items: [{ name: 'copy.pdf' }] }) };
+        requests.push({ url, ...JSON.parse(options.body) });
+        return { json: async () => ({ ok: true, message: { id: 'm', text: 'queued' } }) };
+      },
+    });
+    return { w, input, stored, requests };
+  }
+
+  it('does not restore a removed message or to-do when the last keystroke flushes', () => {
+    const { w, input } = open();
+    w._addQuote('A', quote('private'));
+    w._addQuote('A', { kind: 'todo', todo: { project_id: 'p', task_id: 't' } });
+    input.value = 'send only this';
+    w._saveDraft('A');
+    w._removeQuoteAt('A', 1);
+    w._removeQuoteAt('A', 0);
+    w.setView('conversation', 'B');
+    w.setView('conversation', 'A');
+    expect(input.value).toBe('send only this');
+    expect(w._getQuotes('A')).toEqual([]);
+  });
+
+  it('keeps a deliberately re-added source but consumes other sent quotes after navigation', () => {
+    const { w, stored } = open();
+    w._addQuote('A', quote('once'));
+    w._addQuote('A', quote('again'));
+    const submitted = w._getQuotes('A').slice();
+    w.setView('conversation', 'B');
+    w.setView('conversation', 'A');
+    w._removeQuoteAt('A', 1);
+    w._addQuote('A', quote('again'));
+    w._consumeSubmittedQuotes('A', submitted);
+    const fresh = open(stored);
+    fresh.w._restoreDraft('A');
+    expect(fresh.w._getQuotes('A').map((r: any) => r.msgId)).toEqual(['again']);
+  });
+
+  it.each([false, true])('appends to the unopened destination after relaunch (queue edit %s)', async editing => {
+    const { w, input, stored } = open();
+    if (editing) await w._startQueueItemEdit('A', 'job');
+    w._addQuote('A', quote('old'));
+    input.value = 'keep me';
+    w._saveDraft('A');
+    w.setView('conversation', 'B');
+    const fresh = open(stored);
+    fresh.w.currentCid = 'B';
+    await fresh.w._transferSelectedReferences('A', [quote('new'), quote('new')]);
+    expect(fresh.input.value).toBe('keep me');
+    expect(fresh.w._getQuotes('A').map((r: any) => r.msgId)).toEqual(['old', 'new']);
+    if (editing) {
+      expect(await fresh.w._finishQueueItemEdit('A')).toBe(true);
+      expect(fresh.requests[0].resources.references.map((r: any) => r.source_msg_id)).toEqual(['old', 'new']);
+    }
+  });
+
+  it.each(['background', 'typing', 'return early'])('saves the confirmed file after %s during a queued upload', async mode => {
+    const { w, input, requests } = open();
+    await w._startQueueItemEdit('A', 'job');
+    let finish!: () => void;
+    w.window.orkas = { importLocalFiles: (_kind: string, _files: any[], opts: any) => {
+      opts.onResolved([0]);
+      return new Promise(resolve => { finish = () => resolve({ ok: true,
+        files: [{ index: 0, ok: true, info: { name: 'copy.pdf', kind: 'pdf', bytes: 10 } }] }); });
+    } };
+    const upload = w._chatAttachUpload('A', [{ name: 'source.pdf', size: 10 }]);
+    input.value = 'amended';
+    w._saveDraft('A');
+    if (mode !== 'typing') w.setView('conversation', 'B');
+    if (mode === 'return early') {
+      w.setView('conversation', 'A');
+      expect(await w._finishQueueItemEdit('A')).toBe(false);
+    }
+    finish();
+    await upload;
+    w.setView('conversation', 'B');
+    w.setView('conversation', 'A');
+    expect(w._chatAttachHasPendingWork('A')).toBe(false);
+    expect(await w._finishQueueItemEdit('A')).toBe(true);
+    expect(requests[1]).toMatchObject({ instruction: 'amended', resources: { attachments: ['copy.pdf'] } });
+  });
+
+  it.each(['uploading', 'deleting'])('can abandon an interrupted %s edit after restart without deleting an uncertain file', async status => {
+    const { w, stored } = open();
+    await w._startQueueItemEdit('A', 'job');
+    w._chatAttachSet('A', [{ name: 'uncertain.pdf', status }]);
+    const fresh = open(stored);
+    fresh.w._restoreDraft('A');
+    expect(await fresh.w._finishQueueItemEdit('A')).toBe(false);
+    expect(await fresh.w._cancelQueueItemEdit('A')).toBe(true);
+    expect(fresh.requests).toEqual([{ url: '/api/conversations/A/tasks/cancel-edit', task_id: 'job' }]);
   });
 });

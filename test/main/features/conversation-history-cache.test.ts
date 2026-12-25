@@ -60,6 +60,240 @@ function onlyCacheEntry(): string {
   return path.join(cacheRoot(), entries[0]);
 }
 
+it('pauses reclamation when use resumes and clears only deleted history copies', async () => {
+  const workspace = process.env.ORKAS_WORKSPACE_ROOT!;
+  const account = path.join(workspace, TEST_UID);
+  const { readConversationHistoryPage } = await import('../../../src/main/features/conversation_history_cache');
+  async function seed(rel: string) {
+    const source = path.join(account, rel);
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, `${JSON.stringify(message('cached'))}\n`);
+    await readConversationHistoryPage(TEST_UID, source, 10);
+    const cached = path.join(cacheRoot(), createHash('sha256').update(source).digest('hex').slice(0, 32));
+    expect(fs.existsSync(cached)).toBe(true);
+    return { source, cached };
+  }
+  const deleted = await seed('cloud/chats/old-task.jsonl');
+  const project = await seed('cloud/projects/project-a/chats/project-task.jsonl');
+  const restored = await seed('cloud/chats/restored-task.jsonl');
+  const unknown = await seed('cloud/chats/unknown-task.jsonl');
+  for (const { source } of [deleted, project, unknown]) fs.unlinkSync(source);
+  fs.writeFileSync(path.join(account, 'cloud/projects/project-a/chats/_index.json'), JSON.stringify([
+    { conversation_id: 'project-task', deleted_at: '2026-08-27T12:00:00Z' },
+  ]));
+  fs.writeFileSync(path.join(account, 'cloud/chats/_index.json'), JSON.stringify([
+    { conversation_id: 'old-task', deleted_at: '2026-08-27T12:00:00Z' },
+    { conversation_id: 'restored-task', deleted_at: '2026-08-27T12:00:00Z' },
+  ]));
+
+  const { sweepDeletedConversationHistoryCaches } = await import('../../../src/main/features/conversation-history-maintenance');
+  await sweepDeletedConversationHistoryCaches(TEST_UID, AbortSignal.abort());
+  expect(fs.existsSync(deleted.cached)).toBe(true);
+  const remaining = () => [deleted, project].filter(entry => fs.existsSync(entry.cached)).length;
+  expect(await sweepDeletedConversationHistoryCaches(TEST_UID, undefined, () => false))
+    .toEqual({ removed: 0, paused: true });
+  expect(remaining()).toBe(2);
+  // Foreground activity starts after the first directory is reclaimed.
+  expect(await sweepDeletedConversationHistoryCaches(TEST_UID, undefined, () => remaining() === 2))
+    .toEqual({ removed: 1, paused: true });
+  expect(remaining()).toBe(1);
+  expect(await sweepDeletedConversationHistoryCaches(TEST_UID)).toEqual({ removed: 1, paused: false });
+  expect(fs.existsSync(deleted.cached)).toBe(false);
+  expect(fs.existsSync(project.cached)).toBe(false);
+  expect(fs.existsSync(restored.cached)).toBe(true);
+  expect(fs.existsSync(restored.source)).toBe(true);
+  expect(fs.existsSync(unknown.cached)).toBe(true);
+  await sweepDeletedConversationHistoryCaches(TEST_UID);
+  expect(fs.existsSync(restored.cached)).toBe(true);
+});
+
+it.each([0, 3, 5])('reclaims old CLI logs only from unchanged saved replies (replace after step %s)', async replaceAfter => {
+  const paths = await import('../../../src/main/paths');
+  const maintenance = await import('../../../src/main/features/conversation-history-maintenance');
+  const cid = 'old-task';
+  const transcript = path.join(paths.userChatsDir(TEST_UID), `${cid}.jsonl`);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  const time = (second: string) => `2026-08-27T12:00:${second}.000Z`;
+  const successfulReply = (source: string, ts: string) => ({ from: 'agent', source_message_id: source,
+    turn_end: true, ts, text: 'Saved answer', process: [{ type: 'event', event: { stream: 'runtime',
+      data: { phase: 'end', status: 'success', duration_ms: 2000 } } }] });
+  fs.writeFileSync(transcript, [
+    { id: 'sent', from: 'user', ts: time('00'), text: 'First task' },
+    successfulReply('sent', time('05')),
+    ...Array.from({ length: 64 }, (_, index) => ({ id: `later-${index}`, from: 'user', ts: time('07'), text: 'Later message' })),
+    { id: 'retry', from: 'user', ts: time('10'), text: 'Second task' },
+    { from: 'agent', source_message_id: 'retry', system_kind: 'reply_interrupted', ts: time('15') },
+    successfulReply('retry', time('18')),
+    { id: 'unfinished', from: 'user', ts: time('20'), text: 'Third task' },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  function archive(runId: string, currentMessageId: string, started: string, ended: string,
+    opts: { cid?: string; status?: string } = {}) {
+    const dir = paths.localAgentRunDir(TEST_UID, runId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ runId, currentMessageId, agentId: 'agent',
+      cid: opts.cid ?? cid, cli: 'codex', status: opts.status ?? 'completed', startedAt: time(started), endedAt: time(ended) }));
+    const file = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(file, '{"type":"text-delta","phase":"commentary","text":"recoverable process"}\n');
+    return file;
+  }
+  const saved = archive('000000000001', 'sent', '01', '04');
+  const interrupted = archive('000000000002', 'retry', '11', '13');
+  const noReply = archive('000000000003', 'unfinished', '21', '24');
+  const missingSource = archive('000000000004', 'sent', '01', '04', { cid: 'removed-task' });
+  const failed = archive('000000000005', 'sent', '01', '04', { status: 'failed' });
+  const original = fs.readFileSync(transcript);
+  const sweep = maintenance.reclaimOldCliEventArchives(TEST_UID);
+  // Replace either while scanning pages or after the last page before unlinking.
+  for (let i = 0; i < (replaceAfter || 3); i++) expect((await sweep.next()).value).toBe(0);
+  expect(fs.existsSync(saved)).toBe(true);
+  if (replaceAfter) {
+    fs.writeFileSync(`${transcript}.new`, original);
+    fs.renameSync(`${transcript}.new`, transcript);
+  }
+  let removed = 0;
+  for await (const count of sweep) removed += count;
+  expect(removed).toBe(replaceAfter ? 0 : 1);
+  expect(fs.existsSync(saved)).toBe(!!replaceAfter);
+  for (const file of [interrupted, noReply, missingSource, failed]) expect(fs.existsSync(file)).toBe(true);
+  expect(fs.readFileSync(transcript)).toEqual(original);
+});
+
+async function deletedRunFixture() {
+  const paths = await import('../../../src/main/paths');
+  const maintenance = await import('../../../src/main/features/conversation-history-maintenance');
+  const global = paths.userChatsDir(TEST_UID);
+  const project = paths.projectChatsDir(TEST_UID, 'project');
+  const index = path.join(project, '_index.json');
+  for (const dir of [global, project]) fs.mkdirSync(dir, { recursive: true });
+  const tombstone = { conversation_id: 'deleted', deleted_at: '2026-08-27T12:05:00Z' };
+  fs.writeFileSync(index, JSON.stringify({ items: [tombstone] }));
+  function run(i: number, patch = {}, uid = TEST_UID) {
+    const runId = i.toString(16).padStart(12, '0');
+    const dir = paths.localAgentRunDir(uid, runId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ runId, cid: 'deleted', agentId: 'agent',
+      cli: 'codex', status: 'completed', startedAt: '2026-08-27T12:00:00Z', endedAt: '2026-08-27T12:01:00Z', ...patch }));
+    for (const file of ['events.jsonl', 'prompt.txt', 'output.txt']) fs.writeFileSync(path.join(dir, file), 'preserve');
+    return dir;
+  }
+  const sweep = () => maintenance.reclaimOldCliEventArchives(TEST_UID);
+  async function drain(iterator = sweep()) {
+    let removed = 0;
+    for await (const count of iterator) removed += count;
+    return removed;
+  }
+  return { run, paths, global, project, index, tombstone, sweep, drain };
+}
+
+it('reclaims only finished CLI directories covered by a later permanent deletion', async () => {
+  const { run, drain } = await deletedRunFixture();
+  const eligible = ['completed', 'failed', 'timeout', 'cancelled', 'missing_cli'].map((status, i) => run(i, { status }));
+  fs.unlinkSync(path.join(eligible[0], 'events.jsonl'));
+  fs.writeFileSync(path.join(eligible[1], 'orkas-mcp-config.json'), '{}');
+  const retained = [run(0, {}, 'other-user'), run(10, { endedAt: undefined }), run(11, { status: 'unknown' }),
+    run(12, { cid: 'missing' }), run(13, { runId: '000000000000' }), run(14, { endedAt: '2026-08-28T00:00:00Z' }),
+    run(15, { startedAt: 'invalid' }), run(16), run(17), run(18), run(19, { startedAt: '1', endedAt: '2' })];
+  fs.writeFileSync(path.join(retained[7], 'unowned.txt'), 'private');
+  fs.writeFileSync(path.join(retained[9], 'orkas-bridge-env.json'), '{}');
+  fs.linkSync(path.join(retained[8], 'output.txt'), path.join(tmpDir, 'external'));
+  expect(await drain()).toBe(eligible.length);
+  for (const dir of eligible) expect(fs.existsSync(dir)).toBe(false);
+  for (const dir of retained) {
+    for (const name of ['events.jsonl', 'output.txt', 'prompt.txt']) expect(fs.readFileSync(path.join(dir, name), 'utf8')).toBe('preserve');
+  }
+  expect(await drain()).toBe(0);
+});
+
+it('defers CLI directory cleanup on ambiguous ownership and retries after repair', async () => {
+  const { run, paths, global, index, tombstone, drain } = await deletedRunFixture();
+  const dir = run(1);
+  const batch = path.join(paths.userRecycleDir(TEST_UID), 'pending');
+  fs.mkdirSync(batch, { recursive: true });
+  const meta = path.join(batch, 'batch.json');
+  for (const contents of ['{', JSON.stringify({ id: 'pending', items: [], metadata: { chat_index_rows: [tombstone] } }),
+    JSON.stringify({ id: 'pending', items: [{ path: 'cloud/projects/project/chats/deleted.jsonl' }] })]) {
+    fs.writeFileSync(meta, contents);
+    expect(await drain()).toBe(0);
+  }
+  fs.rmSync(batch, { recursive: true });
+  const conflict = path.join(paths.userSyncConflictsDir(TEST_UID), 'unresolved');
+  fs.mkdirSync(conflict, { recursive: true });
+  expect(await drain()).toBe(0);
+  fs.rmdirSync(conflict);
+  const other = path.join(global, '_index.json');
+  for (const value of ['{', JSON.stringify([{ conversation_id: 'deleted' }])]) {
+    fs.writeFileSync(other, value);
+    expect(await drain()).toBe(0);
+  }
+  fs.unlinkSync(other);
+  fs.writeFileSync(index, JSON.stringify([{ conversation_id: 'deleted' }, tombstone]));
+  expect(await drain()).toBe(0);
+  expect(fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8')).toBe('preserve');
+  fs.writeFileSync(index, JSON.stringify([{ ...tombstone, deleted_at: '2026-09-31T12:05:00Z' }]));
+  expect(await drain()).toBe(0);
+  fs.writeFileSync(index, JSON.stringify([{ ...tombstone, deleted_at: '2026-09-01T12:05:00' }]));
+  const moves = paths.userConversationMovesDir(TEST_UID);
+  fs.mkdirSync(moves, { recursive: true });
+  fs.writeFileSync(path.join(moves, 'deleted.json'), '{}');
+  expect(await drain()).toBe(0);
+  fs.unlinkSync(path.join(moves, 'deleted.json'));
+  expect(await drain()).toBe(1);
+  expect(fs.existsSync(dir)).toBe(false);
+});
+
+it('keeps CLI directories behind links, legacy recovery batches and a replaced account root', async () => {
+  const { paths, run, drain } = await deletedRunFixture();
+  const dir = run(1);
+  const legacy = path.join(paths.userSyncRecycleDir(TEST_UID), 'pending');
+  fs.mkdirSync(legacy, { recursive: true });
+  expect(await drain()).toBe(0);
+  expect(fs.existsSync(legacy)).toBe(true);
+  fs.rmdirSync(legacy);
+  const root = paths.userRoot(TEST_UID);
+  const outside = path.join(tmpDir, 'external-user');
+  fs.renameSync(root, outside);
+  fs.symlinkSync(outside, root, 'junction');
+  try {
+    expect(await drain()).toBe(0);
+    expect(fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8')).toBe('preserve');
+  } finally {
+    fs.unlinkSync(root);
+    fs.renameSync(outside, root);
+  }
+  const configLink = path.join(dir, 'orkas-mcp-config.json');
+  fs.symlinkSync(tmpDir, configLink, 'junction');
+  try {
+    expect(await drain()).toBe(0);
+    expect(fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8')).toBe('preserve');
+  } finally {
+    fs.unlinkSync(configLink);
+  }
+});
+
+it.each(['source', 'index', 'recycle', 'move', 'running'])('rechecks %s between CLI directory cleanup batches', async change => {
+  const { run, sweep, drain, global, paths, index } = await deletedRunFixture();
+  const dirs = Array.from({ length: 45 }, (_, i) => run(i));
+  const iterator = sweep();
+  for (;;) {
+    const step = await iterator.next();
+    if (step.done || step.value) break;
+  }
+  const pending = dirs.filter(dir => fs.existsSync(dir));
+  expect(pending.length).toBeGreaterThan(0);
+  expect(pending.length).toBeLessThan(dirs.length);
+  if (change === 'source') fs.writeFileSync(path.join(global, 'deleted.jsonl'), 'restored');
+  if (change === 'index') fs.writeFileSync(index, JSON.stringify([{ conversation_id: 'deleted' }]));
+  if (change === 'recycle') fs.mkdirSync(path.join(paths.userRecycleDir(TEST_UID), 'new'), { recursive: true });
+  if (change === 'move') {
+    const moves = paths.userConversationMovesDir(TEST_UID);
+    fs.mkdirSync(moves, { recursive: true });
+    fs.writeFileSync(path.join(moves, 'deleted.json'), '{}');
+  }
+  if (change === 'running') for (const dir of pending) fs.writeFileSync(path.join(dir, 'meta.json'), '{}');
+  expect(await drain(iterator)).toBe(0);
+  for (const dir of pending) expect(fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8')).toBe('preserve');
+});
+
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-history-cache-'));
   sourceFile = path.join(tmpDir, 'canonical.jsonl');

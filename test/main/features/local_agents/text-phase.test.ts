@@ -47,6 +47,17 @@ describe('local_agents/text-phase', () => {
     expect(resolvedPhasedText(state)).toBe('one two');
   });
 
+  it('uses a terminal phase when the stream never carried the answer marker', () => {
+    const state = createPhasedTextState();
+    appendPhasedText(state, 'Checking…', 'commentary');
+    appendPhasedText(state, 'Do not release.', undefined);
+    expect(resolvedUnsuccessfulPhasedText(state, 'Do not release.', 'final_answer')).toBe('Do not release.');
+
+    const lateNote = createPhasedTextState();
+    appendPhasedText(lateNote, 'Checking…', undefined);
+    expect(resolvedUnsuccessfulPhasedText(lateNote, 'Checking…', 'commentary')).toBe('');
+  });
+
   it('prefers a canonical terminal body when the backend supplies one', () => {
     const state = createPhasedTextState();
     appendPhasedText(state, 'streamed', 'final_answer');

@@ -101,6 +101,8 @@ export const PYTHON_VENV_PIP_CACHE_DIR = path.join(PYTHON_VENV_CACHE_DIR, 'pip')
 export const pythonPackageVenvDir = (key: string) =>
   path.join(PYTHON_VENV_ROOT, 'packages', key, '.venv');
 export const NODE_VENV_ROOT    = path.join(VENV_ROOT, 'node');
+/** On-demand Blender installation shared by local productions. */
+export const BLENDER_VENV_ROOT = path.join(VENV_ROOT, 'blender');
 export const NODE_NPM_CACHE_DIR = path.join(NODE_VENV_ROOT, 'cache', 'npm');
 export const NODE_NPM_PREFIX_DIR = path.join(NODE_VENV_ROOT, 'prefix');
 export const NODE_NPM_GLOBAL_BIN_DIR = process.platform === 'win32'
@@ -476,6 +478,8 @@ export const userAutoTasksDir = (uid: string) => path.join(userCloudRoot(uid), '
 export const autoTaskDir = (uid: string, taskId: string) => path.join(userAutoTasksDir(uid), taskId);
 export const autoTaskConfigFile = (uid: string, taskId: string) => path.join(autoTaskDir(uid, taskId), 'config.json');
 export const autoTaskAttachmentsDir = (uid: string, taskId: string) => path.join(autoTaskDir(uid, taskId), 'attachments');
+export const autoTaskAttachmentEditDir = (uid: string, taskId: string, draftId: string) =>
+  path.join(userLocalRoot(uid), 'automation-attachment-edits', assertProjectSegment(taskId), assertProjectSegment(draftId));
 export const projectAutoTasksDir = (uid: string, pid: string) => path.join(projectDir(uid, assertProjectSegment(pid)), 'auto_tasks');
 export const projectAutoTaskDir = (uid: string, pid: string, taskId: string) => path.join(projectAutoTasksDir(uid, pid), taskId);
 export const projectAutoTaskConfigFile = (uid: string, pid: string, taskId: string) => path.join(projectAutoTaskDir(uid, pid, taskId), 'config.json');
@@ -512,11 +516,14 @@ export const userAuthProfilesFile = (uid: string) => path.join(userLocalConfigDi
 export const conversationThinkingFile = (uid: string, cid: string) =>
   path.join(userLocalConfigDir(uid), 'conversation-thinking', `${assertProjectSegment(cid)}.json`);
 export const userWebSearchCache   = (uid: string) => path.join(userLocalConfigDir(uid), 'web-search-cache.json');
+export const userReflectionProgressFile = (uid: string) => path.join(userCloudConfigDir(uid), 'reflection-state.json');
 export const userReflectionStateFile = (uid: string) => path.join(userLocalConfigDir(uid), 'reflection-state.json');
 export const userOperatorPolicyFile = (uid: string) => path.join(userLocalConfigDir(uid), 'operator-policy.json');
 export const userOperatorPolicyEnabledFile = (uid: string) => path.join(userLocalConfigDir(uid), 'operator-policy-enabled.json');
 export const userDevtoolsFile     = (uid: string) => path.join(userLocalConfigDir(uid), 'devtools.json');
 export const userUpdateTerminalsFile = (uid: string) => path.join(userLocalConfigDir(uid), 'update-terminals.json');
+export const userAutomationLaunchFailuresFile = (uid: string) => path.join(userLocalConfigDir(uid), 'automation-launch-failures.json');
+export const userAutomationUpdateTerminalsFile = (uid: string) => path.join(userLocalConfigDir(uid), 'automation-update-terminals.json');
 // Compact crash-recovery journal. Keeping this local avoids syncing transient
 // process state and lets startup inspect only conversations that were running.
 export const userRunningConversationsFile = (uid: string) =>
@@ -733,6 +740,9 @@ export const globalSkillRoots = (): string[] => {
 // complete cloud-relative file sets here before unlinking from cloud/.
 export const userRecycleDir = (uid: string) => path.join(userLocalRoot(uid), 'recycle');
 
+// Only pending capture operations, scoped to this device and local user.
+export const userCaptureRequestsFile = (uid: string) => path.join(userLocalRoot(uid), 'capture-requests.json');
+
 // Per-user local workspace selection (features/user_workspace.ts): the
 // absolute path of the folder the user picked + a recents list. Absolute
 // paths are machine-specific, so this is never synced.
@@ -885,6 +895,14 @@ export function officeCliBinaryPath(
 // stored in a JSON config managed by features/user_workspace.ts; this
 // constant is only the fallback default.
 export const DEFAULT_USER_WORKSPACE = path.join(WS_ROOT, '..', 'userWorkSpace');
+
+export function defaultUserWorkspace(_uid: string): string {
+  return DEFAULT_USER_WORKSPACE;
+}
+
+export function videoSegmentCacheRoot(uid: string): string {
+  return path.join(userLocalRoot(uid), 'video_studio', 'segment_cache');
+}
 
 // ── Init: mkdir the top-level skeleton ───────────────────────────────────
 // Only the top-level shared directories are created here; per-uid sub-trees

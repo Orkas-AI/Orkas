@@ -1,12 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createConnectorToolDiscovery, validateDiscoveryParams, MAX_INLINE_DISCOVERY_BYTES } from '../../../../src/main/features/connectors/tool-discovery';
-import type { ToolSchema } from '../../../../src/main/features/connectors/types';
-vi.mock('../../../../src/main/features/connectors/catalog', () => ({ findCatalogEntry: () => undefined }));
+import type { ConnectorInstance, ToolSchema } from '../../../../src/main/features/connectors/types';
 
 const tool = (name: string, description = 'Read a fixture'): ToolSchema => ({ name, description, input_schema: { type: 'object', properties: { id: { type: 'string' } } } });
 const visible = (tools: ToolSchema[], id = 'custom-fixture', name = 'Fixture') => [{ instance: { id, display_name: name } as any, tools }];
 
 describe('bounded connector discovery', () => {
+  it.each<{ scenario: string; snapshot: Partial<ConnectorInstance>; state: string; failure?: object }>([
+    { scenario: 'no discovery receipt', snapshot: { tools_cached_at: 0 }, state: 'not_loaded' },
+    { scenario: 'a completed empty fetch', snapshot: { tools_cached_at: 50 }, state: 'no_visible_actions' },
+    { scenario: 'the user disabled all actions', snapshot: { tools_cached_at: 50, enabled_subtools: [] }, state: 'disabled' },
+    { scenario: 'a saved action was filtered out', snapshot: { tools_cache: [tool('read_item')] }, state: 'no_visible_actions' },
+    { scenario: 'an older snapshot with no receipt metadata', snapshot: {}, state: 'unknown' },
+    { scenario: 'a recorded failure after discovery', snapshot: { tools_cached_at: 50,
+      status: { kind: 'degraded', at: 60, diagnostic_code: 'E_TOOL_CALL_TIMEOUT', message: 'PRIVATE_PROVIDER_TEXT' } },
+      state: 'no_visible_actions', failure: { code: 'E_TOOL_CALL_TIMEOUT' } },
+    { scenario: 'a failure with no trusted diagnostic code', snapshot: {
+      status: { kind: 'degraded', at: 60, diagnostic_code: 'PRIVATE_PROVIDER_CODE', message: 'PRIVATE_PROVIDER_TEXT' } },
+      state: 'unknown', failure: { code: null } },
+  ])('distinguishes connector catalog availability for $scenario', ({ snapshot, state, failure }) => {
+    const discover = createConnectorToolDiscovery();
+    const scoped = visible([]);
+    Object.assign(scoped[0].instance, { tools_cache: [], enabled_subtools: null }, snapshot);
+    const connector_id = 'custom-fixture';
+    for (const params of [{ connector_id }, { connector_id, query: 'read scene' }]) {
+      const result = discover(scoped, params);
+      expect(result).toMatchObject({ total: 0, next_offset: null, tools: [], action_catalog: state });
+      expect(result.last_connector_failure).toEqual(failure);
+      expect(result.guidance).not.toContain('Try provider-language');
+      expect(JSON.stringify(result)).not.toContain('PRIVATE_PROVIDER');
+    }
+    const global = discover(scoped, { query: 'read scene' });
+    expect(global).not.toHaveProperty('action_catalog');
+    expect(global).not.toHaveProperty('last_connector_failure');
+  });
+
   it('returns the current per-action batch limit with the full schema', () => {
     const discover = createConnectorToolDiscovery();
     const governed: ToolSchema = {
@@ -44,6 +72,7 @@ describe('bounded connector discovery', () => {
     expect(empty).toMatchObject({ total: 0, tools: [], next_offset: null,
       search: { scope: 'connector', connector_id: 'first', searched_connectors: 1, searched_tools: 1, coverage: 'all_visible_actions_in_scope' } });
     expect(empty.guidance).toBe(require('../../../../bin/connector-discovery-contract.cjs').emptySearchGuidance);
+    expect(empty).not.toHaveProperty('action_catalog');
     const recovered = discover(scoped, { connector_id: 'first', query: 'invoice amount' });
     expect(recovered.tools![0].name).toBe('read_invoice');
     expect(recovered.guidance).toBeUndefined();

@@ -23,6 +23,9 @@ app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.on('window-all-closed', () => {});
 require(path.join(pc, 'node_modules/tsx/dist/cjs/index.cjs'));
+require(path.join(pc, 'src/main/util/native-esm-loader.js')).registerNativeEsmLoader();
+// Register ESM for the Office tool's lazy core-agent import.
+require('tsx/esm/api').register();
 const { makeMinimalPptx, makeNamespacedDirectXlsx } = require(path.join(pc, 'test/fixtures/make-minimal-office.ts'));
 let active;
 const bootstrapLogs = [];
@@ -93,7 +96,7 @@ const tools = createOfficeTools({
 });
 const review = tools.find(tool => tool.name === 'office_review');
 const edit = tools.find(tool => tool.name === 'edit_office');
-const context = { workingDir: root };
+const context = { workingDir: root, state: {} };
 const hash = bytes => `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
 function fourSheetWorkbook() {
   // Author independent OOXML inputs rather than using the production builder

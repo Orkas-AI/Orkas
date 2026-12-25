@@ -25,7 +25,7 @@ const dummyCtx = { state: {}, signal: new AbortController().signal };
 
 /** The shared contract must select lasting decision context without turning
  * incident notes or existing reference material into resident instructions. */
-function expectAdmissionRule(description: string): void {
+function expectAdmissionRule(description: string, review = false): void {
   expect(description).toContain('Entries load into later conversations');
   expect(description).toContain('Auto-save stable facts and reusable lessons that change future decisions');
   expect(description).toContain('task state, incidents');
@@ -33,7 +33,8 @@ function expectAdmissionRule(description: string): void {
   expect(description).toContain('pointers only when hard to rediscover');
   expect(description).toContain('Do not generalize one-off corrections');
   expect(description).toContain('Update, do not duplicate');
-  expect(description).toContain('remove obsolete or non-durable entries');
+  if (review) expect(description).not.toMatch(/remove|delete/i);
+  else expect(description).toContain('remove obsolete or non-durable entries');
   expect(description).not.toContain('Before replying, even unasked');
 }
 
@@ -108,7 +109,7 @@ describe('createCrossSessionMemoryTool › contract', () => {
     { reflectionProjectIds: [] },
   ])('exposes the lasting-lesson boundary at every write decision: %j', (options) => {
     const tool = createCrossSessionMemoryTool(mockHandler(), options);
-    expectAdmissionRule(tool.description);
+    expectAdmissionRule(tool.description, 'reflectionProjectIds' in options);
     const content = props(tool).content.description;
     expect(content).toContain('One stable fact or reusable lesson');
     for (const excluded of ['Task progress', 'temporary paths', 'commit/deployment status', 'research snapshots']) {
@@ -278,16 +279,55 @@ describe('cross_session_memory › read-only scopes', () => {
 describe('cross_session_memory › reflection variant', () => {
   const reflection = (ids: string[]) => createCrossSessionMemoryTool(mockHandler(), { reflectionProjectIds: ids });
 
-  it('offers only add, replace, read and search', () => {
+  it('permits only scoped queries for a named reflection, including direct executor calls', async () => {
+    const handler = mockHandler();
+    const tool = createCrossSessionMemoryTool(handler, {
+      reflectionProjectIds: ['p1'], globalTiersReadOnly: true, projectTierReadOnly: true,
+    });
+    expect(Object.keys(props(tool)).sort()).toEqual(['action', 'id', 'project_id', 'query', 'target']);
+    await tool.execute({ action: 'search', target: 'user', query: 'format' }, dummyCtx);
+    await tool.execute({ action: 'read', target: 'project', project_id: 'p1', id: 'aaaaaaaaaa' }, dummyCtx);
+    expect(handler.search).toHaveBeenCalledWith('user', 'format');
+    expect(handler.read).toHaveBeenCalledWith('project', 'aaaaaaaaaa', 'p1');
+    for (const target of ['user', 'project']) {
+      for (const action of ['add', 'replace', 'remove', 'list', 'batch']) {
+        expect((await tool.execute({ action, target, content: 'hidden', project_id: 'p1' }, dummyCtx)).isError).toBe(true);
+      }
+    }
+    expect((await tool.execute({ action: 'read', target: 'project', project_id: 'p2', id: 'aaaaaaaaaa' }, dummyCtx)).isError).toBe(true);
+    expect(handler.read).toHaveBeenCalledTimes(1);
+    expect(handler.add).not.toHaveBeenCalled();
+    expect(handler.replace).not.toHaveBeenCalled();
+  });
+
+  it('offers scoped atomic adds and replacements with no deletion in review', () => {
     const tool = reflection(['p1', 'p2']);
-    expect(props(tool).action.enum).toEqual(['add', 'replace', 'read', 'search']);
+    expect(props(tool).action.enum).toEqual(['add', 'replace', 'read', 'search', 'list', 'batch']);
     expect(props(tool).project_id.enum).toEqual(['p1', 'p2']);
-    expect(props(tool).operations).toBeUndefined();
+    expect(props(tool).operations.items.properties.action.enum).toEqual(['add', 'replace']);
     expect(props(tool).target.enum).toEqual(['project', 'user']);
     expect(props(reflection([])).target.enum).toEqual(['user']);
   });
 
-  it('cannot remove, batch, or write a project outside the batch', async () => {
+  it('passes a scoped revision and project to list and batch without accepting nested deletes', async () => {
+    const handler = mockHandler();
+    const tool = createCrossSessionMemoryTool(handler, { reflectionProjectIds: ['p1'] });
+    const scope = { target: 'project', project_id: 'p1' };
+    const operations = [{ action: 'add', content: 'Fact' }];
+    const batch = { action: 'batch', ...scope, expected_revision: REVISION, operations };
+    for (const input of [{ ...batch, project_id: 'p2' }, { ...batch, project_id: '' },
+      { ...batch, expected_revision: '' }, { ...batch, target: 'user' },
+      { ...batch, operations: [...operations, { action: 'remove', id: 'aaaaaaaaaa' }] },
+      { action: 'list', target: 'project' }]) expect((await tool.execute(input, dummyCtx)).isError).toBe(true);
+    expect(handler.batch).not.toHaveBeenCalled();
+    expect(handler.list).not.toHaveBeenCalled();
+    await tool.execute({ action: 'list', ...scope }, dummyCtx);
+    expect(handler.list).toHaveBeenCalledWith('project', 'p1');
+    await tool.execute(batch, dummyCtx);
+    expect(handler.batch).toHaveBeenCalledWith('project', REVISION, operations, dummyCtx.signal, 'p1');
+  });
+
+  it('cannot remove, send an empty batch, or write a project outside the batch', async () => {
     const handler = mockHandler();
     const tool = createCrossSessionMemoryTool(handler, { reflectionProjectIds: ['p1'] });
     for (const input of [

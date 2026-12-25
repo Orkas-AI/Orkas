@@ -147,6 +147,86 @@ describe('project detail local cache after restart', () => {
     expect(context.loadProjectAutoList).toHaveBeenCalledWith('project_a');
   });
 
+  it('keeps the last project cards on list failure and retries in the same project', async () => {
+    const { context, nodes } = mountWithSlowSecondaryCard();
+    const rows: string[] = [];
+    let notice: any;
+    nodes['project-auto-list'] = {
+      set innerHTML(_: string) { rows.length = 0; notice = null; },
+      querySelectorAll: () => [],
+      querySelector: (selector: string) => selector === '.auto-row' ? rows[0] : notice,
+      appendChild(child: any) { if (typeof child === 'string') rows.push(child); else notice = child; },
+      prepend(child: any) { notice = child; },
+    };
+    nodes['project-auto-empty'] = { style: {} };
+    nodes['project-auto-tab-count'] = { textContent: '' };
+    context.document.createElement = () => ({
+      children: [] as any[], setAttribute() {},
+      appendChild(child: any) { this.children.push(child); },
+      addEventListener(name: string, fn: () => void) { Object.assign(this, { [name]: fn }); },
+    });
+    vm.runInContext(readFileSync(join(__dirname, '../../src/renderer/modules/auto.js'), 'utf8'), context);
+    vm.runInContext('_projectDetailPid = "a"; _projectDetailLoadSeq = 1;', context);
+    context._autoRenderRow = (task: any) => task.title;
+    context._ensureAutoCurrentDevice = context._autoLoadRecipientNames = context._autoLoadTaskConversationCounts = async () => {};
+    const invoke = context.window.orkas.invoke = vi.fn()
+      .mockResolvedValueOnce({ tasks: [{ id: 'one', title: 'Saved' }] })
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce({ tasks: [{ id: 'one', title: 'Updated' }] });
+    await context.loadProjectAutoList('a');
+    await context.loadProjectAutoList('a');
+    expect(rows).toEqual(['Saved']);
+    expect(nodes['project-auto-tab-count'].textContent).toBe('1');
+    expect(nodes['project-auto-empty'].style.display).toBe('none');
+    await notice.children.find((element: any) => element.click).click();
+    await vi.waitFor(() => expect(rows).toEqual(['Updated']));
+    expect(invoke).toHaveBeenLastCalledWith('autoTasks.list', { projectId: 'a' });
+    expect(notice).toBeNull();
+  });
+
+  it('drops the previous project cards on navigation and ignores late automation history counts', async () => {
+    const { context, nodes } = mountWithSlowSecondaryCard();
+    const list = nodes['project-auto-list'] = {
+      innerHTML: 'Old task', appendChild(row: string) { this.innerHTML += row; },
+      querySelectorAll(selector: string) {
+        return selector === '.auto-row.is-expanded' && this.innerHTML.includes('New task') ? [{ dataset: { taskId: 'new' } }] : [];
+      },
+    };
+    const count = nodes['project-auto-tab-count'] = { textContent: '' };
+    vm.runInContext(readFileSync(join(__dirname, '../../src/renderer/modules/auto.js'), 'utf8'), context);
+    const render = vi.fn((task: { title: string }, _opts: { expanded: boolean }) => task.title);
+    context._autoRenderRow = render;
+    const invoke = context.window.orkas.invoke;
+    let release!: () => void;
+    const slowCounts = new Promise<void>(resolve => { release = resolve; });
+    let waiting = false;
+    context.window.orkas.invoke = async (channel: string, args: any) => {
+      if (channel === 'autoTasks.currentDevice') return { device: { id: 'local' } };
+      if (channel === 'autoTasks.list') return { tasks: args.projectId === 'a'
+        ? [{ id: 'old', title: 'Old task' }] : [{ id: 'new', title: 'New task' }, { id: 'next', title: 'Next task' }] };
+      if (channel === 'conversations.autoTaskCounts') {
+        if (args.task_ids.includes('old')) { waiting = true; await slowCounts; }
+        return { ok: true, counts: {} };
+      }
+      return invoke(channel, args);
+    };
+    vm.runInContext('_projectDetailPid = "a"; _projectDetailActiveTab = "auto"; _projectDetailLoadSeq = 1;', context);
+    const old = context._ensureProjectAutoTabLoaded('a');
+    await vi.waitFor(() => expect(waiting).toBe(true));
+    const opening = context.loadProjectDetail('b', { projectTab: 'auto' });
+    expect.soft(list.innerHTML).toBe('');
+    await opening;
+    await context._ensureProjectAutoTabLoaded('b');
+    expect(list.innerHTML).toBe('New taskNext task');
+    release();
+    await old;
+    expect(list.innerHTML).toBe('New taskNext task');
+    expect(count.textContent).toBe('2');
+    render.mockClear();
+    await context.loadProjectAutoList('b');
+    expect(render.mock.calls.map(([, opts]) => opts.expanded)).toEqual([true, false]);
+  });
+
 it('does not paint memory returned after the account changes', async () => {
     const { context, finishAutoTasks } = mountWithSlowSecondaryCard();
     context.currentUserId = 'first';

@@ -176,35 +176,73 @@ describe('local_agents/backends/opencode › mapOpencodeEvent', () => {
     expect((r?.event as any).output).toBe('{"hits":4}');
   });
 
-  it('maps completed image attachments without replacing the tool result', () => {
-    const r = mapOpencodeEvent({
-      type: 'tool_use',
-      part: {
-        tool: 'image_generate',
-        callID: 'image-1',
-        state: {
-          status: 'completed',
-          output: 'generated',
-          attachments: [
-            { type: 'file', mime: 'image/png', filename: 'result.png', url: 'data:image/png;base64,AAAA' },
-            { type: 'file', mime: 'text/plain', filename: 'notes.txt', url: 'file:///tmp/notes.txt' },
-          ],
+  it('keeps attachments from a failed tool out of generated media', () => {
+    const r = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'image_generate', callID: 'failed-1', state: {
+        status: 'error', error: 'generation failed',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'data:image/png;base64,AAAA' }],
+      },
+    } });
+    expect(r?.events ?? [r?.event]).toEqual([
+      expect.objectContaining({ type: 'tool-event', callId: 'failed-1', phase: 'result', isError: true }),
+    ]);
+  });
+
+  it('keeps an error receipt without scheduling its attached screenshot for publication', () => {
+    const result = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'image_generate', callID: 'failed', state: {
+        status: 'failed', error: 'generation failed',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'https://example.test/debug.png' }],
+      },
+    } });
+    expect(result?.events ?? [result?.event]).toEqual([
+      expect.objectContaining({ phase: 'result', isError: true, error: 'generation failed' }),
+    ]);
+  });
+
+  it.each(['image_generate', 'image_inner_browser-poster', 'studio_inner_browser'])(
+    'maps completed image attachments from %s without replacing the tool result', tool => {
+      const r = mapOpencodeEvent({
+        type: 'tool_use',
+        part: {
+          tool,
+          callID: 'image-1',
+          state: {
+            status: 'completed',
+            output: 'generated',
+            attachments: [
+              { type: 'file', mime: 'image/png', filename: 'result.png', url: 'data:image/png;base64,AAAA' },
+              { type: 'file', mime: 'text/plain', filename: 'notes.txt', url: 'file:///tmp/notes.txt' },
+            ],
+          },
         },
+      });
+      expect(r?.event).toMatchObject({ type: 'tool-event', callId: 'image-1', output: 'generated' });
+      expect(r?.events).toEqual([
+        expect.objectContaining({ type: 'tool-event', callId: 'image-1' }),
+        {
+          type: 'media-output',
+          source: 'opencode',
+          callId: 'image-1',
+          items: [{
+            uri: 'data:image/png;base64,AAAA',
+            mediaType: 'image/png',
+            name: 'result.png',
+          }],
+        },
+      ]);
+    },
+  );
+
+  it('keeps an Orkas browser screenshot out of generated media', () => {
+    const r = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'orkas_inner_browser', callID: 'shot-1', state: {
+        status: 'completed', output: '{"ok":true}',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'data:image/png;base64,AAAA' }],
       },
-    });
-    expect(r?.event).toMatchObject({ type: 'tool-event', callId: 'image-1', output: 'generated' });
-    expect(r?.events).toEqual([
-      expect.objectContaining({ type: 'tool-event', callId: 'image-1' }),
-      {
-        type: 'media-output',
-        source: 'opencode',
-        callId: 'image-1',
-        items: [{
-          uri: 'data:image/png;base64,AAAA',
-          mediaType: 'image/png',
-          name: 'result.png',
-        }],
-      },
+    } });
+    expect(r?.events ?? [r?.event]).toEqual([
+      expect.objectContaining({ type: 'tool-event', callId: 'shot-1', phase: 'result' }),
     ]);
   });
 

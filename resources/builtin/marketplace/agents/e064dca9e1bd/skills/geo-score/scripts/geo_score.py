@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 
 _WEIGHTS = {"citability": 0.25, "structure": 0.20, "multimodal": 0.15,
             "authority": 0.20, "technical": 0.20}
+NO_OPENING_REASON = ("no prose opening found: outside navigation, the page body has no text beyond "
+                     "labels, dates or numbers, and overlays")
 _AI_BOTS = ("GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-SearchBot",
             "Claude-User", "PerplexityBot", "Perplexity-User", "Google-Extended", "CCBot")
 # robots.txt UA tokens are case-insensitive; map casefolded -> canonical name.
@@ -119,8 +121,15 @@ def score_geo(crawl_obj: dict) -> dict:
 
     first = (page.get("first_paragraph") or "").strip()
     wc = page.get("word_count", 0)
+    # None means no request was made, so neither fact is known. Deducting would
+    # invent a defect and skipping silently would score the dimension as clean,
+    # so the unknown is recorded and the dimension goes unscored below.
+    not_assessed: list[dict] = []
     # ── Citability ──
-    if len(first) < 60:
+    if page.get("opening_found") is False:
+        # seo-crawl found no prose outside page chrome: the opening is unknown.
+        not_assessed.append({"dimension": "citability", "check": "answer_first", "reason": NO_OPENING_REASON})
+    elif len(first) < 60:
         deduct("citability", 40, "No extractable answer up top",
                "opening paragraph {} chars".format(len(first)),
                "Open with a 1–2 sentence direct answer in the first 30% (answer-first).",
@@ -184,10 +193,6 @@ def score_geo(crawl_obj: dict) -> dict:
     entity_status = "recognized" if (has_org and has_sameas) else "partial" if has_org else "unrecognized"
 
     # ── Technical access ──
-    # None means no request was made, so neither fact is known. Deducting would
-    # invent a defect and skipping silently would score the dimension as clean,
-    # so the unknown is recorded and the dimension goes unscored below.
-    not_assessed: list[dict] = []
     local_only = "no request was made (local file crawl)"
     if page.get("is_indexable") is None:
         not_assessed.append({"dimension": "technical", "check": "is_indexable", "reason": local_only})

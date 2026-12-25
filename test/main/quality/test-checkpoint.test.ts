@@ -64,6 +64,26 @@ it('checkpoint input scanning detects linked dependency edits, additions and del
   } finally { fs.unlinkSync(link); }
 });
 
+it('ignores Electron runtime log writes while retaining nearby dependency changes', async () => {
+  const f = fixture();
+  const dist = 'node_modules/electron/dist';
+  const log = `${dist}/debug.log`;
+  const runtime = `${dist}/electron.exe`;
+  f.write(runtime, 'installed runtime fixture');
+  const scan = () => inputFingerprint(f.root, {}, {}, [], node);
+  const before = await scan();
+
+  f.write(log, 'startup diagnostic');
+  expect(await scan()).toBe(before);
+  fs.appendFileSync(path.join(f.root, log), '\nshutdown diagnostic');
+  expect(await scan()).toBe(before);
+  fs.unlinkSync(path.join(f.root, log));
+  expect(await scan()).toBe(before);
+
+  f.write(runtime, 'changed runtime fixture contents');
+  expect(await scan()).not.toBe(before);
+});
+
 it('checkpoint input scanning fails closed on inaccessible metadata and settles pending IO', async () => {
   const f = fixture();
   const denied = path.join(f.root, 'test/a.test.ts');

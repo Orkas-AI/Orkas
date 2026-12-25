@@ -25,8 +25,8 @@ export interface AppNavSurface {
 
 export const APP_NAV_SURFACES: readonly AppNavSurface[] = [
   { id: 'settings.models', summary: 'Settings → Models: model providers, API keys, priority order, connection tests.', actions: ['open'] },
-  { id: 'settings.general', summary: 'Settings → General: interface language and app preferences.', actions: ['open'] },
-  { id: 'settings.data', summary: 'Settings → Data: local data and access permissions.', actions: ['open'] },
+  { id: 'settings.general', summary: 'Language, notifications, operation permissions.', describePurpose: true, actions: ['open'] },
+  { id: 'settings.data', summary: 'Memory and local data.', describePurpose: true, actions: ['open'] },
   {
     id: 'connectors',
     summary: 'Connectors: open the catalog or add a custom MCP server. The configure action remains a navigation compatibility route; connector_setup owns guided built-in setup.',
@@ -61,14 +61,28 @@ export const APP_NAV_ACTIONS: readonly AppNavAction[] = Array.from(new Set(
   APP_NAV_SURFACES.flatMap((surface) => surface.actions),
 ));
 
+export const APP_NAV_TOOL_DESCRIPTION =
+  'Stage an Orkas card the user clicks to open. Verify specific settings in the guide or app first. '
+  + 'Use connector_setup for built-in setup or reconnection. '
+  + 'In Recycle Bin under settings.data (Settings > Data), users restore deleted items. Delete/Empty permanently removes recycle-bin batches.';
+
+export const APP_NAV_CARD_INSTRUCTION = 'Explain what the card opens in one line.';
+
 export const APP_NAV_ACTION_DESCRIPTION =
-  'Defaults to open for a list or landing page. Use create for a new resource, add_custom to open the manual MCP configuration form, and configure with target_id to focus one existing resource.';
+  'open shows a list or page. For a specific project use configure, not open. '
+  + 'create starts creation. add_custom: manual MCP form. ' + additionalActions();
 
 export function findAppNavSurface(id: string): AppNavSurface | null {
   return APP_NAV_SURFACES.find((s) => s.id === id) ?? null;
 }
 
 export function appNavSurfaceDescription(): string {
+  const purposes = APP_NAV_SURFACES.filter(surface => surface.describePurpose)
+    .map(surface => `${surface.id}: ${surface.summary}`);
+  return [...purposes, 'All support open.'].join(' ');
+}
+
+function additionalActions(): string {
   const idsByActionSet = new Map<string, string[]>();
   for (const surface of APP_NAV_SURFACES) {
     const actionSet = surface.actions.filter((action) => action !== 'open').join('|');
@@ -77,13 +91,9 @@ export function appNavSurfaceDescription(): string {
     ids.push(surface.id);
     idsByActionSet.set(actionSet, ids);
   }
-  return [
-    ...APP_NAV_SURFACES.filter(surface => surface.describePurpose)
-      .map(surface => `${surface.id}: ${surface.summary}`),
-    `All support open. Other actions: ${[...idsByActionSet.entries()]
-      .map(([actions, ids]) => `${ids.join(',')}=${actions}`)
-      .join(';')}.`,
-  ].join(' ');
+  return [...idsByActionSet.entries()]
+    .map(([actions, ids]) => `${ids.join(',')}=${actions}`)
+    .join(';') + '.';
 }
 
 export function validateAppNavRequest(input: {

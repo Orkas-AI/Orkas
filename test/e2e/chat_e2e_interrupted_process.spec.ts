@@ -3,6 +3,65 @@ import path from 'node:path';
 import { expect, test } from './fixtures/orkas';
 
 
+for (const [language, width, view, change, generic, done] of [
+  ['en', 1280, 'View automations', 'Update automations', 'Run action', 'Done'],
+  ['zh', 760, '查看自动化', '更新自动化', '执行操作', '完成'],
+] as const) {
+  test(`replays automation reads without reporting an update (${language})`, async ({ orkas }, testInfo) => {
+    await orkas.invoke('config.setLanguage', { language });
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+      'conversations.create', { title: 'Schedules' });
+    const cid = conversation.conversation_id;
+    const file = path.join(orkas.workspaceRoot, 'account-e2e', 'cloud', 'chats', `${cid}.jsonl`);
+    const tool = (id: string, data: Record<string, unknown>) => ({
+      type: 'event', event: { stream: 'tool', data: { name: 'auto_tasks', id, ...data } },
+    });
+    const saved = [
+      { id: 'ask', from: 'user', to: ['commander'], ts: '2026-12-01T10:00:00Z', text: 'Check schedules.' },
+      { id: 'reply', from: 'commander', to: ['user'], ts: '2026-12-01T10:00:05Z', text: 'Schedule results.',
+        turn_id: 'schedule-turn', source_message_id: 'ask', seg: 0,
+        process: [
+          tool('memory', { name: 'cross_session_memory', phase: 'start', arguments: { action: 'search', target: 'project', query: 'private lookup' } }),
+          tool('memory', { name: 'cross_session_memory', phase: 'progress', arguments: {} }),
+          tool('memory', { name: 'cross_session_memory', phase: 'end' }),
+          tool('view', { phase: 'start', execution_state: 'proposed' }),
+          tool('view', { phase: 'progress', arguments: { action: 'list' } }),
+          tool('view', { phase: 'progress', arguments: {} }),
+          tool('view', { phase: 'end', end_to_end_duration_ms: 57 }),
+          tool('edit', { phase: 'start', arguments: { action: 'update', title: 'Weekly summary '.repeat(7) } }),
+          tool('edit', { phase: 'end' }),
+          tool('unknown', { phase: 'start' }),
+          tool('unknown', { phase: 'end' }),
+          ...['use', 'result'].map(phase => ({ type: 'event', event: { stream: 'cli',
+            data: { type: 'tool-event', phase, tool: 'File: ./drafts/report.md', callId: 'local-title' },
+          } })),
+        ] },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n';
+    writeFileSync(file, saved);
+    const page = await orkas.relaunch();
+    await page.setViewportSize({ width, height: width === 760 ? 640 : 800 });
+    await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const rail = page.locator('#chat-history .chat-message.assistant', { hasText: 'Schedule results.' }).locator('.stream-process');
+    await expect(rail).toBeVisible();
+    if (!await rail.evaluate((el: HTMLDetailsElement) => el.open)) {
+      await rail.locator('.stream-process-summary').focus();
+      await page.keyboard.press('Enter');
+    }
+    const row = (id: string) => rail.locator(`[data-process-call-id="tool:${id}"]`);
+    if (!await row('view').isVisible()) await rail.locator('.stream-process-compact-summary').click();
+    await expect(row('memory')).toContainText((language === 'zh' ? '查看记忆' : 'View memory') + ' · project · ' + done);
+    await expect(rail).not.toContainText('private lookup');
+    await expect(row('view')).toHaveCount(1);
+    await expect(row('view')).toContainText(`${view} · ${done}`);
+    await expect(row('edit')).toContainText(change + ' · Weekly summary');
+    await expect(rail.locator('[data-process-call-id="cli:local-title"]')).toHaveText(
+      [`${generic} · ${done}`], { useInnerText: true });
+    await expect(row('unknown')).toContainText(`${generic} · ${done}`);
+    expect(readFileSync(file, 'utf8')).toBe(saved);
+    await page.screenshot({ path: testInfo.outputPath(`records-${language}.png`) });
+  });
+}
+
 for (const [language, width, timingLabel, audioLabel, done] of [
   ['en', 1280, 'Check narration timing', 'Generate audio', 'Done'],
   ['zh', 760, '检查旁白时长', '生成音频', '完成'],

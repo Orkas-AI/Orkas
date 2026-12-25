@@ -155,7 +155,8 @@ async function _loadGlobalTodoGroup(project) {
   }
   const tasks = await window.orkas.invoke('projects.tasks.list', { projectId: pid });
   if (!tasks?.ok || !Array.isArray(tasks.tasks)) throw new Error('load_failed');
-  if (!tasks.tasks.length) return null;
+  const stale = tasks.stale === true;
+  if (!tasks.tasks.length) return stale ? { project, tasks: [], stale } : null;
   const [bindings, driver] = await Promise.all([
     window.orkas.invoke('projects.bindings.list', { projectId: pid }),
     window.orkas.invoke('projects.driver.get', { projectId: pid }),
@@ -164,6 +165,7 @@ async function _loadGlobalTodoGroup(project) {
   return {
     project,
     tasks: tasks.tasks,
+    stale,
     agents: _projectAvailableAgents(bindings),
     driverEnabled: !!driver?.config?.enabled,
     driverConfig: driver?.config,
@@ -191,8 +193,8 @@ function _showGlobalTodoLoadError(catalogFailed = false) {
   if (error) error.hidden = !catalogFailed && !_globalTodoFailedScopes.size;
 }
 
-// Apply only authoritative results. A rejected read leaves the last successful
-// snapshot of that scope in place; an actual empty result removes its section.
+// A partial result identifies usable rows. A rejected read keeps the previous
+// snapshot because the request returned no authoritative task data.
 function _applyGlobalTodoScopeResults(scopes, results) {
   const byPid = new Map(_globalTodoGroups.map(group => [group.project.project_id || '', group]));
   let failed = false;
@@ -200,11 +202,14 @@ function _applyGlobalTodoScopeResults(scopes, results) {
     const result = results[index];
     if (result.status === 'rejected') {
       _globalTodoFailedScopes.add(pid);
+      const previous = byPid.get(pid);
+      if (previous) previous.stale = false;
       failed = true;
       return;
     }
-    _globalTodoFailedScopes.delete(pid);
-    if (result.value) byPid.set(pid, result.value);
+    if (result.value?.stale) _globalTodoFailedScopes.add(pid);
+    else _globalTodoFailedScopes.delete(pid);
+    if (result.value?.tasks.length) byPid.set(pid, result.value);
     else byPid.delete(pid);
   });
   const order = ['', ..._globalTodoProjects.map(project => project.project_id)];
@@ -215,8 +220,10 @@ function _applyGlobalTodoScopeResults(scopes, results) {
   _globalTodoGroups = order.map(pid => byPid.get(pid)).filter(Boolean);
   if (failed) _projectDetailLog.warn('load global todos failed');
   _showGlobalTodoLoadError();
-  if (_globalTodoPendingFocus && !_globalTodoFailedScopes.has(_globalTodoPendingFocus.pid)) {
-    _globalTodoActiveScope = _globalTodoPendingFocus.pid;
+  const target = _globalTodoPendingFocus;
+  const group = target && byPid.get(target.pid);
+  if (target && (!_globalTodoFailedScopes.has(target.pid) || group?.stale && group.tasks.some(task => task.id === target.id))) {
+    _globalTodoActiveScope = target.pid;
   }
   _renderGlobalTodos();
   _applyGlobalTodoPendingFocus();
@@ -572,10 +579,13 @@ function focusTodo(scope, taskId, opts = {}) {
 
 function _applyGlobalTodoPendingFocus() {
   const target = _globalTodoPendingFocus;
-  // An unread scope cannot establish that a referenced to-do disappeared.
-  if (!target || _globalTodoFailedScopes.has(target.pid)) return;
-  _globalTodoPendingFocus = null;
+  if (!target) return;
+  const incomplete = _globalTodoFailedScopes.has(target.pid);
+  if (incomplete && !_globalTodoGroups.some(group => group.project.project_id === target.pid && group.stale)) return;
   const found = _revealTodoCard(document.getElementById('todos-content'), target.pid, target.id);
+  // A healthy row in a partial scope can be opened. Missing rows remain uncertain.
+  if (!found && incomplete) return;
+  _globalTodoPendingFocus = null;
   if (!found && target.reportMissing && typeof uiToast === 'function') {
     uiToast(t('todo.notification.unavailable'));
   }

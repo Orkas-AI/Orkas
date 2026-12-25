@@ -1,0 +1,292 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "Three Ways to Frame a Courtyard",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01-1",
+          "asset": "arrival",
+          "in": 0,
+          "dur": 3
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Three courtyard shots"
+        }
+      },
+      "design": {
+        "action": "Ease toward the main arch and show the pool beyond.",
+        "camera": "Symmetrical establishing shot.",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "Courtyard view",
+        "scene": "The courtyard opens under a strip of sky. Ease toward the main arch and show the pool beyond. The whole court is visible.",
+        "start": "The courtyard opens under a strip of sky.",
+        "end": "The whole court is visible.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A bright plucked note.",
+        "accept": "Include the pool and the arch.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s02",
+      "clips": [
+        {
+          "id": "v-s02-1",
+          "asset": "frame",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Frame the arch"
+        }
+      },
+      "design": {
+        "action": "Move just far enough to separate the frame from the subject.",
+        "camera": "Keep the arch in view.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Through the arch",
+        "scene": "The arch surrounds the tree. Move just far enough to separate the frame from the subject. The courtyard sits within the arch.",
+        "start": "The arch surrounds the tree.",
+        "end": "The courtyard sits within the arch.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Light footsteps.",
+        "bridge": "Move closer to the arch.",
+        "accept": "Keep the opening intact.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-02",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s03",
+      "clips": [
+        {
+          "id": "v-s03-1",
+          "asset": "lines",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Follow the lines"
+        }
+      },
+      "design": {
+        "action": "Glide along the row of pillars.",
+        "camera": "Low, straight tracking move.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Leading lines",
+        "scene": "Sun and shade repeat across a passage. Glide along the row of pillars. The far end of the passage draws the eye.",
+        "start": "Sun and shade repeat across a passage.",
+        "end": "The far end of the passage draws the eye.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "A second light accent.",
+        "bridge": "Cut to the shaded side of the court.",
+        "accept": "Keep the pillars straight.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-03",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s04",
+      "clips": [
+        {
+          "id": "v-s04-1",
+          "asset": "pool",
+          "in": 0,
+          "dur": 4
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Find the reflection"
+        }
+      },
+      "design": {
+        "action": "Lower the lens toward the surface as ripples cross the reflection.",
+        "camera": "Low view from the pool edge.",
+        "need": "edit",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Pool reflection",
+        "scene": "The pool reflects the arches. Lower the lens toward the surface as ripples cross the reflection. Water fills most of the image.",
+        "start": "The pool reflects the arches.",
+        "end": "Water fills most of the image.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Small water ripples.",
+        "bridge": "Carry the turquoise trim to the pool.",
+        "accept": "Keep the ripples clear of the lettering.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-04",
+        "use_source": true,
+        "retries": 0
+      }
+    },
+    {
+      "id": "s05",
+      "clips": [
+        {
+          "id": "v-s05-1",
+          "asset": "archstill",
+          "in": 0,
+          "dur": 6
+        },
+        {
+          "id": "v-s05-2",
+          "asset": "hallstill",
+          "in": 0,
+          "dur": 6,
+          "at": 0
+        },
+        {
+          "id": "v-s05-3",
+          "asset": "poolstill",
+          "in": 0,
+          "dur": 6,
+          "at": 0
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Three views to save"
+        },
+        "arch": {
+          "value": "The arch"
+        },
+        "hall": {
+          "value": "The columns"
+        },
+        "pool": {
+          "value": "The pool"
+        }
+      },
+      "design": {
+        "action": "Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds.",
+        "camera": "Three frames from the film.",
+        "need": "graphics",
+        "carry": "none",
+        "join": "cut",
+        "purpose": "Save the three views",
+        "scene": "One still from each view is ready. Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds. A single checklist holds for reading.",
+        "start": "One still from each view is ready.",
+        "end": "A single checklist holds for reading.",
+        "subjects": [
+          "obj1"
+        ],
+        "sound": "Sustain the last notes.",
+        "bridge": "Use the actual three views.",
+        "accept": "Retain all three labels long enough to read.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-05",
+        "framing": {
+          "asset": "frame-s05",
+          "frame": 37,
+          "scene": "videos/main/index.html"
+        },
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "sound",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "3408fd7bf0d26bb97c6885e94b29497f6924ea584ffe7ae1be66825db4b1af03",
+    "title": "Three Ways to Frame a Courtyard",
+    "language": "en",
+    "aspect": "9:16",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "main",
+    "looks": [
+      {
+        "id": "main",
+        "name": "The amber court",
+        "light": "An early sun casts sharp arcs across the warm stone. Teal reflections cool the lower half.",
+        "palette": [
+          "#143936",
+          "#FEEDCB",
+          "#A44925",
+          "#71B5A7",
+          "#D6AB6E"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "obj1",
+        "kind": "product",
+        "look": "A fictional, empty Moroccan courtyard with honey-coloured plaster horseshoe arches, a long turquoise reflecting pool, square sandstone pillars, teal mosaic trim and one potted orange tree. Clear morning light.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Help travellers find three useful ways to frame a single place.",
+      "audience": "English-speaking viewers interested in travel photography.",
+      "concept": "Three Ways to Frame a Courtyard · Travel photography.",
+      "story": "Ease toward the main arch and show the pool beyond. Move just far enough to separate the frame from the subject. Glide along the row of pillars. Lower the lens toward the surface as ripples cross the reflection. Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds.",
+      "art": "An early sun casts sharp arcs across the warm stone. Teal reflections cool the lower half. A fictional, empty Moroccan courtyard with honey-coloured plaster horseshoe arches, a long turquoise reflecting pool, square sandstone pillars, teal mosaic trim and one potted orange tree. Clear morning light.",
+      "music": "Three clear plucked accents and the sound of water.",
+      "voice": "English titles only. No speech. Keep the picture understandable with the sound off.",
+      "materials": "1 generated video source. Picture, music, sound effects and English text are separate. No speech is required.",
+      "edit": "Use a matched architectural palette for the arch, the corridor and the reflection. Hold three extracted views with English labels as a six-second saveable list.",
+      "notes": "The courtyard is an imagined location for a composition exercise. The last shot uses stills from the three preceding views. Update the reference frames and labels when replacing the location."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

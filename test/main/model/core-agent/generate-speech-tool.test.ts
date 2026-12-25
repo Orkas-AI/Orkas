@@ -858,6 +858,7 @@ describe('generate_speech and the VideoStudio asset ledger', () => {
       request: { route_ref: 'tts-route-1', voice_ref: 'tts-route-1:voice:calm', language: 'zh-CN' },
     }]);
     expect(result.content.split('\n')[1]).toBe('asset_id: hook, already in assets.json with this voice.');
+    expect(result.content).toContain('In manifest.json, set narration.asset to this asset_id');
   });
 
   it('keeps the old line\'s row when the line is voiced again under a new name', async () => {

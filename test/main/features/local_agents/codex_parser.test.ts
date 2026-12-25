@@ -66,6 +66,37 @@ describe('local_agents/backends/codex › phased agent messages', () => {
     expect(messages.output()).toBe('Final answer');
   });
 
+  it.each(['suffix', 'fully streamed', 'late delta'] as const)(
+    'keeps the entire answer when its phase arrives late (%s) without replaying text',
+    shape => {
+      const messages = new CodexAgentMessageAccumulator();
+      messages.appendCompletedFallback({ type: 'agentMessage', id: 'work', phase: 'commentary', text: 'Checking…' });
+      const first = messages.appendDelta({ itemId: 'answer', delta: '不' });
+      expect(first?.text).toBe('不');
+      const next = shape === 'suffix' ? null : messages.appendDelta({
+        itemId: 'answer', delta: '建议上线。', ...(shape === 'late delta' ? { phase: 'final_answer' } : {}),
+      });
+      const item = { id: 'answer', type: 'agentMessage', text: '不建议上线。',
+        ...(shape === 'late delta' ? {} : { phase: 'final_answer' }) };
+      const rest = messages.appendCompletedFallback(item);
+      expect(messages.appendCompletedFallback(item)).toBeNull();
+      expect([first, next, rest].map(chunk => chunk?.text).join('')).toBe('不建议上线。');
+      expect(messages.output()).toBe('不建议上线。');
+    },
+  );
+
+  it('preserves stream order across interleaved items even when completion order differs', () => {
+    const messages = new CodexAgentMessageAccumulator();
+    messages.appendDelta({ itemId: 'a', delta: 'one ' });
+    messages.appendDelta({ itemId: 'note', delta: 'checking' });
+    messages.appendDelta({ itemId: 'b', delta: 'two ' });
+    messages.appendDelta({ itemId: 'a', delta: 'three' });
+    messages.appendCompletedFallback({ id: 'b', type: 'agentMessage', phase: 'final_answer', text: 'two ' });
+    messages.appendCompletedFallback({ id: 'note', type: 'agentMessage', phase: 'commentary', text: 'checking' });
+    messages.appendCompletedFallback({ id: 'a', type: 'agentMessage', phase: 'final_answer', text: 'one three' });
+    expect(messages.output()).toBe('one two three');
+  });
+
   it('preserves legacy unphased and commentary-only output', () => {
     const legacy = new CodexAgentMessageAccumulator();
     legacy.appendDelta({ delta: 'legacy body' });
@@ -104,6 +135,16 @@ describe('local_agents/backends/codex › structured work items', () => {
       phase: 'result',
       output: 'completed',
     });
+  });
+
+  it.each([
+    { type: 'mcpToolCall', error: { message: 'denied' } },
+    { type: 'mcpToolCall', status: 'completed', result: { isError: true } },
+    { type: 'dynamicToolCall', success: false },
+    { type: 'imageGeneration', status: 'failed' },
+  ])('preserves structured $type failures only on the terminal receipt', item => {
+    expect(mapCodexItemToolEvent(item, 'use')).not.toHaveProperty('isError');
+    expect(mapCodexItemToolEvent(item, 'result')).toMatchObject({ phase: 'result', isError: true });
   });
 
   it('does not remap text and command items handled by dedicated paths', () => {
@@ -243,6 +284,15 @@ describe('local_agents/backends/codex › extractThreadId', () => {
 });
 
 describe('local_agents/backends/codex › extractCodexUsage', () => {
+  it('uses the last v2 snapshot only when totals are unavailable and keeps unknown usage distinct from zero', () => {
+    const last = { inputTokens: 9, outputTokens: 2 };
+    expect(extractCodexUsage({ tokenUsage: { total: { inputTokens: 0, outputTokens: 0 }, last } }))
+      .toEqual({ input: 0, output: 0 });
+    expect(extractCodexUsage({ tokenUsage: { total: null, last } })).toEqual({ input: 9, output: 2 });
+    expect(extractCodexUsage({ tokenUsage: { total: { inputTokens: '9' }, modelContextWindow: 128000 } }))
+      .toBeUndefined();
+  });
+
   it('pulls usage from a flat snake_case params block', () => {
     const u = extractCodexUsage({
       threadId: 't1',
@@ -359,6 +409,51 @@ describe('local_agents/backends/codex › resume recovery prompt', () => {
 });
 
 describe('local_agents/backends/codex › extractCodexDiffFiles', () => {
+  it('decodes Git-quoted UTF-8 destinations, including binary files and mixed quoting', () => {
+    const files = extractCodexDiffFiles([
+      String.raw`diff --git "a/\346\212\245\345\221\212.md" "b/\346\212\245\345\221\212.md"`,
+      '--- /dev/null',
+      String.raw`+++ "b/\346\212\245\345\221\212.md"`,
+      '@@ -0,0 +1 @@',
+      '+ok',
+      String.raw`diff --git a/old image.png "b/\345\233\276 1.png"`,
+      'Binary files differ',
+      String.raw`diff --git "a/\345\233\276.png" b/new image.png`,
+      'Binary files differ',
+      String.raw`diff --git "a/x\"y.txt" "b/x\"y.txt"`,
+      String.raw`+++ "b/x\"y.txt"`,
+    ].join('\n'));
+    expect(files).toEqual(['报告.md', '图 1.png', 'new image.png', 'x"y.txt']);
+  });
+
+  it('keeps header look-alikes in added lines out of file selection across hunks', () => {
+    expect(extractCodexDiffFiles([
+      'diff --git a/new.md b/new.md',
+      '--- a/new.md',
+      '+++ b/new.md',
+      '@@ -0,0 +1 @@',
+      '+++ b/old.md',
+      'diff --git a/keep.md b/keep.md',
+      '--- a/keep.md',
+      '+++ b/keep.md',
+      '@@ -0,0 +1 @@',
+      '+++ /dev/null',
+      'diff --git a/end.md b/end.md',
+      '--- a/end.md',
+      '+++ b/end.md',
+    ].join('\r\n'))).toEqual(['new.md', 'keep.md', 'end.md']);
+  });
+
+  it('skips malformed quoted paths and quoted deletions without losing the next file', () => {
+    expect(extractCodexDiffFiles([
+      String.raw`diff --git "a/\345\233\276.png" "b/\345\233\276.png"`,
+      'deleted file mode 100644',
+      String.raw`diff --git a/old "b/\377.txt"`,
+      String.raw`+++ "b/bad\q.txt"`,
+      'diff --git a/final.md b/final.md',
+    ].join('\n'))).toEqual(['final.md']);
+  });
+
   it('extracts changed files from a unified git diff', () => {
     const files = extractCodexDiffFiles([
       'diff --git a/app/index.html b/app/index.html',

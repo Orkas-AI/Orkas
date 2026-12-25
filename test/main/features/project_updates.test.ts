@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+
+import { activityFailureFor, setActivityFailure, taskUpdateFailureReason } from '../../../src/main/features/task_update_failure';
 
 const uid = 'updates_account';
 const limits = { attention: 5, recent: 5 };
@@ -64,6 +66,34 @@ describe('PC updates from committed work', () => {
       expect(await readFile(file, 'utf8')).toBe(broken);
     } finally { await writeFile(file, original); }
     expect(await Promise.all(scopes.map(scope => updates.listProjectUpdates(uid, scope, limits, unread)))).toEqual(first);
+  });
+
+  it('keeps healthy to-dos visible and recovers an unreadable local record', async () => {
+    const { tasks, updates, pid } = await workspaceSources();
+    const { projectTaskFile } = await import('../../../src/main/paths');
+    const broken = await tasks.createTask(uid, pid, { content: 'Needs a retry', status: 'review' });
+    const healthy = await tasks.createTask(uid, pid, { content: 'Ready to review', status: 'review' });
+    if (!broken.ok || !healthy.ok) throw new Error('to-do fixtures unavailable');
+    const file = projectTaskFile(uid, pid, broken.task.id);
+    const original = await readFile(file);
+    await writeFile(file, '{');
+    try {
+      const open = await tasks.listOpenTasks(uid);
+      expect(open.incomplete).toBe(true);
+      expect(open.tasks.map(task => task.id)).toContain(healthy.task.id);
+      for (const scope of [pid, undefined]) {
+        const feed = await updates.listProjectUpdates(uid, scope, limits);
+        expect(feed.incomplete).toBe(true);
+        expect(feed.attention.map(row => row.id)).toContain(healthy.task.id);
+        expect(feed.attention.map(row => row.id)).not.toContain(broken.task.id);
+      }
+    } finally {
+      await writeFile(file, original);
+    }
+    const restored = await updates.listProjectUpdates(uid, pid, limits);
+    expect(restored.incomplete).toBeUndefined();
+    expect(restored.attention.map(row => row.id)).toEqual(expect.arrayContaining([broken.task.id, healthy.task.id]));
+    expect((await tasks.listOpenTasks(uid)).incomplete).toBeUndefined();
   });
 
   it('only rereads changed automation configurations across feed refreshes and pages', async () => {
@@ -246,7 +276,13 @@ describe('PC updates from committed work', () => {
     const now = Date.now() - 10000;
     const event = { user_id: uid, conversation_id: cid, kind: 'task' as const,
       run_id: 'run_1', started_at_ms: now - 3000, finished_at_ms: now, status: 'failed' as const };
+    const { userUpdateTerminalsFile } = await import('../../../src/main/paths');
+    const { readJson } = await import('../../../src/main/storage');
+    await updates.recordUpdateTerminal({ ...event, status: 'waiting_input', finished_at_ms: now - 1000 });
+    setActivityFailure(event, { messageId: 'first_reply', note: 'Release unavailable' });
     await updates.recordUpdateTerminal(event);
+    const receipts = await readJson<{ waits: unknown[] }>(userUpdateTerminalsFile(uid));
+    expect(JSON.stringify(receipts.waits)).not.toContain('Release unavailable');
     await updates.recordUpdateTerminal({ ...event, conversation_id: other, status: 'waiting_input' });
     const aborted = await updates.listProjectUpdates(uid, undefined, limits);
     expect(aborted.attention).toMatchObject([{ title: 'Release draft', status: 'failed', projectName: 'Release project' }]);
@@ -258,6 +294,7 @@ describe('PC updates from committed work', () => {
     const project = await updates.listProjectUpdates(uid, pid, limits, unread);
     expect(project.attention).toEqual([]);
     expect(project.recent).toMatchObject([{ id: cid, title: 'Release draft', status: 'completed' }]);
+    expect(project.recent[0].note).toBeUndefined();
     expect((await updates.listProjectUpdates(uid, pid, limits)).recent).toEqual([]);
     await updates.recordUpdateTerminal({ ...terminal, run_id: 'run_3', finished_at_ms: now + 1000 });
     expect((await updates.listProjectUpdates(uid, undefined, limits, unread)).recent).toEqual([]);
@@ -362,31 +399,108 @@ describe('PC updates from committed work', () => {
     const { chats, updates, pid } = await workspaceSources();
     const automations = await import('../../../src/main/features/auto_tasks');
     const now = Math.floor(Date.now() / 1000) * 1000;
-    const run = async (title: string, status: 'stopped' | 'cancelled' | 'failed', errorCode?: string) => {
+    const run = async (title: string, status: 'stopped' | 'cancelled' | 'failed', errorCode?: string, note?: string) => {
       const { conversation_id: cid } = await chats.createConversation(uid, { title, projectId: pid });
-      await updates.recordUpdateTerminal({ user_id: uid, conversation_id: cid, kind: 'task',
+      const event: Parameters<typeof updates.recordUpdateTerminal>[0] = { user_id: uid, conversation_id: cid, kind: 'task',
         run_id: title, status, started_at_ms: now - 2000, finished_at_ms: now - 1000,
-        ...(errorCode ? { failure: { failure_kind: 'model', failure_reason: 'model_error', error_code: errorCode } } : {}) });
+        ...(errorCode ? { failure: { failure_kind: 'model', failure_reason: 'model_error', error_code: errorCode } } : {}) };
+      if (note) setActivityFailure(event, { messageId: 'reply', note });
+      await updates.recordUpdateTerminal(event);
       return cid;
     };
-    const stopped = await run('Stopped task', 'stopped');
+    const stopped = await run('Stopped task', 'stopped', undefined, 'Should not surface');
     const cancelled = await run('Cancelled task', 'cancelled');
     const failed = await run('Failed task', 'failed', 'provider_network');
-    const generic = await run('Unknown failure', 'failed', 'custom_provider_error');
+    const outage = await run('Model outage', 'failed', 'provider_http_503');
+    const fallback = await run('Fallback outage', 'failed', 'provider_http_500_after_quota');
+    const generic = await run('Unknown failure', 'failed', 'custom_provider_error', 'Model unavailable\n  retry later api_key=private-value');
     const { conversation_id: automated } = await chats.createConversation(uid, { title: 'Automation run', projectId: pid });
     const auto = await automations.createTask(uid, { title: 'Daily check', content: 'Check orders', project_id: pid,
       enabled: false, schedule: { type: 'daily', hour: 9, minute: 0 } });
     if (!auto.ok) throw new Error('Automation fixture unavailable');
     await automations.recordRunStart(uid, auto.task.id, automated, new Date(now - 2000).toISOString());
     await automations.recordRunTerminal(uid, auto.task.id, automated, 'failed', new Date(now - 1000).toISOString(),
-      undefined, undefined, 'either', 'provider_timeout');
-    const { attention } = await updates.listProjectUpdates(uid, pid, limits);
-    expect(attention).toHaveLength(4);
+      undefined, undefined, 'either', 'provider_timeout', 'Request timed out ' + 'x'.repeat(300));
+    const { attention } = await updates.listProjectUpdates(uid, pid, { ...limits, attention: 6 });
+    expect(attention).toHaveLength(6);
+    expect(attention.find(row => row.id === outage)?.failureReason).toBe('unavailable');
+    expect(attention.find(row => row.id === fallback)?.failureReason).toBe('unavailable');
     expect(attention.find(row => row.id === stopped)).toMatchObject({ status: 'stopped' });
     expect(attention.find(row => row.id === failed)).toMatchObject({ status: 'failed', failureReason: 'network' });
-    expect(attention.find(row => row.id === automated)).toMatchObject({ kind: 'automation', status: 'failed', failureReason: 'timeout' });
+    expect(attention.find(row => row.id === stopped)?.note).toBeUndefined();
+    const scheduled = attention.find(row => row.id === automated);
+    expect(scheduled).toMatchObject({ kind: 'automation', status: 'failed', note: expect.stringMatching(/^Request timed out .*…$/) });
+    expect(scheduled?.note?.length).toBeLessThanOrEqual(180);
+    expect(JSON.stringify(await automations.getTask(uid, auto.task.id))).not.toContain('Request timed out');
+    expect(attention.find(row => row.id === generic)?.note).toBe('Model unavailable retry later api_key=***');
     expect(attention.find(row => row.id === generic)?.failureReason).toBeUndefined();
     expect(attention.find(row => row.id === cancelled)).toBeUndefined();
+  });
+
+  it('keeps automation run reminders on the executing installation when only cloud data is copied', async () => {
+    const { chats, updates, pid } = await workspaceSources();
+    const automations = await import('../../../src/main/features/auto_tasks');
+    const { projectAutoTaskConfigFile, userCloudRoot } = await import('../../../src/main/paths');
+    const { writeJson, appendJsonl, localIsoAt } = await import('../../../src/main/storage');
+    const { conversationMessageFile } = await import('../../../src/main/util/project-layout');
+    const at = Math.floor(Date.now() / 1000) * 1000;
+    const runs = await Promise.all((['failed', 'stopped', 'waiting_input', 'completed'] as const).map(async (status, index) => {
+      const { conversation_id: cid } = await chats.createConversation(uid, { title: status, projectId: pid });
+      const auto = await automations.createTask(uid, { content: status, project_id: pid, enabled: false,
+        schedule: { type: 'daily', hour: 9, minute: 0 } });
+      if (!auto.ok) throw new Error('Automation fixture unavailable');
+      const endedAt = at - index * 1000;
+      if (status === 'waiting_input') {
+        await appendJsonl(conversationMessageFile(uid, cid, pid), {
+          id: 'confirm_message', from: 'commander', to: ['user'], text: 'Proceed?', ts: localIsoAt(endedAt - 1000),
+          form: { form_id: 'confirm', agent_id: 'commander', fields: [], submitted: false },
+        });
+      }
+      await automations.recordRunStart(uid, auto.task.id, cid, new Date(endedAt - 2000).toISOString());
+      await automations.recordRunTerminal(uid, auto.task.id, cid, status, new Date(endedAt).toISOString());
+      return { cid, id: auto.task.id, status, endedAt };
+    }));
+    const completed = runs.find(run => run.status === 'completed')!;
+    const unread = new Map([[completed.cid, completed.endedAt]]);
+    const cloud = userCloudRoot(uid);
+    await (await import('../../../src/main/features/search/indexer')).flushAll();
+    const receiver = await mkdtemp(join(workspace, 'receiver-'));
+    vi.stubEnv('ORKAS_WORKSPACE_ROOT', receiver);
+    vi.resetModules();
+    try {
+      const receivingPaths = await import('../../../src/main/paths');
+      await cp(cloud, receivingPaths.userCloudRoot(uid), { recursive: true });
+      const receivingAutomations = await import('../../../src/main/features/auto_tasks');
+      const receivingUpdates = await import('../../../src/main/features/project_updates');
+      for (const { id, status } of runs) {
+        expect(await receivingAutomations.getTask(uid, id)).toMatchObject({ last_run: { status } });
+      }
+      for (const scope of [pid, undefined]) {
+        expect(await receivingUpdates.listProjectUpdates(uid, scope, limits)).toMatchObject({
+          attention: [], recent: [], totals: { attention: 0, recent: 0 }, byKind: { automations: 0 },
+        });
+      }
+    } finally {
+      vi.stubEnv('ORKAS_WORKSPACE_ROOT', workspace);
+      vi.resetModules();
+    }
+
+    const reopened = await import('../../../src/main/features/project_updates');
+    for (const scope of [pid, undefined]) {
+      const feed = await reopened.listProjectUpdates(uid, scope, limits, unread);
+      expect(feed.attention).toMatchObject(['waiting_input', 'failed', 'stopped'].map(status => ({ kind: 'automation', status })));
+      expect(feed.recent).toMatchObject([{ id: completed.cid, kind: 'automation', status: 'completed' }]);
+      expect(feed.byKind.automations).toBe(4);
+    }
+    expect((await reopened.listProjectUpdates(uid, pid, limits)).recent).toEqual([]);
+
+    const failed = runs.find(run => run.status === 'failed')!;
+    const task = await automations.getTask(uid, failed.id);
+    if (!task?.last_run) throw new Error('Could not read the original automation run');
+    await writeJson(projectAutoTaskConfigFile(uid, pid, failed.id), { ...task, last_run: {
+      ...task.last_run, started_at: new Date(at + 1000).toISOString(), ended_at: new Date(at + 2000).toISOString(),
+    } });
+    expect((await reopened.listProjectUpdates(uid, pid, limits)).attention.map(row => row.status)).toEqual(['waiting_input', 'stopped']);
   });
 
   it('keeps a live dependent task in attention until the user resolves its block', async () => {
@@ -555,4 +669,61 @@ describe('PC updates from committed work', () => {
     expect(feed.totals.recent).toBe(1);
     expect(feed.recent).toMatchObject([{ kind: 'todo', title: 'Sent the draft' }]);
   });
+});
+
+describe('local Activity failure receipts', () => {
+  it('keeps the public explanation on the original event only and forgets it on reset', () => {
+    const event = { status: 'failed' };
+    const detail = { messageId: 'reply', note: 'Connection failed.' };
+    setActivityFailure(event, detail);
+    expect(activityFailureFor(event)).toEqual(detail);
+    expect(activityFailureFor({ ...event })).toBeUndefined();
+    expect(JSON.stringify(event)).not.toContain(detail.note);
+    setActivityFailure(event, undefined);
+    expect(activityFailureFor(event)).toBeUndefined();
+  });
+
+  it.each(['provider_http_500', 'provider_http_503_after_quota', 'provider_http_599'])('recognizes service errors (%s)', code => {
+    expect(taskUpdateFailureReason(code)).toBe('unavailable');
+  });
+
+  it.each(['provider_http_429', 'provider_http_600', 'provider_http_503_private', 'provider_http_5030'])('does not guess the reason for %s', code => {
+    expect(taskUpdateFailureReason(code)).toBeUndefined();
+  });
+  it('keeps launch history local to this task and replaces its reminder with the next admitted run', async () => {
+    const { chats, updates, pid } = await workspaceSources();
+    const auto = await import('../../../src/main/features/auto_tasks');
+    const { userAutomationLaunchFailuresFile } = await import('../../../src/main/paths');
+    const { writeJson } = await import('../../../src/main/storage');
+    const created = await auto.createTask(uid, { content: 'Check orders', project_id: pid, enabled: false,
+      schedule: { type: 'daily', hour: 9, minute: 0 } });
+    if (!created.ok) throw new Error('Automation fixture unavailable');
+    const id = created.task.id;
+    const createdAtMs = Date.parse(created.task.created_at);
+    const atMs = Date.now();
+    const latest = { taskId: id, createdAtMs, atMs, reason: 'create_failed' };
+    expect((await updates.listProjectUpdates(uid, pid, limits)).attention).toEqual([]);
+    await writeJson(userAutomationLaunchFailuresFile(uid), [
+      { ...latest, createdAtMs: createdAtMs - 1000 }, { ...latest, reason: 'private exception' },
+      latest, { ...latest, atMs: atMs - 1, reason: 'not_sent' },
+    ]);
+    for (const scope of [pid, undefined]) {
+      const feed = await updates.listProjectUpdates(uid, scope, limits);
+      expect(feed.attention).toMatchObject([{ id, projectId: pid, kind: 'automation', status: 'failed', at: atMs,
+        launchFailure: 'create_failed' }]);
+    }
+    expect((await updates.listProjectUpdates('other_account', undefined, limits)).attention).toEqual([]);
+    const { conversation_id: cid } = await chats.createConversation(uid, { title: 'Check orders', projectId: pid });
+    await auto.recordRunStart(uid, id, cid, new Date(atMs + 1000).toISOString());
+    expect((await updates.listProjectUpdates(uid, pid, limits)).attention).toEqual([]);
+    expect((await auto.listTasksForDisplay(uid)).tasks[0].launchFailures).toEqual([
+      { atMs, reason: 'create_failed' }, { atMs: atMs - 1, reason: 'not_sent' },
+    ]);
+    expect(await auto.getTask(uid, id)).not.toHaveProperty('launchFailures');
+    await auto.recordRunTerminal(uid, id, cid, 'failed', new Date(atMs + 2000).toISOString());
+    const { attention } = await updates.listProjectUpdates(uid, pid, limits);
+    expect(attention).toMatchObject([{ id: cid, status: 'failed', kind: 'automation' }]);
+    expect(attention[0]).not.toHaveProperty('launchFailure');
+  });
+
 });

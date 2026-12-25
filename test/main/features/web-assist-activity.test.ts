@@ -23,7 +23,7 @@ describe('automatic browser handback after human input', () => {
     const send = vi.fn();
     const window = { addEventListener: (type: string, handler: any) => listeners.set(type, handler) };
     vm.runInNewContext(readFileSync(path.join(__dirname, '../../../src/main/features/web_assist_activity_preload.js'), 'utf8'), {
-      require: (name: string) => { expect(name).toBe('electron'); return { ipcRenderer: { send } }; }, window,
+      require: (name: string) => { expect(name).toBe('electron'); return { ipcRenderer: { send, sendSync: () => false } }; }, window,
       process: { isMainFrame: false },
     });
     listeners.get('compositionstart')!({ isTrusted: false });

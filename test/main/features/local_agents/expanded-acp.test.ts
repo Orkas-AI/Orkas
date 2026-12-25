@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest';
 import { makeAcpBackend } from '../../../../src/main/features/local_agents/backends/_acp';
 import {
-  antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, traecliBackend,
+  antigravityBackend, copilotBackend, cursorBackend, dshBackend, geminiBackend, kimiBackend, mcodeBackend, traecliBackend,
 } from '../../../../src/main/features/local_agents/backends/expanded-acp';
 import type { LocalEvent } from '../../../../src/main/features/local_agents/backends/base';
 
+const startup = vi.hoisted(() => ({ timeoutMs: undefined as number | undefined }));
 vi.mock('../../../../src/main/features/local_agents/backends/base', async importOriginal => {
   const real = await importOriginal<typeof import('../../../../src/main/features/local_agents/backends/base')>();
   return {
@@ -13,11 +14,26 @@ vi.mock('../../../../src/main/features/local_agents/backends/base', async import
       bin.startsWith('fixture:')
         ? real.spawnCli(process.env.ORKAS_TEST_NODE || process.execPath, ['-e', bin.slice(8), '--', ...args], cwd, env)
         : real.spawnCli(bin, args, cwd, env),
+    armCliStartupTimeout: (opts: Parameters<typeof real.armCliStartupTimeout>[0], expire: () => void) =>
+      real.armCliStartupTimeout(opts, expire, startup.timeoutMs),
   };
 });
 
-it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error', 'prompt-error', 'tool-only', 'cancelled', 'unacknowledged'] as const)(
-  'keeps an expanded ACP run scoped across %s', async mode => {
+it('reports an unready ACP session through the shared startup deadline', async () => {
+  const events: LocalEvent[] = [];
+  startup.timeoutMs = 750;
+  try {
+    await kimiBackend.run({ binPath: 'fixture:process.stdin.resume()', cwd: process.cwd(), prompt: 'Run once',
+      signal: new AbortController().signal, timeoutMs: 2500, onEvent: event => events.push(event) });
+  } finally { startup.timeoutMs = undefined; }
+  expect(events.filter(event => event.type === 'done')).toEqual([
+    expect.objectContaining({ status: 'timeout', timeoutKind: 'session_start', executionNotStarted: true }),
+  ]);
+});
+
+it.each(['new', 'resume', 'load', 'gemini-load', 'gemini-auth', 'auth-required', 'init-error', 'session-error', 'prompt-error', 'tool-only', 'cancelled', 'unacknowledged'] as const)(
+  'keeps an expanded ACP run scoped across %s', async scenario => {
+    const mode = scenario === 'gemini-load' ? 'load' : scenario === 'gemini-auth' ? 'auth-required' : scenario;
     const events: LocalEvent[] = [];
     const program = String.raw`
       const mode = ${JSON.stringify(mode)};
@@ -66,14 +82,17 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
         }
       });
     `;
-    await makeAcpBackend({
+    const resumes = mode === 'resume' || mode === 'load';
+    const gemini = scenario === 'gemini-load' || scenario === 'gemini-auth';
+    const backend = gemini ? geminiBackend : resumes ? mcodeBackend : makeAcpBackend({
       logName: 'local-agents:test-expanded-acp', argv: ['-e', program],
       clientName: 'orkas-test', cliName: 'Test CLI', resume: 'negotiated',
-    }).run({
-      binPath: process.env.ORKAS_TEST_NODE || process.execPath,
+    });
+    await backend.run({
+      binPath: gemini || resumes ? `fixture:${program}` : process.env.ORKAS_TEST_NODE || process.execPath,
       cwd: process.cwd(), prompt: 'Continue the task',
       signal: new AbortController().signal, timeoutMs: mode === 'unacknowledged' ? 800 : 3000,
-      resumeSessionId: mode === 'resume' || mode === 'load' ? 'bound' : undefined,
+      resumeSessionId: resumes ? 'bound' : undefined,
       bridge: { server: { command: 'bridge-node', args: ['bridge.cjs'], env: {} }, mcpConfigPath: 'run-local.json' },
       onEvent: event => events.push(event),
     });
@@ -81,6 +100,7 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
     expect(events.filter(event => event.type === 'stderr-line')).toEqual([]);
     if (mode === 'auth-required') {
       expect(events.at(-1)).toMatchObject({ status: 'failed' });
+      if (scenario === 'gemini-auth') expect(events.at(-1)?.error).toContain('Gemini CLI');
       expect(JSON.stringify(events.filter(event => event.type !== 'process-info'))).not.toContain('Private upstream detail');
     } else if (mode === 'init-error' || mode === 'session-error' || mode === 'prompt-error') {
       expect(events.at(-1)).toMatchObject({ status: 'failed', nativeError: 'Native ' + mode });
@@ -102,7 +122,7 @@ it.each(['new', 'resume', 'load', 'auth-required', 'init-error', 'session-error'
   },
 );
 
-it.each([kimiBackend, dshBackend, traecliBackend, copilotBackend, cursorBackend, antigravityBackend])(
+it.each([kimiBackend, dshBackend, traecliBackend, copilotBackend, cursorBackend, antigravityBackend, mcodeBackend, geminiBackend])(
   'retains a bounded terminal diagnostic when an expanded CLI exits before its protocol result (%#)', async backend => {
     const events: LocalEvent[] = [];
     await backend.run({
@@ -126,6 +146,8 @@ it.each([
   { vendor: 'Copilot', backend: copilotBackend, args: ['--acp', '--stdio'] },
   { vendor: 'Cursor', backend: cursorBackend, args: ['acp'] },
   { vendor: 'Antigravity', backend: antigravityBackend, args: ['acp'] },
+  { vendor: 'MiniMax Code', backend: mcodeBackend, args: ['acp'] },
+  { vendor: 'Gemini CLI', backend: geminiBackend, args: ['--acp'] },
 ])('launches $vendor in its native ACP mode and honors denial', async ({ backend, args }) => {
   const fixture = String.raw`
     const assert = require('node:assert/strict');
